@@ -365,9 +365,10 @@ async fn the_leaf_is_retired_whatever_the_work_returns() {
         let retired = std::sync::atomic::AtomicBool::new(false);
         let got = then_retire(async { work.clone() }, async {
             retired.store(true, std::sync::atomic::Ordering::SeqCst);
+            "sentinel-874-revoked"
         })
         .await;
-        assert_eq!(got, work);
+        assert_eq!(got, (work.clone(), "sentinel-874-revoked"));
         assert!(
             retired.load(std::sync::atomic::Ordering::SeqCst),
             "{work:?}"
@@ -398,8 +399,12 @@ fn a_signalled_member_child() {
             })
         };
         let said: Say = Arc::new(|line: &str| println!("{line}"));
-        let retire = async { println!("retired") };
-        assert_eq!(ended(then_retire(work, retire).await, &said), Ok(()));
+        let retire = async {
+            println!("retired");
+            Ok(())
+        };
+        let (served, revoked) = then_retire(work, retire).await;
+        assert_eq!(ended(served, revoked, &said), Ok(()));
     });
 }
 
@@ -408,18 +413,20 @@ fn a_sigterm_or_sigint_stops_the_member_cleanly_and_its_leaf_is_retired() {
     use rustix::process::{kill_process, Pid, Signal};
     use std::io::BufRead;
     for signal in [Signal::TERM, Signal::INT] {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "ordered::tests::a_signalled_member_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(SIGNALLED_CHILD, "1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = crate::fixture::Reaped::new(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ordered::tests::a_signalled_member_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(SIGNALLED_CHILD, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         while !line.ends_with("sentinel-874-ready\n") {
@@ -436,17 +443,17 @@ fn a_sigterm_or_sigint_stops_the_member_cleanly_and_its_leaf_is_retired() {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if std::time::Instant::now() > deadline {
-                let _ = child.kill();
-                panic!("{signal:?} did not stop the member");
-            }
+            assert!(
+                std::time::Instant::now() <= deadline,
+                "{signal:?} did not stop the member"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         let mut rest = String::new();
         std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
         assert!(status.success(), "{signal:?}: {status:?}\n{rest}");
         assert!(
-            rest.contains("retired\nstopped by SIGTERM or SIGINT; the leaf is retired\n"),
+            rest.contains("retired\nstopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked\n"),
             "{signal:?}: {rest}"
         );
     }
@@ -457,20 +464,48 @@ fn a_stop_is_a_clean_end_and_any_other_end_the_refusal() {
     let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let into = Arc::clone(&said);
     let say: Say = Arc::new(move |line: &str| into.lock().unwrap().push(line.to_owned()));
-    assert_eq!(ended(Ok(Served::Stopped), &say), Ok(()));
+    assert_eq!(ended(Ok(Served::Stopped), Ok(()), &say), Ok(()));
     assert_eq!(
-        *said.lock().unwrap(),
-        ["stopped by SIGTERM or SIGINT; the leaf is retired"]
-    );
-    assert_eq!(
-        ended(Ok(Served::Ended("sentinel-874-lapsed".into())), &say),
+        ended(
+            Ok(Served::Ended("sentinel-874-lapsed".into())),
+            Ok(()),
+            &say
+        ),
         Err("sentinel-874-lapsed".into())
     );
     assert_eq!(
-        ended(Err("sentinel-874-refused".into()), &say),
+        ended(Err("sentinel-874-refused".into()), Ok(()), &say),
         Err("sentinel-874-refused".into())
     );
-    assert_eq!(said.lock().unwrap().len(), 1);
+    assert_eq!(
+        *said.lock().unwrap(),
+        ["stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked"]
+    );
+}
+
+#[test]
+fn a_revoke_that_failed_is_journalled_as_a_token_left_to_its_ttl_and_never_as_revoked() {
+    let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let into = Arc::clone(&said);
+    let say: Say = Arc::new(move |line: &str| into.lock().unwrap().push(line.to_owned()));
+    let refused = || Err(RevokeFailure::Refused("sentinel-874-vault-text".into()));
+    assert_eq!(
+        ended(Ok(Served::Stopped), Err(RevokeFailure::Busy), &say),
+        Ok(())
+    );
+    assert_eq!(ended(Ok(Served::Stopped), refused(), &say), Ok(()));
+    assert_eq!(
+        ended(Err("sentinel-874-refused".into()), refused(), &say),
+        Err("sentinel-874-refused".into())
+    );
+    assert_eq!(
+        *said.lock().unwrap(),
+        [
+            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (its Vault client stayed busy) and lives until its TTL",
+            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (Vault refused the revoke or did not answer it) and lives until its TTL",
+            "its Vault token was not revoked (Vault refused the revoke or did not answer it) and lives until its TTL",
+        ]
+    );
 }
 
 #[test]

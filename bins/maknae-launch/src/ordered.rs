@@ -11,7 +11,9 @@ use maknae_launch_gate::{Gate, LaunchExit, ToolOutput};
 use maknae_proto::launch::SUBJECT_UID;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{LaunchSeq, LauncherId, WireAttr, WireObligation};
-use maknae_vault::{ControlTrust, KernelOnly, PlaneClient, PlaneListener, ServerIdentity};
+use maknae_vault::{
+    ControlTrust, KernelOnly, PlaneClient, PlaneListener, RevokeFailure, ServerIdentity,
+};
 use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -117,6 +119,7 @@ pub fn serve_from_systemd(
             crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
                 .map_err(|e| format!("systemd cannot be told the order socket is served: {e}"))?;
             Ok(tokio::select! {
+                biased;
                 why = serve(server, order, relay, tick) => Served::Ended(why),
                 ended = supervisor => Served::Ended(match ended {
                     Ok(e) => format!("the member's Vault identity lapsed: {e}"),
@@ -133,9 +136,10 @@ pub fn serve_from_systemd(
             if let Some(supervisor) = supervisor {
                 supervisor.abort();
             }
-            let _ = client.shutdown().await;
+            client.shutdown().await
         };
-        ended(then_retire(served, retired).await, &say)
+        let (served, revoked) = then_retire(served, retired).await;
+        ended(served, revoked, &say)
     })
 }
 
@@ -146,14 +150,34 @@ pub enum Served {
     Ended(String),
 }
 
-/// A stop by signal is a clean end, journalled; anything else is the refusal the member exits on.
-pub fn ended(served: Result<Served, String>, say: &Say) -> Result<(), String> {
-    match served {
-        Ok(Served::Stopped) => {
-            say("stopped by SIGTERM or SIGINT; the leaf is retired");
+/// A stop by signal is a clean end, journalled, whether or not the token's revoke failed; anything
+/// else is the refusal the member exits on. A failed revoke is journalled without Vault's text.
+pub fn ended(
+    served: Result<Served, String>,
+    revoked: Result<(), RevokeFailure>,
+    say: &Say,
+) -> Result<(), String> {
+    let unrevoked = revoked.err().map(|failure| match failure {
+        RevokeFailure::Busy => "its Vault client stayed busy",
+        RevokeFailure::Refused(_) => "Vault refused the revoke or did not answer it",
+    });
+    match (served, unrevoked) {
+        (Ok(Served::Stopped), None) => {
+            say("stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked");
             Ok(())
         }
-        Ok(Served::Ended(why)) | Err(why) => Err(why),
+        (Ok(Served::Stopped), Some(cause)) => {
+            say(&format!("stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ({cause}) and lives until its TTL"));
+            Ok(())
+        }
+        (Ok(Served::Ended(why)) | Err(why), unrevoked) => {
+            if let Some(cause) = unrevoked {
+                say(&format!(
+                    "its Vault token was not revoked ({cause}) and lives until its TTL"
+                ));
+            }
+            Err(why)
+        }
     }
 }
 
@@ -170,14 +194,13 @@ pub fn stopped() -> io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// `work`'s result, once `retire` has run whatever `work` returned.
-pub async fn then_retire<T>(
+/// `work`'s result and `retire`'s, once `retire` has run whatever `work` returned.
+pub async fn then_retire<T, R>(
     work: impl Future<Output = Result<T, String>>,
-    retire: impl Future<Output = ()>,
-) -> Result<T, String> {
+    retire: impl Future<Output = R>,
+) -> (Result<T, String>, R) {
     let done = work.await;
-    retire.await;
-    done
+    (done, retire.await)
 }
 
 /// The order server every member runs, for `orders`, admitting `kernel` alone.

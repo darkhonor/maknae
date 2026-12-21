@@ -589,7 +589,8 @@ pub fn rootful_only(site: &LaunchFile, file: &Path) -> Result<(), String> {
     }
 }
 
-/// Reads what the runner trusts, checks the host and serves its sockets until one fails.
+/// Reads what the runner trusts, checks the host and serves its sockets until one fails or a
+/// signal stops it.
 pub fn main(args: impl IntoIterator<Item = String>, etc: &Path) -> Result<(), String> {
     let audience = crate::parse_args(args)?;
     let (trust, document) = crate::trust::host_config(etc)?;
