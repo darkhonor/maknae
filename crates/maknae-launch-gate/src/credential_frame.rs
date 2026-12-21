@@ -108,4 +108,13 @@ mod tests {
         let bad = read_credentials(&mut b).await.unwrap_err();
         assert_eq!(bad.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_inside_the_length_prefix_is_refused() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[0, 0]).await.unwrap();
+        drop(a);
+        let short = read_credentials(&mut b).await.unwrap_err();
+        assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
+    }
 }

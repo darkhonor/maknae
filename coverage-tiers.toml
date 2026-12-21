@@ -1874,6 +1874,17 @@ path = "crates/maknae-io/src/secret.rs"
 anchor = "crate::deny_core_dumps().map_err(SecretError::CoreDumps)?;"
 why = "MaknaeSecret::new's CoreDumps mapping: deny_core_dumps cannot fail for an unprivileged process, the same reason as the credential_io.rs sticky-failure exception, so the mapping has no failure to carry in a unit test; the success path is tested"
 
+[[exception]]
+path = "crates/maknae-launch-gate/src/credential_frame.rs"
+anchor = "maknae_io::deny_core_dumps()?;"
+why = "#874: read_credentials' deny_core_dumps error: deny_core_dumps cannot fail for an unprivileged process, the same reason as the credential_io.rs sticky-failure exception; the success path runs in every read test"
+
+[[exception]]
+path = "crates/maknae-launch-gate/src/credential_frame.rs"
+anchor = ".ok_or_else(|| {"
+end_anchor = "let mut frame = Zeroizing::new(Vec::with_capacity(4 + body.len()));"
+why = "#874: write_credentials' over-cap guard: MAX_FRAME is the largest frame LaunchCredentials can encode (16 slots of 64-byte names and 64 KiB values, plus both identities), pinned by maknae-io credential.rs's test that a full set encodes to exactly MAX_FRAME, so no buildable value reaches the guard; the read-side cap is tested"
+
 [[t3]]
 path = "crates/maknae-proto/src/mutation.rs"
 why = "Mutation exchange serde data declarations and bounds only; report validation is kernel mutation_exchange.rs (T1)."
