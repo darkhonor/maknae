@@ -1857,6 +1857,11 @@ mod tests {
         .map(OsString::from);
         assert_eq!(hardened(&joined), Ok(()));
         assert_eq!(
+            hardened_but(&["--user=1000:1000", "--hostname=host"]),
+            Ok(()),
+            "only a namespace option is refused for host"
+        );
+        assert_eq!(
             hardened(&joined[..1]),
             Err("--read-only is not rendered".to_owned())
         );
