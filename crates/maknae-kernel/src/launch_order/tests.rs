@@ -581,6 +581,11 @@ fn each_launch_error_names_its_cause_and_posture() {
             "holds no such launch",
             Posture::Unauthorized,
         ),
+        (
+            LaunchError::Unlocked,
+            "could not be locked in RAM",
+            Posture::Unavailable,
+        ),
     ];
     for (e, text, posture) in cases {
         assert!(e.audit().contains(text), "{}", e.audit());
@@ -929,6 +934,259 @@ async fn the_kernel_refuses_a_helper_leaf_for_another_agent() {
             [false, false, true],
             "only hobi's own helper leaf is admitted"
         );
+    })
+    .await;
+}
+
+/// A member whose order socket refuses every dial and whose relay is whatever the test set.
+struct Dials {
+    relay: std::sync::Mutex<Option<Result<UnixStream, LaunchError>>>,
+}
+
+impl Dials {
+    fn relaying(relay: Result<UnixStream, LaunchError>) -> Arc<dyn MemberDial> {
+        Arc::new(Self {
+            relay: std::sync::Mutex::new(Some(relay)),
+        })
+    }
+}
+
+impl MemberDial for Dials {
+    fn order(&self) -> BoxFuture<'_, Result<AuthenticatedStream, LaunchError>> {
+        Box::pin(async { Err(LaunchError::Dial("sentinel-874-down".into())) })
+    }
+
+    fn relay(&self) -> BoxFuture<'_, Result<UnixStream, LaunchError>> {
+        let relay = self.relay.lock().unwrap().take();
+        Box::pin(async move { relay.unwrap_or(Err(LaunchError::Unknown)) })
+    }
+}
+
+fn inputs() -> LaunchInputsWire {
+    LaunchInputsWire {
+        stdin: None,
+        files: Vec::new(),
+    }
+}
+
+fn io_failed(r: Result<impl std::fmt::Debug, LaunchError>) -> bool {
+    matches!(r, Err(LaunchError::Io(_)))
+}
+
+#[tokio::test]
+async fn an_order_connection_the_runner_left_is_an_io_failure() {
+    bounded(async move {
+        let (mut session, far) = session();
+        drop(far.order);
+        assert!(io_failed(session.up(&RunUp::Stop).await));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runner_that_never_answers_times_out() {
+    let (mut session, _far) = session();
+    match session.exit().await {
+        Err(LaunchError::Io(why)) => assert_eq!(why, "timed out"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_needs_its_relay_and_the_runners_accepted() {
+    bounded(async move {
+        let credentials = LaunchCredentials::new([7; 16]);
+
+        let (mut session, _far) = self::session();
+        session.relay = None;
+        assert!(matches!(
+            session.deliver(&credentials, &inputs()).await,
+            Err(LaunchError::Unknown)
+        ));
+
+        let (mut session, far) = self::session();
+        drop(far.relay);
+        assert!(io_failed(session.deliver(&credentials, &inputs()).await));
+
+        let (mut session, mut far) = self::session();
+        write_framed(&mut far.order, &RunDown::Unknown)
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.deliver(&credentials, &inputs()).await,
+            Err(LaunchError::Refused(LaunchRefusalCode::Frame))
+        ));
+
+        let (mut session, far) = self::session();
+        drop(far.order);
+        assert!(io_failed(session.deliver(&credentials, &inputs()).await));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_attach_needs_a_dial_and_a_relay_that_takes_its_ticket() {
+    bounded(async move {
+        let (mut session, _far) = self::session();
+        assert!(matches!(session.attach().await, Err(LaunchError::Unknown)));
+
+        let (mut session, _far) = self::session();
+        session.dial = Some(Dials::relaying(Err(LaunchError::Dial("relay".into()))));
+        assert!(matches!(session.attach().await, Err(LaunchError::Dial(_))));
+
+        let (relay, gone) = UnixStream::pair().unwrap();
+        drop(gone);
+        let (mut session, _far) = self::session();
+        session.dial = Some(Dials::relaying(Ok(relay)));
+        assert!(io_failed(session.attach().await));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unreachable_runner_refuses_both_an_order_and_a_reattach() {
+    bounded(async move {
+        let target = RunnerTarget::new(
+            maknae_vault::Audience::People,
+            Dials::relaying(Err(LaunchError::Unknown)),
+        );
+        let order = RunOrder {
+            invocation: ID,
+            obligation: signed(1000),
+            pull: None,
+            proxy: None,
+            ticket: RelayTicket::new([7; RELAY_TICKET_LEN]),
+        };
+        for result in [target.order(order, None).await, target.reattach(ID).await] {
+            match result {
+                Err(LaunchError::Dial(why)) => assert_eq!(why, "sentinel-874-down"),
+                other => panic!("{:?}", other.err()),
+            }
+        }
+    })
+    .await;
+}
+
+#[test]
+fn a_ca_pin_the_control_plane_cannot_trust_builds_no_member() {
+    use maknae_vault::test_pki::TestCa;
+    let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (_dir, client) = offline_client(&ca);
+    let pin = maknae_vault::CaBundle {
+        root_der: vec![0x30],
+        int_der: vec![0x30],
+    };
+    assert!(Launching::member_runner(&client, &pin)(maknae_vault::Audience::People).is_err());
+    assert!(Launching::member_helper(&client, &pin).is_err());
+}
+
+#[test]
+fn the_runners_are_built_only_when_both_audiences_build() {
+    let never: Arc<dyn LaunchTarget> = Arc::new(Never);
+    let failing = |bad: maknae_vault::Audience| {
+        let never = Arc::clone(&never);
+        move |a: maknae_vault::Audience| match a == bad {
+            true => Err(format!("sentinel-874-{a:?}")),
+            false => Ok(Arc::clone(&never)),
+        }
+    };
+    for bad in [
+        maknae_vault::Audience::People,
+        maknae_vault::Audience::Agents,
+    ] {
+        assert_eq!(
+            runners(failing(bad)).err(),
+            Some(format!("sentinel-874-{bad:?}"))
+        );
+    }
+    let built = runners(|_| Ok(Arc::clone(&never))).unwrap();
+    assert!(built.0.is_some() && built.1.is_some());
+}
+
+#[test]
+fn a_parameter_that_is_not_text_is_absent() {
+    let mut ob = signed(1000);
+    ob.params.insert(key::TASK.to_owned(), WireAttr::Int(7));
+    assert_eq!(str_param(&ob, key::TASK), None);
+    ob.params
+        .insert(key::TASK.to_owned(), WireAttr::Str("t".into()));
+    assert_eq!(str_param(&ob, key::TASK), Some("t"));
+}
+
+#[tokio::test]
+async fn a_session_without_its_relay_delivers_nothing() {
+    bounded(async move {
+        let (mut session, _far) = session();
+        session.relay = None;
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 10);
+        assert_eq!(
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await,
+            Finished::Undelivered
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_an_exit_is_not_delivered() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Accepted)
+            .await
+            .unwrap();
+        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(next_up(&mut far.order).await, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_exit_the_runner_cannot_be_told_was_delivered_is_undelivered() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+            .await
+            .unwrap();
+        drop(far.order);
+        let (_, exit) = front_frames(&mut front).await;
+        assert_eq!(exit, RunDown::Exit(WireExit::Code(0)));
+        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_front_end_closing_after_the_deadline_stop_sends_no_second_stop() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let past = Watch {
+            deadline: SystemTime::now() - Duration::from_secs(1),
+            ..unwatched()
+        };
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, past, None).await
+        });
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        drop(front);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(far.relay);
+        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(next_up(&mut far.order).await, None, "one stop only");
     })
     .await;
 }
