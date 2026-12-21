@@ -71,6 +71,7 @@ mod tests {
     async fn credentials_roundtrip_async_and_the_buffer_is_zeroizing_and_bounded() {
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
         write_credentials(&mut a, &sample()).await.unwrap();
+        drop(a);
         let back = read_credentials(&mut b).await.unwrap();
         assert_eq!(back.invocation(), [0x74; 16]);
         assert_eq!(back.pull_identity(), Some(PULL));
@@ -79,6 +80,7 @@ mod tests {
 
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
         write_credentials(&mut a, &sample()).await.unwrap();
+        drop(a);
         let body: Zeroizing<Vec<u8>> = read_body(&mut b).await.unwrap();
         assert_eq!(body.capacity(), body.len());
         assert_eq!(*body, *sample().encode());

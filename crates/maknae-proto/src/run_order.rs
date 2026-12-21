@@ -9,7 +9,7 @@ use crate::launch::{InvocationId, LAUNCH_FRAME_MAX};
 use crate::launch_wire::{Framed, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX};
 use crate::{Bytes, ProxyIdentityHex, WireObligation};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const RELAY_TICKET_LEN: usize = 32;
 /// `RunUp::Order`'s CBOR around its obligation, with both identities present.
@@ -25,11 +25,12 @@ pub const RUN_OUTPUT_MAX: usize = OUTPUT_CHUNK_MAX + RUN_OUTPUT_ENVELOPE;
 
 /// The bearer a relay attach presents: drawn by the kernel per order, consumed by its first
 /// attach, and compared in constant time.
-pub struct RelayTicket([u8; RELAY_TICKET_LEN]);
+#[derive(Clone)]
+pub struct RelayTicket(Zeroizing<[u8; RELAY_TICKET_LEN]>);
 
 impl RelayTicket {
     pub fn new(bytes: [u8; RELAY_TICKET_LEN]) -> Self {
-        Self(bytes)
+        Self(Zeroizing::new(bytes))
     }
 
     pub fn matches(&self, other: &RelayTicket) -> bool {
@@ -42,12 +43,6 @@ impl RelayTicket {
     }
 }
 
-impl Clone for RelayTicket {
-    fn clone(&self) -> Self {
-        Self(self.0)
-    }
-}
-
 impl PartialEq for RelayTicket {
     fn eq(&self, other: &Self) -> bool {
         self.matches(other)
@@ -55,12 +50,6 @@ impl PartialEq for RelayTicket {
 }
 
 impl Eq for RelayTicket {}
-
-impl Drop for RelayTicket {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
 
 impl std::fmt::Debug for RelayTicket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,7 +59,7 @@ impl std::fmt::Debug for RelayTicket {
 
 impl Serialize for RelayTicket {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
+        s.serialize_bytes(&self.0[..])
     }
 }
 
@@ -84,7 +73,7 @@ impl<'de> Deserialize<'de> for RelayTicket {
             }
             fn visit_byte_buf<E: de::Error>(self, mut v: Vec<u8>) -> Result<RelayTicket, E> {
                 let ticket = <[u8; RELAY_TICKET_LEN]>::try_from(v.as_slice())
-                    .map(RelayTicket)
+                    .map(RelayTicket::new)
                     .map_err(|_| E::invalid_length(v.len(), &self));
                 v.zeroize();
                 ticket
@@ -549,7 +538,11 @@ mod tests {
         assert_eq!(format!("{:?}", ticket(0x41)), "RelayTicket(<redacted>)");
         let mut short = Vec::new();
         ciborium::into_writer(&Value::Bytes(vec![1; 31]), &mut short).unwrap();
-        assert!(ciborium::from_reader::<RelayTicket, _>(short.as_slice()).is_err());
+        let refused = ciborium::from_reader::<RelayTicket, _>(short.as_slice()).unwrap_err();
+        assert!(
+            refused.to_string().contains("a 32-byte relay ticket"),
+            "{refused}"
+        );
     }
 
     #[test]

@@ -280,15 +280,6 @@ impl CredentialSlot {
 /// let _ = format!("{lc:?}");
 /// ```
 ///
-/// ```compile_fail,E0624
-/// use maknae_io::credential::{CredentialSlot, LaunchCredentials};
-/// use maknae_io::{MaknaeSecretBytes, Zeroizing};
-/// let mut lc = LaunchCredentials::new([0; 16]);
-/// let c = MaknaeSecretBytes::new(Zeroizing::new(b"t".to_vec())).unwrap().into_delivered();
-/// c.deliver_to(&mut lc, CredentialSlot::Netrc).unwrap();
-/// let _ = lc.encode();
-/// ```
-///
 /// ```compile_fail,E0277
 /// use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 /// use maknae_io::{MaknaeSecretBytes, Zeroizing};

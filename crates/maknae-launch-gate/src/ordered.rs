@@ -113,14 +113,14 @@ struct Live {
     obligation: WireObligation,
     gate: Arc<Gate>,
     relay: Mutex<Option<UnixStream>>,
-    relay_set: watch::Sender<u64>,
+    relay_set: watch::Sender<()>,
     ended: watch::Sender<Option<Ended>>,
 }
 
 impl Live {
     fn install(&self, relay: UnixStream) {
         *self.relay.lock().unwrap_or_else(PoisonError::into_inner) = Some(relay);
-        self.relay_set.send_modify(|n| *n += 1);
+        self.relay_set.send_replace(());
     }
 
     fn take_relay(&self) -> Option<UnixStream> {
@@ -141,7 +141,7 @@ pub struct OrderServer {
     within: Duration,
     running: Mutex<BTreeMap<InvocationId, Arc<Live>>>,
     tickets: Mutex<BTreeMap<InvocationId, Pending>>,
-    tickets_set: watch::Sender<u64>,
+    tickets_set: watch::Sender<()>,
 }
 
 /// The relay peer's facts, from `SO_PEERCRED` and its SELinux context.
@@ -248,6 +248,14 @@ async fn send_output(relay: &mut UnixStream, frames: &[RunOutput], within: Durat
     let _ = tokio::time::timeout(within, sent).await;
 }
 
+/// An accept that failed for its own connection, not the listener's.
+fn retried(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+    )
+}
+
 fn reply_of(ended: &Ended) -> RunDown {
     match ended.exit {
         WireExit::NotStarted { code } => RunDown::NotStarted {
@@ -278,7 +286,7 @@ impl OrderServer {
             within,
             running: Mutex::default(),
             tickets: Mutex::default(),
-            tickets_set: watch::channel(0).0,
+            tickets_set: watch::channel(()).0,
         })
     }
 
@@ -299,7 +307,7 @@ impl OrderServer {
         let (deliver, rx) = oneshot::channel();
         self.tickets()
             .insert(invocation, Pending { ticket, deliver });
-        self.tickets_set.send_modify(|n| *n += 1);
+        self.tickets_set.send_replace(());
         rx
     }
 
@@ -430,7 +438,7 @@ impl OrderServer {
             ));
         }
         let (ended, _) = watch::channel(None);
-        let (relay_set, _) = watch::channel(0);
+        let (relay_set, _) = watch::channel(());
         let live = Arc::new(Live {
             invocation,
             obligation: order.obligation,
@@ -737,6 +745,7 @@ impl OrderServer {
             {
                 return;
             }
+            drop(live.take_relay());
             let rx = self.expect(invocation, ticket);
             let server = Arc::clone(self);
             let to = Arc::clone(&live);
@@ -795,7 +804,12 @@ impl OrderServer {
                 accepted = listener.accept_raw() => {
                     let (raw, creds) = match accepted {
                         Ok(got) => got,
-                        Err(maknae_vault::RawAcceptError::Accept(e)) => return e,
+                        Err(maknae_vault::RawAcceptError::Accept(e)) => {
+                            if retried(&e) {
+                                continue;
+                            }
+                            return e;
+                        }
                         Err(_) => continue,
                     };
                     let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
@@ -821,8 +835,12 @@ impl OrderServer {
         loop {
             let stream = match listener.accept().await {
                 Ok((stream, _)) => stream,
-                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
-                Err(e) => return e,
+                Err(e) => {
+                    if retried(&e) {
+                        continue;
+                    }
+                    return e;
+                }
             };
             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                 continue;

@@ -392,6 +392,28 @@ mod tests {
     }
 
     #[test]
+    fn the_caps_and_the_hold_are_the_rulings_and_a_record_is_sized_once() {
+        assert_eq!(
+            (HELD_PER_UID, HELD_PER_AUDIENCE, HOLD_PAST_DEADLINE_MS),
+            (8, 64, 300_000)
+        );
+        let record = Record {
+            uid: 7,
+            at: 1,
+            deadline: 2,
+            exit: WireExit::Code(0),
+            obligation: obligation(1),
+            stdout: Bytes::new(Zeroizing::new(vec![0x41; 4096])),
+            stderr: Bytes::new(Zeroizing::new(b"sentinel-874".to_vec())),
+            cut: false,
+        };
+        let bytes = encoded(&record).unwrap();
+        assert_eq!(bytes.capacity(), bytes.len());
+        let back: Record = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!((back.uid, &back.stderr.0[..]), (7, &b"sentinel-874"[..]));
+    }
+
+    #[test]
     fn the_held_store_evicts_the_oldest_at_its_cap() {
         let r = rig();
         let s = r.open();

@@ -35,6 +35,7 @@ struct Script {
     release: Mutex<Option<oneshot::Receiver<()>>>,
     started: AtomicUsize,
     killed: AtomicBool,
+    stdin: Mutex<Option<Vec<u8>>>,
 }
 
 struct Run {
@@ -77,6 +78,7 @@ impl Launch for ScriptLaunch {
         request: OrderedRequest<'a>,
     ) -> BoxFuture<'a, Result<Box<dyn Started>, LaunchFailure>> {
         assert!(request.credentials.credentials().carries_pull_identity());
+        *self.0.stdin.lock().unwrap() = request.inputs.stdin.as_ref().map(|b| b.to_vec());
         self.0.started.fetch_add(1, Ordering::SeqCst);
         let release = self.0.release.lock().unwrap().take();
         Box::pin(async move {
@@ -127,6 +129,7 @@ struct Options {
     script: Script,
     refuse: Option<LaunchRefusalCode>,
     relay_uid: Option<u32>,
+    within: Duration,
 }
 
 impl Default for Options {
@@ -140,6 +143,7 @@ impl Default for Options {
             },
             refuse: None,
             relay_uid: None,
+            within: WITHIN,
         }
     }
 }
@@ -209,7 +213,7 @@ async fn harness(o: Options) -> H {
         Arc::new(RamLocks::process().clone()),
         Arc::new(move |line: &str| journal.lock().unwrap().push(line.to_owned())),
         peer,
-        WITHIN,
+        o.within,
     );
     let (chain, key) = pki.int.leaf_der(
         &Plane::Runner(Audience::People).uri_san(TD),
@@ -564,6 +568,11 @@ async fn a_subject_the_member_refuses_is_answered_with_its_code_before_any_relay
     );
     let mut relay = h.attach(invocation_of(&ob).unwrap(), ticket(1)).await;
     assert!(closed(&mut relay).await);
+    assert!(
+        h.said().iter().any(|l| l.contains("no such ticket")),
+        "{:?}",
+        h.said()
+    );
 }
 
 #[tokio::test]
@@ -733,6 +742,7 @@ async fn undelivered_output_is_held_and_delivered_output_is_not() {
     assert_eq!(held.exit, WireExit::Code(3));
     assert_eq!(held.obligation, ob);
     assert_eq!(held.uid, me());
+    assert!(!h.said().iter().any(|l| l.contains("could not be held")));
 }
 
 #[tokio::test]
@@ -874,4 +884,122 @@ async fn a_first_frame_that_is_not_an_order_or_reattach_is_refused() {
             RunDown::Refused(LaunchRefusalCode::Frame)
         );
     }
+}
+
+#[tokio::test]
+async fn the_relayed_inputs_reach_the_launch() {
+    let h = harness(Options::default()).await;
+    let mut ob = h.rig.unsigned(30, None);
+    ob.params.insert(
+        "stdin.sha256".into(),
+        WireAttr::Str(crate::gate::sha256_hex(b"sentinel-874-stdin")),
+    );
+    let ob = h.rig.sign(ob);
+    let id = invocation_of(&ob).unwrap();
+    let mut order = h.send_order(&ob, ticket(1), None).await;
+    let mut relay = h.attach(id, ticket(1)).await;
+    write_credentials(&mut relay, &LaunchCredentials::new(id.0))
+        .await
+        .unwrap();
+    let inputs = LaunchInputsWire {
+        stdin: Some(Bytes::new(Zeroizing::new(b"sentinel-874-stdin".to_vec()))),
+        files: Vec::new(),
+    };
+    write_framed(&mut relay, &inputs).await.unwrap();
+    assert_eq!(reply(&mut order).await, RunDown::Accepted);
+    output_of(&mut relay).await;
+    assert_eq!(
+        h.fake.script.stdin.lock().unwrap().as_deref(),
+        Some(&b"sentinel-874-stdin"[..])
+    );
+}
+
+#[tokio::test]
+async fn a_launch_that_ends_while_its_reattach_relay_is_coming_waits_for_it() {
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let release = h.released();
+    let ob = h.rig.signed(31, None);
+    let inv = invocation_of(&ob).unwrap();
+    drop(h.launch(&ob).await);
+    h.until(|h| h.server.running_ids().contains(&inv)).await;
+    let mut k = h.kernel().await;
+    write_framed(
+        &mut k,
+        &RunUp::Reattach {
+            invocation: inv,
+            ticket: ticket(5),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply(&mut k).await, RunDown::Running { obligation: ob });
+    release.send(()).unwrap();
+    h.until(|h| !h.server.running_ids().contains(&inv)).await;
+    let attached = tokio::time::Instant::now();
+    let mut relay = h.attach(inv, ticket(5)).await;
+    let (out, _, _) = output_of(&mut relay).await;
+    assert_eq!(out, b"sentinel-874-out");
+    assert!(
+        attached.elapsed() < Duration::from_secs(2),
+        "the output came {:?} after the relay, not when it attached",
+        attached.elapsed()
+    );
+    assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Code(3)));
+}
+
+#[test]
+fn the_bounds_are_the_rulings_and_an_accept_retries_only_its_own_failure() {
+    assert_eq!(CONNECTIONS, 64);
+    assert_eq!(ORDER_IO_WITHIN, Duration::from_secs(10));
+    assert_eq!(HANDSHAKE_WITHIN, Duration::from_secs(10));
+    for kind in [io::ErrorKind::ConnectionAborted, io::ErrorKind::Interrupted] {
+        assert!(retried(&io::Error::from(kind)), "{kind:?}");
+    }
+    for kind in [
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Other,
+    ] {
+        assert!(!retried(&io::Error::from(kind)), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_comes_after_its_wait_finds_no_ticket() {
+    let h = harness(Options {
+        within: Duration::from_millis(500),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(32, None);
+    let inv = invocation_of(&ob).unwrap();
+    let launched = h.launch(&ob).await;
+    drop(launched);
+    h.until(|h| {
+        h.server.running_ids().is_empty() && h.fake.script.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let mut k = h.kernel().await;
+    write_framed(
+        &mut k,
+        &RunUp::Reattach {
+            invocation: inv,
+            ticket: ticket(6),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reply(&mut k).await, RunDown::Held { .. }));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let mut relay = h.attach(inv, ticket(6)).await;
+    assert!(closed(&mut relay).await);
+    assert!(
+        h.said().iter().any(|l| l.contains("no such ticket")),
+        "{:?}",
+        h.said()
+    );
 }
