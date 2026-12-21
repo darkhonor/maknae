@@ -13,6 +13,16 @@ use maknae_vault::test_pki::TestCa;
 use maknae_vault::{Audience, ControlTrust, Plane, PlaneConnector, SanRule, ServerIdentity};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+pub(super) type Hooks = std::sync::Mutex<
+    std::collections::BTreeMap<
+        &'static str,
+        (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        ),
+    >,
+>;
+
 const TD: &str = "d";
 const WITHIN: Duration = Duration::from_millis(600);
 const PULL: &str = "0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd08740002";
