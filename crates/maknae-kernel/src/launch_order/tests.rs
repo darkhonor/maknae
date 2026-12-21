@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use crate::enrollment::FixedEnrollment;
 use maknae_proto::launch_wire::OutputStream;

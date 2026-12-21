@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use maknae_proto::launch_wire::{OutputStream, OUTPUT_CHUNK_MAX};
 use maknae_proto::Bytes;
