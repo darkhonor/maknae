@@ -709,7 +709,7 @@ const REQUIRED: [&str; 3] = [
     "--security-opt=no-new-privileges",
 ];
 /// Options whose value may follow as the next argument.
-const VALUED: [&str; 10] = [
+const VALUED: [&str; 11] = [
     "--security-opt",
     "--user",
     "-u",
@@ -720,8 +720,26 @@ const VALUED: [&str; 10] = [
     "--net",
     "--ipc",
     "--uts",
+    "--cgroupns",
 ];
-const HOST_NAMESPACES: [&str; 6] = ["--userns", "--pid", "--network", "--net", "--ipc", "--uts"];
+/// The options the render emits with no value; any other must be joined to its value.
+const BARE: [&str; 4] = [
+    "--read-only",
+    "--no-healthcheck",
+    "--no-hosts",
+    "--interactive",
+];
+
+/// A namespace option's allowed value: no network, or the rootless render's kept id.
+fn allowed_namespace(name: &str, value: Option<&str>) -> Option<bool> {
+    let allowed = match name {
+        "--network" | "--net" => value == Some("none"),
+        "--userns" => value == Some("keep-id"),
+        "--pid" | "--ipc" | "--uts" | "--cgroupns" => false,
+        _ => return None,
+    };
+    Some(allowed)
+}
 
 /// The `--security-opt` values a rootful launch may carry: no new privileges, and the tool
 /// type with the person's user, role and level.
@@ -762,7 +780,8 @@ fn options(args: &[OsString]) -> Vec<(String, Option<String>)> {
 
 /// A `podman create` argv a rootful launch may run (#874): read up to the `--` before the
 /// tool's own argv, it runs as one non-root user, read-only, with every capability dropped and
-/// none added, no privilege gained, no host namespace, and only the allowed `--security-opt`s.
+/// none added, no privilege gained, no namespace but its own, only the allowed `--security-opt`s,
+/// and every other option joined to its value.
 pub fn hardened(args: &[OsString]) -> Result<(), String> {
     let opts = options(args);
     let has = |name: &str, value: Option<&str>| {
@@ -778,8 +797,10 @@ pub fn hardened(args: &[OsString]) -> Result<(), String> {
             "--privileged" => value.as_deref() != Some("false"),
             "--read-only" => !matches!(value.as_deref(), None | Some("true")),
             "--cap-add" => true,
-            n if HOST_NAMESPACES.contains(&n) => value.as_deref() == Some("host"),
-            _ => false,
+            n => match allowed_namespace(n, value.as_deref()) {
+                Some(allowed) => !allowed,
+                None => n.starts_with('-') && value.is_none() && !BARE.contains(&n),
+            },
         };
         if refused {
             return Err(format!("{} is rendered", shown(name, value)));
@@ -1708,7 +1729,7 @@ mod tests {
         assert!(launch_label("staff_u:staff_r:staff_t:s0", false, [0; 16]).is_err());
     }
 
-    const REFUSED: [&str; 20] = [
+    const REFUSED: [&str; 34] = [
         "--security-opt=seccomp=unconfined",
         "--security-opt=seccomp=/etc/other.json",
         "--security-opt=label=disable",
@@ -1729,8 +1750,27 @@ mod tests {
         "--uts=host",
         "-u0",
         "-u0:0",
+        "--cgroupns=host",
+        "--cgroupns=private",
+        "--network=ns:/proc/1/ns/net",
+        "--network=container:c0ffee",
+        "--network=bridge",
+        "--net=pasta",
+        "--pid=ns:/proc/1/ns/pid",
+        "--pid=private",
+        "--ipc=container:c0ffee",
+        "--uts=ns:/proc/1/ns/uts",
+        "--userns=ns:/proc/1/ns/user",
+        "--userns=auto",
+        "--label",
+        "--env",
     ];
-    const SPLIT_REFUSED: [[&str; 2]; 11] = [
+    const SPLIT_REFUSED: [[&str; 2]; 16] = [
+        ["--cgroupns", "host"],
+        ["--network", "container:c0ffee"],
+        ["--pid", "ns:/proc/1/ns/pid"],
+        ["--label", "--read-only"],
+        ["--env", "--cap-drop=all"],
         ["--uts", "host"],
         ["--security-opt", "seccomp=unconfined"],
         ["--security-opt", "label=disable"],
@@ -1856,6 +1896,23 @@ mod tests {
         ]
         .map(OsString::from);
         assert_eq!(hardened(&joined), Ok(()));
+        let split_value_read_as_a_flag = [
+            "--user=1000:1000",
+            "--label",
+            "--read-only",
+            "--cap-drop=all",
+            "--security-opt=no-new-privileges",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            hardened(&split_value_read_as_a_flag),
+            Err("--label is rendered".to_owned())
+        );
+        for allowed in [["--network", "none"], ["--userns", "keep-id"]] {
+            let mut user = vec!["--user=1000:1000"];
+            user.extend(allowed);
+            assert_eq!(hardened_but(&user), Ok(()), "{allowed:?}");
+        }
         assert_eq!(
             hardened_but(&["--user=1000:1000", "--hostname=host"]),
             Ok(()),
