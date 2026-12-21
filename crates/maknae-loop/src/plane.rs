@@ -1480,6 +1480,8 @@ mod tests {
             let got = agent_subject(&PlaneSubject::Fixed(plane), &hobi).unwrap_err();
             assert!(got.contains("not agent hobi's"), "{got}");
         }
+        let got = agent_subject(&PlaneSubject::Helper(hobi.clone()), &hobi).unwrap_err();
+        assert!(got.contains("helper's, not agent hobi's"), "{got}");
     }
 
     fn unwrapped(v: &Verb) -> Verb {

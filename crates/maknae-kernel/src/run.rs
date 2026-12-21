@@ -7270,6 +7270,14 @@ where
                         );
                         offload_refusal(&atcap_audit_tx, rec, &atcap_audit_dropped);
                     }
+                    Err(maknae_vault::RawAcceptError::PeerContext(detail)) => {
+                        let rec = make_record(
+                            "connection", &wctx.host, &wctx.socket, maknae_audit_append::NO_PEER_UID,
+                            None, None, None, session_ids.next_session(), 1, "connect", None, "deny",
+                            &format!("peer security context not captured: {detail}"), "unauthorized", &wctx.au3_1,
+                        );
+                        offload_refusal(&atcap_audit_tx, rec, &atcap_audit_dropped);
+                    }
                     Err(maknae_vault::RawAcceptError::Accept(e)) => {
                         eprintln!("maknaed: raw accept failed (continuing): {e}");
                     }

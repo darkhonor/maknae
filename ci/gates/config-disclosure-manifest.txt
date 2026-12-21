@@ -25,7 +25,7 @@ disclose	core.identity.urn_root	deployment shape (§4)
 disclose	vault.addr	WHERE vault is, never a credential
 disclose	vault.approle_mount	mount name, never a credential
 disclose	vault.pki_int_mount	mount name, never a credential
-mask	vault.runner_approle_path	the tool runners' AppRole mount; a mount name, never a credential, and not needed to debug a config
+disclose	vault.runner_approle_path	mount name, never a credential
 disclose	vault.deployment_id	the supported fallback spelling of core.deployment_id
 disclose	vault.user_auth	the user authentication block: a method type and a mount name, never a credential
 disclose	vault.user_auth.type	the user authentication method; only userpass is accepted

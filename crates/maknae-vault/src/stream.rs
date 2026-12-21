@@ -384,6 +384,11 @@ impl PlaneListener {
         std_listener
             .local_addr()
             .map_err(|_| refuse("not a Unix socket".into()))?;
+        if !maknae_io::peer_identity::socket_is_stream(&std_listener)
+            .map_err(|e| refuse(e.to_string()))?
+        {
+            return Err(refuse("not a stream socket".into()));
+        }
         if !maknae_io::peer_identity::socket_listening(&std_listener)
             .map_err(|e| refuse(e.to_string()))?
         {
@@ -489,7 +494,7 @@ pub(crate) async fn accept_raw_with(
     // handshake/SAN failure (the whole point of `AcceptRejection`).
     let peer_creds =
         peercred::capture(&raw).map_err(|e| RawAcceptError::PeerCreds(e.to_string()))?;
-    let context = read_context(&raw).map_err(|e| RawAcceptError::PeerCreds(e.to_string()))?;
+    let context = read_context(&raw).map_err(|e| RawAcceptError::PeerContext(e.to_string()))?;
     Ok((RawPlaneConn(raw, context), peer_creds))
 }
 
@@ -499,6 +504,7 @@ pub(crate) async fn accept_raw_with(
 pub enum RawAcceptError {
     Accept(std::io::Error),
     PeerCreds(String),
+    PeerContext(String),
 }
 
 impl std::fmt::Display for RawAcceptError {
@@ -506,6 +512,7 @@ impl std::fmt::Display for RawAcceptError {
         match self {
             RawAcceptError::Accept(e) => write!(f, "accept: {e}"),
             RawAcceptError::PeerCreds(e) => write!(f, "peer credentials: {e}"),
+            RawAcceptError::PeerContext(e) => write!(f, "peer security context: {e}"),
         }
     }
 }

@@ -2105,25 +2105,30 @@ mod tests {
             ("maknaed-approle-id", "kernel-role\n"),
         ]);
         for audience in [Audience::People, Audience::Agents] {
-            assert!(PlaneClient::for_member_in(
-                &fx.doc(),
-                &fx.0,
-                Member::Runner(audience),
-                kernels.path().to_str(),
-            )
-            .is_err());
+            assert!(matches!(
+                PlaneClient::for_member_in(
+                    &fx.doc(),
+                    &fx.0,
+                    Member::Runner(audience),
+                    kernels.path().to_str(),
+                ),
+                Err(VaultError::Io { .. })
+            ));
         }
         let only_people = credentials(&[
             ("maknae-tool-run-people-approle-id", "r"),
             ("maknae-tool-run-people-secret-id", "s"),
         ]);
-        assert!(PlaneClient::for_member_in(
-            &fx.doc(),
-            &fx.0,
-            Member::Runner(Audience::Agents),
-            only_people.path().to_str(),
-        )
-        .is_err());
+        assert!(matches!(
+            PlaneClient::for_member_in(
+                &fx.doc(),
+                &fx.0,
+                Member::Runner(Audience::Agents),
+                only_people.path().to_str(),
+            ),
+            Err(VaultError::Io { path, .. })
+                if path.ends_with("maknae-tool-run-agents-approle-id")
+        ));
         for env in [None, Some("")] {
             assert!(matches!(
                 PlaneClient::for_member_in(&fx.doc(), &fx.0, Member::Runner(Audience::People), env),
@@ -2192,31 +2197,41 @@ mod tests {
             credential: "other-name".into(),
             ..login.clone()
         };
-        assert!(PlaneClient::for_member_in(
-            &fx.doc(),
-            &fx.0,
-            Member::Egress(renamed),
-            creds.path().to_str(),
-        )
-        .is_err());
-        for bad in [
-            EgressLogin {
-                role_id: " ".into(),
-                ..login.clone()
-            },
-            EgressLogin {
-                approle_mount: "auth/x".into(),
-                ..login
-            },
-        ] {
-            assert!(PlaneClient::for_member_in(
+        assert!(matches!(
+            PlaneClient::for_member_in(
                 &fx.doc(),
                 &fx.0,
-                Member::Egress(bad),
+                Member::Egress(renamed),
                 creds.path().to_str(),
-            )
-            .is_err());
-        }
+            ),
+            Err(VaultError::Io { path, .. }) if path.ends_with("other-name")
+        ));
+        let blank_role = EgressLogin {
+            role_id: " ".into(),
+            ..login.clone()
+        };
+        assert!(matches!(
+            PlaneClient::for_member_in(
+                &fx.doc(),
+                &fx.0,
+                Member::Egress(blank_role),
+                creds.path().to_str(),
+            ),
+            Err(VaultError::ConfigShape { key: "role_id", .. })
+        ));
+        let bad_mount = EgressLogin {
+            approle_mount: "auth/x".into(),
+            ..login
+        };
+        assert!(matches!(
+            PlaneClient::for_member_in(
+                &fx.doc(),
+                &fx.0,
+                Member::Egress(bad_mount),
+                creds.path().to_str(),
+            ),
+            Err(VaultError::InvalidMount(m)) if m.starts_with("egress approle_mount")
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -2261,13 +2276,15 @@ mod tests {
             client.subject,
             PlaneSubject::Helper(crate::agent_enroll::AgentId::parse("hobi").unwrap())
         );
-        assert!(PlaneClient::for_member_in(
-            &fx.doc(),
-            &fx.0,
-            Member::Helper(agent_login(&fx.0, DEAD_VAULT)),
-            None,
-        )
-        .is_err());
+        assert!(matches!(
+            PlaneClient::for_member_in(
+                &fx.doc(),
+                &fx.0,
+                Member::Helper(agent_login(&fx.0, DEAD_VAULT)),
+                None,
+            ),
+            Err(VaultError::CredentialSource(m)) if m.contains("CREDENTIALS_DIRECTORY")
+        ));
     }
 
     #[test]

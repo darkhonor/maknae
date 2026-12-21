@@ -1114,6 +1114,23 @@ fn member_identity(p: &ControlPki) -> Arc<crate::ServerIdentity> {
     crate::ServerIdentity::over_resolver_for_test(resolver_for(chain, key))
 }
 
+fn datagram_socket(dir: &tempfile::TempDir) -> std::os::fd::OwnedFd {
+    use nix::sys::socket::{bind, socket, AddressFamily, SockFlag, SockType, UnixAddr};
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Datagram,
+        SockFlag::empty(),
+        None,
+    )
+    .unwrap();
+    bind(
+        std::os::fd::AsRawFd::as_raw_fd(&fd),
+        &UnixAddr::new(&dir.path().join("dgram.sock")).unwrap(),
+    )
+    .unwrap();
+    fd
+}
+
 fn socket_dir() -> tempfile::TempDir {
     tempfile::tempdir_in("/tmp").unwrap()
 }
@@ -1196,8 +1213,10 @@ async fn an_inherited_control_listener_refuses_a_wrong_leaf_and_a_non_listener()
     let _ = crate::stream::connect_tls(agent, sock).await;
     assert_eq!(server.await.unwrap(), Err(crate::RejectReason::WrongPlane));
 
+    let datagram = datagram_socket(&dir);
     let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
     for not_a_listener in [
+        datagram,
         std::os::fd::OwnedFd::from(a),
         std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
         std::os::fd::OwnedFd::from(std::net::TcpListener::bind("127.0.0.1:0").unwrap()),
@@ -1268,7 +1287,7 @@ async fn peer_context_is_captured_at_accept() {
             .await;
     let _ = failing.await;
     assert!(
-        matches!(refused, Err(crate::RawAcceptError::PeerCreds(m)) if m.contains("no context"))
+        matches!(refused, Err(crate::RawAcceptError::PeerContext(m)) if m.contains("no context"))
     );
 }
 
