@@ -210,6 +210,7 @@ async fn copy(mut client: impl AsyncRead + AsyncWrite + Unpin, upstream: SocketA
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::fixture::{bounded, Reaped};
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -335,6 +336,7 @@ mod tests {
     }
 
     const TCP_RELAY: &str = "MAKNAE_TEST_RELAY_TCP";
+    const CHILD_BOUND: Duration = Duration::from_secs(30);
 
     /// The relay the SIGTERM test starts as a child of its own, so the signal reaches no other
     /// test.
@@ -343,6 +345,7 @@ mod tests {
         let Ok(addrs) = std::env::var(TCP_RELAY) else {
             return;
         };
+        bounded(CHILD_BOUND);
         let (listen, upstream) = addrs.split_once(' ').unwrap();
         let args = RelayArgs {
             listen: Listen::Tcp(listen.parse().unwrap()),
@@ -358,18 +361,20 @@ mod tests {
         let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let listen = v4(free.local_addr().unwrap());
         drop(free);
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "relay::tests::a_tcp_relay_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(TCP_RELAY, format!("{listen} {up}"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = Reaped::new(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relay::tests::a_tcp_relay_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(TCP_RELAY, format!("{listen} {up}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let deadline = tokio::time::Instant::now() + WAIT;
         while TcpStream::connect(listen).await.is_err() {
             assert!(tokio::time::Instant::now() < deadline, "the relay listens");
@@ -383,10 +388,10 @@ mod tests {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if tokio::time::Instant::now() > deadline {
-                let _ = child.kill();
-                panic!("SIGTERM did not end the relay");
-            }
+            assert!(
+                tokio::time::Instant::now() <= deadline,
+                "SIGTERM did not end the relay"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert!(status.success(), "{status:?}");
@@ -663,6 +668,7 @@ mod tests {
         let Ok(upstream) = std::env::var(STDIN_UPSTREAM) else {
             return;
         };
+        bounded(CHILD_BOUND);
         let args = RelayArgs {
             listen: Listen::Stdin,
             upstream: upstream.parse().unwrap(),
@@ -671,21 +677,23 @@ mod tests {
         assert_eq!(run(args, |_| panic!("sentinel-845-no-cgroup")), Ok(()));
     }
 
-    fn stdin_relay(stdin: std::process::Stdio, upstream: SocketAddrV4) -> std::process::Child {
+    fn stdin_relay(stdin: std::process::Stdio, upstream: SocketAddrV4) -> Reaped {
         use std::process::Stdio;
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "relay::tests::a_stdin_relay_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(STDIN_UPSTREAM, upstream.to_string())
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+        Reaped::new(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relay::tests::a_stdin_relay_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(STDIN_UPSTREAM, upstream.to_string())
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
     }
 
     async fn round_trip_on(mut c: impl AsyncRead + AsyncWrite + Unpin, sent: &[u8]) -> Vec<u8> {
@@ -699,10 +707,10 @@ mod tests {
         back
     }
 
-    fn terminate(child: std::process::Child) -> std::process::Output {
+    fn terminate(child: Reaped) -> std::process::Output {
         let pid = rustix::process::Pid::from_child(&child);
         rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
-        child.wait_with_output().unwrap()
+        child.into_inner().wait_with_output().unwrap()
     }
 
     fn ended_cleanly(out: &std::process::Output) {
@@ -764,6 +772,7 @@ mod tests {
             std::process::Stdio::null(),
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9),
         )
+        .into_inner()
         .wait_with_output()
         .unwrap();
         assert!(!out.status.success(), "{out:?}");

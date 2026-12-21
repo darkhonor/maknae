@@ -1644,6 +1644,18 @@ mod linux {
     }
 
     /// The output of `child` once it exits; it is killed, and the test fails, after 5 s.
+    /// A child that is killed and reaped when dropped, so a test that fails first leaves none.
+    struct Reaped(Option<std::process::Child>);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     fn exited(mut child: std::process::Child) -> Output {
         let deadline = Instant::now() + Duration::from_secs(5);
         while child.try_wait().unwrap().is_none() {
@@ -1709,26 +1721,28 @@ mod linux {
         assert_eq!(std::fs::read(&readable).unwrap(), b"sentinel-845");
         let (free, port) = loopback();
         drop(free);
-        let mut forwarder = Command::new(me())
-            .arg("--forward-probe-stage")
-            .arg(&readable)
-            .arg(&written)
-            .args([
-                "--forward-only",
-                &port.to_string(),
-                "/sentinel-845-absent.sock",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut out = forwarder.stdout.take().unwrap();
+        let mut forwarder = Reaped(Some(
+            Command::new(me())
+                .arg("--forward-probe-stage")
+                .arg(&readable)
+                .arg(&written)
+                .args([
+                    "--forward-only",
+                    &port.to_string(),
+                    "/sentinel-845-absent.sock",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let mut out = forwarder.0.as_mut().unwrap().stdout.take().unwrap();
         let mut ready = [0u8; 6];
         out.read_exact(&mut ready).unwrap();
         assert_eq!(&ready, READY);
         drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
         let mut rest = String::new();
-        exited(forwarder);
+        exited(forwarder.0.take().unwrap());
         out.read_to_string(&mut rest).unwrap();
         let denied = format!("errno {}", nix::libc::EACCES);
         assert_eq!(
