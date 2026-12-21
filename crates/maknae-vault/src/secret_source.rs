@@ -116,6 +116,29 @@ pub fn resolve_daemon_secret_source(
     ))
 }
 
+/// The Egress Daemon's login SecretID source: `$CREDENTIALS_DIRECTORY/<credential>` when set,
+/// else the keychain pointer, else a refusal; an exported-empty variable is refused.
+pub(crate) fn resolve_egress_login_source(
+    credentials_dir_env: Option<&str>,
+    credential: &str,
+    keychain_pointer: Option<&Path>,
+) -> Result<DaemonSecretSource, VaultError> {
+    match (credentials_dir_env, keychain_pointer) {
+        (Some(""), _) => Err(VaultError::CredentialSource(
+            "$CREDENTIALS_DIRECTORY is exported but empty — refusing rather than falling through"
+                .to_string(),
+        )),
+        (Some(dir), _) => Ok(DaemonSecretSource::CredentialsDirectory(
+            Path::new(dir).join(credential),
+        )),
+        (None, Some(p)) => Ok(DaemonSecretSource::Keychain(p.to_path_buf())),
+        (None, None) => Err(VaultError::CredentialSource(
+            "no egress SecretID source: $CREDENTIALS_DIRECTORY is unset and no keychain pointer is enrolled"
+                .to_string(),
+        )),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgressSealKeySource {
     CredentialsDirectory(PathBuf),
@@ -374,6 +397,21 @@ fn classify(r: Result<String, VarError>) -> Result<Option<String>, VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_egress_login_source_follows_the_kernels_order() {
+        let pointer = Path::new("/p/egress.keychain");
+        assert_eq!(
+            resolve_egress_login_source(Some("/run/c"), "name", Some(pointer)).unwrap(),
+            DaemonSecretSource::CredentialsDirectory(PathBuf::from("/run/c/name"))
+        );
+        assert_eq!(
+            resolve_egress_login_source(None, "name", Some(pointer)).unwrap(),
+            DaemonSecretSource::Keychain(pointer.to_path_buf())
+        );
+        assert!(resolve_egress_login_source(None, "name", None).is_err());
+        assert!(resolve_egress_login_source(Some(""), "name", Some(pointer)).is_err());
+    }
 
     #[test]
     fn the_sealed_daemon_credential_is_under_private() {

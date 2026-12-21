@@ -4,8 +4,8 @@
 //! else. SAN extraction via `x509-parser` (webpki is verification-only and does not
 //! enumerate SANs — verified).
 use crate::agent_enroll::AgentId;
-use crate::agent_uri_san;
 use crate::peer_auth::SanRule;
+use crate::{agent_uri_san, helper_uri_san};
 use std::time::{Duration, SystemTime};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::*;
@@ -27,13 +27,16 @@ pub enum VerifyError {
 /// return it. Fail-closed on any deviation.
 pub fn verify_uri_san(peer_cert_der: &[u8], rule: &SanRule) -> Result<String, VerifyError> {
     verify_san(peer_cert_der, rule).map(|verified| match verified {
-        VerifiedSan::Plane(san) | VerifiedSan::Agent { san, .. } => san,
+        VerifiedSan::Plane(san)
+        | VerifiedSan::Agent { san, .. }
+        | VerifiedSan::Helper { san, .. } => san,
     })
 }
 
 pub(crate) enum VerifiedSan {
     Plane(String),
     Agent { san: String, agent: AgentId },
+    Helper { san: String, agent: AgentId },
 }
 
 pub(crate) fn verify_san(peer_cert_der: &[u8], rule: &SanRule) -> Result<VerifiedSan, VerifyError> {
@@ -74,6 +77,13 @@ pub(crate) fn verify_san(peer_cert_der: &[u8], rule: &SanRule) -> Result<Verifie
             }
         }
         (SanRule::Agent { .. }, _) => Err(VerifyError::WrongSan { found: all_sans }),
+        (SanRule::Helper { trust_domain }, Some(got)) => {
+            match helper_from_san(trust_domain, &got) {
+                Some(agent) => Ok(VerifiedSan::Helper { san: got, agent }),
+                None => Err(VerifyError::WrongSan { found: all_sans }),
+            }
+        }
+        (SanRule::Helper { .. }, _) => Err(VerifyError::WrongSan { found: all_sans }),
     }
 }
 
@@ -81,6 +91,12 @@ fn agent_from_san(trust_domain: &str, san: &str) -> Option<AgentId> {
     let id = san.strip_prefix(&format!("spiffe://{trust_domain}/plane/agent/"))?;
     let agent = AgentId::parse(id).ok()?;
     (agent_uri_san(trust_domain, &agent) == san).then_some(agent)
+}
+
+fn helper_from_san(trust_domain: &str, san: &str) -> Option<AgentId> {
+    let id = san.strip_prefix(&format!("spiffe://{trust_domain}/plane/helper/"))?;
+    let agent = AgentId::parse(id).ok()?;
+    (helper_uri_san(trust_domain, &agent) == san).then_some(agent)
 }
 
 pub fn leaf_not_after(der: &[u8]) -> Result<SystemTime, VerifyError> {

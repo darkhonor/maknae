@@ -64,13 +64,15 @@ pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
 pub use ca::{load_ca_pin, CaBundle};
 pub use client::{
-    AgentLogin, PlaneClient, PlaneIdentity, RevokeFailure, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
+    runner_role_id_credential, runner_secret_id_credential, AgentLogin, EgressLogin, Member,
+    PlaneClient, PlaneIdentity, RevokeFailure, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
 };
 pub use config::{
     error_chain, load_vault_config, sign_refusal_detail, user_auth_from_value,
     validate_deployment_id, validate_vault_addr, vault_config_from_document, vault_error_text,
     UserAuth, UserAuthConfig, UserAuthMethod, VaultConfig, DEFAULT_APPROLE_MOUNT,
-    DEFAULT_PKI_INT_MOUNT, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
+    DEFAULT_PKI_INT_MOUNT, DEFAULT_RUNNER_APPROLE_MOUNT, DEFAULT_USERPASS_MOUNT,
+    EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
@@ -89,8 +91,8 @@ pub use maknae_io::peercred::PeerCreds;
 pub use maknae_plane::SenderVerdict;
 pub use operator::{operator_token, EntityAlias, EntityFacts, OperatorClient};
 pub use password_line::{PasswordFeed, PasswordLine};
-pub use peer_auth::{ChannelPeer, PeerAuth, SanRule};
-pub use plane::{agent_uri_san, Plane, PlaneSubject};
+pub use peer_auth::{ChannelPeer, PeerAuth, Role, SanRule};
+pub use plane::{agent_uri_san, helper_uri_san, Audience, Plane, PlaneSubject, HELPER_ROLE_PREFIX};
 pub use refusal::crypto_refusal_message;
 pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
 #[cfg(unix)]

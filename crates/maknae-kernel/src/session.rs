@@ -163,9 +163,10 @@ impl SessionChannel {
             (Admission::MaknaeGroupMember, ChannelPeer::Certless | ChannelPeer::Certified(_)) => {
                 Ok(SessionChannel::Client)
             }
-            (Admission::MaknaeGroupMember, ChannelPeer::Agent { .. }) => {
-                Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled))
-            }
+            (
+                Admission::MaknaeGroupMember,
+                ChannelPeer::Agent { .. } | ChannelPeer::Helper { .. },
+            ) => Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled)),
             (
                 Admission::EnrolledAgent,
                 ChannelPeer::Agent {
@@ -181,9 +182,10 @@ impl SessionChannel {
                     leaf_expires,
                 })
                 .ok_or(Ending::LeafExpired),
-            (Admission::EnrolledAgent, ChannelPeer::Certless | ChannelPeer::Certified(_)) => {
-                Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled))
-            }
+            (
+                Admission::EnrolledAgent,
+                ChannelPeer::Certless | ChannelPeer::Certified(_) | ChannelPeer::Helper { .. },
+            ) => Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled)),
         }
     }
 }

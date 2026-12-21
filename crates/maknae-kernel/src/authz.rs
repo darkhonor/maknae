@@ -81,9 +81,10 @@ pub fn admit(
     match class {
         Admission::EnrolledAgent => match peer {
             ChannelPeer::Agent { agent, .. } if view.agent_uid(agent) == Some(uid) => Ok(()),
-            ChannelPeer::Agent { .. } | ChannelPeer::Certless | ChannelPeer::Certified(_) => {
-                Err(DenyCause::NotEnrolled)
-            }
+            ChannelPeer::Agent { .. }
+            | ChannelPeer::Helper { .. }
+            | ChannelPeer::Certless
+            | ChannelPeer::Certified(_) => Err(DenyCause::NotEnrolled),
         },
         Admission::MaknaeGroupMember if view.is_enrolled(uid) => Err(DenyCause::AgentAccount),
         Admission::MaknaeGroupMember => Ok(()),

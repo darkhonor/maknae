@@ -159,13 +159,21 @@ enum TlsStream {
 /// acceptance and starve the loop (anti-DoS, spec §6a/§10). Opaque on purpose: the raw
 /// `tokio::net::UnixStream` never crosses into the kernel crate (which does not link
 /// tokio's `net` feature); the kernel only names this wrapper.
-pub struct RawPlaneConn(tokio::net::UnixStream);
+pub struct RawPlaneConn(tokio::net::UnixStream, Option<String>);
+
+impl RawPlaneConn {
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+}
 
 /// A connected plane channel, authenticated as its channel class requires.
 pub struct AuthenticatedStream {
     inner: TlsStream,
     peer: ChannelPeer,
     peer_creds: PeerCreds,
+    peer_context: Option<String>,
     delegated: maknae_io::DelegatedFds,
     sender_verdict: maknae_plane::SenderVerdict,
     /// Present only on a CLIENT stream: the handle for arming the descriptor the next
@@ -180,6 +188,11 @@ impl AuthenticatedStream {
     /// Kernel-captured peer credentials — the daemon polices `uid`.
     pub fn peer_creds(&self) -> &PeerCreds {
         &self.peer_creds
+    }
+
+    /// The peer's SELinux context, read at accept; `None` where SELinux is absent and on a client stream.
+    pub fn peer_context(&self) -> Option<&str> {
+        self.peer_context.as_deref()
     }
 
     /// Descriptors this peer delegated over `SCM_RIGHTS`, collected BENEATH the TLS
@@ -247,6 +260,17 @@ pub struct ServerIdentity {
     _sink_guard: crate::client::CertSinkGuard,
 }
 
+#[cfg(test)]
+impl ServerIdentity {
+    pub(crate) fn over_resolver_for_test(resolver: Arc<PlaneCertResolver>) -> Arc<Self> {
+        let sink_guard = crate::client::CertSinkGuard::detached(resolver.slot());
+        Arc::new(Self {
+            resolver,
+            _sink_guard: sink_guard,
+        })
+    }
+}
+
 impl ServerIdentity {
     /// Attach this client's live leaf as the server certificate. A `PlaneClient` backs at
     /// most one `ServerIdentity`; a second attach returns `VaultError::SocketBind`.
@@ -288,8 +312,8 @@ pub struct PlaneListener {
     listener: tokio::net::UnixListener,
     anchor: Anchor,
     auth: PeerAuth,
-    /// The bound pathname socket — unlinked on drop (tokio/std `UnixListener` leaves it).
-    path: std::path::PathBuf,
+    /// The bound pathname socket, unlinked on drop; `None` for a socket the init system owns.
+    path: Option<std::path::PathBuf>,
     identity: Arc<ServerIdentity>,
 }
 
@@ -297,7 +321,9 @@ impl Drop for PlaneListener {
     fn drop(&mut self) {
         // Remove the pathname socket so a retired listener leaves no stale endpoint behind
         // (best-effort — bind_listener's stale-socket detection would also reclaim it).
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -344,6 +370,44 @@ impl PlaneListener {
         )
     }
 
+    /// The control plane's listener over a socket the init system created and passed (`LISTEN_FDS`):
+    /// the pathname stays systemd's, so dropping this unlinks nothing. Refuses a descriptor that is
+    /// not a listening Unix stream socket. Must be called from within a Tokio runtime.
+    pub fn control_from_inherited(
+        fd: std::os::fd::OwnedFd,
+        identity: Arc<ServerIdentity>,
+        trust: Arc<ControlTrust>,
+        accept: SanRule,
+    ) -> Result<Self, VaultError> {
+        let refuse = |why: String| VaultError::SocketBind(format!("inherited socket: {why}"));
+        let std_listener = std::os::unix::net::UnixListener::from(fd);
+        std_listener
+            .local_addr()
+            .map_err(|_| refuse("not a Unix socket".into()))?;
+        if !maknae_io::peer_identity::socket_listening(&std_listener)
+            .map_err(|e| refuse(e.to_string()))?
+        {
+            return Err(refuse("not listening".into()));
+        }
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| refuse(e.to_string()))?;
+        let listener =
+            tokio::net::UnixListener::from_std(std_listener).map_err(|e| refuse(e.to_string()))?;
+        let auth = PeerAuth::PlaneLeaf {
+            accept: accept.clone(),
+        };
+        let anchor = Anchor::Control { trust, accept };
+        identity.acceptor(&anchor, &auth)?;
+        Ok(Self {
+            listener,
+            anchor,
+            auth,
+            path: None,
+            identity,
+        })
+    }
+
     fn bind_over(
         path: &Path,
         identity: Arc<ServerIdentity>,
@@ -357,7 +421,7 @@ impl PlaneListener {
             listener,
             anchor,
             auth,
-            path: path.to_path_buf(),
+            path: Some(path.to_path_buf()),
             identity,
         })
     }
@@ -410,12 +474,23 @@ impl PlaneListener {
 pub(crate) async fn accept_raw_on(
     listener: &tokio::net::UnixListener,
 ) -> Result<(RawPlaneConn, PeerCreds), RawAcceptError> {
+    accept_raw_with(listener, |raw| {
+        maknae_io::peer_identity::peer_security_context(raw)
+    })
+    .await
+}
+
+pub(crate) async fn accept_raw_with(
+    listener: &tokio::net::UnixListener,
+    read_context: impl FnOnce(&tokio::net::UnixStream) -> std::io::Result<Option<String>>,
+) -> Result<(RawPlaneConn, PeerCreds), RawAcceptError> {
     let (raw, _addr) = listener.accept().await.map_err(RawAcceptError::Accept)?;
     // Capture peer-creds BEFORE the handshake — so they're available to report even on a
     // handshake/SAN failure (the whole point of `AcceptRejection`).
     let peer_creds =
         peercred::capture(&raw).map_err(|e| RawAcceptError::PeerCreds(e.to_string()))?;
-    Ok((RawPlaneConn(raw), peer_creds))
+    let context = read_context(&raw).map_err(|e| RawAcceptError::PeerCreds(e.to_string()))?;
+    Ok((RawPlaneConn(raw, context), peer_creds))
 }
 
 /// Why a raw accept produced no connection: the syscall itself, or a peer
@@ -458,8 +533,9 @@ pub(crate) async fn finish_handshake_on(
     };
     // Interposed BEFORE the acceptor: rustls reads through this, and tokio's own
     // `read(2)` path would destroy every attached descriptor with no error at all.
+    let RawPlaneConn(raw, peer_context) = raw;
     let collector =
-        maknae_plane::FdCollector::new(raw.0, maknae_io::DELEGATED_FDS_PER_CONNECTION, expected);
+        maknae_plane::FdCollector::new(raw, maknae_io::DELEGATED_FDS_PER_CONNECTION, expected);
     let delegated = collector.delegated();
     let sender_verdict = collector.sender_verdict();
     let failed = |reason| {
@@ -480,6 +556,7 @@ pub(crate) async fn finish_handshake_on(
                 inner: TlsStream::Server(tls),
                 peer,
                 peer_creds,
+                peer_context,
                 delegated,
                 sender_verdict,
                 // Server-side: nothing to arm. The daemon never delegates outward.
@@ -562,6 +639,7 @@ impl PlaneConnector {
             inner: TlsStream::Client(tls),
             peer,
             peer_creds,
+            peer_context: None,
             // Cap 0, not merely empty: delegation is one-directional (subject to
             // daemon), so a CLIENT-side stream can never legitimately receive a
             // descriptor. A queue that cannot hold one says so structurally.

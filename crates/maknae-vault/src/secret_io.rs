@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 /// the read goes through `maknae-io`, which refuses a symlinked final component and
 /// requires a regular file — systemd materializes credentials as regular files, and
 /// symlink-farm layouts (e.g. Kubernetes projected volumes) are out of scope, #134.
-fn read_sealed_trimmed(path: &Path) -> Result<Zeroizing<String>, VaultError> {
+pub(crate) fn read_sealed_trimmed(path: &Path) -> Result<Zeroizing<String>, VaultError> {
     let bytes = crate::read_storage(path)?;
     let text = std::str::from_utf8(&bytes).map_err(|e| VaultError::Io {
         path: path.to_path_buf(),

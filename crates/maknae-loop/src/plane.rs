@@ -330,6 +330,11 @@ fn agent_subject(subject: &PlaneSubject, agent: &AgentId) -> Result<(), String> 
             id.as_str(),
             agent.as_str()
         )),
+        PlaneSubject::Helper(id) => Err(format!(
+            "the plane client is agent {}'s helper's, not agent {}'s",
+            id.as_str(),
+            agent.as_str()
+        )),
         PlaneSubject::Fixed(plane) => Err(format!(
             "the plane client is the {plane:?} plane's, not agent {}'s",
             agent.as_str()
