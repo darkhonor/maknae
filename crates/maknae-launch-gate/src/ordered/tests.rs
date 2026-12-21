@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::credential_frame::write_credentials;
 use crate::suite::{rig, Rig};
