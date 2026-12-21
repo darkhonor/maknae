@@ -1158,9 +1158,6 @@ type Pdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
 struct StallsThePin(Arc<Pdp>, Duration, Arc<std::sync::atomic::AtomicI64>);
 
 const PIN_STALL: Duration = Duration::from_millis(2500);
-/// Held across a decision that stalls past the decide bound, which holds this uid's one
-/// store slot; a test whose later decisions must be decided waits it out.
-static UID_SLOT: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// The connection bound for a test whose decision stalls, generous for a loaded host.
 const STALLED_EXCHANGE: Duration = Duration::from_secs(30);
@@ -1223,18 +1220,22 @@ impl maknae_kernel::CatalogNow for StallsThePin {
 /// A configured call whose decision outlives the decide bound is refused uniformly.
 #[tokio::test]
 async fn a_configured_decision_past_its_bound_is_refused_uniformly() {
-    let _stalled = UID_SLOT.write().await;
     let fx = tools_fixture("ti771-stall", true);
     let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
     let records = Records::new(0);
-    let (client, task, raw) = fx.start_with_authorizer(
+    let own =
+        maknae_kernel::SessionRecord::for_test(fx.peer_uid ^ 0x0077_0000, fx.peer_user.clone())
+            .with_session_id(771);
+    let (client, task, raw) = fx.start_in(
+        Arc::new(own),
         Arc::new(StallsThePin(fx.authorizer(), PIN_STALL, Arc::default())),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
         argv_call("sentinel-771-open", &["build"]),
         None,
         Arc::clone(&records),
         maknae_config::transport_from_section(None).unwrap(),
-        None,
         maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
     );
     let bytes = Fixture::exchange_raw_within(client, task, &raw, STALLED_EXCHANGE).await;
     assert_eq!(bytes, unknown);
@@ -2668,7 +2669,6 @@ fn not_authorized(answer: &Response) -> bool {
 
 #[tokio::test]
 async fn a_granted_tool_run_is_ordered_and_its_output_relayed() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-granted");
     let runner = Runner::start(&ca, script(3));
     let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
@@ -2740,7 +2740,6 @@ fn as_run(verb: Verb) -> Verb {
 
 #[tokio::test]
 async fn the_order_carries_the_identities_and_no_front_end_frame_does() {
-    let _slot = UID_SLOT.read().await;
     let (ca, signer) = ca_signer();
     let fx = bound_fixture("ti874-identities")
         .with_signer(signer)
@@ -2796,7 +2795,6 @@ async fn the_order_carries_the_identities_and_no_front_end_frame_does() {
 
 #[tokio::test]
 async fn front_end_credentials_carrying_an_identity_are_refused() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-carried");
     let runner = Runner::start(&ca, script(0));
     let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
@@ -2828,7 +2826,6 @@ async fn front_end_credentials_carrying_an_identity_are_refused() {
 
 #[tokio::test]
 async fn the_workspace_descriptor_reaches_the_runner() {
-    let _slot = UID_SLOT.read().await;
     let (ca, signer) = ca_signer();
     let fx = rw_fixture("ti874-workspace")
         .with_signer(signer)
@@ -2859,7 +2856,6 @@ async fn the_workspace_descriptor_reaches_the_runner() {
 
 #[tokio::test]
 async fn a_person_tool_run_in_rootless_mode_is_refused() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-rootless");
     let runner = Runner::start(&ca, script(0));
     let fx = fx
@@ -2941,7 +2937,6 @@ async fn running_launch_of(fx: &Fixture, verb: Verb) -> Started {
 
 #[tokio::test]
 async fn with_the_relay_budget_exhausted_decisions_and_rings_are_still_answered() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-budget");
     let (release, held) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
@@ -3009,7 +3004,6 @@ async fn with_the_relay_budget_exhausted_decisions_and_rings_are_still_answered(
 
 #[tokio::test]
 async fn one_uid_cannot_take_the_whole_relay_budget() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-per-uid");
     let (release, held) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
@@ -3045,7 +3039,6 @@ async fn one_uid_cannot_take_the_whole_relay_budget() {
 
 #[tokio::test]
 async fn every_refused_tool_run_answers_the_same_bytes() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-same");
     let runner = Runner::start(&ca, script(0));
     let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
@@ -3148,7 +3141,6 @@ async fn reattach_as(
 
 #[tokio::test]
 async fn after_a_kernel_restart_the_subject_reattaches_to_its_held_output() {
-    let _slot = UID_SLOT.read().await;
     let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach").await;
     let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
     assert_eq!(started(&ran.answer), invocation);
@@ -3174,7 +3166,6 @@ async fn after_a_kernel_restart_the_subject_reattaches_to_its_held_output() {
 
 #[tokio::test]
 async fn another_subject_cannot_reattach() {
-    let _slot = UID_SLOT.read().await;
     let (fx, _ca, runner, invocation) = held_after_restart("ti874-other").await;
     let (uid, user) = (fx.peer_uid + 1, fx.peer_user.clone());
     let other = || maknae_kernel::SessionRecord::for_test(uid, user.clone()).with_session_id(874);
@@ -3214,7 +3205,6 @@ async fn another_subject_cannot_reattach() {
 
 #[tokio::test]
 async fn a_reattach_with_a_forged_obligation_is_refused() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-forged");
     let runner = Runner::start(&ca, script(0));
     let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
@@ -3256,7 +3246,6 @@ async fn a_reattach_with_a_forged_obligation_is_refused() {
 
 #[tokio::test]
 async fn a_closed_front_end_stops_the_ordered_launch() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-closed");
     let (release, held) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
@@ -3297,7 +3286,6 @@ async fn a_closed_front_end_stops_the_ordered_launch() {
 
 #[tokio::test]
 async fn a_refused_or_over_budget_tool_run_locks_no_credential_memory() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-unlocked");
     let (release, held) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
@@ -3382,7 +3370,6 @@ async fn relayed(client: &mut tokio::io::DuplexStream) -> (Vec<RunOutput>, Optio
 
 #[tokio::test]
 async fn a_refused_reattach_leaves_the_running_relay_delivering() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-survives");
     let (release, held) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
@@ -3444,7 +3431,6 @@ async fn a_refused_reattach_leaves_the_running_relay_delivering() {
 
 #[tokio::test]
 async fn a_subject_reattaches_to_its_running_launch_after_a_restart() {
-    let _slot = UID_SLOT.read().await;
     let (fx, ca) = run_fixture("ti874-running");
     let (release, held) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
