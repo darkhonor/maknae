@@ -145,6 +145,7 @@ fn request_caps(
         control: CONTROL_REQUEST_MAX,
         attempt: ATTEMPT_REQUEST_MAX,
         prompt,
+        launch_input: 0,
     }
 }
 
@@ -153,7 +154,7 @@ pub(crate) fn class_wait(
     transport: &maknae_config::TransportConfig,
 ) -> std::time::Duration {
     match class {
-        maknae_proto::FrameClass::Prompt => {
+        maknae_proto::FrameClass::Prompt | maknae_proto::FrameClass::LaunchInput => {
             std::time::Duration::from_millis(
                 maknae_config::EGRESS_DEADLINE_MS_MAX + maknae_config::TRANSPORT_TIMEOUT_MS_MAX,
             ) + PROMPT_REPLY_MARGIN
@@ -191,9 +192,9 @@ fn request_write_bound(
         maknae_proto::FrameClass::Control => {
             std::time::Duration::from_millis(transport.read_timeout_ms)
         }
-        maknae_proto::FrameClass::Attempt | maknae_proto::FrameClass::Prompt => {
-            maknae_config::content_write_bound(transport)
-        }
+        maknae_proto::FrameClass::Attempt
+        | maknae_proto::FrameClass::Prompt
+        | maknae_proto::FrameClass::LaunchInput => maknae_config::content_write_bound(transport),
     }
 }
 
@@ -211,7 +212,9 @@ async fn send_request_frame<S: tokio::io::AsyncWrite + Unpin>(
                     "request write to the daemon stalled for {}ms (daemon not reading?)",
                     bound.as_millis()
                 ),
-                maknae_proto::FrameClass::Attempt | maknae_proto::FrameClass::Prompt => format!(
+                maknae_proto::FrameClass::Attempt
+                | maknae_proto::FrameClass::Prompt
+                | maknae_proto::FrameClass::LaunchInput => format!(
                     "request write to the daemon stalled for {}ms (read_timeout_ms {}ms + group lookup {}ms + admission audit {}ms); daemon not reading?",
                     bound.as_millis(),
                     transport.read_timeout_ms,
@@ -237,7 +240,9 @@ async fn await_reply<S: tokio::io::AsyncRead + Unpin>(
                 "no response from daemon within {}ms; it may be slow admitting the connection or re-checking the session (the session-fact lookups at connect and at the request, or the admission audit)",
                 wait.as_millis()
             ),
-            maknae_proto::FrameClass::Attempt | maknae_proto::FrameClass::Prompt => format!(
+            maknae_proto::FrameClass::Attempt
+            | maknae_proto::FrameClass::Prompt
+            | maknae_proto::FrameClass::LaunchInput => format!(
                 "no response from daemon within {}ms (stalled?)",
                 wait.as_millis()
             ),
@@ -914,6 +919,7 @@ mod tests {
                 control: 1 << 26,
                 attempt: 1 << 26,
                 prompt: 1 << 26,
+                launch_input: 0,
             };
             let (class, request) = maknae_proto::read_frame_zeroizing(&mut daemon, &wide)
                 .await

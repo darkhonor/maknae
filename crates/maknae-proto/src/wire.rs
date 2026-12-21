@@ -902,6 +902,20 @@ pub enum Verb {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
+    /// A configured call the kernel orders and relays (#874), decided as `tool.invoke`. The
+    /// request is followed by one credential frame and one `LaunchInputsWire` frame of class
+    /// [`FrameClass::LaunchInput`]; a permit is answered [`Payload::RunStarted`], then the
+    /// relay's `RunOutput` frames through `End`, then one `RunDown` exit, each a launch-wire frame.
+    ToolRun {
+        call: crate::ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+    },
+    /// Re-asks for a launch the kernel ordered before the connection dropped (#874); a permit
+    /// is answered as [`Verb::ToolRun`]'s is.
+    ToolReattach {
+        invocation: crate::InvocationId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -989,6 +1003,10 @@ pub enum Payload {
     ToolPermittedProxy {
         identity: crate::ProxyIdentityHex,
         pull: crate::ProxyIdentityHex,
+    },
+    /// A `ToolRun` or `ToolReattach` the kernel ordered; the launch's output follows.
+    RunStarted {
+        invocation: crate::InvocationId,
     },
     /// A permitted `web.fetch` or `web.search`; for a search, `url` is the backend request
     /// `maknaed` built.
@@ -1570,7 +1588,9 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::BoardList { .. }
         | Verb::WebFetch { .. }
         | Verb::WebSearch { .. }
-        | Verb::ToolForms { .. } => false,
+        | Verb::ToolForms { .. }
+        | Verb::ToolRun { .. }
+        | Verb::ToolReattach { .. } => false,
     }
 }
 
@@ -1600,7 +1620,8 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskCollect { .. }
         | Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
-        | Verb::BoardList { .. } => FrameClass::Prompt,
+        | Verb::BoardList { .. }
+        | Verb::ToolRun { .. } => FrameClass::Prompt,
         Verb::SessionNew { .. }
         | Verb::WebFetch { .. }
         | Verb::WebSearch { .. }
@@ -1669,7 +1690,8 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
         | Verb::AgentList { .. }
-        | Verb::BoardManage { .. } => FrameClass::Control,
+        | Verb::BoardManage { .. }
+        | Verb::ToolReattach { .. } => FrameClass::Control,
     }
 }
 
@@ -4674,6 +4696,24 @@ mod tests {
                     FrameClass::Attempt,
                 ),
                 (
+                    Verb::ToolRun {
+                        call: crate::ToolCall {
+                            entry: "sentinel-874-run".into(),
+                            program: Some("gh".into()),
+                            shape: crate::tool::ARGV_SHAPE.into(),
+                            slots: std::collections::BTreeMap::new(),
+                        },
+                        conversation: Some("c".repeat(MAX_CONVERSATION_ID_BYTES)),
+                    },
+                    FrameClass::Prompt,
+                ),
+                (
+                    Verb::ToolReattach {
+                        invocation: crate::InvocationId([0xff; 16]),
+                    },
+                    FrameClass::Control,
+                ),
+                (
                     Verb::ToolForms {
                         entry: Some("e".repeat(crate::forms::ENTRY_NAME_MAX)),
                         conversation: Some("c".repeat(crate::MAX_CONVERSATION_ID_BYTES)),
@@ -4757,7 +4797,7 @@ mod tests {
         #[test]
         fn class_of_pins_every_verb() {
             let all = every_verb();
-            assert_eq!(all.len(), 72);
+            assert_eq!(all.len(), 74);
             let configured = Verb::ToolInvoke {
                 call: crate::ToolCall {
                     entry: "sentinel-771-tool".into(),
@@ -4883,7 +4923,12 @@ mod tests {
         #[test]
         fn admits_only_the_verbs_own_class() {
             for (verb, class) in every_verb() {
-                for declared in [FrameClass::Control, FrameClass::Attempt, FrameClass::Prompt] {
+                for declared in [
+                    FrameClass::Control,
+                    FrameClass::Attempt,
+                    FrameClass::Prompt,
+                    FrameClass::LaunchInput,
+                ] {
                     assert_eq!(
                         admits(declared, &verb),
                         declared == class,
@@ -5704,6 +5749,21 @@ mod tests {
         assert!(identity.as_str().ends_with("0001") && pull.as_str().ends_with("9002"));
         assert_ne!(proxied, unproxied);
         assert_ne!(unproxied, Payload::ToolPermitted { pull: None });
+    }
+
+    #[test]
+    fn run_started_names_the_invocation_and_carries_no_obligation() {
+        let response = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunStarted {
+                invocation: crate::InvocationId([0x87; 16]),
+            }),
+            None,
+        );
+        let bytes = encode_response(&response).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), response);
+        assert!(bytes.len() <= crate::frame::CONTROL_RESPONSE_MAX);
+        assert_eq!(response.obligations, None);
     }
 
     #[test]

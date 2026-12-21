@@ -91,6 +91,8 @@ pub enum Dispatch {
     NoBehaviour,
     /// A configured entry's `ToolInvoke`; a kernel entry is unwrapped before dispatch.
     ToolInvokeRequested,
+    /// A `ToolRun` or `ToolReattach` the kernel orders and relays (#874).
+    ToolRunRequested,
     Pong,
     WhoamiRequested,
     /// Requires the dedicated descriptor/preparation and durable intent path.
@@ -211,6 +213,7 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         Verb::WebFetch { .. } | Verb::WebSearch { .. } => Dispatch::WebRequested,
         Verb::ToolCatalog {} => Dispatch::ToolCatalogRequested,
         Verb::ToolForms { .. } => Dispatch::ToolFormsRequested,
+        Verb::ToolRun { .. } | Verb::ToolReattach { .. } => Dispatch::ToolRunRequested,
         Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
         | Verb::BoardManage { .. }
@@ -317,7 +320,9 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
         | Verb::WebSearch { .. }
-        | Verb::ToolForms { .. } => None,
+        | Verb::ToolForms { .. }
+        | Verb::ToolRun { .. }
+        | Verb::ToolReattach { .. } => None,
     }
 }
 
@@ -402,7 +407,9 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
         | Verb::WebSearch { .. }
-        | Verb::ToolForms { .. } => None,
+        | Verb::ToolForms { .. }
+        | Verb::ToolRun { .. }
+        | Verb::ToolReattach { .. } => None,
     }
 }
 
@@ -601,6 +608,7 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::WebFetch { .. } => "web.fetch",
         Verb::WebSearch { .. } => "web.search",
         Verb::ToolForms { .. } => "tool.catalog",
+        Verb::ToolRun { .. } | Verb::ToolReattach { .. } => "tool.invoke",
     }
 }
 

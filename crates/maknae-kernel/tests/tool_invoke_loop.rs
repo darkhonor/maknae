@@ -171,6 +171,7 @@ async fn relay(
         control: 1 << 20,
         attempt: 1 << 20,
         prompt: 1 << 20,
+        launch_input: 0,
     };
     let Ok((class, request)) = maknae_proto::read_frame_zeroizing(&mut near, &caps).await else {
         return;

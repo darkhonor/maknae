@@ -899,6 +899,7 @@ async fn report<S: AsyncRead + AsyncWrite + Unpin>(
                 control: 0,
                 attempt: proto::ATTEMPT_RESPONSE_MAX,
                 prompt: 0,
+                launch_input: 0,
             },
         )
         .await
@@ -1087,6 +1088,7 @@ async fn unlisted<S: AsyncRead + AsyncWrite + Unpin>(
                 control: 0,
                 attempt: proto::ATTEMPT_RESPONSE_MAX,
                 prompt: 0,
+                launch_input: 0,
             },
         )
         .await
@@ -1171,6 +1173,7 @@ pub async fn execute_list<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     control: 0,
                     attempt: proto::ATTEMPT_RESPONSE_MAX,
                     prompt: 0,
+                    launch_input: 0,
                 },
             )
             .await
@@ -2028,6 +2031,7 @@ mod tests {
             control: max,
             attempt: max,
             prompt: max,
+            launch_input: 0,
         };
         let (_, mut body) = proto::read_frame_zeroizing(r, &caps).await?;
         Ok(std::mem::take(&mut *body))

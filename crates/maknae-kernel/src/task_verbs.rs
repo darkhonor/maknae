@@ -214,7 +214,9 @@ pub(crate) fn task_verb(verb: &Verb) -> Option<TaskVerb<'_>> {
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
         | Verb::WebSearch { .. }
-        | Verb::ToolForms { .. } => None,
+        | Verb::ToolForms { .. }
+        | Verb::ToolRun { .. }
+        | Verb::ToolReattach { .. } => None,
     }
 }
 

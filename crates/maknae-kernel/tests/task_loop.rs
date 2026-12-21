@@ -10870,6 +10870,7 @@ mod control_plane {
             control: maknae_proto::control_reply_cap::<AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let mut cursor = raw;
         let (class, body) = maknae_proto::read_frame_zeroizing(&mut cursor, &caps)

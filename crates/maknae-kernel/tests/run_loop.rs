@@ -717,6 +717,7 @@ async fn serve_raw(
         control: 1 << 20,
         attempt: 1 << 20,
         prompt: 1 << 20,
+        launch_input: 0,
     };
     let responded = matches!(
         tokio::time::timeout(

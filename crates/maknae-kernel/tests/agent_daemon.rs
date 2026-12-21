@@ -726,6 +726,7 @@ fn relay_caps() -> maknae_proto::FrameCaps {
         control: 1 << 26,
         attempt: 1 << 26,
         prompt: 1 << 26,
+        launch_input: 0,
     }
 }
 

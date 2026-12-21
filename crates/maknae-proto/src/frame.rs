@@ -8,6 +8,8 @@ pub enum FrameClass {
     Control = 1,
     Attempt = 2,
     Prompt = 3,
+    /// A `ToolRun`'s inputs, after its request and credential frame (#874).
+    LaunchInput = 4,
 }
 
 impl TryFrom<u8> for FrameClass {
@@ -17,6 +19,7 @@ impl TryFrom<u8> for FrameClass {
             1 => Ok(FrameClass::Control),
             2 => Ok(FrameClass::Attempt),
             3 => Ok(FrameClass::Prompt),
+            4 => Ok(FrameClass::LaunchInput),
             other => Err(ProtoFrameError::UnknownClass(other)),
         }
     }
@@ -27,6 +30,7 @@ pub struct FrameCaps {
     pub control: usize,
     pub attempt: usize,
     pub prompt: usize,
+    pub launch_input: usize,
 }
 
 impl FrameCaps {
@@ -35,6 +39,7 @@ impl FrameCaps {
             control: CONTROL_RESPONSE_MAX,
             attempt: ATTEMPT_RESPONSE_MAX,
             prompt,
+            launch_input: 0,
         }
     }
     pub fn cap(&self, class: FrameClass) -> usize {
@@ -42,6 +47,7 @@ impl FrameCaps {
             FrameClass::Control => self.control,
             FrameClass::Attempt => self.attempt,
             FrameClass::Prompt => self.prompt,
+            FrameClass::LaunchInput => self.launch_input,
         }
     }
 }
@@ -198,6 +204,7 @@ mod tests {
             control,
             attempt: 65536,
             prompt: 1 << 20,
+            launch_input: 0,
         }
     }
 
@@ -231,7 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_class_byte_is_refused_before_the_body_is_read() {
-        for bad in [0u8, 4, 255] {
+        for bad in [0u8, 5, 255] {
             let frame = [0, 0, 0, 1, bad, b'x'];
             let mut bytes: &[u8] = &frame;
             assert_eq!(
@@ -330,6 +337,7 @@ mod tests {
             control: 0,
             attempt: 1024,
             prompt: 0,
+            launch_input: 0,
         };
         let err = bounded(read_frame_of_class(
             &mut b,
@@ -356,6 +364,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(class, FrameClass::Prompt);
+    }
+    #[tokio::test]
+    async fn a_launch_input_frame_is_class_four_and_held_to_its_own_cap() {
+        assert_eq!(FrameClass::try_from(4).unwrap(), FrameClass::LaunchInput);
+        assert_eq!(FrameClass::LaunchInput as u8, 4);
+        assert!(matches!(
+            FrameClass::try_from(5),
+            Err(ProtoFrameError::UnknownClass(5))
+        ));
+        assert_eq!(FrameCaps::responses(7).cap(FrameClass::LaunchInput), 0);
+        let inputs = FrameCaps {
+            control: 0,
+            attempt: 0,
+            prompt: 0,
+            launch_input: 3,
+        };
+        let (mut a, mut b) = tokio::io::duplex(64);
+        bounded(write_frame(&mut a, FrameClass::LaunchInput, b"abc"))
+            .await
+            .unwrap();
+        let body = bounded(read_frame_of_class(
+            &mut b,
+            FrameClass::LaunchInput,
+            &inputs,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(&body[..], b"abc");
+        bounded(write_frame(&mut a, FrameClass::LaunchInput, b"abcd"))
+            .await
+            .unwrap();
+        let over = bounded(read_frame_of_class(
+            &mut b,
+            FrameClass::LaunchInput,
+            &inputs,
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(
+            over,
+            ProtoFrameError::Oversize {
+                declared: 4,
+                max: 3
+            }
+        );
     }
     #[tokio::test]
     async fn oversize_fails_before_alloc() {

@@ -40,6 +40,7 @@ async fn read_downs<S: AsyncRead>(
         control: control_reply_cap::<AgentNotice>(),
         attempt: 0,
         prompt: 0,
+        launch_input: 0,
     };
     while let Ok(frame) = read_frame_of_class(&mut reader, FrameClass::Control, &caps).await {
         let Ok(down) = decode_control_down::<AgentNotice>(&frame) else {
@@ -275,6 +276,7 @@ mod tests {
                     control: 1 << 20,
                     attempt: 1 << 20,
                     prompt: 1 << 20,
+                    launch_input: 0,
                 };
                 let Ok((class, body)) =
                     maknae_proto::read_frame_zeroizing(&mut server, &caps).await
@@ -547,6 +549,7 @@ mod tests {
             control: 1 << 20,
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let (class, body) = bounded(maknae_proto::read_frame_zeroizing(k, &caps))
             .await

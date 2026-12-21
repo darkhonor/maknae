@@ -1387,6 +1387,7 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         control: max,
         attempt: max,
         prompt: max,
+        launch_input: 0,
     };
     let (_, mut body) = maknae_proto::read_frame_zeroizing(r, &caps).await?;
     Ok(std::mem::take(&mut *body))

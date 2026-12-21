@@ -1970,7 +1970,8 @@ async fn serve_connection<S, E, P>(
         | Dispatch::TaskRequested
         | Dispatch::BoardRequested
         | Dispatch::WebRequested
-        | Dispatch::ToolInvokeRequested => {
+        | Dispatch::ToolInvokeRequested
+        | Dispatch::ToolRunRequested => {
             let appended = emit_request_outcome(
                 &emit,
                 &host,
@@ -2845,6 +2846,7 @@ async fn serve_connection<S, E, P>(
                 }
                 Dispatch::NoBehaviour
                 | Dispatch::ToolInvokeRequested
+                | Dispatch::ToolRunRequested
                 | Dispatch::ToolCatalogRequested
                 | Dispatch::ToolFormsRequested
                 | Dispatch::BoardRequested
@@ -6527,6 +6529,7 @@ fn request_caps(cfg: &TransportConfig, attempt_caps: crate::mutation::AttemptCap
         control: CONTROL_REQUEST_MAX,
         attempt: attempt_caps.request,
         prompt: maknae_proto::task_request_cap(cfg.prompt_max_bytes),
+        launch_input: 0,
     }
 }
 
@@ -21459,6 +21462,7 @@ mod home_resolution_tests {
             control: 1 << 20,
             attempt: 1 << 20,
             prompt: 1 << 20,
+            launch_input: 0,
         };
         let (_, reply) = tokio::time::timeout(
             Duration::from_secs(10),
@@ -30808,6 +30812,7 @@ mod unencodable_tests {
             control: 1 << 20,
             attempt: 1 << 20,
             prompt: 1 << 20,
+            launch_input: 0,
         };
         let (_, reply) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -31067,6 +31072,7 @@ mod agent_listener_tests {
             control: 1 << 20,
             attempt: 1 << 20,
             prompt: 1 << 20,
+            launch_input: 0,
         };
         let (_, reply) = tokio::time::timeout(
             Duration::from_secs(10),
@@ -31808,6 +31814,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let mut cursor = raw;
         let (class, body) = maknae_proto::read_frame_zeroizing(&mut cursor, &caps)
@@ -32275,6 +32282,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let next = tokio::time::timeout(
             Duration::from_secs(10),
@@ -32953,6 +32961,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let closed = tokio::time::timeout(
             floor + Duration::from_secs(5),
@@ -33005,6 +33014,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let closed = tokio::time::timeout(
             maknae_proto::CONTROL_POLL_EVERY * 3 + Duration::from_secs(10),

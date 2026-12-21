@@ -1080,6 +1080,7 @@ pub(crate) mod fake {
                     control: 1 << 26,
                     attempt: 1 << 26,
                     prompt: 1 << 26,
+                    launch_input: 0,
                 };
                 let mut frames = 0;
                 while let Ok((class, body)) =
