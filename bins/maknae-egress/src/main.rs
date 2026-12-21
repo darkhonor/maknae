@@ -244,6 +244,7 @@ mod tests {
             "ExecStart=",               // its own binary
             "ExecReload=",              // the daemon's SIGHUP policy reload
             "LoadCredentialEncrypted=", // its own sealed seal key
+            "LimitMEMLOCK=",            // the daemon's ToolRun credentials; the deputy locks no RAM
             "ProtectHome=",             // `yes` here, `read-only` for the daemon's read path
             "ReadWritePaths=",          // the daemon's audit sink; the deputy writes nothing
             "RestartForceExitStatus=",  // a SIGHUP before the daemon's reload handler exists
@@ -263,6 +264,7 @@ mod tests {
         const AGENT_DIFFERS: &[&str] = &[
             "ExecStart=",
             "ExecReload=",
+            "LimitMEMLOCK=",
             "LoadCredentialEncrypted=",
             "ReadWritePaths=",
             "RestartForceExitStatus=",
