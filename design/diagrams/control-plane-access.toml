@@ -241,7 +241,7 @@ object = "oblig"
 right = "r"
 control = "the PEP verifies it before launching: verify_launch against the trust bundle, the deadline and issue span, the subject uid (NotMine), inputs, workspace and credentials, and the replay ledger (Replayed). TODAY received from the front end; PROPOSED out of band"
 evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-vault/src/launch_sig.rs"
-test = "bins/maknae-launch/tests/installed_live.rs::a_replayed_obligation_and_one_for_another_uid_are_refused_and_journalled"
+test = "bins/maknae-launch/src/ordered/tests.rs::a_helper_takes_orders_for_its_own_uid_alone · bins/maknae-tool-run/src/admit.rs::a_replayed_obligation_is_refused"
 
 [[cell]]
 subject = "helper_p"
@@ -340,7 +340,7 @@ object = "comp"
 right = "rw"
 control = "uid 0 and SO_PEERSEC maknae_tool_run_t where SELinux is on (people's runner); without SELinux any uid-0 process is admitted, root being out of scope"
 evidence = "crates/maknae-kernel/src/component_socket.rs · bins/maknae-tool-run/src/lib.rs"
-test = "bins/maknae-tool-run/src/serve.rs::the_runner_reports_the_cause_of_a_podman_step_it_ran"
+test = "crates/maknae-kernel/src/component_socket.rs::admission_takes_the_runner_at_uid_0_and_a_helper_at_its_own_uid"
 
 [[cell]]
 subject = "runner"

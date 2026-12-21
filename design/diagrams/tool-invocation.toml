@@ -354,14 +354,14 @@ test = "bins/maknae-launch/tests/serve.rs::a_launch_is_admitted_on_its_workspace
 
 [[step]]
 id = "rootful"
-from = "helper"
-to = "helper"
+from = "kernel"
+to = "kernel"
 kind = "self"
-label = "hand the launch to the root runner on run.sock; it verifies again and runs Podman"
-status = "live"
-evidence = "ADR-0036 amendment 2026-12-14 · bins/maknae-tool-run/src/serve.rs"
-test = "bins/maknae-tool-run/src/serve.rs::a_peer_outside_its_helpers_unit_is_refused_before_any_lookup_or_frame"
-note = "Where rootless Podman cannot run. The runner admits only a process in the caller's helper unit, spends the id once more, and runs the tool as the caller's uid."
+label = "order the launch from the root runner; it verifies it and runs Podman"
+status = "unreachable"
+evidence = "ADR-0036 amendment 2026-12-14 · bins/maknae-tool-run/src/order.rs · crates/maknae-kernel/src/launch_order.rs"
+test = "crates/maknae-kernel/src/launch_order/tests.rs::each_launch_goes_to_the_member_its_mode_and_caller_name"
+note = "Where rootless Podman cannot run. The runner admits only the kernel, spends the id in the subject's gate, and runs the tool as the subject's uid. No front end sends the kernel a ToolRun yet (#874)."
 
 [[step]]
 id = "start"

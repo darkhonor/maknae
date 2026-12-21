@@ -12,10 +12,11 @@ use maknae_proto::launch::SUBJECT_UID;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{LaunchSeq, LauncherId, WireAttr, WireObligation};
 use maknae_vault::{ControlTrust, KernelOnly, PlaneClient, PlaneListener, ServerIdentity};
+use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::time::MissedTickBehavior;
@@ -99,24 +100,48 @@ pub fn serve_from_systemd(
     let (trust_domain, tick) = (member.trust_domain, member.tick);
     runtime.block_on(async move {
         let client = client()?;
-        client.mint().await.map_err(|e| e.to_string())?;
-        let supervisor = client.spawn_supervisor();
-        let identity = ServerIdentity::attach(&client).map_err(|e| e.to_string())?;
-        let order = order_listener(order, identity, control, trust_domain)?;
-        relay.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let relay = UnixListener::from_std(relay).map_err(|e| e.to_string())?;
-        crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
-            .map_err(|e| format!("systemd cannot be told the order socket is served: {e}"))?;
-        let served = tokio::select! {
-            why = serve(server, order, relay, tick) => why,
-            ended = supervisor => match ended {
-                Ok(e) => format!("the member's Vault identity lapsed: {e}"),
-                Err(e) => format!("the member's Vault supervisor ended: {e}"),
-            },
+        let supervising = Mutex::new(None);
+        let served = async {
+            client.mint().await.map_err(|e| e.to_string())?;
+            let supervisor = client.spawn_supervisor();
+            *supervising.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(supervisor.abort_handle());
+            let identity = ServerIdentity::attach(&client).map_err(|e| e.to_string())?;
+            let order = order_listener(order, identity, control, trust_domain)?;
+            relay.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let relay = UnixListener::from_std(relay).map_err(|e| e.to_string())?;
+            crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
+                .map_err(|e| format!("systemd cannot be told the order socket is served: {e}"))?;
+            Ok(tokio::select! {
+                why = serve(server, order, relay, tick) => why,
+                ended = supervisor => match ended {
+                    Ok(e) => format!("the member's Vault identity lapsed: {e}"),
+                    Err(e) => format!("the member's Vault supervisor ended: {e}"),
+                },
+            })
         };
-        let _ = client.shutdown().await;
-        Ok(served)
+        let retired = async {
+            let supervisor = supervising
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(supervisor) = supervisor {
+                supervisor.abort();
+            }
+            let _ = client.shutdown().await;
+        };
+        then_retire(served, retired).await
     })
+}
+
+/// `work`'s result, once `retire` has run whatever `work` returned.
+pub async fn then_retire<T>(
+    work: impl Future<Output = Result<T, String>>,
+    retire: impl Future<Output = ()>,
+) -> Result<T, String> {
+    let done = work.await;
+    retire.await;
+    done
 }
 
 /// The order server every member runs, for `orders`, admitting `kernel` alone.

@@ -157,6 +157,8 @@ pub struct OrderServer {
     tickets: Mutex<BTreeMap<InvocationId, Pending>>,
     tickets_set: watch::Sender<()>,
     serial: std::sync::atomic::AtomicU64,
+    refused_orders: std::sync::atomic::AtomicU64,
+    refused_relays: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     hooks: Hooks,
 }
@@ -293,6 +295,8 @@ impl OrderServer {
             tickets: Mutex::default(),
             tickets_set: watch::channel(()).0,
             serial: std::sync::atomic::AtomicU64::new(0),
+            refused_orders: std::sync::atomic::AtomicU64::new(0),
+            refused_relays: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             hooks: Mutex::default(),
         })
@@ -390,7 +394,11 @@ impl OrderServer {
             .map_err(|_| maknae_vault::RejectReason::PeerCredCapture)
             .and_then(|(creds, context)| self.kernel.admit_local(&creds, context.as_deref()));
         if let Err(why) = admitted {
-            (self.say)(&format!("relay connection refused: {why:?}"));
+            self.refused(
+                &self.refused_relays,
+                "relay connections",
+                &format!(": {why:?}"),
+            );
             return;
         }
         let mut stream = stream;
@@ -411,13 +419,24 @@ impl OrderServer {
         }
     }
 
+    fn refused_order(&self, uid: u32, why: maknae_vault::RejectReason) {
+        let why = format!(" from uid {uid}: {why:?}");
+        self.refused(&self.refused_orders, "order connections", &why);
+    }
+
+    /// Counts a refused connection and journals the count at each power of two.
+    fn refused(&self, count: &std::sync::atomic::AtomicU64, what: &str, why: &str) {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            (self.say)(&format!("{n} {what} refused; the latest{why}"));
+        }
+    }
+
     /// One order connection: refused before its first frame unless its peer is the kernel.
     pub async fn order(self: &Arc<Self>, mut stream: AuthenticatedStream) {
         if let Err(why) = self.kernel.admit(&stream) {
-            (self.say)(&format!(
-                "order connection from uid {} refused: {why:?}",
-                stream.peer_creds().uid
-            ));
+            let uid = stream.peer_creds().uid;
+            self.refused_order(uid, why);
             return;
         }
         let first = tokio::time::timeout(self.within, read_framed::<RunUp, _>(&mut stream)).await;
@@ -990,10 +1009,7 @@ impl OrderServer {
                         let uid = creds.uid;
                         match listener.finish_handshake(raw, creds, HANDSHAKE_WITHIN).await {
                             Ok(stream) => server.order(stream).await,
-                            Err(why) => (server.say)(&format!(
-                                "order connection from uid {uid} refused: {:?}",
-                                why.reason
-                            )),
+                            Err(why) => server.refused_order(uid, why.reason),
                         }
                     });
                 }

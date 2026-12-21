@@ -373,22 +373,22 @@ evidence = "crates/maknae-launch-gate/src/lib.rs · bins/maknae-launch/src/serve
 
 [[iface]]
 n = "I19"
-from = "agentd"
+from = "daemon"
 to = "launch"
 status = "built"
-mechanism = "Linux only. AF_UNIX stream at the agent's helper socket /run/maknae-launch/<uid>/launch.sock, served by the systemd unit maknae-launch@<uid> as the agent's uid in maknae_launch_t; a person's helper runs in maknae_launch_user_t. The same rules as for a person: the peer's uid must be the helper's own, and only a kernel-signed obligation starts a tool."
-identity = "the agent's uid from SO_PEERCRED; the kernel's signature on the obligation"
-evidence = "bins/maknae-agentd/src/plane_impl.rs · crates/maknae-launch-gate/src/lib.rs · bins/maknae-launch/src/serve.rs · packaging/launch/maknae_launch.fc · packaging/launch/maknae_launch.te"
+mechanism = "Linux only, rootless mode. The kernel orders an agent's launch from the agent's helper, the systemd unit maknae-launch@<uid> running as the agent's uid in maknae_launch_t, over the control plane's mutual TLS on the order socket its unit passes it, and attaches the launch's relay on the relay socket beside it. The helper admits only the kernel's leaf at maknaed's uid (and maknaed_t where SELinux enforces), takes an order only for its own uid, and starts nothing the kernel did not sign."
+identity = "the kernel's plane leaf, maknaed's uid and SELinux domain; the kernel's signature on the obligation"
+evidence = "crates/maknae-kernel/src/launch_order.rs · crates/maknae-launch-gate/src/lib.rs · bins/maknae-launch/src/ordered.rs · packaging/launch/maknae_launch.fc · packaging/launch/maknae_launch.te"
 
 [[iface]]
 n = "I20"
-from = "launch"
+from = "daemon"
 to = "toolrun"
 status = "built"
 route = { leave = 0.5, via = 28, arrive = 0.25, label_up = 8 }
-mechanism = "Rootful mode only (`runtime.mode: rootful` in /etc/maknae-launch/launch.yaml, for a host without user namespaces). AF_UNIX stream at /run/maknae-tool/run.sock (root:maknae 0660) from a person's helper, or /run/maknae-tool/agent.sock (root:maknae-agents 0660) from an agent's, both socket-activated. The helper forwards each launch it admitted; the runner refuses a root peer, a peer outside the socket's group and a peer that is not the caller's own helper unit, checks the kernel's signature for the connecting uid, and starts the container as that uid."
-identity = "the peer's uid, group, helper cgroup and SELinux context; the kernel's signature on the obligation"
-evidence = "packaging/launch/maknae-tool-run.socket · packaging/launch/maknae-tool-run-agent.socket · crates/maknae-proto/src/launch.rs · bins/maknae-launch/src/forward.rs · bins/maknae-tool-run/src/admit.rs"
+mechanism = "Rootful mode only (`runtime.mode: rootful` in /etc/maknae-launch/launch.yaml, for a host without user namespaces). The kernel orders each launch over the control plane's mutual TLS on the runner's socket-activated order socket, and attaches the launch's relay on its relay socket. The runner admits only the kernel's leaf at maknaed's uid (and maknaed_t where SELinux enforces), refuses a root, service or out-of-group subject, checks the kernel's signature for the subject uid, and starts the container as that uid."
+identity = "the kernel's plane leaf, maknaed's uid and SELinux domain; the kernel's signature on the obligation"
+evidence = "packaging/launch/maknae-tool-run.socket · packaging/launch/maknae-tool-run-agent.socket · crates/maknae-kernel/src/launch_order.rs · crates/maknae-launch-gate/src/ordered.rs · bins/maknae-tool-run/src/admit.rs"
 
 [[iface]]
 n = "I21"

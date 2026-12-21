@@ -1651,7 +1651,10 @@ mod linux {
         r: &Rig,
         dir: &Path,
         gate: GateInputs,
-    ) -> (maknae_launch::boot::Gated, Option<std::os::unix::net::UnixListener>) {
+    ) -> (
+        maknae_launch::boot::Gated,
+        Option<std::os::unix::net::UnixListener>,
+    ) {
         maknae_launch::boot::boot_as(
             dir,
             dir,
@@ -2124,8 +2127,10 @@ mod ordered_874 {
                 assert!(closed(&mut refused).await, "an agent's leaf was served");
             }
         }
-        open.journalled(&format!("order connection from uid {me} refused: "))
-            .await;
+        open.journalled(&format!(
+            "1 order connections refused; the latest from uid {me}: "
+        ))
+        .await;
         assert_eq!(open.scripted.starts(), 0);
 
         let h = helper(me + 1);
@@ -2137,13 +2142,14 @@ mod ordered_874 {
         assert_eq!(h.scripted.starts(), 0);
         let said = h.said();
         assert!(
-            said.iter()
-                .any(|l| l.starts_with(&format!("order connection from uid {me} refused"))),
+            said.iter().any(|l| l.starts_with(&format!(
+                "1 order connections refused; the latest from uid {me}: "
+            ))),
             "{said:?}"
         );
         assert!(
             said.iter()
-                .any(|l| l.starts_with("relay connection refused")),
+                .any(|l| l.starts_with("1 relay connections refused; the latest: ")),
             "{said:?}"
         );
     }

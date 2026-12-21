@@ -483,9 +483,19 @@ async fn the_runner_admits_only_the_kernel() {
             }
         }
     }
-    let refused = format!("order connection from uid {} refused: ", me());
-    h.until(|h| h.said().iter().filter(|l| l.starts_with(&refused)).count() == 4)
-        .await;
+    let latest = format!("order connections refused; the latest from uid {}: ", me());
+    h.until(|h| {
+        h.said()
+            .iter()
+            .any(|l| l.starts_with(&format!("4 {latest}")))
+    })
+    .await;
+    let counted: Vec<String> = h
+        .said()
+        .iter()
+        .filter_map(|l| count_of(l, &latest))
+        .collect();
+    assert_eq!(counted, ["1", "2", "4"]);
     assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0);
 
     for kernel in [
@@ -503,6 +513,12 @@ async fn the_runner_admits_only_the_kernel() {
         assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0, "{kernel:?}");
         assert!(h.said().iter().any(|l| l.contains("NotTheKernel")));
     }
+}
+
+/// The count a throttled refusal line leads with, when the rest of it starts with `latest`.
+fn count_of(line: &str, latest: &str) -> Option<String> {
+    let (n, rest) = line.split_once(' ')?;
+    rest.starts_with(latest).then(|| n.to_string())
 }
 
 #[tokio::test]
@@ -534,6 +550,19 @@ async fn a_relay_attach_with_a_wrong_ticket_is_refused() {
         RunDown::Refused(LaunchRefusalCode::Frame)
     );
     assert_eq!(h.fake.script.started.load(Ordering::SeqCst), 0);
+    for _ in 0..3 {
+        let mut relay = h.attach(id, ticket(1)).await;
+        assert!(closed(&mut relay).await);
+    }
+    let latest = "relay connections refused; the latest: NotTheKernel";
+    h.until(|h| h.said().iter().any(|l| *l == format!("4 {latest}")))
+        .await;
+    let counted: Vec<String> = h
+        .said()
+        .iter()
+        .filter_map(|l| count_of(l, latest))
+        .collect();
+    assert_eq!(counted, ["1", "2", "4"]);
 }
 
 #[tokio::test]

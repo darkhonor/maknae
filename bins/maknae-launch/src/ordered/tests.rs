@@ -357,3 +357,19 @@ fn the_control_trust_is_the_pin_in_the_ca_dir() {
     std::fs::write(dir.path().join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
     assert!(control_trust(dir.path()).is_ok());
 }
+
+#[tokio::test]
+async fn the_leaf_is_retired_whatever_the_work_returns() {
+    for work in [Err("refused".to_string()), Ok("served".to_string())] {
+        let retired = std::sync::atomic::AtomicBool::new(false);
+        let got = then_retire(async { work.clone() }, async {
+            retired.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(got, work);
+        assert!(
+            retired.load(std::sync::atomic::Ordering::SeqCst),
+            "{work:?}"
+        );
+    }
+}
