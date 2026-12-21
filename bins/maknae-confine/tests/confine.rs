@@ -1643,7 +1643,6 @@ mod linux {
         std::fs::remove_dir_all(&run.dir).unwrap();
     }
 
-    /// The output of `child` once it exits; it is killed, and the test fails, after 5 s.
     /// A child that is killed and reaped when dropped, so a test that fails first leaves none.
     struct Reaped(Option<std::process::Child>);
 
@@ -1656,6 +1655,7 @@ mod linux {
         }
     }
 
+    /// The output of `child` once it exits; it is killed, and the test fails, after 5 s.
     fn exited(mut child: std::process::Child) -> Output {
         let deadline = Instant::now() + Duration::from_secs(5);
         while child.try_wait().unwrap().is_none() {
