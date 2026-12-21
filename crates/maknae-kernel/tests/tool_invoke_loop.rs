@@ -3810,7 +3810,7 @@ async fn a_reattach_to_a_running_launch_whose_front_end_left_before_its_start_st
 }
 
 #[tokio::test]
-async fn a_reattach_whose_front_end_left_before_its_start_stops_and_leaves_the_output_held() {
+async fn a_reattach_to_held_output_whose_front_end_left_before_its_start_sends_no_stop() {
     let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-gone").await;
     let records = Records::new(0);
     let (mut client, task, body) = fx.start_in_session(
@@ -3821,16 +3821,52 @@ async fn a_reattach_whose_front_end_left_before_its_start_stops_and_leaves_the_o
     );
     common::write_frame(&mut client, &body).await.unwrap();
     drop(client);
-    tokio::time::timeout(Duration::from_secs(10), task)
+    tokio::time::timeout(Duration::from_secs(1), task)
         .await
-        .expect("the handler finishes")
+        .expect("the handler releases its hold at once")
         .unwrap();
     assert_eq!(
         outcomes(&records),
         owned(&[("authorized: reattach", "authorized"), UNDELIVERED_START[1]])
     );
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(runner.held().contains(&invocation));
-    assert!(runner.seen(|s| s.ups.contains(&Up::Stop(invocation))));
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
+}
+
+#[tokio::test]
+async fn a_reattach_to_held_output_whose_front_end_left_while_relaying_sends_no_stop() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-gone-relaying").await;
+    let (relay_held, held_relay) = tokio::sync::watch::channel(false);
+    runner.script(|s| s.held_relay = Some(held_relay));
+    let (mut client, task, body) = fx.start_in_session(
+        Arc::new(fx.session()),
+        Verb::ToolReattach { invocation },
+        None,
+        Records::new(0),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_frame(&mut client, 1 << 20),
+    )
+    .await
+    .expect("the reattach is answered")
+    .unwrap();
+    assert_eq!(
+        started(&maknae_proto::decode_response(&frame).unwrap()),
+        invocation
+    );
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    relay_held.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the handler releases its hold at once")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(runner.held().contains(&invocation));
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
 }
 
 #[tokio::test]

@@ -62,6 +62,8 @@ pub struct Script {
     pub reattach_answer: Option<RunDown>,
     /// A stopped launch, its output sent, ends only once this reads `true`.
     pub stop_answer: Option<watch::Receiver<bool>>,
+    /// Held output is relayed on a reattach only once this reads `true`.
+    pub held_relay: Option<watch::Receiver<bool>>,
 }
 
 impl Default for Script {
@@ -74,6 +76,7 @@ impl Default for Script {
             release: None,
             reattach_answer: None,
             stop_answer: None,
+            held_relay: None,
         }
     }
 }
@@ -555,6 +558,10 @@ async fn reattach(
         shared.tickets.lock().unwrap().remove(&invocation);
         return;
     };
+    let held_relay = shared.script.lock().unwrap().held_relay.clone();
+    if let Some(mut go) = held_relay {
+        let _ = go.wait_for(|go| *go).await;
+    }
     send_output(&shared, &mut relay, &output, true).await;
     if delivered(&shared, &mut up, invocation).await {
         shared.held.lock().unwrap().remove(&invocation);

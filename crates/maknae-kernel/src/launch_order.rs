@@ -792,7 +792,8 @@ pub(crate) enum Finished {
 
 /// The launch's output to the front end, then its exit; `Stop` on a task stop, the front end
 /// closing or the deadline, and `Delivered` only after the relay's `End` and the exit both
-/// reached the front end. A stopping kernel closes the order connection without `Stop`.
+/// reached the front end. A stopping kernel closes the order connection without `Stop`, and a
+/// launch whose exit is known is never sent one.
 pub(crate) async fn relay_launch<S>(
     stream: &mut S,
     session: &mut OrderSession,
@@ -808,7 +809,8 @@ where
         return Finished::Undelivered;
     };
     let (mut front_r, mut front_w) = tokio::io::split(stream);
-    let mut stopped = false;
+    let ended = known_exit.is_some();
+    let mut stopped = ended;
     let mut front_gone = false;
     let relayed = {
         let relaying = relay_output(relay, &mut front_w);
@@ -838,7 +840,9 @@ where
     match relayed {
         Relayed::Ended { .. } => {}
         Relayed::FrontGone => {
-            stop_answered(session, stopped, &mut watch.kernel, None).await;
+            if !ended {
+                stop_answered(session, stopped, &mut watch.kernel, None).await;
+            }
             return Finished::Undelivered;
         }
         Relayed::RunnerGone => return Finished::Undelivered,
@@ -1127,7 +1131,10 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         .deliver(stream, &rec, started, role, None, ACTION)
         .await
     {
-        return stop_answered(&mut session, false, &mut kernel, Some(hold)).await;
+        if known_exit.is_none() {
+            stop_answered(&mut session, false, &mut kernel, Some(hold)).await;
+        }
+        return;
     }
     let watch = Watch {
         task: reattaching
