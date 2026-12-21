@@ -563,10 +563,10 @@ pub(crate) async fn enroll_member<O: MintingOps>(
     Ok(retiring.len())
 }
 
-/// Removes a runner's role id and credential, restarts its unit so it drops them, destroys every
-/// SecretID its state records, then removes the state. A destroy that fails stays recorded under
-/// `retiring` and the state file is kept, unless Vault no longer has the role or mount: those
-/// SecretIDs are gone with it.
+/// Destroys every SecretID the runner's state records, removes its role id and credential, then
+/// restarts its unit so it drops them; the state file goes last, so a failure at any step is
+/// retried whole by the next enroll. A destroy that fails stays recorded under `retiring`, unless
+/// Vault no longer has the role or mount: those SecretIDs are gone with it.
 pub(crate) async fn withdraw_runner<O: MintingOps>(
     ops: &O,
     files: &MintingFiles<'_>,
@@ -576,10 +576,8 @@ pub(crate) async fn withdraw_runner<O: MintingOps>(
     let member = Member::Runner(audience);
     let _slot = files.lock_slot()?;
     let prior = files.read_state(member)?;
-    if files.remove_login(member)? {
-        try_restart(run, member.unit())?;
-    }
     if prior.approle_mount.is_empty() {
+        files.remove_login(member)?;
         files.remove_state(member)?;
         return Ok(0);
     }
@@ -605,13 +603,15 @@ pub(crate) async fn withdraw_runner<O: MintingOps>(
         mount: &mount,
     };
     let (_, failures) = secret_slot::retire(&slot, retiring).await?;
-    if !failures.is_empty() && ops.role_exists(&mount).await? {
+    if !failures.is_empty() && ops.role_exists(&mount).await.unwrap_or(true) {
         return Err(EnrollError::MemberRetireFailed {
             member: member.label(),
             accessors: failures,
             state: files.state_path(member),
         });
     }
+    files.remove_login(member)?;
+    try_restart(run, member.unit())?;
     files.remove_state(member)?;
     Ok(all.len())
 }
@@ -772,6 +772,7 @@ mod tests {
         fail: HashSet<String>,
         minted: Cell<u32>,
         role_gone: bool,
+        role_check_fails: bool,
         unit_missing: bool,
     }
 
@@ -821,6 +822,9 @@ mod tests {
 
         async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
             self.push(format!("role_exists {mount}"))?;
+            if self.role_check_fails {
+                return Err(EnrollError::State("vault unreachable".into()));
+            }
             Ok(!self.role_gone)
         }
 
@@ -1406,7 +1410,7 @@ mod tests {
             "{e:?}"
         );
         assert_eq!(h.read_state(AGENTS).retiring, strings(&["acc-new"]));
-        assert!(!h.files.custody_path(AGENTS).exists());
+        assert!(h.files.custody_path(AGENTS).exists());
         assert_eq!(
             withdraw_runner(
                 &&Fake::default(),
@@ -1468,10 +1472,16 @@ mod tests {
         withdraw_runner(&&fake, &h.files, &fake, Audience::People)
             .await
             .unwrap();
-        assert_eq!(
-            fake.log()[before],
-            "/usr/bin/systemctl try-restart maknae-tool-run.service"
-        );
+        let log = fake.log();
+        let destroy = log[before..]
+            .iter()
+            .position(|l| l.starts_with("destroy"))
+            .unwrap();
+        let restart = log[before..]
+            .iter()
+            .position(|l| l == "/usr/bin/systemctl try-restart maknae-tool-run.service")
+            .unwrap();
+        assert!(destroy < restart, "{log:?}");
 
         let h = host("withdraw-no-unit");
         let fake = Fake {
@@ -1491,6 +1501,60 @@ mod tests {
         };
         let e = runner(&h, &fake, PEOPLE).await.unwrap_err();
         assert!(matches!(e, EnrollError::Command { .. }), "{e:?}");
+    }
+
+    const RUNNER_RESTART: &str = "/usr/bin/systemctl try-restart maknae-tool-run.service";
+
+    #[tokio::test]
+    async fn a_restart_failure_during_withdrawal_keeps_the_state_and_the_next_enroll_retries_it() {
+        let h = host("withdraw-restart-fails");
+        let first = Fake::default();
+        runner(&h, &first, PEOPLE).await.unwrap();
+        let failing = Fake {
+            fail: [RUNNER_RESTART.to_string()].into(),
+            ..Fake::default()
+        };
+        let e = withdraw_runner(&&failing, &h.files, &failing, Audience::People)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, EnrollError::Command { .. }), "{e:?}");
+        let log = failing.log();
+        assert!(
+            log.contains(&format!("destroy {RUNNER_MOUNT} acc-new")),
+            "{log:?}"
+        );
+        assert!(h.files.state_path(PEOPLE).exists());
+        assert!(!h.files.custody_path(PEOPLE).exists());
+
+        let retry = Fake::default();
+        withdraw_runner(&&retry, &h.files, &retry, Audience::People)
+            .await
+            .unwrap();
+        assert!(retry.log().contains(&RUNNER_RESTART.to_string()));
+        assert!(!h.files.state_path(PEOPLE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_vault_error_while_checking_the_role_keeps_the_state_and_names_the_member() {
+        let h = host("withdraw-role-check");
+        let first = Fake::default();
+        runner(&h, &first, AGENTS).await.unwrap();
+        let broken = Fake {
+            fail: [format!("destroy {RUNNER_MOUNT} acc-new")].into(),
+            role_check_fails: true,
+            ..Fake::default()
+        };
+        let e = withdraw_runner(&&broken, &h.files, &broken, Audience::Agents)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::MemberRetireFailed { member, accessors, .. }
+                if member == "the agents tool runner" && accessors == &strings(&["acc-new"])),
+            "{e:?}"
+        );
+        assert!(h.files.state_path(AGENTS).exists());
+        assert!(h.files.custody_path(AGENTS).exists());
+        assert!(!broken.log().iter().any(|l| l.contains("try-restart")));
     }
 
     #[tokio::test]

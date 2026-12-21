@@ -274,12 +274,6 @@ pub(crate) fn start(
     systemctl(r, &["restart", &unit])
 }
 
-/// `try-restart` leaves a stopped unit stopped; its socket starts it on demand.
-pub(crate) fn reload_and_try_restart(r: &dyn Run, unit: &str) -> Result<(), EnrollError> {
-    systemctl(r, &["daemon-reload"])?;
-    systemctl(r, &["try-restart", unit])
-}
-
 pub(crate) const UNENROLLED_ACCOUNT: &str = "maknae-agent-unenrolled";
 
 /// The template's `User=`: an account of that name would let an instance with no
