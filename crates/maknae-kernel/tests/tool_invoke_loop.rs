@@ -3696,11 +3696,61 @@ const UNDELIVERED_START: [(&str, &str); 2] = [
     ("delivery failed: response not written", "undelivered"),
 ];
 
+/// A runner whose launches run until stopped and answer a `Stop` only once `answer` is sent.
+fn answering_stops(ca: &TestCa) -> (Runner, tokio::sync::watch::Sender<bool>) {
+    let (answer, answered) = tokio::sync::watch::channel(false);
+    let (_, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        ca,
+        Script {
+            release: Some(held),
+            stop_answer: Some(answered),
+            ..script(0)
+        },
+    );
+    (runner, answer)
+}
+
+/// The handler ends, and with it the launch's relay hold, only after the runner answers the stop.
+async fn held_until_the_stop_is_answered(
+    fx: &Fixture,
+    budget: &Arc<maknae_kernel::relay::RelayBudget>,
+    runner: &Runner,
+    answer: &tokio::sync::watch::Sender<bool>,
+    invocation: maknae_proto::InvocationId,
+    task: tokio::task::JoinHandle<()>,
+) {
+    runner
+        .until(|s| s.ups.contains(&Up::Stop(invocation)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "the handler waits for the runner's answer"
+    );
+    assert_eq!(
+        budget.take(fx.peer_uid).err(),
+        Some(maknae_kernel::relay::Bound::PerUid),
+        "the stopping launch still holds its relay"
+    );
+    answer.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes once the stop is answered")
+        .unwrap();
+    assert!(
+        budget.take(fx.peer_uid).is_ok(),
+        "the answered stop released the hold"
+    );
+}
+
 #[tokio::test]
-async fn a_launch_whose_front_end_left_before_its_start_is_not_relayed() {
+async fn a_launch_whose_front_end_left_before_its_start_is_stopped() {
     let (fx, ca) = run_fixture("ti874-front-gone");
-    let runner = Runner::start(&ca, script(0));
-    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (runner, answer) = answering_stops(&ca);
+    let launching = launching(&runner, &ca, (4, 1));
+    let budget = Arc::clone(&launching.budget);
+    let fx = fx.with_launching(launching);
     let records = Records::new(0);
     let (mut client, task, body) = fx.start(
         run("sentinel-771-open", &["build"]),
@@ -3709,20 +3759,58 @@ async fn a_launch_whose_front_end_left_before_its_start_is_not_relayed() {
     );
     send_run(&mut client, &body, &front_credentials(), b"").await;
     drop(client);
-    tokio::time::timeout(Duration::from_secs(10), task)
-        .await
-        .expect("the handler finishes")
-        .unwrap();
-    assert_eq!(outcomes(&records), owned(&UNDELIVERED_START));
+    runner.until(|s| !s.orders.is_empty()).await;
     let invocation = runner.seen(|s| s.orders[0].invocation);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(runner
-        .seen(|s| !s.ups.contains(&Up::Delivered(invocation))
-            && !s.ups.contains(&Up::Stop(invocation))));
+    held_until_the_stop_is_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+    assert_eq!(outcomes(&records), owned(&UNDELIVERED_START));
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))));
 }
 
 #[tokio::test]
-async fn a_reattach_whose_front_end_left_before_its_start_leaves_the_output_held() {
+async fn a_launch_whose_front_end_left_while_it_ran_holds_its_relay_until_the_stop_is_answered() {
+    let (fx, ca) = run_fixture("ti874-front-gone-running");
+    let (runner, answer) = answering_stops(&ca);
+    let launching = launching(&runner, &ca, (4, 1));
+    let budget = Arc::clone(&launching.budget);
+    let fx = fx.with_launching(launching);
+    let (client, task, invocation) = running_launch(&fx).await;
+    drop(client);
+    held_until_the_stop_is_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))));
+}
+
+#[tokio::test]
+async fn a_reattach_to_a_running_launch_whose_front_end_left_before_its_start_stops_it() {
+    let (fx, ca) = run_fixture("ti874-reattach-running-gone");
+    let (runner, answer) = answering_stops(&ca);
+    let launching = launching(&runner, &ca, (4, 1));
+    let budget = Arc::clone(&launching.budget);
+    let fx = fx.with_launching(launching);
+    let (client, task, invocation) = running_launch(&fx).await;
+    task.abort();
+    let _ = task.await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in_session(
+        Arc::new(fx.session()),
+        Verb::ToolReattach { invocation },
+        None,
+        Arc::clone(&records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    drop(client);
+    held_until_the_stop_is_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+    assert_eq!(
+        outcomes(&records),
+        owned(&[("authorized: reattach", "authorized"), UNDELIVERED_START[1]])
+    );
+}
+
+#[tokio::test]
+async fn a_reattach_whose_front_end_left_before_its_start_stops_and_leaves_the_output_held() {
     let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-gone").await;
     let records = Records::new(0);
     let (mut client, task, body) = fx.start_in_session(
@@ -3741,9 +3829,8 @@ async fn a_reattach_whose_front_end_left_before_its_start_leaves_the_output_held
         outcomes(&records),
         owned(&[("authorized: reattach", "authorized"), UNDELIVERED_START[1]])
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(runner.held().contains(&invocation));
-    assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
+    assert!(runner.seen(|s| s.ups.contains(&Up::Stop(invocation))));
 }
 
 #[tokio::test]

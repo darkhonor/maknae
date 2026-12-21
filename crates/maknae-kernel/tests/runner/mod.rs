@@ -60,6 +60,8 @@ pub struct Script {
     pub release: Option<watch::Receiver<bool>>,
     /// Every reattach is answered with this frame, whatever the runner holds.
     pub reattach_answer: Option<RunDown>,
+    /// A stopped launch, its output sent, ends only once this reads `true`.
+    pub stop_answer: Option<watch::Receiver<bool>>,
 }
 
 impl Default for Script {
@@ -71,6 +73,7 @@ impl Default for Script {
             exit: WireExit::Code(0),
             release: None,
             reattach_answer: None,
+            stop_answer: None,
         }
     }
 }
@@ -326,7 +329,12 @@ fn ups_of(reader: tokio::io::ReadHalf<AuthenticatedStream>) -> mpsc::Receiver<Ru
     let (ups, up) = mpsc::channel(8);
     tokio::spawn(async move {
         let mut reader = reader;
-        while let Ok(frame) = read_framed::<RunUp, _>(&mut reader).await {
+        loop {
+            let frame = tokio::select! {
+                frame = read_framed::<RunUp, _>(&mut reader) => frame,
+                () = ups.closed() => return,
+            };
+            let Ok(frame) = frame else { return };
             if ups.send(frame).await.is_err() {
                 return;
             }
@@ -488,6 +496,10 @@ async fn fresh(
     }
     send_output(&shared, &mut relay, &output, !skip_end).await;
     drop(relay);
+    let stop_answer = shared.script.lock().unwrap().stop_answer.clone();
+    if let (WireExit::Stopped, Some(mut answer)) = (exit, stop_answer) {
+        let _ = answer.wait_for(|go| *go).await;
+    }
     live.ended.send_replace(Some(exit));
     shared.running.lock().unwrap().remove(&invocation);
     if !attended {

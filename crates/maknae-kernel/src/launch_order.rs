@@ -684,16 +684,17 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     let rec = decided.permit(trail, &launches, stamp, lane);
     let started = Payload::RunStarted { invocation };
     let (role, rule) = (decided.cited.role, decided.cited.rule.clone());
+    let mut kernel = running.kernel;
     if !trail
         .deliver(stream, &rec, started, role, rule.as_ref(), ACTION)
         .await
     {
-        return;
+        return stop_answered(&mut session, false, &mut kernel, hold).await;
     }
     let watch = Watch {
         task: watched,
         deadline: std::time::UNIX_EPOCH + Duration::from_millis(decided.sealed.deadline_ms),
-        kernel: running.kernel,
+        kernel,
     };
     relay_launch(stream, &mut session, None, watch, hold).await;
 }
@@ -763,6 +764,25 @@ async fn past(deadline: std::time::SystemTime) {
     tokio::time::sleep(left).await;
 }
 
+/// `Stop` unless it was sent, then the runner's answer to it: the launch's exit or the order
+/// connection closing. `hold` is released only after that answer.
+async fn stop_answered(
+    session: &mut OrderSession,
+    sent: bool,
+    kernel: &mut watch::Receiver<bool>,
+    hold: Option<RelayHold>,
+) {
+    let _hold = hold;
+    drop(session.relay.take());
+    if !sent && session.up(&RunUp::Stop).await.is_err() {
+        return;
+    }
+    tokio::select! {
+        _ = read_framed::<RunDown, _>(&mut session.order) => {}
+        () = stopping(kernel) => {}
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Finished {
     Delivered,
@@ -818,9 +838,7 @@ where
     match relayed {
         Relayed::Ended { .. } => {}
         Relayed::FrontGone => {
-            if !stopped {
-                let _ = session.up(&RunUp::Stop).await;
-            }
+            stop_answered(session, stopped, &mut watch.kernel, None).await;
             return Finished::Undelivered;
         }
         Relayed::RunnerGone => return Finished::Undelivered,
@@ -1104,18 +1122,19 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         role,
     );
     let started = Payload::RunStarted { invocation };
+    let mut kernel = reattaching.kernel;
     if !trail
         .deliver(stream, &rec, started, role, None, ACTION)
         .await
     {
-        return;
+        return stop_answered(&mut session, false, &mut kernel, Some(hold)).await;
     }
     let watch = Watch {
         task: reattaching
             .cited
             .map(|cited| (Arc::clone(&reattaching.tasks), cited)),
         deadline: deadline_of(&ob),
-        kernel: reattaching.kernel,
+        kernel,
     };
     relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
 }
