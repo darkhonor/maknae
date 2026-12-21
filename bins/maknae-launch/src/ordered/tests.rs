@@ -396,3 +396,63 @@ async fn a_sigterm_or_sigint_ends_the_work_and_the_leaf_is_retired() {
         );
     }
 }
+
+#[test]
+fn a_held_store_entry_that_cannot_be_read_is_removed_and_journalled_to_the_member() {
+    let root = private_dir();
+    let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let into = Arc::clone(&said);
+    let say: Say = Arc::new(move |line: &str| into.lock().unwrap().push(line.to_owned()));
+    held_store(&anchor(root.path()), root.path(), &say).unwrap();
+    let junk = root.path().join(HELD_DIR).join("sentinel-874-junk");
+    std::fs::write(&junk, b"").unwrap();
+    held_store(&anchor(root.path()), root.path(), &say).unwrap();
+    assert_eq!(
+        *said.lock().unwrap(),
+        ["held output \"sentinel-874-junk\" cannot be read; removed"]
+    );
+    assert!(!junk.exists());
+}
+
+#[test]
+fn an_order_socket_that_is_not_a_listening_unix_socket_is_refused() {
+    maknae_crypto::init().unwrap();
+    let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+    let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+    let (chain, key) = int.leaf_der(
+        &Plane::Runner(Audience::People).uri_san(DOMAIN),
+        &PKCS_ML_DSA_87,
+    );
+    let file = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+    let refused = order_listener(
+        file,
+        ServerIdentity::from_leaf_for_test(chain, key),
+        trust,
+        DOMAIN,
+    )
+    .err()
+    .unwrap();
+    assert!(refused.contains("not a Unix socket"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_started_launch_is_killed_through_its_running_tool() {
+    struct Tool(Arc<std::sync::atomic::AtomicUsize>);
+    impl Running for Tool {
+        fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn output(&mut self) -> ToolOutput {
+            ToolOutput::empty()
+        }
+        fn kill(&mut self) -> BoxFuture<'_, ()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+    let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut started = OnRunning(Box::new(Tool(Arc::clone(&kills))));
+    Started::kill(&mut started).await;
+    assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

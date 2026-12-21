@@ -259,4 +259,67 @@ mod tests {
             Ok(vec![maknae_launch::podman::render::TOOL_LABEL.to_owned()])
         );
     }
+
+    #[test]
+    fn a_subject_with_a_label_a_target_and_a_gate_is_admitted_on_its_own_gate() {
+        let r = runner();
+        let (mut o, rec) = ordered(Audience::People, Fake::person(ANN), &r);
+        o.targets = Arc::new(|_: &Caller| {
+            Ok(Arc::new(maknae_launch::target::ScriptedTarget::default()) as Arc<dyn Target>)
+        });
+        let mut ob = r.unsigned(1, ANN);
+        ob.params.insert(SUBJECT_CONTEXT.into(), WireAttr::Int(7));
+        let subject = o.subject(&ob).unwrap();
+        assert_eq!(subject.uid, ANN);
+        assert!(Arc::ptr_eq(&subject.gate, &o.gates.for_uid(ANN).unwrap()));
+        assert_eq!(*rec.contexts.lock().unwrap(), [None]);
+        assert!(rec.said.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_label_or_a_gate_that_cannot_be_had_refuses_the_order_as_runtime() {
+        let r = runner();
+        let (mut o, rec) = ordered(Audience::People, Fake::person(ANN), &r);
+        o.label = Arc::new(|_: Option<&str>| Err("sentinel-874-no-label".into()));
+        let ob = r.unsigned(1, ANN);
+        assert_eq!(o.subject(&ob).err(), Some(LaunchRefusalCode::Runtime));
+        assert!(rec.callers.lock().unwrap().is_empty());
+        let invocation = maknae_launch_gate::invocation_of(&ob).unwrap().to_hex();
+        assert_eq!(
+            *rec.said.lock().unwrap(),
+            [format!(
+                "{} launch {invocation} refused: sentinel-874-no-label",
+                Audience::People.name()
+            )]
+        );
+
+        let mut nameless = r.unsigned(3, ANN);
+        nameless.params.remove(SUBJECT_UID);
+        nameless.params.remove(maknae_proto::launch::INVOCATION_ID);
+        assert_eq!(o.subject(&nameless).err(), Some(LaunchRefusalCode::Frame));
+        assert_eq!(
+            rec.said.lock().unwrap().last().unwrap(),
+            &format!(
+                "{} launch  refused: it names no subject uid",
+                Audience::People.name()
+            )
+        );
+        let r = runner();
+        let (mut o, rec) = ordered(Audience::People, Fake::person(ANN), &r);
+        o.targets = Arc::new(|_: &Caller| {
+            Ok(Arc::new(maknae_launch::target::ScriptedTarget::default()) as Arc<dyn Target>)
+        });
+        let root = r.root.path().canonicalize().unwrap();
+        std::fs::write(root.join(ANN.to_string()), b"").unwrap();
+        assert_eq!(
+            o.subject(&r.unsigned(2, ANN)).err(),
+            Some(LaunchRefusalCode::Runtime)
+        );
+        let said = rec.said.lock().unwrap();
+        assert_eq!(said.len(), 1);
+        assert!(
+            said[0].contains(&format!("uid {ANN}'s gate cannot be opened")),
+            "{said:?}"
+        );
+    }
 }
