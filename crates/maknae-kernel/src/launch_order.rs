@@ -378,6 +378,16 @@ impl Launching {
     }
 }
 
+/// The start-up warning when the memory-lock limit cannot hold the credentials of every launch
+/// the relay budget admits; each launch past it is refused `Unlocked` all the same.
+pub fn memlock_warning(limit: Option<u64>, needed: u64, launches: u32) -> Option<String> {
+    let limit = limit.filter(|limit| *limit < needed)?;
+    Some(format!(
+        "warning: RLIMIT_MEMLOCK is {limit} bytes, below the {needed} bytes that \
+         relay_max_launches = {launches} can pin; launches past it are refused"
+    ))
+}
+
 type Runners = (Option<Arc<dyn LaunchTarget>>, Option<Arc<dyn LaunchTarget>>);
 
 pub(crate) fn runners(

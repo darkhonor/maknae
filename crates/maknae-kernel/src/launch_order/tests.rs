@@ -743,3 +743,14 @@ fn an_agents_reattach_must_cite_a_working_task() {
     );
     assert_eq!(untasked(false, Some(&cited), &store), None);
 }
+
+#[test]
+fn a_memlock_limit_below_the_relay_budgets_pin_is_warned_at_start() {
+    assert_eq!(memlock_warning(None, 1000, 32), None, "unlimited");
+    assert_eq!(memlock_warning(Some(1000), 1000, 32), None);
+    assert_eq!(memlock_warning(Some(2000), 1000, 32), None);
+    let warned = memlock_warning(Some(999), 1000, 32).expect("a warning");
+    assert!(warned.contains("RLIMIT_MEMLOCK is 999 bytes"), "{warned}");
+    assert!(warned.contains("1000 bytes"), "{warned}");
+    assert!(warned.contains("relay_max_launches = 32"), "{warned}");
+}

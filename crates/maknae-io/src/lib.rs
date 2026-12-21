@@ -116,7 +116,8 @@ pub use host_facts::{now_since_epoch, now_unix, presence, SELINUX_ENFORCE};
 #[cfg(target_os = "linux")]
 pub use host_memory::{active_swaps, is_tmpfs};
 pub use host_memory::{
-    classify_swaps, effective_uid, BlockInfo, RamLock, RamLocks, SwapDevice, SwapKind,
+    classify_swaps, effective_uid, memlock_limit, BlockInfo, RamLock, RamLocks, SwapDevice,
+    SwapKind,
 };
 #[cfg(feature = "test-support")]
 pub use host_memory::{LockEvent, Trace};

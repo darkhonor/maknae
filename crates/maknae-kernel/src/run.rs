@@ -13085,6 +13085,13 @@ where
         trust_domain,
         &transport,
     )?;
+    let launches = transport.relay_max_launches;
+    let needed = agents.launching.locks.pinned_bound(launches);
+    if let Some(warning) =
+        crate::launch_order::memlock_warning(maknae_io::memlock_limit(), needed, launches)
+    {
+        eprintln!("maknaed: {warning}");
+    }
     let proxy = serve_proxy_socket(
         &proxy_cfg,
         &authorizer,
