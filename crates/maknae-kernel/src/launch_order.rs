@@ -336,16 +336,15 @@ impl Default for Launching {
 }
 
 impl Launching {
-    /// The kernel's launching at boot: both rootful runners when the boot's launch file is
-    /// rootful, neither otherwise.
+    /// The kernel's launching at boot: both rootful runners whatever the boot's mode, since
+    /// they dial only when a launch is ordered and the live mode decides whether one is.
     pub fn at_boot(
-        mode: RuntimeMode,
         runner: impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String>,
         trust: &Arc<maknae_vault::TrustBundle>,
         trust_domain: &str,
         transport: &maknae_config::TransportConfig,
     ) -> Result<Self, String> {
-        let (people, agents) = runners(mode, runner)?;
+        let (people, agents) = runners(runner)?;
         Ok(Self {
             people,
             agents,
@@ -382,16 +381,12 @@ impl Launching {
 type Runners = (Option<Arc<dyn LaunchTarget>>, Option<Arc<dyn LaunchTarget>>);
 
 pub(crate) fn runners(
-    mode: RuntimeMode,
     target: impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String>,
 ) -> Result<Runners, String> {
-    match mode {
-        RuntimeMode::Rootless => Ok((None, None)),
-        RuntimeMode::Rootful => Ok((
-            Some(target(maknae_vault::Audience::People)?),
-            Some(target(maknae_vault::Audience::Agents)?),
-        )),
-    }
+    Ok((
+        Some(target(maknae_vault::Audience::People)?),
+        Some(target(maknae_vault::Audience::Agents)?),
+    ))
 }
 
 pub(crate) fn verifier(trust: Arc<maknae_vault::TrustBundle>, domain: String) -> LaunchVerify {

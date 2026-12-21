@@ -538,16 +538,13 @@ fn each_launch_error_names_its_cause_and_posture() {
 }
 
 #[test]
-fn only_a_rootful_boot_builds_the_runners_one_per_audience() {
+fn the_boot_builds_one_runner_per_audience() {
     let asked = std::sync::Mutex::new(Vec::new());
     let target = |audience| -> Result<Arc<dyn LaunchTarget>, String> {
         asked.lock().unwrap().push(audience);
         Ok(Arc::new(Never))
     };
-    let (people, agents) = runners(RuntimeMode::Rootless, target).unwrap();
-    assert!(people.is_none() && agents.is_none());
-    assert!(asked.lock().unwrap().is_empty());
-    let (people, agents) = runners(RuntimeMode::Rootful, target).unwrap();
+    let (people, agents) = runners(target).unwrap();
     assert!(people.is_some() && agents.is_some());
     assert_eq!(
         *asked.lock().unwrap(),
@@ -556,9 +553,7 @@ fn only_a_rootful_boot_builds_the_runners_one_per_audience() {
             maknae_vault::Audience::Agents
         ]
     );
-    let refused = runners(RuntimeMode::Rootful, |_| {
-        Err("sentinel-874-no-end".to_owned())
-    });
+    let refused = runners(|_| Err("sentinel-874-no-end".to_owned()));
     assert_eq!(refused.err().as_deref(), Some("sentinel-874-no-end"));
 }
 
@@ -593,15 +588,15 @@ fn the_boot_launching_carries_its_runners_verifier_and_budget() {
         ..maknae_config::TransportConfig::default()
     };
     let never = |_| -> Result<Arc<dyn LaunchTarget>, String> { Ok(Arc::new(Never)) };
-    let booted = Launching::at_boot(
-        RuntimeMode::Rootful,
-        never,
-        &ca.trust(),
-        TRUST_DOMAIN,
-        &transport,
-    )
-    .unwrap();
+    let booted = Launching::at_boot(never, &ca.trust(), TRUST_DOMAIN, &transport).unwrap();
     assert!(booted.people.is_some() && booted.agents.is_some());
+    for agent in [false, true] {
+        assert!(booted.target(agent, RuntimeMode::Rootless).is_none());
+        assert!(
+            booted.target(agent, RuntimeMode::Rootful).is_some(),
+            "a reload into rootful finds the runners a rootless boot built"
+        );
+    }
     assert!(booted.verify.as_ref().is_some_and(|v| v(&ob)));
     let held = booted.budget.take(5).unwrap();
     assert!(
@@ -609,17 +604,7 @@ fn the_boot_launching_carries_its_runners_verifier_and_budget() {
         "relay_max_launches is the transport's"
     );
     drop(held);
-    let rootless = Launching::at_boot(
-        RuntimeMode::Rootless,
-        never,
-        &ca.trust(),
-        TRUST_DOMAIN,
-        &transport,
-    )
-    .unwrap();
-    assert!(rootless.people.is_none() && rootless.agents.is_none());
     let refused = Launching::at_boot(
-        RuntimeMode::Rootful,
         |_| Err("sentinel-874-no-end".to_owned()),
         &ca.trust(),
         TRUST_DOMAIN,

@@ -2880,7 +2880,30 @@ async fn a_person_tool_run_in_rootless_mode_is_refused() {
             "tool.invoke: no runner takes this launch in this runtime mode"
         )
     );
+    assert_eq!(recs[0].outcome.posture, "unauthorized");
     assert!(runner.seen(|s| s.orders.is_empty()));
+    let rootful = fx
+        .with_launching(Launching::default())
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let (ran, recs) = tool_run(
+        &rootful,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        (one_reason(&recs).2, recs[0].outcome.posture.as_str()),
+        (
+            "tool.invoke: no runner takes this launch in this runtime mode",
+            "unavailable"
+        ),
+        "a rootful kernel without its runner is unavailable"
+    );
+    let unknown = maknae_proto::InvocationId([0x76; 16]);
+    let (ran, recs) = reattach_as(&rootful, rootful.session(), unknown).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(recs[0].outcome.posture, "unavailable", "{recs:?}");
 }
 
 type Started = (
