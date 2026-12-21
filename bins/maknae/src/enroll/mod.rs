@@ -2909,15 +2909,26 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     .await
     {
         Ok(summary) => {
+            let resolver = artifact_write::RealOwnerResolver {
+                operator_uid: operator.uid,
+                operator_gid: operator.gid,
+            };
+            let files = egress_minting::MintingFiles::host(&resolver)
+                .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
             place_members(
-                args,
                 locale,
-                &operator,
-                &client,
+                &files,
+                &agent_access::Host,
+                |member| egress_minting::RealMintingOps {
+                    client: &client,
+                    verbose: args.verbose,
+                    member,
+                    #[cfg(target_os = "macos")]
+                    release_team: &release_team,
+                },
                 &minting,
                 &runners,
-                #[cfg(target_os = "macos")]
-                &release_team,
+                &args.runner_approle_mount,
                 summary,
             )
             .await
@@ -2941,11 +2952,18 @@ fn runner_audiences(macos: bool, mode: maknae_config::RuntimeMode) -> Vec<maknae
     }
 }
 
-fn read_runtime_mode() -> Result<maknae_config::RuntimeMode, EnrollError> {
-    let path = Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE);
-    maknae_config::load_launch_file_if_present(&path)
-        .map(|site| site.map_or_else(Default::default, |s| s.mode))
+fn launch_path() -> PathBuf {
+    Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE)
+}
+
+fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMode, EnrollError> {
+    maknae_config::load_launch_file_if_present(path)
+        .map(|site| runtime_mode(site.as_ref()))
         .map_err(|e| EnrollError::State(format!("{}: {e}", path.display())))
+}
+
+fn runtime_mode(site: Option<&maknae_config::LaunchFile>) -> maknae_config::RuntimeMode {
+    site.map_or_else(Default::default, |s| s.mode)
 }
 
 fn check_member_mounts(
@@ -2984,44 +3002,25 @@ fn member_plan(
     }
     let agent_mounts = agent::recorded_agent_mounts()?;
     check_member_mounts(yaml.mount(), args, &agent_mounts)?;
-    let runners = runner_audiences(macos, read_runtime_mode()?);
+    let runners = runner_audiences(macos, read_runtime_mode(&launch_path())?);
     Ok((yaml, runners))
 }
 
 /// Runs once maknaed's enrollment is complete, so a failure here leaves it in place.
 #[allow(clippy::too_many_arguments)]
-async fn place_members(
-    args: &EnrollArgs,
+async fn place_members<O: egress_minting::MintingOps>(
     locale: Locale,
-    operator: &Operator,
-    client: &maknae_vault::OperatorClient,
+    files: &egress_minting::MintingFiles<'_>,
+    run: &dyn agent_access::Run,
+    ops: impl Fn(egress_minting::Member) -> O,
     yaml: &egress_minting::MintingYaml,
     runners: &[maknae_vault::Audience],
-    #[cfg(target_os = "macos")] release_team: &str,
+    runner_mount: &str,
     summary: String,
 ) -> Result<String, EnrollError> {
-    let resolver = artifact_write::RealOwnerResolver {
-        operator_uid: operator.uid,
-        operator_gid: operator.gid,
-    };
-    let fail = |e| EnrollError::MintingFailed(Box::new(e));
-    let files = egress_minting::MintingFiles::host(&resolver).map_err(fail)?;
-    let done = egress_minting::enroll_all(
-        |member| egress_minting::RealMintingOps {
-            client,
-            verbose: args.verbose,
-            member,
-            #[cfg(target_os = "macos")]
-            release_team,
-        },
-        &files,
-        &agent_access::Host,
-        yaml,
-        runners,
-        &args.runner_approle_mount,
-    )
-    .await
-    .map_err(fail)?;
+    let done = egress_minting::enroll_all(ops, files, run, yaml, runners, runner_mount)
+        .await
+        .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
     let lines: Vec<String> = done
         .iter()
         .map(|e| {
@@ -5803,5 +5802,40 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         ])
         .unwrap();
         assert_eq!(run_enroll(cli.args).await, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn the_launch_file_is_the_one_the_launcher_reads() {
+        assert_eq!(launch_path(), Path::new("/etc/maknae-launch/launch.yaml"));
+    }
+
+    #[test]
+    fn the_runtime_mode_comes_from_the_launch_file_and_defaults_to_rootless() {
+        let rootful =
+            maknae_config::parse_launch_file("schema_version: 1\nruntime:\n  mode: rootful\n")
+                .unwrap();
+        assert_eq!(
+            runtime_mode(Some(&rootful)),
+            maknae_config::RuntimeMode::Rootful
+        );
+        assert_eq!(runtime_mode(None), maknae_config::RuntimeMode::Rootless);
+    }
+
+    #[test]
+    fn a_launch_file_that_cannot_be_trusted_names_its_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("maknae-launch-mode-{}", std::process::id()));
+        std::fs::write(&p, "schema_version: 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let e = read_runtime_mode(&p).unwrap_err();
+        let _ = std::fs::remove_file(&p);
+        assert!(
+            matches!(&e, EnrollError::State(m) if m.contains(&*p.display().to_string())),
+            "{e:?}"
+        );
+        assert_eq!(
+            read_runtime_mode(Path::new("/nonexistent-maknae/launch.yaml")).unwrap(),
+            maknae_config::RuntimeMode::Rootless
+        );
     }
 }

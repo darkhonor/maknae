@@ -187,6 +187,19 @@ pub(crate) struct MintingFiles<'a> {
     pub resolver: &'a dyn OwnerResolver,
 }
 
+/// The units directory (none on macOS, which has no systemd) and what holds the Egress Daemon's
+/// SecretID: the sealed credential on Linux, the keychain pointer on macOS.
+fn host_layout(macos: bool) -> (Option<PathBuf>, ContentKind) {
+    if macos {
+        (None, ContentKind::EgressSecretIdPointer)
+    } else {
+        (
+            Some(parent(Member::Egress, ContentKind::Dir)),
+            ContentKind::SealedEgressSecretId,
+        )
+    }
+}
+
 impl MintingFiles<'_> {
     pub(crate) fn host(
         resolver: &artifact_write::RealOwnerResolver,
@@ -195,16 +208,12 @@ impl MintingFiles<'_> {
             (_, Some(gid)) => gid.as_raw(),
             (_, None) => return Err(EnrollError::Owner("no _maknae-egress group".to_string())),
         };
-        let macos = cfg!(target_os = "macos");
+        let (units, egress_custody) = host_layout(cfg!(target_os = "macos"));
         Ok(MintingFiles {
             egress: parent(Member::Egress, ContentKind::MintRoleId),
             private: parent(Member::Egress, ContentKind::SealedEgressSecretId),
-            units: (!macos).then(|| parent(Member::Egress, ContentKind::Dir)),
-            egress_custody: if macos {
-                ContentKind::EgressSecretIdPointer
-            } else {
-                ContentKind::SealedEgressSecretId
-            },
+            units,
+            egress_custody,
             root: FileOwner { uid: 0, gid: 0 },
             egress_group,
             resolver,
@@ -735,11 +744,9 @@ impl MintingOps for RealMintingOps<'_> {
             self.verbose,
         )
         .await?;
-        artifact_write::apply_ownership_and_mode(
-            &Artifact {
-                path: custody.to_path_buf(),
-                ..row(self.member, self.member.sealed_kind())
-            },
+        own_sealed(
+            self.member,
+            custody,
             &artifact_write::RealOwnerResolver {
                 operator_uid: 0,
                 operator_gid: 0,
@@ -762,18 +769,41 @@ impl MintingOps for RealMintingOps<'_> {
             self.release_team,
         )
         .await?;
-        artifact_write::write_file(
-            &Artifact {
-                path: custody.to_path_buf(),
-                ..row(Member::Egress, ContentKind::EgressSecretIdPointer)
-            },
-            maknae_vault::pointer_document(maknae_vault::KeychainPlane::EgressSecretId).as_bytes(),
+        write_pointer(
+            custody,
             &artifact_write::RealOwnerResolver {
                 operator_uid: 0,
                 operator_gid: 0,
             },
         )
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn own_sealed(
+    member: Member,
+    custody: &Path,
+    resolver: &dyn OwnerResolver,
+) -> Result<(), EnrollError> {
+    artifact_write::apply_ownership_and_mode(
+        &Artifact {
+            path: custody.to_path_buf(),
+            ..row(member, member.sealed_kind())
+        },
+        resolver,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn write_pointer(custody: &Path, resolver: &dyn OwnerResolver) -> Result<(), EnrollError> {
+    artifact_write::write_file(
+        &Artifact {
+            path: custody.to_path_buf(),
+            ..row(Member::Egress, ContentKind::EgressSecretIdPointer)
+        },
+        maknae_vault::pointer_document(maknae_vault::KeychainPlane::EgressSecretId).as_bytes(),
+        resolver,
+    )
 }
 
 #[cfg(test)]
@@ -1845,5 +1875,257 @@ mod tests {
             Member::Egress.credential_name(),
             maknae_vault::EGRESS_SECRET_ID_CRED_NAME
         );
+    }
+
+    #[test]
+    fn the_host_layout_has_units_and_a_sealed_credential_on_linux_and_a_pointer_on_macos() {
+        assert_eq!(
+            host_layout(true),
+            (None, ContentKind::EgressSecretIdPointer)
+        );
+        assert_eq!(
+            host_layout(false),
+            (
+                Some(parent(Member::Egress, ContentKind::Dir)),
+                ContentKind::SealedEgressSecretId
+            )
+        );
+    }
+
+    fn wrote(h: &Host, member: Member) {
+        let (dir, _) = h.files.login_dir(member, member.sealed_kind());
+        std::fs::write(dir.join(leaf(&row(member, member.sealed_kind()))), "x").unwrap();
+    }
+
+    #[test]
+    fn removing_a_login_reports_whether_anything_was_there() {
+        let h = host("remove-login");
+        assert!(!h.files.remove_login(PEOPLE).unwrap());
+        wrote(&h, PEOPLE);
+        assert!(h.files.remove_login(PEOPLE).unwrap());
+        assert!(!h.files.custody_path(PEOPLE).exists());
+        let role = h.files.private.join("maknae-tool-run-agents-approle-id");
+        std::fs::write(&role, "x").unwrap();
+        assert!(h.files.remove_login(AGENTS).unwrap());
+        assert!(!role.exists());
+    }
+
+    #[test]
+    fn remove_in_tells_a_missing_name_from_one_it_cannot_remove() {
+        let h = host("remove-in");
+        let (private, mask) = (h.files.private.clone(), 0o027);
+        assert!(!h
+            .files
+            .remove_in(&private, mask, Path::new("absent"))
+            .unwrap());
+        assert!(!h
+            .files
+            .remove_in(&private, mask, Path::new("no-such-dir/x"))
+            .unwrap());
+        let stuck = private.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("inner"), "x").unwrap();
+        let e = h
+            .files
+            .remove_in(&private, mask, Path::new("stuck"))
+            .unwrap_err();
+        assert!(matches!(e, EnrollError::Io { .. }), "{e:?}");
+    }
+
+    fn envelope(data: &str) -> String {
+        format!(
+            r#"{{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":{data},"wrap_info":null,"warnings":null,"auth":null}}"#
+        )
+    }
+
+    struct Stub {
+        vault: maknae_vault::stub_vault::StubVault,
+        ca: PathBuf,
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.ca);
+        }
+    }
+
+    static STUB_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    fn stub(route: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Stub {
+        let vault = maknae_vault::stub_vault::StubVault::start(route);
+        let n = STUB_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ca =
+            std::env::temp_dir().join(format!("maknae-stub-ca-{}-{n}.pem", std::process::id()));
+        std::fs::write(&ca, &vault.ca_pem).unwrap();
+        Stub { vault, ca }
+    }
+
+    fn operator(s: &Stub) -> maknae_vault::OperatorClient {
+        maknae_vault::OperatorClient::new(
+            &s.vault.addr,
+            &s.ca,
+            MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn real<'a>(client: &'a maknae_vault::OperatorClient, member: Member) -> RealMintingOps<'a> {
+        RealMintingOps {
+            client,
+            verbose: false,
+            member,
+            #[cfg(target_os = "macos")]
+            release_team: "TEAM",
+        }
+    }
+
+    #[tokio::test]
+    async fn the_real_adapters_speak_to_vault_for_their_own_role() {
+        let s = stub(|method, path| {
+            if path.ends_with("/role-id") {
+                (200, envelope(r#"{"role_id":"rid-7"}"#))
+            } else if path.contains("secret-id-accessor/destroy") {
+                (204, String::new())
+            } else if path.contains("/secret-id") && method != "POST" {
+                (200, envelope(r#"{"keys":["a1","a2"]}"#))
+            } else {
+                (404, r#"{"errors":[]}"#.into())
+            }
+        });
+        let client = operator(&s);
+        let ops = real(&client, AGENTS);
+        assert_eq!(ops.read_role_id("m1").await.unwrap(), "rid-7");
+        assert_eq!(
+            ops.list_accessors("m1").await.unwrap(),
+            strings(&["a1", "a2"])
+        );
+        ops.destroy("m1", "acc-9").await.unwrap();
+        assert!(ops.role_exists("m1").await.unwrap());
+        let seen = s.vault.seen();
+        let role = AGENTS.role();
+        for want in [
+            format!("/v1/auth/m1/role/{role}/role-id"),
+            format!("/v1/auth/m1/role/{role}/secret-id"),
+            format!("/v1/auth/m1/role/{role}/secret-id-accessor/destroy"),
+        ] {
+            assert!(
+                seen.iter().any(|(_, p)| p.starts_with(&want)),
+                "{want}: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_real_adapters_report_what_vault_refuses_or_does_not_have() {
+        let gone = stub(|_, _| (404, r#"{"errors":[]}"#.into()));
+        let client = operator(&gone);
+        let ops = real(&client, PEOPLE);
+        assert!(!ops.role_exists("m1").await.unwrap());
+
+        let broken = stub(|_, _| (500, r#"{"errors":["boom"]}"#.into()));
+        let client = operator(&broken);
+        let ops = real(&client, PEOPLE);
+        assert!(ops.role_exists("m1").await.is_err());
+        assert!(ops.destroy("m1", "acc").await.is_err());
+        assert!(ops.read_role_id("m1").await.is_err());
+        assert!(ops.list_accessors("m1").await.is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn a_seal_that_systemd_creds_cannot_write_is_an_error() {
+        let s = stub(|_, _| (404, String::new()));
+        let client = operator(&s);
+        let secret = MaknaeSecret::new(Zeroizing::new("sentinel".to_string())).unwrap();
+        let out = real(&client, PEOPLE)
+            .seal(&secret, Path::new("/nonexistent-maknae-dir/x.cred"))
+            .await;
+        assert!(out.is_err(), "{out:?}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_sealed_credential_gets_the_rows_mode_at_the_path_it_was_sealed_to() {
+        let h = host("own-sealed");
+        let custody = h.files.custody_path(PEOPLE);
+        std::fs::write(&custody, "sealed").unwrap();
+        std::fs::set_permissions(&custody, std::fs::Permissions::from_mode(0o644)).unwrap();
+        own_sealed(PEOPLE, &custody, &Mine).unwrap();
+        assert_eq!(
+            std::fs::metadata(&custody).unwrap().mode() & 0o7777,
+            row(PEOPLE, ContentKind::SealedRunnerSecretId).mode
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_runner_cannot_be_sealed_on_macos() {
+        let s = stub(|_, _| (404, String::new()));
+        let client = operator(&s);
+        let secret = MaknaeSecret::new(Zeroizing::new("sentinel".to_string())).unwrap();
+        let e = real(&client, PEOPLE)
+            .seal(&secret, Path::new("/nonexistent-maknae-dir/x"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m == "the tool runners exist only on Linux"),
+            "{e:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_keychain_pointer_is_written_where_the_seal_was_asked_to_put_it() {
+        let h = host("pointer");
+        let custody = h.files.egress.join("pointer-here");
+        write_pointer(&custody, &Mine).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&custody).unwrap(),
+            maknae_vault::pointer_document(maknae_vault::KeychainPlane::EgressSecretId)
+        );
+    }
+
+    #[tokio::test]
+    async fn place_members_reports_each_member_and_the_summary() {
+        let h = host("place-members");
+        let fake = Fake::default();
+        let out = super::super::place_members(
+            super::super::Locale::EnUs,
+            &h.files,
+            &fake,
+            |_| &fake,
+            &MintingYaml::Absent,
+            &[Audience::People],
+            RUNNER_MOUNT,
+            "SUMMARY-LINE".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(out.ends_with("\nSUMMARY-LINE"), "{out}");
+        assert!(out.contains(MOUNT) && out.contains(RUNNER_MOUNT), "{out}");
+        assert!(out.contains(&PEOPLE.label()), "{out}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+    }
+
+    #[tokio::test]
+    async fn place_members_wraps_a_member_failure_so_maknaed_stays_enrolled() {
+        let h = host("place-members-fail");
+        let fake = Fake {
+            fail: ["mint maknae-egress-approle".to_string()].into(),
+            ..Fake::default()
+        };
+        let e = super::super::place_members(
+            super::super::Locale::EnUs,
+            &h.files,
+            &fake,
+            |_| &fake,
+            &MintingYaml::Absent,
+            &[],
+            RUNNER_MOUNT,
+            String::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::MintingFailed(_)), "{e:?}");
     }
 }

@@ -43,6 +43,8 @@ mod secret_source;
 mod socket;
 #[cfg(unix)]
 mod stream;
+#[cfg(feature = "test-support")]
+pub mod stub_vault;
 mod supervisor;
 mod supervisor_run;
 pub mod task_sig;
