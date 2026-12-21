@@ -25,7 +25,7 @@ use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::sign::CertifiedKey;
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use vaultrs::client::{Client, VaultClient, VaultClientSettings, VaultClientSettingsBuilder};
@@ -259,6 +259,8 @@ pub struct PlaneClient {
     secret_source_kind: CredentialSourceKind,
     vault_addr: String,
     vault_ca: PathBuf,
+    /// An AppRole token this client logged in for and has not revoked.
+    token_live: AtomicBool,
 }
 
 fn member_credentials_dir(credentials_dir_env: Option<&str>) -> Result<PathBuf, VaultError> {
@@ -808,6 +810,7 @@ impl PlaneClient {
             secret_source_kind,
             vault_addr: addr.to_string(),
             vault_ca,
+            token_live: AtomicBool::new(false),
         })
     }
 
@@ -863,6 +866,7 @@ impl PlaneClient {
             PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => {
                 let token = auth.authenticate(&client).await?;
                 client.set_token(token.client_token.expose());
+                self.token_live.store(true, Ordering::Release);
                 // Record the actual lease so the supervisor loop (spawn_supervisor) renews on
                 // the real TTL; surface a non-renewable token (a role misconfig) rather than
                 // silently failing later.
@@ -1061,7 +1065,9 @@ impl PlaneClient {
             }
             *guard = None;
         }
-        if !self.auth.token_source().revoked_by_the_client() {
+        if !self.auth.token_source().revoked_by_the_client()
+            || !self.token_live.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         // BOUNDED (#240, review round 4): the kernel aborts the credential
@@ -1085,10 +1091,16 @@ impl PlaneClient {
         &self,
         client: &VaultClient,
     ) -> Option<Result<(), vaultrs::error::ClientError>> {
-        if !self.auth.token_source().revoked_by_the_client() {
+        if !self.auth.token_source().revoked_by_the_client()
+            || !self.token_live.load(Ordering::Acquire)
+        {
             return None;
         }
-        Some(vaultrs::token::revoke_self(client).await)
+        let revoked = vaultrs::token::revoke_self(client).await;
+        if revoked.is_ok() {
+            self.token_live.store(false, Ordering::Release);
+        }
+        Some(revoked)
     }
 }
 
@@ -1889,6 +1901,8 @@ mod tests {
             let held = user.client.lock().await;
             assert!(user.revoke_minted_token(&held).await.is_none());
             let held = approle.client.lock().await;
+            assert!(approle.revoke_minted_token(&held).await.is_none());
+            approle.token_live.store(true, Ordering::Release);
             assert!(matches!(
                 approle.revoke_minted_token(&held).await,
                 Some(Err(_))
@@ -1913,6 +1927,7 @@ mod tests {
             MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
         )
         .unwrap();
+        approle.token_live.store(true, Ordering::Release);
         let rt = current_thread(true);
         rt.block_on(async {
             for (label, client, waits) in [("user", user, false), ("approle", approle, true)] {
@@ -2352,6 +2367,91 @@ mod tests {
                 "{plane:?}"
             );
         }
+    }
+
+    /// An AppRole client against a stub Vault whose login answers `login` and whose
+    /// revoke-self answers each of `revokes` in turn, then 403; `pki/sign` fails.
+    fn stub_member(
+        tag: &str,
+        login: u16,
+        revokes: &[u16],
+    ) -> (crate::stub_vault::StubVault, DispatchFixture, PlaneClient) {
+        let queue = std::sync::Mutex::new(std::collections::VecDeque::from(revokes.to_vec()));
+        let vault = crate::stub_vault::StubVault::start(move |_, path| {
+            if path.ends_with("/login") && login == 200 {
+                (200, r#"{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{"client_token":"hvs.sentinel-874","accessor":"a","policies":[],"token_policies":[],"metadata":null,"lease_duration":3600,"renewable":true,"entity_id":"","token_type":"service","orphan":true}}"#.into())
+            } else if path.ends_with("/login") {
+                (login, r#"{"errors":["sentinel-874-login"]}"#.into())
+            } else if path.ends_with("/revoke-self") {
+                let status = queue.lock().unwrap().pop_front().unwrap_or(403);
+                (status, r#"{"errors":["sentinel-874-revoke"]}"#.into())
+            } else {
+                (500, r#"{"errors":["sentinel-874-sign"]}"#.into())
+            }
+        });
+        let fx = DispatchFixture::with_addr(tag, &vault.addr, "");
+        std::fs::write(fx.0.join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
+        let client = PlaneClient::from_document_with_secret(
+            &fx.doc(),
+            &fx.0,
+            Plane::Kernel,
+            MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
+        )
+        .unwrap();
+        (vault, fx, client)
+    }
+
+    fn revokes_sent(vault: &crate::stub_vault::StubVault) -> usize {
+        vault
+            .seen()
+            .iter()
+            .filter(|(_, path)| path.ends_with("/revoke-self"))
+            .count()
+    }
+
+    #[test]
+    fn a_login_that_failed_leaves_no_token_to_revoke() {
+        let (vault, _fx, client) = stub_member("874-login-failed", 400, &[]);
+        let rt = current_thread(false);
+        assert!(matches!(
+            rt.block_on(client.mint()),
+            Err(VaultError::Auth(_))
+        ));
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 0);
+    }
+
+    #[test]
+    fn a_mint_that_revoked_its_own_token_leaves_none_to_revoke() {
+        let (vault, _fx, client) = stub_member("874-mint-failed", 200, &[204]);
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        assert_eq!(revokes_sent(&vault), 1);
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 1);
+    }
+
+    #[test]
+    fn a_live_token_is_revoked_at_shutdown() {
+        let (vault, _fx, client) = stub_member("874-live-revoked", 200, &[500, 204]);
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 2);
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 2);
+    }
+
+    #[test]
+    fn a_live_token_whose_revoke_fails_is_reported_live() {
+        let (vault, _fx, client) = stub_member("874-live-refused", 200, &[500, 500]);
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        assert!(matches!(
+            rt.block_on(client.shutdown()),
+            Err(RevokeFailure::Refused(_))
+        ));
+        assert_eq!(revokes_sent(&vault), 2);
     }
 
     #[test]

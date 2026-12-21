@@ -118,15 +118,7 @@ pub fn serve_from_systemd(
             let relay = UnixListener::from_std(relay).map_err(|e| e.to_string())?;
             crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
                 .map_err(|e| format!("systemd cannot be told the order socket is served: {e}"))?;
-            Ok(tokio::select! {
-                biased;
-                why = serve(server, order, relay, tick) => Served::Ended(why),
-                ended = supervisor => Served::Ended(match ended {
-                    Ok(e) => format!("the member's Vault identity lapsed: {e}"),
-                    Err(e) => format!("the member's Vault supervisor ended: {e}"),
-                }),
-                () = stop => Served::Stopped,
-            })
+            Ok(first_end(serve(server, order, relay, tick), supervisor, stop).await)
         };
         let retired = async {
             let supervisor = supervising
@@ -141,6 +133,23 @@ pub fn serve_from_systemd(
         let (served, revoked) = then_retire(served, retired).await;
         ended(served, revoked, &say)
     })
+}
+
+/// The first of serving, the supervisor and a stop to end; a failure ready with a stop wins.
+pub async fn first_end<E: std::fmt::Display, J: std::fmt::Display>(
+    serving: impl Future<Output = String>,
+    supervisor: impl Future<Output = Result<E, J>>,
+    stop: impl Future<Output = ()>,
+) -> Served {
+    tokio::select! {
+        biased;
+        why = serving => Served::Ended(why),
+        ended = supervisor => Served::Ended(match ended {
+            Ok(e) => format!("the member's Vault identity lapsed: {e}"),
+            Err(e) => format!("the member's Vault supervisor ended: {e}"),
+        }),
+        () = stop => Served::Stopped,
+    }
 }
 
 /// How a member's serving ended.

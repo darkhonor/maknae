@@ -495,8 +495,12 @@ fn a_revoke_that_failed_is_journalled_as_a_token_left_to_its_ttl_and_never_as_re
     );
     assert_eq!(ended(Ok(Served::Stopped), refused(), &say), Ok(()));
     assert_eq!(
-        ended(Err("sentinel-874-refused".into()), refused(), &say),
-        Err("sentinel-874-refused".into())
+        ended(
+            Ok(Served::Ended("sentinel-874-after-mint".into())),
+            refused(),
+            &say
+        ),
+        Err("sentinel-874-after-mint".into())
     );
     assert_eq!(
         *said.lock().unwrap(),
@@ -506,6 +510,31 @@ fn a_revoke_that_failed_is_journalled_as_a_token_left_to_its_ttl_and_never_as_re
             "its Vault token was not revoked (Vault refused the revoke or did not answer it) and lives until its TTL",
         ]
     );
+}
+
+#[tokio::test]
+async fn a_failure_ready_with_a_stop_is_the_exit_and_is_journalled() {
+    let say: Say = Arc::new(|_: &str| {});
+    for _ in 0..64 {
+        let served = first_end(
+            async { "sentinel-874-failed".to_string() },
+            std::future::ready(Ok::<&str, &str>("sentinel-874-lapsed")),
+            async {},
+        )
+        .await;
+        assert_eq!(served, Served::Ended("sentinel-874-failed".into()));
+        let mut err = Vec::new();
+        let status = maknae_launch_gate::exit::status(
+            "maknae-launch",
+            ended(Ok(served), Ok(()), &say),
+            &mut err,
+        );
+        assert_eq!(status, 1);
+        assert_eq!(
+            err,
+            b"maknae-launch: refusing to start: sentinel-874-failed\n"
+        );
+    }
 }
 
 #[test]
