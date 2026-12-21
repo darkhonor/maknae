@@ -295,6 +295,27 @@ impl MintingFiles<'_> {
         }
     }
 
+    /// Whether the member's state file or any login file is on disk.
+    fn has_footprint(&self, member: Member) -> Result<bool, EnrollError> {
+        for kind in [
+            ContentKind::EnrollState,
+            member.sealed_kind(),
+            member.role_id_kind(),
+        ] {
+            let (dir, mask) = self.login_dir(member, kind);
+            let Some(anchor) = self.anchor(dir, mask)? else {
+                continue;
+            };
+            let name = leaf(&row(member, kind));
+            match anchor.entry_identity(name.as_os_str()) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Ok(true),
+                Err(e) => return Err(io_error(&dir.join(&name), e)),
+            }
+        }
+        Ok(false)
+    }
+
     /// `Ok(false)` when there was nothing to remove.
     fn remove_in(&self, dir: &Path, mode_mask: u32, file: &Path) -> Result<bool, EnrollError> {
         let Some(anchor) = self.anchor(dir, mode_mask)? else {
@@ -655,7 +676,8 @@ pub(crate) async fn enroll_all<O: MintingOps>(
         });
     }
     for audience in [Audience::People, Audience::Agents] {
-        if !runners.contains(&audience) {
+        let member = Member::Runner(audience);
+        if !runners.contains(&audience) && files.has_footprint(member)? {
             withdraw_runner(&ops(Member::Runner(audience)), files, run, audience).await?;
         }
     }
@@ -1615,6 +1637,51 @@ mod tests {
         );
         assert!(e.to_string().contains("vault unreachable"), "{e}");
         assert!(h.files.state_path(AGENTS).exists());
+    }
+
+    #[tokio::test]
+    async fn a_never_enrolled_audience_runs_no_systemctl_and_cannot_fail_the_enroll() {
+        let h = host("never-enrolled");
+        let fake = Fake {
+            fail: [RUNNER_RESTART.to_string(), RUNNER_AGENT_RESTART.to_string()].into(),
+            ..Fake::default()
+        };
+        enroll_all(
+            |_| &fake,
+            &h.files,
+            &fake,
+            &MintingYaml::Absent,
+            &[],
+            RUNNER_MOUNT,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !fake.log().iter().any(|l| l.contains("maknae-tool-run")),
+            "{:?}",
+            fake.log()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_audience_with_only_a_stray_login_file_is_still_withdrawn() {
+        let h = host("stray-login");
+        let fake = Fake::default();
+        let stray = h.files.private.join("maknae-tool-run-people-approle-id");
+        std::fs::write(&stray, "role").unwrap();
+        enroll_all(
+            |_| &fake,
+            &h.files,
+            &fake,
+            &MintingYaml::Absent,
+            &[],
+            RUNNER_MOUNT,
+        )
+        .await
+        .unwrap();
+        assert!(!stray.exists());
+        assert!(fake.log().contains(&RUNNER_RESTART.to_string()));
+        assert!(!fake.log().contains(&RUNNER_AGENT_RESTART.to_string()));
     }
 
     #[tokio::test]
