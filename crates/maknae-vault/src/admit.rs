@@ -42,6 +42,18 @@ impl KernelOnly {
             false => Err(RejectReason::NotTheKernel),
         }
     }
+
+    /// The same uid and domain on a local socket that carries no leaf, such as a relay.
+    pub fn admit_local(
+        &self,
+        creds: &PeerCreds,
+        context: Option<&str>,
+    ) -> Result<(), RejectReason> {
+        match local_holds(creds, context, self.uid, self.selinux) {
+            true => Ok(()),
+            false => Err(RejectReason::NotTheKernel),
+        }
+    }
 }
 
 fn kernel_only_holds(
@@ -51,8 +63,11 @@ fn kernel_only_holds(
     uid: u32,
     selinux: bool,
 ) -> bool {
-    role == Some(Role::Kernel)
-        && maknae_io::peer_identity::creds_match_uid(creds, uid)
+    role == Some(Role::Kernel) && local_holds(creds, context, uid, selinux)
+}
+
+fn local_holds(creds: &PeerCreds, context: Option<&str>, uid: u32, selinux: bool) -> bool {
+    maknae_io::peer_identity::creds_match_uid(creds, uid)
         && (!selinux || context.and_then(domain_of) == Some(KERNEL_DOMAIN))
 }
 
@@ -310,6 +325,31 @@ mod tests {
                 "{role:?} {uid} {context:?} {selinux}"
             );
         }
+    }
+
+    #[test]
+    fn a_local_peer_is_the_kernel_by_its_uid_and_domain_alone() {
+        let at = Some("system_u:system_r:maknaed_t:s0");
+        let enforcing = KernelOnly::new(7, true);
+        assert_eq!(enforcing.admit_local(&creds(7), at), Ok(()));
+        for (uid, context) in [
+            (8, at),
+            (0, at),
+            (7, None),
+            (7, Some("system_u:system_r:maknae_agentd_t:s0")),
+        ] {
+            assert_eq!(
+                enforcing.admit_local(&creds(uid), context),
+                Err(RejectReason::NotTheKernel),
+                "{uid} {context:?}"
+            );
+        }
+        let plain = KernelOnly::new(7, false);
+        assert_eq!(plain.admit_local(&creds(7), None), Ok(()));
+        assert_eq!(
+            plain.admit_local(&creds(8), None),
+            Err(RejectReason::NotTheKernel)
+        );
     }
 
     #[test]

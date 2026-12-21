@@ -40,6 +40,7 @@ pub struct RuntimeFacts {
     pub euid: u32,
     pub cgroup_v2: bool,
     pub subordinate_ids: bool,
+    pub confinement: Confinement,
     pub cosign: CosignFound,
     pub registry_drop_in: Option<(PathBuf, String)>,
 }
@@ -51,11 +52,21 @@ pub enum CosignFound {
     Version(Version),
 }
 
+/// What `podman info` says confines a container: an absent field reads as off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Confinement {
+    /// Seccomp is enabled and its profile is not `unconfined`.
+    pub seccomp: bool,
+    pub selinux: bool,
+    pub apparmor: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PodmanInfo {
     pub rootless: bool,
     pub cgroup_v2: bool,
     pub subordinate_ids: bool,
+    pub confinement: Confinement,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +90,8 @@ pub enum RuntimeRefusal {
     RuntimeTooOld(Version, bool),
     HelperIsRoot,
     RunnerNotRoot,
+    Unconfined,
+    NoMac,
     NoUserNamespaces,
     RunnerSocket(PathBuf, String),
     NoSubordinateIds,
@@ -169,6 +182,14 @@ impl std::fmt::Display for RuntimeRefusal {
             RuntimeRefusal::NoCatatonit => write!(
                 f,
                 "rootless Podman's pause process needs catatonit at /usr/libexec/podman/catatonit or /usr/bin/catatonit, and without it a launch's pause process cannot be ended; install catatonit"
+            ),
+            RuntimeRefusal::Unconfined => write!(
+                f,
+                "Podman runs containers without seccomp, or with its profile unconfined; enable seccomp and remove seccomp_profile=\"unconfined\" from containers.conf"
+            ),
+            RuntimeRefusal::NoMac => write!(
+                f,
+                "Podman reports neither SELinux nor AppArmor enabled; the rootful runner launches tools only under one of them"
             ),
             RuntimeRefusal::CgroupV1 => write!(
                 f,
@@ -342,6 +363,12 @@ pub fn check_rootful(
     if facts.rootless || facts.euid != 0 {
         return Err(RuntimeRefusal::RunnerNotRoot);
     }
+    if !facts.confinement.seccomp {
+        return Err(RuntimeRefusal::Unconfined);
+    }
+    if !(facts.confinement.selinux || facts.confinement.apparmor) {
+        return Err(RuntimeRefusal::NoMac);
+    }
     host_checks(facts, site)
 }
 
@@ -454,8 +481,16 @@ pub fn podman_info(stdout: &[u8]) -> Option<PodmanInfo> {
     let doc = json(stdout)?;
     let host = doc.get("host")?;
     let mappings = host.get("idMappings");
+    let security = host.get("security")?;
+    let on = |key: &str| security.get(key).and_then(|v| v.as_bool()) == Some(true);
+    let profile = security.get("seccompProfilePath").and_then(|v| v.as_str());
     Some(PodmanInfo {
-        rootless: host.get("security")?.get("rootless")?.as_bool()?,
+        rootless: security.get("rootless")?.as_bool()?,
+        confinement: Confinement {
+            seccomp: on("seccompEnabled") && profile != Some("unconfined"),
+            selinux: on("selinuxEnabled"),
+            apparmor: on("apparmorEnabled"),
+        },
         cgroup_v2: host.get("cgroupVersion")?.as_str()? == "v2",
         subordinate_ids: ["uidmap", "gidmap"]
             .iter()
@@ -903,6 +938,7 @@ mod tests {
             euid: 1001,
             cgroup_v2: true,
             subordinate_ids: true,
+            confinement: Confinement::default(),
             cosign: CosignFound::Version((3, 1, 6)),
             registry_drop_in: None,
         }
@@ -995,6 +1031,11 @@ mod tests {
             f.rootless = false;
             f.euid = 0;
             f.subordinate_ids = false;
+            f.confinement = Confinement {
+                seccomp: true,
+                selinux: true,
+                apparmor: false,
+            };
         };
         assert_eq!(check_rootful(&with(root), &site()), Ok(vec![]));
         for not_root in [with(|f| f.euid = 0), with(|f| f.rootless = false), facts()] {
@@ -1020,6 +1061,107 @@ mod tests {
             RuntimeRefusal::RunnerNotRoot.to_string(),
             "maknae-tool-run runs as root with rootful Podman; start it as maknae-tool-run.service or maknae-tool-run-agent.service"
         );
+    }
+
+    #[test]
+    fn a_host_with_seccomp_unconfined_refuses_every_order() {
+        let unconfined = |selinux, apparmor| {
+            with(|f| {
+                f.rootless = false;
+                f.euid = 0;
+                f.confinement = Confinement {
+                    seccomp: false,
+                    selinux,
+                    apparmor,
+                };
+            })
+        };
+        for (selinux, apparmor) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                check_rootful(&unconfined(selinux, apparmor), &site()),
+                Err(RuntimeRefusal::Unconfined)
+            );
+        }
+        let info = |security: &str| {
+            podman_info(
+                format!(r#"{{"host":{{"cgroupVersion":"v2","security":{{"rootless":false{security}}}}}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap()
+            .confinement
+            .seccomp
+        };
+        assert!(info(
+            r#","seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json""#
+        ));
+        assert!(info(r#","seccompEnabled":true"#));
+        assert!(!info(
+            r#","seccompEnabled":true,"seccompProfilePath":"unconfined""#
+        ));
+        assert!(!info(
+            r#","seccompEnabled":false,"seccompProfilePath":"/usr/share/containers/seccomp.json""#
+        ));
+        assert!(!info(r#","seccompEnabled":"true""#));
+        assert!(!info(""));
+        assert!(RuntimeRefusal::Unconfined.to_string().contains("seccomp"));
+        assert_eq!(facts().confinement, Confinement::default());
+        assert_eq!(
+            check(&facts(), &site()),
+            Ok(vec![]),
+            "people's path unchanged"
+        );
+    }
+
+    #[test]
+    fn a_host_with_no_mac_refuses_every_order() {
+        let bare = with(|f| {
+            f.rootless = false;
+            f.euid = 0;
+            f.confinement = Confinement {
+                seccomp: true,
+                selinux: false,
+                apparmor: false,
+            };
+        });
+        assert_eq!(check_rootful(&bare, &site()), Err(RuntimeRefusal::NoMac));
+        let armored = with(|f| {
+            f.rootless = false;
+            f.euid = 0;
+            f.confinement = Confinement {
+                seccomp: true,
+                selinux: false,
+                apparmor: true,
+            };
+        });
+        assert_eq!(check_rootful(&armored, &site()), Ok(vec![]));
+        let read = |security: &str| {
+            podman_info(
+                format!(r#"{{"host":{{"cgroupVersion":"v2","security":{{"rootless":false{security}}}}}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap()
+            .confinement
+        };
+        assert_eq!(
+            read(r#","selinuxEnabled":true,"apparmorEnabled":false"#),
+            Confinement {
+                seccomp: false,
+                selinux: true,
+                apparmor: false
+            }
+        );
+        assert_eq!(
+            read(r#","selinuxEnabled":false,"apparmorEnabled":true"#),
+            Confinement {
+                seccomp: false,
+                selinux: false,
+                apparmor: true
+            }
+        );
+        assert_eq!(read(""), Confinement::default());
+        assert!(RuntimeRefusal::NoMac
+            .to_string()
+            .contains("SELinux nor AppArmor"));
     }
 
     fn userns_file(dir: &Path, body: &str) -> PathBuf {
@@ -1727,6 +1869,7 @@ mod tests {
                 rootless,
                 cgroup_v2,
                 subordinate_ids,
+                confinement: Confinement::default(),
             })
         };
         assert_eq!(

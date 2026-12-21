@@ -187,6 +187,7 @@ mod tests {
             LaunchRefusalCode::Mount,
             LaunchRefusalCode::Runtime,
             LaunchRefusalCode::Confine,
+            LaunchRefusalCode::Unhardened,
         ] {
             assert_eq!(scripted::refusal(code).exit(), LaunchExit::NotStarted(code));
         }

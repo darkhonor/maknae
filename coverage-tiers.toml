@@ -293,6 +293,9 @@ files = [
   # #772: the component report and its scrubbed text; a defect lets unscrubbed text or an
   # oversized frame through.
   "crates/maknae-proto/src/component.rs",
+  # #874: the order and relay wire; a defect puts data-plane bytes on the control plane, admits an
+  # oversized frame or lets a ticket compare in variable time or print.
+  "crates/maknae-proto/src/run_order.rs",
   # #806: the launch helper's gate. Every check a signed launch passes, the seen ids, the
   # stop records and every cut; a defect runs a launch the kernel never signed, a replay, or
   # a launch a stop must cut.
@@ -302,6 +305,12 @@ files = [
   "crates/maknae-launch-gate/src/lib.rs",
   # #772: the reporter's bounded queue and resend; a defect loses a report silently.
   "crates/maknae-launch-gate/src/report.rs",
+  # #874: the runner's kernel orders. A defect serves a peer other than the kernel, attaches a
+  # relay without its ticket, launches on credentials that carry an identity, releases an
+  # unscreened identity, or holds output past its hold or another uid's cap.
+  "crates/maknae-launch-gate/src/ordered.rs",
+  "crates/maknae-launch-gate/src/held.rs",
+  "crates/maknae-launch-gate/src/credential_frame.rs",
   # #767: what the model is given of a launch's output, and the screen over it; a wrong arm
   # releases output that holds a delivered credential.
   "crates/maknae-launch-gate/src/shape.rs",
@@ -661,6 +670,8 @@ files = [
   "bins/maknae-tool-run/src/main.rs",
   "bins/maknae-tool-run/src/run.rs",
   "bins/maknae-tool-run/src/serve.rs",
+  # #874: the signed subject an order runs as; a defect launches as root or a service account.
+  "bins/maknae-tool-run/src/order.rs",
   # #845: the peer's SELinux context, from which the rootful tool's label is derived; a wrong
   # read labels the tool with another subject's user, role or level.
   "crates/maknae-sys/src/peersec.rs",
@@ -1158,6 +1169,10 @@ path = "crates/maknae-loop/src/stand_in.rs"
 why = "#771: the launch helper's test stand-in, compiled only under cfg(test) or test-support, as maknae-vault's test_pki.rs; fixture code with no production regions; #755 replaces it with the real helper. Amended 2026-12-09 (#806): a socket-pair wrapper over maknae-launch-gate's Gate (T1); its decisions moved there"
 
 [[t3]]
+path = "crates/maknae-launch-gate/src/ordered/tests.rs"
+why = "#874: the order server's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
 path = "crates/maknae-launch-gate/src/suite.rs"
 why = "#806: the launch helper's behaviour suite and its signing rig, compiled only under cfg(test) or test-support; fixture code with no production regions. It is run against the gate in place, the stand-in and the real helper"
 
@@ -1535,6 +1550,11 @@ why = "#845: the rootful helper's hand-off to maknae-tool-run is part of the lau
 path = "bins/maknae-tool-run/src/run.rs"
 env_bound = "target_os:linux"
 why = "#845: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-tool-run/src/order.rs"
+env_bound = "target_os:linux"
+why = "#874: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-tool-run/src/serve.rs"

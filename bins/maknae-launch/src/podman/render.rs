@@ -55,11 +55,12 @@ pub const RENDERED: [&str; 22] = [
     tool_launch::CONVERSATION,
 ];
 
-pub const CHECKED: [&str; 13] = [
+pub const CHECKED: [&str; 14] = [
     tool_launch::INVOCATION_ID,
     tool_launch::DEADLINE,
     tool_launch::ISSUED,
     tool_launch::SUBJECT_UID,
+    tool_launch::SUBJECT_CONTEXT,
     tool_launch::WORKSPACE_DEV,
     tool_launch::WORKSPACE_INO,
     tool_launch::IMAGE_VERIFY_SIGNATURE,
@@ -628,8 +629,39 @@ fn labelled(context: &str, agent: bool, seed: Option<[u8; 16]>) -> Result<Vec<St
     } else {
         "maknae_launch_user_t"
     };
-    let bad = || {
-        format!("the helper's SELinux context {context:?} is not <user>:<role>:{domain}:<range>")
+    label_from(context, Some(domain), seed)
+}
+
+/// The tool's label for a launch the kernel ordered (#874): an agent's tool is `maknae_tool_t`
+/// whatever the context; a person's runs under the signed caller context's user and role, at a
+/// level within its range, and is refused without one.
+pub fn launch_label_for(
+    audience: maknae_vault::Audience,
+    context: Option<&str>,
+    seed: [u8; 16],
+) -> Result<Vec<String>, String> {
+    match audience {
+        maknae_vault::Audience::Agents => Ok(vec![TOOL_LABEL.into()]),
+        maknae_vault::Audience::People => {
+            let context = context.ok_or("the launch carries no signed caller context")?;
+            label_from(context, None, Some(seed))
+        }
+    }
+}
+
+/// `domain`, when given, is the type the context must carry.
+fn label_from(
+    context: &str,
+    domain: Option<&str>,
+    seed: Option<[u8; 16]>,
+) -> Result<Vec<String>, String> {
+    let bad = || match domain {
+        Some(domain) => format!(
+            "the helper's SELinux context {context:?} is not <user>:<role>:{domain}:<range>"
+        ),
+        None => {
+            format!("the caller's SELinux context {context:?} is not <user>:<role>:<type>:<range>")
+        }
     };
     let ctx = context.trim_end_matches(['\0', '\n']);
     let mut parts = ctx.splitn(4, ':');
@@ -639,7 +671,11 @@ fn labelled(context: &str, agent: bool, seed: Option<[u8; 16]>) -> Result<Vec<St
         return Err(bad());
     };
     let name = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !(name(user) && name(role)) || kind != domain || !mls_range(range) {
+    let typed = match domain {
+        Some(domain) => kind == domain,
+        None => name(kind),
+    };
+    if !(name(user) && name(role)) || !typed || !mls_range(range) {
         return Err(bad());
     }
     if user == "system_u" {
@@ -665,6 +701,56 @@ fn labelled(context: &str, agent: bool, seed: Option<[u8; 16]>) -> Result<Vec<St
     };
     label.extend(level.map(|l| format!("--security-opt=label=level:{l}")));
     Ok(label)
+}
+
+const REQUIRED: [&str; 3] = [
+    "--read-only",
+    "--cap-drop=all",
+    "--security-opt=no-new-privileges",
+];
+const FORBIDDEN: [&str; 5] = [
+    "--security-opt=seccomp=unconfined",
+    "--security-opt=label=disable",
+    "--security-opt=apparmor=unconfined",
+    "--privileged",
+    "--read-only=false",
+];
+
+/// A `podman create` argv a rootful launch may run (#874): read up to the `--` before the
+/// tool's own argv, it runs as one non-root `--user`, read-only, with every capability dropped
+/// and no privilege gained, and switches off no confinement.
+pub fn hardened(args: &[OsString]) -> Result<(), String> {
+    let flags: Vec<&OsStr> = args
+        .iter()
+        .map(OsString::as_os_str)
+        .take_while(|a| *a != "--")
+        .collect();
+    let has = |want: &str| flags.iter().any(|a| *a == want);
+    if let Some(missing) = REQUIRED.iter().find(|f| !has(f)) {
+        return Err(format!("{missing} is not rendered"));
+    }
+    if let Some(forbidden) = FORBIDDEN.iter().find(|f| has(f)) {
+        return Err(format!("{forbidden} is rendered"));
+    }
+    let users: Vec<&str> = flags
+        .iter()
+        .filter_map(|a| a.to_str()?.strip_prefix("--user="))
+        .collect();
+    let ids = |user: &str| {
+        let (uid, gid) = user.split_once(':')?;
+        Some((uid.parse::<u32>().ok()?, gid.parse::<u32>().ok()?))
+    };
+    match users.as_slice() {
+        [user] => match ids(user) {
+            Some((uid, _)) if uid != 0 => Ok(()),
+            Some(_) => Err("the tool would run as uid 0".into()),
+            None => Err(format!("--user={user} is not <uid>:<gid>")),
+        },
+        _ => Err(format!(
+            "{} --user flags are rendered, not one",
+            users.len()
+        )),
+    }
 }
 
 const MAX_CATEGORY: u16 = 1023;
@@ -1502,6 +1588,122 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn the_label_follows_the_audience_and_the_signed_context() {
+        use maknae_vault::Audience;
+        let staff = "staff_u:staff_r:staff_t:s0-s0:c0.c1023";
+        for context in [Some(staff), None, Some("garbage")] {
+            assert_eq!(
+                launch_label_for(Audience::Agents, context, [3; 16]),
+                Ok(vec![TOOL_LABEL.to_owned()]),
+                "{context:?}"
+            );
+        }
+        let person = launch_label_for(Audience::People, Some(staff), [3; 16]).unwrap();
+        assert_eq!(
+            person[..3],
+            [
+                "--security-opt=label=user:staff_u".to_owned(),
+                "--security-opt=label=role:staff_r".to_owned(),
+                TOOL_LABEL.to_owned(),
+            ]
+        );
+        assert_eq!(
+            person[3..],
+            launch_label(
+                "staff_u:staff_r:maknae_launch_user_t:s0-s0:c0.c1023",
+                false,
+                [3; 16]
+            )
+            .unwrap()[3..]
+        );
+        let low = launch_label_for(
+            Audience::People,
+            Some("user_u:user_r:user_t:s1-s2"),
+            [0; 16],
+        );
+        assert_eq!(
+            low.unwrap().last().map(String::as_str),
+            Some("--security-opt=label=level:s1")
+        );
+        assert!(launch_label_for(Audience::People, None, [3; 16]).is_err());
+        for bad in [
+            "staff_u:staff_r:staff_t",
+            "staff_u:staff_r::s0",
+            "staff_u:staff_r:sta-ff_t:s0",
+            "staff_u:staff_r:staff_t:s0-s0:c0.c2000",
+            "",
+        ] {
+            assert!(
+                launch_label_for(Audience::People, Some(bad), [3; 16]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(launch_label("staff_u:staff_r:staff_t:s0", false, [0; 16]).is_err());
+    }
+
+    #[test]
+    fn an_unhardened_render_is_refused_and_reported() {
+        for (ob, base, layout, placement, masks) in fixtures() {
+            let rendered: Vec<OsString> = go_with(&ob, &base, &layout, &placement, &masks)
+                .unwrap()
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+            if base.uid == 0 {
+                assert!(hardened(&rendered).is_err());
+                continue;
+            }
+            assert_eq!(hardened(&rendered), Ok(()), "{rendered:?}");
+            let user = rendered
+                .iter()
+                .find(|a| a.to_string_lossy().starts_with("--user="))
+                .unwrap()
+                .clone();
+            for gone in REQUIRED.iter().copied().chain([user.to_str().unwrap()]) {
+                let without: Vec<OsString> =
+                    rendered.iter().filter(|a| *a != gone).cloned().collect();
+                let why = hardened(&without).unwrap_err();
+                assert!(
+                    why.contains(gone) || why.contains("--user"),
+                    "{gone}: {why}"
+                );
+            }
+            let dashes = rendered.iter().position(|a| a == "--").unwrap();
+            for added in FORBIDDEN.iter().copied().chain([
+                "--user=0:0",
+                "--user=0:1000",
+                "--user=root:root",
+                "--user=1000",
+            ]) {
+                let mut with = rendered.clone();
+                with.insert(dashes - 1, added.into());
+                assert!(hardened(&with).is_err(), "{added}");
+                let mut tail = rendered.clone();
+                tail.push(added.into());
+                if !added.starts_with("--user") {
+                    assert_eq!(hardened(&tail), Ok(()), "{added} is the tool's own argv");
+                }
+            }
+            let mut spoofed: Vec<OsString> = rendered
+                .iter()
+                .filter(|a| **a != "--read-only")
+                .cloned()
+                .collect();
+            spoofed.push("--read-only".into());
+            assert!(hardened(&spoofed).is_err(), "a flag after -- is the tool's");
+        }
+        assert_eq!(
+            hardened(&[
+                "--user=0:0".into(),
+                "--read-only".into(),
+                "--cap-drop=all".into(),
+                "--security-opt=no-new-privileges".into(),
+            ]),
+            Err("the tool would run as uid 0".to_owned())
+        );
     }
 
     #[test]

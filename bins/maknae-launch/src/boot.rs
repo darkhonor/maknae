@@ -2412,7 +2412,7 @@ mod tests {
         assert_eq!(runner_socket(false), Path::new("/run/maknae-tool/run.sock"));
         assert_eq!(
             runner_socket(true),
-            Path::new("/run/maknae-tool/agent.sock")
+            Path::new("/run/maknae-tool/run-agents.sock")
         );
     }
 

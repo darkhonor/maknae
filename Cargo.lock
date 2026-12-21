@@ -1323,6 +1323,7 @@ dependencies = [
  "maknae-io",
  "maknae-proto",
  "maknae-vault",
+ "serde",
  "tempfile",
  "tokio",
  "zeroize",

@@ -2,7 +2,10 @@
 //! runs, the seen ids and stop records that persist across restarts, and every way a launch is
 //! cut. The front end's side of the launch interface lives here too, so the helper and the front
 //! end share one definition of it.
+pub mod credential_frame;
 mod gate;
+pub mod held;
+pub mod ordered;
 mod records;
 pub mod report;
 pub mod shape;

@@ -91,7 +91,7 @@ pub(crate) struct CertSinkGuard {
     slot: Arc<ArcSwapOption<CertifiedKey>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl CertSinkGuard {
     pub(crate) fn detached(slot: Arc<ArcSwapOption<CertifiedKey>>) -> Self {
         Self {

@@ -345,7 +345,7 @@ pub enum DecodeError {
 /// One frame: the 4-byte tag, the invocation, the count, at most `MAX_CREDENTIALS` entries of a
 /// tag, a name, a length and the value, and at most one nameless entry each for the proxy
 /// identity and the pull identity.
-pub(crate) const MAX_FRAME: usize = 4
+pub const MAX_FRAME: usize = 4
     + 16
     + 1
     + MAX_CREDENTIALS * (2 + MAX_NAME + 4 + MAX_SECRET_BYTES)
@@ -422,6 +422,11 @@ impl LaunchCredentials {
 
     pub fn carries_pull_identity(&self) -> bool {
         self.pull_identity.is_some()
+    }
+
+    /// A proxy or pull bearer travels in the frame.
+    pub fn carries_identity(&self) -> bool {
+        self.carries_proxy_identity() || self.carries_pull_identity()
     }
 
     /// False when no pull identity travels.
@@ -508,7 +513,7 @@ impl LaunchCredentials {
         builder.build()
     }
 
-    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         let len = FRAME_TAG.len()
             + self.invocation.len()
             + 1
@@ -549,7 +554,7 @@ impl LaunchCredentials {
         out
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader(bytes);
         if r.take(FRAME_TAG.len())? != FRAME_TAG {
             return Err(DecodeError::BadTag);
@@ -928,6 +933,20 @@ mod tests {
         b.extend_from_slice(&(value.len() as u32).to_be_bytes());
         b.extend_from_slice(value);
         b
+    }
+
+    #[test]
+    fn a_frame_carries_an_identity_when_either_bearer_travels() {
+        assert!(!sample().carries_identity());
+        assert!(with_identity(sample()).carries_identity());
+        let mut pulled = sample();
+        secret(PULL).deliver_as_pull_identity(&mut pulled);
+        assert!(pulled.carries_identity());
+        let mut image = sample();
+        secret(b"registry-secret")
+            .deliver_to(&mut image, CredentialSlot::ImagePull)
+            .unwrap();
+        assert!(!image.carries_identity());
     }
 
     #[test]

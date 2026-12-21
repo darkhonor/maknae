@@ -275,7 +275,7 @@ pub struct ServerIdentity {
     _sink_guard: crate::client::CertSinkGuard,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ServerIdentity {
     pub(crate) fn over_resolver_for_test(resolver: Arc<PlaneCertResolver>) -> Arc<Self> {
         let sink_guard = crate::client::CertSinkGuard::detached(resolver.slot());
@@ -283,6 +283,23 @@ impl ServerIdentity {
             resolver,
             _sink_guard: sink_guard,
         })
+    }
+
+    /// A server identity over a test leaf, `TestCa::leaf_der`'s chain and PKCS#8 key.
+    pub fn from_leaf_for_test(
+        chain: Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        key: Vec<u8>,
+    ) -> Arc<Self> {
+        let key = maknae_crypto::tls::load_private_key(
+            &maknae_crypto::policy().expect("the crypto policy").tls,
+            maknae_crypto::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+        )
+        .expect("a test key");
+        let resolver = Arc::new(PlaneCertResolver::new_empty());
+        resolver.slot().store(Some(Arc::new(
+            maknae_crypto::rustls::sign::CertifiedKey::new(chain, key),
+        )));
+        Self::over_resolver_for_test(resolver)
     }
 }
 
@@ -636,6 +653,20 @@ impl PlaneConnector {
         expect: SanRule,
     ) -> Result<AuthenticatedStream, VaultError> {
         let cfg = tls::control_client_config(client, trust, expect.clone())?;
+        Self::connect_over(path, cfg, expect, read_peer_context).await
+    }
+
+    /// [`Self::connect_control`] presenting a test leaf, `TestCa::leaf_der`'s chain and key.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn connect_control_as_for_test(
+        path: &Path,
+        chain: Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        key: Vec<u8>,
+        trust: &Arc<ControlTrust>,
+        expect: SanRule,
+    ) -> Result<AuthenticatedStream, VaultError> {
+        let key = maknae_crypto::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into());
+        let cfg = tls::control_client_config_with(trust, expect.clone(), chain, key)?;
         Self::connect_over(path, cfg, expect, read_peer_context).await
     }
 

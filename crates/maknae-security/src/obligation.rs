@@ -87,6 +87,7 @@ pub mod tool_launch {
     pub const TASK: &str = "task";
     pub const TASK_PARTITION: &str = "task.partition";
     pub const SUBJECT_UID: &str = "subject.uid";
+    pub const SUBJECT_CONTEXT: &str = "subject.context";
     pub const INVOCATION_ID: &str = "invocation.id";
     pub const DEADLINE: &str = "deadline";
     pub const ISSUED: &str = "issued";

@@ -139,9 +139,6 @@ bins/maknae-tool-run/src/run.rs|maknae_io::read_kernel_attribute(own, maknae_io:
 # #845 /sys/module/apparmor/parameters/enabled is a world-readable sysfs parameter; only an exact Y sets the relay's AppArmor profile, and any other answer starts the relay with none, as on a host without AppArmor.
 bins/maknae-tool-run/src/run.rs|maknae_io::read_kernel_attribute(enabled, maknae_io::TargetRequired::OS_DAC_REGULAR, 16)
 
-# #845 /sys/fs/selinux/enforce is a world-readable selinuxfs attribute, read per connection; only 1 admits a peer held by pid, 0 refuses it, and any other answer refuses the connection.
-bins/maknae-tool-run/src/run.rs|maknae_io::read_kernel_attribute(enforce, maknae_io::TargetRequired::OS_DAC_REGULAR, 16)
-
 # #823 /proc/self/mountinfo is the helper's own mount table, a world-readable procfs file; only its device numbers are read, to refuse a container tmpfs the helper's namespace holds.
 crates/maknae-io/src/container.rs|let table = read_kernel_attribute(table, TargetRequired::OS_DAC_REGULAR, MAX_MOUNTINFO)
 

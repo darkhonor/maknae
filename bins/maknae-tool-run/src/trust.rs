@@ -1,5 +1,5 @@
 //! The runner's trust: the host's own `maknaed` configuration, never a path a caller owns.
-use maknae_config::{ConfigError, Document};
+use maknae_config::Document;
 use std::path::{Path, PathBuf};
 
 pub const ETC: &str = "/etc/maknae";
@@ -11,19 +11,21 @@ pub struct HostTrust {
 }
 
 /// The trust domain is `maknaed`'s deployment id, read through the root-owned loader under the
-/// daemon's own section registry.
-pub fn host_trust(etc: &Path) -> Result<HostTrust, String> {
-    trust_of(
-        etc,
-        maknae_config::load_config_root_owned(etc, &maknae_kernel::boot_specs()),
-    )
+/// daemon's own section registry; the document also names the Vault the runner logs in to.
+pub fn host_config(etc: &Path) -> Result<(HostTrust, Document), String> {
+    let document = maknae_config::load_config_root_owned(etc, &maknae_kernel::boot_specs());
+    let document = document.map_err(|e| unreadable(etc, e.to_string()))?;
+    let trust = trust_in(etc, &document)?;
+    Ok((trust, document))
 }
 
-fn trust_of(etc: &Path, document: Result<Document, ConfigError>) -> Result<HostTrust, String> {
-    let unreadable = |e: String| format!("the host configuration in {}: {e}", etc.display());
-    let document = document.map_err(|e| unreadable(e.to_string()))?;
-    let vault = maknae_vault::vault_config_from_document(&document)
-        .map_err(|e| unreadable(e.to_string()))?;
+fn unreadable(etc: &Path, e: String) -> String {
+    format!("the host configuration in {}: {e}", etc.display())
+}
+
+fn trust_in(etc: &Path, document: &Document) -> Result<HostTrust, String> {
+    let vault = maknae_vault::vault_config_from_document(document)
+        .map_err(|e| unreadable(etc, e.to_string()))?;
     Ok(HostTrust {
         trust_domain: vault.deployment_id,
         ca_dir: etc.to_path_buf(),
@@ -31,8 +33,17 @@ fn trust_of(etc: &Path, document: Result<Document, ConfigError>) -> Result<HostT
 }
 
 #[cfg(test)]
+fn trust_of(
+    etc: &Path,
+    document: Result<Document, maknae_config::ConfigError>,
+) -> Result<HostTrust, String> {
+    trust_in(etc, &document.map_err(|e| unreadable(etc, e.to_string()))?)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_config::ConfigError;
     use std::os::unix::fs::PermissionsExt;
 
     const HOST: &str =
@@ -89,7 +100,7 @@ mod tests {
                 std::fs::Permissions::from_mode(0o640),
             )
             .unwrap();
-            let unowned = host_trust(&etc).unwrap_err();
+            let unowned = host_config(&etc).map(|(trust, _)| trust).unwrap_err();
             assert!(unowned.contains(&etc.display().to_string()), "{unowned}");
         }
     }

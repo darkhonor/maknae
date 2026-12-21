@@ -18,7 +18,7 @@ use super::network::{
 use super::probe::cosign_present;
 use super::proxy::{check_listener, proxy_url, signed_proxy};
 use super::render::{
-    global_args, image_by_digest, render, volume_dirs, Layout, RULESET_FILE, STATUS_FILE,
+    global_args, hardened, image_by_digest, render, volume_dirs, Layout, RULESET_FILE, STATUS_FILE,
 };
 use super::runtime::{
     cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
@@ -40,7 +40,7 @@ use maknae_launch_gate::{CutHandle, ToolOutput};
 use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::launch::confine::{Forward, PROXY_SOCKET};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
-use maknae_proto::launch_wire::OutputStream;
+use maknae_proto::launch_wire::{LaunchRefusalCode, OutputStream};
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
 use std::collections::BTreeSet;
@@ -1721,6 +1721,14 @@ impl<L: LaunchLayout> Podman<L> {
             launch.network.as_deref(),
         )
         .map_err(|_| TargetError::Render)?;
+        if launch.layout.rootful.is_some() {
+            if let Err(why) = hardened(&create) {
+                (self.say)(&format!(
+                    "maknae-launch: launch {hex} refused: its container would be unhardened: {why}"
+                ));
+                return Err(TargetError::Refused(LaunchRefusalCode::Unhardened));
+            }
+        }
         self.at(Step::Volumes, cut).await?;
         self.volume_dirs(req.signed)?;
         self.at(Step::Create, cut).await?;
@@ -5378,6 +5386,10 @@ mod tests {
     }
 
     fn rootful_bench(id: u8) -> Rootful {
+        rootful_bench_labelled(id, vec![PEOPLE_LABEL.into()])
+    }
+
+    fn rootful_bench_labelled(id: u8, label: Vec<String>) -> Rootful {
         let mut b = bench();
         b.id = id;
         let t = tempfile::tempdir_in("/tmp").unwrap();
@@ -5398,7 +5410,7 @@ mod tests {
                 run_path: &run,
             },
             owner,
-            vec![PEOPLE_LABEL.into()],
+            label,
             SocketLabel::Context(context.clone()),
             Arc::new(FakeRelays(Arc::clone(&relayed))),
             Arc::default(),
@@ -5581,6 +5593,37 @@ mod tests {
         }
         assert_eq!(running.wait().await, Ok(7));
         assert!(!b.dir().exists() && !f.state_dir().exists());
+    }
+
+    #[tokio::test]
+    async fn an_unhardened_rootful_render_is_refused_and_reported() {
+        for (n, label) in [
+            "--security-opt=label=disable",
+            "--security-opt=seccomp=unconfined",
+            "--security-opt=apparmor=unconfined",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let f = rootful_bench_labelled(140 + n as u8, vec![label.into()]);
+            let b = &f.b;
+            let r = b.request(&[], true);
+            let got = b.start(&r).await.err();
+            assert_eq!(
+                got,
+                Some(TargetError::Refused(LaunchRefusalCode::Unhardened)),
+                "{label}"
+            );
+            assert!(
+                !b.exec.calls().iter().any(|c| verb(c) == "create"),
+                "{label}"
+            );
+            assert!(SAID
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("unhardened") && l.contains(label)));
+        }
     }
 
     #[tokio::test(start_paused = true)]

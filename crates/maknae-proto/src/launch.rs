@@ -19,7 +19,9 @@ pub const RESERVED_CONTAINER_PATHS: [&str; 8] = [
 ];
 
 pub const RUNNER_SOCKET: &str = "/run/maknae-tool/run.sock";
-pub const RUNNER_AGENT_SOCKET: &str = "/run/maknae-tool/agent.sock";
+pub const RUNNER_AGENT_SOCKET: &str = "/run/maknae-tool/run-agents.sock";
+pub const RUNNER_RELAY_SOCKET: &str = "/run/maknae-tool/relay.sock";
+pub const RUNNER_AGENT_RELAY_SOCKET: &str = "/run/maknae-tool/relay-agents.sock";
 
 pub const LAUNCH_SIGNING_CONTEXT: &[u8] = b"maknae.tool.launch.v1\0";
 pub const LAUNCH_FRAME_MAX: usize = 1 << 20;
@@ -45,6 +47,8 @@ pub const DEADLINE: &str = "deadline";
 pub const ISSUED: &str = "issued";
 pub const TASK: &str = "task";
 pub const SUBJECT_UID: &str = "subject.uid";
+/// The caller's SELinux context, read from its own connection and stamped by the kernel.
+pub const SUBJECT_CONTEXT: &str = "subject.context";
 pub const WORKSPACE_ROOT: &str = "workspace.root";
 pub const WORKSPACE_DEV: &str = "workspace.dev";
 pub const WORKSPACE_INO: &str = "workspace.ino";
@@ -186,6 +190,18 @@ mod tests {
             sig: crate::Bytes::new(zeroize::Zeroizing::new(vec![byte; 4])),
         });
         ob
+    }
+
+    #[test]
+    fn each_runner_has_an_order_socket_and_a_relay_socket() {
+        assert_eq!(RUNNER_SOCKET, "/run/maknae-tool/run.sock");
+        assert_eq!(RUNNER_AGENT_SOCKET, "/run/maknae-tool/run-agents.sock");
+        assert_eq!(RUNNER_RELAY_SOCKET, "/run/maknae-tool/relay.sock");
+        assert_eq!(
+            RUNNER_AGENT_RELAY_SOCKET,
+            "/run/maknae-tool/relay-agents.sock"
+        );
+        assert_eq!(SUBJECT_CONTEXT, "subject.context");
     }
 
     #[test]

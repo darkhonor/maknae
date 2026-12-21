@@ -72,25 +72,6 @@ pub fn accept_step(e: &io::Error) -> AcceptStep {
     }
 }
 
-pub fn refusal_code(why: Refusal) -> LaunchRefusalCode {
-    match why {
-        Refusal::BadSignature(_) => LaunchRefusalCode::BadSignature,
-        Refusal::Replayed => LaunchRefusalCode::Replayed,
-        Refusal::Expired => LaunchRefusalCode::Expired,
-        Refusal::Issued => LaunchRefusalCode::Issued,
-        Refusal::Seen => LaunchRefusalCode::Seen,
-        Refusal::Stops => LaunchRefusalCode::Stops,
-        Refusal::Frame => LaunchRefusalCode::Frame,
-        Refusal::Credentials => LaunchRefusalCode::Credentials,
-        Refusal::NotMine => LaunchRefusalCode::NotMine,
-        Refusal::WorkspaceMismatch => LaunchRefusalCode::WorkspaceMismatch,
-        Refusal::Inputs => LaunchRefusalCode::Inputs,
-        Refusal::UnknownLauncher => LaunchRefusalCode::UnknownLauncher,
-        Refusal::Clock => LaunchRefusalCode::Clock,
-        Refusal::Full => LaunchRefusalCode::Full,
-    }
-}
-
 pub async fn serve(
     listener: UnixListener,
     gate: Arc<Gate>,
@@ -506,7 +487,7 @@ impl Shared {
         let reg = match self.gate.register(open.launcher, open.seq) {
             Ok(reg) => reg,
             Err(why) => {
-                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                let _ = reply(&mut stream, &refused(why.code()));
                 return None;
             }
         };
@@ -514,7 +495,7 @@ impl Shared {
             Ok(frames) => frames,
             Err(why) => {
                 self.gate.refuse(reg, why);
-                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                let _ = reply(&mut stream, &refused(why.code()));
                 return None;
             }
         };
@@ -532,7 +513,7 @@ impl Shared {
         ) {
             Ok(admitted) => admitted,
             Err(why) => {
-                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                let _ = reply(&mut stream, &refused(why.code()));
                 return None;
             }
         };
@@ -831,7 +812,6 @@ mod switches {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_vault::launch_sig::LaunchSignatureError;
 
     #[test]
     fn an_accept_error_retries_backs_off_or_ends_by_its_cause() {
@@ -891,34 +871,5 @@ mod tests {
                 code: LaunchRefusalCode::Image
             }
         );
-    }
-
-    #[test]
-    fn each_refusal_travels_as_its_own_code() {
-        let pairs = [
-            (
-                Refusal::BadSignature(LaunchSignatureError::Unsigned),
-                LaunchRefusalCode::BadSignature,
-            ),
-            (Refusal::Replayed, LaunchRefusalCode::Replayed),
-            (Refusal::Expired, LaunchRefusalCode::Expired),
-            (Refusal::Issued, LaunchRefusalCode::Issued),
-            (Refusal::Seen, LaunchRefusalCode::Seen),
-            (Refusal::Stops, LaunchRefusalCode::Stops),
-            (Refusal::Frame, LaunchRefusalCode::Frame),
-            (Refusal::Credentials, LaunchRefusalCode::Credentials),
-            (Refusal::NotMine, LaunchRefusalCode::NotMine),
-            (
-                Refusal::WorkspaceMismatch,
-                LaunchRefusalCode::WorkspaceMismatch,
-            ),
-            (Refusal::Inputs, LaunchRefusalCode::Inputs),
-            (Refusal::UnknownLauncher, LaunchRefusalCode::UnknownLauncher),
-            (Refusal::Clock, LaunchRefusalCode::Clock),
-            (Refusal::Full, LaunchRefusalCode::Full),
-        ];
-        for (why, code) in pairs {
-            assert_eq!(refusal_code(why), code, "{why:?}");
-        }
     }
 }

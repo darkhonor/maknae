@@ -105,6 +105,7 @@ pub enum LaunchRefusalCode {
     Mount,
     Runtime,
     Confine,
+    Unhardened,
 }
 
 impl LaunchRefusalCode {
@@ -134,6 +135,7 @@ impl LaunchRefusalCode {
             LaunchRefusalCode::Mount => "mount",
             LaunchRefusalCode::Runtime => "runtime",
             LaunchRefusalCode::Confine => "confine",
+            LaunchRefusalCode::Unhardened => "unhardened",
         }
     }
 }
@@ -251,7 +253,8 @@ mod tests {
             Image => Some(Mount),
             Mount => Some(Runtime),
             Runtime => Some(Confine),
-            Confine => None,
+            Confine => Some(Unhardened),
+            Unhardened => None,
         }
     }
 
@@ -262,7 +265,7 @@ mod tests {
     #[test]
     fn every_refusal_code_is_listed_once() {
         let all = codes();
-        assert_eq!(all.len(), 23);
+        assert_eq!(all.len(), 24);
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{a:?}");
         }
@@ -297,6 +300,7 @@ mod tests {
                 "mount",
                 "runtime",
                 "confine",
+                "unhardened",
             ]
         );
     }

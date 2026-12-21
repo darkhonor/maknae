@@ -13,6 +13,7 @@ use maknae_proto::launch::{
     IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, STDIN_SHA256, SUBJECT_UID,
     TASK, VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
 };
+use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{
     is_identity_hex, HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId,
     WireAttr, WireObligation,
@@ -48,6 +49,28 @@ pub enum Refusal {
     Full,
 }
 
+impl Refusal {
+    /// The code a refusal travels as.
+    pub fn code(self) -> LaunchRefusalCode {
+        match self {
+            Refusal::BadSignature(_) => LaunchRefusalCode::BadSignature,
+            Refusal::Replayed => LaunchRefusalCode::Replayed,
+            Refusal::Expired => LaunchRefusalCode::Expired,
+            Refusal::Issued => LaunchRefusalCode::Issued,
+            Refusal::Seen => LaunchRefusalCode::Seen,
+            Refusal::Stops => LaunchRefusalCode::Stops,
+            Refusal::Frame => LaunchRefusalCode::Frame,
+            Refusal::Credentials => LaunchRefusalCode::Credentials,
+            Refusal::NotMine => LaunchRefusalCode::NotMine,
+            Refusal::WorkspaceMismatch => LaunchRefusalCode::WorkspaceMismatch,
+            Refusal::Inputs => LaunchRefusalCode::Inputs,
+            Refusal::UnknownLauncher => LaunchRefusalCode::UnknownLauncher,
+            Refusal::Clock => LaunchRefusalCode::Clock,
+            Refusal::Full => LaunchRefusalCode::Full,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopRequest {
     Task(TaskId),
@@ -67,6 +90,7 @@ pub enum GateError {
 pub struct NotDurable;
 
 pub const MAX_TASK_STOPS_PER_LAUNCHER: usize = 1024;
+const ORDERED: LauncherId = LauncherId([0; 16]);
 pub const MAX_TASK_CUTOFFS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +325,29 @@ impl Gate {
             seq: seq.0,
             helper_seq,
         })
+    }
+
+    /// A launch the kernel ordered itself: no launcher holds it, so a task or scope stop, its own
+    /// [`Gate::stop_launch`] or its deadline cuts it.
+    pub fn admit_ordered(
+        &self,
+        signed: &WireObligation,
+        credentials: &LaunchCredentials,
+        inputs: &LaunchInputs,
+        workspace: Option<&OwnedFd>,
+    ) -> Result<Admitted, Refusal> {
+        let reg = self.register(ORDERED, LaunchSeq(1))?;
+        self.admit(&reg, signed, credentials, inputs, workspace)
+    }
+
+    /// Cuts the one launch the kernel's `Stop` names.
+    pub fn stop_launch(&self, invocation: InvocationId) {
+        let mut st = self.lock();
+        if let Some(r) = st.running.remove(&invocation) {
+            st.journal
+                .note(|o| o.exits.push((invocation, LaunchExit::Stopped)));
+            r.cut.send_replace(Some(Cut::Stopped));
+        }
     }
 
     /// A registration whose frames could not be read: recorded, and nothing launches.
@@ -910,6 +957,95 @@ mod tests {
 
     fn pending_on_disk(r: &Rig) -> Pending {
         ciborium::from_reader(r.read_state(PENDING_FILE).as_slice()).unwrap()
+    }
+
+    fn ordered(g: &Gate, ob: &WireObligation) -> Result<Admitted, Refusal> {
+        g.admit_ordered(ob, &bare(ob), &LaunchInputs::default(), None)
+    }
+
+    #[test]
+    fn each_refusal_travels_as_its_own_code() {
+        let pairs = [
+            (
+                Refusal::BadSignature(LaunchSignatureError::Unsigned),
+                LaunchRefusalCode::BadSignature,
+            ),
+            (Refusal::Replayed, LaunchRefusalCode::Replayed),
+            (Refusal::Expired, LaunchRefusalCode::Expired),
+            (Refusal::Issued, LaunchRefusalCode::Issued),
+            (Refusal::Seen, LaunchRefusalCode::Seen),
+            (Refusal::Stops, LaunchRefusalCode::Stops),
+            (Refusal::Frame, LaunchRefusalCode::Frame),
+            (Refusal::Credentials, LaunchRefusalCode::Credentials),
+            (Refusal::NotMine, LaunchRefusalCode::NotMine),
+            (
+                Refusal::WorkspaceMismatch,
+                LaunchRefusalCode::WorkspaceMismatch,
+            ),
+            (Refusal::Inputs, LaunchRefusalCode::Inputs),
+            (Refusal::UnknownLauncher, LaunchRefusalCode::UnknownLauncher),
+            (Refusal::Clock, LaunchRefusalCode::Clock),
+            (Refusal::Full, LaunchRefusalCode::Full),
+        ];
+        for (why, code) in pairs {
+            assert_eq!(why.code(), code, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn an_ordered_launch_is_admitted_without_a_launcher_and_cut_only_by_its_own_stop() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let one = ordered(&g, &r.signed(1, Some(task(1)))).unwrap();
+        let two = ordered(&g, &r.signed(2, None)).unwrap();
+        assert!(ran(&g, &one) && ran(&g, &two));
+        assert_eq!(
+            ordered(&g, &r.signed(1, None)).unwrap_err(),
+            Refusal::Replayed
+        );
+        let mut other = r.unsigned(3, None);
+        other
+            .params
+            .insert(SUBJECT_UID.into(), WireAttr::Int(i64::from(r.euid() + 1)));
+        assert_eq!(ordered(&g, &r.sign(other)).unwrap_err(), Refusal::NotMine);
+        let mut stolen = LaunchCredentials::new([9; 16]);
+        credential(PULL_IDENTITY).deliver_as_pull_identity(&mut stolen);
+        assert_eq!(
+            g.admit_ordered(&r.signed(4, None), &stolen, &LaunchInputs::default(), None)
+                .unwrap_err(),
+            Refusal::Credentials
+        );
+
+        g.stop_launch(two.invocation);
+        assert_eq!(two.cut.now(), Some(Cut::Stopped));
+        assert!(ran(&g, &one));
+        g.stop_launch(InvocationId([0xee; 16]));
+        assert!(ran(&g, &one));
+        g.stop_task(launcher(7), task(1), LaunchSeq(0)).unwrap();
+        assert_eq!(one.cut.now(), Some(Cut::Stopped));
+        let after = ordered(&g, &r.signed(5, None)).unwrap();
+        assert!(ran(&g, &after));
+    }
+
+    #[test]
+    fn an_ordered_workspace_must_be_the_signed_directory() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let dir = r.work_dir("ws");
+        let ob = r.mounting(6, &dir);
+        let fd = maknae_io::open_directory_for_delegation(&dir).unwrap();
+        let other = maknae_io::open_directory_for_delegation(&r.work_dir("other")).unwrap();
+        for given in [None, Some(&other)] {
+            assert_eq!(
+                g.admit_ordered(&ob, &bare(&ob), &LaunchInputs::default(), given)
+                    .unwrap_err(),
+                Refusal::WorkspaceMismatch
+            );
+        }
+        let ob = r.mounting(7, &dir);
+        assert!(g
+            .admit_ordered(&ob, &bare(&ob), &LaunchInputs::default(), Some(&fd))
+            .is_ok());
     }
 
     #[test]
