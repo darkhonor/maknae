@@ -32,6 +32,16 @@ fn one_uid_cannot_take_the_whole_relay_budget() {
 }
 
 #[test]
+fn dropping_one_of_a_uids_holds_leaves_the_other_counted() {
+    let budget = RelayBudget::new(8, 2);
+    let first = budget.take(1).unwrap();
+    let _second = budget.take(1).unwrap();
+    drop(first);
+    let _third = budget.take(1).unwrap();
+    assert_eq!(budget.take(1).err(), Some(Bound::PerUid));
+}
+
+#[test]
 fn a_refused_take_holds_nothing() {
     let budget = RelayBudget::new(1, 1);
     let held = budget.take(7).unwrap();
