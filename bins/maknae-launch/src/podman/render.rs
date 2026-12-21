@@ -730,12 +730,11 @@ const BARE: [&str; 4] = [
     "--interactive",
 ];
 
-/// A namespace option's allowed value: no network, or the rootless render's kept id.
+/// A namespace option's allowed value: no network. The rootful render joins no other namespace.
 fn allowed_namespace(name: &str, value: Option<&str>) -> Option<bool> {
     let allowed = match name {
         "--network" | "--net" => value == Some("none"),
-        "--userns" => value == Some("keep-id"),
-        "--pid" | "--ipc" | "--uts" | "--cgroupns" => false,
+        "--userns" | "--pid" | "--ipc" | "--uts" | "--cgroupns" => false,
         _ => return None,
     };
     Some(allowed)
@@ -1796,6 +1795,14 @@ mod tests {
                 assert!(hardened(&rendered).is_err());
                 continue;
             }
+            if layout.rootful.is_none() {
+                assert_eq!(
+                    hardened(&rendered),
+                    Err("--userns=keep-id is rendered".to_owned()),
+                    "hardened() judges rootful renders only"
+                );
+                continue;
+            }
             assert_eq!(hardened(&rendered), Ok(()), "{rendered:?}");
             let user = rendered
                 .iter()
@@ -1908,10 +1915,18 @@ mod tests {
             hardened(&split_value_read_as_a_flag),
             Err("--label is rendered".to_owned())
         );
-        for allowed in [["--network", "none"], ["--userns", "keep-id"]] {
+        assert_eq!(
+            hardened_but(&["--user=1000:1000", "--network", "none"]),
+            Ok(())
+        );
+        for keep_id in [&["--userns", "keep-id"][..], &["--userns=keep-id"]] {
             let mut user = vec!["--user=1000:1000"];
-            user.extend(allowed);
-            assert_eq!(hardened_but(&user), Ok(()), "{allowed:?}");
+            user.extend(keep_id);
+            assert_eq!(
+                hardened_but(&user),
+                Err("--userns=keep-id is rendered".to_owned()),
+                "a rootful launch keeps no id"
+            );
         }
         assert_eq!(
             hardened_but(&["--user=1000:1000", "--hostname=host"]),
