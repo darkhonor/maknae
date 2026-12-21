@@ -131,8 +131,7 @@ where
     let (frames, mut queued) = mpsc::channel::<RunOutput>(RELAY_FRAMES);
     let reading = tokio::spawn(async move {
         while let Ok(frame) = read_framed::<RunOutput, _>(&mut relay).await {
-            let end = matches!(frame, RunOutput::End { .. });
-            if frames.send(frame).await.is_err() || end {
+            if frames.send(frame).await.is_err() {
                 break;
             }
         }
