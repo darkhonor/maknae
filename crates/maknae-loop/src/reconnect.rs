@@ -100,8 +100,12 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
 
     /// A socket that is gone is no helper; one in a directory another uid may write is refused.
     async fn connect(&self) -> Result<HelperLauncher, LaunchError> {
-        match maknae_io::owned_socket_from(&self.from, &self.socket, maknae_io::effective_uid()) {
-            Ok(()) => HelperLauncher::connect(&self.socket).await,
+        match maknae_io::owned_socket_target_from(
+            &self.from,
+            &self.socket,
+            maknae_io::effective_uid(),
+        ) {
+            Ok(judged) => HelperLauncher::connect(&judged).await,
             Err(IoError::Io {
                 kind: IoKind::NotFound,
                 ..

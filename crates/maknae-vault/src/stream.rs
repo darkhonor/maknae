@@ -205,7 +205,7 @@ impl AuthenticatedStream {
         &self.peer_creds
     }
 
-    /// The peer's SELinux context, read at accept; `None` where SELinux is absent and on a client stream.
+    /// The peer's SELinux context; `None` where SELinux is absent.
     pub fn peer_context(&self) -> Option<&str> {
         self.peer_context.as_deref()
     }
