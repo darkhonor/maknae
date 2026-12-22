@@ -823,6 +823,13 @@ violation runner-top-reparent 'allow maknae_tool_run_people_t maknae_tool_run_ru
 violation people-agents-held-mounton 'allow maknae_tool_run_people_t maknae_tool_run_agents_held_t:dir mounton;' maknae_tool_run_people_t dir
 violation people-watch-agents-state 'allow maknae_tool_run_people_t maknae_tool_run_agents_state_t:dir watch;' maknae_tool_run_people_t dir
 violation agents-watch-people-held 'allow maknae_tool_run_agents_t maknae_tool_run_people_held_t:file watch_reads;' maknae_tool_run_agents_t file
+violation agents-ptrace-people 'allow maknae_tool_run_agents_t maknae_tool_run_people_t:process ptrace;' maknae_tool_run_agents_t process
+violation people-proc-agents-dir 'allow maknae_tool_run_people_t maknae_tool_run_agents_t:dir search;' maknae_tool_run_people_t dir
+violation people-proc-agents 'allow maknae_tool_run_people_t maknae_tool_run_agents_t:file read;' maknae_tool_run_people_t file
+violation people-proc-agents-link 'allow maknae_tool_run_people_t maknae_tool_run_agents_t:lnk_file read;' maknae_tool_run_people_t lnk_file
+violation agents-proc-people-dir 'allow maknae_tool_run_agents_t maknae_tool_run_people_t:dir search;' maknae_tool_run_agents_t dir
+violation agents-proc-people-link 'allow maknae_tool_run_agents_t maknae_tool_run_people_t:lnk_file read;' maknae_tool_run_agents_t lnk_file
+violation agents-people-held-dir 'allow maknae_tool_run_agents_t maknae_tool_run_people_held_t:dir search;' maknae_tool_run_agents_t dir
 violation tool-runner-cred 'allow maknae_tool_t maknae_tool_run_people_cred_t:file read;' maknae_tool_t file
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
