@@ -342,10 +342,6 @@ mcs_constrained(maknae_tool_t)
 allow maknaed_t maknae_launch_etc_t:dir { open read search getattr };
 allow maknaed_t maknae_launch_etc_t:file { read open getattr };
 
-allow maknae_agentd_t maknae_launch_runtime_t:dir { getattr search };
-allow maknae_agentd_t maknae_launch_sock_t:sock_file { getattr write };
-allow maknae_agentd_t maknae_launch_t:unix_stream_socket connectto;
-
 domtrans_pattern({ staff_t user_t }, maknae_launch_exec_t, maknae_launch_user_t)
 role staff_r types { maknae_launch_user_t maknae_tool_t };
 role user_r types { maknae_launch_user_t maknae_tool_t };

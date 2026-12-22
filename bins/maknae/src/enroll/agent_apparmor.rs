@@ -399,7 +399,6 @@ mod tests {
             ("/run/credentials/maknae-agent@*.service/**", "r"),
             ("/run/maknae-agent/maknaed.sock", "rw"),
             ("/run/maknae-agent/control.sock", "rw"),
-            ("owner /run/maknae-launch/*/launch.sock", "rw"),
             ("owner @{MAKNAE_AGENT_HOMES}/**", "rwk"),
             ("owner @{PROC}/@{pid}/cgroup", "r"),
             ("@{PROC}/@{pid}/net/", "r"),
@@ -423,13 +422,8 @@ mod tests {
     }
 
     #[test]
-    fn agentd_may_connect_only_to_its_own_helper_socket() {
-        let launch: Vec<String> = rules()
-            .into_iter()
-            .filter(|l| l.contains("/run/maknae-launch"))
-            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
-        assert_eq!(launch, ["owner /run/maknae-launch/*/launch.sock rw,"]);
+    fn agentd_is_granted_no_launch_helper_path() {
+        assert!(!rules().iter().any(|l| l.contains("maknae-launch")));
     }
 
     #[test]

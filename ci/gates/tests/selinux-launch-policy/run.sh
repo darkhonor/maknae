@@ -72,12 +72,12 @@ quiet() {
   [ -n "$r" ] && ok "dontaudit $1 $2:$3 $4" || bad "no dontaudit $1 $2:$3 $4"
 }
 
-has maknae_agentd_t maknae_launch_runtime_t dir search
+for p in search getattr; do never maknae_agentd_t maknae_launch_runtime_t dir "$p"; done
 for t in user_home_t maknae_agent_home_t; do never maknae_tool_run_t "$t" lnk_file read; done
 for p in create unlink; do never maknae_tool_relay_t cgroup_t file "$p"; done
 has maknae_tool_relay_t cgroup_t file write
-has maknae_agentd_t maknae_launch_sock_t sock_file write
-has maknae_agentd_t maknae_launch_t unix_stream_socket connectto
+for p in write getattr; do never maknae_agentd_t maknae_launch_sock_t sock_file "$p"; done
+never maknae_agentd_t maknae_launch_t unix_stream_socket connectto
 for p in create unlink setattr getattr; do has maknae_launch_t maknae_launch_sock_t sock_file "$p"; done
 has maknae_launch_t maknae_agentd_t fd use
 for p in open read search getattr; do has maknae_launch_t maknae_agent_home_t dir "$p"; done
