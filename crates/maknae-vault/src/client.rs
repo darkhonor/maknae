@@ -25,7 +25,7 @@ use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::sign::CertifiedKey;
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use vaultrs::client::{Client, VaultClient, VaultClientSettings, VaultClientSettingsBuilder};
@@ -259,8 +259,49 @@ pub struct PlaneClient {
     secret_source_kind: CredentialSourceKind,
     vault_addr: String,
     vault_ca: PathBuf,
-    /// An AppRole token this client logged in for and has not revoked.
-    token_live: Arc<AtomicBool>,
+    token: TokenSlot,
+}
+
+/// The AppRole token a client logged in for and has not revoked, and the latest instant it
+/// can still be valid (`None`: Vault gave it no TTL). Only that instant passing proves it dead.
+#[derive(Clone, Default)]
+struct TokenSlot(Arc<std::sync::Mutex<Option<Option<std::time::Instant>>>>);
+
+impl TokenSlot {
+    fn get(&self) -> std::sync::MutexGuard<'_, Option<Option<std::time::Instant>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Vault issued or renewed the token for `lease` seconds, counted from now, after its
+    /// answer arrived, so the instant is never earlier than Vault's own.
+    fn leased(&self, lease: u64) {
+        *self.get() = Some(
+            (lease > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(lease)),
+        );
+    }
+
+    fn renewed(&self, lease: u64) {
+        let mut held = self.get();
+        if held.is_some() && lease > 0 {
+            *held = Some(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(lease),
+            ));
+        }
+    }
+
+    fn live(&self) -> bool {
+        match *self.get() {
+            Some(Some(until)) => std::time::Instant::now() < until,
+            Some(None) => true,
+            None => false,
+        }
+    }
+
+    fn revoked(&self) {
+        *self.get() = None;
+    }
 }
 
 fn member_credentials_dir(credentials_dir_env: Option<&str>) -> Result<PathBuf, VaultError> {
@@ -810,7 +851,7 @@ impl PlaneClient {
             secret_source_kind,
             vault_addr: addr.to_string(),
             vault_ca,
-            token_live: Arc::new(AtomicBool::new(false)),
+            token: TokenSlot::default(),
         })
     }
 
@@ -866,7 +907,7 @@ impl PlaneClient {
             PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => {
                 let token = auth.authenticate(&client).await?;
                 client.set_token(token.client_token.expose());
-                self.token_live.store(true, Ordering::Release);
+                self.token.leased(token.lease_duration);
                 // Record the actual lease so the supervisor loop (spawn_supervisor) renews on
                 // the real TTL; surface a non-renewable token (a role misconfig) rather than
                 // silently failing later.
@@ -1035,7 +1076,7 @@ impl PlaneClient {
             deployment_id: self.deployment_id.clone(),
             pki_int_mount: self.pki_int_mount.clone(),
             plane_key: self.plane_key,
-            token_live: Arc::clone(&self.token_live),
+            token: self.token.clone(),
         }
     }
 
@@ -1066,9 +1107,7 @@ impl PlaneClient {
             }
             *guard = None;
         }
-        if !self.auth.token_source().revoked_by_the_client()
-            || !self.token_live.load(Ordering::Acquire)
-        {
+        if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
             return Ok(());
         }
         // BOUNDED (#240, review round 4): the kernel aborts the credential
@@ -1092,14 +1131,12 @@ impl PlaneClient {
         &self,
         client: &VaultClient,
     ) -> Option<Result<(), vaultrs::error::ClientError>> {
-        if !self.auth.token_source().revoked_by_the_client()
-            || !self.token_live.load(Ordering::Acquire)
-        {
+        if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
             return None;
         }
         let revoked = vaultrs::token::revoke_self(client).await;
         if revoked.is_ok() {
-            self.token_live.store(false, Ordering::Release);
+            self.token.revoked();
         }
         Some(revoked)
     }
@@ -1144,7 +1181,7 @@ pub(crate) struct SupervisorCtx {
     deployment_id: String,
     pki_int_mount: String,
     plane_key: PlaneKey,
-    token_live: Arc<AtomicBool>,
+    token: TokenSlot,
 }
 
 impl SupervisorCtx {
@@ -1168,14 +1205,12 @@ impl SupervisorCtx {
     /// fresh lease so the caller can compute the next cadence / retry budget.
     pub(crate) async fn renew_token_once(&self) -> Result<u64, VaultError> {
         let c = self.client.lock().await;
-        let auth = vaultrs::token::renew_self(&*c, None).await.map_err(|e| {
-            if matches!(e, vaultrs::error::ClientError::APIError { code: 403, .. }) {
-                self.token_lapsed();
-            }
-            VaultError::Renew(crate::vault_error_text(&e))
-        })?;
+        let auth = vaultrs::token::renew_self(&*c, None)
+            .await
+            .map_err(|e| VaultError::Renew(crate::vault_error_text(&e)))?;
         self.lease_secs
             .store(auth.lease_duration, Ordering::Relaxed);
+        self.token.renewed(auth.lease_duration);
         Ok(auth.lease_duration)
     }
 
@@ -1185,11 +1220,6 @@ impl SupervisorCtx {
     /// `PlaneClient::shutdown` / the old `spawn_renewal`'s `expire` closure. Used when
     /// the renewal retry budget is exhausted (`RetryAction::FailClosed`) and when
     /// leaf-rotation fails sustainedly.
-    /// Vault has said the token is gone, so shutdown sends it no revoke.
-    pub(crate) fn token_lapsed(&self) {
-        self.token_live.store(false, Ordering::Release);
-    }
-
     pub(crate) fn expire_now(&self) -> VaultError {
         let mut guard = self.identity.write().expect("identity lock poisoned");
         if let Some(slot) = self
@@ -1912,7 +1942,7 @@ mod tests {
             assert!(user.revoke_minted_token(&held).await.is_none());
             let held = approle.client.lock().await;
             assert!(approle.revoke_minted_token(&held).await.is_none());
-            approle.token_live.store(true, Ordering::Release);
+            approle.token.leased(0);
             assert!(matches!(
                 approle.revoke_minted_token(&held).await,
                 Some(Err(_))
@@ -1937,7 +1967,7 @@ mod tests {
             MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
         )
         .unwrap();
-        approle.token_live.store(true, Ordering::Release);
+        approle.token.leased(0);
         let rt = current_thread(true);
         rt.block_on(async {
             for (label, client, waits) in [("user", user, false), ("approle", approle, true)] {
@@ -2379,31 +2409,41 @@ mod tests {
         }
     }
 
+    fn auth_reply(lease: u64) -> String {
+        format!(
+            r#"{{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{{"client_token":"hvs.sentinel-874","accessor":"a","policies":[],"token_policies":[],"metadata":null,"lease_duration":{lease},"renewable":true,"entity_id":"","token_type":"service","orphan":true}}}}"#
+        )
+    }
+
     /// An AppRole client against a stub Vault whose login answers `login`, whose
-    /// revoke-self answers each of `revokes` in turn, then 403, and whose renew-self
-    /// answers `renew`; `pki/sign` fails.
+    /// revoke-self answers each of `revokes` in turn, then 403; `pki/sign` fails.
     fn stub_member(
         tag: &str,
         login: u16,
         revokes: &[u16],
     ) -> (crate::stub_vault::StubVault, DispatchFixture, PlaneClient) {
-        stub_member_renewing(tag, login, revokes, 500)
+        stub_member_renewing(tag, login, 3600, revokes, (500, 0))
     }
 
+    /// As [`stub_member`], with a token leased for `lease` seconds and renew-self
+    /// answering `renew`: its status, and the lease it grants on 200.
     fn stub_member_renewing(
         tag: &str,
         login: u16,
+        lease: u64,
         revokes: &[u16],
-        renew: u16,
+        renew: (u16, u64),
     ) -> (crate::stub_vault::StubVault, DispatchFixture, PlaneClient) {
         let queue = std::sync::Mutex::new(std::collections::VecDeque::from(revokes.to_vec()));
         let vault = crate::stub_vault::StubVault::start(move |_, path| {
             if path.ends_with("/login") && login == 200 {
-                (200, r#"{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{"client_token":"hvs.sentinel-874","accessor":"a","policies":[],"token_policies":[],"metadata":null,"lease_duration":3600,"renewable":true,"entity_id":"","token_type":"service","orphan":true}}"#.into())
+                (200, auth_reply(lease))
             } else if path.ends_with("/login") {
                 (login, r#"{"errors":["sentinel-874-login"]}"#.into())
+            } else if path.ends_with("/renew-self") && renew.0 == 200 {
+                (200, auth_reply(renew.1))
             } else if path.ends_with("/renew-self") {
-                (renew, r#"{"errors":["sentinel-874-renew"]}"#.into())
+                (renew.0, r#"{"errors":["permission denied"]}"#.into())
             } else if path.ends_with("/revoke-self") {
                 let status = queue.lock().unwrap().pop_front().unwrap_or(403);
                 (status, r#"{"errors":["sentinel-874-revoke"]}"#.into())
@@ -2477,25 +2517,51 @@ mod tests {
     }
 
     #[test]
-    fn a_token_vault_says_is_gone_is_not_revoked_at_shutdown() {
-        let (vault, _fx, client) = stub_member_renewing("874-lapsed", 200, &[500], 403);
+    fn a_renewal_refused_with_403_leaves_the_token_to_be_revoked() {
+        let (vault, _fx, client) =
+            stub_member_renewing("874-renew-403", 200, 3600, &[500, 204], (403, 0));
         let rt = current_thread(false);
         assert!(rt.block_on(client.mint()).is_err());
         assert!(rt
             .block_on(client.supervisor_ctx().renew_token_once())
             .is_err());
         assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 2);
+    }
+
+    #[test]
+    fn a_token_past_its_ttl_by_the_clients_clock_is_not_revoked() {
+        let (vault, _fx, client) = stub_member_renewing("874-expired", 200, 1, &[500], (500, 0));
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        assert_eq!(revokes_sent(&vault), 1);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
         assert_eq!(revokes_sent(&vault), 1);
     }
 
     #[test]
-    fn a_renewal_that_fails_otherwise_leaves_the_token_to_be_revoked() {
-        let (vault, _fx, client) = stub_member_renewing("874-renew-500", 200, &[500, 204], 500);
+    fn a_renewed_token_is_revoked_past_its_first_ttl() {
+        let (vault, _fx, client) =
+            stub_member_renewing("874-renewed", 200, 1, &[500, 204], (200, 3600));
         let rt = current_thread(false);
         assert!(rt.block_on(client.mint()).is_err());
-        assert!(rt
-            .block_on(client.supervisor_ctx().renew_token_once())
-            .is_err());
+        assert_eq!(
+            rt.block_on(client.supervisor_ctx().renew_token_once())
+                .unwrap(),
+            3600
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 2);
+    }
+
+    #[test]
+    fn a_token_with_no_ttl_stays_live_until_revoked() {
+        let (vault, _fx, client) =
+            stub_member_renewing("874-no-ttl", 200, 0, &[500, 204], (500, 0));
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
         assert_eq!(rt.block_on(client.shutdown()), Ok(()));
         assert_eq!(revokes_sent(&vault), 2);
     }

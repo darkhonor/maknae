@@ -505,9 +505,9 @@ fn a_revoke_that_failed_is_journalled_as_a_token_left_to_its_ttl_and_never_as_re
     assert_eq!(
         *said.lock().unwrap(),
         [
-            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (its Vault client stayed busy) and lives until its TTL",
-            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (Vault refused the revoke or did not answer it) and lives until its TTL",
-            "its Vault token was not revoked (Vault refused the revoke or did not answer it) and lives until its TTL",
+            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (its Vault client stayed busy) and may stay valid until its TTL",
+            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked (Vault refused the revoke or did not answer it) and may stay valid until its TTL",
+            "its Vault token was not revoked (Vault refused the revoke or did not answer it) and may stay valid until its TTL",
         ]
     );
 }

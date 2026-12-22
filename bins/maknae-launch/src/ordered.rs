@@ -176,13 +176,13 @@ pub fn ended(
             Ok(())
         }
         (Ok(Served::Stopped), Some(cause)) => {
-            say(&format!("stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ({cause}) and lives until its TTL"));
+            say(&format!("stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ({cause}) and may stay valid until its TTL"));
             Ok(())
         }
         (Ok(Served::Ended(why)) | Err(why), unrevoked) => {
             if let Some(cause) = unrevoked {
                 say(&format!(
-                    "its Vault token was not revoked ({cause}) and lives until its TTL"
+                    "its Vault token was not revoked ({cause}) and may stay valid until its TTL"
                 ));
             }
             Err(why)
