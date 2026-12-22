@@ -20,6 +20,7 @@ use maknae_launch::podman::runtime::{self, RuntimeRefusal};
 use maknae_launch::podman::seam::{Exec, ExecChild, ExecSpec};
 use maknae_launch::podman::target::{drained, rm_retried, Podman, PodmanHost, Site};
 use maknae_launch::relay::{LISTEN_STDIN, SUBCOMMAND, UPSTREAM};
+use maknae_launch_gate::exit::End;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
@@ -591,7 +592,7 @@ pub fn rootful_only(site: &LaunchFile, file: &Path) -> Result<(), String> {
 
 /// Reads what the runner trusts, checks the host and serves its sockets until one fails or a
 /// signal stops it.
-pub fn main(args: impl IntoIterator<Item = String>, etc: &Path) -> Result<(), String> {
+pub fn main(args: impl IntoIterator<Item = String>, etc: &Path) -> Result<(), End> {
     let audience = crate::parse_args(args)?;
     let (trust, document) = crate::trust::host_config(etc)?;
     start(audience, trust, document)
@@ -602,7 +603,7 @@ pub fn start(
     audience: Audience,
     trust: HostTrust,
     document: maknae_config::Document,
-) -> Result<(), String> {
+) -> Result<(), End> {
     use maknae_launch::podman::exec::{HostExec, HostProc};
     use maknae_launch::podman::render::CONFINE_BINARY;
     use maknae_launch::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
@@ -611,7 +612,7 @@ pub fn start(
     maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     if maknae_io::effective_uid() != 0 {
-        return Err(RuntimeRefusal::RunnerNotRoot.to_string());
+        return Err(RuntimeRefusal::RunnerNotRoot.to_string().into());
     }
     let site_file = Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE);
     let site = maknae_config::load_launch_file_if_present(&site_file).map_err(|e| e.to_string())?;
@@ -1790,9 +1791,13 @@ mod tests {
     #[test]
     fn start_refuses_bad_arguments_and_an_untrusted_configuration() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let usage = main(args(&["--audience"]), dir.path()).unwrap_err();
+        let usage = main(args(&["--audience"]), dir.path())
+            .unwrap_err()
+            .to_string();
         assert!(usage.starts_with("usage:"), "{usage}");
-        let untrusted = main(args(&["--audience", "agents"]), dir.path()).unwrap_err();
+        let untrusted = main(args(&["--audience", "agents"]), dir.path())
+            .unwrap_err()
+            .to_string();
         assert!(
             untrusted.contains("the host configuration in"),
             "{untrusted}"
@@ -1819,7 +1824,7 @@ mod tests {
                 maknae_config::Document::from_sections_for_test(Vec::new())
             )
             .err(),
-            Some(RuntimeRefusal::RunnerNotRoot.to_string())
+            Some(End::Refused(RuntimeRefusal::RunnerNotRoot.to_string()))
         );
     }
 }

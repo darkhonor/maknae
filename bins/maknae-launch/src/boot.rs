@@ -794,6 +794,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
             return Err(format!("{flag} is given twice; {USAGE}"));
         }
     }
+    if agent.is_some() && socket.is_some() {
+        return Err(format!(
+            "--socket-dir is a person's; an agent's helper binds no launch socket; {USAGE}"
+        ));
+    }
     match (runtime, state) {
         (Some(runtime), Some(state)) => Ok(Dirs {
             socket: socket.unwrap_or_else(|| runtime.clone()),
@@ -959,6 +964,26 @@ mod tests {
                 "--socket-dir"
             ])),
             Err("--socket-dir needs a value".into())
+        );
+    }
+
+    #[test]
+    fn an_agents_helper_takes_no_socket_dir() {
+        let given = parse_args(args(&[
+            "--runtime-dir",
+            "/r",
+            "--state-dir",
+            "/s",
+            "--agent",
+            "hobi",
+            "--socket-dir",
+            "/run/maknae-launch/1001",
+        ]));
+        assert!(
+            given
+                .as_ref()
+                .is_err_and(|e| e.starts_with("--socket-dir is a person's")),
+            "{given:?}"
         );
     }
 

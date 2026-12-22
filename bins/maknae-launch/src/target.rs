@@ -4,17 +4,14 @@ use maknae_io::credential::LockedCredentials;
 use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs, ToolOutput};
 use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
 use maknae_proto::launch_wire::LaunchRefusalCode;
-use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
+use maknae_proto::WireObligation;
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// `launcher` and `seq` are the helper's own launch's, as `maknaed` opened it.
 pub struct LaunchRequest<'a> {
-    pub launcher: LauncherId,
-    pub seq: LaunchSeq,
     pub admitted: &'a Admitted,
     pub signed: &'a WireObligation,
     pub credentials: &'a LockedCredentials,
@@ -70,19 +67,24 @@ impl TargetError {
         }
     }
 
-    pub fn exit(self) -> LaunchExit {
-        let code = match self {
+    /// The code of a launch that did not start, or `None` for one that was cut.
+    pub fn not_started(&self) -> Option<LaunchRefusalCode> {
+        Some(match self {
             TargetError::Render => LaunchRefusalCode::Render,
             TargetError::Placement => LaunchRefusalCode::Placement,
             TargetError::Mask => LaunchRefusalCode::Mask,
             TargetError::Image => LaunchRefusalCode::Image,
             TargetError::Mount => LaunchRefusalCode::Mount,
             TargetError::Runtime { .. } => LaunchRefusalCode::Runtime,
-            TargetError::Stopped => return LaunchExit::Stopped,
-            TargetError::Refused(code) => code,
+            TargetError::Stopped => return None,
+            TargetError::Refused(code) => *code,
             TargetError::Confine { .. } => LaunchRefusalCode::Confine,
-        };
-        LaunchExit::NotStarted(code)
+        })
+    }
+
+    pub fn exit(self) -> LaunchExit {
+        self.not_started()
+            .map_or(LaunchExit::Stopped, LaunchExit::NotStarted)
     }
 }
 

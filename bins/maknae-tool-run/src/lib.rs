@@ -41,21 +41,6 @@ impl Audience {
         }
     }
 
-    pub fn socket(self) -> &'static str {
-        match self {
-            Audience::People => maknae_proto::launch::RUNNER_SOCKET,
-            Audience::Agents => maknae_proto::launch::RUNNER_AGENT_SOCKET,
-        }
-    }
-
-    /// The data-plane socket the kernel attaches a launch's relay on (#874).
-    pub fn relay_socket(self) -> &'static str {
-        match self {
-            Audience::People => maknae_proto::launch::RUNNER_RELAY_SOCKET,
-            Audience::Agents => maknae_proto::launch::RUNNER_AGENT_RELAY_SOCKET,
-        }
-    }
-
     pub fn member(self) -> maknae_vault::Audience {
         match self {
             Audience::People => maknae_vault::Audience::People,
@@ -143,22 +128,9 @@ mod tests {
     }
 
     #[test]
-    fn each_audience_has_its_own_group_socket_and_tree() {
+    fn each_audience_has_its_own_group_and_tree() {
         assert_eq!(Audience::People.group(), "maknae");
         assert_eq!(Audience::Agents.group(), "maknae-agents");
-        assert_eq!(Audience::People.socket(), "/run/maknae-tool/run.sock");
-        assert_eq!(
-            Audience::Agents.socket(),
-            "/run/maknae-tool/run-agents.sock"
-        );
-        assert_eq!(
-            Audience::People.relay_socket(),
-            "/run/maknae-tool/relay.sock"
-        );
-        assert_eq!(
-            Audience::Agents.relay_socket(),
-            "/run/maknae-tool/relay-agents.sock"
-        );
         assert_eq!(Audience::People.member(), maknae_vault::Audience::People);
         assert_eq!(Audience::Agents.member(), maknae_vault::Audience::Agents);
         assert_eq!(

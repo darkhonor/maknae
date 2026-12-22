@@ -2385,8 +2385,6 @@ mod tests {
         async fn start(&self, r: &Request) -> Result<Box<dyn Running>, TargetError> {
             self.podman
                 .start(LaunchRequest {
-                    launcher: maknae_proto::LauncherId([0xa5; 16]),
-                    seq: maknae_proto::LaunchSeq(1),
                     admitted: &r.admitted,
                     signed: &r.signed,
                     credentials: &r.credentials,
@@ -3824,8 +3822,6 @@ mod tests {
             let r = self.request(&[("workspace.mask", l(&[&mask]))], false);
             self.podman
                 .masks(&LaunchRequest {
-                    launcher: maknae_proto::LauncherId([0xa5; 16]),
-                    seq: maknae_proto::LaunchSeq(1),
                     admitted: &r.admitted,
                     signed: &r.signed,
                     credentials: &r.credentials,
@@ -3888,8 +3884,6 @@ mod tests {
         let masks = b
             .podman
             .masks(&LaunchRequest {
-                launcher: maknae_proto::LauncherId([0xa5; 16]),
-                seq: maknae_proto::LaunchSeq(1),
                 admitted: &r.admitted,
                 signed: &r.signed,
                 credentials: &r.credentials,
@@ -3907,8 +3901,6 @@ mod tests {
         let mut unsigned = r.signed.clone();
         unsigned.params.remove(tool_launch::WORKSPACE_ROOT);
         let req = |signed, workspace| LaunchRequest {
-            launcher: maknae_proto::LauncherId([0xa5; 16]),
-            seq: maknae_proto::LaunchSeq(1),
             admitted: &r.admitted,
             signed,
             credentials: &r.credentials,
@@ -3981,8 +3973,6 @@ mod tests {
             let placed = b.podman.place(
                 &b.hex(),
                 &LaunchRequest {
-                    launcher: maknae_proto::LauncherId([0xa5; 16]),
-                    seq: maknae_proto::LaunchSeq(1),
                     admitted: &r.admitted,
                     signed,
                     credentials: &r.credentials,
@@ -5021,8 +5011,6 @@ mod tests {
         let refused = b
             .podman
             .start(LaunchRequest {
-                launcher: maknae_proto::LauncherId([0xa5; 16]),
-                seq: maknae_proto::LaunchSeq(1),
                 admitted: &r.admitted,
                 signed: &r.signed,
                 credentials: &credentials,

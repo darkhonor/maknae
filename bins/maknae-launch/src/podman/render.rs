@@ -616,13 +616,6 @@ pub fn tool_label(context: &str, agent: bool) -> Result<Vec<String>, String> {
     labelled(context, agent, None)
 }
 
-/// [`tool_label`] for one rootful launch: the tool runs at the range's low level plus a pair of
-/// the categories above it chosen by `seed`, or at the low level alone where fewer than two lie
-/// above it.
-pub fn launch_label(context: &str, agent: bool, seed: [u8; 16]) -> Result<Vec<String>, String> {
-    labelled(context, agent, Some(seed))
-}
-
 fn labelled(context: &str, agent: bool, seed: Option<[u8; 16]>) -> Result<Vec<String>, String> {
     let domain = if agent {
         "maknae_launch_t"
@@ -1050,6 +1043,10 @@ pub fn render(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+
+    fn launch_label(context: &str, agent: bool, seed: [u8; 16]) -> Result<Vec<String>, String> {
+        super::labelled(context, agent, Some(seed))
+    }
     use maknae_io::anchor::{open_anchor, StrategyPref};
     use maknae_io::checks::AnchorRequired;
     use maknae_io::credential::{CredentialSlot, LaunchCredentials};

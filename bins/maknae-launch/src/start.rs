@@ -1,17 +1,21 @@
-pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+use maknae_launch_gate::exit::End;
+
+pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), End> {
     match args.nth(1).as_deref() {
-        Some(crate::relay::SUBCOMMAND) => crate::relay::start(args, maknae_io::cgroup::join),
+        Some(crate::relay::SUBCOMMAND) => {
+            crate::relay::start(args, maknae_io::cgroup::join).map_err(End::Refused)
+        }
         _ => run(),
     }
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run() -> Result<(), End> {
     maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
     let dirs = crate::boot::parse_args(std::env::args().skip(1))?;
     start(dirs)
 }
 
-fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
+fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     use crate::boot::{self, GateInputs};
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
@@ -40,13 +44,15 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             return Err(format!(
                 "the account {} does not exist; every launch pulls through maknae-proxy",
                 maknae_io::MAKNAE_PROXY_ACCOUNT
-            ))
+            )
+            .into())
         }
         Err(e) => {
             return Err(format!(
                 "the account {} could not be looked up: {e}",
                 maknae_io::MAKNAE_PROXY_ACCOUNT
-            ))
+            )
+            .into())
         }
     };
     let account = maknae_io::host_account(uid)
@@ -195,7 +201,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             .await,
         )
     })?;
-    served.map_err(|e| e.to_string())
+    served.map_err(|e| End::Ended(e.to_string()))
 }
 
 const OWN_CONTEXT: &str = "/proc/self/attr/current";

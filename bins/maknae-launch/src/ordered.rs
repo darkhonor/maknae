@@ -2,15 +2,16 @@
 //! the two sockets systemd passes, the order listener that serves the member's leaf to the
 //! kernel's alone, the held store, and the target an admitted order starts on.
 use crate::target::{LaunchRequest, Running, Target, TargetError};
+use maknae_launch_gate::exit::End;
 use maknae_launch_gate::held::HeldStore;
 use maknae_launch_gate::ordered::{
     relay_peer, BoxFuture, Launch, LaunchFailure, OrderServer, OrderedRequest, Orders, Say,
     Started, Subject, ORDER_IO_WITHIN,
 };
-use maknae_launch_gate::{Gate, LaunchExit, ToolOutput};
+use maknae_launch_gate::{Gate, ToolOutput};
 use maknae_proto::launch::SUBJECT_UID;
 use maknae_proto::launch_wire::LaunchRefusalCode;
-use maknae_proto::{LaunchSeq, LauncherId, WireAttr, WireObligation};
+use maknae_proto::{WireAttr, WireObligation};
 use maknae_vault::{
     ControlTrust, KernelOnly, PlaneClient, PlaneListener, RevokeFailure, ServerIdentity,
 };
@@ -97,7 +98,7 @@ pub fn serve_from_systemd(
     runtime: &tokio::runtime::Runtime,
     member: Member<'_>,
     client: impl FnOnce() -> Result<PlaneClient, String>,
-) -> Result<(), String> {
+) -> Result<(), End> {
     let kernel = kernel_only(host_uid)?;
     let control = control_trust(member.ca_dir)?;
     let names = std::env::var("LISTEN_FDNAMES").ok();
@@ -169,7 +170,7 @@ pub fn ended(
     served: Result<Served, String>,
     revoked: Result<(), RevokeFailure>,
     say: &Say,
-) -> Result<(), String> {
+) -> Result<(), End> {
     let unrevoked = revoked.err().map(|failure| match failure {
         RevokeFailure::Busy => "its Vault client stayed busy",
         RevokeFailure::Refused(_) => "Vault refused the revoke or did not answer it",
@@ -183,14 +184,22 @@ pub fn ended(
             say(&format!("stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ({cause}) and may stay valid until its TTL"));
             Ok(())
         }
-        (Ok(Served::Ended(why)) | Err(why), unrevoked) => {
-            if let Some(cause) = unrevoked {
-                say(&format!(
-                    "its Vault token was not revoked ({cause}) and may stay valid until its TTL"
-                ));
-            }
-            Err(why)
+        (Ok(Served::Ended(why)), unrevoked) => {
+            unrevoked_said(unrevoked, say);
+            Err(End::Ended(why))
         }
+        (Err(why), unrevoked) => {
+            unrevoked_said(unrevoked, say);
+            Err(End::Refused(why))
+        }
+    }
+}
+
+fn unrevoked_said(unrevoked: Option<&str>, say: &Say) {
+    if let Some(cause) = unrevoked {
+        say(&format!(
+            "its Vault token was not revoked ({cause}) and may stay valid until its TTL"
+        ));
     }
 }
 
@@ -331,14 +340,15 @@ impl Orders for HelperOrders {
 }
 
 fn failure(e: TargetError) -> LaunchFailure {
-    let cause = e.cause();
-    match e.exit() {
-        LaunchExit::NotStarted(code) => LaunchFailure::NotStarted { code, cause },
-        LaunchExit::Stopped | LaunchExit::Code(_) => LaunchFailure::Stopped,
+    match e.not_started() {
+        Some(code) => LaunchFailure::NotStarted {
+            code,
+            cause: e.cause(),
+        },
+        None => LaunchFailure::Stopped,
     }
 }
 
-/// The gate admitted an ordered launch under no launcher; the target reads neither field.
 pub struct OnTarget(pub Arc<dyn Target>);
 
 impl Launch for OnTarget {
@@ -349,8 +359,6 @@ impl Launch for OnTarget {
         Box::pin(async move {
             self.0
                 .start(LaunchRequest {
-                    launcher: LauncherId([0; 16]),
-                    seq: LaunchSeq(1),
                     admitted: request.admitted,
                     signed: request.signed,
                     credentials: request.credentials,

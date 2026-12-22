@@ -149,7 +149,6 @@ enum First {
 /// A launch the gate admitted and `Accepted` was said for; its exit goes back on `stream`.
 pub struct Accepted {
     pub stream: std::os::unix::net::UnixStream,
-    pub open: LaunchOpen,
     pub admitted: Admitted,
     pub signed: WireObligation,
     pub credentials: LockedCredentials,
@@ -485,7 +484,6 @@ impl Shared {
         let _ = reply(&mut stream, &LaunchDown::Accepted);
         Some(Accepted {
             stream,
-            open,
             admitted,
             signed,
             credentials,
@@ -534,7 +532,6 @@ pub async fn run(
 ) {
     let Accepted {
         mut stream,
-        open,
         admitted,
         signed,
         credentials,
@@ -548,8 +545,6 @@ pub async fn run(
         None => {
             let started = target
                 .start(LaunchRequest {
-                    launcher: open.launcher,
-                    seq: open.seq,
                     admitted: &admitted,
                     signed: &signed,
                     credentials: &credentials,

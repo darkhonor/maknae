@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     #[cfg(not(target_os = "linux"))]
-    let started: Result<(), String> = Err("tool execution is not built on macOS (#478)".into());
+    let started: Result<(), maknae_launch_gate::exit::End> =
+        Err(String::from("tool execution is not built on macOS (#478)").into());
     #[cfg(target_os = "linux")]
     let started = maknae_launch::start::dispatch(std::env::args());
     ExitCode::from(maknae_launch_gate::exit::status(

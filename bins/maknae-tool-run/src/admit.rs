@@ -201,35 +201,31 @@ fn looked_up(e: &io::Error) -> RunnerRefusal {
     }
 }
 
-/// The peer's primary gid, when its uid may use this audience's socket now: the people's socket
-/// takes a `maknae` member that is not an agent, the agents' socket a `maknae-agents` member
-/// with an entry in the agent map.
-pub fn admit_peer(
-    audience: Audience,
-    peer_uid: u32,
-    id: &dyn Identity,
-) -> Result<u32, RunnerRefusal> {
-    if peer_uid == 0 {
+/// The primary gid of `uid`, when it belongs to this audience now: the people's audience is a
+/// `maknae` member that is not an agent, the agents' a `maknae-agents` member with an entry in
+/// the agent map.
+pub fn audience_gid(audience: Audience, uid: u32, id: &dyn Identity) -> Result<u32, RunnerRefusal> {
+    if uid == 0 {
         return Err(RunnerRefusal::Root);
     }
     let group = audience.group();
-    if !id.in_group(peer_uid, group).map_err(|e| looked_up(&e))? {
+    if !id.in_group(uid, group).map_err(|e| looked_up(&e))? {
         return Err(RunnerRefusal::NotInGroup(group));
     }
-    let agent = id.is_agent(peer_uid).map_err(|e| looked_up(&e))?;
+    let agent = id.is_agent(uid).map_err(|e| looked_up(&e))?;
     if agent != (audience == Audience::Agents) {
         return Err(RunnerRefusal::WrongClass);
     }
-    id.primary_gid(peer_uid).map_err(|e| looked_up(&e))
+    id.primary_gid(uid).map_err(|e| looked_up(&e))
 }
 
-/// [`admit_peer`] for an order's signed subject, which is never a Maknae service account.
+/// [`audience_gid`] for an order's signed subject, which is never a Maknae service account.
 pub fn admit_subject(
     audience: Audience,
     uid: u32,
     id: &dyn Identity,
 ) -> Result<u32, RunnerRefusal> {
-    let gid = admit_peer(audience, uid, id)?;
+    let gid = audience_gid(audience, uid, id)?;
     for service in maknae_io::MAKNAE_DAEMON_ACCOUNTS {
         if id.in_group(uid, service).map_err(|e| looked_up(&e))? {
             return Err(RunnerRefusal::Service);
@@ -333,11 +329,11 @@ mod tests {
         every.groups.insert((0, maknae_io::MAKNAE_AGENTS_GROUP));
         every.agents.insert(0);
         assert_eq!(
-            admit_peer(Audience::People, 0, &every),
+            audience_gid(Audience::People, 0, &every),
             Err(RunnerRefusal::Root)
         );
         assert_eq!(
-            admit_peer(Audience::Agents, 0, &every),
+            audience_gid(Audience::Agents, 0, &every),
             Err(RunnerRefusal::Root)
         );
     }
@@ -345,11 +341,11 @@ mod tests {
     #[test]
     fn a_member_of_the_right_class_is_admitted_with_its_primary_gid() {
         assert_eq!(
-            admit_peer(Audience::People, ANN, &Fake::person(ANN)),
+            audience_gid(Audience::People, ANN, &Fake::person(ANN)),
             Ok(ANN + 7)
         );
         assert_eq!(
-            admit_peer(Audience::Agents, BOB, &Fake::agent(BOB)),
+            audience_gid(Audience::Agents, BOB, &Fake::agent(BOB)),
             Ok(BOB + 7)
         );
     }
@@ -361,7 +357,7 @@ mod tests {
             ..Fake::person(ANN)
         };
         assert_eq!(
-            admit_peer(Audience::People, ANN, &failing),
+            audience_gid(Audience::People, ANN, &failing),
             Err(RunnerRefusal::Lookup)
         );
         let mut in_group_only = Fake::person(ANN);
@@ -391,11 +387,11 @@ mod tests {
             }
         }
         assert_eq!(
-            admit_peer(Audience::People, ANN, &NoGid(in_group_only)),
+            audience_gid(Audience::People, ANN, &NoGid(in_group_only)),
             Err(RunnerRefusal::Lookup)
         );
         assert_eq!(
-            admit_peer(Audience::People, ANN, &NoMap(Fake::person(ANN))),
+            audience_gid(Audience::People, ANN, &NoMap(Fake::person(ANN))),
             Err(RunnerRefusal::Lookup)
         );
     }
@@ -409,7 +405,7 @@ mod tests {
         };
         let bounded = Bounded::within(Arc::new(hung), Duration::from_millis(50));
         assert_eq!(
-            admit_peer(Audience::People, ANN, &bounded),
+            audience_gid(Audience::People, ANN, &bounded),
             Err(RunnerRefusal::Lookup)
         );
         drop(release);
@@ -426,13 +422,13 @@ mod tests {
         for uid in [BOB, BOB + 1] {
             for _ in 0..LOOKUPS_IN_FLIGHT_PER_UID {
                 assert_eq!(
-                    admit_peer(Audience::People, uid, &bounded),
+                    audience_gid(Audience::People, uid, &bounded),
                     Err(RunnerRefusal::Lookup)
                 );
             }
         }
         assert_eq!(
-            admit_peer(Audience::People, ANN, &bounded),
+            audience_gid(Audience::People, ANN, &bounded),
             Err(RunnerRefusal::Busy)
         );
         drop(release);
@@ -444,7 +440,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(admit_peer(Audience::People, ANN, &bounded), Ok(ANN + 7));
+        assert_eq!(audience_gid(Audience::People, ANN, &bounded), Ok(ANN + 7));
     }
 
     #[test]
@@ -496,7 +492,7 @@ mod tests {
         );
         for _ in 0..LOOKUPS_IN_FLIGHT {
             assert_eq!(
-                admit_peer(Audience::People, ANN, &bounded),
+                audience_gid(Audience::People, ANN, &bounded),
                 Err(RunnerRefusal::Lookup),
                 "a uid at its own cap waits for its own slot and is not refused Busy"
             );
@@ -505,7 +501,7 @@ mod tests {
             bounded.in_flight.load(Ordering::SeqCst),
             LOOKUPS_IN_FLIGHT_PER_UID
         );
-        assert_eq!(admit_peer(Audience::People, BOB, &bounded), Ok(BOB + 7));
+        assert_eq!(audience_gid(Audience::People, BOB, &bounded), Ok(BOB + 7));
         drop(release);
     }
 
@@ -523,13 +519,13 @@ mod tests {
     fn the_host_bound_answers_within_its_bound() {
         let bounded = Bounded::new(Arc::new(Fake::agent(BOB)));
         assert_eq!(bounded.wait, LOOKUP_BOUND);
-        assert_eq!(admit_peer(Audience::Agents, BOB, &bounded), Ok(BOB + 7));
+        assert_eq!(audience_gid(Audience::Agents, BOB, &bounded), Ok(BOB + 7));
         assert_eq!(
-            admit_peer(Audience::People, BOB, &bounded),
+            audience_gid(Audience::People, BOB, &bounded),
             Err(RunnerRefusal::NotInGroup(maknae_io::MAKNAE_GROUP))
         );
         let person = Bounded::new(Arc::new(Fake::person(ANN)));
-        assert_eq!(admit_peer(Audience::People, ANN, &person), Ok(ANN + 7));
+        assert_eq!(audience_gid(Audience::People, ANN, &person), Ok(ANN + 7));
     }
 
     #[test]
@@ -537,7 +533,7 @@ mod tests {
         let mut both = Fake::agent(BOB);
         both.groups.insert((BOB, maknae_io::MAKNAE_GROUP));
         assert_eq!(
-            admit_peer(Audience::People, BOB, &both),
+            audience_gid(Audience::People, BOB, &both),
             Err(RunnerRefusal::WrongClass)
         );
     }
@@ -547,7 +543,7 @@ mod tests {
         let mut grouped = Fake::person(ANN);
         grouped.groups.insert((ANN, maknae_io::MAKNAE_AGENTS_GROUP));
         assert_eq!(
-            admit_peer(Audience::Agents, ANN, &grouped),
+            audience_gid(Audience::Agents, ANN, &grouped),
             Err(RunnerRefusal::WrongClass)
         );
     }

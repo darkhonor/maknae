@@ -474,7 +474,7 @@ fn a_sigterm_or_sigint_stops_the_member_cleanly_and_its_leaf_is_retired() {
 }
 
 #[test]
-fn a_stop_is_a_clean_end_and_any_other_end_the_refusal() {
+fn a_stop_is_a_clean_end_an_end_after_the_start_ends_serving_and_any_other_a_refusal() {
     let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let into = Arc::clone(&said);
     let say: Say = Arc::new(move |line: &str| into.lock().unwrap().push(line.to_owned()));
@@ -485,11 +485,11 @@ fn a_stop_is_a_clean_end_and_any_other_end_the_refusal() {
             Ok(()),
             &say
         ),
-        Err("sentinel-874-lapsed".into())
+        Err(End::Ended("sentinel-874-lapsed".into()))
     );
     assert_eq!(
         ended(Err("sentinel-874-refused".into()), Ok(()), &say),
-        Err("sentinel-874-refused".into())
+        Err(End::Refused("sentinel-874-refused".into()))
     );
     assert_eq!(
         *said.lock().unwrap(),
@@ -514,7 +514,7 @@ fn a_revoke_that_failed_is_journalled_as_a_token_left_to_its_ttl_and_never_as_re
             refused(),
             &say
         ),
-        Err("sentinel-874-after-mint".into())
+        Err(End::Ended("sentinel-874-after-mint".into()))
     );
     assert_eq!(
         *said.lock().unwrap(),
@@ -546,7 +546,7 @@ async fn a_failure_ready_with_a_stop_is_the_exit_and_is_journalled() {
         assert_eq!(status, 1);
         assert_eq!(
             err,
-            b"maknae-launch: refusing to start: sentinel-874-failed\n"
+            b"maknae-launch: stopped serving: sentinel-874-failed\n"
         );
     }
 }
