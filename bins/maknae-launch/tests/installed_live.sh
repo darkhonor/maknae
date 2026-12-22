@@ -18,6 +18,10 @@ export LC_ALL=C
 
 die() { echo "installed_live: $*" >&2; exit 1; }
 say() { echo "installed_live: $*"; }
+# Every write under an account's own directories runs as that account, so a link it planted
+# redirects nothing root could write.
+as_user() { local u="$1"; shift; (cd / && runuser -u "$u" -- "$@"); }
+as_user_write() { as_user "$1" sh -c 'umask 077; cat >"$2" && chmod "$1" "$2"' sh "$2" "$3"; }
 [ "$(id -u)" = 0 ] || die "run as root"
 
 state=/var/lib/installed-live-828
@@ -83,8 +87,8 @@ up() {
   echo "$registry_user" >>"$state/users"
   loginctl enable-linger "$registry_user"
   for _ in $(seq 50); do [ -d "/run/user/$(id -u "$registry_user")" ] && break; sleep 0.2; done
-  install -d -o "$registry_user" -m 0700 "$registry_home/certs"
-  install -o "$registry_user" -m 0600 "$state/tls/leaf.pem" "$state/tls/leaf.key" "$registry_home/certs/"
+  as_user "$registry_user" install -d -m 0700 "$registry_home/certs"
+  for f in leaf.pem leaf.key; do as_user_write "$registry_user" 0600 "$registry_home/certs/$f" <"$state/tls/$f"; done
   for image in "$registry_image" "$curl_image"; do reg pull -q "$image" >/dev/null; done
   systemd-run -q --machine="$registry_user@.host" --user --unit="$registry_name" \
     /usr/bin/podman run --rm --name "$registry_name" -p "$ip:$port:5000" -v "$registry_home/certs:/certs:ro,Z" \
@@ -133,8 +137,8 @@ up() {
     id "$u" >/dev/null 2>&1 && die "$u exists already"
     useradd -m -G maknae -Z "$se" "$u"
     echo "$u" >>"$state/users"
-    install -d -m 0700 -o "$u" -g "$u" "/home/$u/.ssh"
-    install -m 0600 -o "$u" -g "$u" "$state/ssh.pub" "/home/$u/.ssh/authorized_keys"
+    as_user "$u" install -d -m 0700 "/home/$u/.ssh"
+    as_user_write "$u" 0600 "/home/$u/.ssh/authorized_keys" <"$state/ssh.pub"
     restorecon -RF "/home/$u"
     loginctl enable-linger "$u"
   done
@@ -324,7 +328,7 @@ run() {
     uid="$(id -u "$u")"
     systemctl start "user@$uid.service"
     as_person "$u" systemctl --user stop maknae-launch.service 2>/dev/null || :
-    rm -rf "/run/user/$uid/maknae-launch" "/home/$u/.config/maknae-launch" "/home/$u/.local/state/maknae-launch" "/home/$u/installed-live-ws"
+    as_user "$u" rm -rf "/run/user/$uid/maknae-launch" "/home/$u/.config/maknae-launch" "/home/$u/.local/state/maknae-launch" "/home/$u/installed-live-ws"
     start="$(date +%x) $(date +%T)"; since="$(date '+%Y-%m-%d %H:%M:%S')"
     say "== $u from $start"
     one=0
@@ -357,7 +361,7 @@ down() {
   rm -f "$key"
   if [ -f "$state/users" ]; then
     while IFS= read -r u; do
-      find /tmp /var/tmp -maxdepth 1 -user "$u" -exec rm -rf {} + 2>/dev/null || :
+      as_user "$u" find /tmp /var/tmp -maxdepth 1 -user "$u" -exec rm -rf {} + 2>/dev/null || :
       loginctl disable-linger "$u" || :
       loginctl terminate-user "$u" 2>/dev/null || :
       systemctl stop "user@$(id -u "$u").service" 2>/dev/null || :
@@ -423,13 +427,18 @@ audit=$r_audit
 OBS
   cat <<'OBS'
 fail() { echo "observe: $*" >&2; exit 2; }
-aud() { case "$1" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; *) fail "no audience $1" ;; esac; }
+me="${SUDO_UID:-}"
+if [ "$me" = "$(id -u "$person")" ]; then my_aud=people my_name="$person" my_group=maknae
+elif [ "$me" = "$(id -u "$agent")" ]; then my_aud=agents my_name="$agent" my_group=maknae-agents
+else fail "uid ${me:-none} is neither the rig's person nor its agent"; fi
+unit_of() { case "$1" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; esac; }
+aud() { [ "${1:-}" = "$my_aud" ] || fail "audience ${1:-none} is not the caller's"; unit_of "$1"; }
 num() { [[ "$1" =~ ^[0-9]+$ ]] || fail "not a number: $1"; }
 hex() { [[ "${1:-}" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: ${1:-}"; }
-caller_uid() { num "$1"; [ "$1" = "$(id -u "$person")" ] || [ "$1" = "$(id -u "$agent")" ] || fail "uid $1 is not the rig's person or agent"; }
+caller_uid() { num "$1"; [ "$1" = "$me" ] || fail "uid $1 is not the caller's"; }
 under() {
   local p; p="$(realpath -m -- "$1")"
-  case "$p" in /run/maknae-tool-run/*) echo "$p" ;; *) fail "$1 is not under /run/maknae-tool-run" ;; esac
+  case "$p" in "/run/maknae-tool-run/$my_aud/$me/"*) echo "$p" ;; *) fail "$1 is not under the caller's run tree" ;; esac
 }
 as_other() { runuser -u "$other" -- "$@"; }
 case "${1:-}" in
@@ -504,6 +513,7 @@ try:
 except OSError as e:
     print(e)' "$p" ;;
   non-kernel)
+    aud "${2:-}" >/dev/null
     case "${2:-}" in
       people) order=/run/maknae-tool/run.sock; relay=/run/maknae-tool/relay.sock ;;
       agents) order=/run/maknae-tool/run-agents.sock; relay=/run/maknae-tool/relay-agents.sock ;;
@@ -532,16 +542,28 @@ for path in sys.argv[1:]:
       [ -d "$tree" ] && [ -r "$tree" ] || fail "holds: $tree is not a readable directory"
       grep -rlaF -- "$4" "$tree" || [ $? -eq 1 ] || fail "holds: $tree could not be searched"
     done ;;
-  restart) systemctl restart "$(aud "$2")" ;;
+  restart) unit="$(aud "$2")"; systemctl restart "$unit" ;;
   group)
-    if [ "${3:-}" = "$person" ] && [ "${4:-}" = maknae ]; then :
-    elif [ "${3:-}" = "$agent" ] && [ "${4:-}" = maknae-agents ]; then :
-    else fail "group: only $person in maknae and $agent in maknae-agents"; fi
+    [ "${3:-}" = "$my_name" ] && [ "${4:-}" = "$my_group" ] || fail "group: only $my_name in $my_group"
     case "$2" in del) gpasswd -d "$3" "$4" >/dev/null ;; add) gpasswd -a "$3" "$4" >/dev/null ;; *) fail "group del|add" ;; esac
     command -v sss_cache >/dev/null && sss_cache -E 2>/dev/null || : ;;
-  journal) case "$2" in maknae-tool-run.service|maknae-tool-run-agent.service) ;; *) fail "no runner unit $2" ;; esac; num "$3"; journalctl -u "$2" --since "@$3" -o cat --no-pager ;;
+  journal)
+    [ "${2:-}" = "$(unit_of "$my_aud")" ] || fail "${2:-none} is not the caller's runner"; num "$3"
+    journalctl -u "$2" --since "@$3" -o cat --no-pager | awk -v me="$me" -v other="$(id -u "$other")" '
+      { keep = 1; s = $0
+        while (match(s, /uid [0-9]+/)) { u = substr(s, RSTART + 4, RLENGTH - 4); if (u != me && u != other) keep = 0; s = substr(s, RSTART + RLENGTH) }
+        if (keep) print }' ;;
   audit-lines) [ "$#" = 1 ] || fail "audit-lines takes no arguments"; wc -l <"$audit" ;;
-  audit) num "$2"; tail -n "+$(($2 + 1))" "$audit" ;;
+  audit)
+    num "$2"
+    tail -n "+$(($2 + 1))" "$audit" | /usr/bin/python3 -I -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        if json.loads(line).get("subject", {}).get("user") == sys.argv[1]:
+            sys.stdout.write(line)
+    except ValueError:
+        pass' "$my_name" ;;
   bounds)
     unit="$(aud "$2")"; caller_uid "$3"
     cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3"
@@ -551,17 +573,24 @@ for path in sys.argv[1:]:
   uid-events)
     echo "host swap_total $(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)"
     for a in people agents; do
-      top="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$(aud "$a")")/launches"
+      top="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$(unit_of "$a")")/launches"
       [ -d "$top" ] || continue
       for cg in "$top"/*/; do
         [ -f "$cg/memory.events.local" ] || continue
-        k="$a/$(basename "$cg")"
-        echo "$k oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")"
-        awk -v k="$k" '$1 == "max" || $1 == "oom" { print k, "local_" $1, $2 }' "$cg/memory.events.local"
-        echo "$k swap_max $(cat "$cg/memory.swap.max")"
+        if [ "$a/$(basename "$cg")" = "$my_aud/$me" ]; then
+          k="$my_aud/$me"
+          echo "$k oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")"
+          awk -v k="$k" '$1 == "max" || $1 == "oom" { print k, "local_" $1, $2 }' "$cg/memory.events.local"
+          echo "$k swap_max $(cat "$cg/memory.swap.max")"
+        else
+          awk '$1 == "oom_kill" { print "oom_kill", $2 }' "$cg/memory.events"
+          awk '$1 == "max" || $1 == "oom" { print "local_" $1, $2 }' "$cg/memory.events.local"
+        fi
       done
-    done ;;
-  execlog) cat /run/maknae-tool-run/installed-live-845.exec ;;
+    done | awk 'NF == 2 { sum[$1] += $2; next } { print } END { for (f in sum) print "others", f, sum[f] }' ;;
+  execlog)
+    own="$(systemctl show -p ControlGroup --value "$(unit_of "$my_aud")")"
+    awk -F '\t' -v own="$own" 'index($1, own) == 1' /run/maknae-tool-run/installed-live-845.exec ;;
   unit)
     unit="$(aud "$2")"
     echo "pid $(systemctl show -p MainPID --value "$unit")"
@@ -603,6 +632,32 @@ r_grant_agent() {
     while IFS= read -r g; do printf '    - "%s"\n' "$g"; done <"$r_state/config/grants"
     printf '  deny: []\nactions:\n  allow: ["fs.*", "tool.catalog", "tool.invoke", "session.*"]\n'
   } >"$policy"
+}
+
+# Each caller may observe its own audience, uid, runner, trail and group only.
+r_observe_refusals() {
+  local pu au self own other_aud other_uid other_name other_group refused
+  pu="$(id -u "$r_person")"; au="$(id -u "$r_agent")"
+  for self in "$r_person" "$r_agent"; do
+    if [ "$self" = "$r_person" ]; then
+      other_aud=agents other_uid="$au" other_name="$r_agent" other_group=maknae-agents; own=people
+    else
+      other_aud=people other_uid="$pu" other_name="$r_person" other_group=maknae; own=agents
+    fi
+    as_user "$self" sudo -n "$r_libexec/observe" launches "$own" "$(id -u "$self")" >/dev/null || die "observe refused $self its own launches"
+    for refused in "group add $r_person $r_other" "group add $r_agent maknae" "relays 0" "pull-port 0" \
+        "witness 192.0.2.1" "ls /etc" "other-read /run/maknae-tool-run/../../etc/shadow" "audit x" "non-kernel root" \
+        "group add $other_name $other_group" "restart $other_aud" "unit $other_aud" "non-kernel $other_aud" \
+        "journal $(case "$other_aud" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; esac) 0" \
+        "launches $other_aud $other_uid" "relays $other_uid" "holds $other_aud $other_uid sentinel-845-x" \
+        "state $other_aud $other_uid 00000000000000000000000000000000" "bounds $other_aud $other_uid" \
+        "ls /run/maknae-tool-run/$other_aud/$other_uid"; do
+      # shellcheck disable=SC2086
+      if as_user "$self" sudo -n "$r_libexec/observe" $refused >/dev/null 2>&1; then
+        die "observe accepted '$refused' from $self"
+      fi
+    done
+  done
 }
 
 r_up() {
@@ -675,8 +730,8 @@ r_up() {
 
   id "$r_reg_user" >/dev/null 2>&1 && die "$r_reg_user exists already"
   useradd -r -m -d "$r_reg_home" -s /usr/sbin/nologin "$r_reg_user"; echo "$r_reg_user" >>"$r_state/users"
-  install -d -o "$r_reg_user" -m 0700 "$r_reg_home/data"
-  install -o "$r_reg_user" -m 0600 "$r_state/tls/leaf.pem" "$r_state/tls/leaf.key" "$r_reg_home/"
+  as_user "$r_reg_user" install -d -m 0700 "$r_reg_home/data"
+  for f in leaf.pem leaf.key; do as_user_write "$r_reg_user" 0600 "$r_reg_home/$f" <"$r_state/tls/$f"; done
   systemd-run -q --unit="$r_registry_unit" -p User="$r_reg_user" \
     -E REGISTRY_HTTP_ADDR="$ip:$r_port" -E REGISTRY_HTTP_TLS_CERTIFICATE="$r_reg_home/leaf.pem" \
     -E REGISTRY_HTTP_TLS_KEY="$r_reg_home/leaf.key" -E REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY="$r_reg_home/data" \
@@ -721,26 +776,20 @@ r_up() {
 
   id "$r_other" >/dev/null 2>&1 && die "$r_other exists already"
   useradd -m "$r_other"; echo "$r_other" >>"$r_state/users"
-  install -d -o "$r_other" -g "$r_other" -m 0755 "$r_foreign"
-  echo sentinel-845-foreign >"$r_foreign/foreign"; chown "$r_other:" "$r_foreign/foreign"
+  as_user "$r_other" install -d -m 0755 "$r_foreign"
+  echo sentinel-845-foreign | as_user_write "$r_other" 0644 "$r_foreign/foreign"
 
   ssh-keygen -q -t ecdsa -b 384 -N '' -C "$r_marker" -f "$r_state/ssh"
-  install -d -m 0700 -o "$r_person" -g "$(id -g "$r_person")" "$home/.ssh"
-  cat "$r_state/ssh.pub" >>"$home/.ssh/authorized_keys"
-  chown "$r_person:" "$home/.ssh/authorized_keys"; chmod 0600 "$home/.ssh/authorized_keys"
+  as_user "$r_person" install -d -m 0700 "$home/.ssh"
+  [ -L "$home/.ssh" ] && die "$home/.ssh is a link"
+  as_user "$r_person" sh -c 'cat >>"$1" && chmod 0600 "$1"' sh "$home/.ssh/authorized_keys" <"$r_state/ssh.pub"
   if el; then restorecon -RF "$home/.ssh"; fi
 
   printf '%s ALL=(root) NOPASSWD: %s/observe\n%s ALL=(root) NOPASSWD: %s/observe\n' \
     "$r_person" "$r_libexec" "$r_agent" "$r_libexec" >/etc/sudoers.d/installed-live-845
   chmod 0440 /etc/sudoers.d/installed-live-845
   visudo -cq -f /etc/sudoers.d/installed-live-845 || die "the sudoers drop-in does not parse"
-  for refused in "group add $r_person $r_other" "group add $r_agent maknae" "relays 0" "pull-port 0" \
-      "witness 192.0.2.1" "ls /etc" "other-read /run/maknae-tool-run/../../etc/shadow" "audit x" "non-kernel root"; do
-    # shellcheck disable=SC2086
-    if runuser -u "$r_person" -- sudo -n "$r_libexec/observe" $refused >/dev/null 2>&1; then
-      die "observe accepted '$refused' from $r_person"
-    fi
-  done
+  r_observe_refusals
 
   systemctl stop maknae-tool-run.service maknae-tool-run-agent.service
   for u in maknae-tool-run.service maknae-tool-run-agent.service; do
@@ -828,10 +877,10 @@ r_down() {
   if el; then restorecon -RF /etc/maknae "$site" 2>/dev/null || :; fi
   [ -f "$r_state/fapolicyd" ] && { fapolicyd-cli --file delete "$r_libexec" --trust-file installed-live-845 || :; rm -f /etc/fapolicyd/trust.d/installed-live-845; fapolicyd-cli --update || :; }
   if [ -n "$home" ]; then
-    [ -f "$home/.ssh/authorized_keys" ] && sed -i "/ $r_marker\$/d" "$home/.ssh/authorized_keys"
-    rm -rf "$home/installed-live-845"
+    as_user "$r_person" sh -c '[ ! -f "$2" ] || sed -i "/ $1\$/d" "$2"' sh "$r_marker" "$home/.ssh/authorized_keys"
+    as_user "$r_person" rm -rf "$home/installed-live-845"
   fi
-  [ -n "$agent_home" ] && find "$agent_home/tasks" -maxdepth 3 -name installed-live-845 -type d -exec rm -rf {} + 2>/dev/null || :
+  [ -n "$agent_home" ] && as_user "$r_agent" find "$agent_home/tasks" -maxdepth 3 -name installed-live-845 -type d -exec rm -rf {} + 2>/dev/null || :
   [ -f "$r_state/person-in-maknae" ] && { r_in_group "$r_person" maknae || gpasswd -a "$r_person" maknae >/dev/null; }
   [ -f "$r_state/agent-in-maknae-agents" ] && { r_in_group "$r_agent" maknae-agents || gpasswd -a "$r_agent" maknae-agents >/dev/null; }
   if [ -f "$r_state/users" ]; then
