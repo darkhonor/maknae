@@ -88,6 +88,15 @@ pub enum Up {
     Closed(InvocationId),
 }
 
+/// How the runner's wait for `Delivered` on one order connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Delivered,
+    KernelClosed,
+    TimedOut,
+    NoRelay,
+}
+
 #[derive(Default)]
 pub struct Seen {
     pub orders: Vec<RunOrder>,
@@ -97,6 +106,7 @@ pub struct Seen {
     pub ups: Vec<Up>,
     pub reattaches: Vec<InvocationId>,
     pub bad_tickets: usize,
+    pub settled: Vec<(InvocationId, Settled)>,
 }
 
 struct Held {
@@ -223,6 +233,20 @@ impl Runner {
     }
 
     /// Waits until `holds` reads `true` of what the runner has seen.
+    /// Waits until the runner's wait for `Delivered` on `invocation`'s connection has ended, so
+    /// every frame the kernel sent on it has been read.
+    pub async fn settled(&self, invocation: InvocationId) -> Settled {
+        self.until(|s| s.settled.iter().any(|(i, _)| *i == invocation))
+            .await;
+        self.seen(|s| {
+            s.settled
+                .iter()
+                .find(|(i, _)| *i == invocation)
+                .map(|(_, how)| *how)
+                .unwrap()
+        })
+    }
+
     pub async fn until(&self, holds: impl Fn(&Seen) -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !self.seen(&holds) {
@@ -354,22 +378,21 @@ async fn delivered(
     let wait = async {
         loop {
             match up.recv().await {
-                Some(RunUp::Delivered) => return true,
+                Some(RunUp::Delivered) => return Settled::Delivered,
                 Some(RunUp::Stop) => shared.seen.lock().unwrap().ups.push(Up::Stop(invocation)),
-                Some(_) | None => return false,
+                Some(_) | None => return Settled::KernelClosed,
             }
         }
     };
-    let got = tokio::time::timeout(WITHIN, wait).await == Ok(true);
-    if got {
-        shared
-            .seen
-            .lock()
-            .unwrap()
-            .ups
-            .push(Up::Delivered(invocation));
+    let settled = tokio::time::timeout(WITHIN, wait)
+        .await
+        .unwrap_or(Settled::TimedOut);
+    let mut seen = shared.seen.lock().unwrap();
+    if settled == Settled::Delivered {
+        seen.ups.push(Up::Delivered(invocation));
     }
-    got
+    seen.settled.push((invocation, settled));
+    settled == Settled::Delivered
 }
 
 async fn order(mut stream: AuthenticatedStream, shared: Arc<Shared>) {
@@ -556,6 +579,8 @@ async fn reattach(
     let mut up = ups_of(reader);
     let Ok(Ok(mut relay)) = tokio::time::timeout(WITHIN, relay).await else {
         shared.tickets.lock().unwrap().remove(&invocation);
+        let mut seen = shared.seen.lock().unwrap();
+        seen.settled.push((invocation, Settled::NoRelay));
         return;
     };
     let held_relay = shared.script.lock().unwrap().held_relay.clone();

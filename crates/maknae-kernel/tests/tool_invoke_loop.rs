@@ -2479,7 +2479,7 @@ use maknae_io::credential::LaunchCredentials;
 use maknae_kernel::launch_order::{Launching, RunnerTarget};
 use maknae_proto::launch_wire::{LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit};
 use maknae_proto::run_order::{RunDown, RunOutput};
-use runner::{Runner, Script, Up};
+use runner::{Runner, Script, Settled, Up};
 
 const GRANTS_874: &str = "roles:\n  user:\n    allow: [\"tool.invoke\"]\n    permissions:\n      allow: [\"Tool(sentinel-771-open cargo build *)\"]\n";
 
@@ -3711,8 +3711,9 @@ fn answering_stops(ca: &TestCa) -> (Runner, tokio::sync::watch::Sender<bool>) {
     (runner, answer)
 }
 
-/// The handler ends, and with it the launch's relay hold, only after the runner answers the stop.
-async fn held_until_the_stop_is_answered(
+/// The launch is stopped still holding its relay; once the runner answers, the handler ends, the
+/// hold is released and the kernel closes the connection without `Delivered`.
+async fn stopped_and_released_once_answered(
     fx: &Fixture,
     budget: &Arc<maknae_kernel::relay::RelayBudget>,
     runner: &Runner,
@@ -3723,15 +3724,10 @@ async fn held_until_the_stop_is_answered(
     runner
         .until(|s| s.ups.contains(&Up::Stop(invocation)))
         .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        !task.is_finished(),
-        "the handler waits for the runner's answer"
-    );
     assert_eq!(
         budget.take(fx.peer_uid).err(),
         Some(maknae_kernel::relay::Bound::PerUid),
-        "the stopping launch still holds its relay"
+        "the hold outlives the Stop"
     );
     answer.send_replace(true);
     tokio::time::timeout(Duration::from_secs(10), task)
@@ -3742,6 +3738,8 @@ async fn held_until_the_stop_is_answered(
         budget.take(fx.peer_uid).is_ok(),
         "the answered stop released the hold"
     );
+    assert_eq!(runner.settled(invocation).await, Settled::KernelClosed);
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))));
 }
 
 #[tokio::test]
@@ -3761,9 +3759,8 @@ async fn a_launch_whose_front_end_left_before_its_start_is_stopped() {
     drop(client);
     runner.until(|s| !s.orders.is_empty()).await;
     let invocation = runner.seen(|s| s.orders[0].invocation);
-    held_until_the_stop_is_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+    stopped_and_released_once_answered(&fx, &budget, &runner, &answer, invocation, task).await;
     assert_eq!(outcomes(&records), owned(&UNDELIVERED_START));
-    assert!(runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))));
 }
 
 #[tokio::test]
@@ -3775,8 +3772,7 @@ async fn a_launch_whose_front_end_left_while_it_ran_holds_its_relay_until_the_st
     let fx = fx.with_launching(launching);
     let (client, task, invocation) = running_launch(&fx).await;
     drop(client);
-    held_until_the_stop_is_answered(&fx, &budget, &runner, &answer, invocation, task).await;
-    assert!(runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))));
+    stopped_and_released_once_answered(&fx, &budget, &runner, &answer, invocation, task).await;
 }
 
 #[tokio::test]
@@ -3802,7 +3798,7 @@ async fn a_reattach_to_a_running_launch_whose_front_end_left_before_its_start_st
     );
     common::write_frame(&mut client, &body).await.unwrap();
     drop(client);
-    held_until_the_stop_is_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+    stopped_and_released_once_answered(&fx, &budget, &runner, &answer, invocation, task).await;
     assert_eq!(
         outcomes(&records),
         owned(&[("authorized: reattach", "authorized"), UNDELIVERED_START[1]])
@@ -3821,15 +3817,19 @@ async fn a_reattach_to_held_output_whose_front_end_left_before_its_start_sends_n
     );
     common::write_frame(&mut client, &body).await.unwrap();
     drop(client);
-    tokio::time::timeout(Duration::from_secs(1), task)
+    tokio::time::timeout(Duration::from_secs(10), task)
         .await
-        .expect("the handler releases its hold at once")
+        .expect("the handler finishes")
         .unwrap();
     assert_eq!(
         outcomes(&records),
         owned(&[("authorized: reattach", "authorized"), UNDELIVERED_START[1]])
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        runner.settled(invocation).await,
+        Settled::KernelClosed,
+        "the kernel left before the runner's Delivered bound"
+    );
     assert!(runner.held().contains(&invocation));
     assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
 }
@@ -3858,13 +3858,16 @@ async fn a_reattach_to_held_output_whose_front_end_left_while_relaying_sends_no_
         invocation
     );
     drop(client);
-    tokio::time::sleep(Duration::from_millis(200)).await;
     relay_held.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(1), task)
+    tokio::time::timeout(Duration::from_secs(10), task)
         .await
-        .expect("the handler releases its hold at once")
+        .expect("the handler finishes")
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        runner.settled(invocation).await,
+        Settled::KernelClosed,
+        "the kernel left before the runner's Delivered bound"
+    );
     assert!(runner.held().contains(&invocation));
     assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
 }

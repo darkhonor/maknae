@@ -68,6 +68,16 @@ fn chunk(text: &[u8]) -> RunOutput {
 use maknae_io::Zeroizing;
 
 /// The next frame the runner reads on its order connection, or `None` at its close.
+/// Polls `fut` once: `None` when it is waiting on something not yet sent.
+async fn once<F: Future>(fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
+    let mut fut = fut;
+    std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
+}
+
 async fn next_up(far: &mut UnixStream) -> Option<RunUp> {
     tokio::time::timeout(Duration::from_secs(2), read_framed::<RunUp, _>(far))
         .await
@@ -151,7 +161,11 @@ async fn an_exit_the_front_end_never_received_is_not_delivered() {
         write_framed(&mut far.relay, &RunOutput::End { cut: false })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut front = front;
+        assert_eq!(
+            read_framed::<RunOutput, _>(&mut front).await.unwrap(),
+            RunOutput::End { cut: false }
+        );
         drop(front);
         write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
             .await
@@ -352,20 +366,17 @@ async fn the_relay_holds_its_budget_place_until_it_ends() {
         let hold = budget.take(5).unwrap();
         let (mut session, far) = session();
         let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
-        let relaying = tokio::spawn(async move {
-            relay_launch(
-                &mut kernel_front,
-                &mut session,
-                None,
-                unwatched(),
-                Some(hold),
-            )
-            .await
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut relaying = std::pin::pin!(relay_launch(
+            &mut kernel_front,
+            &mut session,
+            None,
+            unwatched(),
+            Some(hold),
+        ));
+        assert!(once(relaying.as_mut()).await.is_none());
         assert!(budget.take(6).is_err());
         drop(far.relay);
-        relaying.await.unwrap();
+        relaying.await;
         drop(far.order);
         assert!(budget.take(6).is_ok());
     })
@@ -1178,14 +1189,28 @@ async fn a_front_end_closing_after_the_deadline_stop_sends_no_second_stop() {
             deadline: SystemTime::now() - Duration::from_secs(1),
             ..unwatched()
         };
-        let relaying = tokio::spawn(async move {
-            relay_launch(&mut kernel_front, &mut session, None, past, None).await
-        });
-        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
-        drop(front);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        drop(far.relay);
-        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        {
+            let mut relaying = std::pin::pin!(relay_launch(
+                &mut kernel_front,
+                &mut session,
+                None,
+                past,
+                None
+            ));
+            let first = tokio::select! {
+                up = next_up(&mut far.order) => up,
+                _ = relaying.as_mut() => unreachable!("the relay ended before its stop"),
+            };
+            assert_eq!(first, Some(RunUp::Stop));
+            drop(front);
+            assert!(
+                once(relaying.as_mut()).await.is_none(),
+                "the close is taken"
+            );
+            drop(far.relay);
+            assert_eq!(relaying.await, Finished::Undelivered);
+        }
+        drop(session);
         assert_eq!(next_up(&mut far.order).await, None, "one stop only");
     })
     .await;
@@ -1202,6 +1227,98 @@ async fn a_runner_whose_production_sockets_cannot_be_reached_is_a_dial_failure()
         let people = MemberSockets::runner(maknae_vault::Audience::People, client, trust);
         assert!(matches!(people.order().await, Err(LaunchError::Dial(_))));
         assert!(matches!(people.relay().await, Err(LaunchError::Dial(_))));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_keeps_its_relay_hold_until_the_runner_answers() {
+    bounded(async move {
+        let budget = RelayBudget::new(1, 1);
+        let (mut session, mut far) = session();
+        let mut kernel = quiet();
+        {
+            let mut stopping = std::pin::pin!(stop_answered(
+                &mut session,
+                false,
+                &mut kernel,
+                Some(budget.take(5).unwrap()),
+            ));
+            assert!(
+                once(stopping.as_mut()).await.is_none(),
+                "it awaits the answer"
+            );
+            assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+            assert!(budget.take(6).is_err(), "the hold outlives the Stop");
+            write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+                .await
+                .unwrap();
+            stopping.await;
+        }
+        assert!(budget.take(6).is_ok(), "the answer released the hold");
+        drop(session);
+        assert_eq!(next_up(&mut far.order).await, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_already_sent_is_not_sent_again_and_its_answer_is_still_awaited() {
+    bounded(async move {
+        let budget = RelayBudget::new(1, 1);
+        let (mut session, mut far) = session();
+        let mut kernel = quiet();
+        {
+            let mut stopping = std::pin::pin!(stop_answered(
+                &mut session,
+                true,
+                &mut kernel,
+                Some(budget.take(5).unwrap()),
+            ));
+            assert!(once(stopping.as_mut()).await.is_none());
+            assert!(budget.take(6).is_err());
+            write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+                .await
+                .unwrap();
+            stopping.await;
+        }
+        assert!(budget.take(6).is_ok());
+        drop(session);
+        assert_eq!(next_up(&mut far.order).await, None, "no second stop");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn held_output_is_never_sent_a_stop_and_ends_at_once_when_the_front_end_is_gone() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        drop(front);
+        let past = Watch {
+            deadline: SystemTime::now() - Duration::from_secs(1),
+            ..unwatched()
+        };
+        let known = Some(RunDown::Exit(WireExit::Code(0)));
+        {
+            let mut relaying = std::pin::pin!(relay_launch(
+                &mut kernel_front,
+                &mut session,
+                known,
+                past,
+                None
+            ));
+            assert!(
+                once(relaying.as_mut()).await.is_none(),
+                "the close is taken"
+            );
+            write_framed(&mut far.relay, &chunk(b"sentinel-874-held"))
+                .await
+                .unwrap();
+            assert_eq!(relaying.await, Finished::Undelivered);
+        }
+        drop(session);
+        assert_eq!(next_up(&mut far.order).await, None, "no stop");
     })
     .await;
 }
