@@ -1106,8 +1106,7 @@ mod tests {
         let kept_before = signed_for(&r, 2, task_n(1000));
         r.advance(STOP_RECORDS_MAX as u64 - 600);
         let g = r.open_gate().unwrap();
-        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
-            .unwrap();
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
         assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
@@ -1146,8 +1145,7 @@ mod tests {
         full_stop_file(&r, &[(records::MERGED_KEY, high, false)]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
-            .unwrap();
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
         assert_eq!(on_disk.get(records::MERGED_KEY), Some(&(high, false)));
@@ -1167,8 +1165,7 @@ mod tests {
         full_stop_file(&r, &[("agent:hobi", held_at, true)]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
-            .unwrap();
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
         assert!(!on_disk.contains_key(&records::task_key(task_n(1))));
@@ -1795,8 +1792,7 @@ mod tests {
         let full = records_on_disk(&r);
         let g = r.open_gate().unwrap();
         r.clock_unreadable(true);
-        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
-            .unwrap();
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16)).unwrap();
         assert_eq!(records_on_disk(&r), full);
         assert_eq!(
             pending_on_disk(&r),
@@ -1897,10 +1893,7 @@ mod tests {
         let running = go(&g, 1, 1, &first, &bare(&first)).unwrap();
         let before = r.read_state(STOPS_FILE);
         read_only_state(&r, true);
-        assert_eq!(
-            task_stop(&g, task_n(1)),
-            Err(NotDurable)
-        );
+        assert_eq!(task_stop(&g, task_n(1)), Err(NotDurable));
         assert_eq!(
             g.order(&crate::suite::notice(StopScope::Site)),
             Err(NotDurable)
@@ -1935,10 +1928,7 @@ mod tests {
             g.order(&crate::suite::release(StopScope::User(r.euid()))),
             Err(NotDurable)
         );
-        assert_eq!(
-            task_stop(&g, task_n(1)),
-            Err(NotDurable)
-        );
+        assert_eq!(task_stop(&g, task_n(1)), Err(NotDurable));
         read_only_state(&r, false);
         r.clock_unreadable(false);
         let later = r.signed(1, None);
@@ -2032,10 +2022,7 @@ mod tests {
         r.write_state(PENDING_FILE, &bytes, 0o600);
         let g = r.open_gate().unwrap();
         r.clock_unreadable(true);
-        assert_eq!(
-            task_stop(&g, task_n(1)),
-            Err(NotDurable)
-        );
+        assert_eq!(task_stop(&g, task_n(1)), Err(NotDurable));
         assert_eq!(r.read_state(PENDING_FILE), bytes);
         r.clock_unreadable(false);
         let later = r.signed(1, None);

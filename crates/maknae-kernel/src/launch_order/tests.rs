@@ -55,6 +55,7 @@ fn unwatched() -> Watch {
         task: None,
         deadline: far_future(),
         kernel: quiet(),
+        release: Release::Output,
     }
 }
 
@@ -260,6 +261,7 @@ async fn a_task_stop_stops_the_ordered_launch() {
             task: Some((Arc::clone(&tasks), cited)),
             deadline: far_future(),
             kernel: quiet(),
+            release: Release::Output,
         };
         let relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -300,6 +302,7 @@ async fn a_launch_past_its_deadline_is_stopped() {
             task: None,
             deadline: SystemTime::now() + Duration::from_millis(100),
             kernel: quiet(),
+            release: Release::Output,
         };
         let _relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -319,6 +322,7 @@ async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
             task: None,
             deadline: far_future(),
             kernel,
+            release: Release::Output,
         };
         let relaying = tokio::spawn(async move {
             let finished = relay_launch(&mut kernel_front, &mut session, None, watch, None).await;
@@ -342,6 +346,7 @@ async fn a_dropped_kernel_watch_never_stops_the_relay() {
             task: None,
             deadline: far_future(),
             kernel: quiet(),
+            release: Release::Output,
         };
         let relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -1321,4 +1326,32 @@ async fn held_output_is_never_sent_a_stop_and_ends_at_once_when_the_front_end_is
         assert_eq!(next_up(&mut far.order).await, None, "no stop");
     })
     .await;
+}
+
+#[test]
+fn only_an_obligation_signed_redacted_releases_output() {
+    let signed = |to: Option<WireAttr>| WireObligation {
+        id: key::ID.into(),
+        params: to
+            .map(|to| (key::OUTPUT_TO_MODEL.to_string(), to))
+            .into_iter()
+            .collect(),
+        signature: None,
+    };
+    assert_eq!(
+        release_of(&signed(Some(WireAttr::Str("redacted".into())))),
+        Release::Output
+    );
+    for to in [
+        Some(WireAttr::Str("status_only".into())),
+        Some(WireAttr::Str("sentinel-874-unknown".into())),
+        Some(WireAttr::Int(1)),
+        None,
+    ] {
+        assert_eq!(
+            release_of(&signed(to.clone())),
+            Release::StatusOnly,
+            "{to:?}"
+        );
+    }
 }

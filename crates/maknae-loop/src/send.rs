@@ -574,7 +574,11 @@ pub(crate) async fn send_configured<S: Wire>(
 /// What a `ToolRun` or `ToolReattach` was answered: `RunStarted`, with the stream still open both
 /// ways, or the kernel's refusal.
 pub(crate) enum RunOpened<S> {
-    Started(S, maknae_proto::InvocationId),
+    Started(
+        S,
+        maknae_proto::InvocationId,
+        maknae_proto::run_order::Release,
+    ),
     Refused,
 }
 
@@ -648,9 +652,10 @@ pub(crate) async fn open_run<S: Wire>(
     let reply = await_reply(&mut stream, class, wait, &caps).await?;
     let response = decode_response(&reply).map_err(|e| e.to_string())?;
     match response.result {
-        RespResult::Ok(Payload::RunStarted { invocation }) => {
-            Ok(RunOpened::Started(stream, invocation))
-        }
+        RespResult::Ok(Payload::RunStarted {
+            invocation,
+            release,
+        }) => Ok(RunOpened::Started(stream, invocation, release)),
         RespResult::Ok(payload) => Err(format!(
             "protocol error: unexpected reply to a tool run: {payload:?}"
         )),

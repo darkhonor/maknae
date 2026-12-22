@@ -23,6 +23,15 @@ pub const RELAY_ATTACH_MAX: usize = 70;
 pub const RUN_OUTPUT_ENVELOPE: usize = 33;
 pub const RUN_OUTPUT_MAX: usize = OUTPUT_CHUNK_MAX + RUN_OUTPUT_ENVELOPE;
 
+/// What of a run's output the kernel relays, from the signed `output_to_model`; an absent value
+/// releases the exit only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Release {
+    Output,
+    #[default]
+    StatusOnly,
+}
+
 /// The bearer a relay attach presents: drawn by the kernel per order, consumed by its first
 /// attach, and compared in constant time.
 #[derive(Clone)]

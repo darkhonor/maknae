@@ -17,7 +17,7 @@ use maknae_proto::launch::LAUNCH_FRAME_MAX;
 use maknae_proto::launch::{SUBJECT_UID, WORKSPACE_ROOT};
 use maknae_proto::launch_wire::{LaunchInputsWire, LaunchRefusalCode, WireExit};
 use maknae_proto::run_order::{
-    NotStartedStep, RelayAttach, RelayTicket, RunDown, RunOrder, RunUp, RELAY_TICKET_LEN,
+    NotStartedStep, RelayAttach, RelayTicket, Release, RunDown, RunOrder, RunUp, RELAY_TICKET_LEN,
 };
 use maknae_proto::WireObligation;
 use maknae_proto::{FrameCaps, FrameClass, InvocationId, Payload, ToolCall, WireAttr};
@@ -501,6 +501,7 @@ pub(crate) struct Watch {
     pub(crate) task: Option<(Arc<TaskStore>, CitedTask)>,
     pub(crate) deadline: std::time::SystemTime,
     pub(crate) kernel: watch::Receiver<bool>,
+    pub(crate) release: Release,
 }
 
 /// What a `ToolRun` needs beyond a configured call's decision.
@@ -682,7 +683,11 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         Err(e) => return refuse_decided(stream, trail, &decided, &e).await,
     };
     let rec = decided.permit(trail, &launches, stamp, lane);
-    let started = Payload::RunStarted { invocation };
+    let release = release_of(&decided.sealed.obligation);
+    let started = Payload::RunStarted {
+        invocation,
+        release,
+    };
     let (role, rule) = (decided.cited.role, decided.cited.rule.clone());
     let mut kernel = running.kernel;
     if !trail
@@ -695,6 +700,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         task: watched,
         deadline: std::time::UNIX_EPOCH + Duration::from_millis(decided.sealed.deadline_ms),
         kernel,
+        release,
     };
     relay_launch(stream, &mut session, None, watch, hold).await;
 }
@@ -813,7 +819,7 @@ where
     let mut stopped = ended;
     let mut front_gone = false;
     let relayed = {
-        let relaying = relay_output(relay, &mut front_w);
+        let relaying = relay_output(relay, &mut front_w, watch.release);
         tokio::pin!(relaying);
         loop {
             tokio::select! {
@@ -1125,7 +1131,11 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         "authorized",
         role,
     );
-    let started = Payload::RunStarted { invocation };
+    let release = release_of(&ob);
+    let started = Payload::RunStarted {
+        invocation,
+        release,
+    };
     let mut kernel = reattaching.kernel;
     if !trail
         .deliver(stream, &rec, started, role, None, ACTION)
@@ -1142,6 +1152,7 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
             .map(|cited| (Arc::clone(&reattaching.tasks), cited)),
         deadline: deadline_of(&ob),
         kernel,
+        release,
     };
     relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
 }
@@ -1177,6 +1188,17 @@ pub(crate) fn untasked(
 }
 
 /// The signed deadline of a launch; one that names none is already past.
+/// What the front end may read of the launch's output: only an obligation signed `redacted`
+/// releases any.
+pub(crate) fn release_of(ob: &WireObligation) -> Release {
+    if str_param(ob, key::OUTPUT_TO_MODEL) == Some(maknae_config::OutputToModel::Redacted.as_str())
+    {
+        Release::Output
+    } else {
+        Release::StatusOnly
+    }
+}
+
 fn deadline_of(ob: &WireObligation) -> std::time::SystemTime {
     int_param(ob, key::DEADLINE)
         .and_then(|n| u64::try_from(n).ok())

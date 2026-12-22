@@ -13,7 +13,7 @@ use maknae_launch_gate::ToolOutput;
 use maknae_proto::launch_wire::{
     decode_frame, frame_len, Framed, LaunchInputsWire, WireExit, OUTPUT_CHUNK_MAX,
 };
-use maknae_proto::run_order::{RunDown, RunOutput};
+use maknae_proto::run_order::{Release, RunDown, RunOutput};
 use maknae_proto::{Bytes, InvocationId, TaskId, ToolCall, Verb};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -29,15 +29,12 @@ pub(crate) struct OrderedCall {
     pub(crate) conversation: String,
     pub(crate) inputs: LaunchInputs,
     pub(crate) workspace: Option<std::os::fd::OwnedFd>,
-    pub(crate) output: Option<OutputToModel>,
 }
 
-/// What the catalog says the model reads of `entry`'s output; `None` releases no more than
-/// `status_only`.
-pub(crate) fn output_of(catalog: Option<&maknae_graph::graph::Graph>, entry: &str) -> Option<OutputToModel> {
-    match maknae_graph::catalog::output(catalog?, entry)? {
-        maknae_graph::catalog::CatalogOutput::Redacted => Some(OutputToModel::Redacted),
-        maknae_graph::catalog::CatalogOutput::StatusOnly => Some(OutputToModel::StatusOnly),
+fn output_to_model(release: Release) -> OutputToModel {
+    match release {
+        Release::Output => OutputToModel::Redacted,
+        Release::StatusOnly => OutputToModel::StatusOnly,
     }
 }
 
@@ -84,8 +81,7 @@ async fn read_run<R: AsyncRead + Unpin>(stream: &mut R, tail: Duration) -> Read 
             }
             Ok(RunOutput::End { cut }) => {
                 output.cut |= cut;
-                return match tokio::time::timeout_at(by, read_framed::<RunDown, _>(stream)).await
-                {
+                return match tokio::time::timeout_at(by, read_framed::<RunDown, _>(stream)).await {
                     Ok(Ok(exit)) => Read::Ended(Box::new(output), exit),
                     Ok(Err(_)) | Err(_) => Read::Dropped,
                 };
@@ -102,7 +98,10 @@ async fn stop_requested(stop: &AtomicBool) {
 }
 
 /// `f`, unless `stop` is set first; a stopped `f` is dropped, which closes its connection.
-async fn unless_stopped<T>(stop: &AtomicBool, f: impl std::future::Future<Output = T>) -> Option<T> {
+async fn unless_stopped<T>(
+    stop: &AtomicBool,
+    f: impl std::future::Future<Output = T>,
+) -> Option<T> {
     tokio::select! {
         biased;
         () = stop_requested(stop) => None,
@@ -150,7 +149,9 @@ fn outcome(
         | RunDown::Running { .. }
         | RunDown::Held { .. }
         | RunDown::Unknown => {
-            diagnostics.push("maknae: the kernel ended a tool run with a frame that is not an exit".into());
+            diagnostics.push(
+                "maknae: the kernel ended a tool run with a frame that is not an exit".into(),
+            );
             ConfiguredOutcome::NotAvailable
         }
     }
@@ -179,7 +180,6 @@ pub(crate) async fn run_ordered<D: Dial>(
             return ConfiguredOutcome::NotAvailable;
         }
     };
-    let shaping = Shaping::for_output(&credentials, &filter, ordered.output);
     let inputs = wire_inputs(ordered.inputs);
     let verb = Verb::ToolRun {
         call: ordered.call,
@@ -196,9 +196,9 @@ pub(crate) async fn run_ordered<D: Dial>(
     )
     .await;
     drop(inputs);
-    let (mut stream, invocation) = match opened {
+    let (mut stream, invocation, mut release) = match opened {
         None => return ConfiguredOutcome::Stopped,
-        Some(Ok(RunOpened::Started(stream, invocation))) => (stream, invocation),
+        Some(Ok(RunOpened::Started(stream, invocation, release))) => (stream, invocation, release),
         Some(Ok(RunOpened::Refused)) => return ConfiguredOutcome::NotAvailable,
         Some(Err(why)) => {
             diagnostics.push(why);
@@ -211,7 +211,9 @@ pub(crate) async fn run_ordered<D: Dial>(
         match read {
             None => return ConfiguredOutcome::Stopped,
             Some(Read::Ended(output, exit)) => {
-                return outcome(invocation, *output, exit, shaping, &filter, diagnostics)
+                let to = output_to_model(release);
+                let shaping = Shaping::for_output(&credentials, &filter, Some(to));
+                return outcome(invocation, *output, exit, shaping, &filter, diagnostics);
             }
             Some(Read::Malformed(why)) => {
                 diagnostics.push(format!("maknae: the tool run's relay: {why}"));
@@ -232,7 +234,12 @@ pub(crate) async fn run_ordered<D: Dial>(
         let again = unless_stopped(stop, open_run(dial.dial(), cited, verb, None, transport)).await;
         stream = match again {
             None => return ConfiguredOutcome::Stopped,
-            Some(Ok(RunOpened::Started(stream, again))) if again == invocation => stream,
+            Some(Ok(RunOpened::Started(stream, again, reattached))) if again == invocation => {
+                if reattached == Release::StatusOnly {
+                    release = Release::StatusOnly;
+                }
+                stream
+            }
             Some(Ok(RunOpened::Started(..))) => {
                 diagnostics.push("maknae: the kernel reattached another tool run".into());
                 return ConfiguredOutcome::NotAvailable;
@@ -323,7 +330,9 @@ mod tests {
     }
 
     async fn request(s: &mut DuplexStream) -> (FrameClass, Request) {
-        let (class, body) = maknae_proto::read_frame_zeroizing(s, &caps()).await.unwrap();
+        let (class, body) = maknae_proto::read_frame_zeroizing(s, &caps())
+            .await
+            .unwrap();
         (class, maknae_proto::decode_request(&body).unwrap())
     }
 
@@ -352,8 +361,13 @@ mod tests {
     }
 
     async fn started(s: &mut DuplexStream, class: FrameClass) {
+        started_as(s, class, Release::Output).await;
+    }
+
+    async fn started_as(s: &mut DuplexStream, class: FrameClass, release: Release) {
         let started = Payload::RunStarted {
             invocation: INVOCATION,
+            release,
         };
         answer(s, class, RespResult::Ok(started)).await;
     }
@@ -402,7 +416,6 @@ mod tests {
                 files: Vec::new(),
             },
             workspace: None,
-            output: Some(OutputToModel::Redacted),
         }
     }
 
@@ -472,16 +485,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_status_only_or_unknown_entry_releases_no_output() {
-        for output in [Some(OutputToModel::StatusOnly), None] {
-            let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
-                tool_run(&mut s).await;
-                started(&mut s, FrameClass::Prompt).await;
-                output_and_exit(&mut s, RunDown::Exit(WireExit::Code(0))).await;
-            })]);
-            let (got, _) = run(&kernel, OrderedCall { output, ..call() }).await;
+    async fn a_run_the_kernel_starts_status_only_releases_no_output_it_is_sent() {
+        for reattach in [false, true] {
+            let kernel = Kernel::serving(if reattach {
+                vec![
+                    serve(|mut s: DuplexStream| async move {
+                        tool_run(&mut s).await;
+                        started_as(&mut s, FrameClass::Prompt, Release::StatusOnly).await;
+                    }),
+                    serve(|mut s: DuplexStream| async move {
+                        request(&mut s).await;
+                        started_as(&mut s, FrameClass::Control, Release::Output).await;
+                        output_and_exit(&mut s, RunDown::Exit(WireExit::Code(0))).await;
+                    }),
+                ]
+            } else {
+                vec![serve(|mut s: DuplexStream| async move {
+                    tool_run(&mut s).await;
+                    started_as(&mut s, FrameClass::Prompt, Release::StatusOnly).await;
+                    output_and_exit(&mut s, RunDown::Exit(WireExit::Code(0))).await;
+                })]
+            });
+            let (got, _) = run(&kernel, call()).await;
             kernel.finish().await;
-            assert_eq!(released(&got), None, "{output:?}");
+            assert_eq!(released(&got), None, "reattached: {reattach}");
             let ConfiguredOutcome::Exited { meta, .. } = got else {
                 unreachable!()
             };
@@ -587,7 +614,10 @@ mod tests {
         .await
         .expect("the stop ends the run");
         assert!(matches!(got, ConfiguredOutcome::Stopped), "{got:?}");
-        assert!(closed_rx.await.unwrap(), "the kernel saw the front end close");
+        assert!(
+            closed_rx.await.unwrap(),
+            "the kernel saw the front end close"
+        );
         kernel.finish().await;
         assert_eq!(kernel.dials(), 1);
     }

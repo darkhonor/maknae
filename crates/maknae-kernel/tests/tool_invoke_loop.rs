@@ -2566,7 +2566,7 @@ struct Ran {
 
 fn started(answer: &Response) -> maknae_proto::InvocationId {
     match &answer.result {
-        RespResult::Ok(Payload::RunStarted { invocation }) => *invocation,
+        RespResult::Ok(Payload::RunStarted { invocation, .. }) => *invocation,
         other => panic!("not started: {other:?}"),
     }
 }
@@ -2713,8 +2713,11 @@ async fn a_person_in_rootful_mode_runs_through_the_kernel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_in_rootless_mode_keeps_the_helper_path() {
-    let (got, runner, stand_in, recs) =
-        person_in("ti874-person-rootless", maknae_config::RuntimeMode::Rootless).await;
+    let (got, runner, stand_in, recs) = person_in(
+        "ti874-person-rootless",
+        maknae_config::RuntimeMode::Rootless,
+    )
+    .await;
     assert!(
         matches!(got, ConfiguredOutcome::Exited { code: 0, .. }),
         "{got:?} {recs:?}"

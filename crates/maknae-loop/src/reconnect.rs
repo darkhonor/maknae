@@ -545,7 +545,10 @@ mod tests {
 
     #[test]
     fn a_front_end_trusts_its_helper_socket_from_the_root_down() {
-        let l = ReconnectingLauncher::unconnected(PathBuf::from("/run/x/launch.sock"), None::<CommandStart>);
+        let l = ReconnectingLauncher::unconnected(
+            PathBuf::from("/run/x/launch.sock"),
+            None::<CommandStart>,
+        );
         assert_eq!(l.from, Path::new("/"));
         assert_eq!(l.socket(), Path::new("/run/x/launch.sock"));
     }

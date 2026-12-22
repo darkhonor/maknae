@@ -525,7 +525,6 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
         stop: &AtomicBool,
         call: ConfiguredCall,
         inputs: LaunchInputs,
-        output: Option<maknae_config::OutputToModel>,
     ) -> ConfiguredOutcome {
         let workspace = match cwd.map(maknae_io::open_directory_for_delegation) {
             Some(Ok(fd)) => Some(fd),
@@ -541,7 +540,6 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             conversation: conversation.to_string(),
             inputs,
             workspace,
-            output,
         };
         crate::ordered::run_ordered(
             &self.link.dial,
@@ -809,9 +807,8 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K,
         let catalog = self.catalog.current();
         let inputs = crate::launch::launch_inputs(catalog.as_deref(), &call);
         if self.ordered {
-            let output = crate::ordered::output_of(catalog.as_deref(), &call.entry);
             return self
-                .launch_ordered(conversation, cwd, stop, call, inputs, output)
+                .launch_ordered(conversation, cwd, stop, call, inputs)
                 .await;
         }
         self.launch_configured(conversation, cwd, stop, call, inputs)

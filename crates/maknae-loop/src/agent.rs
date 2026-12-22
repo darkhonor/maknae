@@ -149,11 +149,7 @@ fn text(mut bytes: Zeroizing<Vec<u8>>) -> Result<SecretText, String> {
         })
 }
 
-pub struct AgentPlane<
-    K: KeySupply + OwnCredentials,
-    R: PersonaRead,
-    D: Dial = PlaneDial,
-> {
+pub struct AgentPlane<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial = PlaneDial> {
     plane: LoopPlane<K, D>,
     trust: TaskTrust,
     personas: R,
@@ -182,8 +178,7 @@ impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> AgentPlane<K, R, D>
     }
 }
 
-impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> Plane for AgentPlane<K, R, D>
-{
+impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> Plane for AgentPlane<K, R, D> {
     async fn is_configured(&mut self, entry: &str) -> bool {
         self.catalog
             .current()
@@ -198,9 +193,8 @@ impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial> Plane for AgentPlan
     ) -> ConfiguredOutcome {
         let catalog = self.catalog.current();
         let inputs = crate::launch::launch_inputs(catalog.as_deref(), &call);
-        let output = crate::ordered::output_of(catalog.as_deref(), &call.entry);
         self.plane
-            .launch_ordered(conversation, cwd, stop, call, inputs, output)
+            .launch_ordered(conversation, cwd, stop, call, inputs)
             .await
     }
     async fn open(

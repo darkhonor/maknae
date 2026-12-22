@@ -352,6 +352,10 @@ fn world_of(tag: &str, enrolled: &[(&str, u32, &str)]) -> World {
 }
 
 fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
+    world_with_tools(tag, authz, enrolled, common::TOOLS_771)
+}
+
+fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tools: &str) -> World {
     let dir = std::env::temp_dir().join(format!("agentd629_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -366,7 +370,7 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
         &format!("schema_version: 1\nbindings:\n  user: [\"{user}\"]\n"),
     );
     common::write_shipped_gh_grammar(&root);
-    common::write_0640(&root.join(maknae_config::TOOLS_FILE), common::TOOLS_771);
+    common::write_0640(&root.join(maknae_config::TOOLS_FILE), tools);
     let agents_dir = root.join(maknae_config::AGENTS_DIR);
     std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::set_permissions(&agents_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
@@ -2521,10 +2525,20 @@ fn tool_world(tag: &str, script: runner::Script) -> World {
 
 /// As `tool_world`, in `mode`: rootless, the same runner answers as hobi's own helper.
 fn tool_world_in(tag: &str, script: runner::Script, mode: maknae_config::RuntimeMode) -> World {
-    let mut w = world_over(
+    tool_world_over(tag, script, mode, common::TOOLS_771)
+}
+
+fn tool_world_over(
+    tag: &str,
+    script: runner::Script,
+    mode: maknae_config::RuntimeMode,
+    tools: &str,
+) -> World {
+    let mut w = world_with_tools(
         tag,
         &format!("schema_version: 1\npermissions:\n  allow: []\n  deny: []\n{TOOL_ROLES}"),
         &[("hobi", HOBI_UID, HOBI_TOOLS)],
+        tools,
     );
     let runner = runner::Runner::start(&w.ca, script);
     let trust = w.ca.trust();
@@ -2545,8 +2559,10 @@ fn tool_world_in(tag: &str, script: runner::Script, mode: maknae_config::Runtime
         }
         maknae_config::RuntimeMode::Rootless => {
             launching.helpers = Some(Arc::new(move |agent: &maknae_config::AgentId, uid| {
-                Some(Arc::new(HelperTarget::new(agent.clone(), uid, Arc::clone(&dial)))
-                    as Arc<dyn LaunchTarget>)
+                Some(
+                    Arc::new(HelperTarget::new(agent.clone(), uid, Arc::clone(&dial)))
+                        as Arc<dyn LaunchTarget>,
+                )
             }));
         }
     }
@@ -2715,7 +2731,8 @@ async fn agentd_runs_a_tool_through_the_kernel() {
         let results = tool_results(&prompts[1]);
         assert_eq!(results.len(), 1, "{tag}: {results:?}");
         assert!(
-            results[0].starts_with("exit status 0\n") && results[0].contains("sentinel-874-printed"),
+            results[0].starts_with("exit status 0\n")
+                && results[0].contains("sentinel-874-printed"),
             "{tag}: {results:?}"
         );
         assert_eq!(
@@ -2736,17 +2753,65 @@ async fn agentd_runs_a_tool_through_the_kernel() {
             Some(&maknae_proto::WireAttr::Int(i64::from(HOBI_UID))),
             "{tag}"
         );
-        let carried: Vec<_> = runner_of(&w).seen(|s| {
-            s.credentials
-                .iter()
-                .map(|c| c.carries_identity())
-                .collect()
-        });
+        let carried: Vec<_> =
+            runner_of(&w).seen(|s| s.credentials.iter().map(|c| c.carries_identity()).collect());
         assert_eq!(carried, [false], "{tag}");
         let recs = tool_invokes(&w);
         assert_eq!(recs.len(), 1, "{tag}: {recs:?}");
         assert_eq!(recs[0].outcome.result, "permit", "{tag}");
         assert_eq!(recs[0].subject.task_id, Some(id.to_string()), "{tag}");
+    }
+}
+
+/// `TOOLS_771` with `sentinel-771-open` released status only.
+fn status_only_tools() -> String {
+    let open = common::TOOLS_771.find("  sentinel-771-open:\n").unwrap();
+    let (head, tail) = common::TOOLS_771.split_at(open);
+    let tail = tail.replacen(
+        "output_to_model: redacted",
+        "output_to_model: status_only",
+        1,
+    );
+    assert_ne!(tail, common::TOOLS_771[open..]);
+    format!("{head}{tail}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_only_entrys_output_never_reaches_agentd_and_a_redacted_ones_does() {
+    let _one = ONE_DAEMON.lock().await;
+    let status_only = status_only_tools();
+    for (tag, tools, relayed) in [
+        ("tool874-status-only", status_only.as_str(), false),
+        ("tool874-redacted", common::TOOLS_771, true),
+    ] {
+        let w = tool_world_over(
+            tag,
+            printing(b"sentinel-874-withheld-stdout"),
+            maknae_config::RuntimeMode::Rootful,
+            tools,
+        );
+        let id = w.submit("sentinel-874-release-prompt").await;
+        let model = Model::script(vec![
+            cargo_call("c1", &["build", "x"]),
+            answer("sentinel-874-answer"),
+        ]);
+        let d = start(&w, &model);
+        d.until("the report", |d| d.ended(&id)).await;
+        d.stop().await;
+        assert_eq!(ordered(&w).len(), 1, "{tag}");
+        let heard = w.tap.received();
+        let needle = b"sentinel-874-withheld-stdout";
+        assert_eq!(
+            heard.windows(needle.len()).any(|w| w == needle),
+            relayed,
+            "{tag}"
+        );
+        let results = tool_results(&model.prompts()[1]);
+        assert_eq!(
+            results[0].contains("sentinel-874-withheld-stdout"),
+            relayed,
+            "{tag}: {results:?}"
+        );
     }
 }
 

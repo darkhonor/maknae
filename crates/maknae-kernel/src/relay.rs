@@ -5,7 +5,7 @@
 use maknae_io::Zeroizing;
 use maknae_proto::component::ReportText;
 use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len, Framed};
-use maknae_proto::run_order::RunOutput;
+use maknae_proto::run_order::{Release, RunOutput};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -122,8 +122,8 @@ pub enum Relayed {
 }
 
 /// Relays the runner's output to the front end, `Chunk` and `End` frames as they come; a
-/// `Diagnostic` stays in the kernel.
-pub async fn relay_output<R, W>(mut relay: R, front: &mut W) -> Relayed
+/// `Diagnostic` stays in the kernel, and so does every `Chunk` unless `release` is `Output`.
+pub async fn relay_output<R, W>(mut relay: R, front: &mut W, release: Release) -> Relayed
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
@@ -144,7 +144,11 @@ where
         match frame {
             RunOutput::Diagnostic(text) => diagnostic = Some(text),
             RunOutput::Chunk { .. } => {
-                if write_framed(front, &frame).await.is_err() {
+                let released = match release {
+                    Release::Output => true,
+                    Release::StatusOnly => false,
+                };
+                if released && write_framed(front, &frame).await.is_err() {
                     break Relayed::FrontGone;
                 }
             }

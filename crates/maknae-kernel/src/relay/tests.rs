@@ -120,8 +120,9 @@ async fn a_slow_front_end_backpressures_the_runner() {
                 .unwrap();
         });
         let (mut front, mut kernel_front) = tokio::io::duplex(1024);
-        let relaying =
-            tokio::spawn(async move { relay_output(kernel_side, &mut kernel_front).await });
+        let relaying = tokio::spawn(async move {
+            relay_output(kernel_side, &mut kernel_front, Release::Output).await
+        });
         tokio::time::sleep(Duration::from_millis(400)).await;
         let early = written.load(Ordering::SeqCst);
         assert!(early <= 16, "{early} frames left the runner");
@@ -153,7 +154,7 @@ async fn a_diagnostic_stays_in_the_kernel_and_the_end_carries_the_cut() {
             RunOutput::End { cut: true },
         ]);
         let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-        let relayed = relay_output(kernel_side, &mut kernel_front).await;
+        let relayed = relay_output(kernel_side, &mut kernel_front, Release::Output).await;
         assert_eq!(
             relayed,
             Relayed::Ended {
@@ -170,12 +171,33 @@ async fn a_diagnostic_stays_in_the_kernel_and_the_end_carries_the_cut() {
 }
 
 #[tokio::test]
+async fn a_status_only_run_relays_its_end_and_no_output() {
+    bounded(async move {
+        let kernel_side = runner_sends(vec![chunk(3), chunk(4), RunOutput::End { cut: false }]);
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relayed = relay_output(kernel_side, &mut kernel_front, Release::StatusOnly).await;
+        assert_eq!(
+            relayed,
+            Relayed::Ended {
+                cut: false,
+                diagnostic: None
+            }
+        );
+        assert_eq!(
+            read_all(&mut front).await,
+            vec![RunOutput::End { cut: false }]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_runner_gone_before_its_end_is_not_an_end() {
     bounded(async move {
         let kernel_side = runner_sends(vec![chunk(2)]);
         let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
         assert_eq!(
-            relay_output(kernel_side, &mut kernel_front).await,
+            relay_output(kernel_side, &mut kernel_front, Release::Output).await,
             Relayed::RunnerGone
         );
     })
@@ -189,14 +211,14 @@ async fn a_front_end_gone_ends_the_relay() {
         let (front, mut kernel_front) = tokio::io::duplex(16);
         drop(front);
         assert_eq!(
-            relay_output(kernel_side, &mut kernel_front).await,
+            relay_output(kernel_side, &mut kernel_front, Release::Output).await,
             Relayed::FrontGone
         );
         let kernel_side = runner_sends(vec![RunOutput::End { cut: false }]);
         let (front, mut kernel_front) = tokio::io::duplex(16);
         drop(front);
         assert_eq!(
-            relay_output(kernel_side, &mut kernel_front).await,
+            relay_output(kernel_side, &mut kernel_front, Release::Output).await,
             Relayed::FrontGone
         );
     })

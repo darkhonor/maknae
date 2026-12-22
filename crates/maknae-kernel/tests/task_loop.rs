@@ -2205,7 +2205,10 @@ async fn run_trailer() -> Vec<u8> {
 }
 
 /// `w` launches through a rootful agents runner that runs `script`, and signs with a fresh CA.
-fn ordered(w: &mut World, script: runner::Script) -> (maknae_vault::test_pki::TestCa, runner::Runner) {
+fn ordered(
+    w: &mut World,
+    script: runner::Script,
+) -> (maknae_vault::test_pki::TestCa, runner::Runner) {
     let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
     let runner = runner::Runner::start(&ca, script);
     rootful(w, &ca, &runner);
@@ -2371,7 +2374,12 @@ async fn an_agents_configured_tool_invoke_is_refused_and_its_kernel_entries_stil
     };
     let records = Records::new(0);
     let got = w
-        .agent_with("hobi", Verb::ToolInvoke { call, conversation }, Some(id), &records)
+        .agent_with(
+            "hobi",
+            Verb::ToolInvoke { call, conversation },
+            Some(id),
+            &records,
+        )
         .await;
     assert!(
         matches!(&got, Some(RespResult::Err(e)) if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
@@ -2409,7 +2417,10 @@ async fn an_agents_configured_tool_invoke_is_refused_and_its_kernel_entries_stil
         .filter(|r| r.event == "request")
         .map(|r| (r.action, r.object, r.subject.task_id))
         .collect();
-    assert_eq!(decided, [("fs.read".into(), Some(path), Some(id.to_string()))]);
+    assert_eq!(
+        decided,
+        [("fs.read".into(), Some(path), Some(id.to_string()))]
+    );
     let sugas = w.submit("suga", "theirs").await;
     assert_eq!(w.claimed("suga").await, sugas);
     let records = Records::new(0);
@@ -3016,7 +3027,11 @@ async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
         let mut cursor = &raw[..];
         let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
         let answer = maknae_proto::decode_response(&frame).unwrap();
-        let RespResult::Ok(Payload::RunStarted { invocation: started }) = &answer.result else {
+        let RespResult::Ok(Payload::RunStarted {
+            invocation: started,
+            ..
+        }) = &answer.result
+        else {
             panic!("{case}: {answer:?} {:?}", tool_records(&records));
         };
         assert_eq!(answer.obligations, None, "{case}");
@@ -11919,7 +11934,7 @@ mod reattach_874 {
 
     fn started(answer: &Response) -> maknae_proto::InvocationId {
         match &answer.result {
-            RespResult::Ok(Payload::RunStarted { invocation }) => *invocation,
+            RespResult::Ok(Payload::RunStarted { invocation, .. }) => *invocation,
             other => panic!("not started: {other:?}"),
         }
     }
@@ -11962,7 +11977,7 @@ mod reattach_874 {
         let (mut client, serving) = sent(w, task, &records).await;
         let answer = answer(&mut client).await;
         let invocation = match &answer.result {
-            RespResult::Ok(Payload::RunStarted { invocation }) => *invocation,
+            RespResult::Ok(Payload::RunStarted { invocation, .. }) => *invocation,
             other => panic!("not started: {other:?} {:?}", tool_records(&records)),
         };
         (client, serving, invocation)

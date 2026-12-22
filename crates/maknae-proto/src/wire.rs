@@ -1007,9 +1007,12 @@ pub enum Payload {
         identity: crate::ProxyIdentityHex,
         pull: crate::ProxyIdentityHex,
     },
-    /// A `ToolRun` or `ToolReattach` the kernel ordered; the launch's output follows.
+    /// A `ToolRun` or `ToolReattach` the kernel ordered; the launch's output follows, as
+    /// `release` allows.
     RunStarted {
         invocation: crate::InvocationId,
+        #[serde(default)]
+        release: crate::run_order::Release,
     },
     /// A permitted `web.fetch` or `web.search`; for a search, `url` is the backend request
     /// `maknaed` built.
@@ -5755,11 +5758,47 @@ mod tests {
     }
 
     #[test]
+    fn a_run_started_that_names_no_release_releases_the_exit_only() {
+        fn without_release(v: &mut ciborium::Value) {
+            match v {
+                ciborium::Value::Map(entries) => {
+                    entries.retain(|(k, _)| k.as_text() != Some("release"));
+                    entries.iter_mut().for_each(|(_, v)| without_release(v));
+                }
+                ciborium::Value::Array(items) => items.iter_mut().for_each(without_release),
+                _ => {}
+            }
+        }
+        let response = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunStarted {
+                invocation: crate::InvocationId([0x88; 16]),
+                release: crate::run_order::Release::Output,
+            }),
+            None,
+        );
+        let bytes = encode_response(&response).unwrap();
+        let mut value: ciborium::Value = ciborium::from_reader(&bytes[..]).unwrap();
+        without_release(&mut value);
+        let mut stripped = Vec::new();
+        ciborium::into_writer(&value, &mut stripped).unwrap();
+        assert_ne!(stripped, bytes);
+        assert_eq!(
+            decode_response(&stripped).unwrap().result,
+            RespResult::Ok(Payload::RunStarted {
+                invocation: crate::InvocationId([0x88; 16]),
+                release: crate::run_order::Release::StatusOnly,
+            })
+        );
+    }
+
+    #[test]
     fn run_started_names_the_invocation_and_carries_no_obligation() {
         let response = Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::RunStarted {
                 invocation: crate::InvocationId([0x87; 16]),
+                release: crate::run_order::Release::Output,
             }),
             None,
         );

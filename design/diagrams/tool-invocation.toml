@@ -455,7 +455,7 @@ kind = "reply"
 label = "the Output frames, Cut, then the exit; or NotStarted(code); on a ToolRun, relayed through maknaed"
 status = "live"
 evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-loop/src/helper.rs · crates/maknae-kernel/src/launch_order.rs"
-note = "On a ToolRun the helper or the runner first masks every value it delivered with *. The front end learns only NotStarted(code), and the model that the tool did not start (the tool did not start (<code>)); the cause goes to the audit record only."
+note = "On a ToolRun the helper or the runner first masks every value it delivered with *, and maknaed relays the output only for an obligation signed redacted, the exit alone otherwise; RunStarted names which. The front end learns only NotStarted(code), and the model that the tool did not start (the tool did not start (<code>)); the cause goes to the audit record only."
 
 [[step]]
 id = "filter"

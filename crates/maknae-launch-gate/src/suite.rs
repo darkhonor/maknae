@@ -913,7 +913,10 @@ pub async fn a_restarted_helper_still_refuses_a_pre_stop_obligation<H: Harness>(
     let site = r.signed(2, Some(task(2)));
     let first = start(&r);
     first.target_runs();
-    first.gate().order(&notice(StopScope::Task(task(1)))).unwrap();
+    first
+        .gate()
+        .order(&notice(StopScope::Task(task(1))))
+        .unwrap();
     first.gate().order(&notice(StopScope::Site)).unwrap();
     first.gate().order(&release(StopScope::Site)).unwrap();
     drop(first);
