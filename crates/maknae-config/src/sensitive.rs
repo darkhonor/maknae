@@ -894,7 +894,7 @@ mod tests {
                 "/proc/thread-self/environ",
                 "/run/user/1000/keyring/control",
                 "/tmp/krb5cc_1000",
-                "/run/maknae-launch/1000/launch.sock",
+                "/run/maknae-launch/1000/launches/l1/status",
                 "/var/lib/maknae-launch/1000/containers/storage.conf",
                 "/run/maknae-tool/run-agents.sock",
                 "/run/maknae-tool/relay.sock",

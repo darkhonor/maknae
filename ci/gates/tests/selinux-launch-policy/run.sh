@@ -50,7 +50,7 @@ out="$(install "$scratch/clean" 0)" || die "the module does not install into the
 pol="$(ls "$root/etc/selinux/$store/policy/policy."* | sort -V | tail -1)"
 [ -f "$pol" ] || die "the scratch store wrote no binary policy"
 
-want_types='maknae_confine_exec_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_sock_t maknae_launch_state_t maknae_launch_status_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agent_sock_t maknae_tool_run_exec_t maknae_tool_run_runtime_t maknae_tool_run_sock_t maknae_tool_run_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t'
+want_types='maknae_confine_exec_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_state_t maknae_launch_status_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agent_sock_t maknae_tool_run_exec_t maknae_tool_run_runtime_t maknae_tool_run_sock_t maknae_tool_run_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t'
 got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay|confine|tool_run|tool_relay)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
 [ "$got_types" = "$want_types" ] && ok "the module declares exactly: $want_types" \
   || bad "the module's types are '$got_types', not '$want_types'"
@@ -72,17 +72,16 @@ quiet() {
   [ -n "$r" ] && ok "dontaudit $1 $2:$3 $4" || bad "no dontaudit $1 $2:$3 $4"
 }
 
-for p in search getattr; do never maknae_agentd_t maknae_launch_runtime_t dir "$p"; done
 for t in user_home_t maknae_agent_home_t; do never maknae_tool_run_t "$t" lnk_file read; done
 for p in create unlink; do never maknae_tool_relay_t cgroup_t file "$p"; done
 has maknae_tool_relay_t cgroup_t file write
-for p in write getattr; do never maknae_agentd_t maknae_launch_sock_t sock_file "$p"; done
-never maknae_agentd_t maknae_launch_t unix_stream_socket connectto
-for p in create unlink setattr getattr; do has maknae_launch_t maknae_launch_sock_t sock_file "$p"; done
+reach maknae_agentd_t maknae_launch_t unix_stream_socket connectto
+[ -z "$(grep -v ' \[ ' <<<"$r")" ] \
+  && ok "no unconditional allow maknae_agentd_t maknae_launch_t:unix_stream_socket connectto" \
+  || bad "maknae_agentd_t maknae_launch_t:unix_stream_socket connectto is allowed unconditionally"
 has maknae_launch_t maknae_agentd_t fd use
 for p in open read search getattr; do has maknae_launch_t maknae_agent_home_t dir "$p"; done
 for c in file lnk_file sock_file fifo_file; do has maknae_launch_t maknae_agent_home_t "$c" getattr; done
-has init_t maknae_launch_sock_t sock_file unlink
 has maknae_tool_t maknae_relay_port_t tcp_socket name_connect
 for p in getattr open append; do has maknae_tool_t maknae_launch_status_t file "$p"; done
 for p in write create setattr unlink rename link relabelfrom relabelto; do never maknae_tool_t maknae_launch_status_t file "$p"; done
@@ -192,7 +191,6 @@ for H in maknae_launch_t maknae_launch_user_t; do
   never "$H" user_home_t file write
 done
 for p in create unlink setattr getattr; do has maknae_launch_user_t maknae_launch_user_sock_t sock_file "$p"; done
-for p in create write unlink; do never maknae_launch_user_t maknae_launch_sock_t sock_file "$p"; done
 for p in create write unlink; do never maknae_launch_t maknae_launch_user_sock_t sock_file "$p"; done
 reach maknae_launch_user_t maknae_agentd_t fd use
 [ -z "$(grep -v ' \[ ' <<<"$r")" ] \
@@ -215,7 +213,7 @@ for t in maknae_launch_runtime_t maknae_launch_user_runtime_t; do
   for p in write append setattr unlink; do never maknae_tool_t "$t" file "$p"; done
 done
 for p in write append setattr unlink; do never maknae_tool_t maknae_confine_exec_t file "$p"; done
-for t in maknae_launch_state_t maknae_launch_user_state_t maknae_launch_etc_t maknae_launch_sock_t; do never maknae_tool_t "$t" file read; done
+for t in maknae_launch_state_t maknae_launch_user_state_t maknae_launch_etc_t; do never maknae_tool_t "$t" file read; done
 for p in create write unlink; do has maknae_tool_t container_file_t file "$p"; done
 for H in maknae_launch_t maknae_launch_user_t; do
   for p in read write; do has maknae_tool_t "$H" fifo_file "$p"; done
@@ -232,7 +230,7 @@ never maknae_tool_t user_home_dir_t dir write
 has maknae_tool_t maknae_tool_t udp_socket create
 for p in write connect sendto bind; do never maknae_tool_t maknae_tool_t udp_socket "$p"; done
 for H in maknae_launch_t maknae_launch_user_t; do never maknae_tool_t "$H" unix_stream_socket connectto; done
-for t in maknae_launch_sock_t maknae_launch_user_sock_t; do never maknae_tool_t "$t" sock_file write; done
+never maknae_tool_t maknae_launch_user_sock_t sock_file write
 for d in staff_t user_t unconfined_t; do
   for p in search getattr; do has "$d" maknae_launch_user_runtime_t dir "$p"; done
   for p in write getattr; do has "$d" maknae_launch_user_sock_t sock_file "$p"; done
@@ -266,7 +264,6 @@ for d in staff_t user_t; do
     for p in write add_name remove_name rmdir; do never "$d" "$t" dir "$p"; done
   done
   never "$d" maknae_launch_state_t dir search
-  for p in write unlink; do never "$d" maknae_launch_sock_t sock_file "$p"; done
   for t in maknae_launch_user_runtime_t maknae_launch_user_state_t; do
     for p in create setattr write add_name remove_name rmdir relabelfrom; do has "$d" "$t" dir "$p"; done
     for p in create write unlink; do has "$d" "$t" file "$p"; done
@@ -274,10 +271,8 @@ for d in staff_t user_t; do
   done
   has "$d" maknae_launch_user_sock_t sock_file unlink
 done
-for t in maknae_launch_runtime_t maknae_launch_sock_t; do
-  r="$(sesearch "$pol" -A -s userdomain -ds -t "$t")"
-  [ -z "$r" ] && ok "no rule for the userdomain attribute reaches $t" || bad "userdomain reaches $t: $(echo $r)"
-done
+r="$(sesearch "$pol" -A -s userdomain -ds -t maknae_launch_runtime_t)"
+[ -z "$r" ] && ok "no rule for the userdomain attribute reaches maknae_launch_runtime_t" || bad "userdomain reaches maknae_launch_runtime_t: $(echo $r)"
 never maknae_launch_user_t systemd_unit_file_t dir getattr
 hold() { seinfo "$pol" -r "$1" -x | grep -qw "$2" && ok "role $1 may hold $2" || bad "role $1 may not hold $2"; }
 for r in staff_r user_r unconfined_r; do
@@ -313,8 +308,8 @@ roles() { # $1=build dir; the role-allow rules the two modules add
 }
 r="$(roles "$scratch/clean")"
 [ -z "$r" ] && ok "the modules add no role allow, so user_r gains no change to system_r" || bad "the modules add role allows: $(echo $r)"
-for p in getattr search; do has maknae_agentd_t maknae_launch_runtime_t dir "$p"; done
-has maknae_agentd_t maknae_launch_sock_t sock_file getattr
+r="$(for m in maknae maknae_launch; do grep -Eo '\(allow maknae_agentd_t (maknae_launch|maknae_tool)[a-z0-9_]* [^)]*\)' "$scratch/clean/$m.cil" || :; done)"
+[ -z "$r" ] && ok "the modules grant maknae_agentd_t nothing on a launch or tool type" || bad "the modules grant maknae_agentd_t: $(echo $r)"
 for H in maknae_launch_t maknae_launch_user_t; do
   trans="$(sesearch "$pol" -A -s "$H" -c process -p transition | grep -vx 'allow domain abrt_helper_t:process transition;' | awk '{print $3}' | cut -d: -f1 | sort -u | grep -vx "$H\\|maknae_tool_t" || :)"
   [ -z "$trans" ] && ok "$H transitions to no domain but maknae_tool_t and the domain attribute's abrt_helper_t" \
@@ -349,10 +344,6 @@ for t in maknae_launch_runtime_t maknae_launch_state_t maknae_launch_user_runtim
     for p in create write append unlink rename setattr link; do never maknae_agentd_t "$t" "$c" "$p"; done
   done
 done
-for c in file lnk_file; do
-  for p in create write append unlink rename setattr link; do never maknae_agentd_t maknae_launch_sock_t "$c" "$p"; done
-done
-for p in create append unlink rename setattr link; do never maknae_agentd_t maknae_launch_sock_t sock_file "$p"; done
 for t in maknae_launch_runtime_t maknae_launch_state_t maknae_launch_user_runtime_t maknae_launch_user_state_t maknae_launch_tmpfs_t; do
   for c in file lnk_file; do
     for p in read open; do never maknae_agentd_t "$t" "$c" "$p"; done
@@ -366,10 +357,6 @@ tt="$(sesearch "$pol" -T -s init_t -t var_run_t -c dir -D maknae_launch_runtime_
 grep -Eq '^type_transition init_t var_run_t:dir maknae_launch_runtime_t "?maknae-launch"?;$' <<<"$tt" && ok "init_t creates /run/maknae-launch as maknae_launch_runtime_t" \
   || bad "no init_t var_run_t:dir transition to maknae_launch_runtime_t named maknae-launch: '$tt'"
 
-tt="$(sesearch "$pol" -T -s maknae_launch_t -t maknae_launch_runtime_t -c sock_file -D maknae_launch_sock_t)"
-grep -Eq '^type_transition maknae_launch_t maknae_launch_runtime_t:sock_file maknae_launch_sock_t "?launch.sock"?;$' <<<"$tt" \
-  && ok "the helper's launch.sock is created maknae_launch_sock_t" \
-  || bad "no maknae_launch_t maknae_launch_runtime_t:sock_file transition to maknae_launch_sock_t named launch.sock: '$tt'"
 tt="$(sesearch "$pol" -T -s maknae_launch_user_t -t maknae_launch_user_runtime_t -c sock_file -D maknae_launch_user_sock_t)"
 grep -Eq '^type_transition maknae_launch_user_t maknae_launch_user_runtime_t:sock_file maknae_launch_user_sock_t "?launch.sock"?;$' <<<"$tt" \
   && ok "a person's helper's launch.sock is created maknae_launch_user_sock_t" \
@@ -404,7 +391,6 @@ done <<'PATHS'
 /etc/maknae-launch/keys/site.pub maknae_launch_etc_t
 /etc/maknae-launch/tls maknae_launch_etc_t
 /run/maknae-launch maknae_launch_runtime_t
-/run/maknae-launch/1000/launch.sock maknae_launch_sock_t
 /run/maknae-launch/1000/launches/ab/root/overlay-containers/c/userdata/attach maknae_launch_runtime_t
 /run/maknae-launch/1000/launches/ab/status maknae_launch_status_t
 /run/maknae-launch/1000/launches/ab/root/status maknae_launch_runtime_t
@@ -548,7 +534,6 @@ violation process 'allow maknae_agentd_t maknae_launch_t:process signal;' maknae
 violation file 'allow maknae_agentd_t maknae_launch_state_t:file write;' maknae_agentd_t file
 violation lnk-exec 'allow maknae_agentd_t maknae_launch_exec_t:lnk_file create;' maknae_agentd_t lnk_file
 violation runtime-sock 'allow maknae_agentd_t maknae_launch_runtime_t:sock_file write;' maknae_agentd_t sock_file
-violation control-sock 'allow maknae_agentd_t maknae_launch_sock_t:sock_file unlink;' maknae_agentd_t sock_file
 violation state-read 'allow maknae_agentd_t maknae_launch_state_t:file read;' maknae_agentd_t file
 violation read-policy 'allow maknae_launch_t security_t:security read_policy;' maknae_launch_domain security
 violation person-read-policy 'allow maknae_launch_user_t security_t:security read_policy;' maknae_launch_domain security
@@ -566,12 +551,10 @@ violation person-ptrace 'allow staff_t maknae_launch_t:process ptrace;' staff_t 
 violation person-runtime-write 'allow user_t maknae_launch_runtime_t:dir write;' user_t dir
 violation person-state-rmdir 'allow staff_t maknae_launch_state_t:dir rmdir;' staff_t dir
 violation person-agent-state-search 'allow user_t maknae_launch_state_t:dir search;' user_t dir
-violation person-agent-sock 'allow staff_t maknae_launch_sock_t:sock_file write;' staff_t sock_file
 violation agentd-person-state 'allow maknae_agentd_t maknae_launch_user_state_t:file read;' maknae_agentd_t file
 violation launch-connect "$require allow maknae_launch_t http_port_t:tcp_socket name_connect;" maknae_launch_domain tcp_socket
 violation tool-connect "$require allow maknae_tool_t http_port_t:tcp_socket name_connect;" maknae_tool_t tcp_socket
 violation tool-helper-connectto 'allow maknae_tool_t maknae_launch_t:unix_stream_socket connectto;' maknae_tool_t unix_stream_socket
-violation tool-helper-sock 'allow maknae_tool_t maknae_launch_sock_t:sock_file write;' maknae_tool_t sock_file
 violation person-agent-state 'allow maknae_launch_user_t maknae_launch_state_t:dir write;' maknae_launch_user_t dir
 violation person-agent-runtime 'allow maknae_launch_user_t maknae_launch_runtime_t:file create;' maknae_launch_user_t file
 violation person-agent-home 'allow maknae_launch_user_t maknae_agent_home_t:file read;' maknae_launch_user_t file

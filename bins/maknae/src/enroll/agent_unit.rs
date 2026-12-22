@@ -880,7 +880,7 @@ mod tests {
     fn only_the_package_unit_composes_the_helpers_command_line() {
         assert_eq!(
             keyed(LAUNCH_UNIT, "ExecStart"),
-            ["/usr/bin/maknae-launch --runtime-dir ${MAKNAE_LAUNCH_RUNTIME_DIR} --socket-dir /run/maknae-launch/%i --state-dir /var/lib/maknae-launch/%i $MAKNAE_LAUNCH_FLAGS"]
+            ["/usr/bin/maknae-launch --runtime-dir ${MAKNAE_LAUNCH_RUNTIME_DIR} --state-dir /var/lib/maknae-launch/%i $MAKNAE_LAUNCH_FLAGS"]
         );
         assert_eq!(
             keyed(LAUNCH_UNIT, "Environment"),
