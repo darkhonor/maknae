@@ -1,0 +1,17 @@
+[Unit]
+Description=Maknae rootful tool runner relay socket for people
+PartOf=maknae-tool-run.service
+
+[Socket]
+ListenStream=/run/maknae-tool/relay.sock
+FileDescriptorName=relay
+Service=maknae-tool-run.service
+SocketUser=root
+SocketGroup=_maknae
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

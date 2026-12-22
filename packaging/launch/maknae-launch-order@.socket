@@ -1,0 +1,14 @@
+[Unit]
+Description=Maknae launch helper order socket for uid %i
+PartOf=maknae-launch@%i.service
+
+[Socket]
+ListenStream=/run/maknae-launch-order/%i.sock
+FileDescriptorName=order
+Service=maknae-launch@%i.service
+SocketUser=root
+SocketGroup=_maknae
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes

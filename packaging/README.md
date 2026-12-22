@@ -4,12 +4,12 @@ This directory builds Linux packages (checksummed; optionally GPG-signed — the
 default build is UNSIGNED, see [Verifying artifacts](#verifying-artifacts)) that install the `maknaed` trust-plane
 daemon, the `maknae` operator CLI, the `maknae-egress` egress deputy and the `maknae-agentd`
 Agent Daemon, their hardened systemd units (`maknaed.service`, `maknae-egress.service`,
-`maknae-egress.socket`, and the template `maknae-agent@.service`, of which the package enables
+`maknae-egress.socket` with the kernel-only `maknae-egress-control.socket` it starts, and the template `maknae-agent@.service`, of which the package enables
 no instance: `maknae enroll agent` starts one per enrolled agent), the opt-in
 sync-back units (`maknae-policy-sync.path`, `maknae-policy-sync.service`, shipped
 disabled, see [Sync back](#sync-back-opt-in)), the MAC policies
 (SELinux on RHEL/Rocky, AppArmor on Debian), the fapolicyd trust fragment, and the
-shipped `/etc/maknae` config defaults. A second package, `maknae-launch`, carries the per-uid launch helper that starts tool containers: its binary, the unit template `maknae-launch@.service` for agents, the user unit `maknae-launch.service` for people with a `user@.service` drop-in delegating `cpu`, `memory` and `pids`, its own SELinux module and fapolicyd trust on RHEL/Rocky, and the site launch settings in `/etc/maknae-launch` (see [The launch helper package](#the-launch-helper-package)). `packaging/macos/` builds the Apple Silicon `.pkg` under its own
+shipped `/etc/maknae` config defaults. A second package, `maknae-launch`, carries the per-uid launch helper that starts tool containers: its binary, the unit template `maknae-launch@.service` for agents with its order and relay socket templates (`maknae-launch-order@.socket`, `maknae-launch-relay@.socket`), the root tool runners and their order and relay sockets, the user unit `maknae-launch.service` for people with a `user@.service` drop-in delegating `cpu`, `memory` and `pids`, its own SELinux module and fapolicyd trust on RHEL/Rocky, and the site launch settings in `/etc/maknae-launch` (see [The launch helper package](#the-launch-helper-package)). `packaging/macos/` builds the Apple Silicon `.pkg` under its own
 lifecycle; see [packaging/macos/README.md](macos/README.md) for the macOS lifecycle: config
 defaults first-install-only, both jobs ship `launchctl disable`d, and the operator runs
 `sudo maknae enroll` (which writes `/etc/maknae/egress-bounds.yaml`), then starts both jobs.

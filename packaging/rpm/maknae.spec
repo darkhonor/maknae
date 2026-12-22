@@ -55,6 +55,11 @@ Source38:       maknae-tool-run.socket
 Source39:       maknae-tool-run-agent.socket
 Source40:       maknae-tool-run.service
 Source41:       maknae-tool-run-agent.service
+Source42:       maknae-tool-run-relay.socket
+Source43:       maknae-tool-run-agent-relay.socket
+Source44:       maknae-launch-order@.socket
+Source45:       maknae-launch-relay@.socket
+Source46:       maknae-egress-control.socket
 
 ExclusiveArch:  x86_64
 
@@ -147,6 +152,7 @@ install -D -m 0755 %{SOURCE23} %{buildroot}%{_bindir}/maknae-proxy
 install -D -m 0644 %{SOURCE2} %{buildroot}%{_unitdir}/maknaed.service
 install -D -m 0644 %{SOURCE11} %{buildroot}%{_unitdir}/maknae-egress.service
 install -D -m 0644 %{SOURCE12} %{buildroot}%{_unitdir}/maknae-egress.socket
+install -D -m 0644 %{SOURCE46} %{buildroot}%{_unitdir}/maknae-egress-control.socket
 install -D -m 0644 %{SOURCE24} %{buildroot}%{_unitdir}/maknae-proxy.service
 install -D -m 0644 %{SOURCE14} %{buildroot}%{_unitdir}/maknae-policy-sync.path
 install -D -m 0644 %{SOURCE15} %{buildroot}%{_unitdir}/maknae-policy-sync.service
@@ -190,9 +196,13 @@ install -D -m 0755 %{SOURCE36} %{buildroot}%{_libexecdir}/maknae/maknae-confine
 install -D -m 0755 %{SOURCE37} %{buildroot}%{_libexecdir}/maknae/maknae-tool-run
 install -D -m 0644 %{SOURCE38} %{buildroot}%{_unitdir}/maknae-tool-run.socket
 install -D -m 0644 %{SOURCE39} %{buildroot}%{_unitdir}/maknae-tool-run-agent.socket
+install -D -m 0644 %{SOURCE42} %{buildroot}%{_unitdir}/maknae-tool-run-relay.socket
+install -D -m 0644 %{SOURCE43} %{buildroot}%{_unitdir}/maknae-tool-run-agent-relay.socket
 install -D -m 0644 %{SOURCE40} %{buildroot}%{_unitdir}/maknae-tool-run.service
 install -D -m 0644 %{SOURCE41} %{buildroot}%{_unitdir}/maknae-tool-run-agent.service
 install -D -m 0644 %{SOURCE28} %{buildroot}%{_unitdir}/maknae-launch@.service
+install -D -m 0644 %{SOURCE44} %{buildroot}%{_unitdir}/maknae-launch-order@.socket
+install -D -m 0644 %{SOURCE45} %{buildroot}%{_unitdir}/maknae-launch-relay@.socket
 install -D -m 0644 %{SOURCE29} %{buildroot}%{_userunitdir}/maknae-launch.service
 install -D -m 0644 %{SOURCE35} %{buildroot}%{_unitdir}/user@.service.d/50-maknae-launch.conf
 install -D -m 0644 %{SOURCE30} %{buildroot}%{_sysconfdir}/maknae-launch/launch.yaml
@@ -350,14 +360,14 @@ if [ $1 -eq 0 ]; then
     done
     systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
 fi
-%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service
+%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service
 
 %postun
 # /run/maknae-egress is the socket unit's RuntimeDirectory= (#240); an existing
 # directory keeps the old (0750) mode until re-created, so the mode is asserted
 # in %post too. One transaction: systemd orders the socket before its service
 # from maknae-egress.service's Requires=/After=, not from this argv.
-%systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress.service maknae-proxy.service
+%systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress-control.socket maknae-egress.service maknae-proxy.service
 %systemd_postun maknae-policy-sync.path maknae-policy-sync.service
 if [ $1 -eq 0 ]; then
     fapolicyd-cli --update 2>/dev/null || :
@@ -418,6 +428,7 @@ fi
 %{_unitdir}/maknaed.service
 %{_unitdir}/maknae-egress.service
 %{_unitdir}/maknae-egress.socket
+%{_unitdir}/maknae-egress-control.socket
 %{_unitdir}/maknae-proxy.service
 %{_unitdir}/maknae-policy-sync.path
 %{_unitdir}/maknae-policy-sync.service
@@ -496,8 +507,8 @@ if [ $1 -eq 0 ]; then
         echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
         exit 1
     fi
-    if ! systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service; then
-        [ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo "maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+    if ! systemctl disable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket maknae-tool-run.service maknae-tool-run-agent.service; then
+        [ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket || echo "maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
         systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
         systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
         for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
@@ -520,15 +531,15 @@ mkdir -p /var/lib/maknae-tool-run
 restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run 2>/dev/null || :
 if rootful; then
     if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
-        if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then
+        if systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket; then
             : >/var/lib/maknae-tool-run/sockets-enabled
         else
-            echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+            echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
         fi
     fi
 else
     why="runtime.mode is $mode"; [ -n "$mode" ] || why="maknae-tool-run --mode gave no answer"
-    systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+    systemctl disable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
     rm -f /var/lib/maknae-tool-run/sockets-enabled
 fi
 
@@ -565,8 +576,12 @@ fi
 %{_libexecdir}/maknae/maknae-confine
 %{_libexecdir}/maknae/maknae-tool-run
 %{_unitdir}/maknae-launch@.service
+%{_unitdir}/maknae-launch-order@.socket
+%{_unitdir}/maknae-launch-relay@.socket
 %{_unitdir}/maknae-tool-run.socket
 %{_unitdir}/maknae-tool-run-agent.socket
+%{_unitdir}/maknae-tool-run-relay.socket
+%{_unitdir}/maknae-tool-run-agent-relay.socket
 %{_unitdir}/maknae-tool-run.service
 %{_unitdir}/maknae-tool-run-agent.service
 %{_userunitdir}/maknae-launch.service

@@ -62,6 +62,13 @@ profile maknaed /usr/bin/maknaed {
   /run/maknae-agent/**                   rw,
   # #240: the deputy's activation socket (maknae-egress.socket).
   /run/maknae-egress/egress.sock         rw,
+  # #874: the members' order and relay sockets, and the deputy's control socket.
+  /run/maknae-egress/control.sock        rw,
+  /run/maknae-tool/run.sock              rw,
+  /run/maknae-tool/relay.sock            rw,
+  /run/maknae-tool/run-agents.sock       rw,
+  /run/maknae-tool/relay-agents.sock     rw,
+  /run/maknae-launch-order/*.sock        rw,
 
   # Network — Vault egress is MANDATORY for maknae (unlike Microkosmos's opt-in):
   # the daemon cannot AppRole-auth or fetch/renew PKI leaves without reaching

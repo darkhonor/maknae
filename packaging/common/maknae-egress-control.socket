@@ -1,0 +1,15 @@
+[Unit]
+Description=maknae egress deputy control socket
+Documentation=https://github.com/darkhonor/maknae
+BindsTo=maknae-egress.socket
+After=maknae-egress.socket
+
+[Socket]
+ListenStream=/run/maknae-egress/control.sock
+FileDescriptorName=control
+Service=maknae-egress.service
+SocketUser=root
+SocketGroup=_maknae
+SocketMode=0660
+DirectoryMode=0751
+RemoveOnStop=yes

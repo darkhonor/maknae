@@ -1,10 +1,11 @@
 [Unit]
 Description=Maknae rootful tool runner for people
-Requires=maknae-tool-run.socket
-After=maknae-tool-run.socket
+Requires=maknae-tool-run.socket maknae-tool-run-relay.socket
+After=maknae-tool-run.socket maknae-tool-run-relay.socket
 
 [Service]
 Type=notify
+Sockets=maknae-tool-run.socket maknae-tool-run-relay.socket
 ExecStart=/usr/libexec/maknae/maknae-tool-run --audience people
 StateDirectory=maknae-tool-run/people
 StateDirectoryMode=0711
@@ -22,3 +23,5 @@ NoNewPrivileges=yes
 LimitCORE=0
 Restart=always
 TimeoutStopSec=75
+LoadCredential=maknae-tool-run-people-approle-id:/etc/maknae/private/maknae-tool-run-people-approle-id
+LoadCredentialEncrypted=maknae-tool-run-people-secret-id:/etc/maknae/private/maknae-tool-run-people-secret-id.cred

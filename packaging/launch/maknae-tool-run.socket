@@ -1,10 +1,13 @@
 [Unit]
-Description=Maknae rootful tool runner socket for people
+Description=Maknae rootful tool runner order socket for people
+PartOf=maknae-tool-run.service
 
 [Socket]
 ListenStream=/run/maknae-tool/run.sock
+FileDescriptorName=order
+Service=maknae-tool-run.service
 SocketUser=root
-SocketGroup=maknae
+SocketGroup=_maknae
 SocketMode=0660
 DirectoryMode=0755
 Accept=no

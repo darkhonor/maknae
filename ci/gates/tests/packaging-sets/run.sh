@@ -35,8 +35,9 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   cp "$l/deb/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
   : >"$d/usr/libexec/maknae/maknae-tool-run"
   for u in maknae-tool-run maknae-tool-run-agent; do
-    cp "$l/$u.socket" "$l/$u.service" "$d/usr/lib/systemd/system/" 2>/dev/null || :
+    cp "$l/$u.socket" "$l/$u-relay.socket" "$l/$u.service" "$d/usr/lib/systemd/system/" 2>/dev/null || :
   done
+  cp "$l/maknae-launch-order@.socket" "$l/maknae-launch-relay@.socket" "$d/usr/lib/systemd/system/" 2>/dev/null || :
   mkdir -p "$d/etc/apparmor.d"
   cp "$l/deb/apparmor/usr.libexec.maknae.maknae-tool-run" "$l/deb/apparmor/maknae-tool-relay" "$d/etc/apparmor.d/" 2>/dev/null || :
 }
@@ -65,7 +66,7 @@ expect "shipped: the launch RPM matches packaging/launch" pass "set check: makna
 expect "shipped: the launch DEB matches packaging/launch and ships deb/" pass "set check: maknae-launch ships" launch "$scratch/deb.list" deb
 expect "DEB-only: the RPM check does not ask for deb/launch.yaml's variant" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
 
-runner_units="maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service"
+runner_units="maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket maknae-tool-run.service maknae-tool-run-agent.service"
 for l in "$scratch/launch.list" "$scratch/deb.list"; do
   grep -qx /usr/libexec/maknae/maknae-tool-run "$l" && ok "${l##*/}: ships /usr/libexec/maknae/maknae-tool-run" \
     || bad "${l##*/}: no /usr/libexec/maknae/maknae-tool-run"
@@ -98,19 +99,55 @@ key() { # $1=unit file $2=Key=value line: present exactly once
   [ "$(grep -cxF -- "$2" "$1")" = 1 ] && [ "$(grep -c -- "^${2%%=*}=" "$1")" = 1 ] && ok "${1##*/}: $2" || bad "${1##*/}: not exactly one '$2'"
 }
 lt="$t/packaging/launch"
-for pair in "maknae-tool-run:/run/maknae-tool/run.sock:maknae" "maknae-tool-run-agent:/run/maknae-tool/agent.sock:maknae-agents"; do
-  IFS=: read -r u sock group <<<"$pair"
-  for line in "ListenStream=$sock" SocketUser=root "SocketGroup=$group" SocketMode=0660 Accept=no RemoveOnStop=yes WantedBy=sockets.target; do
-    key "$lt/$u.socket" "$line"
+ct="$t/packaging/common"
+member() { # $1=socket unit $2=path $3=fd name $4=service $5=directory mode: a member socket only the kernel's group reaches
+  local line
+  for line in "ListenStream=$2" "FileDescriptorName=$3" "Service=$4" SocketUser=root SocketGroup=_maknae SocketMode=0660 \
+      "DirectoryMode=$5" RemoveOnStop=yes; do
+    key "$1" "$line"
   done
+  [ "$(grep -c '^ListenStream=' "$1")" = 1 ] && ok "${1##*/} listens on one socket" || bad "${1##*/} listens on more than one socket"
+}
+member "$lt/maknae-tool-run.socket" /run/maknae-tool/run.sock order maknae-tool-run.service 0755
+member "$lt/maknae-tool-run-relay.socket" /run/maknae-tool/relay.sock relay maknae-tool-run.service 0755
+member "$lt/maknae-tool-run-agent.socket" /run/maknae-tool/run-agents.sock order maknae-tool-run-agent.service 0755
+member "$lt/maknae-tool-run-agent-relay.socket" /run/maknae-tool/relay-agents.sock relay maknae-tool-run-agent.service 0755
+member "$lt/maknae-launch-order@.socket" /run/maknae-launch-order/%i.sock order maknae-launch@%i.service 0755
+member "$lt/maknae-launch-relay@.socket" /run/maknae-launch-order/%i-relay.sock relay maknae-launch@%i.service 0755
+member "$ct/maknae-egress-control.socket" /run/maknae-egress/control.sock control maknae-egress.service 0751
+for u in maknae-tool-run maknae-tool-run-relay maknae-tool-run-agent maknae-tool-run-agent-relay; do
+  for line in Accept=no WantedBy=sockets.target; do key "$lt/$u.socket" "$line"; done
 done
+for u in maknae-launch-order@ maknae-launch-relay@; do
+  key "$lt/$u.socket" "PartOf=maknae-launch@%i.service"
+  grep -q '^WantedBy=' "$lt/$u.socket" && bad "$u.socket is enabled on its own" || ok "$u.socket starts only with an agent's helper"
+done
+for line in "Sockets=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket" \
+    "Requires=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket"; do
+  key "$lt/maknae-launch@.service" "$line"
+done
+for line in "Sockets=maknae-egress.socket maknae-egress-control.socket" \
+    "Requires=maknae-egress.socket maknae-egress-control.socket" TimeoutStopSec=75 \
+    "LoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred"; do
+  [ "$(grep -cxF -- "$line" "$ct/maknae-egress.service")" = 1 ] && ok "maknae-egress.service: $line" || bad "maknae-egress.service: not exactly one '$line'"
+done
+key "$ct/maknae-egress-control.socket" BindsTo=maknae-egress.socket
+key "$ct/maknae-egress.socket" Wants=maknae-egress-control.socket
+grep -q '^WantedBy=' "$ct/maknae-egress-control.socket" && bad "maknae-egress-control.socket is enabled on its own" \
+  || ok "maknae-egress-control.socket starts with maknae-egress.socket"
+gone="$(grep -rlE '/run/maknae-tool/agent\.sock|/run/maknae-agent/component\.sock|maknae-agent/component\\\.sock' "$repo/packaging" || :)"
+[ -z "$gone" ] && ok "no unit, script or policy names /run/maknae-tool/agent.sock or the agents' component socket" \
+  || bad "still named in: $gone"
 for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
   IFS=: read -r u aud <<<"$pair"
-  for line in "ExecStart=/usr/libexec/maknae/maknae-tool-run --audience $aud" Type=notify "Requires=$u.socket" \
+  for line in "ExecStart=/usr/libexec/maknae/maknae-tool-run --audience $aud" Type=notify \
+      "Requires=$u.socket $u-relay.socket" "Sockets=$u.socket $u-relay.socket" \
+      "LoadCredential=maknae-tool-run-$aud-approle-id:/etc/maknae/private/maknae-tool-run-$aud-approle-id" \
+      "LoadCredentialEncrypted=maknae-tool-run-$aud-secret-id:/etc/maknae/private/maknae-tool-run-$aud-secret-id.cred" \
       ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes LimitCORE=0 \
       "StateDirectory=maknae-tool-run/$aud" StateDirectoryMode=0711 "RuntimeDirectory=maknae-tool-run/$aud" \
       RuntimeDirectoryMode=0711 RuntimeDirectoryPreserve=yes Delegate=yes Restart=always \
-      OOMPolicy=continue TimeoutStopSec=30 TasksMax=infinity MemoryMax=infinity MemorySwapMax=0; do
+      OOMPolicy=continue TimeoutStopSec=75 TasksMax=infinity MemoryMax=infinity MemorySwapMax=0; do
     key "$lt/$u.service" "$line"
   done
   grep -qE '^(User|DynamicUser)=' "$lt/$u.service" && bad "$u.service sets a User=: the runner is root" || ok "$u.service runs as root"
@@ -178,7 +215,7 @@ guarded() { # $1=script: the sockets are enabled only under rootful, and disable
     depth && line == "else" && index($0, "e") == ind { branch = "no"; next }
     depth && line == "fi" && index($0, "f") == ind { depth = 0; branch = ""; next }
     /^[[:space:]]*(if )?systemctl enable .*maknae-tool-run/ { enables++; if (branch != "yes") stray = 1 }
-    /^[[:space:]]*systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket / { if (branch == "no") disables++ }
+    /^[[:space:]]*systemctl disable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket / { if (branch == "no") disables++ }
     END { exit !(defined && enables == 1 && !stray && disables == 1) }' "$1"
 }
 for f in "$lt/deb/postinst" "$spec"; do
