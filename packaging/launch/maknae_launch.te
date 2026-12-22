@@ -439,6 +439,18 @@ type maknae_tool_run_var_lib_t;
 files_type(maknae_tool_run_var_lib_t)
 type maknae_tool_run_volume_t;
 files_type(maknae_tool_run_volume_t)
+type maknae_tool_run_state_top_t;
+files_type(maknae_tool_run_state_top_t)
+type maknae_tool_run_run_top_t;
+files_pid_file(maknae_tool_run_run_top_t)
+type maknae_tool_run_people_state_t;
+files_type(maknae_tool_run_people_state_t)
+type maknae_tool_run_agents_state_t;
+files_type(maknae_tool_run_agents_state_t)
+type maknae_tool_run_people_run_t;
+files_type(maknae_tool_run_people_run_t)
+type maknae_tool_run_agents_run_t;
+files_type(maknae_tool_run_agents_run_t)
 type maknae_tool_run_people_held_t;
 files_type(maknae_tool_run_people_held_t)
 type maknae_tool_run_agents_held_t;
@@ -468,9 +480,13 @@ optional_policy(`
     typeattribute abrt_helper_t maknae_tool_run_transition_target;
 ')
 
-files_pid_filetrans(init_t, maknae_tool_run_runtime_t, dir, "maknae-tool-run")
-files_var_lib_filetrans(init_t, maknae_tool_run_var_lib_t, dir, "maknae-tool-run")
-allow init_t { maknae_tool_run_runtime_t maknae_tool_run_var_lib_t }:dir { create getattr setattr search open read add_name remove_name write rmdir };
+files_pid_filetrans(init_t, maknae_tool_run_run_top_t, dir, "maknae-tool-run")
+files_var_lib_filetrans(init_t, maknae_tool_run_state_top_t, dir, "maknae-tool-run")
+type_transition init_t maknae_tool_run_state_top_t:dir maknae_tool_run_people_state_t "people";
+type_transition init_t maknae_tool_run_state_top_t:dir maknae_tool_run_agents_state_t "agents";
+type_transition init_t maknae_tool_run_run_top_t:dir maknae_tool_run_people_run_t "people";
+type_transition init_t maknae_tool_run_run_top_t:dir maknae_tool_run_agents_run_t "agents";
+allow init_t { maknae_tool_run_runtime_t maknae_tool_run_var_lib_t maknae_tool_run_state_top_t maknae_tool_run_run_top_t maknae_tool_run_people_state_t maknae_tool_run_agents_state_t maknae_tool_run_people_run_t maknae_tool_run_agents_run_t }:dir { create getattr setattr search open read add_name remove_name write rmdir };
 allow init_t { maknae_tool_run_sock_type maknae_launch_order_sock_t }:sock_file { create getattr setattr unlink };
 # systemd's touch() of the node after listen(), whose failure it ignores
 dontaudit init_t { maknae_tool_run_sock_type maknae_launch_order_sock_t }:sock_file write;
@@ -542,8 +558,15 @@ type_transition maknae_tool_run_domain maknae_tool_run_runtime_t:file maknae_lau
 type_transition maknae_tool_run_domain maknae_tool_run_var_lib_t:dir container_var_lib_t "images";
 type_transition maknae_tool_run_domain maknae_tool_run_var_lib_t:dir container_var_lib_t "root";
 type_transition maknae_tool_run_domain maknae_tool_run_var_lib_t:dir maknae_tool_run_volume_t "volumes";
-type_transition maknae_tool_run_people_t maknae_tool_run_var_lib_t:dir maknae_tool_run_people_held_t "held";
-type_transition maknae_tool_run_agents_t maknae_tool_run_var_lib_t:dir maknae_tool_run_agents_held_t "held";
+allow maknae_tool_run_domain { maknae_tool_run_state_top_t maknae_tool_run_run_top_t }:dir { search getattr open read };
+allow maknae_tool_run_people_t { maknae_tool_run_people_state_t maknae_tool_run_people_run_t }:dir { search getattr open read write add_name remove_name ioctl lock };
+allow maknae_tool_run_agents_t { maknae_tool_run_agents_state_t maknae_tool_run_agents_run_t }:dir { search getattr open read write add_name remove_name ioctl lock };
+type_transition maknae_tool_run_people_t maknae_tool_run_people_state_t:{ dir file lnk_file } maknae_tool_run_var_lib_t;
+type_transition maknae_tool_run_agents_t maknae_tool_run_agents_state_t:{ dir file lnk_file } maknae_tool_run_var_lib_t;
+type_transition maknae_tool_run_people_t maknae_tool_run_people_state_t:dir maknae_tool_run_people_held_t "held";
+type_transition maknae_tool_run_agents_t maknae_tool_run_agents_state_t:dir maknae_tool_run_agents_held_t "held";
+type_transition maknae_tool_run_people_t maknae_tool_run_people_run_t:{ dir file lnk_file sock_file fifo_file } maknae_tool_run_runtime_t;
+type_transition maknae_tool_run_agents_t maknae_tool_run_agents_run_t:{ dir file lnk_file sock_file fifo_file } maknae_tool_run_runtime_t;
 manage_dirs_pattern(maknae_tool_run_people_t, maknae_tool_run_people_held_t, maknae_tool_run_people_held_t)
 manage_files_pattern(maknae_tool_run_people_t, maknae_tool_run_people_held_t, maknae_tool_run_people_held_t)
 manage_dirs_pattern(maknae_tool_run_agents_t, maknae_tool_run_agents_held_t, maknae_tool_run_agents_held_t)
@@ -717,10 +740,14 @@ neverallow maknae_launch_domain { maknae_cred_type -maknae_launch_cred_t }:dir {
 neverallow maknae_launch_domain { maknae_cred_type -maknae_launch_cred_t }:file { read open };
 neverallow { maknae_tool_t maknae_tool_relay_t } { maknae_tool_run_people_cred_t maknae_tool_run_agents_cred_t }:dir { search read open };
 neverallow { maknae_tool_t maknae_tool_relay_t } { maknae_tool_run_people_cred_t maknae_tool_run_agents_cred_t }:file { read open };
-neverallow maknae_tool_run_people_t maknae_tool_run_agents_held_t:dir { search read open write add_name remove_name rmdir rename setattr relabelfrom relabelto };
-neverallow maknae_tool_run_people_t maknae_tool_run_agents_held_t:file { read open write append create unlink rename link setattr relabelfrom relabelto };
-neverallow maknae_tool_run_agents_t maknae_tool_run_people_held_t:dir { search read open write add_name remove_name rmdir rename setattr relabelfrom relabelto };
-neverallow maknae_tool_run_agents_t maknae_tool_run_people_held_t:file { read open write append create unlink rename link setattr relabelfrom relabelto };
+neverallow maknae_tool_run_people_t maknae_tool_run_agents_held_t:dir { manage_dir_perms relabelfrom relabelto mounton };
+neverallow maknae_tool_run_people_t maknae_tool_run_agents_held_t:file { manage_file_perms relabelfrom relabelto mounton execute };
+neverallow maknae_tool_run_agents_t maknae_tool_run_people_held_t:dir { manage_dir_perms relabelfrom relabelto mounton };
+neverallow maknae_tool_run_agents_t maknae_tool_run_people_held_t:file { manage_file_perms relabelfrom relabelto mounton execute };
+neverallow maknae_tool_run_people_t { maknae_tool_run_agents_state_t maknae_tool_run_agents_run_t }:dir { search read write add_name remove_name rename reparent rmdir create setattr mounton relabelfrom relabelto };
+neverallow maknae_tool_run_agents_t { maknae_tool_run_people_state_t maknae_tool_run_people_run_t }:dir { search read write add_name remove_name rename reparent rmdir create setattr mounton relabelfrom relabelto };
+neverallow maknae_tool_run_domain { maknae_tool_run_state_top_t maknae_tool_run_run_top_t maknae_tool_run_people_state_t maknae_tool_run_agents_state_t maknae_tool_run_people_run_t maknae_tool_run_agents_run_t }:dir { rename reparent rmdir create setattr mounton relabelfrom relabelto };
+neverallow maknae_tool_run_domain { maknae_tool_run_state_top_t maknae_tool_run_run_top_t }:dir { write add_name remove_name };
 neverallow maknae_tool_run_people_t maknae_tool_run_agents_t:process { ptrace signal sigkill sigstop transition dyntransition setexec };
 neverallow maknae_tool_run_agents_t maknae_tool_run_people_t:process { ptrace signal sigkill sigstop transition dyntransition setexec };
 neverallow maknae_tool_run_people_t maknae_tool_run_agents_t:dir { search read open };
