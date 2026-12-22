@@ -976,6 +976,7 @@ impl OrderServer {
         let listener = Arc::new(listener);
         let permits = Arc::new(Semaphore::new(CONNECTIONS));
         let mut ticks = tokio::time::interval(TICK);
+        let mut sweep: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             tokio::select! {
                 got = listener.accept_raw() => {
@@ -1008,8 +1009,14 @@ impl OrderServer {
                     });
                 }
                 _ = ticks.tick() => {
-                    let held = Arc::clone(&self.held);
-                    let _ = tokio::task::spawn_blocking(move || held.expire()).await;
+                    if sweep.as_ref().is_none_or(|s| s.is_finished()) {
+                        let server = Arc::clone(&self);
+                        sweep = Some(tokio::spawn(async move {
+                            server.at("expire").await;
+                            let held = Arc::clone(&server.held);
+                            let _ = tokio::task::spawn_blocking(move || held.expire()).await;
+                        }));
+                    }
                 }
             }
         }

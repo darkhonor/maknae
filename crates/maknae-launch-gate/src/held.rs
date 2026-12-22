@@ -184,8 +184,9 @@ impl HeldStore {
             .map(|age| age.invocation)
     }
 
-    /// Keeps a launch the kernel could not take. At [`HELD_PER_UID`] the uid's own oldest goes;
-    /// at [`HELD_PER_AUDIENCE`], the uid's own oldest if it holds any, else the oldest of all.
+    /// Keeps a launch the kernel could not take. Once it is written, at [`HELD_PER_UID`] the
+    /// uid's own oldest goes; at [`HELD_PER_AUDIENCE`], the uid's own oldest if it holds any,
+    /// else the oldest of all, whatever its uid. A write that fails evicts nothing.
     pub fn hold(&self, invocation: InvocationId, launch: &HeldLaunch) -> Result<(), IoError> {
         let at = (self.clock)().unwrap_or(0);
         let uid = launch.uid;
@@ -206,6 +207,8 @@ impl HeldStore {
             path: name(invocation).into(),
             kind: IoKind::Other { raw: 0 },
         })?;
+        self.dir
+            .publish(Path::new(&name(invocation)), None, &bytes, Mode(0o600))?;
         let mut index = self.lock();
         index.remove(&invocation);
         let mine = index.values().filter(|e| e.uid == uid).count();
@@ -220,8 +223,6 @@ impl HeldStore {
                 self.evict(&mut index, victim, "the audience holds the most it may");
             }
         }
-        self.dir
-            .publish(Path::new(&name(invocation)), None, &bytes, Mode(0o600))?;
         index.insert(
             invocation,
             Entry {
@@ -496,6 +497,28 @@ mod tests {
         let held = s.held();
         assert!(held.contains(&id(1, 4)));
         assert_eq!(held.len(), HELD_PER_UID + 1);
+    }
+
+    #[test]
+    fn a_hold_that_cannot_be_written_evicts_nothing() {
+        if maknae_io::effective_uid() == 0 {
+            return;
+        }
+        let r = rig();
+        let s = r.open();
+        for n in 1..=HELD_PER_UID as u8 {
+            hold(&r, &s, n, 7);
+        }
+        let before = s.held();
+        let mode = |m| std::os::unix::fs::PermissionsExt::from_mode(m);
+        std::fs::set_permissions(r.dir.path(), mode(0o500)).unwrap();
+        let exit = WireExit::Code(9);
+        let refused = s.hold(id(0x40, 7), &launch(0x40, 7, 2_000_000, exit, b"x"));
+        std::fs::set_permissions(r.dir.path(), mode(0o700)).unwrap();
+        assert!(refused.is_err());
+        assert_eq!(s.held(), before);
+        assert!(s.get(id(1, 7)).is_some(), "the oldest is still held");
+        assert!(r.said().is_empty(), "{:?}", r.said());
     }
 
     #[test]

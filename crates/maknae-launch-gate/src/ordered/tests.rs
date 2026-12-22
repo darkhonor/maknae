@@ -1106,6 +1106,19 @@ async fn a_bare_closed_launch_keeps_its_place_and_the_next_past_the_cap_is_busy(
 }
 
 #[tokio::test]
+async fn an_order_is_accepted_while_the_held_store_is_swept() {
+    let h = harness(Options::default()).await;
+    let (at, go) = h.server.hook("expire");
+    reached(at).await;
+    let ob = h.rig.signed(31, None);
+    let l = tokio::time::timeout(Duration::from_secs(5), h.launch(&ob))
+        .await
+        .expect("an order is served while the sweep runs");
+    assert_eq!(l.reply, RunDown::Accepted);
+    let _ = go.send(());
+}
+
+#[tokio::test]
 async fn reattach_answers_running_held_or_unknown_with_the_signed_obligation() {
     let h = harness(Options::default()).await;
     let release = h.released();
