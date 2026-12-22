@@ -58,7 +58,7 @@ out="$(install "$scratch/clean" 0)" || die "the module does not install into the
 pol="$(ls "$root/etc/selinux/$store/policy/policy."* | sort -V | tail -1)"
 [ -f "$pol" ] || die "the scratch store wrote no binary policy"
 
-want_types='maknae_confine_exec_t maknae_launch_cred_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_order_sock_t maknae_launch_runtime_t maknae_launch_state_t maknae_launch_status_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agents_cred_t maknae_tool_run_agents_sock_t maknae_tool_run_agents_t maknae_tool_run_exec_t maknae_tool_run_people_cred_t maknae_tool_run_people_sock_t maknae_tool_run_people_t maknae_tool_run_runtime_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t'
+want_types='maknae_confine_exec_t maknae_launch_cred_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_order_sock_t maknae_launch_runtime_t maknae_launch_state_t maknae_launch_status_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agents_cred_t maknae_tool_run_agents_held_t maknae_tool_run_agents_sock_t maknae_tool_run_agents_t maknae_tool_run_exec_t maknae_tool_run_people_cred_t maknae_tool_run_people_held_t maknae_tool_run_people_sock_t maknae_tool_run_people_t maknae_tool_run_runtime_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t'
 got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay|confine|tool_run|tool_relay)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
 [ "$got_types" = "$want_types" ] && ok "the module declares exactly: $want_types" \
   || bad "the module's types are '$got_types', not '$want_types'"
@@ -403,6 +403,12 @@ done <<'PATHS'
 /run/maknae-tool-run/people/1000/inv/placed maknae_tool_run_runtime_t
 /run/maknae-tool-run/agents/1001/inv/runroot/overlay container_var_run_t
 /var/lib/maknae-tool-run maknae_tool_run_var_lib_t
+/var/lib/maknae-tool-run/people maknae_tool_run_var_lib_t
+/var/lib/maknae-tool-run/people/held maknae_tool_run_people_held_t
+/var/lib/maknae-tool-run/people/held/0123abcd maknae_tool_run_people_held_t
+/var/lib/maknae-tool-run/agents/held maknae_tool_run_agents_held_t
+/var/lib/maknae-tool-run/agents/held/0123abcd maknae_tool_run_agents_held_t
+/var/lib/maknae-tool-run/agents/1001/held maknae_tool_run_var_lib_t
 /var/lib/maknae-tool-run/people/1000/volumes maknae_tool_run_volume_t
 /var/lib/maknae-tool-run/people/1000/volumes/v maknae_tool_run_volume_t
 /var/lib/maknae-tool-run/people/1000/volumes/images maknae_tool_run_volume_t
@@ -470,9 +476,10 @@ seinfo "$pol" -a process_user_target -x | grep -qw maknae_tool_t \
   && ok "maknae_tool_t is a process_user_target, so the runner may start a person's tool under that person's SELinux user" \
   || bad "maknae_tool_t is not a process_user_target: the constraint on process transition refuses the runner's entry into a person's tool"
 for R in $runners; do
+  aud="${R#maknae_tool_run_}" aud="${aud%_t}"
   tt="$(sesearch "$pol" -T -s "$R" -t maknae_tool_run_var_lib_t -c dir | tr -d '"' | awk '{print $NF, $(NF-1)}' | sort | tr '\n' ' ')"
-  [ "$tt" = 'images; container_var_lib_t root; container_var_lib_t volumes; maknae_tool_run_volume_t ' ] \
-    && ok "in its state tree the runner names exactly images, root and volumes" || bad "the runner's named transitions in its state tree are '$tt'"
+  [ "$tt" = "held; maknae_tool_run_${aud}_held_t images; container_var_lib_t root; container_var_lib_t volumes; maknae_tool_run_volume_t " ] \
+    && ok "in its state tree $R names exactly held (its own held type), images, root and volumes" || bad "$R's named transitions in its state tree are '$tt'"
   tt="$(sesearch "$pol" -T -s "$R" -t maknae_tool_run_runtime_t -c dir | tr -d '"' | awk '{print $NF, $(NF-1)}' | sort | tr '\n' ' ')"
   [ "$tt" = 'root; container_var_lib_t runroot; container_var_run_t ' ] \
     && ok "in its runtime tree the runner names exactly root and runroot, so the probe's store is container storage" \
@@ -538,6 +545,13 @@ for pair in maknae_tool_run_people_t:maknae_tool_run_people_cred_t maknae_tool_r
     never "$H" "$c" dir search
     never "$H" "$c" file read
   done
+done
+for pair in people:agents agents:people; do
+  R="maknae_tool_run_${pair%%:*}_t" own="maknae_tool_run_${pair%%:*}_held_t" other="maknae_tool_run_${pair#*:}_held_t"
+  for p in search add_name remove_name write; do has "$R" "$own" dir "$p"; done
+  for p in create read write unlink rename; do has "$R" "$own" file "$p"; done
+  for p in search read write add_name remove_name rmdir relabelfrom relabelto; do never "$R" "$other" dir "$p"; done
+  for p in read write append create unlink rename link setattr relabelfrom relabelto; do never "$R" "$other" file "$p"; done
 done
 for R in $runners; do
   for H in maknae_launch_t maknae_launch_user_t; do
@@ -761,6 +775,10 @@ violation agents-people-cred-dir 'allow maknae_tool_run_agents_t maknae_tool_run
 violation people-ptrace-agents 'allow maknae_tool_run_people_t maknae_tool_run_agents_t:process ptrace;' maknae_tool_run_people_t process
 violation agents-proc-people 'allow maknae_tool_run_agents_t maknae_tool_run_people_t:file read;' maknae_tool_run_agents_t file
 violation agents-people-sock 'allow maknae_tool_run_agents_t maknae_tool_run_people_sock_t:sock_file write;' maknae_tool_run_domain sock_file
+violation people-agents-held 'allow maknae_tool_run_people_t maknae_tool_run_agents_held_t:file read;' maknae_tool_run_people_t file
+violation people-agents-held-dir 'allow maknae_tool_run_people_t maknae_tool_run_agents_held_t:dir remove_name;' maknae_tool_run_people_t dir
+violation agents-people-held 'allow maknae_tool_run_agents_t maknae_tool_run_people_held_t:file unlink;' maknae_tool_run_agents_t file
+violation agents-people-held-relabel 'allow maknae_tool_run_agents_t maknae_tool_run_people_held_t:file relabelto;' maknae_tool_run_agents_t file
 violation tool-runner-cred 'allow maknae_tool_t maknae_tool_run_people_cred_t:file read;' maknae_tool_t file
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
