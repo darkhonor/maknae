@@ -304,19 +304,10 @@ work for a policy-scoped token (see "Loading a user's provider key").
 
 ## GitHub App minting (#168)
 
-`github_apps = { acme = { transit_key = "gh-acme" } }` lets `maknae-egress` sign GitHub App
-JWTs. Whatever the map holds, Terraform creates an AppRole mount at `egress_approle_path`
-(default `maknae-egress-approle`, which must differ from `approle_path`, `agent_approle_path`
-and `runner_approle_path`) with the role `maknae-egress`, whose SecretID and token are bound to
-`egress_bind_cidrs` (required, CIDRs) and whose token lives `egress_token_ttl` (default 900 s)
-up to `egress_token_max_ttl` (default 3600 s). The Egress Daemon logs in with it at every start,
-for its control-plane leaf, under the `maknae-egress` member policy. With the map empty (the
-default) that is all. Otherwise Terraform also creates:
+`github_apps = { acme = { transit_key = "gh-acme" } }` lets `maknae-egress` sign GitHub App JWTs. Whatever the map holds, Terraform creates an AppRole mount at `egress_approle_path` (default `maknae-egress-approle`, which must differ from `approle_path`, `agent_approle_path` and `runner_approle_path`) with the role `maknae-egress`, whose SecretID and token are bound to `egress_bind_cidrs` (required, CIDRs) and whose token lives `egress_token_ttl` (default 900 s) up to `egress_token_max_ttl` (default 3600 s). The Egress Daemon logs in with it at every start, for its control-plane leaf, under the `maknae-egress` member policy. With the map empty (the default) that is all. Otherwise Terraform also creates:
 
 - a Transit mount at `transit_mount_path` (default `maknae-transit`);
-- the policy `maknae-egress-minting`, one `update` grant on
-  `<transit_mount_path>/sign/<transit_key>/sha2-256` per App, ordered by App name, and nothing
-  else, which the `maknae-egress` role's token carries beside its member policy.
+- the policy `maknae-egress-minting`, one `update` grant on `<transit_mount_path>/sign/<transit_key>/sha2-256` per App, ordered by App name, and nothing else, which the `maknae-egress` role's token carries beside its member policy.
 
 The App's private key is never in Terraform, so it never reaches state. The operator converts
 it to base64 PKCS #8 DER and imports it into Transit by CLI, non-exportable, then checks and

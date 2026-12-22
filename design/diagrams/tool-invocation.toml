@@ -435,7 +435,7 @@ kind = "call"
 label = "a person's rootless helper: launch report on the component socket, LaunchNotStarted with its Confine or Runtime cause «#772»"
 status = "live"
 evidence = "crates/maknae-launch-gate/src/report.rs · crates/maknae-proto/src/component.rs · #772"
-note = "A launch the kernel orders returns NotStarted on the order connection instead, and the agents' component socket is removed (#874). Admission is a non-zero uid and, where SELinux is on, maknae_launch_user_t; a person's processes reporting in their helper's place is their own right. «#772» Its text (Podman stderr, the confine reason) is untrusted."
+note = "A launch the kernel orders returns NotStarted on the order connection instead, and agents have no component socket (#874). Admission is a non-zero uid and, where SELinux is on, maknae_launch_user_t; a person's processes reporting in their helper's place is their own right. «#772» Its text (Podman stderr, the confine reason) is untrusted."
 
 [[step]]
 id = "report-decide"

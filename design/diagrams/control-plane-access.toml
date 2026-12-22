@@ -173,7 +173,7 @@ evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/cont
 subject = "kernel"
 object = "orders"
 right = "order"
-control = "TODAY (#874): the client of each member's order endpoint, the root runners, an agent's rootless helper and the Egress Daemon's control endpoint; writes the order, Stop and Delivered, reads the outcome; admits a member's server end only by the role it dialed, its uid and its root-owned path. PROPOSED (#875): each component's desired state, received and applied"
+control = "TODAY (#874): the client of each member's order endpoint, the root runners, an agent's rootless helper and the Egress Daemon's control endpoint; writes the order, Stop and Delivered, reads the outcome; admits a member's server end only by the role it dialed, its uid and its path: root-owned directories that no group or other may write, and a root-owned socket that no other may write. PROPOSED (#875): each component's desired state, received and applied"
 evidence = "crates/maknae-kernel/src/launch_order.rs · crates/maknae-kernel/src/egress_socket.rs · crates/maknae-vault/src/admit.rs"
 
 [[cell]]
@@ -247,7 +247,7 @@ evidence = "packaging/common/maknae.te"
 subject = "helper_a"
 object = "comp"
 right = "none"
-control = "an agent account is not in group maknae (DAC 0660), and an agent's helper returns a launch's outcome on the kernel's order connection; the agents' component socket is removed (#874)"
+control = "an agent account is not in group maknae (DAC 0660), and an agent's helper returns a launch's outcome on the kernel's order connection; agents have no component socket (#874)"
 evidence = "packaging/common/maknae.sysusers · bins/maknae-launch/src/boot.rs"
 
 [[cell]]
@@ -305,7 +305,7 @@ evidence = "crates/maknae-launch-gate/src/ordered.rs · crates/maknae-kernel/src
 subject = "runner"
 object = "status"
 right = "rw"
-control = "in the rootful runtime the runner places the status file under /run/maknae-tool-run, reads it after exit 122 and reports the Confine cause (type_transition maknae_tool_run_t); PROPOSED: the fd"
+control = "in the rootful runtime the runner places the status file under /run/maknae-tool-run, reads it after exit 122 and reports the Confine cause (type_transition maknae_tool_run_domain); PROPOSED: the fd"
 evidence = "packaging/launch/maknae_launch.te · packaging/launch/maknae_launch.fc · bins/maknae-launch/src/podman/target.rs · bins/maknae-launch/src/serve.rs"
 
 [[cell]]
