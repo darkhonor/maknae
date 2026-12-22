@@ -64,6 +64,10 @@ pub(crate) async fn listening(
         .mint()
         .await
         .map_err(|e| format!("the plane leaf: {e}"))?;
+    listen(plane, socket)
+}
+
+fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String> {
     let identity =
         ServerIdentity::attach(&plane.client).map_err(|e| format!("the plane leaf: {e}"))?;
     let (trust, kernel) = (Arc::clone(&plane.trust), plane.kernel.clone());
@@ -414,6 +418,69 @@ mod tests {
             plane.client.current_identity().is_none(),
             "nothing is minted"
         );
+    }
+
+    #[test]
+    fn a_minted_leaf_listens_on_the_passed_or_the_bound_socket_and_the_start_keeps_it() {
+        let rig = Rig::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let say: Say = Arc::new(|_: &str| {});
+        let minted = || {
+            let (dir, creds, client) = offline_client(&rig);
+            client.install_identity_for_test(rig.int.leaf(
+                &maknae_vault::Plane::Egress.uri_san(DOMAIN),
+                PlaneKey::MlDsa87,
+                None,
+            ));
+            let plane = Plane {
+                client,
+                trust: ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap(),
+                kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
+            };
+            (dir, creds, plane)
+        };
+        rt.block_on(async {
+            let (_dir, _creds, plane) = minted();
+            let path = sockets.path().join("bound.sock");
+            let bound = listen(
+                &plane,
+                ControlSocket::Bound {
+                    path: path.clone(),
+                    group: nix::unistd::getegid(),
+                },
+            );
+            assert!(bound.is_ok(), "{:?}", bound.err());
+            assert!(path.exists());
+            let again = listen(
+                &plane,
+                ControlSocket::Bound {
+                    path: sockets.path().join("again.sock"),
+                    group: nix::unistd::getegid(),
+                },
+            );
+            assert!(again
+                .err()
+                .is_some_and(|e| e.starts_with("the plane leaf: ")));
+
+            let (_dir, _creds, plane) = minted();
+            let path = sockets.path().join("passed.sock");
+            let fd =
+                std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o660))
+                .unwrap();
+            let passed = listen(&plane, ControlSocket::Inherited(fd)).unwrap();
+            let stop = Box::pin(std::future::pending::<()>());
+            let started = start(&plane.client, async { Ok(passed) }, stop, &say).await;
+            assert!(started.is_ok());
+            assert!(
+                plane.client.current_identity().is_some(),
+                "the leaf is kept"
+            );
+        });
     }
 
     #[test]

@@ -1998,7 +1998,7 @@ why = "host_config succeeds only on a host whose maknaed configuration is root-o
 
 [[exception]]
 path = "bins/maknae-tool-run/src/run.rs"
-anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string());"
+anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string().into());"
 end_anchor = "maknae_launch::ordered::serve_from_systemd(&runtime, member, client)"
 why = "the production assembly, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, held_store, socket_label and targets in this file, serve_from_systemd in maknae-launch's ordered.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start only reads and passes values"
 
@@ -2010,7 +2010,7 @@ why = "deny_core_dumps fails only when the kernel refuses this process's own set
 [[exception]]
 path = "bins/maknae-launch/src/start.rs"
 anchor = "start(dirs)"
-end_anchor = "served.map_err(|e| e.to_string())"
+end_anchor = "served.map_err(|e| End::Ended(e.to_string()))"
 why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs or, for an agent, by ordered.rs's serve_from_systemd, whose own decisions are T1 and tested; start only reads and passes values"
 
 [[t3]]
