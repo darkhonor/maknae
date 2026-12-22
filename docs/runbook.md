@@ -979,6 +979,7 @@ If `maknaed` had already started on this host before step 5, the restart does no
 
 - **The deputy is socket-activated.** It starts on the first prompt. It makes no Vault login and does not contact Vault at start-up; it reaches Vault only per turn, to unwrap the user's key.
 - **Neither daemon prints a "ready" line.** A failure prints `refusing to start: …` to the journal (`journalctl -u maknaed -u maknae-egress`).
+- **On a Linux host not yet enrolled, `maknae-egress.service` fails to start** (`status=243/CREDENTIALS`, `Failed to set up credentials`), whether a connection or a package upgrade starts it: it loads its sealed SecretID, `/etc/maknae/private/maknae-egress-secret-id.cred`, which `sudo maknae enroll` (step 3) writes. Once enroll has run, it starts on the next prompt.
 - **Without the socket unit, every permitted prompt is refused** with the reason `egress backend not ready`.
 
 ### 10. Hold the conversation

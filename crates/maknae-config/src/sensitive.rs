@@ -899,6 +899,10 @@ mod tests {
                 "/run/maknae-tool/run-agents.sock",
                 "/run/maknae-tool/relay.sock",
                 "/run/maknae-tool/relay-agents.sock",
+                "/run/maknae-launch-order/1001.sock",
+                "/run/maknae-launch-order/1001-relay.sock",
+                "/run/maknae-egress/control.sock",
+                "/run/maknae-egress/egress.sock",
                 "/run/maknae-tool-run/people/1000/l1/status",
                 "/var/lib/maknae-tool-run/people/1000/images/overlay",
             ] {

@@ -22,3 +22,7 @@ HOME_DIR/\.local/state/maknae-launch(/.*)?      gen_context(system_u:object_r:ma
 /var/lib/maknae-tool-run/[^/]+/[^/]+/images(/.*)?             gen_context(system_u:object_r:container_var_lib_t,s0)
 /var/lib/maknae-tool-run/[^/]+/[^/]+/volumes(/.*)?            gen_context(system_u:object_r:maknae_tool_run_volume_t,s0)
 /var/lib/maknae-tool-run/[^/]+/[^/]+/launches/[^/]+/root(/.*)?  gen_context(system_u:object_r:container_var_lib_t,s0)
+/run/credentials/maknae-tool-run(-agent)?\.service(/.*)?      gen_context(system_u:object_r:maknae_tool_run_cred_t,s0)
+/var/run/credentials/maknae-tool-run(-agent)?\.service(/.*)?  gen_context(system_u:object_r:maknae_tool_run_cred_t,s0)
+/run/credentials/maknae-launch@[0-9]+\.service(/.*)?          gen_context(system_u:object_r:maknae_launch_cred_t,s0)
+/var/run/credentials/maknae-launch@[0-9]+\.service(/.*)?      gen_context(system_u:object_r:maknae_launch_cred_t,s0)

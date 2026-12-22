@@ -150,7 +150,6 @@ gen_require(`
 ')
 allow maknae_egress_t var_run_t:dir { search getattr open read };
 allow maknae_egress_t init_var_run_t:dir { search getattr open read };
-allow maknae_egress_t init_var_run_t:file { read open getattr };
 allow maknae_egress_t tmpfs_t:file { read open getattr };
 # #240b: the two network legs. Vault: the SAME operator-labeled port as
 # maknaed (maknae_vault_port_t, maknae-selinux-ports.sh). Provider:
@@ -244,7 +243,6 @@ gen_require(`
 ')
 allow maknaed_t var_run_t:dir { search getattr open read };
 allow maknaed_t init_var_run_t:dir { search getattr open read };
-allow maknaed_t init_var_run_t:file { read open getattr };
 # el9 vs el10 label split (empirically confirmed 2026-08-17 via an
 # `ls -Z /run/credentials/<unit>.service/` probe): el10 labels the decrypted
 # credential FILE `init_var_run_t`; RHEL/Rocky 9's older selinux-policy labels it
@@ -367,7 +365,6 @@ allow maknae_agentd_t { maknae_agent_etc_t maknae_tls_t }:dir { open read search
 allow maknae_agentd_t { maknae_agent_etc_t maknae_tls_t }:file { read open getattr };
 allow maknae_agentd_t var_run_t:dir { search getattr open read };
 allow maknae_agentd_t init_var_run_t:dir { search getattr open read };
-allow maknae_agentd_t init_var_run_t:file { read open getattr };
 allow maknae_agentd_t tmpfs_t:file { read open getattr };
 
 allow maknae_agentd_t maknae_runtime_t:dir { search getattr };
@@ -458,4 +455,28 @@ files_type(maknae_egress_control_sock_t)
 allow init_t maknae_egress_control_sock_t:sock_file { create getattr setattr unlink };
 dontaudit init_t maknae_egress_control_sock_t:sock_file write;
 allow maknaed_t maknae_egress_control_sock_t:sock_file { getattr write };
-neverallow { maknae_agentd_t maknae_proxy_t maknae_egress_t } maknae_egress_control_sock_t:sock_file { write append };
+neverallow { maknae_agentd_t maknae_proxy_t maknae_egress_t } maknae_egress_control_sock_t:sock_file { write append relabelfrom relabelto unlink rename setattr link };
+
+# #874: systemd labels each unit's $CREDENTIALS_DIRECTORY by its path (maknae.fc), so a domain
+# reads only its own unit's decrypted credentials. el9 leaves the files tmpfs_t under the dir.
+attribute maknae_cred_type;
+type maknaed_cred_t, maknae_cred_type;
+type maknae_egress_cred_t, maknae_cred_type;
+type maknae_agentd_cred_t, maknae_cred_type;
+files_type(maknaed_cred_t)
+files_type(maknae_egress_cred_t)
+files_type(maknae_agentd_cred_t)
+allow init_t maknae_cred_type:dir { getattr search open read write add_name remove_name rmdir relabelto };
+allow init_t maknae_cred_type:file { create getattr setattr open read write rename unlink };
+allow maknaed_t maknaed_cred_t:dir { search getattr open read };
+allow maknaed_t maknaed_cred_t:file { read open getattr };
+allow maknae_egress_t maknae_egress_cred_t:dir { search getattr open read };
+allow maknae_egress_t maknae_egress_cred_t:file { read open getattr };
+allow maknae_agentd_t maknae_agentd_cred_t:dir { search getattr open read };
+allow maknae_agentd_t maknae_agentd_cred_t:file { read open getattr };
+neverallow { maknae_agentd_t maknae_proxy_t maknae_egress_t } maknaed_cred_t:dir { search read open };
+neverallow { maknae_agentd_t maknae_proxy_t maknae_egress_t } maknaed_cred_t:file { read open };
+neverallow { maknaed_t maknae_agentd_t maknae_proxy_t } maknae_egress_cred_t:dir { search read open };
+neverallow { maknaed_t maknae_agentd_t maknae_proxy_t } maknae_egress_cred_t:file { read open };
+neverallow { maknaed_t maknae_egress_t maknae_proxy_t } maknae_agentd_cred_t:dir { search read open };
+neverallow { maknaed_t maknae_egress_t maknae_proxy_t } maknae_agentd_cred_t:file { read open };

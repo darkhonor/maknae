@@ -179,20 +179,23 @@ pub(crate) fn check_mount(
 pub(crate) struct MintingFiles {
     pub egress: PathBuf,
     pub private: PathBuf,
-    /// `false` where no systemd unit runs the Egress Daemon (macOS).
-    pub systemd: bool,
+    /// The systemd unit directory; `None` where no unit runs the Egress Daemon (macOS).
+    pub units: Option<PathBuf>,
     pub egress_custody: ContentKind,
     pub root: FileOwner,
     pub egress_group: u32,
 }
 
-/// Whether systemd runs the Egress Daemon (not on macOS), and what holds its SecretID: the
-/// sealed credential on Linux, the keychain pointer on macOS.
-fn host_layout(macos: bool) -> (bool, ContentKind) {
+/// Where systemd keeps the Egress Daemon's unit (not on macOS), and what holds its SecretID:
+/// the sealed credential on Linux, the keychain pointer on macOS.
+fn host_layout(macos: bool) -> (Option<PathBuf>, ContentKind) {
     if macos {
-        (false, ContentKind::EgressSecretIdPointer)
+        (None, ContentKind::EgressSecretIdPointer)
     } else {
-        (true, ContentKind::SealedEgressSecretId)
+        (
+            Some(PathBuf::from(super::agent_unit::UNIT_DIR)),
+            ContentKind::SealedEgressSecretId,
+        )
     }
 }
 
@@ -204,11 +207,11 @@ impl MintingFiles {
             (_, Some(gid)) => gid.as_raw(),
             (_, None) => return Err(EnrollError::Owner("no _maknae-egress group".to_string())),
         };
-        let (systemd, egress_custody) = host_layout(cfg!(target_os = "macos"));
+        let (units, egress_custody) = host_layout(cfg!(target_os = "macos"));
         Ok(MintingFiles {
             egress: parent(Member::Egress, ContentKind::MintRoleId),
             private: parent(Member::Egress, ContentKind::SealedEgressSecretId),
-            systemd,
+            units,
             egress_custody,
             root: FileOwner { uid: 0, gid: 0 },
             egress_group,
@@ -266,6 +269,23 @@ impl MintingFiles {
             Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(io_error(dir, e)),
         }
+    }
+
+    fn remove_stale_drop_in(&self, units: &Path) -> Result<bool, EnrollError> {
+        let Some(anchor) = self.anchor(units, 0o022)? else {
+            return Ok(false);
+        };
+        let dir = format!("{UNIT}.d");
+        let rel = Path::new(&dir).join(STALE_DROP_IN);
+        let removed = match anchor.remove(&rel, None) {
+            Ok(o) => o.value,
+            Err(e) if is_not_found(&e) => false,
+            Err(e) => return Err(io_error(&units.join(&rel), e)),
+        };
+        anchor
+            .remove_empty_dir(std::ffi::OsStr::new(&dir))
+            .map_err(|e| io_error(&units.join(&dir), e))?;
+        Ok(removed)
     }
 
     fn existing(&self, dir: &Path, mode_mask: u32) -> Result<maknae_io::Anchor, EnrollError> {
@@ -426,13 +446,20 @@ impl MintingFiles {
 
     /// Restarts the member's unit, which loads the credential just placed.
     fn activate(&self, member: Member, run: &dyn Run) -> Result<(), EnrollError> {
-        match (member, self.systemd) {
-            (Member::Egress, true) => try_restart(run, UNIT),
-            (Member::Egress, false) => Ok(()),
+        match (member, &self.units) {
+            (Member::Egress, Some(units)) => {
+                if self.remove_stale_drop_in(units)? {
+                    super::agent_unit::systemctl(run, &["daemon-reload"])?;
+                }
+                try_restart(run, UNIT)
+            }
+            (Member::Egress, None) => Ok(()),
             (Member::Runner(_), _) => try_restart(run, member.unit()),
         }
     }
 }
+
+const STALE_DROP_IN: &str = "50-minting.conf";
 
 const SYSTEMCTL_NO_SUCH_UNIT: i32 = 5;
 
@@ -902,7 +929,7 @@ mod tests {
     }
 
     struct Host {
-        _dirs: [Scratch; 2],
+        _dirs: [Scratch; 3],
         files: MintingFiles,
     }
 
@@ -912,7 +939,7 @@ mod tests {
             std::fs::set_permissions(&*d, std::fs::Permissions::from_mode(0o750)).unwrap();
             d
         };
-        let (e, p) = (dir("egress"), dir("private"));
+        let (e, p, u) = (dir("egress"), dir("private"), dir("units"));
         let me = FileOwner {
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
@@ -920,13 +947,13 @@ mod tests {
         let files = MintingFiles {
             egress: e.to_path_buf(),
             private: p.to_path_buf(),
-            systemd: true,
+            units: Some(u.to_path_buf()),
             egress_custody: ContentKind::SealedEgressSecretId,
             root: me,
             egress_group: me.gid,
         };
         Host {
-            _dirs: [e, p],
+            _dirs: [e, p, u],
             files,
         }
     }
@@ -972,6 +999,40 @@ mod tests {
     const RUNNER_RESTART: &str = "/usr/bin/systemctl try-restart maknae-tool-run.service";
     const RUNNER_AGENT_RESTART: &str =
         "/usr/bin/systemctl try-restart maknae-tool-run-agent.service";
+
+    #[tokio::test]
+    async fn enrolling_the_egress_daemon_removes_the_stale_minting_drop_in_and_reloads_first() {
+        let h = host("stale-drop-in");
+        let units = h.files.units.clone().unwrap();
+        let dir = units.join("maknae-egress.service.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("50-minting.conf"), "[Service]\n").unwrap();
+        let fake = Fake::default();
+        assert_eq!(egress(&h, &fake).await.unwrap(), 0);
+        assert!(!dir.exists());
+        let log = fake.log();
+        assert_eq!(
+            log[log.len() - 2..],
+            strings(&["/usr/bin/systemctl daemon-reload", RESTART])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_minting_drop_in_beside_another_keeps_the_directory() {
+        let h = host("stale-drop-in-kept");
+        let dir = h
+            .files
+            .units
+            .clone()
+            .unwrap()
+            .join("maknae-egress.service.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("50-minting.conf"), "[Service]\n").unwrap();
+        std::fs::write(dir.join("60-site.conf"), "[Service]\n").unwrap();
+        egress(&h, &Fake::default()).await.unwrap();
+        assert!(!dir.join("50-minting.conf").exists());
+        assert!(dir.join("60-site.conf").exists());
+    }
 
     #[tokio::test]
     async fn enrolling_the_egress_daemon_writes_role_id_and_secret_id_and_restarts_it() {
@@ -1097,7 +1158,7 @@ mod tests {
     #[tokio::test]
     async fn on_macos_the_egress_secret_id_goes_to_the_pointer_and_no_unit_is_touched() {
         let mut h = host("darwin");
-        h.files.systemd = false;
+        h.files.units = None;
         h.files.egress_custody = ContentKind::EgressSecretIdPointer;
         let fake = Fake::default();
         assert_eq!(egress(&h, &fake).await.unwrap(), 0);
@@ -1805,14 +1866,17 @@ mod tests {
     }
 
     #[test]
-    fn the_host_layout_has_systemd_and_a_sealed_credential_on_linux_and_a_pointer_on_macos() {
+    fn the_host_layout_has_the_unit_dir_and_a_sealed_credential_on_linux_and_a_pointer_on_macos() {
         assert_eq!(
             host_layout(true),
-            (false, ContentKind::EgressSecretIdPointer)
+            (None, ContentKind::EgressSecretIdPointer)
         );
         assert_eq!(
             host_layout(false),
-            (true, ContentKind::SealedEgressSecretId)
+            (
+                Some(PathBuf::from("/etc/systemd/system")),
+                ContentKind::SealedEgressSecretId
+            )
         );
     }
 

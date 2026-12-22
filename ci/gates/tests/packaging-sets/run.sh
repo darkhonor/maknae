@@ -296,6 +296,10 @@ W="$relabel" awk '$0 == "mkdir -p /var/lib/maknae-tool-run" && !m { m = NR } ind
   && ok "the RPM makes the runner's state tree before restorecon labels it" || bad "the RPM's %post does not make /var/lib/maknae-tool-run before the relabel"
 grep -q 'mkdir -p /var/lib/maknae-tool-run &&' "$post" && bad "the RPM still makes the state tree after the sockets start" \
   || ok "the RPM makes no runner tree after the sockets start"
+el9='%if 0%{?rhel} == 9'
+before_rootful "$post" "$el9" && grep -qx '    setsebool -P maknae_tool_run_tmpfs_credentials on || echo "maknae-launch: setsebool -P maknae_tool_run_tmpfs_credentials on failed; the root runner cannot read its credentials until it is set" >&2' "$post" \
+  && ok "an el9 RPM lets the root runner read its tmpfs_t credentials before it can start the runner sockets" \
+  || bad "the RPM's %post does not set maknae_tool_run_tmpfs_credentials on el9 before the rootful block"
 before_rootful "$lt/deb/postinst" '            apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run ' \
   && ok "the DEB loads the runner's AppArmor profile before it can start the runner sockets" \
   || bad "the DEB's postinst enables the runner sockets before the runner's profile is loaded"

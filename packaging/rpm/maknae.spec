@@ -523,6 +523,11 @@ fi
 if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
     echo "maknae-launch: the maknae_launch SELinux module was not loaded: run semodule -X 200 -i %{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2" >&2
 fi
+%if 0%{?rhel} == 9
+if selinuxenabled; then
+    setsebool -P maknae_tool_run_tmpfs_credentials on || echo "maknae-launch: setsebool -P maknae_tool_run_tmpfs_credentials on failed; the root runner cannot read its credentials until it is set" >&2
+fi
+%endif
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
 [ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
 rootful() { mode="$(/usr/libexec/maknae/maknae-tool-run --mode)" || mode=; [ "$mode" = rootful ]; }

@@ -274,11 +274,13 @@ enroll → serve → AppArmor-enforce-clean cycle is **not yet validated — def
   profile with a live credential, so serve-time `apparmor="DENIED"` cleanliness is
   **unproven** (the profile may need iteration exactly as the SELinux `.te` did).
   Deferred to #94.
-- **SELinux credential-read breadth** — because refpolicy exposes no
-  `systemd_read_credentials` interface, `maknaed_t` is granted read over the broad
-  `var_run_t` / `init_var_run_t` runtime labels to reach its systemd-decrypted
-  credential (not just its own file). Empirically required; narrowing via a private
-  credential type + explicit transition is future hardening.
+- **SELinux credential reads** — systemd labels each unit's
+  `/run/credentials/<unit>/` from the file contexts, so every Maknae unit's
+  decrypted credentials carry a type of their own (`maknaed_cred_t`,
+  `maknae_egress_cred_t`, `maknae_agentd_cred_t`, `maknae_tool_run_cred_t`,
+  `maknae_launch_cred_t`), and a domain may search and read only its own. On RHEL /
+  Rocky 9 systemd 252 labels only the directory, so the files stay `tmpfs_t`; the
+  directory's type still keeps each domain out of another unit's credentials.
 - **Daemon TCP `bind`** — the `.te` grants `maknaed_t` `self:tcp_socket bind` +
   generic-node bind (needed by the Vault client connect as proven on Rocky 10);
   tightening this egress-only daemon to drop listen-capability is future hardening.
