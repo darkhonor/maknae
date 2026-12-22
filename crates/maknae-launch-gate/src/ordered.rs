@@ -14,13 +14,13 @@ use maknae_io::{MaknaeSecretBytes, RamLocks, Zeroizing};
 use maknae_proto::component::{NotStartedCause, ReportText};
 use maknae_proto::launch::WORKSPACE_ROOT;
 use maknae_proto::launch_wire::{
-    decode_frame, encode_frame, frame_len, Framed, LaunchInputsWire, LaunchRefusalCode,
-    OutputStream, WireExit, OUTPUT_CHUNK_MAX,
+    LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX,
 };
 use maknae_proto::run_order::{
     NotStartedStep, RelayAttach, RelayTicket, RunDown, RunOrder, RunOutput, RunUp,
 };
 use maknae_proto::{Bytes, InvocationId, ProxyIdentityHex, WireObligation};
+use maknae_vault::framed::{read_framed, write_framed};
 use maknae_vault::{AuthenticatedStream, KernelOnly, PeerCreds, PlaneListener};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -29,7 +29,7 @@ use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
@@ -167,22 +167,6 @@ pub fn relay_peer() -> RelayPeer {
         let context = maknae_io::peer_identity::peer_security_context(stream)?;
         Ok((creds, context))
     })
-}
-
-async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> io::Result<T> {
-    let mut prefix = [0u8; 4];
-    r.read_exact(&mut prefix).await?;
-    let len = frame_len::<T>(prefix).map_err(io::Error::other)?;
-    let mut frame = Zeroizing::new(vec![0u8; 4 + len]);
-    frame[..4].copy_from_slice(&prefix);
-    r.read_exact(&mut frame[4..]).await?;
-    decode_frame::<T>(&frame).map_err(io::Error::other)
-}
-
-async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T) -> io::Result<()> {
-    let frame = encode_frame(v).map_err(io::Error::other)?;
-    w.write_all(&frame).await?;
-    w.flush().await
 }
 
 fn inputs_of(wire: LaunchInputsWire) -> LaunchInputs {
@@ -1003,6 +987,10 @@ impl OrderServer {
                         Ok(None) => continue,
                         Err(e) => return e,
                     };
+                    if !self.kernel.uid_holds(&creds) {
+                        self.refused_order(creds.uid, maknae_vault::RejectReason::NotTheKernel);
+                        continue;
+                    }
                     let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                         continue;
                     };

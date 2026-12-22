@@ -99,7 +99,7 @@ same list as `UnsetEnvironment=`):
 
 - **`maknaed` is the only AppRole holder** (`AuthMethod` has one variant, `AppRole`): it logs in with its RoleID artifact plus a sealed SecretID.
 - **Each user authenticates with userpass through `maknae login`** (`bins/maknae/src/login.rs`), which prompts for the password without echo, logs in as the local account name on the `vault.user_auth` mount (§6.1.2), and stores only the returned token (§2).
-- **The Egress Daemon has no Vault identity unless `/etc/maknae/egress/minting.yaml` is configured** (ADR-0028 decision 6, ADR-0038); then it logs in with its own AppRole, whose policy is Transit sign only, and only to sign. For model calls it uses only `sys/wrapping/lookup` (unauthenticated, with the wrapping token in the request body) and `sys/wrapping/unwrap` (authenticated by that single-use wrapping token, which a user sealed to it) (`bins/maknae-egress/src/main.rs`, `opener.rs`; `crates/maknae-vault/src/wrap.rs`, `api_request.rs`).
+- **The Egress Daemon logs in with its own AppRole, `maknae-egress`,** on the mount `vault.approle_mount` in `egress-bounds.yaml` names (§6.1.3), for its control-plane leaf; it does not read `minting.yaml` to do so, and it refuses to start without that leaf. Its supervisor renews the token and logs in again with the standing SecretID when Vault caps a renewal at the token's max TTL. When `/etc/maknae/egress/minting.yaml` configures minting it also logs in on that file's mount, to sign with Transit and only to sign (ADR-0028 decision 6, ADR-0038). For model calls it uses only `sys/wrapping/lookup` (unauthenticated, with the wrapping token in the request body) and `sys/wrapping/unwrap` (authenticated by that single-use wrapping token, which a user sealed to it) (`bins/maknae-egress/src/main.rs`, `opener.rs`; `crates/maknae-vault/src/wrap.rs`, `api_request.rs`).
 - The operator's own token appears only during `maknae enroll`, supplied by `--token-file` or a no-echo prompt.
 
 An exported `VAULT_ADDR` or `VAULT_TOKEN` is for **your** `vault` CLI, as `docs/runbook.md` uses it; it never reaches ours.
@@ -153,13 +153,13 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 ├── egress/               # 0750 root:_maknae-egress, created by the package; files written by `maknae enroll`
 │   ├── vault-ca.crt      # 0640 root:_maknae-egress — the deputy's Vault TLS anchor
 │   ├── minting.yaml      # operator-written, never regenerated; 0640 root:_maknae-egress; needed for minting and for any GitHub forge (§6.1.4)
-│   ├── role-id           # Linux, while minting.yaml exists: the deputy's minting role id, 0640 root:_maknae-egress
+│   ├── role-id           # the deputy's AppRole role id, for its plane login and minting, 0640 root:_maknae-egress
 │   ├── agents/           # Linux: 0750 root:_maknae-egress, created by `maknae enroll agent`
 │   │   └── <id>.seal.pub # an Agent Daemon's public seal key, 0640 root:_maknae-egress
 │   └── maknae-egress-secret-id.keychain   # macOS only: points at the System-keychain item holding the deputy's seal key
 ├── private/
 │   ├── maknae-egress-seal-key.cred        # Linux only: the deputy's seal key, sealed by systemd-creds, 0400 root:root
-│   ├── maknae-egress-secret-id.cred       # Linux, while minting.yaml exists: the deputy's minting SecretID, 0400 root:root
+│   ├── maknae-egress-secret-id.cred       # Linux: the deputy's AppRole SecretID, 0400 root:root
 │   ├── maknae-egress-enroll-state.yaml    # Linux: the minting SecretIDs enroll has issued and not yet destroyed, 0600 root:root
 │   └── agent-<id>-seal-key.cred           # Linux: an Agent Daemon's private seal key, 0400 root:root
 └── config.d/             # optional overlay directory of SECTION files
@@ -1211,18 +1211,23 @@ vault:
 
 ### 6.1.3 `egress-bounds.yaml`
 
-`/etc/maknae/egress-bounds.yaml` declares, for the host, where user keys live and where the Egress Daemon reaches Vault. `maknaed` composes each user's key path beneath it per request, and the deputy checks each frame's path against it at use (`crates/maknae-config/src/bounds.rs`). `maknae enroll` writes it from `--vault-addr`, `--kv-mount` and `--user-prefix`:
+`/etc/maknae/egress-bounds.yaml` declares, for the host, where user keys live and where the Egress Daemon reaches Vault. `maknaed` composes each user's key path beneath it per request, and the deputy checks each frame's path against it at use (`crates/maknae-config/src/bounds.rs`). `maknae enroll` writes it from `--vault-addr`, `--kv-mount` and `--user-prefix`, and copies the plane facts the deputy may not read from `maknae.yaml` into its `vault` block:
 
 ```yaml
 vault:
   addr: https://vault.example:8200
+  trust_domain: dev-01
+  pki_int_mount: maknae-pki-int
+  plane_key: ml-dsa-87
+  approle_mount: maknae-egress-approle
 kv_mount: maknae-kv
 user_prefix: maknae/users
 agent_prefix: maknae/agents   # optional
 call_timeout_ms: 120000   # optional
 ```
 
-- **Three required keys and two optional**: `kv_mount`, `user_prefix` and `vault` (holding exactly `addr`), and `agent_prefix` and `call_timeout_ms`. Any other key refuses with `unknown key '<key>' in 'egress-bounds.yaml'` (or `in 'egress-bounds.yaml/vault'`) — including the retired `key_vault_path_prefix` and `approle_mount`.
+- **Three required keys and two optional**: `kv_mount`, `user_prefix` and `vault`, and `agent_prefix` and `call_timeout_ms`. `vault` holds exactly `addr`, `trust_domain`, `pki_int_mount`, `plane_key` and `approle_mount`. Any other key refuses with `unknown key '<key>' in 'egress-bounds.yaml'` (or `in 'egress-bounds.yaml/vault'`), including the retired `key_vault_path_prefix` and an `approle_mount` at the top level.
+- **The `vault` block's plane facts** are what the Egress Daemon logs in and mints its control-plane leaf with: `trust_domain` (`maknae.yaml`'s `core.deployment_id`), `pki_int_mount` and `plane_key` (`maknae.yaml`'s), and `approle_mount`, the `maknae-egress` AppRole's mount (`minting.yaml`'s `vault.approle_mount` when enroll ran, otherwise `maknae-egress-approle`). `maknaed` reads only `addr`; the deputy requires every one, each non-empty, without whitespace and at most 256 bytes, and refuses to start without them. Both mounts follow the mount rule of `maknae.yaml`'s `pki_int_mount`. After changing any of them in `maknae.yaml` or `minting.yaml`, run `maknae enroll` again.
 - **`agent_prefix`** (optional): where Agent Daemon keys live below `kv_mount`, each agent's under `<agent_prefix>/<id>/`. It follows the same fragment grammar as `user_prefix`, and must not equal `user_prefix` or contain it or lie inside it at a `/` boundary (`maknae/users2` beside `maknae/users` is accepted); an overlap refuses with `'agent_prefix' overlaps 'user_prefix'`. Without it agents have no model access: `maknaed` refuses an agent's prompt before deciding it, and `maknae enroll agent` refuses (§6.4). `maknae enroll` does not write it. `maknaed` builds an agent's key path from the agent id on its verified certificate, never from the request, and the Egress Daemon accepts a key path within either prefix and refuses any other (ADR-0028 decision 3, amended).
 - **The fragment grammar.** `kv_mount` and `user_prefix` are each required, a string, at most 256 bytes, in `[A-Za-z0-9._/-]`, with no whitespace, no empty, `.`, `..` or `data` segment, and no leading or trailing `/`. `vault.addr` is required, non-empty, without whitespace, at most 256 bytes, and must be `https://` (checked at boot).
 - **Required only when providers are authorized.** With an empty or absent `providers` section the file is read only when a `forges:` entry observes reach (a GitHub forge), for its `user_prefix`, where a person's forge token is kept: then an absent file boots and every person-tasked task bound to that forge is refused (`no user key prefix is configured`), a file that cannot be read refuses boot, and one whose `user_prefix` or `agent_prefix` is refused refuses boot, each with `a forge observes reach but egress-bounds.yaml was refused: <reason>`. Otherwise the file is not read. With providers authorized, a file that cannot be read refuses boot with `providers are authorized but egress-bounds.yaml could not be read: <reason>`, and one that was read but refused — by its parser or by the boot gate's own `user_prefix`, `agent_prefix`, `vault.addr` and `call_timeout_ms` checks — refuses with `providers are authorized but the egress bounds were refused — <reason>` (`crates/maknae-kernel/src/boot_gate.rs`). A parser refusal's reason reads `egress-bounds.yaml: <reason>` (`InvalidEgressBounds`).
@@ -1254,7 +1259,7 @@ github_apps:
 ```
 
 - **`apis`** (optional mapping, at most 32 entries): where each forge's API is, for the reach check a task submission runs (§6.6). Each key is a forge host spelled exactly as its `maknae.yaml` `forges:` `host` is, lowercase, port included when the forge has one (`ghe.example:8443`). Each entry takes exactly `provider` (`github` or `gitlab`) and `api`. **Every `github` forge in `forges:` needs an entry here.** The Egress Daemon refuses a reach frame for a server that is not listed, or is listed under another provider, so without one every task bound to that forge is refused (`task not reached: …` in the trail).
-- **`vault`** (a mapping holding only `approle_mount`): required when `github_apps` is present, and refused when absent with `'github_apps' requires the 'vault' mapping`. A file with `apis` alone loads, configures no minting and makes no Vault login: the tasker side of a reach check needs only `apis`.
+- **`vault`** (a mapping holding only `approle_mount`): required when `github_apps` is present, and refused when absent with `'github_apps' requires the 'vault' mapping`. A file with `apis` alone loads and configures no minting: the tasker side of a reach check needs only `apis`. The daemon's plane login does not depend on this file (§6.1.3), so a file that fails to load leaves minting unavailable and the deputy serving.
 - **`vault.approle_mount`** (required in `vault`): the AppRole mount the daemon's minting identity logs in at. The role id is not here; enroll writes it to `egress/role-id`.
 - **`github_apps`** (optional mapping): one entry per GitHub App, keyed by a name of 1 to 64 characters in `[a-z0-9-]`. Each entry takes exactly `app_id` and `installation_id` (positive integers), `host`, `api`, `transit_mount` and `transit_key` (1 to 64 characters in `[A-Za-z0-9_-]`, naming the Vault transit key that signs the App's JWT). `transit_mount` must equal Terraform's `transit_mount_path` (`deploy/vault-pki`): the egress policy grants signing on that mount only, so any other mount answers every sign 403. Any other key refuses with `unknown key '<key>' in 'minting.yaml'` (or `in 'minting.yaml/vault'`, `in 'minting.yaml/github_apps.<name>'`); a private key in this file is one of them.
 - **`host`** (required in each App): the forge host the App is installed for. It must be a `github` entry of `apis` (`'github_apps.<name>.host' is outside its grammar` otherwise), and the App's `api` must equal that entry's `api` (`'github_apps.<name>.api' differs from 'apis.<host>.api'`). An agent's App counts for a reach check only on its own `host`; two of one agent's Apps on the same host refuse the task.
@@ -1378,6 +1383,7 @@ egress:
   system /Library/LaunchDaemons/io.maknae.maknae-egress.plist`; a second `bootstrap` of a
   loaded job errors, so [first-provider step 5](first-provider.md#5-start)'s loop checks
   first and restarts a loaded job instead.
+- **The control socket.** The Egress Daemon also serves the kernel's orders (a credential revoke) on `/run/maknae-egress/control.sock` (`maknae-egress-control.socket` on Linux; on macOS the daemon binds `/usr/local/var/run/maknae-egress/control.sock` itself, group `_maknae`). The path is fixed, with no key. It admits only `maknaed`'s plane leaf at `_maknae`'s uid (and `maknaed_t` under SELinux), and `maknaed` admits the server end by the Egress Daemon's leaf and the socket's owner: on macOS that owner may be `_maknae-egress` or root, because root is in the trusted base.
 - Both keys are disclosed by `admin.config.show`; neither is a credential.
 
 ### 6.3 The `audit` section
@@ -1725,7 +1731,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | `core` defined in a `config.d/` file | `CoreOverride` |
 | A caller registering a reserved name (`core`) | `ReservedSection` |
 | A duplicate section name in the registration | `DuplicateSpec` |
-| `egress-bounds.yaml` read but refused: a missing `vault` block or key, a fragment outside `[A-Za-z0-9._/-]` or with an empty, `.`, `..` or `data` segment, a value over 256 bytes, a `call_timeout_ms` that is not an integer or is outside `1000..=440000` (§6.1.3). Reads `egress-bounds.yaml: <reason>`; an unknown key such as `key_vault_path_prefix` or `approle_mount` is `UnknownKey` | `InvalidEgressBounds` |
+| `egress-bounds.yaml` read but refused: a missing `vault` block or key, a fragment outside `[A-Za-z0-9._/-]` or with an empty, `.`, `..` or `data` segment, a value over 256 bytes, a `call_timeout_ms` that is not an integer or is outside `1000..=440000` (§6.1.3). Reads `egress-bounds.yaml: <reason>`; an unknown key such as `key_vault_path_prefix`, or `approle_mount` outside `vault`, is `UnknownKey` | `InvalidEgressBounds` |
 | The `egress` section (§6.2): a non-map section, a value of the wrong type or out of range (#240) | `InvalidEgress` |
 | **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `proxy`, `web`, `web.search`, `vault` and `vault.user_auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
 | A present-but-malformed `core.handling` ceiling | `InvalidCeiling` |
@@ -1844,6 +1850,10 @@ providers:
 ```yaml
 vault:
   addr: https://vault.example:8200
+  trust_domain: dev-01
+  pki_int_mount: maknae-pki-int
+  plane_key: ml-dsa-87
+  approle_mount: maknae-egress-approle
 kv_mount: maknae-kv
 user_prefix: maknae/users
 ```

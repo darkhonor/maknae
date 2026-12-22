@@ -1821,18 +1821,10 @@ mod ordered_874 {
     const WITHIN: Duration = Duration::from_secs(5);
     const PULL: &str = "0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd08740006";
 
-    async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<T> {
-        let mut prefix = [0u8; 4];
-        r.read_exact(&mut prefix).await?;
-        let len = frame_len::<T>(prefix).map_err(std::io::Error::other)?;
-        let mut frame = vec![0u8; 4 + len];
-        frame[..4].copy_from_slice(&prefix);
-        r.read_exact(&mut frame[4..]).await?;
-        decode_frame::<T>(&frame).map_err(std::io::Error::other)
-    }
+    use maknae_vault::framed::read_framed;
 
     async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T) {
-        w.write_all(&encode_frame(v).unwrap()).await.unwrap();
+        maknae_vault::framed::write_framed(w, v).await.unwrap();
     }
 
     fn hobi() -> AgentId {

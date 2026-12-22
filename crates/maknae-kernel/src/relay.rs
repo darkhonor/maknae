@@ -2,14 +2,12 @@
 //! the budget for its life; deciding, `Stop` and control work hold none. Its output crosses the
 //! kernel one frame at a time through a channel of [`RELAY_FRAMES`], so a slow front end slows
 //! the kernel's read from the runner.
-use maknae_io::Zeroizing;
 use maknae_proto::component::ReportText;
-use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len, Framed};
 use maknae_proto::run_order::{Release, RunOutput};
+pub(crate) use maknae_vault::framed::{read_framed, write_framed};
 use std::collections::BTreeMap;
-use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub const RELAY_FRAMES: usize = 4;
@@ -89,25 +87,6 @@ impl Drop for RelayHold {
             }
         }
     }
-}
-
-pub(crate) async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> io::Result<T> {
-    let mut prefix = [0u8; 4];
-    r.read_exact(&mut prefix).await?;
-    let len = frame_len::<T>(prefix).map_err(io::Error::other)?;
-    let mut frame = Zeroizing::new(vec![0u8; 4 + len]);
-    frame[..4].copy_from_slice(&prefix);
-    r.read_exact(&mut frame[4..]).await?;
-    decode_frame::<T>(&frame).map_err(io::Error::other)
-}
-
-pub(crate) async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(
-    w: &mut W,
-    v: &T,
-) -> io::Result<()> {
-    let frame = encode_frame(v).map_err(io::Error::other)?;
-    w.write_all(&frame).await?;
-    w.flush().await
 }
 
 /// How a relay ended: the runner's `End` and the cause it reported, or one side gone first.

@@ -11,13 +11,13 @@ use maknae_config::OutputToModel;
 use maknae_io::credential::LaunchCredentials;
 use maknae_launch_gate::shape::Shaping;
 use maknae_launch_gate::ToolOutput;
-use maknae_proto::launch_wire::{decode_frame, frame_len, Framed, LaunchInputsWire, WireExit};
+use maknae_proto::launch_wire::{LaunchInputsWire, WireExit};
 use maknae_proto::run_order::{Release, RunDown, RunOutput};
 use maknae_proto::{Bytes, InvocationId, TaskId, ToolCall, Verb};
+use maknae_vault::framed::read_framed;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use zeroize::Zeroizing;
+use tokio::io::AsyncRead;
 
 /// From the first output frame, the rest through the exit must arrive within this.
 pub const RUN_TAIL_WITHIN: Duration = Duration::from_secs(30);
@@ -41,16 +41,6 @@ enum Read {
     Ended(Box<ToolOutput>, RunDown),
     Dropped,
     Malformed(String),
-}
-
-async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<T> {
-    let mut prefix = [0u8; 4];
-    r.read_exact(&mut prefix).await?;
-    let len = frame_len::<T>(prefix).map_err(std::io::Error::other)?;
-    let mut frame = Zeroizing::new(vec![0u8; 4 + len]);
-    frame[..4].copy_from_slice(&prefix);
-    r.read_exact(&mut frame[4..]).await?;
-    decode_frame::<T>(&frame).map_err(std::io::Error::other)
 }
 
 /// The relayed output through `End`, then the exit; the member sends output only once the
@@ -300,14 +290,15 @@ mod tests {
     use super::*;
     use crate::own_credentials::OwnCredentialError;
     use maknae_io::MaknaeSecret;
-    use maknae_proto::launch_wire::{encode_frame, LaunchRefusalCode, OutputStream};
+    use maknae_proto::launch_wire::{encode_frame, Framed, LaunchRefusalCode, OutputStream};
     use maknae_proto::run_order::OwnForge;
     use maknae_proto::{FrameCaps, FrameClass, Payload, Request, RespResult, Response};
     use std::collections::VecDeque;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use zeroize::Zeroizing;
 
     type Serve = Box<dyn FnOnce(DuplexStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 

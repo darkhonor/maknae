@@ -21,6 +21,7 @@ mod csr;
 mod csr_gen;
 mod env;
 mod error;
+pub mod framed;
 mod graph_key_io;
 mod http;
 mod keychain;

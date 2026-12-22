@@ -275,12 +275,12 @@ impl Rig {
         let path = dir.path().join("control.sock");
         let said = Arc::new(Mutex::new(Vec::new()));
         let journal = Arc::clone(&said);
-        let control = Arc::new(Control {
-            kernel: KernelOnly::new(self.kernel_uid, false),
-            within: self.within,
+        let control = Arc::new(Control::new(
+            KernelOnly::new(self.kernel_uid, false),
             mint,
-            say: Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
-        });
+            Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
+            self.within,
+        ));
         let trust = ControlTrust::from_pin(&self.root.pin_over(&self.int)).unwrap();
         let (chain, key) = self.as_plane(maknae_vault::Plane::Egress);
         let outcomes = rt.block_on(async {

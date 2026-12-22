@@ -47,6 +47,11 @@ impl KernelOnly {
         }
     }
 
+    /// The kernel's uid, checked before a handshake is spent on a peer.
+    pub fn uid_holds(&self, creds: &PeerCreds) -> bool {
+        maknae_io::peer_identity::creds_match_uid(creds, self.uid)
+    }
+
     /// The same uid and domain on a local socket that carries no leaf, such as a relay.
     pub fn admit_local(
         &self,
@@ -87,6 +92,16 @@ pub enum MemberDialError {
         detail: String,
     },
     Dial(VaultError),
+}
+
+/// The kernel's whole dial of a member: the connect, the handshake and the server end's checks.
+pub const MEMBER_DIAL_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn unanswered() -> MemberDialError {
+    MemberDialError::Dial(VaultError::Handshake(format!(
+        "the member did not answer within {}s",
+        MEMBER_DIAL_WITHIN.as_secs()
+    )))
 }
 
 impl MemberDialError {
@@ -160,8 +175,8 @@ impl MemberEnd {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_walk_for_test(mut self, from: &Path, owner: u32) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_walk_for_test(mut self, from: &Path, owner: u32) -> Self {
         self.walk_from = from.to_path_buf();
         self.walk_owner = owner;
         self
@@ -219,8 +234,9 @@ impl MemberEnd {
         let resolved = self
             .resolve_path(path)
             .map_err(|e| MemberDialError::refused(RejectReason::NotTheMember, e.to_string()))?;
-        let stream = crate::socket::connect(&resolved)
+        let stream = tokio::time::timeout(MEMBER_DIAL_WITHIN, crate::socket::connect(&resolved))
             .await
+            .map_err(|_| unanswered())?
             .map_err(MemberDialError::Dial)?;
         let creds = maknae_io::peercred::capture(&stream)
             .map_err(|e| MemberDialError::refused(RejectReason::PeerCredCapture, e.to_string()))?;
@@ -243,8 +259,10 @@ impl MemberEnd {
             .resolve_path(path)
             .map_err(|e| MemberDialError::refused(RejectReason::NotTheMember, e.to_string()))?;
         let expect = self.san_rule(trust_domain);
-        let stream = PlaneConnector::connect_over(&resolved, cfg, expect, read_peer_context)
+        let dial = PlaneConnector::connect_over(&resolved, cfg, expect, read_peer_context);
+        let stream = tokio::time::timeout(MEMBER_DIAL_WITHIN, dial)
             .await
+            .map_err(|_| unanswered())?
             .map_err(MemberDialError::Dial)?;
         self.admit(&stream).map_err(|reason| {
             MemberDialError::refused(
@@ -419,6 +437,15 @@ mod tests {
             plain.admit_local(&creds(8), None),
             Err(RejectReason::NotTheKernel)
         );
+    }
+
+    #[test]
+    fn the_uid_alone_is_checked_before_a_handshake() {
+        let only = KernelOnly::new(7, true);
+        assert!(only.uid_holds(&creds(7)));
+        for uid in [0, 8] {
+            assert!(!only.uid_holds(&creds(uid)), "{uid}");
+        }
     }
 
     #[test]

@@ -30,6 +30,11 @@ pub const MACOS_EGRESS_SOCKET_PATH: &str = "/usr/local/var/run/maknae-egress/egr
 /// The Egress Daemon's control-plane endpoint (#874), where the kernel sends its orders.
 pub const EGRESS_CONTROL_SOCKET_PATH: &str = "/run/maknae-egress/control.sock";
 pub const MACOS_EGRESS_CONTROL_SOCKET_PATH: &str = "/usr/local/var/run/maknae-egress/control.sock";
+/// This platform's control socket: the daemon binds it and the kernel dials it.
+pub const EGRESS_CONTROL_SOCKET: &str = match cfg!(target_os = "macos") {
+    true => MACOS_EGRESS_CONTROL_SOCKET_PATH,
+    false => EGRESS_CONTROL_SOCKET_PATH,
+};
 /// Headroom between the deputy's worst case and `egress.deadline_ms`.
 pub const DEADLINE_MARGIN_MS: u64 = 100_000;
 /// The deputy's two Vault calls at `maknae_vault::VAULT_API_TIMEOUT` each.
@@ -163,6 +168,15 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn the_control_socket_is_this_platforms() {
+        let want = match cfg!(target_os = "macos") {
+            true => "/usr/local/var/run/maknae-egress/control.sock",
+            false => "/run/maknae-egress/control.sock",
+        };
+        assert_eq!(EGRESS_CONTROL_SOCKET, want);
     }
 
     /// Absent section → the packaged defaults: the unit's socket path and a

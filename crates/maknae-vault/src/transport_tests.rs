@@ -2160,6 +2160,27 @@ mod members {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_member_that_never_answers_its_dial_is_given_up_on_in_bound() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let start = tokio::time::Instant::now();
+        let given_up = end
+            .connect_with(&path, kernel_client(&p, rule(people())), "d")
+            .await;
+        assert!(
+            matches!(&given_up, Err(crate::MemberDialError::Dial(e))
+                if e.to_string().contains("did not answer within 10s")),
+            "{:?}",
+            given_up.err()
+        );
+        assert_eq!(start.elapsed(), crate::admit::MEMBER_DIAL_WITHIN);
+    }
+
     #[tokio::test]
     async fn member_end_relay_with_no_listener_is_a_dial_error() {
         let dir = socket_dir();

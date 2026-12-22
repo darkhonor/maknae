@@ -1134,6 +1134,7 @@ struct EgressPlaneFacts<'a> {
     trust_domain: &'a str,
     pki_int_mount: &'a str,
     plane_key: &'a str,
+    approle_mount: &'a str,
 }
 
 fn build_egress_bounds_yaml(
@@ -1153,6 +1154,10 @@ fn build_egress_bounds_yaml(
                     Yaml::String(plane.pki_int_mount.to_string()),
                 ),
                 ("plane_key", Yaml::String(plane.plane_key.to_string())),
+                (
+                    "approle_mount",
+                    Yaml::String(plane.approle_mount.to_string()),
+                ),
             ]),
         ),
         ("kv_mount", Yaml::String(kv_mount.to_string())),
@@ -2925,6 +2930,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         &int_ca_pem,
         &minted,
         &bindings_owners,
+        minting.mount(),
     )
     .await
     {
@@ -3059,6 +3065,7 @@ async fn finish_enrollment(
     int_ca_pem: &str,
     minted: &[(String, String)],
     bindings_owners: &crate::policy_sync::Owners,
+    egress_approle_mount: &str,
 ) -> Result<String, EnrollError> {
     // ---- Step 4: write the daemon's config artifacts -----------------------
     let (vault_addr, deployment_id) = args.host_required()?;
@@ -3124,6 +3131,7 @@ async fn finish_enrollment(
         trust_domain: deployment_id,
         pki_int_mount: &args.pki_int_mount,
         plane_key: &args.plane_key,
+        approle_mount: egress_approle_mount,
     };
     contents.insert(
         etc.join(maknae_config::EGRESS_BOUNDS_FILE),
@@ -4195,6 +4203,7 @@ mod tests {
             trust_domain: "td-sentinel",
             pki_int_mount: "pki-sentinel",
             plane_key: "ml-dsa-87",
+            approle_mount: "approle-sentinel",
         };
         let text =
             build_egress_bounds_yaml("https://v.example:8200", &plane, "corp-kv", "corp/users");
@@ -4204,6 +4213,7 @@ mod tests {
                 trust_domain: "td-sentinel".into(),
                 pki_int_mount: "pki-sentinel".into(),
                 plane_key: "ml-dsa-87".into(),
+                approle_mount: "approle-sentinel".into(),
             }
         );
         let bounds = maknae_config::bounds_from_document(&maknae_config::load_str(&text).unwrap())

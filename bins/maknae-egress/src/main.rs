@@ -70,7 +70,6 @@ fn main() {
 
     let mut args = std::env::args().skip(1);
     let mut bind: Option<PathBuf> = None;
-    let mut control_bind: Option<PathBuf> = None;
     let mut bounds_path = PathBuf::from(BOUNDS_PATH);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -78,7 +77,6 @@ fn main() {
             // (#76); the shipped Linux unit socket-activates and passes no
             // bind path, a packaging test asserts that.
             "--bind" => bind = args.next().map(PathBuf::from),
-            "--control-bind" => control_bind = args.next().map(PathBuf::from),
             // Development only: the Vault CA and the macOS seal-key pointer
             // are read from `egress/` beside the bounds file, not from a fixed path.
             "--bounds" => bounds_path = args.next().map(PathBuf::from).unwrap_or(bounds_path),
@@ -146,16 +144,11 @@ fn main() {
         &api,
         &minting::FileReads,
     );
-    let login = match minting::plane_login(
-        mint_state.file.as_ref(),
-        &egress_dir,
-        &bounds.vault_addr,
-        &plane,
-        &minting::FileReads,
-    ) {
-        Ok(l) => l,
-        Err(e) => fail(format!("the plane login: {e}")),
-    };
+    let login =
+        match minting::plane_login(&egress_dir, &bounds.vault_addr, &plane, &minting::FileReads) {
+            Ok(l) => l,
+            Err(e) => fail(format!("the plane login: {e}")),
+        };
     let plane = match rt.block_on(control::plane(&login, credentials_dir.as_deref())) {
         Ok(p) => p,
         Err(e) => fail(e),
@@ -189,8 +182,8 @@ fn main() {
                 Err(e) => fail(format!("the control socket: {e}")),
             }
         }
-        Ok(None) => match (bind, control_bind) {
-            (Some(p), Some(c)) => {
+        Ok(None) => match bind {
+            Some(p) => {
                 let kernel_gid = match nix::unistd::Group::from_name(KERNEL_USER) {
                     Ok(Some(g)) => g.gid,
                     Ok(None) => fail(format!("no such group '{KERNEL_USER}'")),
@@ -202,7 +195,7 @@ fn main() {
                 };
                 let _rt = rt.enter();
                 match maknae_vault::PlaneListener::bind_control(
-                    &c,
+                    std::path::Path::new(maknae_config::EGRESS_CONTROL_SOCKET),
                     Arc::clone(&plane.identity),
                     Arc::clone(&plane.trust),
                     plane.kernel.clone(),
@@ -212,26 +205,32 @@ fn main() {
                     Err(e) => fail(format!("the control socket: {e}")),
                 }
             }
-            _ => fail("no sockets from the init system and no --bind and --control-bind paths"),
+            None => fail("no sockets from the init system and no --bind path"),
         },
         Err(e) => fail(e),
     };
 
-    let supervised = Arc::clone(&plane.client);
-    rt.spawn(async move {
-        let why = supervised.spawn_supervisor().await;
-        eprintln!("maknae-egress: the plane leaf can no longer be renewed: {why:?}");
-        std::process::exit(1)
-    });
-    rt.spawn(control::serve(
+    let stop = {
+        let _rt = rt.enter();
+        match control::stopped() {
+            Ok(s) => s,
+            Err(e) => fail(format!("cannot take SIGTERM or SIGINT: {e}")),
+        }
+    };
+    let say: control::Say = Arc::new(|l: &str| eprintln!("maknae-egress: {l}"));
+    let serving = control::serve(
         control_listener,
-        Arc::new(control::Control {
+        Arc::new(control::Control::new(
             kernel,
-            mint: frames.mint.clone(),
-            say: Arc::new(|l: &str| eprintln!("maknae-egress: {l}")),
-            within: control::ORDER_WITHIN,
-        }),
-    ));
+            frames.mint.clone(),
+            Arc::clone(&say),
+            control::ORDER_WITHIN,
+        )),
+    );
+    let client = Arc::clone(&plane.client);
+    rt.spawn(
+        async move { std::process::exit(control::until_ended(client, serving, stop, &say).await) },
+    );
 
     // Wiring, not logic: the decision is `handle::decide`, the per-connection
     // I/O and the accept loop are `serve`, and all are tested.
@@ -385,7 +384,11 @@ mod tests {
         let leaf = at(concat!("rt.block_on(control::plane", "(&login, "));
         let leaf_refused = at(concat!("Ok(p) => p,\n        Err(e) => fail", "(e),"));
         let listener = at(concat!("listen::from_init_system", "()"));
-        let control = at(concat!("rt.spawn(control::", "serve("));
+        let control = at(concat!("control::", "serve("));
+        let ended = at(concat!(
+            "control::until_ended",
+            "(client, serving, stop, &say)"
+        ));
         let mapped = at(concat!(".map_err(serve::", "serve_error)"));
         assert!(scrub < fips, "the scrub must precede the FIPS install");
         assert!(scrub < seal, "the scrub must precede reading the seal key");
@@ -409,10 +412,6 @@ mod tests {
             "minting's state must be settled before the listener is adopted"
         );
         assert!(
-            mint_state < login,
-            "the plane login reads minting's AppRole mount"
-        );
-        assert!(
             login < leaf && leaf < leaf_refused,
             "the leaf is minted from that login"
         );
@@ -423,6 +422,10 @@ mod tests {
         assert!(
             listener < control,
             "the control endpoint serves the adopted socket"
+        );
+        assert!(
+            control < ended && ended < mapped,
+            "the daemon retires its leaf when the endpoint, the leaf or a stop ends it, before it serves"
         );
         assert!(
             listener < mapped,
@@ -508,8 +511,6 @@ mod tests {
                 "/usr/local/bin/maknae-egress",
                 "--bind",
                 maknae_config::MACOS_EGRESS_SOCKET_PATH,
-                "--control-bind",
-                maknae_config::MACOS_EGRESS_CONTROL_SOCKET_PATH,
             ]
         );
         assert!(plist.contains("<key>UserName</key>\n  <string>_maknae-egress</string>"));

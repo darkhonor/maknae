@@ -212,18 +212,22 @@ pub fn prefixes_overlap(a: &str, b: &str) -> bool {
     a == b || path_is_within_prefix(a, b) || path_is_within_prefix(b, a)
 }
 
-/// Parse the bounds document. Shape-only and fail-closed: an absent or empty
-/// prefix is a refusal, never a permissive default, and `None` is never a
-/// silent absence.
-const VAULT_KEYS: [&str; 4] = ["addr", "trust_domain", "pki_int_mount", "plane_key"];
+const VAULT_KEYS: [&str; 5] = [
+    "addr",
+    "trust_domain",
+    "pki_int_mount",
+    "plane_key",
+    "approle_mount",
+];
 
-/// The Egress Daemon's plane facts (#874): its trust domain, the PKI mount it signs its leaf on
-/// and the leaf's key algorithm, as `maknae enroll` copies them from `maknae.yaml`.
+/// The Egress Daemon's plane facts (#874): its trust domain, the PKI mount it signs its leaf on,
+/// the leaf's key algorithm and the AppRole mount it logs in on, as `maknae enroll` writes them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EgressPlane {
     pub trust_domain: String,
     pub pki_int_mount: String,
     pub plane_key: String,
+    pub approle_mount: String,
 }
 
 /// The `vault` block's plane facts, each required.
@@ -248,16 +252,22 @@ pub fn plane_from_document(v: &Value) -> Result<EgressPlane, ConfigError> {
         }
         Ok(v.clone())
     };
-    let pki_int_mount = fact("pki_int_mount")?;
-    mount_path_is_acceptable(&pki_int_mount)
-        .map_err(|why| err(format!("'vault.pki_int_mount' {why}")))?;
+    let mount = |name: &str| -> Result<String, ConfigError> {
+        let m = fact(name)?;
+        mount_path_is_acceptable(&m).map_err(|why| err(format!("'vault.{name}' {why}")))?;
+        Ok(m)
+    };
     Ok(EgressPlane {
         trust_domain: fact("trust_domain")?,
-        pki_int_mount,
+        pki_int_mount: mount("pki_int_mount")?,
         plane_key: fact("plane_key")?,
+        approle_mount: mount("approle_mount")?,
     })
 }
 
+/// Parse the bounds document. Shape-only and fail-closed: an absent or empty
+/// prefix is a refusal, never a permissive default, and `None` is never a
+/// silent absence.
 pub fn bounds_from_document(v: &Value) -> Result<EgressBounds, ConfigError> {
     let Value::Map(m) = v else {
         return Err(err("expected a mapping at the top level"));
@@ -431,6 +441,7 @@ mod tests {
             ("trust_domain", "dev-01"),
             ("pki_int_mount", "maknae-pki-int"),
             ("plane_key", "ml-dsa-87"),
+            ("approle_mount", "maknae-egress-approle"),
         ] {
             if k == skip {
                 continue;
@@ -453,10 +464,16 @@ mod tests {
                 trust_domain: "dev-01".into(),
                 pki_int_mount: "maknae-pki-int".into(),
                 plane_key: "ml-dsa-87".into(),
+                approle_mount: "maknae-egress-approle".into(),
             }
         );
         assert!(bounds_from_document(&v).is_ok());
-        for key in ["trust_domain", "pki_int_mount", "plane_key"] {
+        for key in [
+            "trust_domain",
+            "pki_int_mount",
+            "plane_key",
+            "approle_mount",
+        ] {
             let e = plane_from_document(&plane_vault(key, None)).unwrap_err();
             assert!(
                 e.to_string()
@@ -482,12 +499,14 @@ mod tests {
                 "{key}"
             );
         }
-        let e =
-            plane_from_document(&plane_vault("", Some(("pki_int_mount", "auth/")))).unwrap_err();
-        assert!(
-            e.to_string().contains("'vault.pki_int_mount' must not end"),
-            "{e}"
-        );
+        for key in ["pki_int_mount", "approle_mount"] {
+            let e = plane_from_document(&plane_vault("", Some((key, "auth/")))).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains(&format!("'vault.{key}' must not end")),
+                "{e}"
+            );
+        }
         let mut no_string = plane_vault("plane_key", None);
         if let Value::Map(m) = &mut no_string {
             if let Some((_, Value::Map(vm))) = m.iter_mut().find(|(k, _)| k == "vault") {
@@ -524,12 +543,16 @@ mod tests {
             }
             other => panic!("expected UnknownKey key_vault_path_prefix, got {other:?}"),
         }
-        match bounds_from_document(&with_vault(vec![
-            ("addr".into(), Value::Str("https://v:8200".into())),
+        match bounds_from_document(&Value::Map(vec![
+            ("kv_mount".into(), Value::Str("maknae-kv".into())),
             ("approle_mount".into(), Value::Str("maknae-approle".into())),
+            (
+                "vault".into(),
+                Value::Map(vec![("addr".into(), Value::Str("https://v:8200".into()))]),
+            ),
         ])) {
             Err(ConfigError::UnknownKey { section, key }) => {
-                assert_eq!(section, "egress-bounds.yaml/vault");
+                assert_eq!(section, EGRESS_BOUNDS_FILE);
                 assert_eq!(key, "approle_mount");
             }
             other => panic!("expected UnknownKey approle_mount, got {other:?}"),

@@ -570,13 +570,24 @@ impl EgressControl {
         client: Arc<maknae_vault::PlaneClient>,
         trust: Arc<maknae_vault::ControlTrust>,
     ) -> Self {
-        let path = match cfg!(target_os = "macos") {
-            true => maknae_config::MACOS_EGRESS_CONTROL_SOCKET_PATH,
-            false => maknae_config::EGRESS_CONTROL_SOCKET_PATH,
-        };
+        Self::at(
+            maknae_vault::MemberEnd::egress(egress_uid),
+            maknae_config::EGRESS_CONTROL_SOCKET.into(),
+            client,
+            trust,
+        )
+    }
+
+    /// The endpoint at `path`, admitted as `end`.
+    pub fn at(
+        end: maknae_vault::MemberEnd,
+        path: PathBuf,
+        client: Arc<maknae_vault::PlaneClient>,
+        trust: Arc<maknae_vault::ControlTrust>,
+    ) -> Self {
         Self {
-            end: maknae_vault::MemberEnd::egress(egress_uid),
-            path: path.into(),
+            end,
+            path,
             client,
             trust,
         }
@@ -1891,7 +1902,10 @@ mod tests {
             let at = EgressControl { path, ..control };
             match at.revoke(revoke()).await {
                 Err(EgressFailure::Transport(m)) => {
-                    assert!(m.starts_with("egress control: "), "{m}")
+                    assert!(
+                        m.starts_with("egress control: Dial(") && m.contains("no minted identity"),
+                        "{m}"
+                    )
                 }
                 other => panic!("a kernel with no leaf sends no order: {other:?}"),
             }

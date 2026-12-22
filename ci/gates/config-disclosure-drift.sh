@@ -455,7 +455,8 @@ PAYLOAD_DISPOSITIONS=(
   "BoardSeen|unit"   # #715: the caller's own seen mark was set; carries nothing
   "ToolPermitted|bytes"   # #771, #808: a tool.invoke Permit; the launch's own pull identity, released only on the Permit that minted it; the signed launch obligation rides Response.obligations
   "ToolPermittedProxy|bytes"   # #566, #808: the invocation's own proxy identity and pull identity, released only on the tool.invoke Permit that minted them
-  "RunStarted|bytes"   # #874: the caller's own launch's invocation id, 16 opaque random bytes, released only on the tool.invoke Permit that ordered it or the reattach that relays it
+  "RunStarted|bytes"   # #874: the caller's own launch's invocation id, 16 opaque random bytes, and its release, the output release the signed obligation allows, released only on the tool.invoke Permit that ordered it or the reattach that relays it
+  "RunCredentials|bytes"   # #874: the server and delivery slot names from the caller's own catalog entry, released only on the tool.run Permit that ordered the launch
   "WebPermitted|bytes"   # #566: the call's own proxy identity, url and bounds, released only on the web.fetch or web.search Permit that minted the identity
 )
 payload_variants="$(awk '

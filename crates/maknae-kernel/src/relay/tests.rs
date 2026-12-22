@@ -1,5 +1,6 @@
 #![cfg(test)]
 use super::*;
+use maknae_io::Zeroizing;
 use maknae_proto::launch_wire::{OutputStream, OUTPUT_CHUNK_MAX};
 use maknae_proto::Bytes;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -752,9 +752,13 @@ files = [
   # — socket I/O, with the DECISION in handle.rs (T1) and the peer-identity
   # check in maknae-io's peer_identity.rs (T1).
   "bins/maknae-egress/src/serve.rs",
-  # #874: the deputy's control-plane endpoint and plane leaf. T2: socket I/O and start-up; the
-  # admission is maknae-vault's admit.rs (T1) and the revoke's is maknae-deputy's mint/admit.rs.
+  # #874: the deputy's control-plane endpoint, plane leaf and retirement. T2: socket I/O and
+  # start-up; the admission is maknae-vault's admit.rs (T1), the accept classification
+  # maknae-launch-gate's accept.rs and the revoke's maknae-deputy's mint/admit.rs.
   "bins/maknae-egress/src/control.rs",
+  # #874: the one frame read and write every plane order and relay rides. T2: framing I/O; the
+  # frame caps are maknae-proto's launch_wire.rs (T1).
+  "crates/maknae-vault/src/framed.rs",
   # #321: the deputy's connection-slot accounting. T2: a leaked slot refuses
   # every later prompt (availability), and it carries no verdict.
   "bins/maknae-egress/src/capacity.rs",
@@ -1442,12 +1446,6 @@ why = "declaration-only string-table match arms, no decision logic (precedent: m
 # line_start falls within [anchor, end_anchor] from numerator AND denominator.
 # Fail-closed: zero/multi-match anchors, zero-region spans, all-covered
 # (stale) spans, blank why. Never a dodge for testable logic.
-[[exception]]
-path = "bins/maknae-egress/src/control.rs"
-anchor = "(control.say)(&format!(\"control accept failed: {e}\"));"
-end_anchor = "tokio::time::sleep(ACCEPT_RETRY).await;"
-why = "#874: an accept on a listening Unix socket fails only on fd or memory exhaustion, and a peer-credential read on a just-accepted socket does not fail for a live peer; neither is provokable from a unit test. The journal-and-retry is the whole arm"
-
 [[exception]]
 path = "bins/maknae-egress/src/control.rs"
 anchor = "Ok(Err(e)) => (self.say)(&format!(\"control reply not delivered: {e}\")),"

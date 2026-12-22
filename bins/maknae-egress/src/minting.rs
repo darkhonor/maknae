@@ -182,18 +182,14 @@ fn minter_state(
     MintingState::Ready(Arc::new(ServiceSigner::new(login)), config)
 }
 
-/// The plane client's login (#874): minting's AppRole, from the files minting reads, and the
-/// plane facts enroll writes into the bounds file.
+/// The plane client's login (#874): the egress AppRole's role id, and the plane facts enroll
+/// writes into the bounds file. Nothing here reads `minting.yaml`.
 pub(crate) fn plane_login(
-    file: Option<&MintingFile>,
     egress_dir: &Path,
     vault_addr: &str,
     plane: &maknae_config::EgressPlane,
     read: &dyn MintingReads,
 ) -> Result<maknae_vault::EgressLogin, String> {
-    let Some(config) = file.and_then(MintingFile::minting) else {
-        return Err("minting.yaml has no vault section naming the AppRole mount".into());
-    };
     let plane_key = maknae_crypto::plane_key::PlaneKey::parse(&plane.plane_key)
         .ok_or_else(|| format!("unknown plane key {:?}", plane.plane_key))?;
     let role_id = read
@@ -204,7 +200,7 @@ pub(crate) fn plane_login(
         trust_domain: plane.trust_domain.clone(),
         pki_int_mount: plane.pki_int_mount.clone(),
         plane_key,
-        approle_mount: config.vault.approle_mount.clone(),
+        approle_mount: plane.approle_mount.clone(),
         role_id,
         credential: maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
         ca_dir: egress_dir.to_path_buf(),
@@ -801,23 +797,16 @@ mod tests {
     }
 
     #[test]
-    fn the_plane_login_is_mintings_approle_with_the_bounds_plane_facts() {
+    fn the_plane_login_is_the_bounds_plane_facts_and_the_role_id_alone() {
         let plane = maknae_config::EgressPlane {
             trust_domain: "td-sentinel".into(),
             pki_int_mount: "pki-sentinel".into(),
             plane_key: "ml-dsa-87".into(),
+            approle_mount: "approle-sentinel".into(),
         };
-        let reads = Reads::new(Ok(None), Ok("role-sentinel"), Err(()));
+        let reads = Reads::new(Err(()), Ok("role-sentinel"), Err(()));
         let egress = Path::new(EGRESS);
-        let mint = file(MINTING_YAML);
-        let got = plane_login(
-            Some(&mint),
-            egress,
-            "https://vault.example:8200",
-            &plane,
-            &reads,
-        )
-        .unwrap();
+        let got = plane_login(egress, "https://vault.example:8200", &plane, &reads).unwrap();
         assert_eq!(
             (
                 got.addr.as_str(),
@@ -835,7 +824,7 @@ mod tests {
                 "td-sentinel",
                 "pki-sentinel",
                 maknae_crypto::plane_key::PlaneKey::MlDsa87,
-                "approle-mint",
+                "approle-sentinel",
                 "role-sentinel",
                 maknae_vault::EGRESS_SECRET_ID_CRED_NAME,
                 egress,
@@ -844,19 +833,14 @@ mod tests {
         );
         assert_eq!(reads.calls(), [("role-id", role_id_file())]);
 
-        let apis = file(APIS_ONLY_YAML);
-        for none in [None, Some(&apis)] {
-            let err = plane_login(none, egress, "https://v", &plane, &reads).unwrap_err();
-            assert!(err.contains("no vault section"), "{err}");
-        }
         let bad = maknae_config::EgressPlane {
             plane_key: "rsa-sentinel".into(),
             ..plane.clone()
         };
-        let err = plane_login(Some(&mint), egress, "https://v", &bad, &reads).unwrap_err();
+        let err = plane_login(egress, "https://v", &bad, &reads).unwrap_err();
         assert!(err.contains("rsa-sentinel"), "{err}");
         let no_role = Reads::new(Ok(None), Err(()), Ok("secret"));
-        let err = plane_login(Some(&mint), egress, "https://v", &plane, &no_role).unwrap_err();
+        let err = plane_login(egress, "https://v", &plane, &no_role).unwrap_err();
         assert!(err.contains("the role id could not be read"), "{err}");
     }
 

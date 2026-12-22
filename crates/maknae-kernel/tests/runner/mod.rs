@@ -5,9 +5,7 @@
 use maknae_crypto::rcgen;
 use maknae_io::credential::LaunchCredentials;
 use maknae_kernel::launch_order::{BoxFuture, LaunchError, MemberDial};
-use maknae_proto::launch_wire::{
-    decode_frame, encode_frame, frame_len, Framed, LaunchInputsWire, LaunchRefusalCode, WireExit,
-};
+use maknae_proto::launch_wire::{LaunchInputsWire, LaunchRefusalCode, WireExit};
 use maknae_proto::run_order::{
     NotStartedStep, RelayAttach, RelayTicket, RunDown, RunOrder, RunOutput, RunUp,
 };
@@ -24,31 +22,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub const TD: &str = maknae_vault::test_pki::TRUST_DOMAIN;
 const WITHIN: Duration = Duration::from_secs(5);
 
-pub async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<T> {
-    let mut prefix = [0u8; 4];
-    r.read_exact(&mut prefix).await?;
-    let len = frame_len::<T>(prefix).map_err(std::io::Error::other)?;
-    let mut frame = vec![0u8; 4 + len];
-    frame[..4].copy_from_slice(&prefix);
-    r.read_exact(&mut frame[4..]).await?;
-    decode_frame::<T>(&frame).map_err(std::io::Error::other)
-}
-
-pub async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(
-    w: &mut W,
-    v: &T,
-) -> std::io::Result<()> {
-    let frame = encode_frame(v).map_err(std::io::Error::other)?;
-    w.write_all(&frame).await?;
-    w.flush().await
-}
+pub use maknae_vault::framed::{read_framed, write_framed};
 
 /// What the runner does with an order.
 pub struct Script {

@@ -12,6 +12,7 @@ use maknae_vault::agent_enroll::AgentId;
 use maknae_vault::test_pki::TestCa;
 use maknae_vault::{Audience, ControlTrust, Plane, PlaneConnector, SanRule, ServerIdentity};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use tokio::io::AsyncReadExt;
 
 pub(super) type Hooks = std::sync::Mutex<
     std::collections::BTreeMap<
@@ -508,21 +509,28 @@ async fn the_runner_admits_only_the_kernel() {
     assert_eq!(counted, ["1", "2", "4"]);
     assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0);
 
-    for kernel in [
-        KernelOnly::new(me() + 1, false),
-        KernelOnly::new(me(), true),
-    ] {
-        let h = harness(Options {
-            kernel: kernel.clone(),
-            ..Options::default()
-        })
-        .await;
-        let ob = h.rig.signed(2, None);
-        let mut order = h.send_order(&ob, ticket(1), None).await;
-        assert!(closed(&mut order).await, "{kernel:?}");
-        assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0, "{kernel:?}");
-        assert!(h.said().iter().any(|l| l.contains("NotTheKernel")));
-    }
+    let h = harness(Options {
+        kernel: KernelOnly::new(me(), true),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(2, None);
+    let mut order = h.send_order(&ob, ticket(1), None).await;
+    assert!(closed(&mut order).await);
+    assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0);
+    assert!(h.said().iter().any(|l| l.contains("NotTheKernel")));
+
+    let h = harness(Options {
+        kernel: KernelOnly::new(me() + 1, false),
+        ..Options::default()
+    })
+    .await;
+    assert!(
+        h.dial_as(&Plane::Kernel.uri_san(TD)).await.is_err(),
+        "a peer at another uid is refused before its handshake"
+    );
+    assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0);
+    assert!(h.said().iter().any(|l| l.contains("NotTheKernel")));
 }
 
 #[tokio::test]

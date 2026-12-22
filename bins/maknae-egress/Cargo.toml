@@ -18,6 +18,7 @@ maknae-proto = { path = "../../crates/maknae-proto" }
 maknae-seal = { path = "../../crates/maknae-seal" }
 maknae-crypto = { path = "../../crates/maknae-crypto" }
 maknae-vault = { path = "../../crates/maknae-vault" }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
 maknae-io = { path = "../../crates/maknae-io" }
 # #240a D4-A, maintainer ruling 2026-09-12 (option b). Adopting an inherited
 # listening fd requires `UnixListener::from_raw_fd`, which is `unsafe`, and
@@ -37,6 +38,8 @@ tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-t
 nix = { version = "0.32", default-features = false, features = ["user", "poll"] }
 
 [dev-dependencies]
+maknae-kernel = { path = "../../crates/maknae-kernel" }
+nix = { version = "0.32", default-features = false, features = ["user", "poll", "socket"] }
 maknae-deputy = { path = "../../crates/maknae-deputy", features = ["test-support"] }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
