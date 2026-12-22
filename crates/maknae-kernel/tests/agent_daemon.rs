@@ -2763,7 +2763,6 @@ async fn agentd_runs_a_tool_through_the_kernel() {
     }
 }
 
-/// `TOOLS_771` with `sentinel-771-open` released status only.
 /// `TOOLS_771` with `sentinel-771-open` granting `cargo build *` through `maknae-proxy`.
 fn proxied_tools() -> String {
     let open = common::TOOLS_771.find("  sentinel-771-open:\n").unwrap();
@@ -2783,6 +2782,7 @@ fn proxied_tools() -> String {
     format!("{head}{tail}")
 }
 
+/// `TOOLS_771` with `sentinel-771-open` released status only.
 fn status_only_tools() -> String {
     let open = common::TOOLS_771.find("  sentinel-771-open:\n").unwrap();
     let (head, tail) = common::TOOLS_771.split_at(open);

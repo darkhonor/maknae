@@ -1,8 +1,7 @@
 //! A configured call the kernel orders (#874): the front end sends `ToolRun`, then, once the kernel
 //! asks, its own credentials and the inputs, and reads `RunStarted`, the relayed output and the
-//! exit. Its write side stays
-//! open until the exit, since the kernel stops a launch whose front end closes. A connection lost
-//! after `RunStarted` is re-asked once with `ToolReattach`.
+//! exit. Its write side stays open until the exit, since the kernel stops a launch whose front end
+//! closes. A connection lost after `RunStarted` is re-asked once with `ToolReattach`.
 use crate::launch::{place_own_forge, shaped, LaunchInputs, LAUNCH_STOP_POLL};
 use crate::own_credentials::OwnCredentials;
 use crate::plane::Dial;

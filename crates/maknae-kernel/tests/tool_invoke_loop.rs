@@ -1764,6 +1764,16 @@ const TOOLS_768: &str = concat!(
     "    binds: { git: { resolver: git } }\n",
     "    commands:\n",
     "      gh: { grammar: gh, shapes: [issue.view], timeout: 2m }\n",
+    "  sentinel-874-gh-env:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: { via: maknae-proxy, sites: [sentinel-768.forge] }\n",
+    "    workspace: none\n",
+    "    credential: github-env\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      gh: { grammar: gh, shapes: [issue.view], timeout: 2m }\n",
     "  sentinel-768-silent:\n",
     "    executes_workspace: false\n",
     "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
@@ -1797,6 +1807,9 @@ const CLASSES_768: &str = concat!(
     "  github-read:\n",
     "    kind: github-machine-user\n",
     "    delivery: [env:GH_TOKEN, git-credential-file]\n",
+    "  github-env:\n",
+    "    kind: github-machine-user\n",
+    "    delivery: [env:GH_TOKEN]\n",
     "  github-silent:\n",
     "    kind: github-machine-user\n",
     "  vault-read:\n",
@@ -1808,7 +1821,7 @@ const GITEA_768: &str = "sentinel-768-gitea.forge";
 
 fn bound_fixture(tag: &str) -> Fixture {
     let grants = format!(
-        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\", \"Tool(sentinel-768-gh gh:issue.view)\", \"Tool(sentinel-768-silent gh:issue.view)\", \"Tool(sentinel-768-nobind gh api *)\", \"Tool(sentinel-768-vault vault read *)\""
+        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\", \"Tool(sentinel-768-gh gh:issue.view)\", \"Tool(sentinel-874-gh-env gh:issue.view)\", \"Tool(sentinel-768-silent gh:issue.view)\", \"Tool(sentinel-768-nobind gh api *)\", \"Tool(sentinel-768-vault vault read *)\""
     );
     Fixture::with_rules(
         tag,
@@ -3158,17 +3171,22 @@ impl maknae_loop::plane::Dial for LiveDial<'_> {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_rootful_persons_own_forge_tool_gets_their_token_and_the_model_never_reads_it() {
+/// A rootful person's front end over the real kernel, running `entry`'s `issue.view` once on a
+/// runner that prints `printed`.
+async fn own_forge_run(
+    tag: &str,
+    entry: &str,
+    printed: &[u8],
+) -> (ConfiguredOutcome, Vec<AuditRecord>, Runner) {
     let (ca, signer) = ca_signer();
     let runner = Runner::start(
         &ca,
         Script {
-            output: vec![out(OWN_TOKEN.as_bytes())],
+            output: vec![out(printed)],
             ..script(0)
         },
     );
-    let fx = bound_fixture("ti874-own-forge")
+    let fx = bound_fixture(tag)
         .with_signer(signer)
         .with_runtime_mode(maknae_config::RuntimeMode::Rootful)
         .with_launching(launching(&runner, &ca, (4, 4)));
@@ -3194,12 +3212,18 @@ async fn a_rootful_persons_own_forge_tool_gets_their_token_and_the_model_never_r
             &conv,
             None,
             &stop,
-            shape_configured("sentinel-768-gh", "gh", "issue.view", &[("number", "7")]),
+            shape_configured(entry, "gh", "issue.view", &[("number", "7")]),
         ),
     )
     .await
     .expect("the configured call answers");
-    let recs = tool_records(&records);
+    (got, tool_records(&records), runner)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rootful_persons_own_forge_tool_gets_their_token_and_the_model_never_reads_it() {
+    let (got, recs, runner) =
+        own_forge_run("ti874-own-forge", "sentinel-768-gh", OWN_TOKEN.as_bytes()).await;
     let ConfiguredOutcome::Exited {
         code: 0,
         released,
@@ -3229,6 +3253,50 @@ async fn a_rootful_persons_own_forge_tool_gets_their_token_and_the_model_never_r
         order.params.get(maknae_proto::launch::CREDENTIAL_SERVER),
         Some(&WireAttr::Str(FORGE_768.into()))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_env_only_own_forge_token_in_the_relayed_output_is_withheld_from_the_model() {
+    let printed = format!("sentinel-874-before {OWN_TOKEN} sentinel-874-after");
+    let (got, recs, runner) =
+        own_forge_run("ti874-env-only", "sentinel-874-gh-env", printed.as_bytes()).await;
+    let ConfiguredOutcome::Exited {
+        code: 0,
+        released,
+        meta,
+    } = &got
+    else {
+        panic!("{got:?} {recs:?}");
+    };
+    assert_eq!(
+        meta.captured as usize,
+        printed.len(),
+        "the kernel relayed the output"
+    );
+    assert_eq!(released, &None);
+    assert_eq!(
+        meta.withheld,
+        maknae_proto::Withheld::Credential(vec!["env".into()])
+    );
+    let slots = runner.seen(|s| s.credentials[0].slots().count());
+    assert_eq!(slots, 1, "the env slot alone");
+
+    let (got, recs, _) = own_forge_run(
+        "ti874-env-plain",
+        "sentinel-874-gh-env",
+        b"sentinel-874-plain",
+    )
+    .await;
+    let ConfiguredOutcome::Exited {
+        code: 0,
+        released: Some(text),
+        meta,
+    } = &got
+    else {
+        panic!("{got:?} {recs:?}");
+    };
+    assert!(text.contains("sentinel-874-plain"), "{}", text.as_str());
+    assert_eq!(meta.withheld, maknae_proto::Withheld::None);
 }
 
 #[tokio::test]
