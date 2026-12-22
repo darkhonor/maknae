@@ -1801,9 +1801,7 @@ mod ordered_874 {
     use maknae_launch_gate::invocation_of;
     use maknae_launch_gate::ordered::Say;
     use maknae_launch_gate::suite::{rig, task, Behaviour, Rig};
-    use maknae_proto::launch_wire::{
-        decode_frame, encode_frame, frame_len, Framed, LaunchInputsWire, OutputStream, WireExit,
-    };
+    use maknae_proto::launch_wire::{Framed, LaunchInputsWire, OutputStream, WireExit};
     use maknae_proto::run_order::{RelayAttach, RelayTicket, RunDown, RunOrder, RunOutput, RunUp};
     use maknae_proto::ProxyIdentityHex;
     use maknae_vault::agent_enroll::AgentId;
@@ -1815,7 +1813,7 @@ mod ordered_874 {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
     use tokio::net::UnixStream;
 
     const WITHIN: Duration = Duration::from_secs(5);
