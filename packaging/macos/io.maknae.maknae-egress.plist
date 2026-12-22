@@ -19,6 +19,8 @@
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ExitTimeOut</key>
+  <integer>75</integer>
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>RunAtLoad</key>

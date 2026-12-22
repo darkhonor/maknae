@@ -11,6 +11,7 @@ User=_maknae-egress
 # Socket-activated: the listening fd arrives via LISTEN_FDS. NO bind path is
 # passed — --bind is also the macOS launchd job's path.
 ExecStart=/usr/bin/maknae-egress
+TimeoutStopSec=75
 # systemd (root) TPM-decrypts the sealed seal key into $CREDENTIALS_DIRECTORY
 # (0400, _maknae-egress-only, memory-backed).
 LoadCredentialEncrypted=maknae-egress-seal-key:/etc/maknae/private/maknae-egress-seal-key.cred

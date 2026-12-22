@@ -520,6 +520,37 @@ mod tests {
     }
 
     #[test]
+    fn the_units_stop_budget_covers_the_token_revoke() {
+        const SLACK: Duration = Duration::from_secs(15);
+        let chain = maknae_vault::PLANE_SHUTDOWN_BOUND;
+        let unit = include_str!("../../../packaging/common/maknae-egress.service");
+        let stops: Vec<&str> = unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("TimeoutStopSec="))
+            .collect();
+        let [stop] = stops[..] else {
+            panic!("maknae-egress.service states TimeoutStopSec= once: {stops:?}");
+        };
+        let plist = include_str!("../../../packaging/macos/io.maknae.maknae-egress.plist");
+        let after = &plist[plist
+            .find("<key>ExitTimeOut</key>")
+            .expect("the plist states ExitTimeOut")..];
+        let s = after.find("<integer>").unwrap() + "<integer>".len();
+        let e = s + after[s..].find("</integer>").unwrap();
+        for (name, secs) in [("TimeoutStopSec", stop), ("ExitTimeOut", &after[s..e])] {
+            let budget = Duration::from_secs(secs.parse().unwrap());
+            assert!(
+                budget > chain,
+                "{name}: {budget:?} does not cover {chain:?}"
+            );
+            assert!(
+                budget <= chain + SLACK,
+                "{name}: {budget:?} is past {chain:?} + {SLACK:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_daemon_ends_on_a_stop_the_endpoints_failure_or_the_leafs_lapse() {
         let rig = Rig::new();
         let rt = tokio::runtime::Builder::new_current_thread()
