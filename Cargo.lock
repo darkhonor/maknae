@@ -1298,6 +1298,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "listenfd",
+ "maknae-agent",
  "maknae-config",
  "maknae-confine",
  "maknae-crypto",
@@ -1306,6 +1307,7 @@ dependencies = [
  "maknae-launch-gate",
  "maknae-loop",
  "maknae-proto",
+ "maknae-seal",
  "maknae-security",
  "maknae-vault",
  "rustix",

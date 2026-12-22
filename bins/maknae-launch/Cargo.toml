@@ -41,10 +41,12 @@ maknae-confine = { path = "../maknae-confine", default-features = false }
 listenfd = "=1.0.2"
 
 [dev-dependencies]
+maknae-agent = { path = "../../crates/maknae-agent" }
 maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
 maknae-launch = { path = ".", features = ["test-support"] }
 maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }
 maknae-loop = { path = "../../crates/maknae-loop" }
+maknae-seal = { path = "../../crates/maknae-seal" }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 rustix = { version = "1", default-features = false, features = ["std", "stdio", "process"] }
 tempfile = "3"

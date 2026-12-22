@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 mod common;
+mod rootful;
 
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::{MaknaeSecretBytes, Zeroizing};
