@@ -4,7 +4,7 @@ subtitle = [
   "Each row is marked PDP, PEP, deputy (acts on the PDP's frames), on (enforced on), or out of scope. What is enforced on (a person's CLI, the agent runtime, the model, the tool) reaches Maknae only by the normal request path:",
   "the client and agent sockets, session.prompt, tool calls. Under #772 none is a party on a PEP's channel; the agent's own control.sock is an open decision in the messages diagram.",
   "Each cell holds for TODAY and for PROPOSED under #772 alike, except: × is a right #772 removes; ⇅ and ↑ are rights only #772 adds. A «#772» footnote marks a trust gap, or the status file's hardening item. mTLS (CA source configurable) is a CANDIDATE control, not a chosen one.",
-  "\"Writes\" a channel means it can originate a frame on it; \"reads\" means it receives one; \"carries\" means it relays a frame it cannot alter. A heartbeat is data plane today (TaskClaim); #772 decision 3 decides which of its jobs move.",
+  "\"Writes\" a channel means it can originate a frame on it; \"reads\" means it receives one. A heartbeat is data plane today (TaskClaim); #772 decision 3 decides which of its jobs move.",
   "Drawn for the one topology built, a single node: local Unix sockets, peer uid and SELinux. Multi-system and Kubernetes carriage, where mTLS becomes the authentication, is an open decision in generated-control-plane-messages.svg.",
   "The person is out of scope: what their own processes can do at their uid is their own right (ADR-0036 amendment 2026-12-11, ruling 14); the model acting for them is in scope.",
   "A Dn here is that diagram's D entry. A deputy acts on the PDP's frames: the Egress Daemon is a PEP only under #772/#168 if ruled; maknaed enforces model turns.",
@@ -124,11 +124,6 @@ glyph = "r"
 meaning = "reads, today and under #772"
 
 [[right]]
-id = "carry"
-glyph = "c×"
-meaning = "carries a PDP → PEP decision it cannot alter (signature, replay ledger) today; carries nothing if D1 is ruled out of band, still carries it if D1 keeps it in band"
-
-[[right]]
 id = "recv_rw"
 glyph = "⇅°"
 meaning = "TODAY built, no production sender (Gate::order takes HelperNotice); under #772 reads its own projection and writes its acknowledgements"
@@ -175,8 +170,8 @@ evidence = "bins/maknae-launch/src/podman/target.rs"
 subject = "kernel"
 object = "oblig"
 right = "w"
-control = "signs it: tool.invoke seals one tool.launch obligation (deadline, subject uid, inputs, workspace, network) with the plane key. TODAY it hands it to the front end; PROPOSED (a D entry): delivers it to the PEP on the PEP's own endpoint"
-evidence = "crates/maknae-kernel/src/tool_invoke.rs"
+control = "signs it: tool.invoke seals one tool.launch obligation (deadline, subject uid, inputs, workspace, network) with the plane key. TODAY it orders it to the agent's helper or the root runner on the PEP's order socket for every agent launch and every rootful one (#874), and hands it to the front end only for a person's rootless launch; PROPOSED (a D entry): delivers that one to the PEP on the PEP's own endpoint too"
+evidence = "crates/maknae-kernel/src/tool_invoke.rs · crates/maknae-kernel/src/launch_order.rs"
 
 [[cell]]
 subject = "kernel"
@@ -522,9 +517,9 @@ evidence = "packaging/isolation-contract.md · bins/maknae/src/enroll/agent_unit
 [[cell]]
 subject = "agentd"
 object = "oblig"
-right = "carry"
-control = "TODAY the agent's front end carries the kernel's signed launch to its helper, and beside it, not in it, the pull identity, until #772. It can withhold or delay it, not alter or replay it. PROPOSED (D1): delivered to the PEP out of band; the front end carries nothing"
-evidence = "crates/maknae-loop/src/launch.rs · crates/maknae-kernel/src/tool_invoke.rs · #772"
+right = "none"
+control = "never holds it: agentd sends each configured call to maknaed as a tool run, and maknaed orders the launch to the agent's helper or the root runner and relays the output (#874)"
+evidence = "crates/maknae-loop/src/ordered.rs · crates/maknae-kernel/src/launch_order.rs"
 
 [[cell]]
 subject = "agentd"
@@ -639,7 +634,7 @@ evidence = "packaging/launch/maknae_launch.te · packaging/common/sensitive.yaml
 subject = "cli"
 object = "oblig"
 right = "own"
-control = "the person's own right: their front end (maknae) carries their launch as the agent's does, under the same signature and ledger; the model cannot alter it, only ask for the call. PROPOSED (D1): out of band"
+control = "the person's own right: on a rootless host their front end (maknae) carries their launch to their own helper, under the signature and ledger; on a rootful host maknaed orders it and the front end never holds it. The model cannot alter it, only ask for the call. PROPOSED (D1): out of band"
 evidence = "crates/maknae-loop/src/launch.rs"
 
 [[cell]]
