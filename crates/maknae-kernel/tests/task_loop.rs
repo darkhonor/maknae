@@ -2366,25 +2366,33 @@ async fn a_cited_tool_invoke_counts_and_renews_as_its_verb_does() {
 
 #[tokio::test]
 async fn an_agents_configured_tool_invoke_is_refused_and_its_kernel_entries_still_work() {
-    let w = world("tool-configured", "user", true);
+    let mut w = tool_world("tool-configured");
+    let (_ca, runner) = ordered(&mut w, runner::Script::default());
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
-    let Verb::ToolRun { call, conversation } = configured_tool() else {
+    let Verb::ToolRun { call, conversation } = cargo_argv("sentinel-771-open", &["build"]) else {
         unreachable!("a ToolRun")
     };
     let records = Records::new(0);
-    let got = w
-        .agent_with(
+    let raw = w
+        .agent_raw(
             "hobi",
             Verb::ToolInvoke { call, conversation },
             Some(id),
             &records,
         )
         .await;
+    let mut cursor = &raw[..];
+    let answer =
+        maknae_proto::decode_response(&common::read_frame(&mut cursor, 1 << 20).await.unwrap())
+            .unwrap();
+    assert!(cursor.is_empty(), "one answer and nothing after it");
     assert!(
-        matches!(&got, Some(RespResult::Err(e)) if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
-        "{got:?}"
+        matches!(&answer.result, RespResult::Err(e) if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
+        "{answer:?}"
     );
+    assert_eq!(answer.obligations, None);
+    assert!(runner.seen(|s| s.orders.is_empty()));
     let recs: Vec<_> = records
         .snapshot()
         .into_iter()
@@ -2408,19 +2416,34 @@ async fn an_agents_configured_tool_invoke_is_refused_and_its_kernel_entries_stil
         )
     );
     let path = w.root.join("absent.txt").to_str().unwrap().to_owned();
-    let records = Records::new(0);
-    w.agent_with("hobi", tool(read_page(&path)), Some(id), &records)
-        .await;
-    let decided: Vec<_> = records
-        .snapshot()
-        .into_iter()
-        .filter(|r| r.event == "request")
-        .map(|r| (r.action, r.object, r.subject.task_id))
-        .collect();
-    assert_eq!(
-        decided,
-        [("fs.read".into(), Some(path), Some(id.to_string()))]
-    );
+    let web = Verb::WebFetch {
+        url: maknae_proto::SecretText::new("https://sentinel-770.example/"),
+        conversation: None,
+    };
+    for (verb, action) in [
+        (tool(read_page(&path)), "fs.read"),
+        (tool(web), "web.fetch"),
+        (tool(submit("suga", "sentinel-770-sub")), "session.task"),
+    ] {
+        let records = Records::new(0);
+        w.agent_with("hobi", verb, Some(id), &records).await;
+        let decided: Vec<_> = records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .map(|r| (r.action, r.outcome.reason))
+            .collect();
+        assert!(
+            decided
+                .iter()
+                .any(|(a, r)| a == action && !r.contains("configured call")),
+            "{action}: {decided:?}"
+        );
+        assert!(
+            decided.iter().all(|(a, _)| a != "tool.invoke"),
+            "{action}: {decided:?}"
+        );
+    }
     let sugas = w.submit("suga", "theirs").await;
     assert_eq!(w.claimed("suga").await, sugas);
     let records = Records::new(0);

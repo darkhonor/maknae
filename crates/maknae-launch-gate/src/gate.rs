@@ -71,11 +71,6 @@ impl Refusal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopRequest {
-    All,
-}
-
 #[derive(Debug)]
 pub enum GateError {
     StateDir(IoError),
@@ -157,8 +152,8 @@ pub struct Observations {
     pub launches: Vec<WireObligation>,
     pub exits: Vec<(InvocationId, LaunchExit)>,
     pub running: Vec<(InvocationId, Option<TaskId>)>,
-    /// Each `stop_all` call, in order; the dead-man is not one.
-    pub stop_requests: Vec<StopRequest>,
+    /// How many `stop_all` calls there were; the dead-man is not one.
+    pub stop_calls: usize,
     /// Agent names an order named that the gate's map does not hold.
     pub unresolved_agents: Vec<String>,
     pub unheld_releases: Vec<StopScope>,
@@ -598,7 +593,7 @@ impl Gate {
     /// so such a launch that reaches the gate later is cut too.
     pub fn stop_all(&self, launcher: LauncherId, through: LaunchSeq) {
         let mut st = self.lock();
-        st.journal.note(|o| o.stop_requests.push(StopRequest::All));
+        st.journal.note(|o| o.stop_calls += 1);
         let l = st.launchers.entry(launcher).or_default();
         l.cutoff_all = l.cutoff_all.max(through.0);
         st.stop_where(Cut::Stopped, |r| {

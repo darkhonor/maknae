@@ -7,7 +7,6 @@ use maknae_config::AgentId;
 use maknae_io::credential::LaunchCredentials;
 pub use maknae_launch_gate::suite::Behaviour;
 use maknae_launch_gate::suite::{exit_channel, script, Harness};
-pub use maknae_launch_gate::StopRequest;
 use maknae_launch_gate::{
     invocation_of, Clock, CutHandle, Gate, GateError, NotDurable, Refusal, Registration,
 };
@@ -135,7 +134,7 @@ impl StandIn {
 
     /// `stop_all` calls from any launcher; the dead-man is not one.
     pub fn stop_calls(&self) -> usize {
-        self.shared.gate.observe().stop_requests.len()
+        self.shared.gate.observe().stop_calls
     }
 
     /// Every later launch writes `stdout` and `stderr`, then exits with `code`.
@@ -149,11 +148,6 @@ impl StandIn {
             stderr,
             code,
         };
-    }
-
-    /// Each `stop_all` call from any launcher, in order.
-    pub fn stop_requests(&self) -> Vec<StopRequest> {
-        self.shared.gate.observe().stop_requests
     }
 
     /// Agent names an order named that `new`'s map does not hold.

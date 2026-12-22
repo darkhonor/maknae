@@ -5,7 +5,7 @@ use crate::gate::{invocation_of, sha256_hex};
 use crate::records::{span_ms, Stops, SEEN_FILE, STOPS_FILE};
 use crate::{
     Admitted, Clock, CutHandle, Gate, GateError, LaunchEnd, LaunchError, LaunchExit, LaunchInputs,
-    Launched, Launcher, Refusal, StopRequest, ToolOutput,
+    Launched, Launcher, Refusal, ToolOutput,
 };
 use maknae_config::AgentId;
 use maknae_crypto::plane_key::PlaneKey;
@@ -335,12 +335,8 @@ fn exits(h: &impl Harness) -> Vec<(InvocationId, LaunchExit)> {
     h.gate().observe().exits
 }
 
-fn stop_requests(h: &impl Harness) -> Vec<StopRequest> {
-    h.gate().observe().stop_requests
-}
-
 fn stop_calls(h: &impl Harness) -> usize {
-    stop_requests(h).len()
+    h.gate().observe().stop_calls
 }
 
 pub async fn launch_with<L: Launcher>(
@@ -1110,7 +1106,7 @@ pub async fn stop_all_stops_everything_this_launcher_started_and_nothing_else<H:
     assert_eq!(exit_of(a).await, LaunchExit::Stopped);
     assert_eq!(exit_of(b).await, LaunchExit::Stopped);
     assert_eq!(running(&h), [(InvocationId([3; 16]), Some(task(1)))]);
-    assert_eq!(stop_requests(&h), [StopRequest::All]);
+    assert_eq!(stop_calls(&h), 1);
 }
 
 /// The launch is held at the gate after its frames were written; its future is dropped, so the

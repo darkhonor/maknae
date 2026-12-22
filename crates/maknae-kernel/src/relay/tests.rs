@@ -173,13 +173,13 @@ async fn a_diagnostic_stays_in_the_kernel_and_the_end_carries_the_cut() {
 #[tokio::test]
 async fn a_status_only_run_relays_its_end_and_no_output() {
     bounded(async move {
-        let kernel_side = runner_sends(vec![chunk(3), chunk(4), RunOutput::End { cut: false }]);
+        let kernel_side = runner_sends(vec![chunk(3), chunk(4), RunOutput::End { cut: true }]);
         let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
         let relayed = relay_output(kernel_side, &mut kernel_front, Release::StatusOnly).await;
         assert_eq!(
             relayed,
             Relayed::Ended {
-                cut: false,
+                cut: true,
                 diagnostic: None
             }
         );

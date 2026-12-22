@@ -957,9 +957,11 @@ mod tests {
     #[tokio::test]
     async fn a_stop_mid_run_closes_the_connection_and_reads_stopped() {
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
             tool_run(&mut s).await;
             started(&mut s, FrameClass::Prompt).await;
+            let _ = started_tx.send(());
             let mut sink = [0u8; 8];
             let eof = matches!(s.read(&mut sink).await, Ok(0) | Err(_));
             let _ = closed_tx.send(eof);
@@ -982,7 +984,7 @@ mod tests {
             .await
         };
         let stopping = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            started_rx.await.unwrap();
             flag.store(true, Ordering::Release);
         };
         let (got, ()) = tokio::time::timeout(Duration::from_secs(5), async {

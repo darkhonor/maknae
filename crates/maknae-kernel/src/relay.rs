@@ -122,7 +122,8 @@ pub enum Relayed {
 }
 
 /// Relays the runner's output to the front end, `Chunk` and `End` frames as they come; a
-/// `Diagnostic` stays in the kernel, and so does every `Chunk` unless `release` is `Output`.
+/// `Diagnostic` stays in the kernel, and unless `release` is `Output` so does every `Chunk` and
+/// `End`'s `cut`.
 pub async fn relay_output<R, W>(mut relay: R, front: &mut W, release: Release) -> Relayed
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -144,16 +145,15 @@ where
         match frame {
             RunOutput::Diagnostic(text) => diagnostic = Some(text),
             RunOutput::Chunk { .. } => {
-                let released = match release {
-                    Release::Output => true,
-                    Release::StatusOnly => false,
-                };
-                if released && write_framed(front, &frame).await.is_err() {
+                if released(release) && write_framed(front, &frame).await.is_err() {
                     break Relayed::FrontGone;
                 }
             }
             RunOutput::End { cut } => {
-                if write_framed(front, &frame).await.is_err() {
+                let end = RunOutput::End {
+                    cut: cut && released(release),
+                };
+                if write_framed(front, &end).await.is_err() {
                     break Relayed::FrontGone;
                 }
                 break Relayed::Ended { cut, diagnostic };
@@ -162,6 +162,13 @@ where
     };
     reading.abort();
     relayed
+}
+
+fn released(release: Release) -> bool {
+    match release {
+        Release::Output => true,
+        Release::StatusOnly => false,
+    }
 }
 
 #[cfg(test)]

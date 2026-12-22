@@ -2764,6 +2764,25 @@ async fn agentd_runs_a_tool_through_the_kernel() {
 }
 
 /// `TOOLS_771` with `sentinel-771-open` released status only.
+/// `TOOLS_771` with `sentinel-771-open` granting `cargo build *` through `maknae-proxy`.
+fn proxied_tools() -> String {
+    let open = common::TOOLS_771.find("  sentinel-771-open:\n").unwrap();
+    let (head, tail) = common::TOOLS_771.split_at(open);
+    let tail = tail
+        .replacen(
+            "network: none",
+            "network: { via: maknae-proxy, sites: [sentinel-874.example] }",
+            1,
+        )
+        .replacen(
+            "cargo: { open: true, timeout: 1m }",
+            "cargo: { subcommands: [\"build *\"], timeout: 1m }",
+            1,
+        );
+    assert_ne!(tail, common::TOOLS_771[open..]);
+    format!("{head}{tail}")
+}
+
 fn status_only_tools() -> String {
     let open = common::TOOLS_771.find("  sentinel-771-open:\n").unwrap();
     let (head, tail) = common::TOOLS_771.split_at(open);
@@ -2831,7 +2850,12 @@ fn encodings(hex: &str) -> Vec<Vec<u8>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn agentd_never_receives_a_pull_or_proxy_identity() {
     let _one = ONE_DAEMON.lock().await;
-    let w = tool_world("tool874-identity", printing(b"sentinel-874-printed"));
+    let w = tool_world_over(
+        "tool874-identity",
+        printing(b"sentinel-874-printed"),
+        maknae_config::RuntimeMode::Rootful,
+        &proxied_tools(),
+    );
     let id = w.submit("sentinel-874-identity-prompt").await;
     let model = Model::script(vec![
         cargo_call("c1", &["build", "x"]),
@@ -2842,10 +2866,10 @@ async fn agentd_never_receives_a_pull_or_proxy_identity() {
     d.stop().await;
     let [order] = ordered(&w).try_into().unwrap();
     let pull = order.pull.expect("the runner holds a pull identity");
+    let proxy = order.proxy.expect("the runner holds a proxy identity");
     let heard = w.tap.received();
-    let carried: Vec<_> = [Some(pull), order.proxy]
+    let carried: Vec<_> = [pull, proxy]
         .into_iter()
-        .flatten()
         .flat_map(|identity| encodings(identity.as_str()))
         .filter(|form| heard.windows(form.len()).any(|w| w == form.as_slice()))
         .collect();

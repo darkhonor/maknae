@@ -6,9 +6,7 @@ mod linux {
     use maknae_launch::serve::{peer_uid, serve_for_test, ServeError, Switches};
     use maknae_launch::target::{ScriptedTarget, Target};
     use maknae_launch_gate::suite::{rig, task, Behaviour, Harness, Rig, WAIT};
-    use maknae_launch_gate::{
-        invocation_of, Gate, GateError, LaunchExit, LaunchInputs, Launcher, StopRequest,
-    };
+    use maknae_launch_gate::{invocation_of, Gate, GateError, LaunchExit, LaunchInputs, Launcher};
     use maknae_loop::helper::HelperLauncher;
     use maknae_proto::InvocationId;
     use std::os::unix::fs::PermissionsExt;
@@ -157,7 +155,7 @@ mod linux {
         assert_eq!(h.scripted.starts(), 0);
         assert!(seen.running.is_empty(), "{:?}", seen.running);
         assert!(seen.refusals.is_empty(), "{:?}", seen.refusals);
-        assert_eq!(seen.stop_requests, [StopRequest::All]);
+        assert_eq!(seen.stop_calls, 1);
     }
 
     macro_rules! cases {

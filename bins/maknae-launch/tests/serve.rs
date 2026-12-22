@@ -307,7 +307,7 @@ mod linux {
             );
             assert!(closed(&mut c), "a Hello is never answered");
             let seen = h.gate.observe();
-            assert!(seen.refusals.is_empty() && seen.stop_requests.is_empty());
+            assert!(seen.refusals.is_empty() && seen.stop_calls == 0);
             assert_eq!(seen.dropped_launchers, 0);
         }
     }
@@ -380,7 +380,7 @@ mod linux {
         );
         assert_eq!(recv::<ControlDown>(&mut nameless), ControlDown::Refused);
         assert!(closed(&mut nameless));
-        assert_eq!(h.gate.observe().stop_requests.len(), 1);
+        assert_eq!(h.gate.observe().stop_calls, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1132,7 +1132,7 @@ mod linux {
             assert!(closed(&mut c), "{first:?}");
         }
         let seen = h.gate.observe();
-        assert!(seen.refusals.is_empty() && seen.stop_requests.is_empty());
+        assert!(seen.refusals.is_empty() && seen.stop_calls == 0);
         drop(hello(&h, 1));
     }
 
