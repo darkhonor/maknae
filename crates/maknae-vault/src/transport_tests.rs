@@ -2267,6 +2267,33 @@ mod members {
     }
 
     #[tokio::test]
+    async fn member_end_dials_an_order_and_a_relay_socket_at_the_shipped_0660() {
+        use std::os::unix::fs::PermissionsExt;
+        let shipped = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).unwrap()
+        };
+        let p = control_pki();
+        let dir = socket_dir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let order = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &order, None);
+        shipped(&order);
+        let relay = dir.path().join("relay.sock");
+        let relays = tokio::net::UnixListener::bind(&relay).unwrap();
+        shipped(&relay);
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let dialed = end
+            .connect_with(&order, kernel_client(&p, rule(people())), "d")
+            .await;
+        assert!(dialed.is_ok(), "{:?}", dialed.err());
+        served.await.unwrap().unwrap();
+        let attached = end.connect_relay(&relay).await;
+        assert!(attached.is_ok(), "{:?}", attached.err());
+        relays.accept().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn member_end_dialing_a_server_of_another_role_fails_in_the_handshake() {
         let p = control_pki();
         let dir = socket_dir();

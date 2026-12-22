@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub const MAX_LINKS: usize = 8;
 const WRITABLE_BY_OTHERS: u32 = 0o022;
+const WRITABLE_BY_OTHER: u32 = 0o002;
 
 enum Part {
     Up,
@@ -31,7 +32,7 @@ pub fn root_owned_target_from(
     owner: u32,
     kind: Kind,
 ) -> Result<PathBuf, IoError> {
-    let (at, found) = walk(from, path, &[owner])?;
+    let (at, found) = walk(from, path, &[owner], WRITABLE_BY_OTHERS)?;
     match (kind, found) {
         (want, got) if want == got => Ok(at),
         (Kind::Dir, _) => Err(IoError::Io {
@@ -52,11 +53,12 @@ pub fn owned_socket_from(from: &Path, path: &Path, uid: u32) -> Result<(), IoErr
     owned_socket_target_from(from, path, uid).map(drop)
 }
 
-/// Every directory and link from `from` down belongs to root or `uid` and is not group- or
-/// other-writable, and the socket itself belongs to `uid`. Returns the socket's path with every
-/// link followed, so a caller connects to what was judged.
+/// Every directory and link from `from` down belongs to root or `uid` and no directory is group-
+/// or other-writable. The socket itself belongs to `uid` and is not other-writable: group write on
+/// a socket admits connections, while replacing it needs a write on its directory. Returns the
+/// socket's path with every link followed, so a caller connects to what was judged.
 pub fn owned_socket_target_from(from: &Path, path: &Path, uid: u32) -> Result<PathBuf, IoError> {
-    let (at, _) = walk(from, path, &owners(uid))?;
+    let (at, _) = walk(from, path, &owners(uid), WRITABLE_BY_OTHER)?;
     let st = stat(&at)?;
     let fmt = mode_bits(st.st_mode) & mode_bits(nix::libc::S_IFMT);
     if fmt != mode_bits(nix::libc::S_IFSOCK) {
@@ -79,10 +81,12 @@ fn owned_by(uid: u32, owners: &[u32]) -> bool {
     owners.contains(&uid)
 }
 
-fn walk(from: &Path, path: &Path, owners: &[u32]) -> Result<(PathBuf, Kind), IoError> {
+/// `leaf` is the write mask refused on the last component the walk reaches; every earlier one is
+/// held to [`WRITABLE_BY_OTHERS`].
+fn walk(from: &Path, path: &Path, owners: &[u32], leaf: u32) -> Result<(PathBuf, Kind), IoError> {
     let mut rest = beneath(from, path)?;
     let mut at = from.to_path_buf();
-    let mut found = trusted(&at, &stat(&at)?, owners)?;
+    let mut found = trusted(&at, &stat(&at)?, owners, WRITABLE_BY_OTHERS)?;
     let mut links = 0;
     while let Some(part) = rest.pop_front() {
         let name = match part {
@@ -104,7 +108,11 @@ fn walk(from: &Path, path: &Path, owners: &[u32]) -> Result<(PathBuf, Kind), IoE
         let next = at.join(&name);
         let st = stat(&next)?;
         if kind_of_mode(mode_bits(st.st_mode)) != Kind::Symlink {
-            found = trusted(&next, &st, owners)?;
+            let refused = match rest.is_empty() {
+                true => leaf,
+                false => WRITABLE_BY_OTHERS,
+            };
+            found = trusted(&next, &st, owners, refused)?;
             at = next;
             continue;
         }
@@ -164,9 +172,9 @@ fn stat(path: &Path) -> Result<FileStat, IoError> {
     syscall::lstat_path(path).map_err(|e| syscall::map_open_errno(e, path))
 }
 
-fn trusted(path: &Path, st: &FileStat, owners: &[u32]) -> Result<Kind, IoError> {
+fn trusted(path: &Path, st: &FileStat, owners: &[u32], refused: u32) -> Result<Kind, IoError> {
     let mode = mode_bits(st.st_mode);
-    if mode & WRITABLE_BY_OTHERS != 0 {
+    if mode & refused != 0 {
         return Err(IoError::InsecurePermissions {
             path: path.to_path_buf(),
             mode: mode & 0o7777,
@@ -514,6 +522,45 @@ mod tests {
         assert_eq!(owned_socket_from(&r, &link, me()), Ok(()));
         assert_eq!(owned_socket_target_from(&r, &link, me()), Ok(sock.clone()));
         assert_eq!(owned_socket_target_from(&r, &sock, me()), Ok(sock));
+    }
+
+    #[test]
+    fn a_group_writable_socket_is_admitted_and_an_other_writable_one_or_its_directory_is_not() {
+        let (_t, r) = root_in(tempfile::tempdir_in("/tmp").expect("tempdir"));
+        let run = dir(&r.join("run"), 0o755);
+        let sock = run.join("order.sock");
+        let _held = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        chmod(&sock, 0o660);
+        assert_eq!(owned_socket_target_from(&r, &sock, me()), Ok(sock.clone()));
+        let link = r.join("link.sock");
+        symlink(&sock, &link).expect("symlink");
+        assert_eq!(owned_socket_target_from(&r, &link, me()), Ok(sock.clone()));
+        chmod(&sock, 0o662);
+        assert_eq!(
+            owned_socket_from(&r, &sock, me()),
+            Err(IoError::InsecurePermissions {
+                path: sock.clone(),
+                mode: 0o662
+            })
+        );
+        chmod(&sock, 0o660);
+        chmod(&run, 0o775);
+        assert_eq!(
+            owned_socket_from(&r, &sock, me()),
+            Err(IoError::InsecurePermissions {
+                path: run.clone(),
+                mode: 0o775
+            })
+        );
+        chmod(&run, 0o755);
+        let loose = dir(&r.join("loose"), 0o775);
+        assert_eq!(
+            root_owned_target_from(&r, &loose, me(), Kind::Dir),
+            Err(IoError::InsecurePermissions {
+                path: loose,
+                mode: 0o775
+            })
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -206,8 +206,9 @@ impl MemberEnd {
         }
     }
 
-    /// The socket and every directory above it belong to root, and no directory is writable by
-    /// group or other, so no agent or person can replace the socket the kernel dials.
+    /// Every directory above the socket belongs to root (or, for the darwin egress socket, to
+    /// `_maknae-egress`) and none is writable by group or other, so no agent or person can replace
+    /// the socket the kernel dials. The socket belongs to the same owner and is not other-writable.
     fn resolve_path(&self, path: &Path) -> Result<PathBuf, maknae_io::IoError> {
         maknae_io::owned_socket_target_from(&self.walk_from, path, self.walk_owner)
     }

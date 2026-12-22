@@ -781,6 +781,8 @@ mod tests {
         let reply = rt.block_on(async {
             let fd =
                 std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o660))
+                .unwrap();
             let listener = PlaneListener::control_from_inherited(
                 fd,
                 ServerIdentity::from_leaf_for_test(chain, key),
