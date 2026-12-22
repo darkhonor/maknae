@@ -421,7 +421,7 @@ impl World {
             )
             .await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.ok()?;
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.ok()?;
         Some(maknae_proto::decode_response(&frame).unwrap().result)
     }
 
@@ -495,7 +495,7 @@ impl World {
     ) -> Option<RespResult> {
         let raw = self.agent_raw(agent, verb, task, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.ok()?;
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.ok()?;
         Some(maknae_proto::decode_response(&frame).unwrap().result)
     }
 
@@ -718,7 +718,7 @@ impl World {
     async fn ask_with(&self, verb: Verb, records: &Arc<Records>) -> RespResult {
         let raw = self.raw(verb, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         let resp: Response = maknae_proto::decode_response(&frame).unwrap();
@@ -732,7 +732,7 @@ impl World {
     async fn response_with(&self, verb: Verb, records: &Arc<Records>) -> Response {
         let raw = self.raw(verb, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap()
@@ -1520,7 +1520,7 @@ async fn a_submission_whose_audit_fails_leaves_no_task() {
     assert!(
         got.is_empty() || {
             let mut c = &got[..];
-            let f = common::read_frame(&mut c, 1 << 20).await.unwrap();
+            let f = common::read_answer(&mut c, 1 << 20).await.unwrap();
             unauthorized(&maknae_proto::decode_response(&f).unwrap().result)
         }
     );
@@ -1657,7 +1657,7 @@ async fn a_store_that_does_not_answer_in_time_is_refused_as_unavailable() {
         )
         .await;
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let got = maknae_proto::decode_response(&frame).unwrap().result;
     assert!(unauthorized(&got), "{got:?}");
     let last = task_records(&records).pop().unwrap();
@@ -1721,7 +1721,7 @@ async fn an_agent_fetches_the_catalog_its_claim_stamped() {
     let records = Records::new(0);
     let reply = |raw: Vec<u8>| async move {
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap()
@@ -2534,7 +2534,7 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
     assert_eq!(recs[0].outcome.reason, "tool: unknown or disabled entry");
     assert_eq!(recs[0].subject.task_id, Some(id.to_string()));
     let mut cursor = &unknown[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     assert!(unauthorized(&answer.result), "{answer:?}");
     let cases: Vec<(Verb, Option<maknae_proto::TaskId>, &str)> = vec![
@@ -2748,7 +2748,7 @@ async fn a_cited_configured_call_carries_the_task_into_its_obligation() {
         )
         .await;
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     assert!(
         matches!(answer.result, RespResult::Ok(Payload::RunStarted { .. })),
@@ -3025,7 +3025,7 @@ async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
             .agent_raw("hobi", view_issue(slots), Some(id), &records)
             .await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
         let answer = maknae_proto::decode_response(&frame).unwrap();
         let RespResult::Ok(Payload::RunStarted {
             invocation: started,
@@ -3155,7 +3155,7 @@ async fn a_shape_call_on_two_bindings_must_select_one() {
         .agent_raw("hobi", view_issue(selected), Some(id), &records)
         .await;
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     let shown = format!("{answer:?} {:?}", tool_records(&records));
     assert!(
@@ -3782,7 +3782,7 @@ async fn a_full_size_task_round_trips_within_the_frame_caps() {
         raw.len()
     );
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let RespResult::Ok(Payload::TaskDelivered(d)) =
         maknae_proto::decode_response(&frame).unwrap().result
     else {
@@ -4629,7 +4629,7 @@ async fn a_submission_held_at_its_confirm_is_recorded_and_answered_as_held() {
             .await
     };
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let view = match maknae_proto::decode_response(&frame).unwrap().result {
         RespResult::Ok(Payload::TaskAccepted(v)) => v,
         other => panic!("{other:?}"),
@@ -4802,7 +4802,7 @@ impl World {
 
 async fn first(raw: &[u8]) -> Option<RespResult> {
     let mut cursor = raw;
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.ok()?;
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.ok()?;
     Some(maknae_proto::decode_response(&frame).unwrap().result)
 }
 
@@ -5584,7 +5584,7 @@ impl World {
     ) -> Response {
         let raw = self.agent_raw(agent, verb, None, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap()
@@ -5965,7 +5965,7 @@ mod board {
 
     async fn answer_of(raw: &[u8]) -> RespResult {
         let mut cursor = raw;
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap().result
@@ -6923,7 +6923,7 @@ mod board {
                 .await
             };
             let mut cursor = &raw[..];
-            let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+            let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
             let answer = maknae_proto::decode_response(&frame).unwrap().result;
             let records = records
                 .snapshot()
@@ -7387,7 +7387,7 @@ mod board {
         w.board_blobs.slow(None);
         w.board_blobs.fail(None);
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
         maknae_proto::decode_response(&frame).unwrap().result
     }
 
@@ -7505,7 +7505,7 @@ mod board {
             .unwrap();
             let started = std::time::Instant::now();
             common::write_frame(&mut client, &body).await.unwrap();
-            let frame = common::read_frame(&mut client, 1 << 20).await.unwrap();
+            let frame = common::read_answer(&mut client, 1 << 20).await.unwrap();
             let took = started.elapsed();
             tokio::time::timeout(Duration::from_secs(10), serving)
                 .await
@@ -8840,7 +8840,7 @@ mod board {
                 return None;
             }
             let mut cursor = raw;
-            let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+            let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
             Some(maknae_proto::decode_response(&frame).unwrap().result)
         }
 
@@ -10490,7 +10490,7 @@ mod board {
                         .await
                     };
                     let mut cursor = &raw[..];
-                    let frame = common::read_frame(&mut cursor, 1 << 20)
+                    let frame = common::read_answer(&mut cursor, 1 << 20)
                         .await
                         .expect("one frame");
                     maknae_proto::decode_response(&frame).unwrap()
@@ -10806,7 +10806,7 @@ mod board {
                     )
                     .await;
                 let mut cursor = &raw[..];
-                let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+                let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
                 let resp = maknae_proto::decode_response(&frame).unwrap();
                 assert!(
                     matches!(resp.result, RespResult::Ok(Payload::TaskState(_))),
@@ -11924,11 +11924,13 @@ mod reattach_874 {
     }
 
     async fn answer(client: &mut tokio::io::DuplexStream) -> Response {
-        let frame =
-            tokio::time::timeout(Duration::from_secs(10), common::read_frame(client, 1 << 20))
-                .await
-                .expect("answered within the bound")
-                .unwrap();
+        let frame = tokio::time::timeout(
+            Duration::from_secs(10),
+            common::read_answer(client, 1 << 20),
+        )
+        .await
+        .expect("answered within the bound")
+        .unwrap();
         maknae_proto::decode_response(&frame).unwrap()
     }
 
@@ -12307,7 +12309,7 @@ mod reattach_874 {
             tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
         )
         .await;
-        let first = common::read_frame(&mut seen.as_slice(), 1 << 20)
+        let first = common::read_answer(&mut seen.as_slice(), 1 << 20)
             .await
             .unwrap();
         let started = maknae_proto::decode_response(&first).unwrap();

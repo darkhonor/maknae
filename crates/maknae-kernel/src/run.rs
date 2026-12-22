@@ -4000,6 +4000,37 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
             .await
     }
 
+    /// An interim reply within a request that is still being decided; its outcome is recorded
+    /// with the reply that ends the request.
+    pub(crate) async fn ask<S>(&self, stream: &mut S, payload: Payload, action: &str) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let response = Response::new(PROTOCOL_VERSION, RespResult::Ok(payload), None);
+        let Ok(bytes) = encode_reply(&response) else {
+            return false;
+        };
+        write_frame_bounded(
+            stream,
+            self.cfg,
+            self.class,
+            &bytes,
+            self.emit,
+            self.host,
+            self.socket,
+            self.uid,
+            self.peer_uri,
+            self.peer_user,
+            None,
+            None,
+            self.session_id,
+            self.seq,
+            action,
+            self.au3_1,
+        )
+        .await
+    }
+
     /// [`Self::deliver`] carrying a permitted tool call's signed launch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn deliver_launch<S>(

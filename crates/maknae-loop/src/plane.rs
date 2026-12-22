@@ -543,6 +543,7 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
         };
         crate::ordered::run_ordered(
             &self.link.dial,
+            &mut self.keys,
             self.link.cited(),
             &self.link.transport,
             ordered,

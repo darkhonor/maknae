@@ -1339,7 +1339,7 @@ fn only_an_obligation_signed_redacted_releases_output() {
         signature: None,
     };
     assert_eq!(
-        release_of(&signed(Some(WireAttr::Str("redacted".into())))),
+        release_of(&signed(Some(WireAttr::Str("redacted".into()))), None),
         Release::Output
     );
     for to in [
@@ -1349,9 +1349,59 @@ fn only_an_obligation_signed_redacted_releases_output() {
         None,
     ] {
         assert_eq!(
-            release_of(&signed(to.clone())),
+            release_of(&signed(to.clone()), None),
             Release::StatusOnly,
             "{to:?}"
         );
     }
+}
+
+fn forge_credentials(
+    token: &[u8],
+    slot: maknae_io::credential::CredentialSlot,
+) -> LaunchCredentials {
+    let mut credentials = LaunchCredentials::new([0; 16]);
+    maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(token.to_vec()))
+        .unwrap()
+        .into_delivered()
+        .deliver_to(&mut credentials, slot)
+        .unwrap();
+    credentials
+}
+
+#[test]
+fn a_redacted_launch_with_a_credential_releases_output_only_once_the_kernel_can_screen_it() {
+    let mut ob = WireObligation {
+        id: key::ID.into(),
+        params: [
+            (
+                key::OUTPUT_TO_MODEL.to_string(),
+                WireAttr::Str("redacted".into()),
+            ),
+            (
+                maknae_proto::launch::CREDENTIAL_DELIVERY.to_string(),
+                WireAttr::Set(vec!["env:GH_TOKEN".into()]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        signature: None,
+    };
+    let env = || maknae_io::credential::CredentialSlot::env_var("GH_TOKEN").unwrap();
+    let screenable = forge_credentials(b"sentinel-874-own-token", env());
+    assert_eq!(release_of(&ob, Some(&screenable)), Release::Output);
+    let short = forge_credentials(b"s874", env());
+    assert_eq!(release_of(&ob, Some(&short)), Release::StatusOnly);
+    let file = forge_credentials(
+        b"sentinel-874-own-token",
+        maknae_io::credential::CredentialSlot::file("token").unwrap(),
+    );
+    assert_eq!(release_of(&ob, Some(&file)), Release::StatusOnly);
+    assert_eq!(release_of(&ob, None), Release::StatusOnly, "a reattach");
+    ob.params.remove(maknae_proto::launch::CREDENTIAL_DELIVERY);
+    assert_eq!(release_of(&ob, None), Release::Output);
+    assert_eq!(
+        release_of(&ob, Some(&LaunchCredentials::new([0; 16]))),
+        Release::Output
+    );
 }

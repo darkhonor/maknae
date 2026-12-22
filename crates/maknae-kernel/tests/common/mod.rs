@@ -943,6 +943,25 @@ impl Fixture {
             self.take_turns,
         )
     }
+    /// [`Self::connect_egress`] under `live`.
+    pub fn connect_live(
+        &self,
+        fds: maknae_io::DelegatedFds,
+        records: Arc<impl AuditEmit + Send + Sync + 'static>,
+        live: Arc<maknae_kernel::LiveConfig>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        self.serve(
+            Arc::new(self.session()),
+            self.authorizer(),
+            live,
+            fds,
+            records,
+            maknae_config::transport_from_section(None).unwrap(),
+            maknae_kernel::unavailable_egress(),
+            maknae_kernel::AttemptCaps::default(),
+            self.take_turns,
+        )
+    }
     fn admission(&self) -> maknae_kernel::AgentAdmission {
         let mut admission = self.daemon.clone();
         if let Some(signer) = &self.signer {
@@ -1428,6 +1447,20 @@ pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
         Err(_) => maknae_proto::FrameClass::Attempt,
     };
     maknae_proto::write_frame(w, class, body).await
+}
+
+/// The next frame, past a `ToolRun`'s ask for its credentials.
+pub async fn read_answer<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> Result<Vec<u8>, maknae_proto::ProtoFrameError> {
+    let frame = read_frame(r, max).await?;
+    match maknae_proto::decode_response(&frame).map(|r| r.result) {
+        Ok(maknae_proto::RespResult::Ok(maknae_proto::Payload::RunCredentials { .. })) => {
+            read_frame(r, max).await
+        }
+        _ => Ok(frame),
+    }
 }
 
 pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(

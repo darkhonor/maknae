@@ -76,7 +76,7 @@ async fn first_answer(
     let records = Records::new(0);
     let (mut client, task, _) = fx.start(verb, fd, Arc::clone(&records));
     common::write_frame(&mut client, &body(sent)).await.unwrap();
-    let first = common::read_frame(&mut client, 1 << 20)
+    let first = common::read_answer(&mut client, 1 << 20)
         .await
         .ok()
         .map(|b| maknae_proto::decode_response(&b).unwrap());
@@ -760,7 +760,7 @@ async fn raw_answer(fx: &Fixture, verb: Verb) -> (Vec<u8>, Vec<AuditRecord>) {
 
 async fn decoded(bytes: &[u8]) -> Response {
     let mut cursor = bytes;
-    let frame = common::read_frame(&mut cursor, 1 << 22)
+    let frame = common::read_answer(&mut cursor, 1 << 22)
         .await
         .expect("one frame");
     maknae_proto::decode_response(&frame).unwrap()
@@ -1465,7 +1465,7 @@ async fn a_configured_call_at_the_grammar_maxima_is_decided() {
     let (client, task, raw) = fx.start_with_config(maxima_call(), None, Arc::clone(&records), cfg);
     let bytes = Fixture::exchange_raw(client, task, &raw).await;
     let mut cursor = &bytes[..];
-    let frame = common::read_frame(&mut cursor, maknae_proto::prompt_response_cap(1 << 20))
+    let frame = common::read_answer(&mut cursor, maknae_proto::prompt_response_cap(1 << 20))
         .await
         .expect("a reply within the client's cap");
     let answer = maknae_proto::decode_response(&frame).unwrap();
@@ -2533,14 +2533,16 @@ fn front_credentials() -> LaunchCredentials {
     credentials
 }
 
-/// A `ToolRun`'s request, then its credential frame and its inputs.
+/// A `ToolRun`'s request, unless `body` is empty, then its credential frame and its inputs.
 async fn send_run(
     client: &mut tokio::io::DuplexStream,
     body: &[u8],
     credentials: &LaunchCredentials,
     stdin: &[u8],
 ) {
-    common::write_frame(client, body).await.unwrap();
+    if !body.is_empty() {
+        common::write_frame(client, body).await.unwrap();
+    }
     maknae_launch_gate::credential_frame::write_credentials(client, credentials)
         .await
         .unwrap();
@@ -2558,9 +2560,11 @@ async fn send_run(
 }
 
 struct Ran {
+    asked: bool,
     answer: Response,
     output: Vec<RunOutput>,
     exit: Option<RunDown>,
+    /// What the kernel wrote after its ask for the credentials, if it asked.
     bytes: Vec<u8>,
 }
 
@@ -2580,7 +2584,15 @@ async fn read_run(client: &mut tokio::io::DuplexStream) -> Ran {
         .expect("the kernel closes within the bound")
         .unwrap();
     let mut cursor = &bytes[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let mut frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let asked = matches!(
+        maknae_proto::decode_response(&frame).unwrap().result,
+        RespResult::Ok(Payload::RunCredentials { .. })
+    );
+    let after = cursor;
+    if asked {
+        frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    }
     let answer = maknae_proto::decode_response(&frame).unwrap();
     let mut output = Vec::new();
     let mut exit = None;
@@ -2595,10 +2607,11 @@ async fn read_run(client: &mut tokio::io::DuplexStream) -> Ran {
         }
     }
     Ran {
+        asked,
         answer,
         output,
         exit,
-        bytes,
+        bytes: if asked { after.to_vec() } else { bytes },
     }
 }
 
@@ -2985,7 +2998,7 @@ async fn running_launch_of(fx: &Fixture, verb: Verb) -> Started {
     send_run(&mut client, &body, &front_credentials(), b"").await;
     let frame = tokio::time::timeout(
         Duration::from_secs(10),
-        common::read_frame(&mut client, 1 << 20),
+        common::read_answer(&mut client, 1 << 20),
     )
     .await
     .expect("the run is answered")
@@ -3103,6 +3116,121 @@ async fn one_uid_cannot_take_the_whole_relay_budget() {
     }
 }
 
+/// The person's forge login for [`FORGE_768`].
+struct OwnLogin;
+
+impl maknae_loop::keys::KeySupply for OwnLogin {
+    async fn choice(&mut self, _: &str, _: u64) -> Result<maknae_proto::ProviderChoice, String> {
+        Err("no provider key in a tool run".into())
+    }
+}
+
+impl maknae_loop::own_credentials::OwnCredentials for OwnLogin {
+    async fn forge_token(
+        &mut self,
+        server: &str,
+    ) -> Result<maknae_io::MaknaeSecret, maknae_loop::own_credentials::OwnCredentialError> {
+        assert_eq!(server, FORGE_768);
+        Ok(maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new(OWN_TOKEN.to_owned())).unwrap())
+    }
+}
+
+const OWN_TOKEN: &str = "sentinel-874-own-token";
+
+/// The person's client over the real kernel under [`live_768`].
+struct LiveDial<'a> {
+    fx: &'a Fixture,
+    records: Arc<Records>,
+    served: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl maknae_loop::plane::Dial for LiveDial<'_> {
+    type Stream = Conn;
+    fn dial(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Conn, maknae_vault::VaultError>> + Send {
+        let delegated = maknae_io::DelegatedFds::new(4);
+        let (stream, served) =
+            self.fx
+                .connect_live(delegated.clone(), Arc::clone(&self.records), live_768());
+        self.served.lock().unwrap().push(served);
+        std::future::ready(Ok(Conn { stream, delegated }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rootful_persons_own_forge_tool_gets_their_token_and_the_model_never_reads_it() {
+    let (ca, signer) = ca_signer();
+    let runner = Runner::start(
+        &ca,
+        Script {
+            output: vec![out(OWN_TOKEN.as_bytes())],
+            ..script(0)
+        },
+    );
+    let fx = bound_fixture("ti874-own-forge")
+        .with_signer(signer)
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful)
+        .with_launching(launching(&runner, &ca, (4, 4)));
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let records = Records::new(0);
+    let mut plane = LoopPlane::with_dial(
+        LiveDial {
+            fx: &fx,
+            records: Arc::clone(&records),
+            served: Arc::default(),
+        },
+        maknae_config::transport_from_section(None).unwrap(),
+        None,
+        maknae_proto::MAX_TOOL_CALL_ARGS_BYTES,
+        OwnLogin,
+    )
+    .launching_in(maknae_config::RuntimeMode::Rootful);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let got = tokio::time::timeout(
+        Duration::from_secs(20),
+        maknae_agent::plane::Plane::configured(
+            &mut plane,
+            &conv,
+            None,
+            &stop,
+            shape_configured("sentinel-768-gh", "gh", "issue.view", &[("number", "7")]),
+        ),
+    )
+    .await
+    .expect("the configured call answers");
+    let recs = tool_records(&records);
+    let ConfiguredOutcome::Exited {
+        code: 0,
+        released,
+        meta,
+    } = &got
+    else {
+        panic!("{got:?} {recs:?}");
+    };
+    assert_eq!(released, &None);
+    assert!(
+        matches!(&meta.withheld, maknae_proto::Withheld::Credential(slots) if !slots.is_empty()),
+        "{meta:?}"
+    );
+    let placed = runner.seen(|s| {
+        s.credentials
+            .iter()
+            .map(|c| {
+                let mut probe = maknae_io::Zeroizing::new(OWN_TOKEN.as_bytes().to_vec());
+                c.value_filter().unwrap().mask_in_place(&mut probe);
+                (c.slots().count(), &probe[..] != OWN_TOKEN.as_bytes())
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(placed, [(2, true)], "both slots, holding the token");
+    let order = runner.seen(|s| s.orders[0].obligation.clone());
+    assert_eq!(
+        order.params.get(maknae_proto::launch::CREDENTIAL_SERVER),
+        Some(&WireAttr::Str(FORGE_768.into()))
+    );
+}
+
 #[tokio::test]
 async fn every_refused_tool_run_answers_the_same_bytes() {
     let (fx, ca) = run_fixture("ti874-same");
@@ -3116,6 +3244,7 @@ async fn every_refused_tool_run_answers_the_same_bytes() {
     .await;
     assert_eq!(one_reason(&recs).2, "tool: unknown or disabled entry");
     assert!(not_authorized(&unknown.answer));
+    assert!(!unknown.asked);
     let mut carried = front_credentials();
     maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(vec![b'a'; 64]))
         .unwrap()
@@ -3123,6 +3252,10 @@ async fn every_refused_tool_run_answers_the_same_bytes() {
         .deliver_as_pull_identity(&mut carried);
     let (ran, _) = tool_run(&fx, run("sentinel-771-open", &["build"]), &carried).await;
     assert_eq!(ran.bytes, unknown.bytes, "identity");
+    assert!(
+        ran.asked,
+        "a permit asks for the credentials before it reads them"
+    );
     let (ran, recs) = tool_run(
         &fx,
         run("sentinel-771-open", &["test"]),
@@ -3522,7 +3655,7 @@ async fn a_subject_reattaches_to_its_running_launch_after_a_restart() {
     common::write_frame(&mut client, &body).await.unwrap();
     let frame = tokio::time::timeout(
         Duration::from_secs(10),
-        common::read_frame(&mut client, 1 << 20),
+        common::read_answer(&mut client, 1 << 20),
     )
     .await
     .expect("the reattach is answered")
@@ -3579,7 +3712,7 @@ async fn a_stopping_kernel_leaves_the_launch_running_for_a_reattach() {
     send_run(&mut client, &body, &front_credentials(), b"").await;
     let frame = tokio::time::timeout(
         Duration::from_secs(10),
-        common::read_frame(&mut client, 1 << 20),
+        common::read_answer(&mut client, 1 << 20),
     )
     .await
     .expect("the run is answered")
@@ -3809,6 +3942,30 @@ async fn stopped_and_released_once_answered(
 }
 
 #[tokio::test]
+async fn a_front_end_gone_before_its_credentials_are_asked_for_orders_nothing() {
+    let (fx, ca) = run_fixture("ti874-unasked");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start(
+        run("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert_eq!(
+        outcomes(&records),
+        owned(&[("delivery failed: response not written", "undelivered")])
+    );
+    assert!(runner.seen(|s| s.orders.is_empty()));
+}
+
+#[tokio::test]
 async fn a_launch_whose_front_end_left_before_its_start_is_stopped() {
     let (fx, ca) = run_fixture("ti874-front-gone");
     let (runner, answer) = answering_stops(&ca);
@@ -3821,7 +3978,13 @@ async fn a_launch_whose_front_end_left_before_its_start_is_stopped() {
         None,
         Arc::clone(&records),
     );
-    send_run(&mut client, &body, &front_credentials(), b"").await;
+    common::write_frame(&mut client, &body).await.unwrap();
+    let asked = common::read_frame(&mut client, 1 << 20).await.unwrap();
+    assert!(matches!(
+        maknae_proto::decode_response(&asked).unwrap().result,
+        RespResult::Ok(Payload::RunCredentials { own_forge: None })
+    ));
+    send_run(&mut client, &[], &front_credentials(), b"").await;
     drop(client);
     runner.until(|s| !s.orders.is_empty()).await;
     let invocation = runner.seen(|s| s.orders[0].invocation);
@@ -3914,7 +4077,7 @@ async fn a_reattach_to_held_output_whose_front_end_left_while_relaying_sends_no_
     common::write_frame(&mut client, &body).await.unwrap();
     let frame = tokio::time::timeout(
         Duration::from_secs(10),
-        common::read_frame(&mut client, 1 << 20),
+        common::read_answer(&mut client, 1 << 20),
     )
     .await
     .expect("the reattach is answered")

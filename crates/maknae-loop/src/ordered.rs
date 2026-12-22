@@ -1,10 +1,12 @@
-//! A configured call the kernel orders (#874): the front end sends `ToolRun`, its own credentials
-//! and the inputs, and reads `RunStarted`, the relayed output and the exit. Its write side stays
+//! A configured call the kernel orders (#874): the front end sends `ToolRun`, then, once the kernel
+//! asks, its own credentials and the inputs, and reads `RunStarted`, the relayed output and the
+//! exit. Its write side stays
 //! open until the exit, since the kernel stops a launch whose front end closes. A connection lost
 //! after `RunStarted` is re-asked once with `ToolReattach`.
-use crate::launch::{shaped, LaunchInputs, LAUNCH_STOP_POLL};
+use crate::launch::{place_own_forge, shaped, LaunchInputs, LAUNCH_STOP_POLL};
+use crate::own_credentials::OwnCredentials;
 use crate::plane::Dial;
-use crate::send::{open_run, RunInputs, RunOpened};
+use crate::send::{open_run, send_run_inputs, RunOpened};
 use maknae_agent::plane::ConfiguredOutcome;
 use maknae_config::OutputToModel;
 use maknae_io::credential::LaunchCredentials;
@@ -152,8 +154,9 @@ fn outcome(
 
 /// An ordered call: nothing is sent once `stop` is set, and a stop at any later point closes the
 /// connection, which stops the launch.
-pub(crate) async fn run_ordered<D: Dial>(
+pub(crate) async fn run_ordered<D: Dial, O: OwnCredentials>(
     dial: &D,
+    own: &mut O,
     cited: Option<TaskId>,
     transport: &maknae_config::TransportConfig,
     ordered: OrderedCall,
@@ -163,7 +166,50 @@ pub(crate) async fn run_ordered<D: Dial>(
     if stop.load(Ordering::Acquire) {
         return ConfiguredOutcome::Stopped;
     }
-    let credentials = LaunchCredentials::new([0; 16]);
+    let inputs = wire_inputs(ordered.inputs);
+    let verb = Verb::ToolRun {
+        call: ordered.call,
+        conversation: Some(ordered.conversation),
+    };
+    let opened = unless_stopped(
+        stop,
+        open_run(dial.dial(), cited, verb, ordered.workspace, transport),
+    )
+    .await;
+    let asking = match opened {
+        None => return ConfiguredOutcome::Stopped,
+        Some(Ok(RunOpened::Asked(asking))) => asking,
+        Some(Ok(RunOpened::Refused)) => return ConfiguredOutcome::NotAvailable,
+        Some(Ok(RunOpened::Started(..))) => {
+            diagnostics.push(
+                "maknae: the kernel started a tool run without asking for its credentials".into(),
+            );
+            return ConfiguredOutcome::NotAvailable;
+        }
+        Some(Err(why)) => {
+            diagnostics.push(why);
+            return ConfiguredOutcome::NotAvailable;
+        }
+    };
+    let placed = match &asking.own_forge {
+        None => Some(Ok(LaunchCredentials::new([0; 16]))),
+        Some(forge) if forge.delivery.is_empty() => Some(Err(
+            "maknae: the kernel asked for a forge credential with no delivery".to_owned(),
+        )),
+        Some(forge) => {
+            let delivery: Vec<String> = forge.delivery.iter().cloned().collect();
+            let placing = place_own_forge(own, &forge.server, &delivery, InvocationId([0; 16]));
+            unless_stopped(stop, placing).await
+        }
+    };
+    let credentials = match placed {
+        None => return ConfiguredOutcome::Stopped,
+        Some(Ok(credentials)) => credentials,
+        Some(Err(why)) => {
+            diagnostics.push(why);
+            return ConfiguredOutcome::NotAvailable;
+        }
+    };
     let filter = match credentials.value_filter() {
         Ok(filter) => filter,
         Err(e) => {
@@ -173,26 +219,20 @@ pub(crate) async fn run_ordered<D: Dial>(
             return ConfiguredOutcome::NotAvailable;
         }
     };
-    let inputs = wire_inputs(ordered.inputs);
-    let verb = Verb::ToolRun {
-        call: ordered.call,
-        conversation: Some(ordered.conversation),
-    };
-    let sent = RunInputs {
-        credentials: &credentials,
-        inputs: &inputs,
-        workspace: ordered.workspace,
-    };
-    let opened = unless_stopped(
+    let sent = unless_stopped(
         stop,
-        open_run(dial.dial(), cited, verb, Some(sent), transport),
+        send_run_inputs(asking, &credentials, &inputs, transport),
     )
     .await;
     drop(inputs);
-    let (mut stream, invocation, mut release) = match opened {
+    let (mut stream, invocation, mut release) = match sent {
         None => return ConfiguredOutcome::Stopped,
         Some(Ok(RunOpened::Started(stream, invocation, release))) => (stream, invocation, release),
         Some(Ok(RunOpened::Refused)) => return ConfiguredOutcome::NotAvailable,
+        Some(Ok(RunOpened::Asked(..))) => {
+            diagnostics.push("maknae: the kernel asked for a tool run's credentials twice".into());
+            return ConfiguredOutcome::NotAvailable;
+        }
         Some(Err(why)) => {
             diagnostics.push(why);
             return ConfiguredOutcome::NotAvailable;
@@ -206,6 +246,12 @@ pub(crate) async fn run_ordered<D: Dial>(
             Some(Read::Ended(output, exit)) => {
                 let to = output_to_model(release);
                 let shaping = Shaping::for_output(&credentials, &filter, Some(to));
+                if shaping == Shaping::Unscreenable {
+                    diagnostics.push(
+                        "maknae: a delivered credential is too short to screen for; the tool's output is withheld"
+                            .into(),
+                    );
+                }
                 return outcome(invocation, *output, exit, shaping, &filter, diagnostics);
             }
             Some(Read::Malformed(why)) => {
@@ -237,6 +283,10 @@ pub(crate) async fn run_ordered<D: Dial>(
                 diagnostics.push("maknae: the kernel reattached another tool run".into());
                 return ConfiguredOutcome::NotAvailable;
             }
+            Some(Ok(RunOpened::Asked(..))) => {
+                diagnostics.push("maknae: the kernel asked a reattach for credentials".into());
+                return ConfiguredOutcome::NotAvailable;
+            }
             Some(Ok(RunOpened::Refused)) => return ConfiguredOutcome::NotAvailable,
             Some(Err(why)) => {
                 diagnostics.push(why);
@@ -249,7 +299,10 @@ pub(crate) async fn run_ordered<D: Dial>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::own_credentials::OwnCredentialError;
+    use maknae_io::MaknaeSecret;
     use maknae_proto::launch_wire::{encode_frame, LaunchRefusalCode, OutputStream};
+    use maknae_proto::run_order::OwnForge;
     use maknae_proto::{FrameCaps, FrameClass, Payload, Request, RespResult, Response};
     use std::collections::VecDeque;
     use std::future::Future;
@@ -329,10 +382,19 @@ mod tests {
         (class, maknae_proto::decode_request(&body).unwrap())
     }
 
-    /// The `ToolRun` request, its credentials and its inputs.
+    /// The `ToolRun` request, asked for no credentials, then its credentials and its inputs.
     async fn tool_run(s: &mut DuplexStream) -> (Request, LaunchCredentials, LaunchInputsWire) {
+        tool_run_asking(s, None).await
+    }
+
+    async fn tool_run_asking(
+        s: &mut DuplexStream,
+        own_forge: Option<OwnForge>,
+    ) -> (Request, LaunchCredentials, LaunchInputsWire) {
         let (class, request) = request(s).await;
         assert_eq!(class, FrameClass::Prompt);
+        let asked = Payload::RunCredentials { own_forge };
+        answer(s, FrameClass::Prompt, RespResult::Ok(asked)).await;
         let credentials = maknae_launch_gate::credential_frame::read_credentials(s)
             .await
             .unwrap();
@@ -413,13 +475,34 @@ mod tests {
     }
 
     async fn run(kernel: &Kernel, ordered: OrderedCall) -> (ConfiguredOutcome, Vec<String>) {
+        run_owning(
+            kernel,
+            ordered,
+            &mut crate::own_credentials::NoOwnCredentials,
+        )
+        .await
+    }
+
+    async fn run_owning<O: OwnCredentials>(
+        kernel: &Kernel,
+        ordered: OrderedCall,
+        own: &mut O,
+    ) -> (ConfiguredOutcome, Vec<String>) {
         let stop = AtomicBool::new(false);
         let mut diagnostics = Vec::new();
         let transport = maknae_config::transport_from_section(None).unwrap();
         let cited = Some(TaskId([0x74; 16]));
         let got = tokio::time::timeout(
             Duration::from_secs(10),
-            run_ordered(kernel, cited, &transport, ordered, &stop, &mut diagnostics),
+            run_ordered(
+                kernel,
+                own,
+                cited,
+                &transport,
+                ordered,
+                &stop,
+                &mut diagnostics,
+            ),
         )
         .await
         .expect("the run answers");
@@ -580,6 +663,162 @@ mod tests {
         assert_eq!(kernel.dials(), 2);
     }
 
+    const FORGE: &str = "sentinel-874.forge";
+
+    /// The person's forge logins; each server it is asked for is recorded.
+    struct Logins {
+        token: &'static str,
+        asked: Vec<String>,
+    }
+
+    impl OwnCredentials for Logins {
+        async fn forge_token(&mut self, server: &str) -> Result<MaknaeSecret, OwnCredentialError> {
+            self.asked.push(server.to_owned());
+            match server == FORGE {
+                true => Ok(MaknaeSecret::new(Zeroizing::new(self.token.to_owned())).unwrap()),
+                false => Err(OwnCredentialError::NoLogin {
+                    server: server.to_owned(),
+                    path: format!("maknae-kv/maknae/users/alice/forges/{server}"),
+                }),
+            }
+        }
+    }
+
+    fn own_forge(server: &str) -> OwnForge {
+        OwnForge {
+            server: server.into(),
+            delivery: ["env:GH_TOKEN", "git-credential-file"]
+                .map(String::from)
+                .into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_front_end_sends_its_own_forge_token_in_each_slot_the_kernel_asks_for() {
+        let seen = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&seen);
+        let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
+            let (_, credentials, _) = tool_run_asking(&mut s, Some(own_forge(FORGE))).await;
+            *kept.lock().unwrap() = Some(credentials);
+            started(&mut s, FrameClass::Prompt).await;
+            framed(
+                &mut s,
+                &chunk(OutputStream::Stdout, b"[sentinel-874-own-token]"),
+            )
+            .await;
+            framed(&mut s, &RunOutput::End { cut: false }).await;
+            framed(&mut s, &RunDown::Exit(WireExit::Code(0))).await;
+        })]);
+        let mut logins = Logins {
+            token: "sentinel-874-own-token",
+            asked: Vec::new(),
+        };
+        let (got, diagnostics) = run_owning(&kernel, call(), &mut logins).await;
+        kernel.finish().await;
+        assert_eq!(logins.asked, [FORGE]);
+        let credentials = seen.lock().unwrap().take().unwrap();
+        assert!(!credentials.carries_identity());
+        let slots: Vec<String> = credentials.slots().map(|s| format!("{s:?}")).collect();
+        assert_eq!(slots.len(), 2, "{slots:?}");
+        let mut probe = Zeroizing::new(b"sentinel-874-own-token".to_vec());
+        credentials
+            .value_filter()
+            .unwrap()
+            .mask_in_place(&mut probe);
+        assert_ne!(
+            &probe[..],
+            b"sentinel-874-own-token",
+            "the token is in the frame"
+        );
+        let ConfiguredOutcome::Exited { released, meta, .. } = &got else {
+            panic!("{got:?} {diagnostics:?}");
+        };
+        assert_eq!(released, &None);
+        assert!(
+            matches!(&meta.withheld, maknae_proto::Withheld::Credential(slots) if !slots.is_empty()),
+            "{meta:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forge_the_front_end_has_no_login_for_sends_nothing_and_is_not_available() {
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
+            request(&mut s).await;
+            let asked = Payload::RunCredentials {
+                own_forge: Some(own_forge("sentinel-874-other.forge")),
+            };
+            answer(&mut s, FrameClass::Prompt, RespResult::Ok(asked)).await;
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest).await;
+            let _ = closed_tx.send(rest.is_empty());
+        })]);
+        let mut logins = Logins {
+            token: "sentinel-874-own-token",
+            asked: Vec::new(),
+        };
+        let (got, diagnostics) = run_owning(&kernel, call(), &mut logins).await;
+        kernel.finish().await;
+        assert!(matches!(got, ConfiguredOutcome::NotAvailable), "{got:?}");
+        assert_eq!(
+            diagnostics,
+            [
+                "maknae: no forge login for sentinel-874-other.forge; store your token at \
+              maknae-kv/maknae/users/alice/forges/sentinel-874-other.forge (field token)"
+            ]
+        );
+        assert!(closed_rx.await.unwrap(), "nothing follows the request");
+    }
+
+    #[tokio::test]
+    async fn a_token_too_short_to_screen_withholds_the_output() {
+        let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
+            tool_run_asking(&mut s, Some(own_forge(FORGE))).await;
+            started(&mut s, FrameClass::Prompt).await;
+            output_and_exit(&mut s, RunDown::Exit(WireExit::Code(0))).await;
+        })]);
+        let mut logins = Logins {
+            token: "s874",
+            asked: Vec::new(),
+        };
+        let (got, diagnostics) = run_owning(&kernel, call(), &mut logins).await;
+        kernel.finish().await;
+        assert_eq!(released(&got), None, "{got:?}");
+        assert_eq!(
+            diagnostics,
+            ["maknae: a delivered credential is too short to screen for; the tool's output is withheld"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_started_without_an_ask_or_asked_twice_is_not_available() {
+        let early = serve(|mut s: DuplexStream| async move {
+            request(&mut s).await;
+            started(&mut s, FrameClass::Prompt).await;
+        });
+        let twice = serve(|mut s: DuplexStream| async move {
+            tool_run(&mut s).await;
+            let asked = Payload::RunCredentials { own_forge: None };
+            answer(&mut s, FrameClass::Prompt, RespResult::Ok(asked)).await;
+        });
+        for (serve, want) in [
+            (
+                early,
+                "maknae: the kernel started a tool run without asking for its credentials",
+            ),
+            (
+                twice,
+                "maknae: the kernel asked for a tool run's credentials twice",
+            ),
+        ] {
+            let kernel = Kernel::serving(vec![serve]);
+            let (got, diagnostics) = run(&kernel, call()).await;
+            kernel.finish().await;
+            assert!(matches!(got, ConfiguredOutcome::NotAvailable), "{got:?}");
+            assert_eq!(diagnostics, [want]);
+        }
+    }
+
     #[tokio::test]
     async fn a_diagnostic_on_the_front_ends_relay_is_not_available() {
         let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
@@ -730,7 +969,17 @@ mod tests {
         let transport = maknae_config::transport_from_section(None).unwrap();
         let running = async {
             let mut diagnostics = Vec::new();
-            run_ordered(&kernel, None, &transport, call(), &stop, &mut diagnostics).await
+            let own = &mut crate::own_credentials::NoOwnCredentials;
+            run_ordered(
+                &kernel,
+                own,
+                None,
+                &transport,
+                call(),
+                &stop,
+                &mut diagnostics,
+            )
+            .await
         };
         let stopping = async {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -756,7 +1005,17 @@ mod tests {
         let stop = AtomicBool::new(true);
         let transport = maknae_config::transport_from_section(None).unwrap();
         let mut diagnostics = Vec::new();
-        let got = run_ordered(&kernel, None, &transport, call(), &stop, &mut diagnostics).await;
+        let own = &mut crate::own_credentials::NoOwnCredentials;
+        let got = run_ordered(
+            &kernel,
+            own,
+            None,
+            &transport,
+            call(),
+            &stop,
+            &mut diagnostics,
+        )
+        .await;
         assert!(matches!(got, ConfiguredOutcome::Stopped), "{got:?}");
         assert_eq!(kernel.dials(), 0);
     }

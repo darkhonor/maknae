@@ -230,10 +230,8 @@ async fn own_credentials<O: OwnCredentials>(
             "maknae: image credential {class} has no value to deliver"
         ));
     }
-    let mut credentials = LaunchCredentials::new(id.0);
-    let unplaceable = |why: &str| format!("maknae: the permitted launch's credential {why}");
     match signed.params.get(key::CREDENTIAL_SOURCE) {
-        None => return Ok(credentials),
+        None => return Ok(LaunchCredentials::new(id.0)),
         Some(WireAttr::Str(source)) if source == key::OWN_FORGE => {}
         Some(_) => return Err(unplaceable("source is not one this front end places")),
     }
@@ -244,6 +242,21 @@ async fn own_credentials<O: OwnCredentials>(
         Some(WireAttr::Set(delivery)) if !delivery.is_empty() => delivery,
         _ => return Err(unplaceable("names no delivery")),
     };
+    place_own_forge(own, server, delivery, id).await
+}
+
+fn unplaceable(why: &str) -> String {
+    format!("maknae: the permitted launch's credential {why}")
+}
+
+/// The front end's own token for `server`, placed in each slot `delivery` names.
+pub(crate) async fn place_own_forge<O: OwnCredentials>(
+    own: &mut O,
+    server: &str,
+    delivery: &[String],
+    id: InvocationId,
+) -> Result<LaunchCredentials, String> {
+    let mut credentials = LaunchCredentials::new(id.0);
     let mut slots = Vec::with_capacity(delivery.len());
     for d in delivery {
         let slot = delivery_slot(d)

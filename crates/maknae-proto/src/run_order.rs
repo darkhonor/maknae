@@ -32,6 +32,14 @@ pub enum Release {
     StatusOnly,
 }
 
+/// The front end's own forge credential a `ToolRun`'s signed launch delivers: the server whose
+/// login it is, and the slots it fills.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnForge {
+    pub server: String,
+    pub delivery: std::collections::BTreeSet<String>,
+}
+
 /// The bearer a relay attach presents: drawn by the kernel per order, consumed by its first
 /// attach, and compared in constant time.
 #[derive(Clone)]

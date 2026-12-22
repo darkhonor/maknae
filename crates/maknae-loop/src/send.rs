@@ -571,9 +571,10 @@ pub(crate) async fn send_configured<S: Wire>(
     configured_reply(response).map_err(failure(true, true))
 }
 
-/// What a `ToolRun` or `ToolReattach` was answered: `RunStarted`, with the stream still open both
-/// ways, or the kernel's refusal.
+/// What a `ToolRun` or `ToolReattach` was answered: a `ToolRun`'s ask for its credentials,
+/// `RunStarted`, each with the stream still open both ways, or the kernel's refusal.
 pub(crate) enum RunOpened<S> {
+    Asked(Asking<S>),
     Started(
         S,
         maknae_proto::InvocationId,
@@ -582,30 +583,29 @@ pub(crate) enum RunOpened<S> {
     Refused,
 }
 
-/// What a `ToolRun` sends after its request.
-pub(crate) struct RunInputs<'a> {
-    pub(crate) credentials: &'a maknae_io::credential::LaunchCredentials,
-    pub(crate) inputs: &'a maknae_proto::launch_wire::LaunchInputsWire,
-    pub(crate) workspace: Option<std::os::fd::OwnedFd>,
+/// A `ToolRun` the kernel asked for its credentials.
+pub(crate) struct Asking<S> {
+    stream: S,
+    reply: RunReply,
+    pub(crate) own_forge: Option<maknae_proto::run_order::OwnForge>,
 }
 
-/// Sends `verb`, a `ToolRun` with `sent` or a `ToolReattach` without, and reads its first answer.
+struct RunReply {
+    class: maknae_proto::FrameClass,
+    wait: std::time::Duration,
+    caps: FrameCaps,
+}
+
+/// Sends `verb`, a `ToolRun` or a `ToolReattach`, with `workspace` delegated, and reads its
+/// first answer.
 pub(crate) async fn open_run<S: Wire>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
     task: Option<maknae_proto::TaskId>,
     verb: maknae_proto::Verb,
-    sent: Option<RunInputs<'_>>,
+    workspace: Option<std::os::fd::OwnedFd>,
     transport: &maknae_config::TransportConfig,
 ) -> Result<RunOpened<S>, String> {
     let mut stream = connected(connect, transport).await?;
-    let (sent, workspace) = match sent {
-        Some(RunInputs {
-            credentials,
-            inputs,
-            workspace,
-        }) => (Some((credentials, inputs)), workspace),
-        None => (None, None),
-    };
     if let Some(fd) = workspace {
         if !stream.arm(fd) {
             return Err("the workspace descriptor could not be delegated".into());
@@ -613,45 +613,69 @@ pub(crate) async fn open_run<S: Wire>(
     }
     let class = class_of(&verb);
     let cap = request_caps(&verb, transport).cap(class);
-    let wait = reply_wait(&verb, transport);
-    let caps = reply_caps(&verb, transport);
+    let reply = RunReply {
+        class,
+        wait: reply_wait(&verb, transport),
+        caps: reply_caps(&verb, transport),
+    };
     let request = Request {
         task,
         protocol_version: PROTOCOL_VERSION,
         verb,
     };
     let body = encode_request_zeroizing(&request, cap).map_err(|e| e.to_string())?;
+    drop(request);
     let _written = send_request_frame(&mut stream, class, &body, transport).await?;
-    if let Some((credentials, inputs)) = sent {
-        let bound = request_write_bound(maknae_proto::FrameClass::LaunchInput, transport);
-        let frame = maknae_proto::launch_wire::encode_frame(inputs).map_err(|e| e.to_string())?;
-        let written = tokio::time::timeout(bound, async {
-            maknae_launch_gate::credential_frame::write_credentials(&mut stream, credentials)
-                .await
-                .map_err(|e| e.to_string())?;
-            write_frame(
-                &mut stream,
-                maknae_proto::FrameClass::LaunchInput,
-                &frame[4..],
-            )
+    run_answer(stream, reply).await
+}
+
+/// A `ToolRun`'s credential frame and inputs, sent once the kernel asked, and its answer.
+pub(crate) async fn send_run_inputs<S: Wire>(
+    asking: Asking<S>,
+    credentials: &maknae_io::credential::LaunchCredentials,
+    inputs: &maknae_proto::launch_wire::LaunchInputsWire,
+    transport: &maknae_config::TransportConfig,
+) -> Result<RunOpened<S>, String> {
+    let Asking {
+        mut stream, reply, ..
+    } = asking;
+    let bound = request_write_bound(maknae_proto::FrameClass::LaunchInput, transport);
+    let frame = maknae_proto::launch_wire::encode_frame(inputs).map_err(|e| e.to_string())?;
+    let written = tokio::time::timeout(bound, async {
+        maknae_launch_gate::credential_frame::write_credentials(&mut stream, credentials)
             .await
-            .map_err(|e| e.to_string())
-        })
-        .await;
-        match written {
-            Ok(Ok(())) => {}
-            Ok(Err(why)) => return Err(why),
-            Err(_) => {
-                return Err(format!(
-                    "the launch inputs did not reach the daemon within {}ms",
-                    bound.as_millis()
-                ))
-            }
+            .map_err(|e| e.to_string())?;
+        write_frame(
+            &mut stream,
+            maknae_proto::FrameClass::LaunchInput,
+            &frame[4..],
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => return Err(why),
+        Err(_) => {
+            return Err(format!(
+                "the launch inputs did not reach the daemon within {}ms",
+                bound.as_millis()
+            ))
         }
     }
-    let reply = await_reply(&mut stream, class, wait, &caps).await?;
-    let response = decode_response(&reply).map_err(|e| e.to_string())?;
+    run_answer(stream, reply).await
+}
+
+async fn run_answer<S: Wire>(mut stream: S, reply: RunReply) -> Result<RunOpened<S>, String> {
+    let frame = await_reply(&mut stream, reply.class, reply.wait, &reply.caps).await?;
+    let response = decode_response(&frame).map_err(|e| e.to_string())?;
     match response.result {
+        RespResult::Ok(Payload::RunCredentials { own_forge }) => Ok(RunOpened::Asked(Asking {
+            stream,
+            reply,
+            own_forge,
+        })),
         RespResult::Ok(Payload::RunStarted {
             invocation,
             release,

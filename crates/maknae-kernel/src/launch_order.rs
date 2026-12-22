@@ -17,7 +17,8 @@ use maknae_proto::launch::LAUNCH_FRAME_MAX;
 use maknae_proto::launch::{SUBJECT_UID, WORKSPACE_ROOT};
 use maknae_proto::launch_wire::{LaunchInputsWire, LaunchRefusalCode, WireExit};
 use maknae_proto::run_order::{
-    NotStartedStep, RelayAttach, RelayTicket, Release, RunDown, RunOrder, RunUp, RELAY_TICKET_LEN,
+    NotStartedStep, OwnForge, RelayAttach, RelayTicket, Release, RunDown, RunOrder, RunUp,
+    RELAY_TICKET_LEN,
 };
 use maknae_proto::WireObligation;
 use maknae_proto::{FrameCaps, FrameClass, InvocationId, Payload, ToolCall, WireAttr};
@@ -583,29 +584,6 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     let recorded = conversation
         .clone()
         .filter(|c| maknae_proto::conversation_id_is_acceptable(c));
-    let (credentials, inputs) = match read_inputs(stream, running.read_timeout).await {
-        Ok(read) => read,
-        Err(reason) => {
-            return refuse(
-                stream,
-                trail,
-                recorded.as_deref(),
-                reason,
-                Posture::Unauthorized,
-            )
-            .await
-        }
-    };
-    if credentials.carries_identity() {
-        return refuse(
-            stream,
-            trail,
-            recorded.as_deref(),
-            IDENTITY,
-            Posture::Unauthorized,
-        )
-        .await;
-    }
     let agent = deciding.stamped.as_ref().map(|(agent, _)| agent.clone());
     let mode = deciding.pulls.launch_file().mode;
     let caller = agent.as_ref().map(|agent| (agent, trail.uid));
@@ -646,6 +624,20 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         return;
     };
     let hold = decided.hold.take();
+    let asked = Payload::RunCredentials {
+        own_forge: own_forge_of(&decided.sealed.obligation),
+    };
+    if !trail.ask(stream, asked, ACTION).await {
+        return;
+    }
+    let (credentials, inputs) = match read_inputs(stream, running.read_timeout).await {
+        Ok(read) => read,
+        Err(reason) => return refuse_after(stream, trail, &decided, reason).await,
+    };
+    if credentials.carries_identity() {
+        return refuse_after(stream, trail, &decided, IDENTITY).await;
+    }
+    let release = release_of(&decided.sealed.obligation, Some(&credentials));
     let mut locked = match credentials.lock_in_ram(&running.launching.locks) {
         Ok(locked) => locked,
         Err(_) => return refuse_decided(stream, trail, &decided, &LaunchError::Unlocked).await,
@@ -683,7 +675,6 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         Err(e) => return refuse_decided(stream, trail, &decided, &e).await,
     };
     let rec = decided.permit(trail, &launches, stamp, lane);
-    let release = release_of(&decided.sealed.obligation);
     let started = Payload::RunStarted {
         invocation,
         release,
@@ -703,6 +694,45 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         release,
     };
     relay_launch(stream, &mut session, None, watch, hold).await;
+}
+
+/// The front end's own forge credential the signed launch delivers.
+fn own_forge_of(ob: &WireObligation) -> Option<OwnForge> {
+    if str_param(ob, maknae_proto::launch::CREDENTIAL_SOURCE)
+        != Some(maknae_proto::launch::OWN_FORGE)
+    {
+        return None;
+    }
+    let server = str_param(ob, maknae_proto::launch::CREDENTIAL_SERVER)?;
+    let Some(WireAttr::Set(delivery)) = ob.params.get(maknae_proto::launch::CREDENTIAL_DELIVERY)
+    else {
+        return None;
+    };
+    Some(OwnForge {
+        server: server.to_owned(),
+        delivery: delivery.iter().cloned().collect(),
+    })
+}
+
+async fn refuse_after<S, E>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    decided: &crate::tool_invoke::Decided,
+    reason: &str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+{
+    refuse_tool_invoke(
+        stream,
+        trail,
+        decided.conversation.as_deref(),
+        Some(&decided.named),
+        &decided.cited,
+        reason,
+        Posture::Unauthorized,
+    )
+    .await;
 }
 
 async fn refuse_decided<S, E>(
@@ -1131,7 +1161,7 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         "authorized",
         role,
     );
-    let release = release_of(&ob);
+    let release = release_of(&ob, None);
     let started = Payload::RunStarted {
         invocation,
         release,
@@ -1187,18 +1217,25 @@ pub(crate) fn untasked(
     }
 }
 
-/// The signed deadline of a launch; one that names none is already past.
 /// What the front end may read of the launch's output: only an obligation signed `redacted`
-/// releases any.
-pub(crate) fn release_of(ob: &WireObligation) -> Release {
-    if str_param(ob, key::OUTPUT_TO_MODEL) == Some(maknae_config::OutputToModel::Redacted.as_str())
-    {
-        Release::Output
-    } else {
-        Release::StatusOnly
+/// releases any, and one that delivers a credential only when the kernel has the credentials
+/// and each can be screened; a reattach does not carry them.
+pub(crate) fn release_of(ob: &WireObligation, credentials: Option<&LaunchCredentials>) -> Release {
+    let redacted = str_param(ob, key::OUTPUT_TO_MODEL)
+        == Some(maknae_config::OutputToModel::Redacted.as_str());
+    let screenable = match credentials {
+        Some(c) => !c.delivers_file() && c.value_filter().is_ok_and(|f| f.too_short() == 0),
+        None => !ob
+            .params
+            .contains_key(maknae_proto::launch::CREDENTIAL_DELIVERY),
+    };
+    match (redacted, screenable) {
+        (true, true) => Release::Output,
+        (true, false) | (false, _) => Release::StatusOnly,
     }
 }
 
+/// The signed deadline of a launch; one that names none is already past.
 fn deadline_of(ob: &WireObligation) -> std::time::SystemTime {
     int_param(ob, key::DEADLINE)
         .and_then(|n| u64::try_from(n).ok())

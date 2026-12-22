@@ -902,10 +902,11 @@ pub enum Verb {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
-    /// A configured call the kernel orders and relays (#874), decided as `tool.invoke`. The
-    /// request is followed by one credential frame and one `LaunchInputsWire` frame of class
-    /// [`FrameClass::LaunchInput`]; a permit is answered [`Payload::RunStarted`], then the
-    /// relay's `RunOutput` frames through `End`, then one `RunDown` exit, each a launch-wire frame.
+    /// A configured call the kernel orders and relays (#874), decided as `tool.invoke`. A permit
+    /// is answered [`Payload::RunCredentials`]; the front end then sends one credential frame
+    /// holding exactly what it names and one `LaunchInputsWire` frame of class
+    /// [`FrameClass::LaunchInput`], and is answered [`Payload::RunStarted`], then the relay's
+    /// `RunOutput` frames through `End`, then one `RunDown` exit, each a launch-wire frame.
     /// The front end keeps its write side open until the exit: the kernel reads end of stream
     /// as the front end gone, and stops the launch.
     ToolRun {
@@ -1006,6 +1007,12 @@ pub enum Payload {
     ToolPermittedProxy {
         identity: crate::ProxyIdentityHex,
         pull: crate::ProxyIdentityHex,
+    },
+    /// A permitted `ToolRun`'s ask for the front end's credential frame: `own_forge` is the
+    /// front end's own forge credential the signed launch delivers, `None` an empty frame.
+    RunCredentials {
+        #[serde(default)]
+        own_forge: Option<crate::run_order::OwnForge>,
     },
     /// A `ToolRun` or `ToolReattach` the kernel ordered; the launch's output follows, as
     /// `release` allows.
@@ -5790,6 +5797,44 @@ mod tests {
                 release: crate::run_order::Release::StatusOnly,
             })
         );
+    }
+
+    #[test]
+    fn run_credentials_round_trips_and_an_absent_forge_asks_for_none() {
+        let asked = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunCredentials {
+                own_forge: Some(crate::run_order::OwnForge {
+                    server: "sentinel-874.forge".into(),
+                    delivery: ["env:GH_TOKEN".to_owned(), "git-credential-file".to_owned()].into(),
+                }),
+            }),
+            None,
+        );
+        let bytes = encode_response(&asked).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), asked);
+        assert!(bytes.len() <= crate::frame::CONTROL_RESPONSE_MAX);
+        let none = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunCredentials { own_forge: None }),
+            None,
+        );
+        let mut value: ciborium::Value =
+            ciborium::from_reader(&encode_response(&none).unwrap()[..]).unwrap();
+        fn without_forge(v: &mut ciborium::Value) {
+            match v {
+                ciborium::Value::Map(entries) => {
+                    entries.retain(|(k, _)| k.as_text() != Some("own_forge"));
+                    entries.iter_mut().for_each(|(_, v)| without_forge(v));
+                }
+                ciborium::Value::Array(items) => items.iter_mut().for_each(without_forge),
+                _ => {}
+            }
+        }
+        without_forge(&mut value);
+        let mut stripped = Vec::new();
+        ciborium::into_writer(&value, &mut stripped).unwrap();
+        assert_eq!(decode_response(&stripped).unwrap(), none);
     }
 
     #[test]
