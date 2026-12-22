@@ -170,7 +170,7 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
     // `leaf_rotate_deadline` (constant until a rotation issues a fresh leaf) governs.
     let mut leaf_backoff_until: Option<u64> = None;
     let mut leaf_attempt: u32 = 0;
-    let mut superseded_at: Option<u64> = None;
+    let mut superseded_at: Option<u64> = Some(0);
     let mut superseded_attempt: u32 = 0;
 
     loop {
@@ -251,14 +251,17 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
                 }
             }
             if log_in {
-                match ctx.log_in_again().await {
+                let answer = ctx.log_in_again().await;
+                if answer.is_ok() {
+                    superseded_at = Some(now());
+                }
+                match answer {
                     Ok(fresh) if fresh > 0 => {
                         lease = fresh;
                         token_attempt = 0;
                         let n = now();
                         token_deadline = n.saturating_add(token_renew_after(lease));
                         token_expires_at = n.saturating_add(lease);
-                        superseded_at = Some(n);
                     }
                     Err(LoginRefusal::Denied(_)) if now() >= token_expires_at => {
                         return ctx.expire_now();
@@ -273,8 +276,18 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
             }
         }
 
+        // A superseded revoke is cut off when the next renewal or rotation falls due; its
+        // tokens stay held and the retry backs off.
         if superseded_at.is_some_and(|d| now() >= d) {
-            if ctx.revoke_superseded().await {
+            let t = now();
+            let (age, ttl) = ctx.leaf_age_and_ttl_secs();
+            let leaf_due = leaf_backoff_until.unwrap_or_else(|| leaf_rotate_deadline(t, age, ttl));
+            let budget =
+                Duration::from_secs(next_wake(t, token_deadline, leaf_due).saturating_sub(t));
+            let revoked = tokio::time::timeout(budget, ctx.revoke_superseded())
+                .await
+                .unwrap_or(false);
+            if revoked {
                 superseded_at = None;
                 superseded_attempt = 0;
             } else {
@@ -317,6 +330,8 @@ mod tests {
         superseded: Arc<AtomicU32>,
         revoke_calls: Arc<AtomicU32>,
         revoke_fail_first: Arc<AtomicU32>,
+        revoke_takes: Arc<AtomicU64>,
+        login_lease_zero: Arc<AtomicBool>,
     }
 
     /// A driver probed this often is busy-spinning without advancing virtual time.
@@ -345,6 +360,8 @@ mod tests {
                 superseded: Arc::new(AtomicU32::new(0)),
                 revoke_calls: Arc::new(AtomicU32::new(0)),
                 revoke_fail_first: Arc::new(AtomicU32::new(0)),
+                revoke_takes: Arc::new(AtomicU64::new(0)),
+                login_lease_zero: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -415,10 +432,17 @@ mod tests {
             }
             *self.0.token_born.lock().unwrap() = Instant::now();
             self.0.superseded.fetch_add(1, Ordering::Relaxed);
+            if self.0.login_lease_zero.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
             Ok(self.0.lease.load(Ordering::Relaxed))
         }
         async fn revoke_superseded(&self) -> bool {
             self.0.revoke_calls.fetch_add(1, Ordering::Relaxed);
+            let takes = self.0.revoke_takes.load(Ordering::Relaxed);
+            if takes > 0 {
+                tokio::time::sleep(Duration::from_secs(takes)).await;
+            }
             if self.0.revoke_fail_first.load(Ordering::Relaxed)
                 >= Shared::count(&self.0.revoke_calls)
             {
@@ -600,5 +624,57 @@ mod tests {
             "{logins} logins, {revokes} revokes"
         );
         assert_eq!(Shared::count(&probe.superseded), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_superseded_before_the_loop_starts_is_revoked() {
+        let shared = Shared::new(100, 0, u64::MAX);
+        shared.superseded.store(1, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 10).await.is_none());
+        assert_eq!(Shared::count(&probe.login_calls), 0);
+        assert_eq!(Shared::count(&probe.superseded), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_lease_login_still_revokes_what_it_superseded() {
+        let shared = Shared::new(100, 0, u64::MAX);
+        shared.renew_ok_budget.store(0, Ordering::Relaxed);
+        shared.login_lease_zero.store(true, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 500).await.is_none());
+        assert!(Shared::count(&probe.login_calls) >= 2);
+        assert_eq!(Shared::count(&probe.superseded), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_superseded_revoke_never_delays_a_due_renewal() {
+        let shared = Shared::new(30, 0, u64::MAX);
+        shared.superseded.store(1, Ordering::Relaxed);
+        shared.revoke_takes.store(1000, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 201).await.is_none());
+        let renews = Shared::count(&probe.renew_calls);
+        assert!(renews >= 10, "{renews} renewals in 201s of a 20s schedule");
+        assert!(Shared::count(&probe.revoke_calls) >= 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_superseded_revoke_never_delays_a_due_rotation() {
+        let shared = Shared::new(100_000, 0, 30);
+        shared.superseded.store(1, Ordering::Relaxed);
+        shared.revoke_takes.store(1000, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 201).await.is_none());
+        assert!(!probe.expired.load(Ordering::Relaxed));
+        let rotations = Shared::count(&probe.rotate_calls);
+        assert!(
+            rotations >= 9,
+            "{rotations} rotations in 201s of a 30s leaf"
+        );
     }
 }

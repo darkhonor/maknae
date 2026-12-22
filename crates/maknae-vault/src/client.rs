@@ -283,8 +283,9 @@ impl Superseded {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Revokes each held token by its own value; a 403 means Vault no longer honours
-    /// it. Returns the last failure, each one journalled, with its token still held.
+    /// Revokes each held token by its own value. A 403 means Vault no longer honours it,
+    /// because every plane policy grants revoke-self (pinned in the vault-pki tftests), as
+    /// `revoke_minted_token` holds too. Returns the last failure, journalled, token kept.
     async fn revoke(&self, addr: &str, vault_ca: &Path) -> Result<(), String> {
         let held: Vec<MaknaeSecret> = self
             .tokens()
@@ -1321,7 +1322,10 @@ impl PlaneClient {
         if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
             return None;
         }
-        let revoked = vaultrs::token::revoke_self(client).await;
+        let revoked = match vaultrs::token::revoke_self(client).await {
+            Err(vaultrs::error::ClientError::APIError { code: 403, .. }) => Ok(()),
+            other => other,
+        };
         if revoked.is_ok() {
             self.token.revoked();
         }
@@ -2653,7 +2657,7 @@ mod tests {
     }
 
     /// An AppRole client against a stub Vault whose login answers `login`, whose
-    /// revoke-self answers each of `revokes` in turn, then 403; `pki/sign` fails.
+    /// revoke-self answers each of `revokes` in turn, then 500; `pki/sign` fails.
     fn stub_member(
         tag: &str,
         login: u16,
@@ -2685,7 +2689,7 @@ mod tests {
             } else if path.ends_with("/renew-self") {
                 (renew.0, r#"{"errors":["permission denied"]}"#.into())
             } else if path.ends_with("/revoke-self") {
-                let status = queue.lock().unwrap().pop_front().unwrap_or(403);
+                let status = queue.lock().unwrap().pop_front().unwrap_or(500);
                 (status, r#"{"errors":["sentinel-874-revoke"]}"#.into())
             } else {
                 (500, r#"{"errors":["sentinel-874-sign"]}"#.into())
@@ -2712,7 +2716,7 @@ mod tests {
     }
 
     /// Each login issues `hvs.sentinel-874-<n>` after `login_ms`; each revoke-self
-    /// answers the next of `revokes` (then 403) after `revoke_ms`.
+    /// answers the next of `revokes` (then 500) after `revoke_ms`.
     fn stub_rotating(
         tag: &str,
         login_ms: u64,
@@ -2730,7 +2734,7 @@ mod tests {
                 (200, reply)
             } else if path.ends_with("/revoke-self") {
                 std::thread::sleep(std::time::Duration::from_millis(revoke_ms));
-                let status = queue.lock().unwrap().pop_front().unwrap_or(403);
+                let status = queue.lock().unwrap().pop_front().unwrap_or(500);
                 (status, r#"{"errors":["sentinel-874-revoke"]}"#.into())
             } else {
                 (500, r#"{"errors":["sentinel-874-sign"]}"#.into())
@@ -2931,10 +2935,10 @@ mod tests {
     }
 
     #[test]
-    fn a_login_vault_answered_with_an_error_leaves_no_token_to_report() {
+    fn a_login_vault_answered_with_a_4xx_leaves_no_token_to_report() {
         let (_vault, _fx, client) = stub_logins(
-            "874-login-5xx",
-            vec![(500, r#"{"errors":["sentinel-874-login"]}"#.into())],
+            "874-login-4xx",
+            vec![(404, r#"{"errors":["sentinel-874-login"]}"#.into())],
         );
         let rt = current_thread(false);
         assert!(matches!(
@@ -2942,6 +2946,45 @@ mod tests {
             Err(LoginRefusal::Refused(_))
         ));
         assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+    }
+
+    #[test]
+    fn a_403_to_either_revoke_means_vault_no_longer_honours_the_token() {
+        let (_vault, _fx, client) = stub_rotating("874-revoke-403", 0, &[403, 403], 0);
+        let ctx = client.supervisor_ctx();
+        let rt = current_thread(false);
+        rt.block_on(ctx.log_in_again()).unwrap();
+        rt.block_on(ctx.log_in_again()).unwrap();
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert!(!client.token.live());
+        assert!(client.superseded.tokens().is_empty());
+    }
+
+    #[test]
+    fn a_5xx_login_answer_stays_counted_and_is_reported_by_shutdown() {
+        let rt = current_thread(false);
+        for status in [500, 502, 503, 504] {
+            let (_vault, _fx, client) = stub_logins(
+                &format!("874-login-{status}"),
+                vec![(status, r#"{"errors":["sentinel-874-login"]}"#.into())],
+            );
+            let ctx = client.supervisor_ctx();
+            assert!(
+                matches!(
+                    rt.block_on(ctx.log_in_again()),
+                    Err(LoginRefusal::Unknown(_))
+                ),
+                "{status}"
+            );
+            assert_eq!(rt.block_on(ctx.log_in_again()).unwrap(), 777);
+            match rt.block_on(client.shutdown()) {
+                Err(RevokeFailure::Refused(why)) => assert!(
+                    why.contains("1 login(s) ended without a recorded answer"),
+                    "{status}: {why}"
+                ),
+                other => panic!("{status}: expected the 5xx login reported, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2990,7 +3033,7 @@ mod tests {
     #[test]
     fn a_refused_login_keeps_the_token_it_would_have_replaced() {
         let rt = current_thread(false);
-        for (status, denied) in [(400, true), (403, true), (500, false)] {
+        for (status, denied) in [(400, true), (403, true), (404, false), (500, false)] {
             let (vault, _fx, client) = stub_member(&format!("874-relogin-{status}"), status, &[]);
             client.token.leased(3600);
             let refusal = rt.block_on(client.supervisor_ctx().log_in_again());

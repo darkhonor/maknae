@@ -25,8 +25,9 @@ pub struct VaultToken {
 }
 
 /// Why an AppRole login issued no token the caller holds: Vault denied the credentials
-/// (400 or 403), Vault answered with another error status, or the outcome is unknown
-/// (transport, timeout, an unreadable answer), so Vault may have issued one.
+/// (400 or 403), Vault answered with another 4xx, or the outcome is unknown (a 5xx,
+/// which a proxy or a Vault failing after the token was made can return, transport,
+/// timeout, an unreadable answer), so Vault may have issued one.
 #[derive(Debug)]
 pub(crate) enum LoginRefusal {
     Denied(VaultError),
@@ -74,7 +75,9 @@ impl AppRoleAuth {
                 vaultrs::error::ClientError::APIError {
                     code: 400 | 403, ..
                 } => LoginRefusal::Denied,
-                vaultrs::error::ClientError::APIError { .. } => LoginRefusal::Refused,
+                vaultrs::error::ClientError::APIError { code, .. } if code < 500 => {
+                    LoginRefusal::Refused
+                }
                 _ => LoginRefusal::Unknown,
             };
             answer(VaultError::Auth(crate::vault_error_text(&e)))

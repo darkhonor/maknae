@@ -258,3 +258,12 @@ run "malformed_runner_bind_cidr_refused" {
   }
   expect_failures = [var.runner_bind_cidrs]
 }
+
+run "kernel_policy_revokes_its_own_token" {
+  command = plan
+
+  assert {
+    condition     = strcontains(vault_policy.maknae_kernel.policy, "path \"auth/token/revoke-self\" { capabilities = [\"update\"] }")
+    error_message = "the kernel's AppRole policy grants revoke-self: a 403 from revoke-self is read as a token Vault no longer honours"
+  }
+}
