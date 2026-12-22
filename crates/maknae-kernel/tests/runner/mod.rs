@@ -44,6 +44,8 @@ pub struct Script {
     pub stop_answer: Option<watch::Receiver<bool>>,
     /// Held output is relayed on a reattach only once this reads `true`.
     pub held_relay: Option<watch::Receiver<bool>>,
+    /// Written in place of `Accepted`; the launch runs all the same.
+    pub accept_frame: Option<Vec<u8>>,
 }
 
 impl Default for Script {
@@ -57,6 +59,7 @@ impl Default for Script {
             reattach_answer: None,
             stop_answer: None,
             held_relay: None,
+            accept_frame: None,
         }
     }
 }
@@ -445,7 +448,7 @@ async fn fresh(
         seen.credentials.push(credentials);
         seen.stdin.push(inputs.stdin.map(|b| b.0.to_vec()));
     }
-    let (refuse, release, output, skip_end, exit) = {
+    let (refuse, release, output, skip_end, exit, accept_frame) = {
         let script = shared.script.lock().unwrap();
         (
             script.refuse,
@@ -453,13 +456,18 @@ async fn fresh(
             script.output.clone(),
             script.skip_end,
             script.exit,
+            script.accept_frame.clone(),
         )
     };
     if let Some(code) = refuse {
         let _ = write_framed(&mut stream, &RunDown::Refused(code)).await;
         return;
     }
-    if write_framed(&mut stream, &RunDown::Accepted).await.is_err() {
+    let accepted = match accept_frame {
+        Some(raw) => tokio::io::AsyncWriteExt::write_all(&mut stream, &raw).await,
+        None => write_framed(&mut stream, &RunDown::Accepted).await,
+    };
+    if accepted.is_err() {
         return;
     }
     let (relays, mut replaced) = mpsc::unbounded_channel();

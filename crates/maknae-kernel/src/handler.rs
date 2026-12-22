@@ -413,6 +413,103 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
     }
 }
 
+/// A verb the kernel orders from a launch member (#874), moved out of its request.
+pub(crate) enum Ordered {
+    Run {
+        call: maknae_proto::ToolCall,
+        conversation: Option<String>,
+    },
+    Reattach {
+        invocation: maknae_proto::InvocationId,
+    },
+}
+
+pub(crate) fn ordered(verb: Verb) -> Option<Ordered> {
+    match verb {
+        Verb::ToolRun { call, conversation } => Some(Ordered::Run { call, conversation }),
+        Verb::ToolReattach { invocation } => Some(Ordered::Reattach { invocation }),
+        Verb::Ping
+        | Verb::Whoami
+        | Verb::ToolCatalog {}
+        | Verb::TaskSubmit { .. }
+        | Verb::TaskAdd { .. }
+        | Verb::TaskStatus { .. }
+        | Verb::TaskList { .. }
+        | Verb::TaskStop { .. }
+        | Verb::TaskDrop { .. }
+        | Verb::TaskCollect { .. }
+        | Verb::TaskClaim { .. }
+        | Verb::TaskReport { .. }
+        | Verb::AgentList { .. }
+        | Verb::BoardPost { .. }
+        | Verb::BoardRead { .. }
+        | Verb::BoardManage { .. }
+        | Verb::BoardList { .. }
+        | Verb::AdminStatus
+        | Verb::AdminConfigShow
+        | Verb::AdminAuditTail
+        | Verb::AdminPolicyReload
+        | Verb::AdminSubjectList
+        | Verb::AdminBaselineShow
+        | Verb::AdminBaselineAccept { .. }
+        | Verb::AdminSubjectBind
+        | Verb::AdminSubjectUnbind
+        | Verb::AdminContain { .. }
+        | Verb::AdminRelease { .. }
+        | Verb::AdminHeldList { .. }
+        | Verb::AdminHeldRelease { .. }
+        | Verb::AdminCredentialRotate
+        | Verb::AdminProviderList
+        | Verb::AdminProviderSet
+        | Verb::AdminProviderDisable
+        | Verb::AdminSessionList
+        | Verb::AdminSessionTerminate
+        | Verb::SessionNew { .. }
+        | Verb::SessionResume
+        | Verb::SessionClose { .. }
+        | Verb::SessionDelete { .. }
+        | Verb::SessionList { .. }
+        | Verb::SessionFork
+        | Verb::SessionPrompt { .. }
+        | Verb::SessionCancel
+        | Verb::SessionSetconfigoption
+        | Verb::SessionSetmode
+        | Verb::SessionLoad
+        | Verb::SessionUpdate
+        | Verb::SessionRequestpermission
+        | Verb::SessionElicitCreate
+        | Verb::SessionElicitComplete
+        | Verb::SessionCompact
+        | Verb::Read { .. }
+        | Verb::FsWrite { .. }
+        | Verb::FsDelete { .. }
+        | Verb::FsMove
+        | Verb::FsList { .. }
+        | Verb::FsStat { .. }
+        | Verb::FsMkdir { .. }
+        | Verb::FsLink
+        | Verb::FsChmod
+        | Verb::FsChown
+        | Verb::TerminalCreate
+        | Verb::TerminalOutput
+        | Verb::TerminalWaitforexit
+        | Verb::TerminalKill
+        | Verb::TerminalRelease
+        | Verb::TerminalInput
+        | Verb::McpConnect
+        | Verb::McpDisconnect
+        | Verb::McpMessage
+        | Verb::McpToolCall
+        | Verb::McpResourceRead
+        | Verb::McpPromptGet
+        | Verb::McpSamplingCreate
+        | Verb::ToolInvoke { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => None,
+    }
+}
+
 pub fn peer_san(peer: &ChannelPeer) -> Option<&str> {
     match peer {
         ChannelPeer::Certified(san) | ChannelPeer::Agent { san, .. } => Some(san),

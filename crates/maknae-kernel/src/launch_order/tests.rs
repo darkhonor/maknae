@@ -57,6 +57,7 @@ fn unwatched() -> Watch {
         deadline: far_future(),
         kernel: quiet(),
         release: Release::Output,
+        grace: STOP_GRACE,
     }
 }
 
@@ -126,13 +127,19 @@ async fn an_ended_relay_and_a_received_exit_are_delivered() {
         );
         assert_eq!(exit, RunDown::Exit(WireExit::Code(3)));
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
-        assert_eq!(relaying.await.unwrap().0, Finished::Delivered);
+        assert_eq!(
+            relaying.await.unwrap().0,
+            Ended {
+                finished: Finished::Delivered,
+                outcome: Outcome::Exit(3)
+            }
+        );
     })
     .await;
 }
 
 #[tokio::test]
-async fn without_the_relays_end_nothing_is_delivered() {
+async fn a_relay_that_ends_early_stops_the_launch_and_delivers_nothing() {
     bounded(async move {
         let (mut session, mut far) = session();
         let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
@@ -146,7 +153,8 @@ async fn without_the_relays_end_nothing_is_delivered() {
         write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
             .await
             .unwrap();
-        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        assert_eq!(relaying.await.unwrap(), undelivered(Outcome::Exit(0)));
         assert_eq!(next_up(&mut far.order).await, None);
     })
     .await;
@@ -172,7 +180,7 @@ async fn an_exit_the_front_end_never_received_is_not_delivered() {
         write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
             .await
             .unwrap();
-        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(relaying.await.unwrap().finished, Finished::Undelivered);
         let mut ups = Vec::new();
         while let Some(up) = next_up(&mut far.order).await {
             ups.push(up);
@@ -204,7 +212,7 @@ async fn a_held_launchs_known_exit_is_answered_without_reading_one() {
         let (_, exit) = front_frames(&mut front).await;
         assert_eq!(exit, RunDown::Exit(WireExit::Code(9)));
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
-        assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+        assert_eq!(relaying.await.unwrap().finished, Finished::Delivered);
     })
     .await;
 }
@@ -240,7 +248,10 @@ async fn a_closed_front_end_stops_the_ordered_launch() {
         write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
             .await
             .unwrap();
-        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Stopped(Some(StopCause::FrontGone)))
+        );
         assert_eq!(
             next_up(&mut far.order).await,
             None,
@@ -263,6 +274,7 @@ async fn a_task_stop_stops_the_ordered_launch() {
             deadline: far_future(),
             kernel: quiet(),
             release: Release::Output,
+            grace: STOP_GRACE,
         };
         let relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -289,7 +301,13 @@ async fn a_task_stop_stops_the_ordered_launch() {
         let (_, exit) = front_frames(&mut front).await;
         assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
-        assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+        assert_eq!(
+            relaying.await.unwrap(),
+            Ended {
+                finished: Finished::Delivered,
+                outcome: Outcome::Stopped(Some(StopCause::TaskClosed))
+            }
+        );
     })
     .await;
 }
@@ -304,6 +322,7 @@ async fn a_launch_past_its_deadline_is_stopped() {
             deadline: SystemTime::now() + Duration::from_millis(100),
             kernel: quiet(),
             release: Release::Output,
+            grace: STOP_GRACE,
         };
         let _relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -324,6 +343,7 @@ async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
             deadline: far_future(),
             kernel,
             release: Release::Output,
+            grace: STOP_GRACE,
         };
         let relaying = tokio::spawn(async move {
             let finished = relay_launch(&mut kernel_front, &mut session, None, watch, None).await;
@@ -332,7 +352,13 @@ async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         stop.send_replace(true);
-        assert_eq!(relaying.await.unwrap(), Finished::KernelStopping);
+        assert_eq!(
+            relaying.await.unwrap(),
+            Ended {
+                finished: Finished::KernelStopping,
+                outcome: Outcome::KernelStopping
+            }
+        );
         assert_eq!(next_up(&mut far.order).await, None);
     })
     .await;
@@ -348,6 +374,7 @@ async fn a_dropped_kernel_watch_never_stops_the_relay() {
             deadline: far_future(),
             kernel: quiet(),
             release: Release::Output,
+            grace: STOP_GRACE,
         };
         let relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -360,7 +387,7 @@ async fn a_dropped_kernel_watch_never_stops_the_relay() {
             .unwrap();
         let (_, exit) = front_frames(&mut front).await;
         assert_eq!(exit, RunDown::Exit(WireExit::Code(1)));
-        assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+        assert_eq!(relaying.await.unwrap().finished, Finished::Delivered);
     })
     .await;
 }
@@ -382,11 +409,217 @@ async fn the_relay_holds_its_budget_place_until_it_ends() {
         assert!(once(relaying.as_mut()).await.is_none());
         assert!(budget.take(6).is_err());
         drop(far.relay);
-        relaying.await;
         drop(far.order);
+        relaying.await;
         assert!(budget.take(6).is_ok());
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_launch_that_did_not_start_is_recorded_with_its_scrubbed_cause() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        let cause = ReportText::scrub(b"sentinel-874-create failed\n");
+        write_framed(&mut far.relay, &RunOutput::Diagnostic(cause.clone()))
+            .await
+            .unwrap();
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        let (code, step) = (
+            LaunchRefusalCode::Image,
+            NotStartedStep::Runtime(maknae_proto::component::RuntimeStep::Create),
+        );
+        write_framed(&mut far.order, &RunDown::NotStarted { code, step })
+            .await
+            .unwrap();
+        let (output, _) = front_frames(&mut front).await;
+        assert_eq!(output, vec![RunOutput::End { cut: false }]);
+        assert_eq!(
+            relaying.await.unwrap().outcome,
+            Outcome::NotStarted {
+                code,
+                step,
+                cause: Some(cause)
+            }
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_launch_the_member_stopped_is_recorded_as_stopped_by_the_member() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+            .await
+            .unwrap();
+        assert_eq!(relaying.await.unwrap().outcome, Outcome::Stopped(None));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_runner_gone_after_its_end_is_recorded_as_gone() {
+    bounded(async move {
+        let (mut session, far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        let mut relay = far.relay;
+        write_framed(&mut relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        drop(far.order);
+        assert_eq!(relaying.await.unwrap(), undelivered(Outcome::RunnerGone));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_that_never_answers_its_stop_is_let_go_after_the_grace() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let watch = Watch {
+            deadline: SystemTime::now(),
+            grace: Duration::from_millis(200),
+            ..unwatched()
+        };
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+        });
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Unanswered(StopCause::Deadline))
+        );
+        drop(far.relay);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_answer_never_comes_ends_at_its_bound() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let by = tokio::time::Instant::now() + Duration::from_millis(200);
+        let answer = stop_answered(&mut session, false, &mut quiet(), None, by).await;
+        assert_eq!(answer, None);
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+    })
+    .await;
+}
+
+#[test]
+fn each_outcome_is_recorded_in_the_launch_reports_shape() {
+    let id = InvocationId([0x87; 16]);
+    let audit = |o: Outcome| {
+        let a = o.audit(id, "runner", 2001);
+        assert_eq!(
+            (a.invocation.as_str(), a.peer.as_str(), a.launch_uid),
+            (id.to_hex().as_str(), "runner", Some(2001))
+        );
+        assert!(a.bound && a.decided);
+        (a.cause, a.code, a.step, a.text)
+    };
+    let own = |s: &str| s.to_owned();
+    assert_eq!(
+        audit(Outcome::NotStarted {
+            code: LaunchRefusalCode::Image,
+            step: NotStartedStep::Confine,
+            cause: Some(ReportText::scrub(b"sentinel-874")),
+        }),
+        (
+            own("not-started"),
+            own(LaunchRefusalCode::Image.as_str()),
+            Some(own("confine")),
+            own("sentinel-874")
+        )
+    );
+    assert_eq!(
+        audit(Outcome::Exit(3)),
+        (own("exit"), own("3"), None, own(""))
+    );
+    for (by, step) in [
+        (None, "member"),
+        (Some(StopCause::TaskClosed), "task-closed"),
+        (Some(StopCause::Deadline), "deadline"),
+        (Some(StopCause::FrontGone), "front-end-gone"),
+        (Some(StopCause::OrderFailed), "order-failed"),
+        (Some(StopCause::RunnerGone), "runner-gone"),
+    ] {
+        assert_eq!(
+            audit(Outcome::Stopped(by)),
+            (own("stopped"), own("stopped"), Some(own(step)), own(""))
+        );
+    }
+    assert_eq!(
+        audit(Outcome::Unanswered(StopCause::Deadline)),
+        (
+            own("unanswered"),
+            own("unanswered"),
+            Some(own("deadline")),
+            own("")
+        )
+    );
+    for (outcome, kind) in [
+        (Outcome::RunnerGone, "runner-gone"),
+        (Outcome::KernelStopping, "kernel-stopping"),
+    ] {
+        assert_eq!(audit(outcome), (own(kind), own(kind), None, own("")));
+    }
+}
+
+#[test]
+fn an_exit_frame_names_the_outcome_and_a_stop_its_cause() {
+    let stop = Some(StopCause::Deadline);
+    let code = LaunchRefusalCode::Image;
+    assert_eq!(
+        outcome_of(&RunDown::Exit(WireExit::Code(4)), stop, None),
+        Outcome::Exit(4)
+    );
+    assert_eq!(
+        outcome_of(&RunDown::Exit(WireExit::Stopped), stop, None),
+        Outcome::Stopped(stop)
+    );
+    assert_eq!(
+        outcome_of(&RunDown::Exit(WireExit::NotStarted { code }), None, None),
+        Outcome::NotStarted {
+            code,
+            step: NotStartedStep::Other,
+            cause: None
+        }
+    );
+    assert_eq!(
+        outcome_of(&RunDown::Unknown, stop, None),
+        Outcome::Unanswered(StopCause::Deadline)
+    );
+    assert_eq!(
+        outcome_of(&RunDown::Accepted, None, None),
+        Outcome::RunnerGone
+    );
+    assert_eq!(
+        after_stop(None, StopCause::FrontGone),
+        Outcome::Unanswered(StopCause::FrontGone)
+    );
+    assert_eq!(
+        after_stop(Some(RunDown::Exit(WireExit::Stopped)), StopCause::FrontGone),
+        Outcome::Stopped(Some(StopCause::FrontGone))
+    );
 }
 
 fn signed(uid: i64) -> WireObligation {
@@ -491,6 +724,10 @@ fn the_reattach_is_decided_on_the_signed_tool_for_the_caller() {
 struct Never;
 
 impl LaunchTarget for Never {
+    fn member(&self) -> &'static str {
+        "never"
+    }
+
     fn order(
         &self,
         _: RunOrder,
@@ -1069,12 +1306,19 @@ fn a_parameter_that_is_not_text_is_absent() {
 #[tokio::test]
 async fn a_session_without_its_relay_delivers_nothing() {
     bounded(async move {
-        let (mut session, _far) = session();
+        let (mut session, mut far) = session();
         session.relay = None;
         let (_front, mut kernel_front) = tokio::io::duplex(1 << 10);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+            .await
+            .unwrap();
         assert_eq!(
-            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await,
-            Finished::Undelivered
+            relaying.await.unwrap(),
+            undelivered(Outcome::Stopped(Some(StopCause::RunnerGone)))
         );
     })
     .await;
@@ -1094,7 +1338,7 @@ async fn an_answer_that_is_not_an_exit_is_not_delivered() {
         write_framed(&mut far.order, &RunDown::Accepted)
             .await
             .unwrap();
-        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(relaying.await.unwrap().finished, Finished::Undelivered);
         assert_eq!(next_up(&mut far.order).await, None);
     })
     .await;
@@ -1117,7 +1361,7 @@ async fn an_exit_the_runner_cannot_be_told_was_delivered_is_undelivered() {
         drop(far.order);
         let (_, exit) = front_frames(&mut front).await;
         assert_eq!(exit, RunDown::Exit(WireExit::Code(0)));
-        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(relaying.await.unwrap().finished, Finished::Undelivered);
     })
     .await;
 }
@@ -1150,7 +1394,13 @@ async fn a_front_end_closing_after_the_deadline_stop_sends_no_second_stop() {
                 "the close is taken"
             );
             drop(far.relay);
-            assert_eq!(relaying.await, Finished::Undelivered);
+            write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+                .await
+                .unwrap();
+            assert_eq!(
+                relaying.await,
+                undelivered(Outcome::Stopped(Some(StopCause::Deadline)))
+            );
         }
         drop(session);
         assert_eq!(next_up(&mut far.order).await, None, "one stop only");
@@ -1185,6 +1435,7 @@ async fn a_stop_keeps_its_relay_hold_until_the_runner_answers() {
                 false,
                 &mut kernel,
                 Some(budget.take(5).unwrap()),
+                grace(),
             ));
             assert!(
                 once(stopping.as_mut()).await.is_none(),
@@ -1216,6 +1467,7 @@ async fn a_stop_already_sent_is_not_sent_again_and_its_answer_is_still_awaited()
                 true,
                 &mut kernel,
                 Some(budget.take(5).unwrap()),
+                grace(),
             ));
             assert!(once(stopping.as_mut()).await.is_none());
             assert!(budget.take(6).is_err());
@@ -1257,7 +1509,7 @@ async fn held_output_is_never_sent_a_stop_and_ends_at_once_when_the_front_end_is
             write_framed(&mut far.relay, &chunk(b"sentinel-874-held"))
                 .await
                 .unwrap();
-            assert_eq!(relaying.await, Finished::Undelivered);
+            assert_eq!(relaying.await.finished, Finished::Undelivered);
         }
         drop(session);
         assert_eq!(next_up(&mut far.order).await, None, "no stop");

@@ -1549,8 +1549,8 @@ async fn serve_connection<S, E, P>(
         };
         let home = crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await;
         let stamped = session.agent().map(|agent| (agent.clone(), task.clone()));
-        match request.verb {
-            Verb::ToolRun { call, conversation } => {
+        match crate::handler::ordered(request.verb) {
+            Some(crate::handler::Ordered::Run { call, conversation }) => {
                 let deciding = crate::tool_invoke::Deciding {
                     authorizer: Arc::clone(&authorizer),
                     conversations: Arc::clone(&conversations),
@@ -1583,7 +1583,7 @@ async fn serve_connection<S, E, P>(
                 )
                 .await;
             }
-            Verb::ToolReattach { invocation } => {
+            Some(crate::handler::Ordered::Reattach { invocation }) => {
                 let reattaching = crate::launch_order::Reattaching {
                     authorizer: Arc::clone(&authorizer),
                     lane,
@@ -1607,7 +1607,7 @@ async fn serve_connection<S, E, P>(
                 )
                 .await;
             }
-            _ => {}
+            None => {}
         }
         close_bounded(&mut stream).await;
         return;
@@ -3929,7 +3929,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         rec
     }
 
-    async fn record_bounded(&self, rec: &AuditRecord) -> bool {
+    pub(crate) async fn record_bounded(&self, rec: &AuditRecord) -> bool {
         emit_or_report(
             self.emit,
             rec,
@@ -4106,6 +4106,48 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         if !may_respond(self.record_bounded(outcome).await) {
             return false;
         }
+        self.reply(
+            stream,
+            payload,
+            role,
+            rule,
+            action,
+            catalog_digest,
+            obligations,
+        )
+        .await
+    }
+
+    /// The reply to a request whose outcome record is already appended.
+    pub(crate) async fn reply_recorded<S>(
+        &self,
+        stream: &mut S,
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.reply(stream, payload, role, rule, action, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reply<S>(
+        &self,
+        stream: &mut S,
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+        catalog_digest: Option<CatalogDigest>,
+        obligations: Option<Vec<maknae_proto::WireObligation>>,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let mut response = Response::new(PROTOCOL_VERSION, RespResult::Ok(payload), catalog_digest);
         response.obligations = obligations;
         let pending = self.unseen.lock().ok().and_then(|mut p| p.take());
