@@ -67,7 +67,6 @@ fn chunk(text: &[u8]) -> RunOutput {
 
 use maknae_io::Zeroizing;
 
-/// The next frame the runner reads on its order connection, or `None` at its close.
 /// Polls `fut` once: `None` when it is waiting on something not yet sent.
 async fn once<F: Future>(fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
     let mut fut = fut;
@@ -78,6 +77,7 @@ async fn once<F: Future>(fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
     .await
 }
 
+/// The next frame the runner reads on its order connection, or `None` at its close.
 async fn next_up(far: &mut UnixStream) -> Option<RunUp> {
     tokio::time::timeout(Duration::from_secs(2), read_framed::<RunUp, _>(far))
         .await

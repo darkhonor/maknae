@@ -95,6 +95,7 @@ pub enum Settled {
     KernelClosed,
     TimedOut,
     NoRelay,
+    Unexpected(&'static str),
 }
 
 #[derive(Default)]
@@ -232,21 +233,26 @@ impl Runner {
         self.shared.held.lock().unwrap().keys().copied().collect()
     }
 
-    /// Waits until `holds` reads `true` of what the runner has seen.
     /// Waits until the runner's wait for `Delivered` on `invocation`'s connection has ended, so
-    /// every frame the kernel sent on it has been read.
+    /// every frame the kernel sent on it has been read; a stray frame fails the test.
     pub async fn settled(&self, invocation: InvocationId) -> Settled {
         self.until(|s| s.settled.iter().any(|(i, _)| *i == invocation))
             .await;
-        self.seen(|s| {
+        let settled = self.seen(|s| {
             s.settled
                 .iter()
                 .find(|(i, _)| *i == invocation)
                 .map(|(_, how)| *how)
                 .unwrap()
-        })
+        });
+        assert!(
+            !matches!(settled, Settled::Unexpected(_)),
+            "the kernel sent a stray frame: {settled:?}"
+        );
+        settled
     }
 
+    /// Waits until `holds` reads `true` of what the runner has seen.
     pub async fn until(&self, holds: impl Fn(&Seen) -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !self.seen(&holds) {
@@ -380,7 +386,9 @@ async fn delivered(
             match up.recv().await {
                 Some(RunUp::Delivered) => return Settled::Delivered,
                 Some(RunUp::Stop) => shared.seen.lock().unwrap().ups.push(Up::Stop(invocation)),
-                Some(_) | None => return Settled::KernelClosed,
+                Some(RunUp::Order(_)) => return Settled::Unexpected("Order"),
+                Some(RunUp::Reattach { .. }) => return Settled::Unexpected("Reattach"),
+                None => return Settled::KernelClosed,
             }
         }
     };
