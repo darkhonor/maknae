@@ -538,6 +538,7 @@ if rootful; then
     if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
         if systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket; then
             : >/var/lib/maknae-tool-run/sockets-enabled
+            restorecon /var/lib/maknae-tool-run/sockets-enabled 2>/dev/null || :
         else
             echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
         fi

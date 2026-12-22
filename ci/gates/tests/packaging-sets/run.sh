@@ -294,6 +294,8 @@ before_rootful "$post" "$relabel" && ok "the RPM relabels the runner and its tre
   || bad "the RPM's %post enables the runner sockets before restorecon relabels the runner"
 W="$relabel" awk '$0 == "mkdir -p /var/lib/maknae-tool-run" && !m { m = NR } index($0, ENVIRON["W"]) == 1 && !r { r = NR } END { exit !(m && r && m < r) }' "$post" \
   && ok "the RPM makes the runner's state tree before restorecon labels it" || bad "the RPM's %post does not make /var/lib/maknae-tool-run before the relabel"
+awk 'p && $0 ~ /^ *restorecon \/var\/lib\/maknae-tool-run\/sockets-enabled / { ok = 1 } { p = ($0 ~ /^ *: >\/var\/lib\/maknae-tool-run\/sockets-enabled$/) } END { exit !ok }' "$post" \
+  && ok "the RPM labels the sockets-enabled record it writes after the relabel" || bad "the RPM's %post leaves sockets-enabled with its parent's type"
 grep -q 'mkdir -p /var/lib/maknae-tool-run &&' "$post" && bad "the RPM still makes the state tree after the sockets start" \
   || ok "the RPM makes no runner tree after the sockets start"
 el9='%if 0%{?rhel} == 9'

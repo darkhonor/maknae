@@ -579,15 +579,15 @@ for pair in people:agents agents:people; do
     own="maknae_tool_run_${pair%%:*}_${k}_t" other="maknae_tool_run_${pair#*:}_${k}_t"
     for p in search read write add_name remove_name; do has "$R" "$own" dir "$p"; done
     for p in rename reparent rmdir create setattr mounton relabelfrom relabelto; do never "$R" "$own" dir "$p"; done
-    for p in search read write add_name remove_name rename reparent rmdir create setattr mounton relabelfrom relabelto; do never "$R" "$other" dir "$p"; done
+    for p in search read write add_name remove_name rename reparent rmdir create setattr mounton relabelfrom relabelto open getattr ioctl lock watch watch_reads watch_with_perm watch_mount watch_sb; do never "$R" "$other" dir "$p"; done
   done
 done
 for pair in people:agents agents:people; do
   R="maknae_tool_run_${pair%%:*}_t" own="maknae_tool_run_${pair%%:*}_held_t" other="maknae_tool_run_${pair#*:}_held_t"
   for p in search add_name remove_name write; do has "$R" "$own" dir "$p"; done
   for p in create read write unlink rename; do has "$R" "$own" file "$p"; done
-  for p in search read write add_name remove_name rmdir reparent create rename setattr getattr lock ioctl link open relabelfrom relabelto mounton; do never "$R" "$other" dir "$p"; done
-  for p in read write append create unlink rename link setattr getattr lock ioctl open relabelfrom relabelto mounton execute; do never "$R" "$other" file "$p"; done
+  for p in search read write add_name remove_name rmdir reparent create rename setattr getattr lock ioctl link open relabelfrom relabelto mounton watch watch_reads watch_with_perm watch_mount watch_sb; do never "$R" "$other" dir "$p"; done
+  for p in read write append create unlink rename link setattr getattr lock ioctl open relabelfrom relabelto mounton execute watch watch_reads watch_with_perm watch_mount watch_sb; do never "$R" "$other" file "$p"; done
 done
 for R in $runners; do
   for H in maknae_launch_t maknae_launch_user_t; do
@@ -821,6 +821,8 @@ violation people-create-in-agents-run 'allow maknae_tool_run_people_t maknae_too
 violation runner-top-remove-name 'allow maknae_tool_run_agents_t maknae_tool_run_state_top_t:dir remove_name;' maknae_tool_run_domain dir
 violation runner-top-reparent 'allow maknae_tool_run_people_t maknae_tool_run_run_top_t:dir reparent;' maknae_tool_run_domain dir
 violation people-agents-held-mounton 'allow maknae_tool_run_people_t maknae_tool_run_agents_held_t:dir mounton;' maknae_tool_run_people_t dir
+violation people-watch-agents-state 'allow maknae_tool_run_people_t maknae_tool_run_agents_state_t:dir watch;' maknae_tool_run_people_t dir
+violation agents-watch-people-held 'allow maknae_tool_run_agents_t maknae_tool_run_people_held_t:file watch_reads;' maknae_tool_run_agents_t file
 violation tool-runner-cred 'allow maknae_tool_t maknae_tool_run_people_cred_t:file read;' maknae_tool_t file
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
