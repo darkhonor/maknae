@@ -9,9 +9,9 @@ subtitle = [
   "The person is out of scope: what their own processes can do at their uid is their own right (ADR-0036 amendment 2026-12-11, ruling 14); the model acting for them is in scope.",
   "A Dn here is that diagram's D entry. A deputy acts on the PDP's frames: the Egress Daemon is a PEP only under #772/#168 if ruled; maknaed enforces model turns.",
 ]
-scope = "Out of scope: root on the host. The component sockets are Linux only (crates/maknae-kernel/src/run.rs); macOS, a production target, has no component channel yet (#478)."
+scope = "Out of scope: root on the host. The component socket and launch order endpoints are Linux only; macOS (#478) has only the Egress Daemon's control socket."
 svg_title = "Maknae control-plane access matrix, today and as proposed under #772"
-svg_desc = "Lampson access-control matrix of which subject can read or write each control-plane channel (the component sockets, the confine status file, the agent control socket, the proposed component order endpoints, liveness and the audit trail), today and as proposed under #772, with the control for each cell and the three trust gaps and the hardening item marked."
+svg_desc = "Lampson access-control matrix of which subject can read or write each control-plane channel (the people's component socket, the confine status file, the agent control socket, the proposed component order endpoints, liveness and the audit trail), today and as proposed under #772, with the control for each cell and the trust gaps and the hardening item marked."
 
 [[subject]]
 id = "kernel"
@@ -66,10 +66,6 @@ id = "comp"
 label = "component.sock (people)"
 
 [[object]]
-id = "acomp"
-label = "component.sock (agents)"
-
-[[object]]
 id = "status"
 label = "confine status (file, then fd)"
 
@@ -83,7 +79,7 @@ label = "control.sock (agents)"
 
 [[object]]
 id = "orders"
-label = "component orders (#772 endpoints)"
+label = "member order endpoints (#874)"
 
 [[object]]
 id = "beat"
@@ -102,11 +98,6 @@ meaning = "reads and writes, today and under #772"
 id = "w"
 glyph = "w"
 meaning = "writes, today and under #772"
-
-[[right]]
-id = "gap_w"
-glyph = "w×"
-meaning = "«#772» an untrusted subject the model can drive can write today; #772 closes it, by the means it settles (D4 is the mTLS candidate)"
 
 [[right]]
 id = "gap_i"
@@ -134,6 +125,11 @@ glyph = "⇅"
 meaning = "none today; under #772 reads its own projection and writes its acknowledgements"
 
 [[right]]
+id = "order"
+glyph = "o"
+meaning = "built (#874): an order endpoint on the control plane's Cnsa2 mutual TLS, the member a server that admits only the kernel; #772 phase 2 adds desired state and acknowledgements"
+
+[[right]]
 id = "new_w"
 glyph = "↑"
 meaning = "none today; under #772 sends liveness (its poll), a metric"
@@ -149,15 +145,8 @@ meaning = "none, today and under #772"
 subject = "kernel"
 object = "comp"
 right = "rw"
-control = "binds it _maknae:maknae 0660; reads ComponentReport, writes Received { through }. TODAY a report matching no held launch is recorded bound: false «#772 gap 3». PROPOSED: refuses it, binding each report to its launch (per-launch nonce or the signed obligation)"
+control = "binds it _maknae:maknae 0660, for a person's rootless helper alone; reads ComponentReport, writes Received { through }. TODAY a report matching no held launch is recorded bound: false «#772 gap 3». PROPOSED: refuses it, binding each report to its launch (per-launch nonce or the signed obligation)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · crates/maknae-kernel/src/run.rs · crates/maknae-proto/src/component.rs"
-
-[[cell]]
-subject = "kernel"
-object = "acomp"
-right = "rw"
-control = "binds it _maknae:maknae-agents 0660 (host mode only); same admission, binding and «#772 gap 3» as the people's socket"
-evidence = "crates/maknae-kernel/src/run.rs · crates/maknae-kernel/src/component_socket.rs"
 
 [[cell]]
 subject = "kernel"
@@ -183,9 +172,9 @@ evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/cont
 [[cell]]
 subject = "kernel"
 object = "orders"
-right = "new_rw"
-control = "PROPOSED: writes each component's desired state (Stop by resource, and the helper's pull identity, in band today), reads received and applied; admission by SELinux type and peer credential, candidate: mTLS (CA source configurable). No kernel sender exists today"
-evidence = "#772 · crates/maknae-kernel/src/component_socket.rs"
+right = "order"
+control = "TODAY (#874): the client of each member's order endpoint, the root runners, an agent's rootless helper and the Egress Daemon's control endpoint; writes the order, Stop and Delivered, reads the outcome; admits a member's server end only by the role it dialed, its uid and its root-owned path. PROPOSED (#875): each component's desired state, received and applied"
+evidence = "crates/maknae-kernel/src/launch_order.rs · crates/maknae-kernel/src/egress_socket.rs · crates/maknae-vault/src/admit.rs"
 
 [[cell]]
 subject = "kernel"
@@ -209,13 +198,6 @@ object = "comp"
 right = "rw"
 control = "writes reports, reads Received: group maknae, SO_PEERCRED uid ≠ 0, and where SELinux is on SO_PEERSEC maknae_launch_user_t. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te · crates/maknae-launch-gate/src/report.rs"
-
-[[cell]]
-subject = "helper_p"
-object = "acomp"
-right = "none"
-control = "a person is not in maknae-agents (DAC 0660); it reports only on its own audience's socket"
-evidence = "packaging/common/maknae.sysusers · bins/maknae-launch/src/boot.rs"
 
 [[cell]]
 subject = "helper_p"
@@ -265,15 +247,8 @@ evidence = "packaging/common/maknae.te"
 subject = "helper_a"
 object = "comp"
 right = "none"
-control = "an agent account is not in group maknae (DAC 0660)"
+control = "an agent account is not in group maknae (DAC 0660), and an agent's helper returns a launch's outcome on the kernel's order connection; the agents' component socket is removed (#874)"
 evidence = "packaging/common/maknae.sysusers · bins/maknae-launch/src/boot.rs"
-
-[[cell]]
-subject = "helper_a"
-object = "acomp"
-right = "rw"
-control = "group maknae-agents, uid = the agent's, SO_PEERSEC maknae_launch_t where SELinux is on. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
-evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te"
 
 [[cell]]
 subject = "helper_a"
@@ -299,9 +274,9 @@ evidence = "crates/maknae-kernel/src/handler.rs · #772"
 [[cell]]
 subject = "helper_a"
 object = "orders"
-right = "recv_rw"
-control = "TODAY as the person's helper: Gate::order is built, with no production sender. PROPOSED: its own endpoint, its own projection (#772, need to know); candidate: mTLS (CA source configurable)"
-evidence = "crates/maknae-launch-gate/src/gate.rs · #772 · #481"
+right = "order"
+control = "TODAY (#874), rootless mode: as the root runner's, at the agent's uid, for its own uid's launches only. PROPOSED (#875): its own projection (#772, need to know)"
+evidence = "bins/maknae-launch/src/ordered.rs · crates/maknae-launch-gate/src/lib.rs · crates/maknae-vault/src/admit.rs"
 
 [[cell]]
 subject = "helper_a"
@@ -322,16 +297,9 @@ evidence = "packaging/common/maknae.te"
 [[cell]]
 subject = "runner"
 object = "comp"
-right = "rw"
-control = "uid 0 and SO_PEERSEC maknae_tool_run_t where SELinux is on (people's runner); without SELinux any uid-0 process is admitted, root being out of scope"
-evidence = "crates/maknae-kernel/src/component_socket.rs · bins/maknae-tool-run/src/lib.rs"
-
-[[cell]]
-subject = "runner"
-object = "acomp"
-right = "rw"
-control = "the agents' runner instance (maknae-tool-run --audience agents), same admission"
-evidence = "bins/maknae-tool-run/src/lib.rs · packaging/launch/maknae-tool-run-agent.service"
+right = "none"
+control = "reports on no component socket: a launch's outcome returns on the kernel's order connection (#874)"
+evidence = "crates/maknae-launch-gate/src/ordered.rs · crates/maknae-kernel/src/component_socket.rs"
 
 [[cell]]
 subject = "runner"
@@ -357,9 +325,9 @@ evidence = "crates/maknae-kernel/src/handler.rs"
 [[cell]]
 subject = "runner"
 object = "orders"
-right = "new_rw"
-control = "PROPOSED: its own endpoint, stops for the launches it runs; candidate: mTLS (CA source configurable)"
-evidence = "#772"
+right = "order"
+control = "TODAY (#874): its order socket admits only the kernel's leaf at maknaed's uid and, wherever SELinux is present, in maknaed_t; it takes orders and Stop and returns each launch's outcome. PROPOSED (#875): its desired state"
+evidence = "crates/maknae-launch-gate/src/ordered.rs · crates/maknae-vault/src/admit.rs · packaging/launch/maknae-tool-run.socket"
 
 [[cell]]
 subject = "runner"
@@ -382,13 +350,6 @@ subject = "confine"
 object = "comp"
 right = "none"
 control = "no socket is mounted into the container; neverallow maknae_tool_t write on maknae_component_sock_t and connectto maknaed_t"
-evidence = "packaging/launch/maknae_launch.te"
-
-[[cell]]
-subject = "confine"
-object = "acomp"
-right = "none"
-control = "as the people's socket"
 evidence = "packaging/launch/maknae_launch.te"
 
 [[cell]]
@@ -444,13 +405,6 @@ evidence = "packaging/launch/maknae_launch.te"
 
 [[cell]]
 subject = "tool"
-object = "acomp"
-right = "none"
-control = "as confine"
-evidence = "packaging/launch/maknae_launch.te"
-
-[[cell]]
-subject = "tool"
 object = "status"
 right = "none"
 control = "Landlock (ABI 3 or later) never grants the status path and the fd is close-on-exec; below ABI 3 the file is not placed. SELinux still grants maknae_tool_t append, so Landlock is the control. PROPOSED: the parent closes the fd before exec"
@@ -502,13 +456,6 @@ evidence = "packaging/common/maknae.sysusers"
 
 [[cell]]
 subject = "agentd"
-object = "acomp"
-right = "gap_w"
-control = "«#772 gap 1» TODAY: in maknae-agents at the helper's own uid, so where SELinux is off it is admitted as that helper and can report first (on Debian 13 AppArmor does not bound the connect, #861), suppressing the helper's report of a cause on its own launch (never the runner's). With SELinux: SO_PEERSEC refuses maknae_agentd_t and no rule grants it the socket type. PROPOSED: none; candidate: mTLS (CA source configurable), only as strong as the leaf key's custody at that uid"
-evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/common/maknae.te · #772"
-
-[[cell]]
-subject = "agentd"
 object = "status"
 right = "none"
 control = "TODAY it cannot write the file. RPM: it lives under /run/maknae-launch/<uid>/launches/, which the unit's ProtectSystem=strict makes read-only; only ReadWritePaths=<home> is writable. Debian: it lives under /run/user/<uid>/maknae-launch/launches/, and a /run/user/<uid> tmpfs mounted after agentd starts is writable in its namespace (measured on Debian 13), but its AppArmor profile grants no write under /run/user. With SELinux also neverallow maknae_agentd_t maknae_launch_status_t. Rootful: under /run/maknae-tool-run/, read-only under ProtectSystem=strict too. «#772 hardening» No process the model drives can write the file today; the fd would make that structural. PROPOSED: an fd nothing at the uid holds"
@@ -532,7 +479,7 @@ evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/cont
 subject = "agentd"
 object = "orders"
 right = "none"
-control = "no component's orders travel through the agent (#772); the TCB endpoints admit no agent identity"
+control = "no component's orders travel through the agent (#772); every order endpoint admits only the kernel's leaf, uid and domain, so agentd's leaf is refused before its first frame (#874)"
 evidence = "#772"
 
 [[cell]]
@@ -555,15 +502,8 @@ evidence = "packaging/common/maknae.te"
 subject = "model"
 object = "comp"
 right = "gap_i"
-control = "«#772 gap 2» TODAY: reaches no socket, but a Podman error that quotes the rendered command can carry a slot value the model chose into Runtime { stderr } (scrubbed, 512 bytes). PROPOSED: none if D3 rules closed enums"
+control = "«#772 gap 2» TODAY, on a person's rootless launch: reaches no socket, but a Podman error that quotes the rendered command can carry a slot value the model chose into Runtime { stderr } (scrubbed, 512 bytes). PROPOSED: none if D3 rules closed enums"
 evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/podman/target.rs · #772"
-
-[[cell]]
-subject = "model"
-object = "acomp"
-right = "gap_i"
-control = "«#772 gap 2» as the people's socket, for agents' launches"
-evidence = "crates/maknae-proto/src/component.rs · #772"
 
 [[cell]]
 subject = "model"
@@ -618,13 +558,6 @@ evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/common/mak
 
 [[cell]]
 subject = "cli"
-object = "acomp"
-right = "none"
-control = "a person is not in maknae-agents (DAC 0660)"
-evidence = "packaging/common/maknae.sysusers"
-
-[[cell]]
-subject = "cli"
 object = "status"
 right = "own"
 control = "the person's own right: 0600 at their uid in their own runtime directory, so a process of theirs can write it before the tool starts. The model acting for them cannot: the front end never opens it, and the kernel's fs verbs are denied /run/maknae-launch/**, /run/user/*/** and /run/maknae-tool-run/** for every role by sensitive.yaml. PROPOSED: the fd"
@@ -676,13 +609,6 @@ evidence = "packaging/common/maknae.sysusers"
 
 [[cell]]
 subject = "egress"
-object = "acomp"
-right = "none"
-control = "as the people's socket"
-evidence = "packaging/common/maknae.sysusers"
-
-[[cell]]
-subject = "egress"
 object = "status"
 right = "none"
 control = "no type grant on maknae_launch_status_t"
@@ -705,9 +631,9 @@ evidence = "packaging/common/maknae.sysusers"
 [[cell]]
 subject = "egress"
 object = "orders"
-right = "new_rw"
-control = "PROPOSED: its own endpoint; a Stop cuts model turns and outbound access and revokes the task's credentials; candidate: mTLS (CA source configurable)"
-evidence = "#772 · #168"
+right = "order"
+control = "TODAY (#874): its control endpoint admits only the kernel and takes a credential revoke. PROPOSED: a Stop cuts model turns and outbound access and revokes the task's credentials"
+evidence = "bins/maknae-egress/src/control.rs · crates/maknae-proto/src/egress_order.rs"
 
 [[cell]]
 subject = "egress"
@@ -730,13 +656,6 @@ subject = "proxy"
 object = "comp"
 right = "none"
 control = "_maknae-proxy is in neither group"
-evidence = "packaging/common/maknae.sysusers"
-
-[[cell]]
-subject = "proxy"
-object = "acomp"
-right = "none"
-control = "as the people's socket"
 evidence = "packaging/common/maknae.sysusers"
 
 [[cell]]
@@ -787,15 +706,8 @@ evidence = "packaging/common/maknae.te"
 subject = "image"
 object = "comp"
 right = "gap_i"
-control = "«#772 gap 2» TODAY: Podman's stderr tail rides Runtime { stderr } (ReportText, scrubbed, 512 bytes), and a pull or start error can quote what the registry or image returned. It informs the audit and decides nothing. PROPOSED: no data-plane text on the control plane; content rules, not mTLS, close it"
+control = "«#772 gap 2» TODAY, on a person's rootless launch: Podman's stderr tail rides Runtime { stderr } (ReportText, scrubbed, 512 bytes), and a pull or start error can quote what the registry or image returned. It informs the audit and decides nothing. PROPOSED: no data-plane text on the control plane; content rules, not mTLS, close it"
 evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/podman/target.rs · #772"
-
-[[cell]]
-subject = "image"
-object = "acomp"
-right = "gap_i"
-control = "«#772 gap 2» as the people's socket, for agents' launches"
-evidence = "crates/maknae-proto/src/component.rs · #772"
 
 [[cell]]
 subject = "image"
