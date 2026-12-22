@@ -81,10 +81,9 @@ pub fn admit(
     match class {
         Admission::EnrolledAgent => match peer {
             ChannelPeer::Agent { agent, .. } if view.agent_uid(agent) == Some(uid) => Ok(()),
-            ChannelPeer::Agent { .. }
-            | ChannelPeer::Helper { .. }
-            | ChannelPeer::Certless
-            | ChannelPeer::Certified(_) => Err(DenyCause::NotEnrolled),
+            ChannelPeer::Agent { .. } | ChannelPeer::Certless | ChannelPeer::Certified(_) => {
+                Err(DenyCause::NotEnrolled)
+            }
         },
         Admission::MaknaeGroupMember if view.is_enrolled(uid) => Err(DenyCause::AgentAccount),
         Admission::MaknaeGroupMember => Ok(()),
@@ -1129,11 +1128,7 @@ mod tests {
         for peer in [
             ChannelPeer::Certless,
             ChannelPeer::Certified("spiffe://d/plane/cli".into()),
-            ChannelPeer::Helper {
-                san: "spiffe://d/plane/helper/hobi".into(),
-                agent: agent("hobi"),
-                not_after: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
-            },
+            ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into()),
         ] {
             assert_eq!(
                 admit(
@@ -1538,18 +1533,12 @@ mod tests {
             Err(Ending::Denied(DenyCause::NotEnrolled)),
             "an agent leaf never opens a client channel"
         );
-        let helper = ChannelPeer::Helper {
-            san: "spiffe://d/plane/helper/hobi".into(),
-            agent: agent("hobi"),
-            not_after: SystemTime::now() + Duration::from_secs(600),
-        };
-        for admission in [Admission::MaknaeGroupMember, Admission::EnrolledAgent] {
-            assert_eq!(
-                SessionChannel::of(admission, &helper),
-                Err(Ending::Denied(DenyCause::NotEnrolled)),
-                "a helper leaf opens no channel"
-            );
-        }
+        let helper = ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into());
+        assert_eq!(
+            SessionChannel::of(Admission::EnrolledAgent, &helper),
+            Err(Ending::Denied(DenyCause::NotEnrolled)),
+            "a helper leaf opens no agent channel"
+        );
     }
 
     #[test]

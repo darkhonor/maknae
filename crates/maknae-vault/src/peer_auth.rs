@@ -11,7 +11,6 @@ pub(crate) const PLANE_URI_SAN_PREFIX: &str = "plane URI-SAN";
 pub enum SanRule {
     Exact(String),
     Agent { trust_domain: String },
-    Helper { trust_domain: String },
 }
 
 impl SanRule {
@@ -66,11 +65,6 @@ pub enum ChannelPeer {
         agent: AgentId,
         not_after: SystemTime,
     },
-    Helper {
-        san: String,
-        agent: AgentId,
-        not_after: SystemTime,
-    },
 }
 
 /// What a plane leaf's SAN says its holder is.
@@ -89,7 +83,6 @@ impl Role {
         match peer {
             ChannelPeer::Certless => None,
             ChannelPeer::Agent { agent, .. } => Some(Role::Agent(agent.clone())),
-            ChannelPeer::Helper { agent, .. } => Some(Role::Helper(agent.clone())),
             ChannelPeer::Certified(san) => Role::from_san(san),
         }
     }
@@ -142,14 +135,6 @@ pub(crate) fn decide(
                 VerifiedSan::Agent { san, agent } => {
                     let not_after = leaf_not_after(leaf.as_ref()).map_err(PeerAuthRefusal::San)?;
                     Ok(ChannelPeer::Agent {
-                        san,
-                        agent,
-                        not_after,
-                    })
-                }
-                VerifiedSan::Helper { san, agent } => {
-                    let not_after = leaf_not_after(leaf.as_ref()).map_err(PeerAuthRefusal::San)?;
-                    Ok(ChannelPeer::Helper {
                         san,
                         agent,
                         not_after,
@@ -304,14 +289,6 @@ mod tests {
         );
     }
 
-    fn helper_rule() -> PeerAuth {
-        PeerAuth::PlaneLeaf {
-            accept: SanRule::Helper {
-                trust_domain: "d".to_string(),
-            },
-        }
-    }
-
     fn agent_rule() -> PeerAuth {
         PeerAuth::PlaneLeaf {
             accept: SanRule::Agent {
@@ -321,43 +298,9 @@ mod tests {
     }
 
     #[test]
-    fn a_helper_san_parses_to_its_agent() {
-        let san = "spiffe://d/plane/helper/hobi";
-        let der = leaf(vec![uri(san)]);
-        let want = crate::leaf_not_after(&der).unwrap();
-        assert_eq!(
-            decide(&helper_rule(), Some(std::slice::from_ref(&der))),
-            Ok(ChannelPeer::Helper {
-                san: san.to_string(),
-                agent: AgentId::parse("hobi").unwrap(),
-                not_after: want,
-            })
-        );
-        for bad in [
-            "spiffe://d/plane/helper/",
-            "spiffe://d/plane/helper/Hobi",
-            "spiffe://d/plane/helper/hobi/x",
-            "spiffe://other/plane/helper/hobi",
-            "spiffe://d/plane/cli",
-        ] {
-            assert!(
-                matches!(
-                    decide(&helper_rule(), Some(&[leaf(vec![uri(bad)])])),
-                    Err(PeerAuthRefusal::San(VerifyError::WrongSan { .. }))
-                ),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
     fn an_agent_san_is_never_a_helper() {
         let agent = leaf(vec![uri("spiffe://d/plane/agent/hobi")]);
         let helper = leaf(vec![uri("spiffe://d/plane/helper/hobi")]);
-        assert!(matches!(
-            decide(&helper_rule(), Some(std::slice::from_ref(&agent))),
-            Err(PeerAuthRefusal::San(VerifyError::WrongSan { .. }))
-        ));
         assert!(matches!(
             decide(&agent_rule(), Some(&[helper])),
             Err(PeerAuthRefusal::San(VerifyError::WrongSan { .. }))
@@ -430,14 +373,6 @@ mod tests {
                     not_after: at,
                 },
                 Some(Role::Agent(hobi.clone())),
-            ),
-            (
-                ChannelPeer::Helper {
-                    san: "spiffe://d/plane/helper/hobi".into(),
-                    agent: hobi.clone(),
-                    not_after: at,
-                },
-                Some(Role::Helper(hobi.clone())),
             ),
         ] {
             assert_eq!(Role::of(&peer), want, "{peer:?}");

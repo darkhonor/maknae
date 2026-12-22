@@ -140,6 +140,7 @@ pub struct MemberEnd {
 
 impl MemberEnd {
     /// `None` for a role that is not a member: the kernel, the CLI and an agent serve no endpoint.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(role: Role, uid: u32) -> Option<Self> {
         let member = match role {
             Role::Runner(audience) => Member::Runner(audience),

@@ -552,6 +552,7 @@ fn frame_of(
 
 /// The kernel's orders to the Egress Daemon (#874): one per connection, on its control-plane
 /// endpoint, to a server whose leaf names the egress role and whose socket is `_maknae-egress`'s.
+#[cfg(any(test, feature = "test-support"))]
 pub struct EgressControl {
     end: maknae_vault::MemberEnd,
     path: PathBuf,
@@ -560,9 +561,11 @@ pub struct EgressControl {
 }
 
 /// One order's bound: its forge call, and the margin either side of it.
+#[cfg(any(test, feature = "test-support"))]
 pub const EGRESS_ORDER_WITHIN: Duration =
     Duration::from_millis(maknae_config::FORGE_CALL_TIMEOUT_MS + maknae_config::DEADLINE_MARGIN_MS);
 
+#[cfg(any(test, feature = "test-support"))]
 impl EgressControl {
     /// `egress_uid` is `_maknae-egress`'s, resolved by the caller.
     pub fn new(
@@ -607,6 +610,7 @@ impl EgressControl {
 }
 
 /// Sends one order and reads its one reply. A failure once the write began is after the send.
+#[cfg(any(test, feature = "test-support"))]
 async fn order<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut stream: S,
     order: maknae_proto::EgressOrder,

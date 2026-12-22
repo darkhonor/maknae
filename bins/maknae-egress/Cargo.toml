@@ -39,7 +39,7 @@ nix = { version = "0.32", default-features = false, features = ["user", "poll"] 
 
 [dev-dependencies]
 nix = { version = "0.32", default-features = false, features = ["user", "poll", "signal"] }
-maknae-kernel = { path = "../../crates/maknae-kernel" }
+maknae-kernel = { path = "../../crates/maknae-kernel", features = ["test-support"] }
 maknae-deputy = { path = "../../crates/maknae-deputy", features = ["test-support"] }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }

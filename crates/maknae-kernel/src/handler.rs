@@ -415,9 +415,7 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
 
 pub fn peer_san(peer: &ChannelPeer) -> Option<&str> {
     match peer {
-        ChannelPeer::Certified(san)
-        | ChannelPeer::Agent { san, .. }
-        | ChannelPeer::Helper { san, .. } => Some(san),
+        ChannelPeer::Certified(san) | ChannelPeer::Agent { san, .. } => Some(san),
         ChannelPeer::Certless => None,
     }
 }
