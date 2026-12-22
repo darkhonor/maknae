@@ -272,26 +272,44 @@ pub struct PlaneClient {
 /// The count is never lowered by a later login.
 #[derive(Clone, Default)]
 struct Superseded {
-    tokens: Arc<std::sync::Mutex<Vec<MaknaeSecret>>>,
+    tokens: Arc<std::sync::Mutex<Vec<Held>>>,
     ambiguous: Arc<AtomicU64>,
 }
 
+/// A superseded token and its tracked expiry; `None` when it has none or a renewal was
+/// awaiting its answer, so it is never presumed dead.
+struct Held {
+    token: MaknaeSecret,
+    until: Option<std::time::Instant>,
+}
+
+impl Held {
+    fn lapsed(&self) -> bool {
+        self.until.is_some_and(|u| std::time::Instant::now() >= u)
+    }
+}
+
 impl Superseded {
-    fn tokens(&self) -> std::sync::MutexGuard<'_, Vec<MaknaeSecret>> {
+    fn tokens(&self) -> std::sync::MutexGuard<'_, Vec<Held>> {
         self.tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Revokes each held token by its own value. A 403 means Vault no longer honours it,
-    /// because every plane policy grants revoke-self (pinned in the vault-pki tftests), as
-    /// `revoke_minted_token` holds too. Returns the last failure, journalled, token kept.
+    /// Revokes each held token by its own value; only Vault's confirmation or the token's
+    /// own tracked expiry releases it. Any refusal, a 403 included (a bound CIDR or a policy
+    /// change answers 403 to a live token), keeps it. Returns the last failure, journalled.
     async fn revoke(&self, addr: &str, vault_ca: &Path) -> Result<(), String> {
-        let held: Vec<MaknaeSecret> = self
-            .tokens()
-            .iter()
-            .filter_map(|t| MaknaeSecret::new(zeroize::Zeroizing::new(t.expose().to_owned())).ok())
-            .collect();
+        let held: Vec<MaknaeSecret> = {
+            let mut tokens = self.tokens();
+            tokens.retain(|h| !h.lapsed());
+            tokens
+                .iter()
+                .filter_map(|h| {
+                    MaknaeSecret::new(zeroize::Zeroizing::new(h.token.expose().to_owned())).ok()
+                })
+                .collect()
+        };
         if held.is_empty() {
             return Ok(());
         }
@@ -307,8 +325,8 @@ impl Superseded {
         };
         for token in held {
             match api.revoke_self(&token).await {
-                Ok(()) | Err(VaultError::VaultStatus { status: 403, .. }) => {
-                    self.tokens().retain(|t| t.expose() != token.expose());
+                Ok(()) => {
+                    self.tokens().retain(|h| h.token.expose() != token.expose());
                 }
                 Err(e) => {
                     eprintln!("maknae-vault: a superseded plane token was not revoked: {e}; it is retried");
@@ -320,7 +338,7 @@ impl Superseded {
     }
 
     fn unrevoked(&self) -> Option<RevokeFailure> {
-        if !self.tokens().is_empty() {
+        if self.tokens().iter().any(|h| !h.lapsed()) {
             return Some(RevokeFailure::Refused(
                 "a superseded token is still unrevoked".into(),
             ));
@@ -350,7 +368,10 @@ async fn log_in_recorded(
         Ok(token) => {
             if slot.live() {
                 match MaknaeSecret::new(zeroize::Zeroizing::new(c.settings.token.clone())) {
-                    Ok(old) => superseded.tokens().push(old),
+                    Ok(old) => superseded.tokens().push(Held {
+                        token: old,
+                        until: slot.until(),
+                    }),
                     Err(_) => {
                         superseded.ambiguous.fetch_add(1, Ordering::SeqCst);
                     }
@@ -426,6 +447,15 @@ impl TokenSlot {
         if let Some(held) = self.get().as_mut() {
             held.renewing = false;
         }
+    }
+
+    /// The expiry a superseded copy may be presumed dead at; `None` while a renewal awaits
+    /// its answer or the token has no TTL.
+    fn until(&self) -> Option<std::time::Instant> {
+        self.get()
+            .as_ref()
+            .filter(|held| !held.renewing)
+            .and_then(|held| held.until)
     }
 
     fn live(&self) -> bool {
@@ -1322,10 +1352,7 @@ impl PlaneClient {
         if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
             return None;
         }
-        let revoked = match vaultrs::token::revoke_self(client).await {
-            Err(vaultrs::error::ClientError::APIError { code: 403, .. }) => Ok(()),
-            other => other,
-        };
+        let revoked = vaultrs::token::revoke_self(client).await;
         if revoked.is_ok() {
             self.token.revoked();
         }
@@ -2949,15 +2976,42 @@ mod tests {
     }
 
     #[test]
-    fn a_403_to_either_revoke_means_vault_no_longer_honours_the_token() {
+    fn a_403_to_either_revoke_leaves_a_live_token_held_and_reported() {
         let (_vault, _fx, client) = stub_rotating("874-revoke-403", 0, &[403, 403], 0);
         let ctx = client.supervisor_ctx();
         let rt = current_thread(false);
         rt.block_on(ctx.log_in_again()).unwrap();
         rt.block_on(ctx.log_in_again()).unwrap();
-        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
-        assert!(!client.token.live());
+        assert!(matches!(
+            rt.block_on(client.shutdown()),
+            Err(RevokeFailure::Refused(_))
+        ));
+        assert!(client.token.live());
+        assert_eq!(client.superseded.tokens().len(), 1);
+        assert!(client.superseded.unrevoked().is_some());
+    }
+
+    #[test]
+    fn a_token_awaiting_its_renewal_is_never_presumed_dead() {
+        let slot = TokenSlot::default();
+        slot.leased(3600);
+        assert!(slot.until().is_some());
+        slot.renewing();
+        assert!(slot.until().is_none());
+    }
+
+    #[test]
+    fn a_superseded_token_past_its_tracked_expiry_is_released_unasked() {
+        let (vault, _fx, client) = stub_rotating("874-superseded-lapsed", 0, &[204], 0);
+        let ctx = client.supervisor_ctx();
+        let rt = current_thread(false);
+        rt.block_on(ctx.log_in_again()).unwrap();
+        rt.block_on(ctx.log_in_again()).unwrap();
+        client.superseded.tokens()[0].until = Some(std::time::Instant::now());
+        assert!(client.superseded.unrevoked().is_none());
+        assert!(rt.block_on(ctx.revoke_superseded()));
         assert!(client.superseded.tokens().is_empty());
+        assert!(revoked_tokens(&vault).is_empty());
     }
 
     #[test]
