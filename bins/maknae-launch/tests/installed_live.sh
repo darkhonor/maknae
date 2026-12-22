@@ -412,6 +412,25 @@ exec "$r_libexec/real-\$n" "\$@"
 WATCH
 }
 
+# The records of the audit trail that are the caller's: a proxy decision by the uid it was made
+# for, any other record by its subject.
+r_audit_mine() {
+  cat <<'PY'
+import json, sys
+for line in sys.stdin:
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    if str(r.get("action", "")).startswith("proxy.connection."):
+        mine = (r.get("connection") or {}).get("uid") == int(sys.argv[2])
+    else:
+        mine = r.get("subject", {}).get("user") == sys.argv[1]
+    if mine:
+        sys.stdout.write(line)
+PY
+}
+
 r_observe() {
   cat <<OBS
 #!/bin/bash
@@ -424,6 +443,7 @@ foreign=$r_foreign
 person=$r_person
 agent=$r_agent
 audit=$r_audit
+audit_mine=$r_libexec/audit-mine
 OBS
   cat <<'OBS'
 fail() { echo "observe: $*" >&2; exit 2; }
@@ -556,14 +576,7 @@ for path in sys.argv[1:]:
   audit-lines) [ "$#" = 1 ] || fail "audit-lines takes no arguments"; wc -l <"$audit" ;;
   audit)
     num "$2"
-    tail -n "+$(($2 + 1))" "$audit" | /usr/bin/python3 -I -c '
-import json, sys
-for line in sys.stdin:
-    try:
-        if json.loads(line).get("subject", {}).get("user") == sys.argv[1]:
-            sys.stdout.write(line)
-    except ValueError:
-        pass' "$my_name" ;;
+    tail -n "+$(($2 + 1))" "$audit" | /usr/bin/python3 -I "$audit_mine" "$my_name" "$me" ;;
   bounds)
     unit="$(aud "$2")"; caller_uid "$3"
     cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3"
@@ -599,7 +612,7 @@ for line in sys.stdin:
     ucg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")"
     for f in pids.max memory.max memory.swap.max; do echo "$f $(cat "$ucg/$f")"; done
     echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$ucg/memory.events")" ;;
-  foreign) [ "$(ls -A "$foreign")" = foreign ] && cat "$foreign/foreign" || ls -lA "$foreign" ;;
+  foreign) [ "$(as_other ls -A "$foreign")" = foreign ] && as_other cat "$foreign/foreign" || as_other ls -lA "$foreign" ;;
   *) fail "unknown: ${1:-}" ;;
 esac
 OBS
@@ -636,7 +649,7 @@ r_grant_agent() {
 
 # Each caller may observe its own audience, uid, runner, trail and group only.
 r_observe_refusals() {
-  local pu au self own other_aud other_uid other_name other_group refused
+  local pu au self own other_aud other_uid other_name other_group refused kept
   pu="$(id -u "$r_person")"; au="$(id -u "$r_agent")"
   for self in "$r_person" "$r_agent"; do
     if [ "$self" = "$r_person" ]; then
@@ -645,8 +658,15 @@ r_observe_refusals() {
       other_aud=people other_uid="$pu" other_name="$r_person" other_group=maknae; own=agents
     fi
     as_user "$self" sudo -n "$r_libexec/observe" launches "$own" "$(id -u "$self")" >/dev/null || die "observe refused $self its own launches"
+    kept="$(printf '%s\n' \
+      "{\"action\":\"tool.invoke\",\"subject\":{\"user\":\"$self\"},\"n\":1}" \
+      "{\"action\":\"proxy.connection.admitted\",\"subject\":{\"user\":\"maknae-proxy\"},\"connection\":{\"uid\":$(id -u "$self")},\"n\":2}" \
+      "{\"action\":\"tool.invoke\",\"subject\":{\"user\":\"$other_name\"},\"n\":3}" \
+      "{\"action\":\"proxy.connection.admitted\",\"subject\":{\"user\":\"$self\"},\"connection\":{\"uid\":$other_uid},\"n\":4}" \
+      | /usr/bin/python3 -I "$r_libexec/audit-mine" "$self" "$(id -u "$self")" | sed 's/.*"n":\([0-9]\).*/\1/' | tr -d '\n')"
+    [ "$kept" = 12 ] || die "the audit filter kept records ${kept:-none} for $self, not 1 and 2"
     for refused in "group add $r_person $r_other" "group add $r_agent maknae" "relays 0" "pull-port 0" \
-        "witness 192.0.2.1" "ls /etc" "other-read /run/maknae-tool-run/../../etc/shadow" "audit x" "non-kernel root" \
+        "witness 192.0.2.1" "ls /etc" "ls /run/maknae-tool-run/$own/$(id -u "$self")/../../../../etc" "audit x" "non-kernel root" \
         "group add $other_name $other_group" "restart $other_aud" "unit $other_aud" "non-kernel $other_aud" \
         "journal $(case "$other_aud" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; esac) 0" \
         "launches $other_aud $other_uid" "relays $other_uid" "holds $other_aud $other_uid sentinel-845-x" \
@@ -708,6 +728,7 @@ r_up() {
   install -d -m 0755 "$r_libexec"
   install -m 0755 "$bin" "$r_libexec/installed_live"
   r_observe >"$r_libexec/observe"; chmod 0755 "$r_libexec/observe"
+  r_audit_mine >"$r_libexec/audit-mine"; chmod 0644 "$r_libexec/audit-mine"
   install -m 0755 /usr/bin/podman "$r_libexec/real-podman"
   install -m 0755 "$(readlink -f /usr/bin/cosign)" "$r_libexec/real-cosign"
   r_exec_watch >"$r_libexec/exec-watch"; chmod 0755 "$r_libexec/exec-watch"

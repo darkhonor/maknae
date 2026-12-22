@@ -499,6 +499,14 @@ async fn agent_plane() -> AgentFront {
     AgentPlane::new(plane, task_trust, personas, Box::new(|_| {}))
 }
 
+fn base_binding() -> BindingRequest {
+    BindingRequest::Git(GitRef {
+        server: FORGE.into(),
+        base: BASE.into(),
+        change: None,
+    })
+}
+
 enum Front {
     People(Box<PersonPlane>),
     Agents(Box<AgentFront>),
@@ -617,7 +625,7 @@ impl RLaunch {
         RLaunch::script(PROXIED, script)
     }
 
-    /// A shape call in a conversation bound to `BASE` on `FORGE`.
+    /// A shape call in a conversation bound to `BASE` on `FORGE`; an agent's binding is its task's.
     fn shape(entry: &'static str, shape: &str, slots: &[(&str, &str)]) -> RLaunch {
         let ws = fresh_workspace();
         checkout(&ws);
@@ -681,13 +689,9 @@ impl RLaunch {
             return held;
         }
         let mut front = Front::new().await;
-        let bindings = match self.bound {
-            true => vec![BindingRequest::Git(GitRef {
-                server: FORGE.into(),
-                base: BASE.into(),
-                change: None,
-            })],
-            false => Vec::new(),
+        let bindings = match (self.bound, &front) {
+            (true, Front::People(_)) => vec![base_binding()],
+            (true, Front::Agents(_)) | (false, _) => Vec::new(),
         };
         let scope = OpenScope {
             sensitive: Vec::new(),
@@ -1100,15 +1104,17 @@ async fn a_proxied_tool_and_its_pull_reach_maknae_proxy_as_the_caller() {
         "a forwarder or relay outlived its tool: {left}"
     );
     let host = registry.rsplit_once(':').unwrap().0;
-    let decided: Vec<_> = trail(&mark, "net.connect")
+    let admitted: Vec<_> = trail(&mark, "proxy.connection.admitted")
         .into_iter()
-        .filter(|r| r.to_string().contains(host))
+        .filter(|r| r["connection"]["host"] == host && r["connection"]["uid"] == c.uid)
         .collect();
-    assert!(
-        decided.len() >= 2 && decided.iter().all(|r| by(r, &c.account)),
-        "the proxy's decisions for the tool and its pull are not {}'s: {decided:?}",
-        c.account
-    );
+    for origin in ["pull", "tool"] {
+        assert!(
+            admitted.iter().any(|r| r["connection"]["origin"] == origin),
+            "the proxy admitted no {origin} connection for uid {}: {admitted:?}",
+            c.uid
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1863,7 +1869,7 @@ async fn serve_submit_the_agents_task() {
         .submit(
             &AgentId::parse(&agent).unwrap(),
             SecretText::new("installed-live-845: hold for the rootful suite"),
-            Vec::new(),
+            vec![base_binding()],
             ForgeTokens::new(Vec::new()).unwrap(),
         )
         .await
