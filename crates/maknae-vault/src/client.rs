@@ -133,8 +133,8 @@ pub const PLANE_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 pub const PLANE_SHUTDOWN_BOUND: std::time::Duration = PLANE_HTTP_TIMEOUT.saturating_mul(2);
 
 enum PlaneAuth {
-    AppRole(AppRoleAuth),
-    AgentAppRole(AppRoleAuth),
+    AppRole(Arc<AppRoleAuth>),
+    AgentAppRole(Arc<AppRoleAuth>),
     UserToken(MaknaeSecret),
 }
 
@@ -652,11 +652,11 @@ impl PlaneClient {
             // RoleID is non-secret (an identifier), still read from disk here.
             let prefix = plane.config_prefix().ok_or_else(cli_has_no_approle)?;
             let role_id = read_trimmed(&dir.join(format!("{prefix}-approle-id")))?;
-            Ok(PlaneAuth::AppRole(AppRoleAuth {
+            Ok(PlaneAuth::AppRole(Arc::new(AppRoleAuth {
                 role_id,
                 secret_id,
                 approle_mount: cfg.approle_mount.clone(),
-            }))
+            })))
         })
     }
 
@@ -696,11 +696,11 @@ impl PlaneClient {
             });
         }
         let _ca = load_ca_pin(&login.config_dir)?;
-        let auth = PlaneAuth::AgentAppRole(AppRoleAuth {
+        let auth = PlaneAuth::AgentAppRole(Arc::new(AppRoleAuth {
             role_id: login.role_id.clone(),
             secret_id,
             approle_mount: login.approle_mount.clone(),
-        });
+        }));
         Self::assemble(
             Signing {
                 subject,
@@ -760,11 +760,11 @@ impl PlaneClient {
                         &credentials.join(runner_secret_id_credential(audience)),
                         "runner SecretID",
                     )?;
-                    Ok(PlaneAuth::AppRole(AppRoleAuth {
+                    Ok(PlaneAuth::AppRole(Arc::new(AppRoleAuth {
                         role_id,
                         secret_id,
                         approle_mount: cfg.runner_approle_path.clone(),
-                    }))
+                    })))
                 })?;
                 client.secret_source_kind = CredentialSourceKind::CredentialsDirectory;
                 Ok(client)
@@ -834,11 +834,11 @@ impl PlaneClient {
             },
             &login.addr,
             &login.ca_dir,
-            PlaneAuth::AppRole(AppRoleAuth {
+            PlaneAuth::AppRole(Arc::new(AppRoleAuth {
                 role_id: login.role_id.clone(),
                 secret_id,
                 approle_mount: login.approle_mount.clone(),
-            }),
+            })),
             CredentialSourceKind::from(&src),
         )
     }
@@ -1097,8 +1097,8 @@ impl PlaneClient {
         (ttl > 0).then(|| issued.saturating_add(ttl))
     }
 
-    #[cfg(test)]
-    pub(crate) fn install_identity_for_test(&self, identity: PlaneIdentity) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_identity_for_test(&self, identity: PlaneIdentity) {
         *self.identity.write().expect("identity lock poisoned") = Some(identity);
     }
 
@@ -1133,6 +1133,10 @@ impl PlaneClient {
             pki_int_mount: self.pki_int_mount.clone(),
             plane_key: self.plane_key,
             token: self.token.clone(),
+            login: match &self.auth {
+                PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => Some(Arc::clone(auth)),
+                PlaneAuth::UserToken(_) => None,
+            },
         }
     }
 
@@ -1187,15 +1191,23 @@ impl PlaneClient {
         &self,
         client: &VaultClient,
     ) -> Option<Result<(), vaultrs::error::ClientError>> {
-        if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
-            return None;
-        }
-        let revoked = vaultrs::token::revoke_self(client).await;
-        if revoked.is_ok() {
-            self.token.revoked();
-        }
-        Some(revoked)
+        revoke_minted_token(self.auth.token_source(), &self.token, client).await
     }
+}
+
+async fn revoke_minted_token(
+    source: PlaneTokenSource,
+    token: &TokenSlot,
+    client: &VaultClient,
+) -> Option<Result<(), vaultrs::error::ClientError>> {
+    if !source.revoked_by_the_client() || !token.live() {
+        return None;
+    }
+    let revoked = vaultrs::token::revoke_self(client).await;
+    if revoked.is_ok() {
+        token.revoked();
+    }
+    Some(revoked)
 }
 
 /// Why shutdown could not revoke the minted token, which may stay valid until its TTL.
@@ -1238,6 +1250,7 @@ pub(crate) struct SupervisorCtx {
     pki_int_mount: String,
     plane_key: PlaneKey,
     token: TokenSlot,
+    login: Option<Arc<AppRoleAuth>>,
 }
 
 impl SupervisorCtx {
@@ -1272,6 +1285,24 @@ impl SupervisorCtx {
             .store(auth.lease_duration, Ordering::Relaxed);
         self.token.renewed(auth.lease_duration);
         Ok(auth.lease_duration)
+    }
+
+    /// A fresh AppRole login with the standing SecretID, for a token at its max TTL or
+    /// past renewing. The old token is revoked only once the new one is in hand.
+    pub(crate) async fn log_in_again(&self) -> Result<u64, VaultError> {
+        let Some(auth) = &self.login else {
+            return Err(VaultError::Auth(
+                "no AppRole login to log in again with".into(),
+            ));
+        };
+        let mut c = self.client.lock().await;
+        let token = auth.authenticate(&c).await?;
+        let _ = revoke_minted_token(PlaneTokenSource::AppRoleLogin, &self.token, &c).await;
+        c.set_token(token.client_token.expose());
+        self.token.leased(token.lease_duration);
+        self.lease_secs
+            .store(token.lease_duration, Ordering::Relaxed);
+        Ok(token.lease_duration)
     }
 
     /// Fail-closed retirement: clear the resolver slot (if bound) THEN the identity,
@@ -2547,6 +2578,36 @@ mod tests {
     }
 
     #[test]
+    fn logging_in_again_takes_a_fresh_token_and_only_then_revokes_the_old_one() {
+        let (vault, _fx, client) = stub_member_renewing("874-relogin", 200, 777, &[204], (500, 0));
+        let ctx = client.supervisor_ctx();
+        let rt = current_thread(false);
+        assert_eq!(rt.block_on(ctx.log_in_again()).unwrap(), 777);
+        assert!(client.token.live());
+        assert_eq!(client.lease_secs.load(Ordering::Relaxed), 777);
+        assert_eq!(rt.block_on(ctx.log_in_again()).unwrap(), 777);
+        let paths: Vec<_> = vault
+            .seen()
+            .into_iter()
+            .map(|(_, path)| path.rsplit('/').next().unwrap().to_string())
+            .collect();
+        assert_eq!(paths, ["login", "login", "revoke-self"]);
+    }
+
+    #[test]
+    fn a_refused_login_keeps_the_token_it_would_have_replaced() {
+        let (vault, _fx, client) = stub_member("874-relogin-refused", 400, &[]);
+        client.token.leased(3600);
+        let rt = current_thread(false);
+        assert!(matches!(
+            rt.block_on(client.supervisor_ctx().log_in_again()),
+            Err(VaultError::Auth(_))
+        ));
+        assert!(client.token.live());
+        assert_eq!(revokes_sent(&vault), 0);
+    }
+
+    #[test]
     fn a_login_that_failed_leaves_no_token_to_revoke() {
         let (vault, _fx, client) = stub_member("874-login-failed", 400, &[]);
         let rt = current_thread(false);
@@ -2712,7 +2773,7 @@ mod tests {
         let call = "vaultrs::token::revoke_self(";
         assert_eq!(production.matches(call).count(), 1);
         let gate = production
-            .find("fn revoke_minted_token")
+            .find("async fn revoke_minted_token(\n    source")
             .expect("the gated revoke exists");
         let at = production.find(call).unwrap();
         assert!(at > gate && production[gate..at].contains(".revoked_by_the_client()"));

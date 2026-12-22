@@ -14,9 +14,9 @@
 //! that operation's own deadline (via `retry_deadline`) to a sooner wake, and
 //! `next_wake` mins over both. So a persistently-failing rotation can NEVER block a due
 //! token renewal from being attempted — the self-inflicted outage ADR-0018's periodic-
-//! token design exists to avoid. Fail-closed (`expire_now`) still fires when a deadline
-//! genuinely cannot be met (token unrenewable before expiry, or leaf un-rotatable
-//! before expiry).
+//! token design exists to avoid. A token Vault will no longer renew (its max TTL, a
+//! refusal, a lapse) is replaced by a fresh AppRole login; fail-closed (`expire_now`)
+//! fires only when the leaf cannot be rotated before it expires.
 use crate::client::{PlaneClient, SupervisorCtx};
 use crate::error::VaultError;
 use crate::plane::PlaneTokenSource;
@@ -49,9 +49,10 @@ impl PlaneClient {
     ///   attempt `renew_self` ONCE. On success the lease + next deadline recompute from
     ///   the fresh lease; on a transient failure `retry_action` → `retry_deadline`
     ///   re-arms the renewal deadline to a sooner wake (identity left intact — a Vault
-    ///   blip is absorbed); `FailClosed` (the token's remaining validity is exhausted)
-    ///   expires. Renewal is attempted WHENEVER its deadline is due, regardless of
-    ///   rotation state.
+    ///   blip is absorbed). A renewal capped below the previous lease, a zero lease, or
+    ///   an exhausted budget logs in again with the standing SecretID; a failed login
+    ///   retries on the capped backoff. Renewal is attempted WHENEVER its deadline is
+    ///   due, regardless of rotation state.
     /// - **Leaf rotation.** Independently tracks leaf age off the ACTUAL issued
     ///   validity window (`SupervisorCtx::leaf_age_and_ttl_secs`); once
     ///   `leaf_rotate_deadline` is due, attempt `rotate_leaf()` ONCE on the still-valid
@@ -60,7 +61,7 @@ impl PlaneClient {
     ///   returns to the loop (so a due renewal is still attempted); sustained failure
     ///   past the leaf's own remaining validity fails closed.
     ///
-    /// The handle resolves to `RenewalExpired` when either loop gives up; at that
+    /// The handle resolves to `RenewalExpired` when the leaf cannot be kept; at that
     /// point the shared identity is CLEARED (`SupervisorCtx::expire_now`) so
     /// `current_identity()` returns `None` (fail closed) whether or not the caller
     /// observes the handle.
@@ -92,6 +93,8 @@ trait SupervisorDriver {
     async fn renew_token_once(&self) -> Result<u64, VaultError>;
     /// Re-mint the leaf on the current token.
     async fn rotate_leaf(&self) -> Result<(), VaultError>;
+    /// A fresh AppRole login; returns its lease.
+    async fn log_in_again(&self) -> Result<u64, VaultError>;
     /// Fail-closed retirement (clears the shared identity).
     fn expire_now(&self) -> VaultError;
 }
@@ -108,6 +111,9 @@ impl SupervisorDriver for SupervisorCtx {
     }
     async fn rotate_leaf(&self) -> Result<(), VaultError> {
         SupervisorCtx::rotate_leaf(self).await
+    }
+    async fn log_in_again(&self) -> Result<u64, VaultError> {
+        SupervisorCtx::log_in_again(self).await
     }
     fn expire_now(&self) -> VaultError {
         SupervisorCtx::expire_now(self)
@@ -204,33 +210,49 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
         }
 
         // --- Token renewal: at most ONE attempt when ITS deadline is due. ----------
-        // Attempted whenever `token_deadline` is due, INDEPENDENT of the rotation
-        // outcome above — a failing rotation can never starve renewal (the ADR-0018
-        // self-inflicted-outage this fix removes).
+        // A renewal Vault caps below the lease before it means the token nears its max
+        // TTL; that, a zero lease, a lapsed token or an exhausted renewal budget each
+        // log in again instead. A failed login retries on the capped backoff, never
+        // expiring the identity: only the leaf's own lapse does that.
         if now() >= token_deadline {
-            match ctx.renew_token_once().await {
-                // A "successful" renewal with a ZERO lease means Vault has nothing left
-                // to give (token at max_ttl / no remaining lease) — treat it exactly
-                // like the fail-closed cases below, NOT like a real renewal: retaining
-                // the identity and scheduling a retry would keep the daemon serving on
-                // an effectively-expired token (mirrors the initial-zero-lease check at
-                // the top of this function).
-                Ok(0) => return ctx.expire_now(),
-                Ok(new_lease) => {
-                    lease = new_lease;
-                    token_attempt = 0;
-                    let n = now();
-                    token_deadline = n.saturating_add(token_renew_after(lease));
-                    token_expires_at = n.saturating_add(lease);
+            let mut log_in = now() >= token_expires_at;
+            if !log_in {
+                match ctx.renew_token_once().await {
+                    Ok(fresh) if fresh > 0 && fresh >= lease => {
+                        lease = fresh;
+                        token_attempt = 0;
+                        let n = now();
+                        token_deadline = n.saturating_add(token_renew_after(lease));
+                        token_expires_at = n.saturating_add(lease);
+                    }
+                    Ok(capped) => {
+                        token_expires_at = now().saturating_add(capped);
+                        log_in = true;
+                    }
+                    Err(_) => {
+                        token_attempt += 1;
+                        let remaining = token_expires_at.saturating_sub(now());
+                        match retry_deadline(now(), &retry_action(remaining, 0, token_attempt)) {
+                            Some(d) => token_deadline = d,
+                            None => log_in = true,
+                        }
+                    }
                 }
-                Err(_) => {
-                    token_attempt += 1;
-                    // Budget = the token's remaining validity before its hard expiry.
-                    let remaining = token_expires_at.saturating_sub(now());
-                    match retry_deadline(now(), &retry_action(remaining, 0, token_attempt)) {
-                        Some(d) => token_deadline = d,
-                        // Token unrenewable before expiry → fail closed.
-                        None => return ctx.expire_now(),
+            }
+            if log_in {
+                match ctx.log_in_again().await {
+                    Ok(fresh) if fresh > 0 => {
+                        lease = fresh;
+                        token_attempt = 0;
+                        let n = now();
+                        token_deadline = n.saturating_add(token_renew_after(lease));
+                        token_expires_at = n.saturating_add(lease);
+                    }
+                    _ => {
+                        token_attempt = token_attempt.saturating_add(1);
+                        token_deadline =
+                            retry_deadline(now(), &retry_action(u64::MAX, 0, token_attempt))
+                                .unwrap_or(u64::MAX);
                     }
                 }
             }
@@ -242,47 +264,32 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    /// Shared, `Arc`-backed observable state for [`FakeDriver`] — cloned out before the
-    /// driver is moved into `supervisor_loop`, so a test can inspect call counts and the
-    /// `expired` flag after the loop returns. No Vault, no locks.
-    ///
-    /// - `renew_ok_budget`: `renew_token_once` returns `Ok(lease)` for the first N calls,
-    ///   then `Err` forever (drives the token toward its own FailClosed).
-    /// - `renew_zero_lease`: when `true`, a within-budget `renew_token_once` success
-    ///   returns `Ok(0)` instead of `Ok(current lease)` — simulates Vault answering
-    ///   `renew-self` successfully but with `lease_duration == 0` (codex round-6 P1).
-    /// - `rotate_fail_first`: `rotate_leaf` fails for the first N calls, then succeeds; a
-    ///   successful rotation resets `leaf_age` to 0 (a FRESH leaf, so the natural rotation
-    ///   deadline moves far out — matching a real re-mint and avoiding a busy-loop).
-    /// - `leaf_age`/`leaf_ttl`: fixed inputs whose `rotate_now`/`retry_action` outcome does
-    ///   not depend on wall-clock elapsed time.
+    /// The fake Vault behind [`FakeDriver`]: leaf age and token age run on the paused
+    /// tokio clock, a renewal is capped at the token's `token_max`, and a login issues a
+    /// fresh token with the full `lease`.
     #[derive(Clone)]
     struct Shared {
         lease: Arc<AtomicU64>,
         leaf_age: Arc<AtomicU64>,
+        leaf_issued: Arc<Mutex<Instant>>,
         leaf_ttl: Arc<AtomicU64>,
+        token_max: Arc<AtomicU64>,
+        token_born: Arc<Mutex<Instant>>,
         renew_calls: Arc<AtomicU32>,
         rotate_calls: Arc<AtomicU32>,
+        login_calls: Arc<AtomicU32>,
         renew_ok_budget: Arc<AtomicU32>,
         renew_zero_lease: Arc<AtomicBool>,
         rotate_fail_first: Arc<AtomicU32>,
+        login_fail_first: Arc<AtomicU32>,
+        used_past_max: Arc<AtomicBool>,
         expired: Arc<AtomicBool>,
-        /// Loop-iteration probe counter (see `leaf_age_and_ttl_secs`) — the
-        /// busy-spin circuit breaker for mutation testing.
         probes: Arc<AtomicU32>,
     }
 
-    /// Any loop that probes the driver this many times is stuck: legitimate runs in
-    /// these tests complete within a few dozen iterations. A supervisor.rs mutant can
-    /// turn the loop into a `sleep(0)` busy-spin that never advances VIRTUAL time
-    /// (e.g. `leaf_rotate_deadline -> 0` with rotation never due), which neither a
-    /// virtual-time `timeout` nor `start_paused` auto-advance can interrupt — but the
-    /// loop still probes the driver every iteration, so this breaker panics the test
-    /// in wall-clock milliseconds: the mutant is CAUGHT (test failure) instead of
-    /// wedging the whole test binary into a 20s cargo-mutants TIMEOUT that masks the
-    /// kill (the CI failure mode this exists to prevent).
+    /// A driver probed this often is busy-spinning without advancing virtual time.
     const STUCK_LOOP_PROBE_LIMIT: u32 = 100_000;
 
     impl Shared {
@@ -290,15 +297,29 @@ mod tests {
             Self {
                 lease: Arc::new(AtomicU64::new(lease)),
                 leaf_age: Arc::new(AtomicU64::new(leaf_age)),
+                leaf_issued: Arc::new(Mutex::new(Instant::now())),
                 leaf_ttl: Arc::new(AtomicU64::new(leaf_ttl)),
+                token_max: Arc::new(AtomicU64::new(u64::MAX)),
+                token_born: Arc::new(Mutex::new(Instant::now())),
                 renew_calls: Arc::new(AtomicU32::new(0)),
                 rotate_calls: Arc::new(AtomicU32::new(0)),
+                login_calls: Arc::new(AtomicU32::new(0)),
                 renew_ok_budget: Arc::new(AtomicU32::new(u32::MAX)),
                 renew_zero_lease: Arc::new(AtomicBool::new(false)),
                 rotate_fail_first: Arc::new(AtomicU32::new(0)),
+                login_fail_first: Arc::new(AtomicU32::new(0)),
+                used_past_max: Arc::new(AtomicBool::new(false)),
                 expired: Arc::new(AtomicBool::new(false)),
                 probes: Arc::new(AtomicU32::new(0)),
             }
+        }
+
+        fn token_age(&self) -> u64 {
+            self.token_born.lock().unwrap().elapsed().as_secs()
+        }
+
+        fn count(counter: &AtomicU32) -> u32 {
+            counter.load(Ordering::Relaxed)
         }
     }
 
@@ -309,40 +330,52 @@ mod tests {
             self.0.lease.load(Ordering::Relaxed)
         }
         fn leaf_age_and_ttl_secs(&self) -> (u64, u64) {
-            // Called at least once per loop iteration — the busy-spin circuit breaker.
             let probes = self.0.probes.fetch_add(1, Ordering::Relaxed) + 1;
             assert!(
                 probes <= STUCK_LOOP_PROBE_LIMIT,
-                "supervisor_loop appears stuck (>{STUCK_LOOP_PROBE_LIMIT} driver probes) — \
-                 a non-terminating mutant?"
+                "supervisor_loop appears stuck (>{STUCK_LOOP_PROBE_LIMIT} driver probes)"
             );
+            let aged = self.0.leaf_issued.lock().unwrap().elapsed().as_secs();
             (
-                self.0.leaf_age.load(Ordering::Relaxed),
+                self.0.leaf_age.load(Ordering::Relaxed).saturating_add(aged),
                 self.0.leaf_ttl.load(Ordering::Relaxed),
             )
         }
         async fn renew_token_once(&self) -> Result<u64, VaultError> {
             let n = self.0.renew_calls.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= self.0.renew_ok_budget.load(Ordering::Relaxed) {
-                if self.0.renew_zero_lease.load(Ordering::Relaxed) {
-                    Ok(0)
-                } else {
-                    Ok(self.0.lease.load(Ordering::Relaxed))
-                }
-            } else {
-                Err(VaultError::Renew("fake renew failure".into()))
+            let max = self.0.token_max.load(Ordering::Relaxed);
+            let age = self.0.token_age();
+            if age >= max {
+                self.0.used_past_max.store(true, Ordering::Relaxed);
             }
+            if n > self.0.renew_ok_budget.load(Ordering::Relaxed) {
+                return Err(VaultError::Renew("fake renew failure".into()));
+            }
+            if self.0.renew_zero_lease.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            Ok(self
+                .0
+                .lease
+                .load(Ordering::Relaxed)
+                .min(max.saturating_sub(age)))
         }
         async fn rotate_leaf(&self) -> Result<(), VaultError> {
             let n = self.0.rotate_calls.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= self.0.rotate_fail_first.load(Ordering::Relaxed) {
-                Err(VaultError::Sign("fake rotate_leaf failure".into()))
-            } else {
-                // A fresh leaf: age resets, so the natural rotation deadline moves far
-                // out (no busy-loop of instantly-due rotations).
-                self.0.leaf_age.store(0, Ordering::Relaxed);
-                Ok(())
+                return Err(VaultError::Sign("fake rotate_leaf failure".into()));
             }
+            self.0.leaf_age.store(0, Ordering::Relaxed);
+            *self.0.leaf_issued.lock().unwrap() = Instant::now();
+            Ok(())
+        }
+        async fn log_in_again(&self) -> Result<u64, VaultError> {
+            let n = self.0.login_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= self.0.login_fail_first.load(Ordering::Relaxed) {
+                return Err(VaultError::Auth("fake login failure".into()));
+            }
+            *self.0.token_born.lock().unwrap() = Instant::now();
+            Ok(self.0.lease.load(Ordering::Relaxed))
         }
         fn expire_now(&self) -> VaultError {
             self.0.expired.store(true, Ordering::Relaxed);
@@ -350,74 +383,47 @@ mod tests {
         }
     }
 
-    /// Drive `supervisor_loop` to completion under paused time, bounded by a VIRTUAL
-    /// deadline far above any legitimate schedule in these tests (all complete within
-    /// a few hundred virtual seconds; the largest deadline any test arms is ~666k).
-    /// A mutant that turns the loop into an endless SLEEPER hits this bound in
-    /// wall-clock milliseconds (paused time auto-advances through sleeps) and fails
-    /// the test — a CAUGHT mutant, not a 20s cargo-mutants TIMEOUT that masks the
-    /// kill. Endless busy-spins (which never advance virtual time) are caught by
-    /// `STUCK_LOOP_PROBE_LIMIT` instead; together the two breakers make every
-    /// non-terminating supervisor.rs mutant fail fast.
     async fn run_loop_bounded(driver: FakeDriver) -> VaultError {
         tokio::time::timeout(Duration::from_secs(10_000_000), supervisor_loop(driver))
             .await
             .expect("supervisor_loop must terminate (endless-sleep mutant?)")
     }
 
+    /// `None` when the loop is still serving after `secs` of virtual time.
+    async fn run_for(driver: FakeDriver, secs: u64) -> Option<VaultError> {
+        tokio::time::timeout(Duration::from_secs(secs), supervisor_loop(driver))
+            .await
+            .ok()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn spawn_before_mint_fails_closed() {
-        // Lease 0 (spawned before mint()) → expire immediately, no renew/rotate attempts.
         let shared = Shared::new(0, 48 * 3600, 72 * 3600);
         let probe = shared.clone();
         let err = run_loop_bounded(FakeDriver(shared)).await;
         assert!(matches!(err, VaultError::RenewalExpired));
         assert!(probe.expired.load(Ordering::Relaxed));
-        assert_eq!(probe.renew_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(probe.rotate_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(Shared::count(&probe.renew_calls), 0);
+        assert_eq!(Shared::count(&probe.rotate_calls), 0);
     }
 
-    /// THE codex round-4 P1 property: a persistently-failing leaf rotation must NOT
-    /// starve a due token renewal. The rotator fails EVERY call; renewal succeeds once
-    /// then fails (so the loop still terminates via the token's own FailClosed). We
-    /// assert renewal was attempted MULTIPLE times on its own deadline while rotation
-    /// kept failing — proving the two schedules are independent (no self-inflicted
-    /// outage). `start_paused` auto-advances virtual time so this runs instantly.
     #[tokio::test(start_paused = true)]
     async fn failing_rotation_does_not_starve_token_renewal() {
-        // lease 100 → renew at ~66s, hard expiry ~100s. Leaf at 2/3 of a 72h TTL: ample
-        // remaining validity, so rotation NEVER self-FailCloses — it just keeps failing
-        // and backing off, which must not block the token's renewal deadline.
         let shared = Shared::new(100, 48 * 3600, 72 * 3600);
-        shared.rotate_fail_first.store(u32::MAX, Ordering::Relaxed); // rotation always fails
-        shared.renew_ok_budget.store(1, Ordering::Relaxed); // 1 renew Ok, then fail → token FailClosed
+        shared.rotate_fail_first.store(u32::MAX, Ordering::Relaxed);
+        shared.renew_ok_budget.store(1, Ordering::Relaxed);
+        shared.login_fail_first.store(u32::MAX, Ordering::Relaxed);
         let probe = shared.clone();
 
         let err = run_loop_bounded(FakeDriver(shared)).await;
         assert!(matches!(err, VaultError::RenewalExpired));
-        // The loop ended via the TOKEN's fail-closed (its budget), not the leaf's.
         assert!(probe.expired.load(Ordering::Relaxed));
-        // Renewal was attempted on its own deadline (>= 2: the first Ok + at least one
-        // retry) DESPITE rotation failing every single wake — the anti-starvation proof.
-        assert!(
-            probe.renew_calls.load(Ordering::Relaxed) >= 2,
-            "token renewal must be attempted on its own deadline even while rotation fails (got {})",
-            probe.renew_calls.load(Ordering::Relaxed)
-        );
-        // And rotation really was failing repeatedly in the same window.
-        assert!(
-            probe.rotate_calls.load(Ordering::Relaxed) >= 2,
-            "the rotation was expected to fail repeatedly (got {})",
-            probe.rotate_calls.load(Ordering::Relaxed)
-        );
+        assert!(Shared::count(&probe.renew_calls) >= 2);
+        assert!(Shared::count(&probe.rotate_calls) >= 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn sustained_rotation_failure_fails_closed_independently() {
-        // Leaf with only 5s remaining validity (age 95 / ttl 100) → rotate_now fires and
-        // the retry budget is exhausted within a couple of attempts → leaf fail-closed,
-        // WITHOUT the token ever coming due (huge lease). Proves leaf rotation fails
-        // closed on its own schedule.
         let shared = Shared::new(1_000_000, 95, 100);
         shared.rotate_fail_first.store(u32::MAX, Ordering::Relaxed);
         let probe = shared.clone();
@@ -425,65 +431,90 @@ mod tests {
         let err = run_loop_bounded(FakeDriver(shared)).await;
         assert!(matches!(err, VaultError::RenewalExpired));
         assert!(probe.expired.load(Ordering::Relaxed));
-        assert!(probe.rotate_calls.load(Ordering::Relaxed) >= 1);
-        assert_eq!(
-            probe.renew_calls.load(Ordering::Relaxed),
-            0,
-            "the token was never due — its renewal must not have been attempted"
-        );
+        assert!(Shared::count(&probe.rotate_calls) >= 1);
+        assert_eq!(Shared::count(&probe.renew_calls), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn healthy_rotation_succeeds_then_token_governs() {
-        // Rotation succeeds on the FIRST attempt (fresh leaf → far-future rotation
-        // deadline); the loop then terminates via the token's own fail-closed (renewal
-        // fails on the first attempt, short lease). Exercises the rotate_leaf Ok path and
-        // proves a successful rotation clears its schedule (rotate_leaf called exactly
-        // once, not busy-looped).
+    async fn a_dead_token_retries_its_login_without_expiring_a_valid_leaf() {
         let shared = Shared::new(6, 48 * 3600, 72 * 3600);
-        shared.rotate_fail_first.store(0, Ordering::Relaxed); // succeeds immediately
-        shared.renew_ok_budget.store(0, Ordering::Relaxed); // renewal always fails → token FailClosed
+        shared.renew_ok_budget.store(0, Ordering::Relaxed);
+        shared.login_fail_first.store(u32::MAX, Ordering::Relaxed);
         let probe = shared.clone();
 
-        let err = run_loop_bounded(FakeDriver(shared)).await;
-        assert!(matches!(err, VaultError::RenewalExpired));
-        assert!(probe.expired.load(Ordering::Relaxed));
+        assert!(run_for(FakeDriver(shared), 1000).await.is_none());
+        assert!(!probe.expired.load(Ordering::Relaxed));
         assert_eq!(
-            probe.rotate_calls.load(Ordering::Relaxed),
+            Shared::count(&probe.rotate_calls),
             1,
             "a successful rotation must not be retried or busy-looped"
         );
-        assert!(probe.renew_calls.load(Ordering::Relaxed) >= 1);
+        assert!(Shared::count(&probe.renew_calls) >= 1);
+        assert!(Shared::count(&probe.login_calls) >= 10);
     }
 
-    /// Codex round-6 P1: a `renew_self` that "succeeds" but reports
-    /// `lease_duration == 0` (token at max_ttl / no remaining lease) must fail closed
-    /// exactly like the initial-zero-lease case at loop start — NOT be treated as a
-    /// real renewal that leaves the identity installed and schedules a retry ~1s
-    /// later. Rotation is given an effectively-infinite TTL so it never fires,
-    /// isolating the renewal path.
     #[tokio::test(start_paused = true)]
-    async fn zero_lease_renewal_fails_closed() {
+    async fn a_zero_lease_renewal_logs_in_again() {
         let shared = Shared::new(6, 0, u64::MAX);
         shared.renew_zero_lease.store(true, Ordering::Relaxed);
         let probe = shared.clone();
 
-        let err = run_loop_bounded(FakeDriver(shared)).await;
-        assert!(matches!(err, VaultError::RenewalExpired));
+        assert!(run_for(FakeDriver(shared), 1000).await.is_none());
+        assert!(!probe.expired.load(Ordering::Relaxed));
+        let renews = Shared::count(&probe.renew_calls);
+        assert!(renews >= 10);
+        assert_eq!(Shared::count(&probe.login_calls), renews);
+        assert_eq!(Shared::count(&probe.rotate_calls), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_driven_past_its_max_is_replaced_and_the_client_keeps_serving() {
+        let shared = Shared::new(100, 0, u64::MAX);
+        shared.token_max.store(300, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 10_000).await.is_none());
+        assert!(!probe.expired.load(Ordering::Relaxed));
+        let (logins, renews) = (
+            Shared::count(&probe.login_calls),
+            Shared::count(&probe.renew_calls),
+        );
+        assert!(logins >= 30);
         assert!(
-            probe.expired.load(Ordering::Relaxed),
-            "a zero-lease renewal must clear the identity (fail closed)"
+            renews <= 5 * logins,
+            "a renewal Vault capped below the lease must log in again, not keep renewing \
+             the tail ({renews} renewals, {logins} logins)"
         );
-        assert_eq!(
-            probe.renew_calls.load(Ordering::Relaxed),
-            1,
-            "the loop must expire on the FIRST zero-lease renewal, not retain the \
-             identity and schedule another attempt"
+        assert!(
+            !probe.used_past_max.load(Ordering::Relaxed),
+            "a token was renewed after its max TTL"
         );
-        assert_eq!(
-            probe.rotate_calls.load(Ordering::Relaxed),
-            0,
-            "rotation must never have been due in this scenario"
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_login_is_retried_until_one_succeeds() {
+        let shared = Shared::new(100, 0, u64::MAX);
+        shared.token_max.store(150, Ordering::Relaxed);
+        shared.login_fail_first.store(3, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 2000).await.is_none());
+        assert!(!probe.expired.load(Ordering::Relaxed));
+        assert!(Shared::count(&probe.login_calls) >= 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_refused_past_its_budget_logs_in_again() {
+        let shared = Shared::new(100, 0, u64::MAX);
+        shared.renew_ok_budget.store(0, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 1000).await.is_none());
+        assert!(!probe.expired.load(Ordering::Relaxed));
+        let logins = Shared::count(&probe.login_calls);
+        assert!(
+            (5..=20).contains(&logins),
+            "{logins} logins in 1000s of a 100s lease"
         );
     }
 }
