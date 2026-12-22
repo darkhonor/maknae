@@ -221,6 +221,7 @@ pub(crate) struct Rig {
     pub(crate) root: TestCa,
     pub(crate) int: TestCa,
     pub(crate) kernel_uid: u32,
+    pub(crate) selinux: bool,
     pub(crate) within: Duration,
 }
 
@@ -233,6 +234,7 @@ impl Rig {
             root,
             int,
             kernel_uid: maknae_io::effective_uid(),
+            selinux: false,
             within: Duration::from_millis(500),
         }
     }
@@ -276,7 +278,7 @@ impl Rig {
         let said = Arc::new(Mutex::new(Vec::new()));
         let journal = Arc::clone(&said);
         let control = Arc::new(Control::new(
-            KernelOnly::new(self.kernel_uid, false),
+            KernelOnly::new(self.kernel_uid, self.selinux),
             mint,
             Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
             self.within,

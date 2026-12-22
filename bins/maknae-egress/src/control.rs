@@ -73,7 +73,7 @@ pub(crate) struct Control {
     refused: PerUid,
     busy: PerUid,
     #[cfg(test)]
-    accept_errors: std::sync::Mutex<std::collections::VecDeque<io::Error>>,
+    accept_errors: std::sync::Mutex<std::collections::VecDeque<RawAcceptError>>,
 }
 
 /// Serves orders from `listener` until an accept error ends it.
@@ -132,7 +132,7 @@ async fn next_accept(
 ) -> Result<(RawPlaneConn, PeerCreds), RawAcceptError> {
     #[cfg(test)]
     if let Some(e) = control.accept_errors.lock().unwrap().pop_front() {
-        return Err(RawAcceptError::Accept(e));
+        return Err(e);
     }
     let _ = control;
     listener.accept_raw().await
@@ -526,8 +526,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let ended = |serving_fails: bool, stops: bool| {
+        let ended = |serving_fails: bool, stops: bool, unanswered_login: bool| {
             let (_dir, _creds, client) = offline_client(&rig);
+            if unanswered_login {
+                assert!(rt.block_on(client.mint()).is_err());
+            }
             let said = Arc::new(std::sync::Mutex::new(Vec::new()));
             let journal = Arc::clone(&said);
             let say: Say = Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string()));
@@ -547,8 +550,23 @@ mod tests {
             let said = said.lock().unwrap().clone();
             (code, said)
         };
+        let (code, said) = ended(true, true, true);
+        assert_eq!(code, 0);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ("),
+            "{said:?}"
+        );
+        let (code, said) = ended(true, false, true);
+        assert_eq!(code, 1);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0], "the control endpoint failed: sentinel-874-accept");
+        assert!(
+            said[1].starts_with("its Vault token was not revoked ("),
+            "{said:?}"
+        );
         assert_eq!(
-            ended(true, true),
+            ended(true, true, false),
             (
                 0,
                 vec![
@@ -558,13 +576,13 @@ mod tests {
             )
         );
         assert_eq!(
-            ended(true, false),
+            ended(true, false, false),
             (
                 1,
                 vec!["the control endpoint failed: sentinel-874-accept".to_string()]
             )
         );
-        let (code, said) = ended(false, false);
+        let (code, said) = ended(false, false, false);
         assert_eq!(code, 1);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
@@ -601,8 +619,45 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_leaf_outside_maknaed_t_is_refused_after_its_handshake() {
+        let rig = Rig {
+            selinux: true,
+            ..Rig::new()
+        };
+        let (outcomes, said) = rig.ordered(None, vec![(rig.kernel(), order())]);
+        assert_eq!(outcomes, [None]);
+        let uid = maknae_io::effective_uid();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with(&format!(
+                "1 control connections refused from uid {uid}; the latest: "
+            )),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_sigterm_or_a_sigint_is_a_stop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for signal in [nix::sys::signal::SIGTERM, nix::sys::signal::SIGINT] {
+            rt.block_on(async {
+                let stop = stopped().unwrap();
+                nix::sys::signal::raise(signal).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), stop)
+                    .await
+                    .unwrap_or_else(|_| panic!("{signal} stops the daemon"));
+            });
+        }
+    }
+
+    #[test]
     fn a_fatal_accept_error_ends_the_endpoint() {
         let rig = Rig::new();
+        let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let journal = Arc::clone(&said);
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let bound = std::os::unix::net::UnixListener::bind(dir.path().join("c.sock")).unwrap();
         let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap();
@@ -622,18 +677,23 @@ mod tests {
             let control = Arc::new(Control::new(
                 KernelOnly::new(rig.kernel_uid, false),
                 None,
-                Arc::new(|_: &str| {}),
+                Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
                 rig.within,
             ));
             control.accept_errors.lock().unwrap().extend([
-                io::Error::from(io::ErrorKind::Interrupted),
-                io::Error::from(io::ErrorKind::ConnectionAborted),
-                io::Error::from(io::ErrorKind::PermissionDenied),
+                RawAcceptError::Accept(io::Error::from(io::ErrorKind::Interrupted)),
+                RawAcceptError::PeerCreds("sentinel-874-creds".into()),
+                RawAcceptError::Accept(io::Error::from(io::ErrorKind::ConnectionAborted)),
+                RawAcceptError::Accept(io::Error::from(io::ErrorKind::PermissionDenied)),
             ]);
             tokio::time::timeout(Duration::from_secs(10), serve(listener, control)).await
         });
         let e = ended.expect("a fatal accept error ends the endpoint");
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(
+            *said.lock().unwrap(),
+            ["1 control connections refused from uid unknown; the latest: peer credentials: sentinel-874-creds"]
+        );
     }
 
     struct Gone(maknae_config::MintingConfig);
