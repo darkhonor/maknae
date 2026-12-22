@@ -6009,7 +6009,7 @@ mod tests {
         let _running = g.b.start(&r).await.unwrap();
         assert_eq!(g.contexts(), ["tcp"], "a pull listener whatever the route");
         assert_eq!(
-            crate::podman::layout::relay_context("system_u:system_r:maknae_tool_run_t:s0\n")
+            crate::podman::layout::relay_context("system_u:system_r:maknae_tool_run_people_t:s0\n")
                 .as_deref(),
             Some("system_u:system_r:maknae_tool_relay_sock_t:s0")
         );

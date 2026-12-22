@@ -863,7 +863,7 @@ mod tests {
             Ok(SocketLabel::Unlabeled)
         );
         let own = at.join("current");
-        std::fs::write(&own, b"system_u:system_r:maknae_tool_run_t:s0\0").unwrap();
+        std::fs::write(&own, b"system_u:system_r:maknae_tool_run_agents_t:s0\0").unwrap();
         assert_eq!(
             socket_label(true, &own),
             Ok(SocketLabel::Context(

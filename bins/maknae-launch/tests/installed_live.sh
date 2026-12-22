@@ -205,7 +205,7 @@ avc_check() {
         echo "probe: $st $tt:$cls $p"
         continue
       fi
-      if [ "$st $cls $p" = "maknae_tool_run_t lnk_file read" ] && { [ "$tt" = user_home_t ] || [ "$tt" = maknae_agent_home_t ]; } \
+      if [ "$cls $p" = "lnk_file read" ] && { [ "$st" = maknae_tool_run_people_t ] || [ "$st" = maknae_tool_run_agents_t ]; } && { [ "$tt" = user_home_t ] || [ "$tt" = maknae_agent_home_t ]; } \
         && [[ "$line" =~ \ name=\"[0-9a-f]{32}\"\  ]]; then
         echo "swap: $st $tt:$cls $p"
         continue

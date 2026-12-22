@@ -650,11 +650,11 @@ mod tests {
     fn a_peer_in_the_wrong_selinux_domain_is_refused() {
         let ctx = |t: &str| Ok(Some(format!("system_u:system_r:{t}:s0")));
         for (uid, t) in [
-            (0, "maknae_tool_run_t"),
+            (0, "maknae_tool_run_people_t"),
             (0, "maknae_launch_user_t"),
             (0, "unconfined_t"),
             (1001, "maknae_launch_t"),
-            (1001, "maknae_tool_run_t"),
+            (1001, "maknae_tool_run_agents_t"),
             (1001, "maknae_tool_t"),
             (1001, "unconfined_t"),
         ] {
