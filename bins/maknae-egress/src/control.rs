@@ -24,44 +24,77 @@ pub(crate) const CONNECTIONS: usize = 8;
 
 pub(crate) type Say = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// The daemon's plane identity: its client, the leaf it serves and the kernel's trust.
+/// The daemon's plane client before its leaf is minted, and the kernel's trust.
 pub(crate) struct Plane {
     pub(crate) client: Arc<PlaneClient>,
-    pub(crate) identity: Arc<ServerIdentity>,
     pub(crate) trust: Arc<ControlTrust>,
     pub(crate) kernel: SanRule,
 }
 
-/// Logs in and mints the leaf the endpoint serves; any failure refuses the start.
-pub(crate) async fn plane(
-    login: &EgressLogin,
-    credentials_dir: Option<&str>,
-) -> Result<Plane, String> {
+/// The CA pins and the plane client; nothing is minted.
+pub(crate) fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
     let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
         .map_err(|e| format!("the plane CA pins: {e}"))?;
     let trust = ControlTrust::from_pin(&ca).map_err(|e| format!("the plane CA pins: {e}"))?;
     let client = PlaneClient::for_egress(login, credentials_dir)
         .map_err(|e| format!("the plane client: {e}"))?;
-    client
+    Ok(Plane {
+        client: Arc::new(client),
+        trust,
+        kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &login.trust_domain),
+    })
+}
+
+/// Where the control endpoint listens: the socket the init system passed, or one it binds.
+pub(crate) enum ControlSocket {
+    Inherited(std::os::fd::OwnedFd),
+    Bound {
+        path: std::path::PathBuf,
+        group: nix::unistd::Gid,
+    },
+}
+
+/// Mints the leaf and listens with it on `socket`; called on the runtime.
+pub(crate) async fn listening(
+    plane: &Plane,
+    socket: ControlSocket,
+) -> Result<PlaneListener, String> {
+    plane
+        .client
         .mint()
         .await
         .map_err(|e| format!("the plane leaf: {e}"))?;
-    armed(client, trust, &login.trust_domain)
+    let identity =
+        ServerIdentity::attach(&plane.client).map_err(|e| format!("the plane leaf: {e}"))?;
+    let (trust, kernel) = (Arc::clone(&plane.trust), plane.kernel.clone());
+    match socket {
+        ControlSocket::Inherited(fd) => {
+            PlaneListener::control_from_inherited(fd, identity, trust, kernel)
+        }
+        ControlSocket::Bound { path, group } => {
+            PlaneListener::bind_control(&path, identity, trust, kernel, Some(group))
+        }
+    }
+    .map_err(|e| format!("the control socket: {e}"))
 }
 
-fn armed(
-    client: PlaneClient,
-    trust: Arc<ControlTrust>,
-    trust_domain: &str,
-) -> Result<Plane, String> {
-    let identity = ServerIdentity::attach(&client).map_err(|e| format!("the plane leaf: {e}"))?;
-    let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain);
-    Ok(Plane {
-        client: Arc::new(client),
-        identity,
-        trust,
-        kernel,
-    })
+/// Waits for `started` to mint the leaf and listen with it. A stop first, or a failure of
+/// `started`, retires the leaf, revokes its token and is the exit code returned as the error.
+pub(crate) async fn start<S: std::future::Future<Output = ()> + Unpin>(
+    client: &PlaneClient,
+    started: impl std::future::Future<Output = Result<PlaneListener, String>>,
+    mut stop: S,
+    say: &Say,
+) -> Result<(PlaneListener, S), i32> {
+    let started = tokio::select! {
+        biased;
+        got = started => got,
+        () = &mut stop => return Err(retired(client, None, say).await),
+    };
+    match started {
+        Ok(listener) => Ok((listener, stop)),
+        Err(why) => Err(retired(client, Some(format!("refusing to start: {why}")), say).await),
+    }
 }
 
 /// Who the endpoint answers, and with what.
@@ -152,7 +185,8 @@ pub(crate) fn stopped() -> io::Result<impl std::future::Future<Output = ()>> {
 }
 
 /// Runs the leaf's supervisor until a stop, the endpoint's failure or the leaf's lapse, then
-/// retires the leaf and revokes its token. The exit code is 0 for a stop alone.
+/// retires the leaf and revokes its token; a failure ready with a stop wins. The exit code is 0
+/// for a stop alone.
 pub(crate) async fn until_ended(
     client: Arc<PlaneClient>,
     serving: impl std::future::Future<Output = io::Error>,
@@ -163,11 +197,16 @@ pub(crate) async fn until_ended(
     let abort = supervisor.abort_handle();
     let failed = tokio::select! {
         biased;
-        () = stop => None,
         e = serving => Some(format!("the control endpoint failed: {e}")),
         why = supervisor => Some(format!("the plane leaf can no longer be renewed: {why:?}")),
+        () = stop => None,
     };
     abort.abort();
+    retired(&client, failed, say).await
+}
+
+/// Retires the leaf, revokes its token and journals why the daemon ended.
+async fn retired(client: &PlaneClient, failed: Option<String>, say: &Say) -> i32 {
     let unrevoked = client.shutdown().await.err();
     match (&failed, unrevoked) {
         (None, None) => {
@@ -333,10 +372,18 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let started = |login: &EgressLogin| {
-            rt.block_on(plane(login, creds.path().to_str()))
-                .err()
-                .expect("no leaf, no start")
+        let socket = tempfile::tempdir_in("/tmp").unwrap();
+        let started = |login: &EgressLogin| match plane(login, creds.path().to_str()) {
+            Err(why) => why,
+            Ok(plane) => {
+                let at = ControlSocket::Bound {
+                    path: socket.path().join("control.sock"),
+                    group: nix::unistd::getegid(),
+                };
+                rt.block_on(listening(&plane, at))
+                    .err()
+                    .expect("no leaf, no start")
+            }
         };
         assert!(started(&login).starts_with("the plane CA pins: "));
         for (name, pem) in [
@@ -356,19 +403,72 @@ mod tests {
         assert!(started(&blank).starts_with("the plane client: "));
         let why = started(&login);
         assert!(why.starts_with("the plane leaf: "), "{why}");
+        assert!(!socket.path().join("control.sock").exists());
 
-        let client = PlaneClient::for_egress(&login, creds.path().to_str()).unwrap();
-        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap();
-        let armed = armed(client, Arc::clone(&trust), DOMAIN).unwrap();
+        let plane = plane(&login, creds.path().to_str()).unwrap();
         assert_eq!(
-            armed.kernel,
+            plane.kernel,
             SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
         );
-        assert!(Arc::ptr_eq(&armed.trust, &trust));
-        let again = ServerIdentity::attach(&armed.client)
-            .err()
-            .map(|e| e.to_string());
-        assert!(again.is_some_and(|e| e.contains("already backs a listener")));
+        assert!(
+            plane.client.current_identity().is_none(),
+            "nothing is minted"
+        );
+    }
+
+    #[test]
+    fn a_refusal_or_a_stop_before_the_endpoint_listens_retires_the_leaf() {
+        let rig = Rig::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ends = |refused: bool| {
+            let (_dir, _creds, client) = offline_client(&rig);
+            client.install_identity_for_test(rig.int.leaf(
+                &maknae_vault::Plane::Egress.uri_san(DOMAIN),
+                PlaneKey::MlDsa87,
+                None,
+            ));
+            let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let journal = Arc::clone(&said);
+            let say: Say = Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string()));
+            let started = async move {
+                match refused {
+                    true => Err("sentinel-874-after-mint".to_string()),
+                    false => std::future::pending().await,
+                }
+            };
+            let stop = Box::pin(async move {
+                if refused {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let code = rt
+                .block_on(start(&client, started, stop, &say))
+                .err()
+                .expect("nothing listens");
+            assert!(client.current_identity().is_none(), "the leaf is retired");
+            let said = said.lock().unwrap().clone();
+            (code, said)
+        };
+        assert_eq!(
+            ends(true),
+            (
+                1,
+                vec!["refusing to start: sentinel-874-after-mint".to_string()]
+            )
+        );
+        assert_eq!(
+            ends(false),
+            (
+                0,
+                vec![
+                    "stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked"
+                        .to_string()
+                ]
+            )
+        );
     }
 
     struct Panicking(maknae_config::MintingConfig);
@@ -582,6 +682,14 @@ mod tests {
             (code, said)
         };
         let (code, said) = ended(true, true, true);
+        assert_eq!(code, 1, "a failure ready with a stop wins");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0], "the control endpoint failed: sentinel-874-accept");
+        assert!(
+            said[1].starts_with("its Vault token was not revoked ("),
+            "{said:?}"
+        );
+        let (code, said) = ended(false, true, true);
         assert_eq!(code, 0);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
@@ -597,7 +705,7 @@ mod tests {
             "{said:?}"
         );
         assert_eq!(
-            ended(true, true, false),
+            ended(false, true, false),
             (
                 0,
                 vec![

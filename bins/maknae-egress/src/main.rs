@@ -149,10 +149,6 @@ fn main() {
             Ok(l) => l,
             Err(e) => fail(format!("the plane login: {e}")),
         };
-    let plane = match rt.block_on(control::plane(&login, credentials_dir.as_deref())) {
-        Ok(p) => p,
-        Err(e) => fail(e),
-    };
     let kernel = match maknae_vault::KernelOnly::for_host(expected_uid) {
         Ok(k) => k,
         Err(e) => fail(format!("the kernel's admission: {e}")),
@@ -169,19 +165,8 @@ fn main() {
         },
     );
 
-    let (listener, control_listener) = match listen::from_init_system() {
-        Ok(Some(l)) => {
-            let _rt = rt.enter();
-            match maknae_vault::PlaneListener::control_from_inherited(
-                l.control,
-                Arc::clone(&plane.identity),
-                Arc::clone(&plane.trust),
-                plane.kernel.clone(),
-            ) {
-                Ok(c) => (l.egress, c),
-                Err(e) => fail(format!("the control socket: {e}")),
-            }
-        }
+    let (listener, control_socket) = match listen::from_init_system() {
+        Ok(Some(l)) => (l.egress, control::ControlSocket::Inherited(l.control)),
         Ok(None) => match bind {
             Some(p) => {
                 let kernel_gid = match nix::unistd::Group::from_name(KERNEL_USER) {
@@ -193,17 +178,11 @@ fn main() {
                     Ok(l) => l,
                     Err(e) => fail(e),
                 };
-                let _rt = rt.enter();
-                match maknae_vault::PlaneListener::bind_control(
-                    std::path::Path::new(maknae_config::EGRESS_CONTROL_SOCKET),
-                    Arc::clone(&plane.identity),
-                    Arc::clone(&plane.trust),
-                    plane.kernel.clone(),
-                    Some(kernel_gid),
-                ) {
-                    Ok(c) => (egress, c),
-                    Err(e) => fail(format!("the control socket: {e}")),
-                }
+                let control = control::ControlSocket::Bound {
+                    path: PathBuf::from(maknae_config::EGRESS_CONTROL_SOCKET),
+                    group: kernel_gid,
+                };
+                (egress, control)
             }
             None => fail("no sockets from the init system and no --bind path"),
         },
@@ -213,11 +192,21 @@ fn main() {
     let stop = {
         let _rt = rt.enter();
         match control::stopped() {
-            Ok(s) => s,
+            Ok(s) => Box::pin(s),
             Err(e) => fail(format!("cannot take SIGTERM or SIGINT: {e}")),
         }
     };
+    let plane = match control::plane(&login, credentials_dir.as_deref()) {
+        Ok(p) => p,
+        Err(e) => fail(e),
+    };
     let say: control::Say = Arc::new(|l: &str| eprintln!("maknae-egress: {l}"));
+    let started = control::listening(&plane, control_socket);
+    let (control_listener, stop) =
+        match rt.block_on(control::start(&plane.client, started, stop, &say)) {
+            Ok(started) => started,
+            Err(code) => std::process::exit(code),
+        };
     let serving = control::serve(
         control_listener,
         Arc::new(control::Control::new(
@@ -314,7 +303,7 @@ mod tests {
             "StateDirectoryMode=",
             "SupplementaryGroups=", // the daemon's socket-group gate
             "SyslogIdentifier=",
-            "TimeoutStopSec=", // the daemon's drain chain; the deputy has no handler
+            "TimeoutStopSec=", // each covers its own stop chain
             "Type=",
             "User=",
         ];
@@ -381,9 +370,11 @@ mod tests {
         let client = at(concat!("maknae_vault::VaultApi::new", "("));
         let mint_state = at(concat!("minting::minting_state", "("));
         let login = at(concat!("minting::plane_login", "("));
-        let leaf = at(concat!("rt.block_on(control::plane", "(&login, "));
-        let leaf_refused = at(concat!("Ok(p) => p,\n        Err(e) => fail", "(e),"));
         let listener = at(concat!("listen::from_init_system", "()"));
+        let signals = at(concat!("control::", "stopped()"));
+        let plane = at(concat!("control::plane", "(&login, "));
+        let leaf = at(concat!("rt.block_on(control::start", "(&plane.client, "));
+        let leaf_refused = at(concat!("Err(code) => std::process::", "exit(code),"));
         let control = at(concat!("control::", "serve("));
         let ended = at(concat!(
             "control::until_ended",
@@ -412,16 +403,16 @@ mod tests {
             "minting's state must be settled before the listener is adopted"
         );
         assert!(
-            login < leaf && leaf < leaf_refused,
-            "the leaf is minted from that login"
+            listener < signals && signals < plane,
+            "the sockets are adopted and the signals taken before the plane client exists"
         );
         assert!(
-            leaf_refused < listener,
-            "without its leaf the daemon refuses to start before adopting any socket"
+            login < plane && plane < leaf && leaf < leaf_refused,
+            "the leaf is minted from that login, and a refusal after it goes through its retirement"
         );
         assert!(
-            listener < control,
-            "the control endpoint serves the adopted socket"
+            leaf_refused < control,
+            "the control endpoint serves only once the leaf listens"
         );
         assert!(
             control < ended && ended < mapped,
