@@ -265,7 +265,7 @@ where
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(format!("revoking the plane login failed: {e}")),
             Err(_elapsed) => Err(format!(
-                "revoking the plane login did not finish within {}s; the token lives to its TTL",
+                "revoking the plane login did not finish within {}s; the token may stay valid until its TTL",
                 maknae_vault::PLANE_SHUTDOWN_BOUND.as_secs()
             )),
         };
@@ -509,7 +509,7 @@ mod tests {
         let ran = run_minted(Arc::clone(&login), async { Ok(()) }).await;
         let err = ran.unwrap_err();
         assert!(err.contains("did not finish"), "{err}");
-        assert!(err.contains("lives to its TTL"), "{err}");
+        assert!(err.contains("may stay valid until its TTL"), "{err}");
         assert_eq!(start.elapsed(), maknae_vault::PLANE_SHUTDOWN_BOUND);
         assert_eq!(
             login.revoked_with_supervisor_running.lock().unwrap().len(),

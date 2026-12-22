@@ -262,39 +262,70 @@ pub struct PlaneClient {
     token: TokenSlot,
 }
 
-/// The AppRole token a client logged in for and has not revoked, and the latest instant it
-/// can still be valid (`None`: Vault gave it no TTL). Only that instant passing proves it dead.
+/// Added to each lease so the client counts a token live past Vault's own expiry: Vault
+/// truncates a capped lease to whole seconds, and the two clocks can drift.
+const TOKEN_EXPIRY_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The AppRole token a client logged in for and has not revoked. Only `until` passing, with
+/// no renewal awaiting its answer, proves it dead.
 #[derive(Clone, Default)]
-struct TokenSlot(Arc<std::sync::Mutex<Option<Option<std::time::Instant>>>>);
+struct TokenSlot(Arc<std::sync::Mutex<Option<HeldToken>>>);
+
+struct HeldToken {
+    /// `None`: no TTL, or one past what an `Instant` can hold.
+    until: Option<std::time::Instant>,
+    renewing: bool,
+}
+
+fn token_expiry(lease: u64) -> Option<std::time::Instant> {
+    if lease == 0 {
+        return None;
+    }
+    std::time::Duration::from_secs(lease)
+        .checked_add(TOKEN_EXPIRY_MARGIN)
+        .and_then(|d| std::time::Instant::now().checked_add(d))
+}
 
 impl TokenSlot {
-    fn get(&self) -> std::sync::MutexGuard<'_, Option<Option<std::time::Instant>>> {
+    fn get(&self) -> std::sync::MutexGuard<'_, Option<HeldToken>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Vault issued or renewed the token for `lease` seconds, counted from now, after its
-    /// answer arrived, so the instant is never earlier than Vault's own.
     fn leased(&self, lease: u64) {
-        *self.get() = Some(
-            (lease > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(lease)),
-        );
+        *self.get() = Some(HeldToken {
+            until: token_expiry(lease),
+            renewing: false,
+        });
+    }
+
+    /// Set before renew-self is sent and cleared only by its answer, so a renewal
+    /// aborted in flight leaves the token live.
+    fn renewing(&self) {
+        if let Some(held) = self.get().as_mut() {
+            held.renewing = true;
+        }
     }
 
     fn renewed(&self, lease: u64) {
-        let mut held = self.get();
-        if held.is_some() && lease > 0 {
-            *held = Some(Some(
-                std::time::Instant::now() + std::time::Duration::from_secs(lease),
-            ));
+        if let Some(held) = self.get().as_mut() {
+            held.renewing = false;
+            if lease > 0 {
+                held.until = token_expiry(lease);
+            }
+        }
+    }
+
+    fn renewal_refused(&self) {
+        if let Some(held) = self.get().as_mut() {
+            held.renewing = false;
         }
     }
 
     fn live(&self) -> bool {
-        match *self.get() {
-            Some(Some(until)) => std::time::Instant::now() < until,
-            Some(None) => true,
+        match self.get().as_ref() {
+            Some(held) => held.renewing || held.until.is_none_or(|u| std::time::Instant::now() < u),
             None => false,
         }
     }
@@ -1089,7 +1120,7 @@ impl PlaneClient {
     }
 
     /// Best-effort revoke of a token this client minted; a user's stored token is never revoked.
-    #[must_use = "a failed revoke leaves the token live to its TTL; report it"]
+    #[must_use = "a failed revoke may leave the token valid until its TTL; report it"]
     pub async fn shutdown(&self) -> Result<(), RevokeFailure> {
         // Retire the transport credential FIRST — clear the resolver slot (a live listener
         // stops presenting a leaf) and the identity — so shutdown actually retires the cert
@@ -1114,8 +1145,8 @@ impl PlaneClient {
         // supervisor before this on every path, so the lock is free in
         // practice — an aborted task is dropped at its next poll, a moment.
         // If it is not, the wait is bounded by the same timeout as the revoke
-        // itself, and a token whose revoke could not start lives to its TTL,
-        // logged; `PLANE_SHUTDOWN_BOUND` is the sum, and the unit files'
+        // itself, and a token whose revoke could not start may stay valid
+        // until its TTL, logged; `PLANE_SHUTDOWN_BOUND` is the sum, and the unit files'
         // stop timeouts are derived from it.
         let client = match tokio::time::timeout(PLANE_HTTP_TIMEOUT, self.client.lock()).await {
             Ok(c) => c,
@@ -1142,7 +1173,7 @@ impl PlaneClient {
     }
 }
 
-/// Why shutdown could not revoke the minted token; it lives to its TTL.
+/// Why shutdown could not revoke the minted token, which may stay valid until its TTL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevokeFailure {
     Busy,
@@ -1154,12 +1185,12 @@ impl std::fmt::Display for RevokeFailure {
         match self {
             RevokeFailure::Busy => write!(
                 f,
-                "token revoke-self on shutdown skipped: the client was busy for {}s (the token lives to its TTL)",
+                "token revoke-self on shutdown skipped: the client was busy for {}s (the token may stay valid until its TTL)",
                 PLANE_HTTP_TIMEOUT.as_secs()
             ),
             RevokeFailure::Refused(e) => write!(
                 f,
-                "token revoke-self on shutdown failed: {e} (the token lives to its TTL)"
+                "token revoke-self on shutdown failed: {e} (the token may stay valid until its TTL)"
             ),
         }
     }
@@ -1205,9 +1236,13 @@ impl SupervisorCtx {
     /// fresh lease so the caller can compute the next cadence / retry budget.
     pub(crate) async fn renew_token_once(&self) -> Result<u64, VaultError> {
         let c = self.client.lock().await;
-        let auth = vaultrs::token::renew_self(&*c, None)
-            .await
-            .map_err(|e| VaultError::Renew(crate::vault_error_text(&e)))?;
+        self.token.renewing();
+        let auth = vaultrs::token::renew_self(&*c, None).await.map_err(|e| {
+            if matches!(e, vaultrs::error::ClientError::APIError { .. }) {
+                self.token.renewal_refused();
+            }
+            VaultError::Renew(crate::vault_error_text(&e))
+        })?;
         self.lease_secs
             .store(auth.lease_duration, Ordering::Relaxed);
         self.token.renewed(auth.lease_duration);
@@ -2440,6 +2475,9 @@ mod tests {
                 (200, auth_reply(lease))
             } else if path.ends_with("/login") {
                 (login, r#"{"errors":["sentinel-874-login"]}"#.into())
+            } else if path.ends_with("/renew-self") && renew.0 == 999 {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                (200, auth_reply(renew.1))
             } else if path.ends_with("/renew-self") && renew.0 == 200 {
                 (200, auth_reply(renew.1))
             } else if path.ends_with("/renew-self") {
@@ -2529,15 +2567,31 @@ mod tests {
         assert_eq!(revokes_sent(&vault), 2);
     }
 
+    fn age_out(client: &PlaneClient) {
+        client.token.get().as_mut().unwrap().until =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1));
+    }
+
     #[test]
     fn a_token_past_its_ttl_by_the_clients_clock_is_not_revoked() {
-        let (vault, _fx, client) = stub_member_renewing("874-expired", 200, 1, &[500], (500, 0));
+        let (vault, _fx, client) = stub_member_renewing("874-expired", 200, 3600, &[500], (500, 0));
         let rt = current_thread(false);
         assert!(rt.block_on(client.mint()).is_err());
         assert_eq!(revokes_sent(&vault), 1);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        age_out(&client);
         assert_eq!(rt.block_on(client.shutdown()), Ok(()));
         assert_eq!(revokes_sent(&vault), 1);
+    }
+
+    #[test]
+    fn a_token_inside_its_ttl_and_the_margin_is_revoked() {
+        let (vault, _fx, client) =
+            stub_member_renewing("874-margin", 200, 1, &[500, 204], (500, 0));
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 2);
     }
 
     #[test]
@@ -2546,14 +2600,59 @@ mod tests {
             stub_member_renewing("874-renewed", 200, 1, &[500, 204], (200, 3600));
         let rt = current_thread(false);
         assert!(rt.block_on(client.mint()).is_err());
+        age_out(&client);
         assert_eq!(
             rt.block_on(client.supervisor_ctx().renew_token_once())
                 .unwrap(),
             3600
         );
-        std::thread::sleep(std::time::Duration::from_millis(1100));
         assert_eq!(rt.block_on(client.shutdown()), Ok(()));
         assert_eq!(revokes_sent(&vault), 2);
+    }
+
+    #[test]
+    fn a_renewal_aborted_in_flight_leaves_the_token_to_be_revoked() {
+        let (vault, _fx, client) =
+            stub_member_renewing("874-aborted", 200, 3600, &[500, 204], (999, 3600));
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        age_out(&client);
+        let ctx = client.supervisor_ctx();
+        let renewal = rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                ctx.renew_token_once(),
+            )
+            .await
+        });
+        assert!(renewal.is_err());
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 2);
+    }
+
+    #[test]
+    fn a_renewal_vault_refused_keeps_the_expiry_it_had() {
+        let (vault, _fx, client) = stub_member_renewing("874-refused", 200, 3600, &[500], (403, 0));
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        age_out(&client);
+        assert!(rt
+            .block_on(client.supervisor_ctx().renew_token_once())
+            .is_err());
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 1);
+    }
+
+    #[test]
+    fn a_lease_past_what_the_clock_can_hold_is_revoked() {
+        for lease in [u64::MAX - 10, u64::MAX] {
+            let (vault, _fx, client) =
+                stub_member_renewing("874-overflow", 200, lease, &[500, 204], (500, 0));
+            let rt = current_thread(false);
+            assert!(rt.block_on(client.mint()).is_err());
+            assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+            assert_eq!(revokes_sent(&vault), 2, "lease {lease}");
+        }
     }
 
     #[test]

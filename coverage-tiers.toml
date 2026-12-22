@@ -1176,7 +1176,7 @@ why = "PlaneListener/PlaneConnector/AuthenticatedStream (Stage 2); async I/O"
 
 [[t3]]
 path = "crates/maknae-vault/src/stub_vault.rs"
-why = "#874: an in-process HTTPS Vault for tests, compiled only under the test-support feature; fixture code with no production regions"
+why = "#874: an in-process HTTPS Vault for tests, compiled only under cfg(test) or the test-support feature; fixture code with no production regions"
 
 [[t3]]
 path = "crates/maknae-vault/src/test_pki.rs"
