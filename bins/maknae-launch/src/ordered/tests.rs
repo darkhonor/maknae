@@ -537,6 +537,33 @@ async fn a_failure_ready_with_a_stop_is_the_exit_and_is_journalled() {
     }
 }
 
+#[tokio::test]
+async fn the_supervisor_or_a_stop_ends_serving_alone() {
+    use std::future::{pending, ready};
+    assert_eq!(
+        first_end(
+            pending(),
+            ready(Ok::<_, &str>("sentinel-874-lapsed")),
+            pending()
+        )
+        .await,
+        Served::Ended("the member's Vault identity lapsed: sentinel-874-lapsed".into())
+    );
+    assert_eq!(
+        first_end(
+            pending(),
+            ready(Err::<&str, _>("sentinel-874-panicked")),
+            pending()
+        )
+        .await,
+        Served::Ended("the member's Vault supervisor ended: sentinel-874-panicked".into())
+    );
+    assert_eq!(
+        first_end(pending(), pending::<Result<&str, &str>>(), ready(())).await,
+        Served::Stopped
+    );
+}
+
 #[test]
 fn a_held_store_entry_that_cannot_be_read_is_removed_and_journalled_to_the_member() {
     let root = private_dir();
