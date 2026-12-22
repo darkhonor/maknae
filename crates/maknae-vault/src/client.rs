@@ -1429,7 +1429,7 @@ impl SupervisorCtx {
         let c = self.client.lock().await;
         self.token.renewing();
         let auth = vaultrs::token::renew_self(&*c, None).await.map_err(|e| {
-            if matches!(e, vaultrs::error::ClientError::APIError { .. }) {
+            if matches!(e, vaultrs::error::ClientError::APIError { code, .. } if code < 500) {
                 self.token.renewal_refused();
             }
             VaultError::Renew(crate::vault_error_text(&e))
@@ -3221,6 +3221,22 @@ mod tests {
         assert!(renewal.is_err());
         assert_eq!(rt.block_on(client.shutdown()), Ok(()));
         assert_eq!(revokes_sent(&vault), 2);
+    }
+
+    #[test]
+    fn a_renewal_answered_5xx_keeps_the_token_held_past_its_old_expiry() {
+        let (_vault, _fx, client) = stub_member_renewing("874-renew-5xx", 200, 3600, &[], (500, 0));
+        let ctx = client.supervisor_ctx();
+        let rt = current_thread(false);
+        rt.block_on(ctx.log_in_again()).unwrap();
+        age_out(&client);
+        assert!(rt.block_on(ctx.renew_token_once()).is_err());
+        assert!(client.token.live());
+        rt.block_on(ctx.log_in_again()).unwrap();
+        assert!(!rt.block_on(ctx.revoke_superseded()));
+        assert_eq!(client.superseded.tokens().len(), 1);
+        assert!(client.superseded.unrevoked().is_some());
+        assert!(rt.block_on(client.shutdown()).is_err());
     }
 
     #[test]
