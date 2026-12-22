@@ -123,6 +123,8 @@ struct Live {
     stop: watch::Sender<bool>,
     ended: watch::Sender<Option<WireExit>>,
     attending: AtomicUsize,
+    /// Reattaches whose relay has not yet replaced the attached one, or timed out.
+    relaying: watch::Sender<usize>,
 }
 
 #[derive(Default)]
@@ -487,6 +489,7 @@ async fn fresh(
         stop: watch::channel(false).0,
         ended: watch::channel(None).0,
         attending: AtomicUsize::new(0),
+        relaying: watch::channel(0).0,
     });
     shared
         .running
@@ -526,6 +529,8 @@ async fn fresh(
         }
     };
     let mut relay = relay;
+    let mut relaying = live.relaying.subscribe();
+    let _ = tokio::time::timeout(WITHIN, relaying.wait_for(|n| *n == 0)).await;
     while let Ok(newer) = replaced.try_recv() {
         relay = newer;
     }
@@ -624,10 +629,13 @@ async fn reattach_running(
     live.attending.fetch_add(1, Ordering::SeqCst);
     let relay = expect(&shared, invocation, ticket);
     let relays = live.relays.clone();
+    live.relaying.send_modify(|n| *n += 1);
+    let replacing = Arc::clone(&live);
     tokio::spawn(async move {
         if let Ok(Ok(relay)) = tokio::time::timeout(WITHIN, relay).await {
             let _ = relays.send(relay);
         }
+        replacing.relaying.send_modify(|n| *n -= 1);
     });
     let running = RunDown::Running {
         obligation: live.obligation.clone(),
