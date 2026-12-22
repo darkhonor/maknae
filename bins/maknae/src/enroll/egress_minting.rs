@@ -1035,6 +1035,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stale_drop_in_that_cannot_be_removed_fails_naming_it_and_restarts_nothing() {
+        let h = host("stale-drop-in-stuck");
+        let stuck = h
+            .files
+            .units
+            .clone()
+            .unwrap()
+            .join("maknae-egress.service.d/50-minting.conf");
+        std::fs::create_dir_all(stuck.join("inner")).unwrap();
+        let fake = Fake::default();
+        let e = egress(&h, &fake).await.unwrap_err().to_string();
+        assert!(e.contains(&stuck.display().to_string()), "{e}");
+        assert!(
+            !fake.log().iter().any(|l| l.contains("systemctl")),
+            "{:?}",
+            fake.log()
+        );
+    }
+
+    #[tokio::test]
     async fn enrolling_the_egress_daemon_writes_role_id_and_secret_id_and_restarts_it() {
         let h = host("writes");
         let fake = Fake::default();
