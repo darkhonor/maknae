@@ -409,7 +409,7 @@ mod tests {
                 return Err(LoginRefusal::Denied(VaultError::Auth("fake denial".into())));
             }
             if n <= self.0.login_fail_first.load(Ordering::Relaxed) {
-                return Err(LoginRefusal::Unavailable(VaultError::Auth(
+                return Err(LoginRefusal::Unknown(VaultError::Auth(
                     "fake login failure".into(),
                 )));
             }

@@ -24,18 +24,20 @@ pub struct VaultToken {
     pub lease_duration: u64,
 }
 
-/// Why an AppRole login failed: Vault refused the credentials (400 or 403), or it
-/// could not be asked.
+/// Why an AppRole login issued no token the caller holds: Vault denied the credentials
+/// (400 or 403), Vault answered with another error status, or the outcome is unknown
+/// (transport, timeout, an unreadable answer), so Vault may have issued one.
 #[derive(Debug)]
 pub(crate) enum LoginRefusal {
     Denied(VaultError),
-    Unavailable(VaultError),
+    Refused(VaultError),
+    Unknown(VaultError),
 }
 
 impl LoginRefusal {
     pub(crate) fn into_error(self) -> VaultError {
         match self {
-            LoginRefusal::Denied(e) | LoginRefusal::Unavailable(e) => e,
+            LoginRefusal::Denied(e) | LoginRefusal::Refused(e) | LoginRefusal::Unknown(e) => e,
         }
     }
 }
@@ -68,22 +70,17 @@ impl AppRoleAuth {
         )
         .await
         .map_err(|e| {
-            let denied = matches!(
-                e,
+            let answer = match e {
                 vaultrs::error::ClientError::APIError {
-                    code: 400 | 403,
-                    ..
-                }
-            );
-            let e = VaultError::Auth(crate::vault_error_text(&e));
-            if denied {
-                LoginRefusal::Denied(e)
-            } else {
-                LoginRefusal::Unavailable(e)
-            }
+                    code: 400 | 403, ..
+                } => LoginRefusal::Denied,
+                vaultrs::error::ClientError::APIError { .. } => LoginRefusal::Refused,
+                _ => LoginRefusal::Unknown,
+            };
+            answer(VaultError::Auth(crate::vault_error_text(&e)))
         })?;
         let client_token = MaknaeSecret::new(Zeroizing::new(auth.client_token))
-            .map_err(|e| LoginRefusal::Unavailable(secret_error("client token", e)))?;
+            .map_err(|e| LoginRefusal::Unknown(secret_error("client token", e)))?;
         Ok(VaultToken {
             client_token,
             renewable: auth.renewable,

@@ -25,7 +25,7 @@ use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::sign::CertifiedKey;
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use vaultrs::client::{Client, VaultClient, VaultClientSettings, VaultClientSettingsBuilder};
@@ -267,12 +267,13 @@ pub struct PlaneClient {
     superseded: Superseded,
 }
 
-/// The tokens a fresh login replaced whose revoke-self has not yet succeeded, and
-/// whether a login was cut off after Vault may have issued a token nothing recorded.
+/// The tokens a fresh login replaced whose revoke-self has not yet succeeded, and the
+/// logins whose outcome is unknown, each of which may have issued a token nothing holds.
+/// The count is never lowered by a later login.
 #[derive(Clone, Default)]
 struct Superseded {
     tokens: Arc<std::sync::Mutex<Vec<MaknaeSecret>>>,
-    cut_off: Arc<AtomicBool>,
+    ambiguous: Arc<AtomicU64>,
 }
 
 impl Superseded {
@@ -280,14 +281,6 @@ impl Superseded {
         self.tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn logging_in(&self) {
-        self.cut_off.store(true, Ordering::SeqCst);
-    }
-
-    fn logged_in(&self) {
-        self.cut_off.store(false, Ordering::SeqCst);
     }
 
     /// Revokes each held token by its own value; a 403 means Vault no longer honours
@@ -328,13 +321,49 @@ impl Superseded {
     fn unrevoked(&self) -> Option<RevokeFailure> {
         if !self.tokens().is_empty() {
             return Some(RevokeFailure::Refused(
-                "a token a fresh login replaced is still unrevoked".into(),
+                "a superseded token is still unrevoked".into(),
             ));
         }
-        self.cut_off.load(Ordering::SeqCst).then(|| {
-            RevokeFailure::Refused("a login was cut off before its token was recorded".into())
+        let ambiguous = self.ambiguous.load(Ordering::SeqCst);
+        (ambiguous > 0).then(|| {
+            RevokeFailure::Refused(format!(
+                "{ambiguous} login(s) ended without a recorded answer, so a token Vault issued may be unrevoked"
+            ))
         })
     }
+}
+
+/// The one recording of an AppRole login, made with the client lock held: no await lies
+/// between Vault's answer and the record, and an outcome that is not a definite answer
+/// stays counted as ambiguous, as does an abort.
+async fn log_in_recorded(
+    auth: &AppRoleAuth,
+    c: &mut VaultClient,
+    slot: &TokenSlot,
+    superseded: &Superseded,
+    lease_secs: &AtomicU64,
+) -> Result<crate::VaultToken, LoginRefusal> {
+    superseded.ambiguous.fetch_add(1, Ordering::SeqCst);
+    let answer = auth.log_in(c).await;
+    match &answer {
+        Ok(token) => {
+            if slot.live() {
+                match MaknaeSecret::new(zeroize::Zeroizing::new(c.settings.token.clone())) {
+                    Ok(old) => superseded.tokens().push(old),
+                    Err(_) => {
+                        superseded.ambiguous.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            c.set_token(token.client_token.expose());
+            slot.leased(token.lease_duration);
+            lease_secs.store(token.lease_duration, Ordering::Relaxed);
+        }
+        Err(LoginRefusal::Unknown(_)) => return answer,
+        Err(LoginRefusal::Denied(_) | LoginRefusal::Refused(_)) => {}
+    }
+    superseded.ambiguous.fetch_sub(1, Ordering::SeqCst);
+    answer
 }
 
 /// Added to each lease so the client counts a token live past Vault's own expiry: Vault
@@ -1033,17 +1062,15 @@ impl PlaneClient {
         let mut client = self.client.lock().await;
         match &self.auth {
             PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => {
-                self.superseded.logging_in();
-                let token = auth.authenticate(&client).await;
-                self.superseded.logged_in();
-                let token = token?;
-                client.set_token(token.client_token.expose());
-                self.token.leased(token.lease_duration);
-                // Record the actual lease so the supervisor loop (spawn_supervisor) renews on
-                // the real TTL; surface a non-renewable token (a role misconfig) rather than
-                // silently failing later.
-                self.lease_secs
-                    .store(token.lease_duration, Ordering::Relaxed);
+                let token = log_in_recorded(
+                    auth,
+                    &mut client,
+                    &self.token,
+                    &self.superseded,
+                    &self.lease_secs,
+                )
+                .await
+                .map_err(LoginRefusal::into_error)?;
                 if !token.renewable {
                     eprintln!(
                         "maknae-vault: WARNING — minted token is not renewable; background \
@@ -1229,6 +1256,11 @@ impl PlaneClient {
     /// Best-effort revoke of a token this client minted; a user's stored token is never revoked.
     #[must_use = "a failed revoke may leave the token valid until its TTL; report it"]
     pub async fn shutdown(&self) -> Result<(), RevokeFailure> {
+        self.shutdown_within(PLANE_SHUTDOWN_BOUND).await
+    }
+
+    /// The current and superseded revokes run together under one `bound`.
+    async fn shutdown_within(&self, bound: std::time::Duration) -> Result<(), RevokeFailure> {
         // Retire the transport credential FIRST — clear the resolver slot (a live listener
         // stops presenting a leaf) and the identity — so shutdown actually retires the cert
         // regardless of whether the token revoke below succeeds. Same lock-step order as
@@ -1245,15 +1277,19 @@ impl PlaneClient {
             }
             *guard = None;
         }
-        let current = self.revoke_current().await;
-        let superseded = self
-            .superseded
-            .revoke(&self.vault_addr, &self.vault_ca)
-            .await;
+        let revokes = async {
+            tokio::join!(
+                self.revoke_current(),
+                self.superseded.revoke(&self.vault_addr, &self.vault_ca)
+            )
+        };
+        let Ok((current, _)) = tokio::time::timeout(bound, revokes).await else {
+            return Err(RevokeFailure::Refused(format!(
+                "the revokes did not finish within {}s",
+                bound.as_secs()
+            )));
+        };
         current?;
-        if let Err(e) = superseded {
-            return Err(RevokeFailure::Refused(format!("a superseded token: {e}")));
-        }
         self.superseded.unrevoked().map_or(Ok(()), Err)
     }
 
@@ -1379,31 +1415,20 @@ impl SupervisorCtx {
     /// abort leaves every issued token either current or held for revocation.
     pub(crate) async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
         let Some(auth) = &self.login else {
-            return Err(LoginRefusal::Unavailable(VaultError::Auth(
+            return Err(LoginRefusal::Refused(VaultError::Auth(
                 "no AppRole login to log in again with".into(),
             )));
         };
         let mut c = self.client.lock().await;
-        self.superseded.logging_in();
-        let token = auth.log_in(&c).await;
-        let token = match token {
-            Ok(token) => token,
-            Err(e) => {
-                self.superseded.logged_in();
-                return Err(e);
-            }
-        };
-        if self.token.live() {
-            if let Ok(old) = MaknaeSecret::new(zeroize::Zeroizing::new(c.settings.token.clone())) {
-                self.superseded.tokens().push(old);
-            }
-        }
-        c.set_token(token.client_token.expose());
-        self.token.leased(token.lease_duration);
-        self.lease_secs
-            .store(token.lease_duration, Ordering::Relaxed);
-        self.superseded.logged_in();
-        Ok(token.lease_duration)
+        log_in_recorded(
+            auth,
+            &mut c,
+            &self.token,
+            &self.superseded,
+            &self.lease_secs,
+        )
+        .await
+        .map(|token| token.lease_duration)
     }
 
     /// True once no token a login replaced is left unrevoked.
@@ -2779,7 +2804,9 @@ mod tests {
         });
         assert!(cut.is_err());
         match rt.block_on(client.shutdown()) {
-            Err(RevokeFailure::Refused(why)) => assert!(why.contains("cut off"), "{why}"),
+            Err(RevokeFailure::Refused(why)) => {
+                assert!(why.contains("without a recorded answer"), "{why}")
+            }
             other => panic!("expected the cut-off login reported, got {other:?}"),
         }
     }
@@ -2806,6 +2833,137 @@ mod tests {
                 "hvs.sentinel-874-1"
             ]
         );
+    }
+
+    /// Logins answer `first` in turn, then a fresh numbered token; revokes answer 204.
+    fn stub_logins(
+        tag: &str,
+        first: Vec<(u16, String)>,
+    ) -> (crate::stub_vault::StubVault, DispatchFixture, PlaneClient) {
+        let queue = std::sync::Mutex::new(std::collections::VecDeque::from(first));
+        let issued = std::sync::atomic::AtomicU32::new(0);
+        let vault = crate::stub_vault::StubVault::start(move |_, path| {
+            if path.ends_with("/login") {
+                if let Some(reply) = queue.lock().unwrap().pop_front() {
+                    return reply;
+                }
+                let n = issued.fetch_add(1, Ordering::Relaxed) + 1;
+                (
+                    200,
+                    auth_reply(777).replace("hvs.sentinel-874", &format!("hvs.sentinel-874-{n}")),
+                )
+            } else if path.ends_with("/revoke-self") {
+                (204, String::new())
+            } else {
+                (500, r#"{"errors":["sentinel-874-sign"]}"#.into())
+            }
+        });
+        let fx = DispatchFixture::with_addr(tag, &vault.addr, "");
+        std::fs::write(fx.0.join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
+        let client = PlaneClient::from_document_with_secret(
+            &fx.doc(),
+            &fx.0,
+            Plane::Kernel,
+            MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
+        )
+        .unwrap();
+        (vault, fx, client)
+    }
+
+    #[test]
+    fn an_unreadable_login_answer_stays_reported_after_a_later_login_succeeds() {
+        let (_vault, _fx, client) =
+            stub_logins("874-login-unreadable", vec![(200, "{not json".into())]);
+        let ctx = client.supervisor_ctx();
+        let rt = current_thread(false);
+        assert!(matches!(
+            rt.block_on(ctx.log_in_again()),
+            Err(LoginRefusal::Unknown(_))
+        ));
+        assert_eq!(rt.block_on(ctx.log_in_again()).unwrap(), 777);
+        match rt.block_on(client.shutdown()) {
+            Err(RevokeFailure::Refused(why)) => {
+                assert!(
+                    why.contains("1 login(s) ended without a recorded answer"),
+                    "{why}"
+                )
+            }
+            other => panic!("expected the unknown login reported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_login_vault_could_not_reach_is_reported_by_shutdown() {
+        let vault = crate::stub_vault::StubVault::start(|_, _| (500, String::new()));
+        let fx = DispatchFixture::with_addr("874-login-unreachable", DEAD_VAULT, "");
+        std::fs::write(fx.0.join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
+        let client = PlaneClient::from_document_with_secret(
+            &fx.doc(),
+            &fx.0,
+            Plane::Kernel,
+            MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
+        )
+        .unwrap();
+        let rt = current_thread(false);
+        assert!(matches!(
+            rt.block_on(client.supervisor_ctx().log_in_again()),
+            Err(LoginRefusal::Unknown(_))
+        ));
+        assert!(rt.block_on(client.mint()).is_err());
+        match rt.block_on(client.shutdown()) {
+            Err(RevokeFailure::Refused(why)) => {
+                assert!(
+                    why.contains("2 login(s) ended without a recorded answer"),
+                    "{why}"
+                )
+            }
+            other => panic!("expected the unreachable logins reported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_login_vault_answered_with_an_error_leaves_no_token_to_report() {
+        let (_vault, _fx, client) = stub_logins(
+            "874-login-5xx",
+            vec![(500, r#"{"errors":["sentinel-874-login"]}"#.into())],
+        );
+        let rt = current_thread(false);
+        assert!(matches!(
+            rt.block_on(client.supervisor_ctx().log_in_again()),
+            Err(LoginRefusal::Refused(_))
+        ));
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+    }
+
+    #[test]
+    fn shutdown_bounds_the_current_and_superseded_revokes_together() {
+        let (_vault, _fx, client) = stub_rotating("874-shutdown-bound", 0, &[], 800);
+        let ctx = client.supervisor_ctx();
+        let rt = current_thread(false);
+        for _ in 0..4 {
+            rt.block_on(ctx.log_in_again()).unwrap();
+        }
+        let bound = std::time::Duration::from_millis(1000);
+        let started = std::time::Instant::now();
+        assert!(rt.block_on(client.shutdown_within(bound)).is_err());
+        let took = started.elapsed();
+        assert!(
+            took < bound + std::time::Duration::from_millis(500),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn a_client_held_past_the_bound_leaves_its_token_live_and_reported() {
+        let (vault, _fx, client) = stub_rotating("874-shutdown-busy", 0, &[204], 0);
+        let rt = current_thread(false);
+        rt.block_on(client.supervisor_ctx().log_in_again()).unwrap();
+        let held = rt.block_on(client.client.lock());
+        let ended = rt.block_on(client.shutdown_within(std::time::Duration::from_millis(300)));
+        drop(held);
+        assert!(matches!(ended, Err(RevokeFailure::Refused(_))), "{ended:?}");
+        assert!(client.token.live());
+        assert_eq!(revokes_sent(&vault), 0);
     }
 
     #[test]
