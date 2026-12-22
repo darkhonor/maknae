@@ -179,6 +179,14 @@ dev_read_urand(maknae_egress_t)
 miscfiles_read_localization(maknae_egress_t)
 kernel_read_system_state(maknae_egress_t)
 allow maknae_egress_t self:process { signal sigchld };
+# #874: every plane dial and accept stats /sys/fs/selinux/enforce.
+gen_require(`
+    type security_t;
+')
+dev_search_sysfs(maknae_egress_t)
+selinux_get_fs_mount(maknae_egress_t)
+allow { maknaed_t maknae_agentd_t maknae_egress_t } security_t:dir search;
+allow { maknaed_t maknae_agentd_t maknae_egress_t } security_t:file getattr;
 # The listening socket is NOT bound by the deputy: systemd creates it
 # (maknae-egress.socket) and hands the fd over. systemd labels a socket
 # unit's listener with the domain its service's entrypoint transitions to

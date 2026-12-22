@@ -72,6 +72,11 @@ quiet() {
   [ -n "$r" ] && ok "dontaudit $1 $2:$3 $4" || bad "no dontaudit $1 $2:$3 $4"
 }
 
+for H in maknaed_t maknae_agentd_t maknae_egress_t; do
+  has "$H" sysfs_t dir search
+  has "$H" security_t dir search
+  has "$H" security_t file getattr
+done
 for t in user_home_t maknae_agent_home_t; do never maknae_tool_run_t "$t" lnk_file read; done
 for p in create unlink; do never maknae_tool_relay_t cgroup_t file "$p"; done
 has maknae_tool_relay_t cgroup_t file write
