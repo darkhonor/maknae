@@ -829,7 +829,7 @@ mod tests {
     #[test]
     fn egress_sock_no_longer_accepts_revoke() {
         let me = nix::unistd::getuid().as_raw();
-        let order = crate::control::tests::order();
+        let order = crate::test_frames::order();
         let bytes = maknae_proto::launch_wire::encode_frame(&order)
             .unwrap()
             .to_vec();
@@ -2151,7 +2151,7 @@ mod tests {
                 panic!("expected Minted, got {reply:?}");
             };
             let blob = creds.pop().unwrap().for_revocation;
-            let rig = crate::control::tests::Rig::new();
+            let rig = crate::test_frames::Rig::new();
             let m: std::sync::Arc<dyn MintFrames> = std::sync::Arc::new(m);
             let (outcomes, said) = rig.ordered(
                 Some(std::sync::Arc::clone(&m)),

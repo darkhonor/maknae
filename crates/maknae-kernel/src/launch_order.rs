@@ -1245,4 +1245,4 @@ fn deadline_of(ob: &WireObligation) -> std::time::SystemTime {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

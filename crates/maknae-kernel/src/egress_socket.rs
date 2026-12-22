@@ -1816,7 +1816,7 @@ mod tests {
 
     mod control {
         use super::super::*;
-        use crate::launch_order::tests::{offline_client, serve_once};
+        use crate::test_fixtures::{offline_client, serve_once};
         use maknae_crypto::rcgen::PKCS_ML_DSA_87;
         use maknae_vault::test_pki::TestCa;
         use maknae_vault::{Audience, Plane};
