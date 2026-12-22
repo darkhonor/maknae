@@ -199,10 +199,11 @@ fn repo_ask(base: &str) -> maknae_proto::RepoAsk {
     }
 }
 
-use crate::control::{read_framed, serve, write_framed, Control};
+use crate::control::{serve, Control};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen::PKCS_ML_DSA_87;
 use maknae_crypto::rustls::pki_types::CertificateDer;
+use maknae_proto::launch_wire::{decode_frame, encode_frame};
 use maknae_proto::{EgressOrder, EgressOrderReply, RevokeRequest};
 use maknae_vault::test_pki::TestCa;
 use maknae_vault::{
@@ -249,6 +250,21 @@ impl Rig {
         mint: Option<Arc<dyn MintFrames>>,
         orders: Vec<(Dialer, EgressOrder)>,
     ) -> (Vec<Option<EgressOrderReply>>, Vec<String>) {
+        let sends = orders
+            .into_iter()
+            .map(|(d, o)| (d, encode_frame(&o).unwrap().to_vec()))
+            .collect();
+        self.exchanged(mint, 0, sends)
+    }
+
+    /// As `ordered`, with `held` kernel connections opened first and left silent, and each send
+    /// the raw bytes written.
+    pub(crate) fn exchanged(
+        &self,
+        mint: Option<Arc<dyn MintFrames>>,
+        held: usize,
+        sends: Vec<(Dialer, Vec<u8>)>,
+    ) -> (Vec<Option<EgressOrderReply>>, Vec<String>) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -274,17 +290,23 @@ impl Rig {
             )
             .unwrap();
             let serving = tokio::spawn(serve(listener, control));
+            let mut silent = Vec::new();
+            for _ in 0..held {
+                let (chain, key) = self.kernel();
+                silent.push(connect(&path, chain, key, &trust).await.unwrap());
+            }
             let mut outcomes = Vec::new();
-            for ((chain, key), order) in orders {
+            for ((chain, key), bytes) in sends {
                 outcomes.push(
                     tokio::time::timeout(
                         Duration::from_secs(20),
-                        dial(&path, chain, key, &trust, &order),
+                        dial(&path, chain, key, &trust, &bytes),
                     )
                     .await
                     .expect("an order connection ends"),
                 );
             }
+            drop(silent);
             serving.abort();
             let _ = serving.await;
             outcomes
@@ -295,14 +317,13 @@ impl Rig {
     }
 }
 
-async fn dial(
+async fn connect(
     path: &std::path::Path,
     chain: Vec<CertificateDer<'static>>,
     key: Vec<u8>,
     trust: &Arc<ControlTrust>,
-    order: &EgressOrder,
-) -> Option<EgressOrderReply> {
-    let mut stream = PlaneConnector::connect_control_as_for_test(
+) -> Result<maknae_vault::AuthenticatedStream, maknae_vault::VaultError> {
+    PlaneConnector::connect_control_as_for_test(
         path,
         chain,
         key,
@@ -310,9 +331,22 @@ async fn dial(
         SanRule::for_plane(maknae_vault::Plane::Egress, DOMAIN),
     )
     .await
-    .ok()?;
-    write_framed(&mut stream, order).await.ok()?;
-    read_framed(&mut stream).await.ok()
+}
+
+async fn dial(
+    path: &std::path::Path,
+    chain: Vec<CertificateDer<'static>>,
+    key: Vec<u8>,
+    trust: &Arc<ControlTrust>,
+    bytes: &[u8],
+) -> Option<EgressOrderReply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = connect(path, chain, key, trust).await.ok()?;
+    stream.write_all(bytes).await.ok()?;
+    stream.flush().await.ok()?;
+    let mut back = Vec::new();
+    stream.read_to_end(&mut back).await.ok();
+    decode_frame(&back).ok()
 }
 
 pub(crate) fn order() -> EgressOrder {

@@ -151,7 +151,7 @@ pub(crate) fn revoke(minting: Option<&dyn MintFrames>, req: &RevokeRequest) -> R
     }
 }
 
-pub(crate) async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> io::Result<T> {
+async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> io::Result<T> {
     let mut prefix = [0u8; 4];
     r.read_exact(&mut prefix).await?;
     let len = frame_len::<T>(prefix).map_err(io::Error::other)?;
@@ -161,10 +161,7 @@ pub(crate) async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> i
     decode_frame::<T>(&frame).map_err(io::Error::other)
 }
 
-pub(crate) async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(
-    w: &mut W,
-    v: &T,
-) -> io::Result<()> {
+async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T) -> io::Result<()> {
     let frame = encode_frame(v).map_err(io::Error::other)?;
     w.write_all(&frame).await?;
     w.flush().await
@@ -261,5 +258,106 @@ mod tests {
         assert!(started(&blank).starts_with("the plane client: "));
         let why = started(&login);
         assert!(why.starts_with("the plane leaf: "), "{why}");
+    }
+
+    struct Panicking(maknae_config::MintingConfig);
+
+    impl MintFrames for Panicking {
+        fn config(&self) -> Result<&maknae_config::MintingConfig, &'static str> {
+            Ok(&self.0)
+        }
+
+        fn mint(
+            &self,
+            _: &maknae_deputy::mint::admit::AdmittedMint<'_>,
+        ) -> (
+            maknae_proto::MintReply,
+            maknae_deputy::mint::minter::LiveTokens,
+        ) {
+            unreachable!()
+        }
+
+        fn revoke(
+            &self,
+            _: &RevokeRequest,
+            _: &maknae_config::AgentId,
+            _: &maknae_config::GithubAppConfig,
+        ) -> RevokeReply {
+            panic!("sentinel-874-revoke")
+        }
+
+        fn revoke_all(&self, _: maknae_deputy::mint::minter::LiveTokens) {}
+    }
+
+    fn deploy() -> maknae_config::MintingConfig {
+        maknae_config::MintingConfig {
+            vault: maknae_config::MintVault {
+                approle_mount: "approle".into(),
+            },
+            github_apps: std::collections::BTreeMap::from([(
+                "deploy".to_string(),
+                maknae_config::GithubAppConfig {
+                    app_id: 1,
+                    installation_id: 2,
+                    host: "github.example".into(),
+                    api: maknae_config::ApiBase::parse("https://api.github.example").unwrap(),
+                    transit_mount: "transit".into(),
+                    transit_key: "deploy-app".into(),
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn an_order_that_is_not_one_or_whose_revoke_panics_is_journalled_and_unanswered() {
+        let rig = Rig::new();
+        let junk = [0u8, 0, 0, 3, 0xff, 0xff, 0xff].to_vec();
+        let oversize = ((maknae_proto::EGRESS_ORDER_MAX + 1) as u32)
+            .to_be_bytes()
+            .to_vec();
+        let encoded = maknae_proto::launch_wire::encode_frame(&order())
+            .unwrap()
+            .to_vec();
+        let mint: Arc<dyn MintFrames> = Arc::new(Panicking(deploy()));
+        let (outcomes, said) = rig.exchanged(
+            Some(Arc::clone(&mint)),
+            0,
+            vec![
+                (rig.kernel(), junk),
+                (rig.kernel(), oversize),
+                (rig.kernel(), encoded),
+            ],
+        );
+        assert_eq!(outcomes, [None, None, None]);
+        let unreadable = said
+            .iter()
+            .filter(|l| l.starts_with("control order unreadable: "))
+            .count();
+        assert_eq!(unreadable, 2, "{said:?}");
+        assert!(
+            said.iter().any(|l| l.starts_with("control revoke ended: ")),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_connection_past_every_slot_is_closed_unanswered() {
+        let rig = Rig::new();
+        let (outcomes, said) = rig.exchanged(
+            None,
+            CONNECTIONS,
+            vec![(
+                rig.kernel(),
+                maknae_proto::launch_wire::encode_frame(&order())
+                    .unwrap()
+                    .to_vec(),
+            )],
+        );
+        assert_eq!(outcomes, [None]);
+        assert!(
+            said.iter()
+                .any(|l| l == "control connection closed unanswered: every slot is busy"),
+            "{said:?}"
+        );
     }
 }
