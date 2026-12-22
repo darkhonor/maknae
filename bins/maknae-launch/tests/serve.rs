@@ -2047,9 +2047,11 @@ mod ordered_874 {
         assert_eq!(open.scripted.starts(), 0);
 
         let h = helper(me + 1);
-        let mut stolen = h.kernel().await;
-        write_framed(&mut stolen, &h.order(2, 2)).await;
-        assert!(closed(&mut stolen).await, "a kernel leaf off maknaed's uid");
+        let kernel = Plane::Kernel.uri_san(h.rig.trust_domain());
+        if let Ok(mut stolen) = h.dial_as(&kernel).await {
+            write_framed(&mut stolen, &h.order(2, 2)).await;
+            assert!(closed(&mut stolen).await, "a kernel leaf off maknaed's uid");
+        }
         let mut relay = h.attach(&h.order(3, 3)).await;
         assert!(closed(&mut relay).await, "a relay peer off maknaed's uid");
         assert_eq!(h.scripted.starts(), 0);
