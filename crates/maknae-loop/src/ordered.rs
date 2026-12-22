@@ -10,9 +10,7 @@ use maknae_config::OutputToModel;
 use maknae_io::credential::LaunchCredentials;
 use maknae_launch_gate::shape::Shaping;
 use maknae_launch_gate::ToolOutput;
-use maknae_proto::launch_wire::{
-    decode_frame, frame_len, Framed, LaunchInputsWire, WireExit, OUTPUT_CHUNK_MAX,
-};
+use maknae_proto::launch_wire::{decode_frame, frame_len, Framed, LaunchInputsWire, WireExit};
 use maknae_proto::run_order::{Release, RunDown, RunOutput};
 use maknae_proto::{Bytes, InvocationId, TaskId, ToolCall, Verb};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,12 +68,7 @@ async fn read_run<R: AsyncRead + Unpin>(stream: &mut R, tail: Duration) -> Read 
         };
         let by = *by.get_or_insert_with(|| tokio::time::Instant::now() + tail);
         match frame {
-            Ok(RunOutput::Chunk { stream, bytes }) if bytes.0.len() <= OUTPUT_CHUNK_MAX => {
-                output.append(stream, &bytes.0);
-            }
-            Ok(RunOutput::Chunk { .. }) => {
-                return Read::Malformed("an output chunk over its cap".into())
-            }
+            Ok(RunOutput::Chunk { stream, bytes }) => output.append(stream, &bytes.0),
             Ok(RunOutput::Diagnostic(_)) => {
                 return Read::Malformed("a diagnostic frame on the front end's relay".into())
             }
@@ -659,6 +652,37 @@ mod tests {
                 None => assert_eq!(diagnostics.len(), 1, "{n}: {diagnostics:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_cut_capture_is_released_as_cut() {
+        let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
+            tool_run(&mut s).await;
+            started(&mut s, FrameClass::Prompt).await;
+            framed(&mut s, &chunk(OutputStream::Stdout, b"sentinel-874-cut")).await;
+            framed(&mut s, &RunOutput::End { cut: true }).await;
+            framed(&mut s, &RunDown::Exit(WireExit::Code(0))).await;
+        })]);
+        let (got, _) = run(&kernel, call()).await;
+        kernel.finish().await;
+        let ConfiguredOutcome::Exited { meta, .. } = got else {
+            panic!("{got:?}");
+        };
+        assert!(meta.cut);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_the_stream_cannot_delegate_sends_nothing() {
+        let kernel = Kernel::default();
+        let mut ordered = call();
+        ordered.workspace =
+            Some(maknae_io::open_directory_for_delegation(&std::env::temp_dir()).unwrap());
+        let (got, diagnostics) = run(&kernel, ordered).await;
+        assert!(matches!(got, ConfiguredOutcome::NotAvailable), "{got:?}");
+        assert_eq!(
+            diagnostics,
+            ["the workspace descriptor could not be delegated"]
+        );
     }
 
     #[tokio::test]

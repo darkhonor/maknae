@@ -129,6 +129,8 @@ exclude_re = [
   # #874: serve_from_systemd needs the sockets systemd passes and a Vault login, so no test
   # process reaches it; what it wires is tested in ordered.rs and maknae-launch-gate.
   "^bins/maknae-launch/src/ordered\\.rs:[0-9]+:[0-9]+: replace serve_from_systemd -> Result<\\(\\), String> with Ok\\(\\(\\)\\)$",
+  # #874: host_runtime_mode differs from runtime_mode_at only by the fixed launch.yaml path; a test host without the file cannot tell the default from the real read, and the runtime_mode_at mutants are all tested.
+  "^bins/maknae/src/login\\.rs:[0-9]+:[0-9]+: replace host_runtime_mode -> Result<maknae_config::RuntimeMode, String> with Ok\\(Default::default\\(\\)\\)$",
   # #566: the two host-table wrappers differ from their `_at` readers only by the fixed path; a test host without /etc/subuid or a resolver cannot tell `Ok(vec![])` from the real read, and the `_at` mutants are all tested.
   "^crates/maknae-io/src/host_net\\.rs:[0-9]+:[0-9]+: replace (subordinate_uids|host_resolvers) -> Result<Vec<[A-Za-z<>0-9]+>, IoError> with Ok\\(vec!\\[\\]\\)$",
   # #806: active_swaps differs from swaps_at only by the fixed /proc/swaps and /sys/block paths; a host with no swap cannot tell Ok(vec![]) from the real read, and the swaps_at mutants are all tested.
