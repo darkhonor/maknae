@@ -8,8 +8,8 @@ use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::{EgressOrder, EgressOrderReply, MintRefusal, RevokeReply, RevokeRequest};
 use maknae_vault::framed::{read_framed, write_framed};
 use maknae_vault::{
-    AuthenticatedStream, ControlTrust, EgressLogin, KernelOnly, PlaneClient, PlaneListener,
-    RawAcceptError, RejectReason, SanRule, ServerIdentity,
+    AuthenticatedStream, ControlTrust, EgressLogin, KernelOnly, PeerCreds, PlaneClient,
+    PlaneListener, RawAcceptError, RawPlaneConn, RejectReason, SanRule, ServerIdentity,
 };
 use std::io;
 use std::sync::Arc;
@@ -72,6 +72,8 @@ pub(crate) struct Control {
     within: Duration,
     refused: PerUid,
     busy: PerUid,
+    #[cfg(test)]
+    accept_errors: std::sync::Mutex<std::collections::VecDeque<io::Error>>,
 }
 
 /// Serves orders from `listener` until an accept error ends it.
@@ -79,7 +81,7 @@ pub(crate) async fn serve(listener: PlaneListener, control: Arc<Control>) -> io:
     let listener = Arc::new(listener);
     let permits = Arc::new(Semaphore::new(CONNECTIONS));
     loop {
-        let got = match listener.accept_raw().await {
+        let got = match next_accept(&listener, &control).await {
             Ok(got) => Ok(got),
             Err(RawAcceptError::Accept(e)) => Err(e),
             Err(e) => {
@@ -122,6 +124,18 @@ pub(crate) async fn serve(listener: PlaneListener, control: Arc<Control>) -> io:
             }
         });
     }
+}
+
+async fn next_accept(
+    listener: &PlaneListener,
+    control: &Control,
+) -> Result<(RawPlaneConn, PeerCreds), RawAcceptError> {
+    #[cfg(test)]
+    if let Some(e) = control.accept_errors.lock().unwrap().pop_front() {
+        return Err(RawAcceptError::Accept(e));
+    }
+    let _ = control;
+    listener.accept_raw().await
 }
 
 /// SIGTERM or SIGINT, taken on the current runtime.
@@ -188,6 +202,8 @@ impl Control {
             within,
             refused: PerUid::default(),
             busy: PerUid::default(),
+            #[cfg(test)]
+            accept_errors: std::sync::Mutex::default(),
         }
     }
 
@@ -584,13 +600,11 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_fatal_accept_error_ends_the_endpoint() {
         let rig = Rig::new();
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let bound = std::os::unix::net::UnixListener::bind(dir.path().join("c.sock")).unwrap();
-        let held = bound.try_clone().unwrap();
         let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap();
         let (chain, key) = rig.as_plane(maknae_vault::Plane::Egress);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -605,21 +619,21 @@ mod tests {
                 SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
             )
             .unwrap();
-            nix::sys::socket::shutdown(&held, nix::sys::socket::Shutdown::Both).unwrap();
             let control = Arc::new(Control::new(
                 KernelOnly::new(rig.kernel_uid, false),
                 None,
                 Arc::new(|_: &str| {}),
                 rig.within,
             ));
+            control.accept_errors.lock().unwrap().extend([
+                io::Error::from(io::ErrorKind::Interrupted),
+                io::Error::from(io::ErrorKind::ConnectionAborted),
+                io::Error::from(io::ErrorKind::PermissionDenied),
+            ]);
             tokio::time::timeout(Duration::from_secs(10), serve(listener, control)).await
         });
         let e = ended.expect("a fatal accept error ends the endpoint");
-        assert_eq!(
-            maknae_launch_gate::accept::accept_step(&e),
-            maknae_launch_gate::accept::AcceptStep::Fatal,
-            "{e}"
-        );
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
     }
 
     struct Gone(maknae_config::MintingConfig);
