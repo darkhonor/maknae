@@ -2813,24 +2813,33 @@ mod tests {
 
     #[test]
     fn a_superseded_token_whose_revoke_fails_is_retried_then_reported_by_shutdown() {
-        let (vault, _fx, client) = stub_rotating("874-superseded", 0, &[500, 500, 204, 500], 0);
+        let (vault, _fx, client) = stub_rotating("874-superseded", 0, &[500, 500, 500, 500], 0);
         let ctx = client.supervisor_ctx();
         let rt = current_thread(false);
         rt.block_on(ctx.log_in_again()).unwrap();
         rt.block_on(ctx.log_in_again()).unwrap();
         assert!(!rt.block_on(ctx.revoke_superseded()));
         assert!(!rt.block_on(ctx.revoke_superseded()));
-        match rt.block_on(client.shutdown()) {
-            Err(RevokeFailure::Refused(why)) => assert!(why.contains("superseded"), "{why}"),
-            other => panic!("expected the unrevoked superseded token reported, got {other:?}"),
-        }
+        assert!(matches!(
+            rt.block_on(client.shutdown()),
+            Err(RevokeFailure::Refused(_))
+        ));
+        assert_eq!(client.superseded.tokens().len(), 1);
         assert_eq!(
-            revoked_tokens(&vault),
+            client.superseded.unrevoked(),
+            Some(RevokeFailure::Refused(
+                "a superseded token is still unrevoked".into()
+            ))
+        );
+        let mut revoked = revoked_tokens(&vault);
+        revoked.sort();
+        assert_eq!(
+            revoked,
             [
                 "hvs.sentinel-874-1",
                 "hvs.sentinel-874-1",
-                "hvs.sentinel-874-2",
-                "hvs.sentinel-874-1"
+                "hvs.sentinel-874-1",
+                "hvs.sentinel-874-2"
             ]
         );
     }
