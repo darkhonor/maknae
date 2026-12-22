@@ -27,6 +27,9 @@ pub(crate) const EGRESS_KEYS: [&str; 3] = ["socket_path", "deadline_ms", "reach_
 const DEFAULT_SOCKET_PATH: &str = "/run/maknae-egress/egress.sock";
 /// The macOS deputy's socket path.
 pub const MACOS_EGRESS_SOCKET_PATH: &str = "/usr/local/var/run/maknae-egress/egress.sock";
+/// The Egress Daemon's control-plane endpoint (#874), where the kernel sends its orders.
+pub const EGRESS_CONTROL_SOCKET_PATH: &str = "/run/maknae-egress/control.sock";
+pub const MACOS_EGRESS_CONTROL_SOCKET_PATH: &str = "/usr/local/var/run/maknae-egress/control.sock";
 /// Headroom between the deputy's worst case and `egress.deadline_ms`.
 pub const DEADLINE_MARGIN_MS: u64 = 100_000;
 /// The deputy's two Vault calls at `maknae_vault::VAULT_API_TIMEOUT` each.

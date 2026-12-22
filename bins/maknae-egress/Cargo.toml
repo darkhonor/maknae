@@ -32,10 +32,12 @@ listenfd = "=1.0.2"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # The provider call and the Vault read are futures; one multi-thread runtime is
 # driven by each connection's thread (#321).
-tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "net"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "net", "io-util", "sync", "macros", "signal"] }
 
 nix = { version = "0.32", default-features = false, features = ["user", "poll"] }
 
 [dev-dependencies]
 maknae-deputy = { path = "../../crates/maknae-deputy", features = ["test-support"] }
+maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
 tempfile = "3"

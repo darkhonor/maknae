@@ -19,7 +19,7 @@ use crate::capacity::{Slot, Slots};
 use maknae_config::{AgentId, EgressBounds, GithubAppConfig, MintingConfig};
 use maknae_deputy::call::FulfilError;
 use maknae_deputy::handle::{decide, Refusal};
-use maknae_deputy::mint::admit::{admit_mint, admit_revoke, AdmittedMint};
+use maknae_deputy::mint::admit::{admit_mint, AdmittedMint};
 use maknae_deputy::mint::minter::LiveTokens;
 use maknae_deputy::unseal::OpenFailure;
 use maknae_proto::{
@@ -66,7 +66,7 @@ pub enum ServeError {
 }
 
 /// Egress's minting, driven on the connection's own thread. Absent, every
-/// mint and revoke frame is refused `Request`; unavailable (`config` is `Err`),
+/// mint frame and revoke order is refused `Request`; unavailable (`config` is `Err`),
 /// every one is refused `Signer` before admission.
 pub trait MintFrames: Send + Sync {
     fn config(&self) -> Result<&MintingConfig, &'static str>;
@@ -232,9 +232,6 @@ where
         EgressFrame::Mint(req) => {
             return serve_mint(&mut stream, &req, frames.mint, io_timeout, committed)
         }
-        EgressFrame::Revoke(req) => {
-            return serve_revoke(&mut stream, &req, frames.mint, io_timeout, committed)
-        }
         EgressFrame::Reach(req) => {
             committed.store(true, Ordering::Release);
             let reply = frames.reach.reach(&req);
@@ -317,7 +314,7 @@ fn serve_mint(
     written
 }
 
-fn unavailable(verb: &str, task: &str, agent: &str, why: &str) {
+pub(crate) fn unavailable(verb: &str, task: &str, agent: &str, why: &str) {
     eprintln!("{}", unavailable_line(verb, task, agent, why));
 }
 
@@ -334,35 +331,6 @@ fn bounded(field: &str) -> String {
     } else {
         format!("{field:?}")
     }
-}
-
-fn serve_revoke(
-    stream: &mut UnixStream,
-    req: &RevokeRequest,
-    minting: Option<&dyn MintFrames>,
-    io_timeout: Duration,
-    committed: &AtomicBool,
-) -> Result<(), ServeError> {
-    let reply = match minting.map(|m| (m, m.config())) {
-        None => RevokeReply::Refused(MintRefusal::Request),
-        Some((_, Err(why))) => {
-            unavailable("revoke", &req.task, &req.agent, why);
-            RevokeReply::Refused(MintRefusal::Signer)
-        }
-        Some((m, Ok(config))) => match admit_revoke(req, Some(config)) {
-            Err(r) => RevokeReply::Refused(r),
-            Ok((agent, _, app)) => {
-                committed.store(true, Ordering::Release);
-                m.revoke(req, &agent, app)
-            }
-        },
-    };
-    write_reply(
-        stream,
-        &EgressSocketReply::Revoke(reply),
-        io_timeout,
-        committed,
-    )
 }
 
 /// The peer check, BEFORE the first read: a peer we have not authenticated
@@ -854,6 +822,22 @@ mod tests {
         bytes.extend_from_slice(&junk);
         let e = served_by_a_peer_that_stays_connected(bytes, false, me).unwrap_err();
         assert!(matches!(e, ServeError::Io(_)), "{e:?}");
+    }
+
+    /// A revoke is a control-plane order (#874): its old frame on the data socket is bytes that
+    /// are not a frame, refused before any minting path.
+    #[test]
+    fn egress_sock_no_longer_accepts_revoke() {
+        let me = nix::unistd::getuid().as_raw();
+        let order = crate::control::tests::order();
+        let bytes = maknae_proto::launch_wire::encode_frame(&order)
+            .unwrap()
+            .to_vec();
+        let e = served_by_a_peer_that_stays_connected(bytes, false, me).unwrap_err();
+        assert!(
+            matches!(&e, ServeError::Io(m) if m.contains("unknown variant `revoke`")),
+            "{e:?}"
+        );
     }
 
     /// A peer that hangs up mid-frame is a refusal, not a hang.
@@ -1657,11 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mint_or_revoke_frame_is_refused_as_a_request_and_never_fulfilled() {
-        let sealed = || {
-            maknae_proto::SealedCredentialBytes::new(vec![5; maknae_proto::SEALED_KEY_MIN_BYTES])
-                .unwrap()
-        };
+    fn a_mint_frame_without_minting_is_refused_as_a_request_and_never_fulfilled() {
         let mint = EgressFrame::Mint(maknae_proto::MintRequest {
             task: "task-1".into(),
             agent: "coder".into(),
@@ -1670,31 +1650,16 @@ mod tests {
             app: "maknae-bot".into(),
             sets: vec![],
         });
-        let revoke = EgressFrame::Revoke(maknae_proto::RevokeRequest {
-            task: "task-1".into(),
-            agent: "coder".into(),
-            class: "github".into(),
-            kind: "github-app-installation".into(),
-            app: "maknae-bot".into(),
-            set: 0,
-            for_revocation: sealed(),
+        let (out, reply) = served_with(prefixed(&encoded_frame(&mint)), |_| {
+            panic!("a credential frame reached the provider path")
         });
-        for (frame, want) in [
-            (
-                mint,
-                EgressSocketReply::Mint(MintReply::Refused(MintRefusal::Request)),
-            ),
-            (
-                revoke,
-                EgressSocketReply::Revoke(RevokeReply::Refused(MintRefusal::Request)),
-            ),
-        ] {
-            let (out, reply) = served_with(prefixed(&encoded_frame(&frame)), |_| {
-                panic!("a credential frame reached the provider path")
-            });
-            assert_eq!(out, Ok(()));
-            assert_eq!(reply, Some(want));
-        }
+        assert_eq!(out, Ok(()));
+        assert_eq!(
+            reply,
+            Some(EgressSocketReply::Mint(MintReply::Refused(
+                MintRefusal::Request
+            )))
+        );
     }
 
     fn reach_bytes() -> Vec<u8> {
@@ -1790,7 +1755,10 @@ mod tests {
         use maknae_deputy::mint::github::GithubClient;
         use maknae_deputy::mint::minter::{self, MintDeps};
         use maknae_deputy::mint::signer::FakeSigner;
-        use maknae_proto::{AccessLevel, GithubPermission, PermissionSet, SealedCredentialBytes};
+        use maknae_proto::{
+            AccessLevel, EgressOrder, EgressOrderReply, GithubPermission, PermissionSet,
+            SealedCredentialBytes,
+        };
         use maknae_seal::{
             open_credential, CredentialDirection, CredentialSealContext, SealPrivateKey,
         };
@@ -2022,8 +1990,8 @@ mod tests {
             })
         }
 
-        fn revoke_frame(set: u8, blob: SealedCredentialBytes) -> EgressFrame {
-            EgressFrame::Revoke(RevokeRequest {
+        fn revoke_order(set: u8, blob: SealedCredentialBytes) -> EgressOrder {
+            EgressOrder::Revoke(RevokeRequest {
                 task: "task-1".into(),
                 agent: "coder".into(),
                 class: "git-write".into(),
@@ -2175,7 +2143,7 @@ mod tests {
         }
 
         #[test]
-        fn a_revoke_frame_opens_its_blob_and_deletes_that_token() {
+        fn a_revoke_travels_on_the_control_endpoint() {
             let (base, stub) = github_stub(vec![granted("ghs_one", "a"), revoked()]);
             let (m, _agent) = TestMinting::new(&base);
             let (_, reply) = served_minting(&mint_frame(vec![set("a")]), &m, None);
@@ -2183,17 +2151,25 @@ mod tests {
                 panic!("expected Minted, got {reply:?}");
             };
             let blob = creds.pop().unwrap().for_revocation;
-            let (out, reply) = served_minting(&revoke_frame(9, blob.clone()), &m, None);
-            assert_eq!(out, Ok(()));
-            assert_eq!(
-                reply,
-                Some(EgressSocketReply::Revoke(RevokeReply::Refused(
-                    MintRefusal::Request
-                )))
+            let rig = crate::control::tests::Rig::new();
+            let m: std::sync::Arc<dyn MintFrames> = std::sync::Arc::new(m);
+            let (outcomes, said) = rig.ordered(
+                Some(std::sync::Arc::clone(&m)),
+                vec![
+                    (rig.kernel(), revoke_order(9, blob.clone())),
+                    (rig.kernel(), revoke_order(0, blob)),
+                ],
             );
-            let (out, reply) = served_minting(&revoke_frame(0, blob), &m, None);
-            assert_eq!(out, Ok(()));
-            assert_eq!(reply, Some(EgressSocketReply::Revoke(RevokeReply::Revoked)));
+            assert_eq!(
+                outcomes,
+                [
+                    Some(EgressOrderReply::Revoke(RevokeReply::Refused(
+                        MintRefusal::Request
+                    ))),
+                    Some(EgressOrderReply::Revoke(RevokeReply::Revoked)),
+                ],
+                "{said:?}"
+            );
             let seen = stub.join().unwrap();
             assert_eq!(bearers(&seen, "DELETE"), ["ghs_one"]);
         }

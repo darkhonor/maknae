@@ -110,6 +110,9 @@ pub enum ContentKind {
     /// `tls/vault-ca.crt` is `root:_maknae` under a `0750` dir the deputy
     /// cannot enter, so it gets its own copy under its own group.
     EgressVaultCaCopy,
+    /// The deputy's own copies of the root and intermediate CA, its plane leaf's pins (#874).
+    EgressRootCaCopy,
+    EgressIntCaCopy,
 }
 
 /// One row of the enroll-created artifact table.
@@ -209,6 +212,18 @@ pub fn artifact_table(cli_dir: &Path, macos: bool, insecure_plaintext: bool) -> 
             Owner::RootMaknaeEgressGroup,
             0o640,
             ContentKind::EgressVaultCaCopy,
+        ),
+        row(
+            etc.join("egress").join(maknae_vault::ROOT_CA_FILE),
+            Owner::RootMaknaeEgressGroup,
+            0o640,
+            ContentKind::EgressRootCaCopy,
+        ),
+        row(
+            etc.join("egress").join(maknae_vault::INT_CA_FILE),
+            Owner::RootMaknaeEgressGroup,
+            0o640,
+            ContentKind::EgressIntCaCopy,
         ),
     ];
 
@@ -467,6 +482,8 @@ mod tests {
             PathBuf::from("/etc/maknae/tls/maknae-int-ca.crt"),
             PathBuf::from("/etc/maknae/egress"),
             PathBuf::from("/etc/maknae/egress/vault-ca.crt"),
+            PathBuf::from("/etc/maknae/egress/maknae-root-ca.crt"),
+            PathBuf::from("/etc/maknae/egress/maknae-int-ca.crt"),
             PathBuf::from("/etc/maknae/private"),
             PathBuf::from("/etc/maknae/private/maknaed-secret-id.cred"),
             PathBuf::from("/etc/maknae/private/maknae-egress-seal-key.cred"),
@@ -494,6 +511,8 @@ mod tests {
             PathBuf::from("/etc/maknae/tls/maknae-int-ca.crt"),
             PathBuf::from("/etc/maknae/egress"),
             PathBuf::from("/etc/maknae/egress/vault-ca.crt"),
+            PathBuf::from("/etc/maknae/egress/maknae-root-ca.crt"),
+            PathBuf::from("/etc/maknae/egress/maknae-int-ca.crt"),
             PathBuf::from("/etc/maknae/private"),
             PathBuf::from("/etc/maknae/private/maknaed-secret-id.keychain"),
             PathBuf::from("/etc/maknae/private/maknaed-graph-key.keychain"),
@@ -522,7 +541,7 @@ mod tests {
         got_paths.sort();
         want_paths.sort();
         assert_eq!(got_paths, want_paths);
-        assert_eq!(got.len(), 22, "row count drifted");
+        assert_eq!(got.len(), 24, "row count drifted");
     }
 
     #[test]
@@ -534,7 +553,7 @@ mod tests {
         got_paths.sort();
         want_paths.sort();
         assert_eq!(got_paths, want_paths);
-        assert_eq!(got.len(), 22, "row count drifted");
+        assert_eq!(got.len(), 24, "row count drifted");
     }
 
     #[test]
@@ -556,6 +575,16 @@ mod tests {
                     ContentKind::EgressVaultCaCopy
                 )
             );
+            for (pin, kind) in [
+                ("maknae-root-ca.crt", ContentKind::EgressRootCaCopy),
+                ("maknae-int-ca.crt", ContentKind::EgressIntCaCopy),
+            ] {
+                let c = row(&format!("/etc/maknae/egress/{pin}"));
+                assert_eq!(
+                    (c.owner, c.mode, c.content),
+                    (Owner::RootMaknaeEgressGroup, 0o640, kind)
+                );
+            }
             assert!(
                 !got.iter()
                     .any(|a| a.path.to_string_lossy().ends_with("approle-id")

@@ -145,12 +145,18 @@ impl MemberEnd {
         Self::of(Member::Helper(agent), uid)
     }
 
+    /// The Egress Daemon, served at `_maknae-egress`'s uid.
+    pub fn egress(uid: u32) -> Self {
+        Self::of(Member::Egress, uid)
+    }
+
     fn of(member: Member, uid: u32) -> Self {
+        let walk_owner = socket_owner(&member, uid, cfg!(target_os = "macos"));
         Self {
             member,
             uid,
             walk_from: PathBuf::from("/"),
-            walk_owner: 0,
+            walk_owner,
         }
     }
 
@@ -251,6 +257,15 @@ impl MemberEnd {
             )
         })?;
         Ok(stream)
+    }
+}
+
+/// Who owns the socket the kernel dials: root, which creates every socket-activated listener, or on
+/// darwin the Egress Daemon, which binds its own.
+fn socket_owner(member: &Member, uid: u32, darwin: bool) -> u32 {
+    match member {
+        Member::Egress if darwin => uid,
+        Member::Egress | Member::Runner(_) | Member::Helper(_) => 0,
     }
 }
 
@@ -479,9 +494,55 @@ mod tests {
         let path = dir.path().join("relay.sock");
         let _held = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let uid = nix::unistd::getuid().as_raw();
-        let end = MemberEnd::new(Role::Egress, uid).unwrap();
+        let end = MemberEnd::new(people(), uid).unwrap();
         assert!(end.resolve_path(&path).is_err());
         assert!(end.resolve_path(Path::new("relay.sock")).is_err());
+    }
+
+    #[test]
+    fn only_darwins_egress_socket_belongs_to_its_member() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        assert_eq!(socket_owner(&Member::Egress, 970, true), 970);
+        for darwin in [false, true] {
+            for member in [
+                Member::Runner(Audience::People),
+                Member::Runner(Audience::Agents),
+                Member::Helper(hobi.clone()),
+            ] {
+                assert_eq!(socket_owner(&member, 970, darwin), 0, "{member:?}");
+            }
+        }
+        assert_eq!(socket_owner(&Member::Egress, 970, false), 0);
+        let end = MemberEnd::egress(970);
+        assert_eq!(end, MemberEnd::new(Role::Egress, 970).unwrap());
+        assert_eq!(end.uid, 970);
+        assert_eq!(
+            end.walk_owner,
+            socket_owner(&Member::Egress, 970, cfg!(target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn a_self_bound_egress_socket_is_judged_as_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let path = at.join("control.sock");
+        let _held = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let me = nix::unistd::getuid().as_raw();
+        let end = |member: Member| MemberEnd {
+            member: member.clone(),
+            uid: me,
+            walk_from: at.clone(),
+            walk_owner: socket_owner(&member, me, true),
+        };
+        assert_eq!(end(Member::Egress).resolve_path(&path).unwrap(), path);
+        assert!(end(Member::Runner(Audience::People))
+            .resolve_path(&path)
+            .is_err());
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(end(Member::Egress).resolve_path(&path).is_err());
     }
 
     #[test]

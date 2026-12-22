@@ -695,7 +695,9 @@ fn the_boot_launching_carries_its_runners_verifier_and_budget() {
 }
 
 /// A kernel plane client built offline over `ca`, as the daemon builds one before its first mint.
-fn offline_client(ca: &maknae_vault::test_pki::TestCa) -> (tempfile::TempDir, Arc<PlaneClient>) {
+pub(crate) fn offline_client(
+    ca: &maknae_vault::test_pki::TestCa,
+) -> (tempfile::TempDir, Arc<PlaneClient>) {
     use maknae_crypto::rcgen;
     use std::os::unix::fs::PermissionsExt;
     maknae_crypto::init().unwrap();
@@ -879,7 +881,7 @@ fn a_reattach_is_bound_to_the_task_the_launch_was_signed_for() {
 }
 
 /// Serves one control handshake on `path` under `served`'s leaf, to the kernel's leaf alone.
-fn serve_once(
+pub(crate) fn serve_once(
     int: &maknae_vault::test_pki::TestCa,
     trust: &Arc<ControlTrust>,
     path: &std::path::Path,

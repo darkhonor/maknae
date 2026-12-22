@@ -273,6 +273,8 @@ files = [
   # #240's own declaration; its Debug redaction is what keeps prompt content
   # and the provider key path out of operator-visible error strings.
   "crates/maknae-proto/src/egress_frame.rs",
+  # #874: the kernel's orders to the Egress Daemon; their caps and decode refusals are the control.
+  "crates/maknae-proto/src/egress_order.rs",
   # #764: the menu frame's caps, admitted at the egress frame.
   "crates/maknae-proto/src/forms.rs",
   # #566: the proxy decision frames; the identity's construction and decode refusals and its redacting Debug are the control.
@@ -750,6 +752,9 @@ files = [
   # — socket I/O, with the DECISION in handle.rs (T1) and the peer-identity
   # check in maknae-io's peer_identity.rs (T1).
   "bins/maknae-egress/src/serve.rs",
+  # #874: the deputy's control-plane endpoint and plane leaf. T2: socket I/O and start-up; the
+  # admission is maknae-vault's admit.rs (T1) and the revoke's is maknae-deputy's mint/admit.rs.
+  "bins/maknae-egress/src/control.rs",
   # #321: the deputy's connection-slot accounting. T2: a leaked slot refuses
   # every later prompt (availability), and it carries no verdict.
   "bins/maknae-egress/src/capacity.rs",
@@ -870,7 +875,7 @@ why = "module declarations and re-exports only; no production regions of its own
 
 [[t3]]
 path = "bins/maknae-egress/src/listen.rs"
-why = "socket acquisition; the two production arms (an inherited LISTEN_FDS socket, and its failure) need a real init system and cannot be unit-tested. The fallback bind path, the named-absence case and the error rendering ARE tested; the fail-closed DECISION on no socket is main.rs's"
+why = "socket acquisition; reading LISTEN_FDS and LISTEN_FDNAMES needs a real init system and cannot be unit-tested. Taking each socket by its name, the fallback bind path, the named-absence case and the error rendering ARE tested; the fail-closed DECISION on no socket is main.rs's"
 
 [[t3]]
 path = "bins/maknae-egress/src/reach.rs"

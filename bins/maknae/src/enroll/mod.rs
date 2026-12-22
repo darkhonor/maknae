@@ -1129,11 +1129,31 @@ fn user_auth_yaml(mount: &str) -> Yaml {
     ])
 }
 
-fn build_egress_bounds_yaml(vault_addr: &str, kv_mount: &str, user_prefix: &str) -> String {
+/// The Egress Daemon's plane facts, copied from the root `maknae.yaml` it may not read.
+struct EgressPlaneFacts<'a> {
+    trust_domain: &'a str,
+    pki_int_mount: &'a str,
+    plane_key: &'a str,
+}
+
+fn build_egress_bounds_yaml(
+    vault_addr: &str,
+    plane: &EgressPlaneFacts<'_>,
+    kv_mount: &str,
+    user_prefix: &str,
+) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![
         (
             "vault",
-            artifact_write::yaml_map(vec![("addr", Yaml::String(vault_addr.to_string()))]),
+            artifact_write::yaml_map(vec![
+                ("addr", Yaml::String(vault_addr.to_string())),
+                ("trust_domain", Yaml::String(plane.trust_domain.to_string())),
+                (
+                    "pki_int_mount",
+                    Yaml::String(plane.pki_int_mount.to_string()),
+                ),
+                ("plane_key", Yaml::String(plane.plane_key.to_string())),
+            ]),
         ),
         ("kv_mount", Yaml::String(kv_mount.to_string())),
         ("user_prefix", Yaml::String(user_prefix.to_string())),
@@ -3100,9 +3120,23 @@ async fn finish_enrollment(
         etc.join("egress").join(maknae_vault::EGRESS_VAULT_CA_FILE),
         vault_ca_pem.to_vec(),
     );
+    let plane = EgressPlaneFacts {
+        trust_domain: deployment_id,
+        pki_int_mount: &args.pki_int_mount,
+        plane_key: &args.plane_key,
+    };
     contents.insert(
         etc.join(maknae_config::EGRESS_BOUNDS_FILE),
-        build_egress_bounds_yaml(vault_addr, &args.kv_mount, &args.user_prefix).into_bytes(),
+        build_egress_bounds_yaml(vault_addr, &plane, &args.kv_mount, &args.user_prefix)
+            .into_bytes(),
+    );
+    contents.insert(
+        etc.join("egress").join(maknae_vault::ROOT_CA_FILE),
+        root_ca_pem.as_bytes().to_vec(),
+    );
+    contents.insert(
+        etc.join("egress").join(maknae_vault::INT_CA_FILE),
+        int_ca_pem.as_bytes().to_vec(),
     );
     contents.insert(
         etc.join("tls/maknae-root-ca.crt"),
@@ -4157,7 +4191,21 @@ mod tests {
 
     #[test]
     fn the_egress_bounds_enroll_writes_parse_through_the_parser_both_daemons_use() {
-        let text = build_egress_bounds_yaml("https://v.example:8200", "corp-kv", "corp/users");
+        let plane = EgressPlaneFacts {
+            trust_domain: "td-sentinel",
+            pki_int_mount: "pki-sentinel",
+            plane_key: "ml-dsa-87",
+        };
+        let text =
+            build_egress_bounds_yaml("https://v.example:8200", &plane, "corp-kv", "corp/users");
+        assert_eq!(
+            maknae_config::plane_from_document(&maknae_config::load_str(&text).unwrap()).unwrap(),
+            maknae_config::EgressPlane {
+                trust_domain: "td-sentinel".into(),
+                pki_int_mount: "pki-sentinel".into(),
+                plane_key: "ml-dsa-87".into(),
+            }
+        );
         let bounds = maknae_config::bounds_from_document(&maknae_config::load_str(&text).unwrap())
             .expect("the kernel's and the Egress Daemon's parser accepts it");
         assert_eq!(

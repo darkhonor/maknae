@@ -376,13 +376,11 @@ impl Egress for SocketEgress {
             }
             EgressSocketReply::RefusedBeforeSend => Err(EgressFailure::RefusedBeforeSend),
             EgressSocketReply::AtCapacity => Err(EgressFailure::DeputyAtCapacity),
-            EgressSocketReply::Mint(_)
-            | EgressSocketReply::Revoke(_)
-            | EgressSocketReply::Reach(_) => Err(Self::after_send(Self::transport(
-                maknae_proto::ProtoCodecError::Decode(
+            EgressSocketReply::Mint(_) | EgressSocketReply::Reach(_) => Err(Self::after_send(
+                Self::transport(maknae_proto::ProtoCodecError::Decode(
                     "a credential reply to a prompt frame".into(),
-                ),
-            ))),
+                )),
+            )),
         }
     }
 }
@@ -463,8 +461,7 @@ impl ReachEgress for SocketEgress {
             Ok(
                 EgressSocketReply::Prompt(_)
                 | EgressSocketReply::RefusedBeforeSend
-                | EgressSocketReply::Mint(_)
-                | EgressSocketReply::Revoke(_),
+                | EgressSocketReply::Mint(_),
             ) => ReachOutcome::Unanswered(Unanswered::Unknown(
                 "a non-reach reply to a reach frame".into(),
             )),
@@ -550,6 +547,67 @@ fn frame_of(
         output_tokens_field: req.output_tokens_field,
         web_tools,
         menu: req.menu,
+    }
+}
+
+/// The kernel's orders to the Egress Daemon (#874): one per connection, on its control-plane
+/// endpoint, to a server whose leaf names the egress role and whose socket is `_maknae-egress`'s.
+pub struct EgressControl {
+    end: maknae_vault::MemberEnd,
+    path: PathBuf,
+    client: Arc<maknae_vault::PlaneClient>,
+    trust: Arc<maknae_vault::ControlTrust>,
+}
+
+/// One order's bound: its forge call, and the margin either side of it.
+pub const EGRESS_ORDER_WITHIN: Duration =
+    Duration::from_millis(maknae_config::FORGE_CALL_TIMEOUT_MS + maknae_config::DEADLINE_MARGIN_MS);
+
+impl EgressControl {
+    /// `egress_uid` is `_maknae-egress`'s, resolved by the caller.
+    pub fn new(
+        egress_uid: u32,
+        client: Arc<maknae_vault::PlaneClient>,
+        trust: Arc<maknae_vault::ControlTrust>,
+    ) -> Self {
+        let path = match cfg!(target_os = "macos") {
+            true => maknae_config::MACOS_EGRESS_CONTROL_SOCKET_PATH,
+            false => maknae_config::EGRESS_CONTROL_SOCKET_PATH,
+        };
+        Self {
+            end: maknae_vault::MemberEnd::egress(egress_uid),
+            path: path.into(),
+            client,
+            trust,
+        }
+    }
+
+    pub async fn revoke(
+        &self,
+        req: maknae_proto::RevokeRequest,
+    ) -> Result<maknae_proto::RevokeReply, EgressFailure> {
+        let stream = self
+            .end
+            .connect(&self.path, &self.client, &self.trust)
+            .await
+            .map_err(|e| EgressFailure::Transport(format!("egress control: {e:?}")))?;
+        order(stream, maknae_proto::EgressOrder::Revoke(req)).await
+    }
+}
+
+/// Sends one order and reads its one reply. A failure once the write began is after the send.
+async fn order<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    order: maknae_proto::EgressOrder,
+) -> Result<maknae_proto::RevokeReply, EgressFailure> {
+    let exchange = async {
+        crate::relay::write_framed(&mut stream, &order).await?;
+        crate::relay::read_framed::<maknae_proto::EgressOrderReply, _>(&mut stream).await
+    };
+    match tokio::time::timeout(EGRESS_ORDER_WITHIN, exchange).await {
+        Ok(Ok(maknae_proto::EgressOrderReply::Revoke(reply))) => Ok(reply),
+        Ok(Err(e)) => Err(EgressFailure::AfterSend(format!("egress control: {e}"))),
+        Err(_) => Err(EgressFailure::DeadlineExpired),
     }
 }
 
@@ -1518,7 +1576,7 @@ mod tests {
             EgressSocketReply::Mint(maknae_proto::MintReply::Refused(
                 maknae_proto::MintRefusal::Request,
             )),
-            EgressSocketReply::Revoke(maknae_proto::RevokeReply::Revoked),
+            EgressSocketReply::Reach(maknae_proto::ReachReply::NoForgeCredential),
         ] {
             let d = tempfile::tempdir_in("/tmp").unwrap();
             let (path, _seen) = fake_deputy(d.path(), Some(reply));
@@ -1633,7 +1691,6 @@ mod tests {
             EgressSocketReply::Mint(maknae_proto::MintReply::Refused(
                 maknae_proto::MintRefusal::Request,
             )),
-            EgressSocketReply::Revoke(maknae_proto::RevokeReply::Revoked),
             EgressSocketReply::Prompt(EgressFrameReply::Reply(maknae_proto::PromptReply {
                 menu_bytes: 0,
                 reasoning: None,
@@ -1754,6 +1811,127 @@ mod tests {
                 no_account.reach(reach_req(1_000)),
                 ReachOutcome::Unanswered(Unanswered::NotSent(_))
             ));
+        }
+    }
+
+    mod control {
+        use super::super::*;
+        use crate::launch_order::tests::{offline_client, serve_once};
+        use maknae_crypto::rcgen::PKCS_ML_DSA_87;
+        use maknae_vault::test_pki::TestCa;
+        use maknae_vault::{Audience, Plane};
+
+        fn revoke() -> maknae_proto::RevokeRequest {
+            maknae_proto::RevokeRequest {
+                task: "task-1".into(),
+                agent: "coder".into(),
+                class: "git-write".into(),
+                kind: "github-app-installation".into(),
+                app: "deploy".into(),
+                set: 0,
+                for_revocation: maknae_proto::SealedCredentialBytes::new(vec![
+                    5;
+                    maknae_proto::SEALED_KEY_MIN_BYTES
+                ])
+                .unwrap(),
+            }
+        }
+
+        #[tokio::test]
+        async fn the_kernel_refuses_a_control_server_without_the_egress_role() {
+            let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+            let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
+            let trust = maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let (_dir, client) = offline_client(&ca);
+            let me = maknae_io::effective_uid();
+            let control = EgressControl::new(me, client, Arc::clone(&trust));
+            assert_eq!(control.end, maknae_vault::MemberEnd::egress(me));
+            let want = match cfg!(target_os = "macos") {
+                true => "/usr/local/var/run/maknae-egress/control.sock",
+                false => "/run/maknae-egress/control.sock",
+            };
+            assert_eq!(control.path, PathBuf::from(want));
+
+            let expect = control.end.san_rule("dev-01");
+            let (kernel_chain, kernel_key) =
+                int.leaf_der(&Plane::Kernel.uri_san("dev-01"), &PKCS_ML_DSA_87);
+            let sockets = tempfile::tempdir_in("/tmp").unwrap();
+            let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+            let mut dialled = Vec::new();
+            for (n, served) in [
+                Plane::Runner(Audience::People).uri_san("dev-01"),
+                Plane::Runner(Audience::Agents).uri_san("dev-01"),
+                Plane::Kernel.uri_san("dev-01"),
+                maknae_vault::helper_uri_san("dev-01", &hobi),
+                Plane::Egress.uri_san("dev-01"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let path = sockets.path().join(format!("{n}.sock"));
+                let serving = serve_once(&int, &trust, &path, &served);
+                let stream = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    maknae_vault::PlaneConnector::connect_control_as_for_test(
+                        &path,
+                        kernel_chain.clone(),
+                        kernel_key.clone(),
+                        &trust,
+                        expect.clone(),
+                    ),
+                )
+                .await
+                .unwrap();
+                dialled.push(stream.is_ok_and(|s| control.end.admit(&s).is_ok()));
+                serving.abort();
+            }
+            assert_eq!(dialled, [false, false, false, false, true]);
+
+            let path = sockets.path().join("4.sock");
+            let at = EgressControl { path, ..control };
+            match at.revoke(revoke()).await {
+                Err(EgressFailure::Transport(m)) => {
+                    assert!(m.starts_with("egress control: "), "{m}")
+                }
+                other => panic!("a kernel with no leaf sends no order: {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn an_order_is_one_frame_answered_by_one_reply() {
+            let (kernel, mut egress) = tokio::io::duplex(64 * 1024);
+            let served = tokio::spawn(async move {
+                let got: maknae_proto::EgressOrder =
+                    crate::relay::read_framed(&mut egress).await.unwrap();
+                crate::relay::write_framed(
+                    &mut egress,
+                    &maknae_proto::EgressOrderReply::Revoke(maknae_proto::RevokeReply::AlreadyGone),
+                )
+                .await
+                .unwrap();
+                got
+            });
+            let reply = order(kernel, maknae_proto::EgressOrder::Revoke(revoke())).await;
+            assert_eq!(reply.unwrap(), maknae_proto::RevokeReply::AlreadyGone);
+            assert_eq!(
+                served.await.unwrap(),
+                maknae_proto::EgressOrder::Revoke(revoke())
+            );
+
+            let (kernel, egress) = tokio::io::duplex(64 * 1024);
+            drop(egress);
+            match order(kernel, maknae_proto::EgressOrder::Revoke(revoke())).await {
+                Err(EgressFailure::AfterSend(m)) => {
+                    assert!(m.starts_with("egress control: "), "{m}")
+                }
+                other => panic!("no reply is a failure after the send: {other:?}"),
+            }
+            assert_eq!(
+                EGRESS_ORDER_WITHIN,
+                Duration::from_millis(
+                    maknae_config::FORGE_CALL_TIMEOUT_MS + maknae_config::DEADLINE_MARGIN_MS
+                )
+            );
         }
     }
 }

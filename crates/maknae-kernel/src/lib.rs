@@ -101,8 +101,8 @@ pub use egress::{
     EGRESS_MAX_REPLY_FRAME_BYTES, EGRESS_USER,
 };
 pub use egress_socket::{
-    no_reach, production_reach, production_reach_with, reach_socket_wait, ReachEgress,
-    ReachOutcome, SocketEgress, Unanswered,
+    no_reach, production_reach, production_reach_with, reach_socket_wait, EgressControl,
+    ReachEgress, ReachOutcome, SocketEgress, Unanswered, EGRESS_ORDER_WITHIN,
 };
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 pub use enrollment::{Boarding, Containing, FixedEnrollment, Unresolving};

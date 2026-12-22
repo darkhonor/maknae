@@ -9,6 +9,8 @@
     <string>/usr/local/bin/maknae-egress</string>
     <string>--bind</string>
     <string>/usr/local/var/run/maknae-egress/egress.sock</string>
+    <string>--control-bind</string>
+    <string>/usr/local/var/run/maknae-egress/control.sock</string>
   </array>
   <key>UserName</key>
   <string>_maknae-egress</string>

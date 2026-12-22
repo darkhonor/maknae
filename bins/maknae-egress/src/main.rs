@@ -24,6 +24,7 @@
 //! `handle`, the I/O in `serve`, the socket in `listen`.
 
 mod capacity;
+mod control;
 mod listen;
 mod minting;
 mod opener;
@@ -69,6 +70,7 @@ fn main() {
 
     let mut args = std::env::args().skip(1);
     let mut bind: Option<PathBuf> = None;
+    let mut control_bind: Option<PathBuf> = None;
     let mut bounds_path = PathBuf::from(BOUNDS_PATH);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -76,6 +78,7 @@ fn main() {
             // (#76); the shipped Linux unit socket-activates and passes no
             // bind path, a packaging test asserts that.
             "--bind" => bind = args.next().map(PathBuf::from),
+            "--control-bind" => control_bind = args.next().map(PathBuf::from),
             // Development only: the Vault CA and the macOS seal-key pointer
             // are read from `egress/` beside the bounds file, not from a fixed path.
             "--bounds" => bounds_path = args.next().map(PathBuf::from).unwrap_or(bounds_path),
@@ -92,7 +95,7 @@ fn main() {
     }
 
     // The error names the file (or the path that failed) itself.
-    let bounds = match maknae_config::load_egress_bounds(&bounds_path) {
+    let (bounds, plane) = match maknae_config::load_egress_deputy(&bounds_path) {
         Ok(b) => b,
         Err(e) => fail(e),
     };
@@ -143,6 +146,24 @@ fn main() {
         &api,
         &minting::FileReads,
     );
+    let login = match minting::plane_login(
+        mint_state.file.as_ref(),
+        &egress_dir,
+        &bounds.vault_addr,
+        &plane,
+        &minting::FileReads,
+    ) {
+        Ok(l) => l,
+        Err(e) => fail(format!("the plane login: {e}")),
+    };
+    let plane = match rt.block_on(control::plane(&login, credentials_dir.as_deref())) {
+        Ok(p) => p,
+        Err(e) => fail(e),
+    };
+    let kernel = match maknae_vault::KernelOnly::for_host(expected_uid) {
+        Ok(k) => k,
+        Err(e) => fail(format!("the kernel's admission: {e}")),
+    };
     let bounds = Arc::new(bounds);
     let frames = minting::frames(
         mint_state,
@@ -155,24 +176,61 @@ fn main() {
         },
     );
 
-    let listener = match listen::from_init_system() {
-        Ok(Some(l)) => l,
-        Ok(None) => match bind {
-            Some(p) => {
+    let (listener, control_listener) = match listen::from_init_system() {
+        Ok(Some(l)) => {
+            let _rt = rt.enter();
+            match maknae_vault::PlaneListener::control_from_inherited(
+                l.control,
+                Arc::clone(&plane.identity),
+                Arc::clone(&plane.trust),
+                plane.kernel.clone(),
+            ) {
+                Ok(c) => (l.egress, c),
+                Err(e) => fail(format!("the control socket: {e}")),
+            }
+        }
+        Ok(None) => match (bind, control_bind) {
+            (Some(p), Some(c)) => {
                 let kernel_gid = match nix::unistd::Group::from_name(KERNEL_USER) {
                     Ok(Some(g)) => g.gid,
                     Ok(None) => fail(format!("no such group '{KERNEL_USER}'")),
                     Err(e) => fail(format!("cannot resolve group '{KERNEL_USER}': {e}")),
                 };
-                match listen::bind_gated(&rt, &p, kernel_gid) {
+                let egress = match listen::bind_gated(&rt, &p, kernel_gid) {
                     Ok(l) => l,
                     Err(e) => fail(e),
+                };
+                let _rt = rt.enter();
+                match maknae_vault::PlaneListener::bind_control(
+                    &c,
+                    Arc::clone(&plane.identity),
+                    Arc::clone(&plane.trust),
+                    plane.kernel.clone(),
+                    Some(kernel_gid),
+                ) {
+                    Ok(c) => (egress, c),
+                    Err(e) => fail(format!("the control socket: {e}")),
                 }
             }
-            None => fail("no socket from the init system and no --bind path"),
+            _ => fail("no sockets from the init system and no --bind and --control-bind paths"),
         },
         Err(e) => fail(e),
     };
+
+    let supervised = Arc::clone(&plane.client);
+    rt.spawn(async move {
+        let why = supervised.spawn_supervisor().await;
+        eprintln!("maknae-egress: the plane leaf can no longer be renewed: {why:?}");
+        std::process::exit(1)
+    });
+    rt.spawn(control::serve(
+        control_listener,
+        Arc::new(control::Control {
+            kernel,
+            mint: frames.mint.clone(),
+            say: Arc::new(|l: &str| eprintln!("maknae-egress: {l}")),
+        }),
+    ));
 
     // Wiring, not logic: the decision is `handle::decide`, the per-connection
     // I/O and the accept loop are `serve`, and all are tested.
@@ -322,7 +380,11 @@ mod tests {
         ));
         let client = at(concat!("maknae_vault::VaultApi::new", "("));
         let mint_state = at(concat!("minting::minting_state", "("));
+        let login = at(concat!("minting::plane_login", "("));
+        let leaf = at(concat!("rt.block_on(control::plane", "(&login, "));
+        let leaf_refused = at(concat!("Ok(p) => p,\n        Err(e) => fail", "(e),"));
         let listener = at(concat!("listen::from_init_system", "()"));
+        let control = at(concat!("rt.spawn(control::", "serve("));
         let mapped = at(concat!(".map_err(serve::", "serve_error)"));
         assert!(scrub < fips, "the scrub must precede the FIPS install");
         assert!(scrub < seal, "the scrub must precede reading the seal key");
@@ -346,13 +408,29 @@ mod tests {
             "minting's state must be settled before the listener is adopted"
         );
         assert!(
+            mint_state < login,
+            "the plane login reads minting's AppRole mount"
+        );
+        assert!(
+            login < leaf && leaf < leaf_refused,
+            "the leaf is minted from that login"
+        );
+        assert!(
+            leaf_refused < listener,
+            "without its leaf the daemon refuses to start before adopting any socket"
+        );
+        assert!(
+            listener < control,
+            "the control endpoint serves the adopted socket"
+        );
+        assert!(
             listener < mapped,
             "the accept loop maps fulfil failures through serve::serve_error"
         );
     }
 
-    /// ADR-0038 decision 5: the Egress Daemon's one Vault login is the minting
-    /// module's AppRole; no plane client, agent login or userpass login is built.
+    /// The Egress Daemon logs in to Vault only as its AppRole: the signer in minting.rs and the
+    /// plane client in control.rs (ADR-0038 decision 5, #874).
     #[test]
     fn the_only_vault_login_is_in_minting_rs() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -374,8 +452,14 @@ mod tests {
         for f in &files {
             let text = std::fs::read_to_string(f).unwrap();
             let name = f.strip_prefix(&root).unwrap().display().to_string();
+            let plane_client = concat!("Plane", "Client::for_egress");
+            if name == "control.rs" {
+                assert_eq!(text.matches(plane_client).count(), 1);
+                assert_eq!(text.matches(concat!("Plane", "Client")).count(), 3);
+            } else {
+                assert!(!text.contains(concat!("Plane", "Client")), "{name}");
+            }
             for never in [
-                concat!("Plane", "Client"),
                 concat!("Agent", "Login"),
                 concat!("vault", "rs"),
                 concat!("AppRole", "Auth"),
@@ -403,6 +487,7 @@ mod tests {
             .find_map(|l| l.strip_prefix("ExecStart="))
             .expect("ExecStart=");
         assert!(!exec.contains("--bind"), "{exec}");
+        assert!(!exec.contains("--control-bind"), "{exec}");
         assert!(!exec.contains("--bounds"), "{exec}");
     }
 
@@ -422,7 +507,9 @@ mod tests {
             [
                 "/usr/local/bin/maknae-egress",
                 "--bind",
-                maknae_config::MACOS_EGRESS_SOCKET_PATH
+                maknae_config::MACOS_EGRESS_SOCKET_PATH,
+                "--control-bind",
+                maknae_config::MACOS_EGRESS_CONTROL_SOCKET_PATH,
             ]
         );
         assert!(plist.contains("<key>UserName</key>\n  <string>_maknae-egress</string>"));

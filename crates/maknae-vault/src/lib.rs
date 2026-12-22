@@ -68,7 +68,7 @@ pub use admit::{KernelOnly, MemberDialError, MemberEnd};
 pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
-pub use ca::{load_ca_pin, CaBundle};
+pub use ca::{load_ca_pin, load_ca_pin_in, CaBundle, INT_CA_FILE, ROOT_CA_FILE};
 pub use client::{
     runner_role_id_credential, runner_secret_id_credential, AgentLogin, EgressLogin, Member,
     PlaneClient, PlaneIdentity, RevokeFailure, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,

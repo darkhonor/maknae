@@ -9,6 +9,7 @@ Documentation=https://github.com/darkhonor/maknae
 # deputy re-checks that per connection with peer credentials — the mode here
 # is defence in depth, not the boundary.
 ListenStream=/run/maknae-egress/egress.sock
+FileDescriptorName=egress
 SocketUser=_maknae-egress
 SocketGroup=_maknae
 SocketMode=0660

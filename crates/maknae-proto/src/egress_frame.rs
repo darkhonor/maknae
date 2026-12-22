@@ -141,7 +141,6 @@ pub enum EgressFrameReply {
 pub enum EgressFrame {
     Prompt(EgressFrameRequest),
     Mint(MintRequest),
-    Revoke(RevokeRequest),
     Reach(ReachRequest),
 }
 
@@ -151,7 +150,6 @@ pub enum EgressFrame {
 pub enum EgressSocketReply {
     Prompt(EgressFrameReply),
     Mint(MintReply),
-    Revoke(RevokeReply),
     Reach(ReachReply),
     /// The deputy had no free slot: the frame was read and discarded, and nothing left the host.
     AtCapacity,
@@ -310,39 +308,6 @@ pub enum ForgeStatus {
     NotFound,
     Unprocessable,
     Other,
-}
-
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevokeRequest {
-    pub task: String,
-    pub agent: String,
-    pub class: String,
-    pub kind: String,
-    pub app: String,
-    pub set: u8,
-    pub for_revocation: crate::SealedCredentialBytes,
-}
-
-impl std::fmt::Debug for RevokeRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RevokeRequest")
-            .field("task", &self.task)
-            .field("agent", &self.agent)
-            .field("class", &self.class)
-            .field("kind", &self.kind)
-            .field("app", &self.app)
-            .field("set", &self.set)
-            .field("for_revocation", &self.for_revocation)
-            .finish()
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RevokeReply {
-    Revoked,
-    AlreadyGone,
-    Refused(MintRefusal),
 }
 
 pub const REACH_ASKS_MAX: usize = 8;
@@ -1514,18 +1479,6 @@ mod tests {
         }
     }
 
-    fn revoke() -> RevokeRequest {
-        RevokeRequest {
-            task: "task-1".into(),
-            agent: "coder".into(),
-            class: "github".into(),
-            kind: "github-app-installation".into(),
-            app: "maknae-bot".into(),
-            set: 1,
-            for_revocation: sealed(crate::SEALED_KEY_MIN_BYTES, 0x52),
-        }
-    }
-
     fn frame_bytes(f: &EgressFrame) -> Vec<u8> {
         crate::encode_egress_frame(f, EGRESS_REQUEST_FRAME_ENCODE_BYTES)
             .unwrap()
@@ -1574,8 +1527,6 @@ mod tests {
         let f = EgressFrame::Mint(mint());
         let buf = frame_bytes(&f);
         assert_eq!(crate::decode_egress_frame(&buf).unwrap(), f);
-        let r = EgressFrame::Revoke(revoke());
-        assert_eq!(crate::decode_egress_frame(&frame_bytes(&r)).unwrap(), r);
 
         for (p, wire) in [
             (GithubPermission::Contents, "contents"),
@@ -1682,12 +1633,6 @@ mod tests {
         )
         .is_err());
 
-        let mut v: ciborium::Value =
-            ciborium::from_reader(&frame_bytes(&EgressFrame::Revoke(revoke()))[..]).unwrap();
-        *field(field(&mut v, "revoke"), "for_revocation") =
-            ciborium::Value::Bytes(vec![3; crate::SEALED_KEY_MAX_BYTES + 1]);
-        assert!(crate::decode_egress_frame(&cbor(&v)).is_err());
-
         let reply = EgressSocketReply::Mint(MintReply::Minted(vec![SealedCredential {
             set: 0,
             expires_at: "2026-11-19T10:00:00Z".into(),
@@ -1707,14 +1652,10 @@ mod tests {
     }
 
     #[test]
-    fn mint_and_revoke_debug_show_lengths_and_counts_only() {
+    fn mint_debug_shows_lengths_and_counts_only() {
         assert_eq!(
             format!("{:?}", mint()),
             r#"MintRequest { task: "task-1", agent: "coder", class: "github", kind: "github-app-installation", app: "maknae-bot", sets: <2 sets> }"#
-        );
-        assert_eq!(
-            format!("{:?}", revoke()),
-            r#"RevokeRequest { task: "task-1", agent: "coder", class: "github", kind: "github-app-installation", app: "maknae-bot", set: 1, for_revocation: SealedCredentialBytes(<127 bytes>) }"#
         );
         let cred = SealedCredential {
             set: 0,
@@ -1756,7 +1697,7 @@ mod tests {
     }
 
     #[test]
-    fn refusals_round_trip_on_both_credential_replies() {
+    fn refusals_round_trip_on_the_mint_reply() {
         for refusal in [
             MintRefusal::Request,
             MintRefusal::Signer,
@@ -1768,23 +1709,29 @@ mod tests {
             MintRefusal::Forge(ForgeStatus::Unprocessable),
             MintRefusal::Forge(ForgeStatus::Other),
         ] {
-            for r in [
-                EgressSocketReply::Mint(MintReply::Refused(refusal)),
-                EgressSocketReply::Revoke(RevokeReply::Refused(refusal)),
-            ] {
-                let buf =
-                    crate::encode_egress_socket_reply(&r, EGRESS_REPLY_FRAME_ENCODE_BYTES).unwrap();
-                assert_eq!(crate::decode_egress_socket_reply(&buf).unwrap(), r);
-            }
-        }
-        for r in [
-            EgressSocketReply::Revoke(RevokeReply::Revoked),
-            EgressSocketReply::Revoke(RevokeReply::AlreadyGone),
-        ] {
+            let r = EgressSocketReply::Mint(MintReply::Refused(refusal));
             let buf =
                 crate::encode_egress_socket_reply(&r, EGRESS_REPLY_FRAME_ENCODE_BYTES).unwrap();
             assert_eq!(crate::decode_egress_socket_reply(&buf).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn a_revoke_is_no_frame_of_the_data_socket() {
+        let tagged = |tag: &str| {
+            cbor(&ciborium::Value::Map(vec![(
+                tag.into(),
+                ciborium::Value::Map(Vec::new()),
+            )]))
+        };
+        let msg = crate::decode_egress_frame(&tagged("revoke"))
+            .expect_err("revoke is an order, not a frame")
+            .to_string();
+        assert!(msg.contains("unknown variant `revoke`"), "{msg}");
+        let msg = crate::decode_egress_socket_reply(&tagged("revoke"))
+            .expect_err("revoke is an order reply, not a socket reply")
+            .to_string();
+        assert!(msg.contains("unknown variant `revoke`"), "{msg}");
     }
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";

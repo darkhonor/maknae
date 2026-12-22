@@ -197,22 +197,26 @@ impl AgentLogin {
     }
 }
 
-/// A control-plane member's login (#874). Runners and helpers name theirs by convention; the Egress
-/// Daemon's is read from its own configuration by its binary.
+/// A control-plane member that reads `maknaed`'s configuration (#874); a helper names its agent's.
 pub enum Member {
     Runner(Audience),
-    Egress(EgressLogin),
     Helper(AgentLogin),
 }
 
-/// The Egress Daemon's AppRole login: where its SecretID is read from, as `from_document` reads the
-/// kernel's. A `$CREDENTIALS_DIRECTORY` entry wins; with that unset, the System-keychain pointer.
+/// The Egress Daemon's plane login (#874), from its own files: `maknae.yaml` is denied to it. A
+/// `$CREDENTIALS_DIRECTORY` entry holds its SecretID; with that unset, the System-keychain pointer.
 #[derive(Clone, Debug)]
 pub struct EgressLogin {
+    pub addr: String,
+    pub trust_domain: String,
+    pub pki_int_mount: String,
+    pub plane_key: PlaneKey,
     pub approle_mount: String,
     pub role_id: String,
     /// The credential's name under `$CREDENTIALS_DIRECTORY`.
     pub credential: String,
+    /// Holds `maknae-root-ca.crt`, `maknae-int-ca.crt` and `vault-ca.crt`.
+    pub ca_dir: PathBuf,
     /// The directory holding the keychain pointer file.
     pub keychain_dir: PathBuf,
 }
@@ -705,7 +709,7 @@ impl PlaneClient {
                 plane_key: login.plane_key,
             },
             &login.addr,
-            &login.config_dir,
+            &login.config_dir.join("tls"),
             auth,
             AGENT_SECRET_SOURCE,
         )
@@ -765,57 +769,78 @@ impl PlaneClient {
                 client.secret_source_kind = CredentialSourceKind::CredentialsDirectory;
                 Ok(client)
             }
-            Member::Egress(login) => {
-                maknae_config::mount_path_is_acceptable(&login.approle_mount).map_err(|why| {
-                    VaultError::InvalidMount(format!("egress approle_mount {why}"))
-                })?;
-                if login.role_id.trim().is_empty() {
-                    return Err(VaultError::ConfigShape {
-                        key: "role_id",
-                        want: "a non-empty AppRole RoleID",
-                    });
-                }
-                let pointer = match credentials_dir_env {
-                    None => crate::keychain::observe_pointer(
-                        &login.keychain_dir,
-                        crate::KeychainPlane::EgressSecretId,
-                    )?,
-                    Some(_) => None,
-                };
-                let src = crate::secret_source::resolve_egress_login_source(
-                    credentials_dir_env,
-                    &login.credential,
-                    pointer.as_deref(),
-                )?;
-                let secret_id = match &src {
-                    DaemonSecretSource::CredentialsDirectory(path) => {
-                        read_member_secret(path, "egress SecretID")?
-                    }
-                    DaemonSecretSource::Keychain(pointer) => {
-                        let text = crate::keychain::read_plane_secret(
-                            pointer,
-                            crate::KeychainPlane::EgressSecretId,
-                        )?;
-                        MaknaeSecret::new(text).map_err(|e| secret_error("egress SecretID", e))?
-                    }
-                    DaemonSecretSource::PlaintextPath(_) => {
-                        return Err(VaultError::CredentialSource(
-                            "the egress SecretID has no plaintext source".to_string(),
-                        ))
-                    }
-                };
-                let mut client = Self::build(doc, dir, Plane::Egress, |_| {
-                    Ok(PlaneAuth::AppRole(AppRoleAuth {
-                        role_id: login.role_id.clone(),
-                        secret_id,
-                        approle_mount: login.approle_mount.clone(),
-                    }))
-                })?;
-                client.secret_source_kind = CredentialSourceKind::from(&src);
-                Ok(client)
-            }
             Member::Helper(login) => Self::helper_in(&login, credentials_dir_env),
         }
+    }
+
+    /// The Egress Daemon's client (#874), from its own login alone; `credentials_dir_env` is
+    /// `$CREDENTIALS_DIRECTORY` as the daemon read it.
+    pub fn for_egress(
+        login: &EgressLogin,
+        credentials_dir_env: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        assert_fips_provider()?;
+        validate_vault_addr(&login.addr)?;
+        validate_deployment_id(&login.trust_domain)?;
+        for (key, mount) in [
+            ("approle_mount", &login.approle_mount),
+            ("pki_int_mount", &login.pki_int_mount),
+        ] {
+            maknae_config::mount_path_is_acceptable(mount)
+                .map_err(|why| VaultError::InvalidMount(format!("egress {key} {why}")))?;
+        }
+        if login.role_id.trim().is_empty() {
+            return Err(VaultError::ConfigShape {
+                key: "role_id",
+                want: "a non-empty AppRole RoleID",
+            });
+        }
+        let _ca = crate::ca::load_ca_pin_in(&login.ca_dir)?;
+        let pointer = match credentials_dir_env {
+            None => crate::keychain::observe_pointer(
+                &login.keychain_dir,
+                crate::KeychainPlane::EgressSecretId,
+            )?,
+            Some(_) => None,
+        };
+        let src = crate::secret_source::resolve_egress_login_source(
+            credentials_dir_env,
+            &login.credential,
+            pointer.as_deref(),
+        )?;
+        let secret_id = match &src {
+            DaemonSecretSource::CredentialsDirectory(path) => {
+                read_member_secret(path, "egress SecretID")?
+            }
+            DaemonSecretSource::Keychain(pointer) => {
+                let text = crate::keychain::read_plane_secret(
+                    pointer,
+                    crate::KeychainPlane::EgressSecretId,
+                )?;
+                MaknaeSecret::new(text).map_err(|e| secret_error("egress SecretID", e))?
+            }
+            DaemonSecretSource::PlaintextPath(_) => {
+                return Err(VaultError::CredentialSource(
+                    "the egress SecretID has no plaintext source".to_string(),
+                ))
+            }
+        };
+        Self::assemble(
+            Signing {
+                subject: PlaneSubject::Fixed(Plane::Egress),
+                deployment_id: login.trust_domain.clone(),
+                pki_int_mount: login.pki_int_mount.clone(),
+                plane_key: login.plane_key,
+            },
+            &login.addr,
+            &login.ca_dir,
+            PlaneAuth::AppRole(AppRoleAuth {
+                role_id: login.role_id.clone(),
+                secret_id,
+                approle_mount: login.approle_mount.clone(),
+            }),
+            CredentialSourceKind::from(&src),
+        )
     }
 
     fn build(
@@ -837,7 +862,7 @@ impl PlaneClient {
                 plane_key: cfg.plane_key,
             },
             &cfg.addr,
-            dir,
+            &dir.join("tls"),
             auth,
             CredentialSourceKind::PlaintextPath,
         )
@@ -846,11 +871,11 @@ impl PlaneClient {
     fn assemble(
         signing: Signing,
         addr: &str,
-        dir: &Path,
+        tls: &Path,
         auth: PlaneAuth,
         secret_source_kind: CredentialSourceKind,
     ) -> Result<Self, VaultError> {
-        let vault_ca = dir.join("tls").join("vault-ca.crt");
+        let vault_ca = tls.join("vault-ca.crt");
         let settings = plane_settings(addr, &vault_ca)?;
         let mut client = VaultClient::new(settings).map_err(|e| {
             VaultError::Auth(format!("vault client: {}", crate::vault_error_text(&e)))
@@ -2194,9 +2219,14 @@ mod tests {
 
     fn egress_login(dir: &Path) -> EgressLogin {
         EgressLogin {
+            addr: DEAD_VAULT.into(),
+            trust_domain: "egress-td-sentinel".into(),
+            pki_int_mount: "egress-pki-sentinel".into(),
+            plane_key: PlaneKey::MlDsa87,
             approle_mount: "egress-approle-sentinel".into(),
             role_id: "egress-role-sentinel".into(),
             credential: crate::EGRESS_SECRET_ID_CRED_NAME.into(),
+            ca_dir: dir.join("tls"),
             keychain_dir: dir.to_path_buf(),
         }
     }
@@ -2304,77 +2334,85 @@ mod tests {
     }
 
     #[test]
-    fn egress_for_member_reads_its_existing_credential() {
+    fn the_egress_client_is_built_from_its_own_login_alone() {
         let fx = DispatchFixture::with_addr("member-egress", DEAD_VAULT, "");
         let creds = credentials(&[(crate::EGRESS_SECRET_ID_CRED_NAME, "egress-secret\n")]);
+        let env = creds.path().to_str();
         let login = egress_login(&fx.0);
-        let client = PlaneClient::for_member_in(
-            &fx.doc(),
-            &fx.0,
-            Member::Egress(login.clone()),
-            creds.path().to_str(),
-        )
-        .unwrap();
+        let client = PlaneClient::for_egress(&login, env).unwrap();
         let auth = approle(&client);
         assert_eq!(auth.role_id, "egress-role-sentinel");
         assert_eq!(auth.secret_id.expose(), "egress-secret");
         assert_eq!(auth.approle_mount, "egress-approle-sentinel");
         assert_eq!(client.subject, PlaneSubject::Fixed(Plane::Egress));
+        assert_eq!(client.deployment_id(), "egress-td-sentinel");
+        assert_eq!(client.pki_int_mount, "egress-pki-sentinel");
+        assert_eq!(client.vault_addr, DEAD_VAULT);
+        assert_eq!(client.vault_ca, fx.0.join("tls/vault-ca.crt"));
         assert_eq!(
             client.secret_source(),
             CredentialSourceKind::CredentialsDirectory
         );
-        let renamed = EgressLogin {
-            credential: "other-name".into(),
-            ..login.clone()
-        };
+        let refused = |login: EgressLogin| PlaneClient::for_egress(&login, env).err();
         assert!(matches!(
-            PlaneClient::for_member_in(
-                &fx.doc(),
-                &fx.0,
-                Member::Egress(renamed),
-                creds.path().to_str(),
-            ),
-            Err(VaultError::Io { path, .. }) if path.ends_with("other-name")
+            refused(EgressLogin {
+                credential: "other-name".into(),
+                ..login.clone()
+            }),
+            Some(VaultError::Io { path, .. }) if path.ends_with("other-name")
         ));
-        let blank_role = EgressLogin {
-            role_id: " ".into(),
-            ..login.clone()
-        };
         assert!(matches!(
-            PlaneClient::for_member_in(
-                &fx.doc(),
-                &fx.0,
-                Member::Egress(blank_role),
-                creds.path().to_str(),
-            ),
-            Err(VaultError::ConfigShape { key: "role_id", .. })
+            refused(EgressLogin {
+                role_id: " ".into(),
+                ..login.clone()
+            }),
+            Some(VaultError::ConfigShape { key: "role_id", .. })
         ));
-        let bad_mount = EgressLogin {
-            approle_mount: "auth/x".into(),
-            ..login
-        };
         assert!(matches!(
-            PlaneClient::for_member_in(
-                &fx.doc(),
-                &fx.0,
-                Member::Egress(bad_mount),
-                creds.path().to_str(),
-            ),
-            Err(VaultError::InvalidMount(m)) if m.starts_with("egress approle_mount")
+            refused(EgressLogin {
+                approle_mount: "auth/x".into(),
+                ..login.clone()
+            }),
+            Some(VaultError::InvalidMount(m)) if m.starts_with("egress approle_mount")
+        ));
+        assert!(matches!(
+            refused(EgressLogin {
+                pki_int_mount: "auth/x".into(),
+                ..login.clone()
+            }),
+            Some(VaultError::InvalidMount(m)) if m.starts_with("egress pki_int_mount")
+        ));
+        assert!(matches!(
+            refused(EgressLogin {
+                addr: "http://127.0.0.1:1".into(),
+                ..login.clone()
+            }),
+            Some(VaultError::InvalidAddr(_))
+        ));
+        assert!(matches!(
+            refused(EgressLogin {
+                trust_domain: "Not A Domain".into(),
+                ..login.clone()
+            }),
+            Some(VaultError::InvalidDeploymentId(_))
+        ));
+        assert!(matches!(
+            refused(EgressLogin {
+                ca_dir: fx.0.clone(),
+                ..login
+            }),
+            Some(VaultError::Io { path, .. }) if path.ends_with("maknae-root-ca.crt")
         ));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn egress_for_member_resolves_the_keychain_pointer_on_darwin() {
+    fn the_egress_client_resolves_the_keychain_pointer_on_darwin() {
         let fx = DispatchFixture::with_addr("member-egress-keychain", DEAD_VAULT, "");
-        let none =
-            PlaneClient::for_member_in(&fx.doc(), &fx.0, Member::Egress(egress_login(&fx.0)), None);
+        let none = PlaneClient::for_egress(&egress_login(&fx.0), None);
         assert!(matches!(none, Err(VaultError::CredentialSource(_))));
         std::fs::write(fx.0.join(crate::KeychainPlane::Egress.pointer_file()), "").unwrap();
-        let seal_key_only =
-            PlaneClient::for_member_in(&fx.doc(), &fx.0, Member::Egress(egress_login(&fx.0)), None);
+        let seal_key_only = PlaneClient::for_egress(&egress_login(&fx.0), None);
         assert!(matches!(
             seal_key_only,
             Err(VaultError::CredentialSource(_))
@@ -2382,8 +2420,7 @@ mod tests {
         let pointer =
             fx.0.join(crate::KeychainPlane::EgressSecretId.pointer_file());
         std::fs::write(&pointer, "").unwrap();
-        let reached =
-            PlaneClient::for_member_in(&fx.doc(), &fx.0, Member::Egress(egress_login(&fx.0)), None);
+        let reached = PlaneClient::for_egress(&egress_login(&fx.0), None);
         assert!(matches!(reached, Err(VaultError::WrongAccount { .. })));
     }
 

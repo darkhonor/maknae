@@ -182,6 +182,36 @@ fn minter_state(
     MintingState::Ready(Arc::new(ServiceSigner::new(login)), config)
 }
 
+/// The plane client's login (#874): minting's AppRole, from the files minting reads, and the
+/// plane facts enroll writes into the bounds file.
+pub(crate) fn plane_login(
+    file: Option<&MintingFile>,
+    egress_dir: &Path,
+    vault_addr: &str,
+    plane: &maknae_config::EgressPlane,
+    read: &dyn MintingReads,
+) -> Result<maknae_vault::EgressLogin, String> {
+    let Some(config) = file.and_then(MintingFile::minting) else {
+        return Err("minting.yaml has no vault section naming the AppRole mount".into());
+    };
+    let plane_key = maknae_crypto::plane_key::PlaneKey::parse(&plane.plane_key)
+        .ok_or_else(|| format!("unknown plane key {:?}", plane.plane_key))?;
+    let role_id = read
+        .role_id(&egress_dir.join(MINT_ROLE_ID_FILE))
+        .map_err(|e| format!("the role id could not be read: {e}"))?;
+    Ok(maknae_vault::EgressLogin {
+        addr: vault_addr.to_string(),
+        trust_domain: plane.trust_domain.clone(),
+        pki_int_mount: plane.pki_int_mount.clone(),
+        plane_key,
+        approle_mount: config.vault.approle_mount.clone(),
+        role_id,
+        credential: maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
+        ca_dir: egress_dir.to_path_buf(),
+        keychain_dir: egress_dir.to_path_buf(),
+    })
+}
+
 fn unavailable(why: &'static str, e: impl Display) -> MintingState {
     journal(format_args!("minting is unavailable: {why}: {e}"));
     MintingState::Unavailable(why)
@@ -548,8 +578,8 @@ mod tests {
         })
     }
 
-    fn revoke_frame() -> EgressFrame {
-        EgressFrame::Revoke(RevokeRequest {
+    fn revoke_request() -> RevokeRequest {
+        RevokeRequest {
             task: "task-1".into(),
             agent: "coder".into(),
             class: "git-write".into(),
@@ -558,7 +588,7 @@ mod tests {
             set: 0,
             for_revocation: SealedCredentialBytes::new(vec![5; maknae_proto::SEALED_KEY_MIN_BYTES])
                 .unwrap(),
-        })
+        }
     }
 
     fn set(repo: &str) -> PermissionSet {
@@ -697,13 +727,9 @@ mod tests {
                 )))
             );
         }
-        let (out, reply) = served_frame(&revoke_frame(), Some(&*m));
-        assert_eq!(out, Ok(()));
         assert_eq!(
-            reply,
-            Some(EgressSocketReply::Revoke(RevokeReply::Refused(
-                MintRefusal::Signer
-            )))
+            crate::control::revoke(Some(&*m), &revoke_request()),
+            RevokeReply::Refused(MintRefusal::Signer)
         );
     }
 
@@ -765,15 +791,73 @@ mod tests {
         assert!(live.tokens.is_empty());
         m.revoke_all(live);
 
-        let EgressFrame::Revoke(r) = revoke_frame() else {
-            unreachable!()
-        };
+        let r = revoke_request();
         let agent = AgentId::parse("coder").unwrap();
         assert_eq!(
             m.revoke(&r, &agent, &cfg.github_apps["deploy"]),
             RevokeReply::Refused(MintRefusal::Request),
             "a blob not sealed to this key does not open"
         );
+    }
+
+    #[test]
+    fn the_plane_login_is_mintings_approle_with_the_bounds_plane_facts() {
+        let plane = maknae_config::EgressPlane {
+            trust_domain: "td-sentinel".into(),
+            pki_int_mount: "pki-sentinel".into(),
+            plane_key: "ml-dsa-87".into(),
+        };
+        let reads = Reads::new(Ok(None), Ok("role-sentinel"), Err(()));
+        let egress = Path::new(EGRESS);
+        let mint = file(MINTING_YAML);
+        let got = plane_login(
+            Some(&mint),
+            egress,
+            "https://vault.example:8200",
+            &plane,
+            &reads,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                got.addr.as_str(),
+                got.trust_domain.as_str(),
+                got.pki_int_mount.as_str(),
+                got.plane_key,
+                got.approle_mount.as_str(),
+                got.role_id.as_str(),
+                got.credential.as_str(),
+                got.ca_dir.as_path(),
+                got.keychain_dir.as_path(),
+            ),
+            (
+                "https://vault.example:8200",
+                "td-sentinel",
+                "pki-sentinel",
+                maknae_crypto::plane_key::PlaneKey::MlDsa87,
+                "approle-mint",
+                "role-sentinel",
+                maknae_vault::EGRESS_SECRET_ID_CRED_NAME,
+                egress,
+                egress,
+            )
+        );
+        assert_eq!(reads.calls(), [("role-id", role_id_file())]);
+
+        let apis = file(APIS_ONLY_YAML);
+        for none in [None, Some(&apis)] {
+            let err = plane_login(none, egress, "https://v", &plane, &reads).unwrap_err();
+            assert!(err.contains("no vault section"), "{err}");
+        }
+        let bad = maknae_config::EgressPlane {
+            plane_key: "rsa-sentinel".into(),
+            ..plane.clone()
+        };
+        let err = plane_login(Some(&mint), egress, "https://v", &bad, &reads).unwrap_err();
+        assert!(err.contains("rsa-sentinel"), "{err}");
+        let no_role = Reads::new(Ok(None), Err(()), Ok("secret"));
+        let err = plane_login(Some(&mint), egress, "https://v", &plane, &no_role).unwrap_err();
+        assert!(err.contains("the role id could not be read"), "{err}");
     }
 
     #[test]
@@ -810,9 +894,7 @@ mod tests {
         assert!(live.tokens.is_empty());
         assert_eq!(live.api, cfg.github_apps["deploy"].api);
 
-        let EgressFrame::Revoke(r) = revoke_frame() else {
-            unreachable!()
-        };
+        let r = revoke_request();
         let agent = AgentId::parse("coder").unwrap();
         assert_eq!(
             m.revoke(&r, &agent, &cfg.github_apps["deploy"]),
