@@ -771,6 +771,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_forge_asked_for_with_no_delivery_reads_no_token_and_is_not_available() {
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
+            request(&mut s).await;
+            let asked = Payload::RunCredentials {
+                own_forge: Some(OwnForge {
+                    server: FORGE.into(),
+                    delivery: Default::default(),
+                }),
+            };
+            answer(&mut s, FrameClass::Prompt, RespResult::Ok(asked)).await;
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest).await;
+            let _ = closed_tx.send(rest.is_empty());
+        })]);
+        let mut logins = Logins {
+            token: "sentinel-874-own-token",
+            asked: Vec::new(),
+        };
+        let (got, diagnostics) = run_owning(&kernel, call(), &mut logins).await;
+        kernel.finish().await;
+        assert!(matches!(got, ConfiguredOutcome::NotAvailable), "{got:?}");
+        assert_eq!(
+            diagnostics,
+            ["maknae: the kernel asked for a forge credential with no delivery"]
+        );
+        assert!(logins.asked.is_empty(), "{:?}", logins.asked);
+        assert!(closed_rx.await.unwrap(), "nothing follows the request");
+    }
+
+    #[tokio::test]
     async fn a_token_too_short_to_screen_withholds_the_output() {
         let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
             tool_run_asking(&mut s, Some(own_forge(FORGE))).await;

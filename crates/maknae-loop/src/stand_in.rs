@@ -132,11 +132,6 @@ impl StandIn {
         self.shared.gate.observe().exits
     }
 
-    /// `stop_all` calls from any launcher; the dead-man is not one.
-    pub fn stop_calls(&self) -> usize {
-        self.shared.gate.observe().stop_calls
-    }
-
     /// Every later launch writes `stdout` and `stderr`, then exits with `code`.
     pub fn target_prints(&self, stdout: &'static [u8], stderr: &'static [u8], code: i32) {
         *self
