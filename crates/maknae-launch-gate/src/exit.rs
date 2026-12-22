@@ -22,6 +22,12 @@ impl From<String> for End {
     }
 }
 
+impl From<&str> for End {
+    fn from(why: &str) -> Self {
+        End::Refused(why.to_owned())
+    }
+}
+
 /// 0 when `ended` is a stop; otherwise 1, with `name`'s refusal or end written to `err`.
 pub fn status(name: &str, ended: Result<(), End>, err: &mut impl Write) -> u8 {
     match ended {
@@ -58,6 +64,7 @@ mod tests {
         );
         assert_eq!(said, b"sentinel-874: stopped serving: gone\n");
         assert_eq!(End::Ended("gone".into()).to_string(), "gone");
+        assert_eq!(End::from("why"), End::Refused("why".into()));
         assert_eq!(End::Refused("why".into()).to_string(), "why");
     }
 
