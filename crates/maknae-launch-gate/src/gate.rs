@@ -138,6 +138,7 @@ pub struct Registration {
 struct Running {
     launcher: LauncherId,
     seq: u64,
+    #[cfg(any(test, feature = "test-support"))]
     task: Option<TaskId>,
     deadline: u64,
     cut: watch::Sender<Option<Cut>>,
@@ -445,6 +446,7 @@ impl Gate {
             Running {
                 launcher: reg.launcher,
                 seq: reg.seq,
+                #[cfg(any(test, feature = "test-support"))]
                 task,
                 deadline,
                 cut: tx,
