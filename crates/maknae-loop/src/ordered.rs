@@ -588,6 +588,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_diagnostic_on_the_front_ends_relay_is_not_available() {
+        let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
+            tool_run(&mut s).await;
+            started(&mut s, FrameClass::Prompt).await;
+            let text = maknae_proto::component::ReportText::scrub(b"sentinel-874-cause");
+            framed(&mut s, &RunOutput::Diagnostic(text)).await;
+        })]);
+        let (got, diagnostics) = run(&kernel, call()).await;
+        kernel.finish().await;
+        assert!(matches!(got, ConfiguredOutcome::NotAvailable), "{got:?}");
+        assert_eq!(
+            diagnostics,
+            ["maknae: the tool run's relay: a diagnostic frame on the front end's relay"]
+        );
+        assert_eq!(kernel.dials(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reattach_that_is_refused_names_another_run_or_fails_is_not_available() {
+        let other = InvocationId([0x88; 16]);
+        let refused = maknae_proto::ProtoError {
+            code: maknae_proto::ProtoErrCode::Unauthorized,
+            message: "not authorized".into(),
+        };
+        let lost = || {
+            serve(|mut s: DuplexStream| async move {
+                tool_run(&mut s).await;
+                started(&mut s, FrameClass::Prompt).await;
+            })
+        };
+        let cases: Vec<(Vec<Serve>, Option<Vec<&str>>)> = vec![
+            (
+                vec![
+                    lost(),
+                    serve(move |mut s: DuplexStream| async move {
+                        request(&mut s).await;
+                        answer(&mut s, FrameClass::Control, RespResult::Err(refused)).await;
+                    }),
+                ],
+                Some(vec![]),
+            ),
+            (
+                vec![
+                    lost(),
+                    serve(move |mut s: DuplexStream| async move {
+                        request(&mut s).await;
+                        let started = Payload::RunStarted {
+                            invocation: other,
+                            release: Release::Output,
+                        };
+                        answer(&mut s, FrameClass::Control, RespResult::Ok(started)).await;
+                    }),
+                ],
+                Some(vec!["maknae: the kernel reattached another tool run"]),
+            ),
+            (vec![lost()], None),
+        ];
+        for (n, (serves, want)) in cases.into_iter().enumerate() {
+            let kernel = Kernel::serving(serves);
+            let (got, diagnostics) = run(&kernel, call()).await;
+            kernel.finish().await;
+            assert!(
+                matches!(got, ConfiguredOutcome::NotAvailable),
+                "{n}: {got:?}"
+            );
+            assert_eq!(kernel.dials(), 2, "{n}");
+            match want {
+                Some(want) => assert_eq!(diagnostics, want, "{n}"),
+                None => assert_eq!(diagnostics.len(), 1, "{n}: {diagnostics:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_run_sends_its_input_files() {
+        let seen = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&seen);
+        let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
+            let (_, _, inputs) = tool_run(&mut s).await;
+            *kept.lock().unwrap() = Some(inputs);
+            started(&mut s, FrameClass::Prompt).await;
+            output_and_exit(&mut s, RunDown::Exit(WireExit::Code(0))).await;
+        })]);
+        let mut ordered = call();
+        ordered.inputs.files = vec![(
+            "/run/maknae/slots/body".into(),
+            Zeroizing::new(b"sentinel-874-file".to_vec()),
+        )];
+        let (got, _) = run(&kernel, ordered).await;
+        kernel.finish().await;
+        assert!(matches!(got, ConfiguredOutcome::Exited { .. }), "{got:?}");
+        let inputs = seen.lock().unwrap().take().unwrap();
+        let files: Vec<_> = inputs
+            .files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.0.to_vec()))
+            .collect();
+        assert_eq!(
+            files,
+            [("/run/maknae/slots/body", b"sentinel-874-file".to_vec())]
+        );
+    }
+
+    #[tokio::test]
     async fn a_stop_mid_run_closes_the_connection_and_reads_stopped() {
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
