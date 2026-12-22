@@ -38,7 +38,6 @@ const EPHEMERAL: &str = "installed-live-845-eph";
 const SMALL: &str = "installed-live-845-oom";
 const FORGE: &str = "installed-live-845.forge";
 const BASE: &str = "t845/x";
-const OWN_TOKEN: &str = "sentinel-845-own-forge-token";
 const INPUT: &str = "sentinel-845-input";
 const HOLD: &str = "touch running; exec sleep 600";
 
@@ -136,6 +135,55 @@ shapes:
     argv: [-c, "cat /run/maknae/credentials/git-credentials > cred 2> cred.err; cat \"$0\" > body; touch running; exec sleep 600", "{body}"]
     slots:
       body: { at: file, description: "The input." }
+"#;
+
+/// The person's forge token for `FORGE`, which the rig mints at `rootful-up`.
+fn own_token() -> String {
+    input("MAKNAE_845_OWN_TOKEN")
+}
+
+/// The `apis:` entry the rig adds to the Egress Daemon's `minting.yaml`, so intake observes the
+/// tasker's reach on `FORGE` at the stand-in, `@API@`.
+pub const MINTING_API: &str =
+    "  installed-live-845.forge:\n    provider: github\n    api: https://@API@\n";
+
+/// The stand-in's answer to `GET /repos/t845/x`: a repository the token may read.
+pub const FORGE_REPO: &str = r#"{"id":845,"name":"x","full_name":"t845/x","private":true,"fork":false,"permissions":{"admin":false,"maintain":false,"push":false,"triage":false,"pull":true}}"#;
+
+/// The forge stand-in: `GET /repos/<base>` with the token as its bearer is answered with the
+/// reply file, any other bearer 401 and any other request 404. With a cert and key it serves
+/// TLS. Arguments: address, port (0 picks one), token file, reply file, base, [cert, key].
+pub const FORGE_STAND_IN: &str = r#"import http.server, ssl, sys
+addr, port, token_file, reply_file, base = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+with open(token_file) as f:
+    token = f.read().strip()
+with open(reply_file, "rb") as f:
+    reply = f.read()
+class Forge(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def answer(self, code, body):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path != "/repos/" + base:
+            return self.answer(404, b'{"message":"Not Found"}')
+        if self.headers.get("Authorization") != "Bearer " + token:
+            return self.answer(401, b'{"message":"Bad credentials"}')
+        self.answer(200, reply)
+    def log_message(self, fmt, *args):
+        sys.stderr.write("forge: %s %s\n" % (self.command, self.path))
+server = http.server.HTTPServer((addr, port), Forge)
+if len(sys.argv) == 8:
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_cert_chain(sys.argv[6], sys.argv[7])
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+print("LISTENING %d" % server.server_address[1], flush=True)
+server.serve_forever()
 "#;
 
 /// The forge the credentialed entries' conversations are bound to.
@@ -1081,6 +1129,7 @@ async fn stopping_a_launch_removes_the_container() {
 #[ignore = "drives the installed kernel and runner; run through installed_live.sh rootful-run"]
 async fn a_proxied_tool_and_its_pull_reach_maknae_proxy_as_the_caller() {
     let c = caller();
+    observe(&["forget-image", c.aud.name(), &c.uid.to_string()]);
     let mark = trail_mark();
     let registry = input("MAKNAE_845_REGISTRY");
     let script = format!(
@@ -1679,7 +1728,7 @@ fn holds(needle: &str) -> String {
 fn assert_env_credential(ws: &Path) {
     let env = fs::read_to_string(ws.join("env")).unwrap_or_default();
     match caller().aud {
-        Audience::People => assert_eq!(env.trim(), OWN_TOKEN, "the tool has its credential"),
+        Audience::People => assert_eq!(env.trim(), own_token(), "the tool has its credential"),
         Audience::Agents => assert_eq!(env.trim(), "", "an agent's tool got a credential"),
     }
 }
@@ -1691,7 +1740,7 @@ async fn an_env_credential_never_reaches_the_persistent_state_tree() {
     let (exit, ran, held) = RLaunch::shape(ENV_ENTRY, "hold.env", &[])
         .held(|ws, _| {
             assert_env_credential(ws);
-            holds(OWN_TOKEN)
+            holds(&own_token())
         })
         .await;
     assert_stopped(&exit);
@@ -1721,7 +1770,7 @@ async fn an_env_credential_is_in_no_tree_once_the_restarted_runner_has_swept() {
             tokio::task::block_in_place(|| {
                 let hex = running(&before);
                 assert_env_credential(&ws);
-                let held = holds(OWN_TOKEN);
+                let held = holds(&own_token());
                 observe(&["restart", caller().aud.name()]);
                 (hex, held)
             })
@@ -1736,7 +1785,7 @@ async fn an_env_credential_is_in_no_tree_once_the_restarted_runner_has_swept() {
     }
     ran.invocation = Some(hex);
     ran.assert_gone();
-    let left = holds(OWN_TOKEN);
+    let left = holds(&own_token());
     assert_eq!(left.trim(), "", "the credential outlived the sweep: {left}");
 }
 
@@ -1761,9 +1810,9 @@ async fn a_file_credential_and_an_input_are_the_callers_tools_alone() {
     assert_stopped(&exit);
     let cred = ran.out("cred");
     match c.aud {
-        Audience::People => assert!(cred.contains(OWN_TOKEN), "{}", ran.out("cred.err")),
+        Audience::People => assert!(cred.contains(&own_token()), "{}", ran.out("cred.err")),
         Audience::Agents => assert!(
-            !cred.contains(OWN_TOKEN),
+            !cred.contains(&own_token()),
             "an agent's tool got a credential"
         ),
     }
@@ -1832,8 +1881,7 @@ async fn serve_store_the_persons_forge_token() {
     let path = keys.forge_path(FORGE).unwrap();
     match what.as_str() {
         "put" => {
-            let token =
-                maknae_vault::user_token(maknae_io::Zeroizing::new(OWN_TOKEN.to_string())).unwrap();
+            let token = maknae_vault::user_token(maknae_io::Zeroizing::new(own_token())).unwrap();
             keys.api
                 .write_wrapped(
                     &keys.token,
@@ -1863,6 +1911,31 @@ async fn serve_submit_the_agents_task() {
         return;
     };
     maknae_crypto::init().unwrap();
+    let login = person_login();
+    let keys = &login.keys;
+    let seal_key =
+        maknae_seal::SealPublicKey::from_pem(&maknae_vault::read_seal_pub_pem().unwrap()).unwrap();
+    let sealed = maknae_loop::keys::sealed_forge_token(
+        &maknae_loop::keys::ForgeTokenTarget {
+            kv_mount: &keys.kv_mount,
+            user_prefix: &keys.user_prefix,
+            username: &keys.username,
+            server: FORGE,
+        },
+        &seal_key,
+        |path| async move {
+            keys.api
+                .read_wrapped(
+                    &keys.token,
+                    &keys.kv_mount,
+                    &path,
+                    maknae_vault::USER_KEY_WRAP_TTL,
+                )
+                .await
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the forge token for {FORGE} could not be sealed: {e:?}"));
     let plane = person_plane().await;
     let view = plane
         .tasker()
@@ -1870,7 +1943,7 @@ async fn serve_submit_the_agents_task() {
             &AgentId::parse(&agent).unwrap(),
             SecretText::new("installed-live-845: hold for the rootful suite"),
             vec![base_binding()],
-            ForgeTokens::new(Vec::new()).unwrap(),
+            ForgeTokens::new(vec![sealed]).unwrap(),
         )
         .await
         .unwrap();
@@ -1892,6 +1965,14 @@ fn serve_write_the_rig_config() {
     fs::write(dir.join("sh.yaml"), GRAMMAR).unwrap();
     fs::write(dir.join("forges.yaml"), FORGES).unwrap();
     fs::write(dir.join("grants"), GRANTS.join("\n") + "\n").unwrap();
+    fs::write(
+        dir.join("minting-api.yaml"),
+        MINTING_API.replace("@API@", &input("MAKNAE_845_FORGE_API")),
+    )
+    .unwrap();
+    fs::write(dir.join("forge-repo.json"), FORGE_REPO).unwrap();
+    fs::write(dir.join("forge-stand-in.py"), FORGE_STAND_IN).unwrap();
+    fs::write(dir.join("forge-base"), BASE).unwrap();
 }
 
 #[test]
@@ -1936,4 +2017,183 @@ fn the_rigs_tools_and_grammar_load_with_every_entry_and_shape_enabled() {
             .unwrap();
         assert!(catalog.entry(entry).is_some(), "{grant} names no entry");
     }
+}
+
+/// Opens the seal the person's client made, as the Egress Daemon does, and answers the token
+/// Vault would unwrap to.
+struct StandInOpener {
+    key: maknae_seal::SealPrivateKey,
+    wrapping: &'static str,
+    token: String,
+}
+
+impl maknae_deputy::unseal::ForgeOpener for StandInOpener {
+    async fn open(
+        &self,
+        sealed: &[u8],
+        req: &maknae_deputy::unseal::ForgeOpenRequest<'_>,
+    ) -> Result<MaknaeSecret, maknae_deputy::unseal::OpenFailure> {
+        let opened = maknae_deputy::unseal::open_forge_seal(&self.key, sealed, req)?;
+        assert_eq!(&opened[..], self.wrapping.as_bytes());
+        Ok(maknae_vault::user_token(maknae_io::Zeroizing::new(self.token.clone())).unwrap())
+    }
+}
+
+/// The rig's stand-in, run on loopback without TLS; its port is the one it prints.
+fn forge_stand_in(dir: &Path, token: &str) -> (std::process::Child, u16) {
+    for (name, body) in [
+        ("forge-stand-in.py", FORGE_STAND_IN),
+        ("forge-repo.json", FORGE_REPO),
+        ("token", token),
+    ] {
+        fs::write(dir.join(name), body).unwrap();
+    }
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg(dir.join("forge-stand-in.py"))
+        .args(["127.0.0.1", "0"])
+        .arg(dir.join("token"))
+        .arg(dir.join("forge-repo.json"))
+        .arg(BASE)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3 runs the stand-in");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let port = line
+        .trim()
+        .strip_prefix("LISTENING ")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("the stand-in printed {line:?}"));
+    (child, port)
+}
+
+/// One tasker reach frame for the agent's task, sealed by the person's client code and observed
+/// by the Egress Daemon's driver against the stand-in, the opened token being `opened_to`.
+async fn intake_reach(port: u16, opened_to: &str) -> maknae_proto::ReachReply {
+    let (username, prefix, kv) = ("t845person", "maknae/users", "maknae-kv");
+    let wrapping = "hvs.sentinel-845-wrapping";
+    let key = maknae_seal::SealPrivateKey::generate().unwrap();
+    let sealed = maknae_loop::keys::sealed_forge_token(
+        &maknae_loop::keys::ForgeTokenTarget {
+            kv_mount: kv,
+            user_prefix: prefix,
+            username,
+            server: FORGE,
+        },
+        key.public_key(),
+        |path| async move {
+            Ok(maknae_vault::WrappedSecret {
+                token: maknae_vault::user_token(maknae_io::Zeroizing::new(wrapping.into()))
+                    .unwrap(),
+                ttl: maknae_vault::USER_KEY_WRAP_TTL,
+                creation_path: format!("{kv}/data/{path}"),
+                creation_time: "2026-12-22T00:00:00Z".into(),
+            })
+        },
+    )
+    .await
+    .unwrap();
+    let (server, nonce, sealed) = sealed.into_parts();
+    let sub = maknae_vault::forge_token_subpath(&server).unwrap();
+    let req = maknae_proto::ReachRequest::new(
+        server,
+        "github".into(),
+        20_000,
+        maknae_proto::ReachSide::Tasker {
+            tasker: username.into(),
+            expected_path: maknae_config::user_key_path(prefix, username, sub.as_str()).unwrap(),
+            key_field: maknae_vault::FORGE_TOKEN_FIELD.into(),
+            nonce,
+            sealed,
+        },
+        vec![maknae_proto::RepoAsk {
+            base: BASE.into(),
+            change: None,
+            head: None,
+        }],
+    )
+    .unwrap();
+    let minting = maknae_config::minting_from_document(
+        &maknae_config::load_str(&format!(
+            "apis:\n{}",
+            MINTING_API.replace("@API@", &format!("127.0.0.1:{port}"))
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let bounds = maknae_config::EgressBounds {
+        call_timeout_ms: maknae_config::DEFAULT_CALL_TIMEOUT_MS,
+        kv_mount: kv.into(),
+        user_prefix: prefix.into(),
+        agent_prefix: None,
+        vault_addr: "https://vault.example:8200".into(),
+    };
+    let cfg = maknae_deputy::reach::admit::ReachConfig {
+        file: Some(&minting),
+        minter_ready: false,
+        bounds: &bounds,
+    };
+    let opener = StandInOpener {
+        key,
+        wrapping,
+        token: opened_to.into(),
+    };
+    let github = maknae_deputy::mint::github::GithubClient::loopback_for_tests(&format!(
+        "http://127.0.0.1:{port}"
+    ));
+    let mut journal = |_: &str| {};
+    let mut deps = maknae_deputy::reach::drive::ReachDeps {
+        signer: &maknae_deputy::mint::signer::FakeSigner::signing(b"unused"),
+        opener: &opener,
+        github: &github,
+        gate: &maknae_deputy::reach::drive::ReachGate::new(),
+        clock: &|| None,
+        journal: &mut journal,
+    };
+    maknae_deputy::reach::drive::reach(&req, &cfg, &mut deps).await
+}
+
+#[tokio::test]
+async fn the_rigs_forge_stand_in_answers_intakes_reach_check_for_the_agents_task() {
+    maknae_crypto::init().unwrap();
+    let doc = maknae_config::load_str(FORGES).unwrap();
+    let maknae_config::Value::Map(top) = &doc else {
+        panic!("{FORGES}");
+    };
+    let section = top.iter().find(|(k, _)| k == "forges").map(|(_, v)| v);
+    let forges = maknae_config::forges_from_section(section).unwrap();
+    let forge = forges
+        .iter()
+        .find(|f| f.host == FORGE)
+        .expect("the rig's forge is FORGE");
+    assert!(
+        maknae_forge::forge(forge.provider).reach().is_some(),
+        "intake observes the tasker's reach on the rig's forge"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let token = "sentinel-845-0123456789abcdef";
+    let (mut stand_in, port) = forge_stand_in(dir.path(), token);
+    let reached = intake_reach(port, token).await;
+    let refused = intake_reach(port, "sentinel-845-not-the-token").await;
+    stand_in.kill().unwrap();
+    stand_in.wait().unwrap();
+    let maknae_proto::ReachReply::Observed(seen) = &reached else {
+        panic!("{reached:?}");
+    };
+    let [base] = seen.as_slice() else {
+        panic!("{seen:?}");
+    };
+    assert!(
+        base.base().contains(maknae_proto::ForgeOp::Read) && base.covered(),
+        "{base:?}"
+    );
+    assert!(
+        !matches!(refused, maknae_proto::ReachReply::Observed(_)),
+        "another bearer is answered: {refused:?}"
+    );
 }

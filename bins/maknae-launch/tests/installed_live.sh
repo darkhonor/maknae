@@ -384,6 +384,9 @@ r_exec_log=/run/maknae-tool-run/installed-live-845.exec
 r_reg_user=t845reg
 r_reg_home=/var/lib/installed-live-845-registry
 r_registry_unit=installed-live-845-registry
+r_forge_unit=installed-live-845-forge
+r_forge_port=8443
+r_minting=/etc/maknae/egress/minting.yaml
 r_other=t845other
 r_foreign=/home/t845other/sentinel-845-foreign
 r_marker=installed-live-845
@@ -444,6 +447,8 @@ person=$r_person
 agent=$r_agent
 audit=$r_audit
 audit_mine=$r_libexec/audit-mine
+state=$r_state
+libexec=$r_libexec
 OBS
   cat <<'OBS'
 fail() { echo "observe: $*" >&2; exit 2; }
@@ -612,6 +617,14 @@ for path in sys.argv[1:]:
     ucg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")"
     for f in pids.max memory.max memory.swap.max; do echo "$f $(cat "$ucg/$f")"; done
     echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$ucg/memory.events")" ;;
+  forget-image)
+    aud "$2" >/dev/null; caller_uid "$3"
+    image="$(sed -n 's/^MAKNAE_845_IMAGE=//p' "$state/env")"; [ -n "$image" ] || fail "no image in the rig's env"
+    store="/var/lib/maknae-tool-run/$2/$3/images"
+    [ -d "$store" ] || exit 0
+    scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
+    "$libexec/real-podman" --root="$store" --runroot="$scratch/run" --tmpdir="$scratch/tmp" rmi --ignore --force "$image" >/dev/null
+    if "$libexec/real-podman" --root="$store" --runroot="$scratch/run" --tmpdir="$scratch/tmp" image exists "$image"; then fail "$image is still in $store"; fi ;;
   foreign) [ "$(as_other ls -A "$foreign")" = foreign ] && as_other cat "$foreign/foreign" || as_other ls -lA "$foreign" ;;
   *) fail "unknown: ${1:-}" ;;
 esac
@@ -671,6 +684,7 @@ r_observe_refusals() {
         "journal $(case "$other_aud" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; esac) 0" \
         "launches $other_aud $other_uid" "relays $other_uid" "holds $other_aud $other_uid sentinel-845-x" \
         "state $other_aud $other_uid 00000000000000000000000000000000" "bounds $other_aud $other_uid" \
+        "forget-image $other_aud $other_uid" "forget-image $own $other_uid" \
         "ls /run/maknae-tool-run/$other_aud/$other_uid"; do
       # shellcheck disable=SC2086
       if as_user "$self" sudo -n "$r_libexec/observe" $refused >/dev/null 2>&1; then
@@ -678,6 +692,46 @@ r_observe_refusals() {
       fi
     done
   done
+}
+
+# Adds the rig's forge to the apis of the Egress Daemon's minting.yaml, so intake observes the
+# person's reach on it at the stand-in.
+r_mint_api() {
+  local api="$r_state/config/minting-api.yaml" host
+  host="$(sed -n '1s/^  \([^:]*\):$/\1/p' "$api")"; [ -n "$host" ] || die "$api names no host"
+  if [ ! -e "$r_minting" ]; then
+    { echo "apis:"; cat "$api"; } | install -m 0640 -o root -g _maknae-egress /dev/stdin "$r_minting"
+    return
+  fi
+  grep -q "^  $host:\$" "$r_minting" && die "$r_minting has $host already"
+  if grep -q '^apis:$' "$r_minting"; then
+    awk -v f="$api" '{ print } /^apis:$/ { while ((getline l <f) > 0) print l }' "$r_minting" >"$r_state/minting.yaml"
+  else
+    { cat "$r_minting"; echo "apis:"; cat "$api"; } >"$r_state/minting.yaml"
+  fi
+  install -m 0640 -o root -g _maknae-egress "$r_state/minting.yaml" "$r_minting"
+}
+
+# The forge stand-in, as the registry's account, with the rig's leaf; it answers the person's
+# token alone.
+r_forge_up() {
+  local ip="$1" base
+  base="$(cat "$r_state/config/forge-base")"; [ -n "$base" ] || die "the rig config names no forge base"
+  install -m 0644 "$r_state/config/forge-stand-in.py" "$r_libexec/forge-stand-in.py"
+  install -m 0644 "$r_state/config/forge-repo.json" "$r_libexec/forge-repo.json"
+  if el; then
+    restorecon "$r_libexec/forge-stand-in.py" "$r_libexec/forge-repo.json"
+    if [ -f "$r_state/fapolicyd" ]; then
+      fapolicyd-cli --file add "$r_libexec/forge-stand-in.py" --trust-file installed-live-845 && fapolicyd-cli --update
+    fi
+  fi
+  sed -n 's/^MAKNAE_845_OWN_TOKEN=//p' "$r_state/env" | as_user_write "$r_reg_user" 0600 "$r_reg_home/forge-token"
+  systemd-run -q --unit="$r_forge_unit" -p User="$r_reg_user" /usr/bin/python3 -I "$r_libexec/forge-stand-in.py" \
+    "$ip" "$r_forge_port" "$r_reg_home/forge-token" "$r_libexec/forge-repo.json" "$base" \
+    "$r_reg_home/leaf.pem" "$r_reg_home/leaf.key"
+  for _ in $(seq 50); do curl -s -o /dev/null "https://$ip:$r_forge_port/" 2>/dev/null && break; sleep 0.2; done
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "https://$ip:$r_forge_port/repos/$base")" = 401 ] \
+    || die "the forge stand-in does not answer: $(journalctl -u "$r_forge_unit" -n 20 --no-pager)"
 }
 
 r_up() {
@@ -772,6 +826,8 @@ r_up() {
     echo "MAKNAE_845_LAN=$ip"
     echo "MAKNAE_845_FOREIGN=$r_foreign"
     echo "MAKNAE_845_HANDOFF=$r_run/handoff"
+    echo "MAKNAE_845_FORGE_API=$ip:$r_forge_port"
+    echo "MAKNAE_845_OWN_TOKEN=sentinel-845-$(openssl rand -hex 16)"
   } >"$r_state/env"
 
   # shellcheck disable=SC2046
@@ -786,7 +842,9 @@ r_up() {
   cat "$r_state/config/forges.yaml" >>/etc/maknae/maknae.yaml
   r_grant_people
   r_grant_agent
+  r_mint_api
   if el; then restorecon -RF /etc/maknae; fi
+  r_forge_up "$ip"
 
   sed -e 's/^  sbom: true$/  sbom: false/' -e 's/^  allow_unencrypted: false$/  allow_unencrypted: true/' \
       -e 's/^  mode: rootless$/  mode: rootful/' \
@@ -822,7 +880,7 @@ r_up() {
   install -d -m 0755 /run/maknae-tool-run
   install -m 0600 /dev/null "$r_exec_log"
   if el; then restorecon "$r_exec_log"; fi
-  systemctl restart maknaed maknae-proxy
+  systemctl restart maknaed maknae-proxy maknae-egress
   for _ in $(seq 100); do systemctl is-active --quiet maknaed && break; sleep 0.2; done
   systemctl is-active --quiet maknaed || die "maknaed did not take the rig's config: $(journalctl -u maknaed -n 30 --no-pager)"
   # shellcheck disable=SC2046
@@ -830,7 +888,7 @@ r_up() {
     "$r_libexec/installed_live" --ignored --exact rootful::serve_store_the_persons_forge_token --test-threads=1 >/dev/null \
     || die "$r_person's forge token for installed-live-845.forge was not stored"
   touch "$r_state/token-stored"
-  say "rootful-up: $(tr '\n' ' ' <"$r_state/env")"
+  say "rootful-up: $(grep -v '^MAKNAE_845_OWN_TOKEN=' "$r_state/env" | tr '\n' ' ')"
 }
 
 r_suite() { # $1=audience
@@ -885,8 +943,10 @@ r_down() {
       "$r_libexec/installed_live" --ignored --exact rootful::serve_store_the_persons_forge_token --test-threads=1 >/dev/null \
       || say "$r_person's forge token for installed-live-845.forge was not removed"
   fi
-  systemctl stop "$r_registry_unit" 2>/dev/null || :
-  systemctl reset-failed "$r_registry_unit" 2>/dev/null || :
+  for u in "$r_registry_unit" "$r_forge_unit"; do
+    systemctl stop "$u" 2>/dev/null || :
+    systemctl reset-failed "$u" 2>/dev/null || :
+  done
   systemctl stop maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || :
   if [ -f "$r_state/etc-maknae.tar" ]; then rm -rf /etc/maknae; tar --acls --xattrs -xpf "$r_state/etc-maknae.tar" -C /etc; fi
   [ -f "$r_state/launch.yaml.orig" ] && cp -a "$r_state/launch.yaml.orig" "$site"
@@ -910,7 +970,7 @@ r_down() {
       userdel -r "$u" 2>/dev/null || say "$u was not removed"
     done <"$r_state/users"
   fi
-  systemctl restart maknaed maknae-proxy || say "maknaed or maknae-proxy did not start again"
+  systemctl restart maknaed maknae-proxy maknae-egress || say "maknaed, maknae-proxy or maknae-egress did not start again"
   [ -f "$r_state/agentd-was-active" ] && { systemctl start "maknae-agent@$r_agent.service" || say "maknae-agent@$r_agent did not start again"; }
   [ -d "$r_state/store" ] && { r_podman rmi -a -f >/dev/null 2>&1 || :; }
   rm -rf "$r_libexec" "$r_run" "$r_state"
