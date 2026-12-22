@@ -291,7 +291,6 @@ impl Gates {
                 Arc::clone(&self.trust),
                 &self.trust_domain,
                 uid,
-                BTreeMap::new(),
                 Arc::clone(&self.clock),
             )
             .map_err(OpenError::Gate)?,
@@ -740,6 +739,23 @@ mod tests {
             assert_eq!(mode(&mine), 0o711, "{mine:?}");
             assert_eq!(mode(&mine.join(GATE_DIR)), 0o700, "{mine:?}");
         }
+    }
+
+    #[test]
+    fn a_uid_past_its_launches_at_once_is_busy_and_another_uid_is_still_admitted() {
+        let r = runner();
+        let cap = maknae_launch_gate::MAX_CONCURRENT_LAUNCHES as u8;
+        let running: Vec<Admitted> = (1..=cap)
+            .map(|id| r.admit(ANN, &r.signed(id, ANN)).unwrap())
+            .collect();
+        assert_eq!(
+            r.admit(ANN, &r.signed(cap + 1, ANN)).err(),
+            Some(Refusal::Busy)
+        );
+        let bob = r.admit(BOB, &r.signed(1, BOB)).unwrap();
+        assert!(bob.cut.now().is_none());
+        drop(running);
+        assert!(r.admit(ANN, &r.signed(cap + 1, ANN)).is_ok());
     }
 
     #[test]

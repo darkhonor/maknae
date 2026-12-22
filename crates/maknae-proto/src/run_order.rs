@@ -272,13 +272,12 @@ mod tests {
         exits
     }
 
-    const CODES: [LaunchRefusalCode; 24] = [
+    const CODES: [LaunchRefusalCode; 23] = [
         LaunchRefusalCode::BadSignature,
         LaunchRefusalCode::Replayed,
         LaunchRefusalCode::Expired,
         LaunchRefusalCode::Issued,
         LaunchRefusalCode::Seen,
-        LaunchRefusalCode::Stops,
         LaunchRefusalCode::Frame,
         LaunchRefusalCode::Credentials,
         LaunchRefusalCode::NotMine,

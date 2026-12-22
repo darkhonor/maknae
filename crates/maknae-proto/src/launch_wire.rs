@@ -86,7 +86,6 @@ pub enum LaunchRefusalCode {
     Expired,
     Issued,
     Seen,
-    Stops,
     Frame,
     Credentials,
     NotMine,
@@ -116,7 +115,6 @@ impl LaunchRefusalCode {
             LaunchRefusalCode::Expired => "expired",
             LaunchRefusalCode::Issued => "issued",
             LaunchRefusalCode::Seen => "seen",
-            LaunchRefusalCode::Stops => "stops",
             LaunchRefusalCode::Frame => "frame",
             LaunchRefusalCode::Credentials => "credentials",
             LaunchRefusalCode::NotMine => "not-mine",
@@ -234,8 +232,7 @@ mod tests {
             Replayed => Some(Expired),
             Expired => Some(Issued),
             Issued => Some(Seen),
-            Seen => Some(Stops),
-            Stops => Some(Frame),
+            Seen => Some(Frame),
             Frame => Some(Credentials),
             Credentials => Some(NotMine),
             NotMine => Some(WorkspaceMismatch),
@@ -264,7 +261,7 @@ mod tests {
     #[test]
     fn every_refusal_code_is_listed_once() {
         let all = codes();
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 23);
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{a:?}");
         }
@@ -281,7 +278,6 @@ mod tests {
                 "expired",
                 "issued",
                 "seen",
-                "stops",
                 "frame",
                 "credentials",
                 "not-mine",

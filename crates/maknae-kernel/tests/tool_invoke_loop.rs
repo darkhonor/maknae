@@ -1546,7 +1546,6 @@ fn stand_in_for(fx: &Fixture, ca: &TestCa, behaviour: Behaviour) -> StandIn {
         ca.trust(),
         TRUST_DOMAIN,
         fx.peer_uid,
-        BTreeMap::new(),
         behaviour,
         Arc::new(|| Some(unix_now().as_millis() as u64)),
     )

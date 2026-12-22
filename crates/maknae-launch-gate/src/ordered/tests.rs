@@ -46,6 +46,7 @@ struct Script {
     code: i32,
     stdout: Vec<u8>,
     fail: Option<LaunchFailure>,
+    hold: bool,
     release: Mutex<Option<oneshot::Receiver<()>>>,
     started: AtomicUsize,
     killed: AtomicBool,
@@ -62,6 +63,9 @@ impl Started for Run {
         Box::pin(async move {
             if let Some(release) = self.release.take() {
                 let _ = release.await;
+            }
+            if self.script.hold {
+                std::future::pending::<()>().await;
             }
             match &self.script.fail {
                 Some(f) => Err(f.clone()),
@@ -1066,6 +1070,39 @@ async fn a_bare_close_leaves_the_launch_running_and_stop_stops_it() {
     drop(k);
     h.until(|h| h.server.running_ids().is_empty()).await;
     assert!(h.held.held().is_empty(), "an explicit Stop is not held");
+}
+
+#[tokio::test]
+async fn a_bare_closed_launch_keeps_its_place_and_the_next_past_the_cap_is_busy() {
+    let h = harness(Options {
+        script: Script {
+            hold: true,
+            ..Script::default()
+        },
+        ..Options::default()
+    })
+    .await;
+    let cap = crate::MAX_CONCURRENT_LAUNCHES as u8;
+    for id in 1..=cap {
+        let l = h.launch(&h.rig.signed(id, None)).await;
+        assert_eq!(l.reply, RunDown::Accepted, "{id}");
+        drop(l);
+    }
+    tokio::time::sleep(WITHIN * 2).await;
+    assert_eq!(h.server.running_ids().len(), usize::from(cap));
+    let next = h.rig.signed(cap + 1, None);
+    let refused = h.launch(&next).await;
+    assert_eq!(refused.reply, RunDown::Refused(LaunchRefusalCode::Busy));
+    let mut k = h.reattach(InvocationId([1; 16]), ticket(9)).await;
+    assert!(matches!(reply(&mut k).await, RunDown::Running { .. }));
+    let mut relay = h.attach(InvocationId([1; 16]), ticket(9)).await;
+    write_framed(&mut k, &RunUp::Stop).await.unwrap();
+    assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Stopped));
+    output_of(&mut relay).await;
+    h.until(|h| h.server.running_ids().len() < usize::from(cap))
+        .await;
+    let again = h.rig.signed(cap + 2, None);
+    assert_eq!(h.launch(&again).await.reply, RunDown::Accepted);
 }
 
 #[tokio::test]

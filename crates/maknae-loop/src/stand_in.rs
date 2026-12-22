@@ -3,17 +3,12 @@
 //! each launcher holds a control pair whose close is the dead-man; a thread cuts each launch at
 //! its deadline. The behaviour suite runs against it.
 use crate::launch::{LaunchError, LaunchInputs, Launched, Launcher};
-use maknae_config::AgentId;
 use maknae_io::credential::LaunchCredentials;
 pub use maknae_launch_gate::suite::Behaviour;
 use maknae_launch_gate::suite::{exit_channel, script, Harness};
-use maknae_launch_gate::{
-    invocation_of, Clock, CutHandle, Gate, GateError, NotDurable, Refusal, Registration,
-};
+use maknae_launch_gate::{invocation_of, Clock, CutHandle, Gate, GateError, Refusal, Registration};
 use maknae_proto::launch::{decode_launch_frame, encode_launch_frame, LAUNCH_FRAME_MAX};
-use maknae_proto::{
-    HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId, WireObligation,
-};
+use maknae_proto::{InvocationId, LaunchSeq, LauncherId, TaskId, WireObligation};
 use maknae_vault::TrustBundle;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -60,12 +55,11 @@ impl StandIn {
         trust: Arc<TrustBundle>,
         trust_domain: &str,
         uid: u32,
-        agents: BTreeMap<AgentId, u32>,
         behaviour: Behaviour,
         clock: Clock,
     ) -> Result<Self, StandInError> {
-        let gate = Gate::open(runtime_dir, trust, trust_domain, uid, agents, clock)
-            .map_err(StandInError::Gate)?;
+        let gate =
+            Gate::open(runtime_dir, trust, trust_domain, uid, clock).map_err(StandInError::Gate)?;
         Ok(Self::over(gate, behaviour))
     }
 
@@ -105,10 +99,6 @@ impl StandIn {
         &self.shared.gate
     }
 
-    pub fn order(&self, notice: &Notice<HelperNotice>) -> Result<(), NotDurable> {
-        self.shared.gate.order(notice)
-    }
-
     /// Stops every launch whose deadline has passed.
     pub fn tick(&self) {
         self.shared.gate.tick();
@@ -143,16 +133,6 @@ impl StandIn {
             stderr,
             code,
         };
-    }
-
-    /// Agent names an order named that `new`'s map does not hold.
-    pub fn unresolved_agents(&self) -> Vec<String> {
-        self.shared.gate.observe().unresolved_agents
-    }
-
-    /// `Release` orders that lifted nothing.
-    pub fn unheld_releases(&self) -> Vec<StopScope> {
-        self.shared.gate.observe().unheld_releases
     }
 }
 
@@ -339,7 +319,6 @@ mod tests {
                 r.trust(),
                 r.trust_domain(),
                 r.euid(),
-                r.agents(),
                 Behaviour::Exit(0),
                 r.clock(),
             );
@@ -431,29 +410,11 @@ mod tests {
         a_corrupt_seen_file_refuses_every_launch,
         a_seen_file_removed_after_start_refuses_every_launch,
         a_launch_running_at_its_deadline_is_stopped_with_no_stop_from_the_launcher,
-        a_task_stop_stops_only_that_tasks_work,
-        a_stopped_task_launches_again_only_on_obligations_issued_after_the_stop,
-        an_obligation_issued_exactly_at_the_stop_is_refused,
-        a_restarted_helper_still_refuses_a_pre_stop_obligation,
-        a_restarted_helper_still_holds_an_unreleased_scope_stop,
-        stop_records_are_pruned_after_the_longest_span,
-        a_held_stop_is_never_pruned,
-        a_scope_stopped_again_after_its_release_is_held_again,
-        a_corrupt_stop_record_file_refuses_every_launch,
-        a_stop_record_file_removed_after_start_refuses_every_launch,
         an_obligation_with_no_issued_time_or_over_the_span_is_refused,
         stop_all_stops_everything_this_launcher_started_and_nothing_else,
         a_stop_between_write_and_register_still_stops_the_launch,
-        a_task_stop_after_the_launch_future_is_dropped_still_cuts_it,
         a_launcher_dropped_while_a_launch_is_in_flight_cuts_it,
         dropping_the_launcher_stops_what_it_started,
-        a_helper_stop_order_stops_by_scope,
-        an_agent_stop_in_flight_cuts_the_launch,
-        a_user_stop_in_flight_cuts_the_launch,
-        a_site_stop_in_flight_cuts_the_launch,
-        a_scope_stop_holds_until_its_release,
-        a_release_lifts_only_its_own_scope,
-        a_release_of_a_scope_not_stopped_is_recorded_and_changes_nothing,
         mismatched_inputs_are_refused,
         files_are_matched_by_their_signed_path_not_their_order,
         a_full_frame_reaches_the_helper,

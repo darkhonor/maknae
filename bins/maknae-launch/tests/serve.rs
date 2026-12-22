@@ -25,7 +25,7 @@ mod linux {
     };
     use maknae_launch::target::{ScriptedTarget, Target, TargetError};
     use maknae_launch_gate::report::Reporter;
-    use maknae_launch_gate::suite::{notice, rig, Behaviour, Rig, MINUTE};
+    use maknae_launch_gate::suite::{rig, Behaviour, Rig, MINUTE};
     use maknae_launch_gate::{
         invocation_of, Gate, GateError, LaunchExit, Refusal, TOOL_OUTPUT_MAX,
     };
@@ -40,7 +40,7 @@ mod linux {
     };
     use maknae_proto::Bytes;
     use maknae_proto::InvocationId;
-    use maknae_proto::{LaunchSeq, LauncherId, StopScope, WireAttr, WireObligation};
+    use maknae_proto::{LaunchSeq, LauncherId, WireAttr, WireObligation};
     use std::collections::BTreeMap;
     use std::io::{self, Read, Write};
     use std::os::fd::AsFd;
@@ -1452,6 +1452,13 @@ mod linux {
         assert_eq!(mode(&dir.path().join(SOCKET)), 0o600);
     }
 
+    fn enrolled(r: &Rig) -> BTreeMap<AgentId, u32> {
+        BTreeMap::from([
+            (AgentId::parse("hobi").unwrap(), r.euid()),
+            (AgentId::parse("jin").unwrap(), r.euid() + 1),
+        ])
+    }
+
     fn agent_inputs(
         r: &Rig,
         agents: Result<BTreeMap<AgentId, u32>, ConfigError>,
@@ -1462,16 +1469,6 @@ mod linux {
             agents,
             ..inputs(r)
         }
-    }
-
-    fn unresolved_after_an_agent_stop(b: &Booted) -> Vec<String> {
-        unresolved_after_an_agent_stop_on(&b.gate)
-    }
-
-    fn unresolved_after_an_agent_stop_on(gate: &Gate) -> Vec<String> {
-        let hobi = maknae_proto::AgentName::parse("hobi").unwrap();
-        gate.order(&notice(StopScope::Agent(hobi))).unwrap();
-        gate.observe().unresolved_agents
     }
 
     #[test]
@@ -1500,16 +1497,15 @@ mod linux {
         assert!(matches!(got, Err(BootError::Agents(_))));
         assert!(!dir.path().join(SOCKET).exists());
 
-        let b = boot_with(
+        boot_with(
             &r,
             dir.path(),
             LaunchFile::default(),
             &[],
             true,
-            agent_inputs(&r, Ok(r.agents()), true),
+            agent_inputs(&r, Ok(enrolled(&r)), true),
         )
         .expect("an enrolled agent boots");
-        assert!(unresolved_after_an_agent_stop(&b).is_empty());
     }
 
     #[test]
@@ -1517,7 +1513,7 @@ mod linux {
         let r = rig();
         let dir = private_dir();
         let unreadable = Err(ConfigError::InvalidLaunchFile("sentinel-806".into()));
-        let b = boot_with(
+        boot_with(
             &r,
             dir.path(),
             LaunchFile::default(),
@@ -1526,19 +1522,6 @@ mod linux {
             agent_inputs(&r, unreadable, false),
         )
         .expect("a person's helper never reads the agent map");
-        assert_eq!(unresolved_after_an_agent_stop(&b), ["hobi"]);
-        drop(b);
-        let dir = private_dir();
-        let b = boot_with(
-            &r,
-            dir.path(),
-            LaunchFile::default(),
-            &[],
-            true,
-            agent_inputs(&r, Ok(r.agents()), false),
-        )
-        .unwrap();
-        assert_eq!(unresolved_after_an_agent_stop(&b), ["hobi"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1560,14 +1543,13 @@ mod linux {
 
         let r = rig();
         let dir = private_dir();
-        let (ordered, listener) = boot_as(&r, dir.path(), agent_inputs(&r, Ok(r.agents()), true));
+        let (ordered, listener) = boot_as(&r, dir.path(), agent_inputs(&r, Ok(enrolled(&r)), true));
         assert!(
             listener.is_none(),
             "an agent's helper binds no launch socket"
         );
         assert!(ordered.warnings.is_empty());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        assert!(unresolved_after_an_agent_stop_on(&ordered.gate).is_empty());
     }
 
     fn boot_as(

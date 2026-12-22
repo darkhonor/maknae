@@ -1,6 +1,6 @@
-//! The launch helper's gate (#806): the checks a kernel-signed `tool.launch` passes before it
-//! runs, the seen ids and stop records that persist across restarts, and every way a launch is
-//! cut. The front end's side of the launch interface lives here too, so the helper and the front
+//! The launch gate (#806): the checks a kernel-signed `tool.launch` passes before it runs, the
+//! seen ids that persist across restarts, the bound on launches running at once, and every way a
+//! launch is cut. The front end's side of the launch interface lives here too, so the helper and the front
 //! end share one definition of it.
 pub mod accept;
 pub mod credential_frame;
@@ -16,14 +16,12 @@ pub mod suite;
 pub mod throttle;
 
 pub use gate::{
-    invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, NotDurable, Refusal,
-    Registration, MAX_TASK_CUTOFFS,
+    invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, Refusal, Registration,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gate::{Observations, Pause};
-pub use records::STOP_RECORDS_MAX;
 
-/// The launches a helper runs at once, and the connections a rootful runner serves for one uid.
+/// The launches one uid's gate runs at once, counted from admission until the launch ends.
 pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
 
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};

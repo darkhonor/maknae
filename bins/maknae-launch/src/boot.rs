@@ -271,13 +271,12 @@ pub fn boot_for_orders(
             format!("swap {name} is not encrypted; {SITE_FILE} swap.allow_unencrypted admits it")
         })
         .collect();
-    let agents = agents_for(gate.is_agent, gate.uid, gate.agents)?;
+    enrolled(gate.is_agent, gate.uid, gate.agents)?;
     let opened = Gate::open(
         state_dir,
         gate.trust,
         &gate.trust_domain,
         gate.uid,
-        agents,
         gate.clock,
     )
     .map_err(BootError::Gate)?;
@@ -675,19 +674,18 @@ fn person_specs() -> [SectionSpec; 3] {
     })
 }
 
-/// A person's helper has no agent map, since no `Agent` scope can cover a person's uid. An
-/// agent's helper must find its own uid in the map, or `Stop(Agent)` would never reach it.
-fn agents_for(
+/// A person's helper reads no agent map; an agent's helper must find its own uid in it.
+fn enrolled(
     is_agent: bool,
     uid: u32,
     agents: Result<BTreeMap<AgentId, u32>, ConfigError>,
-) -> Result<BTreeMap<AgentId, u32>, BootError> {
+) -> Result<(), BootError> {
     if !is_agent {
-        return Ok(BTreeMap::new());
+        return Ok(());
     }
     let agents = agents.map_err(BootError::Agents)?;
     if agents.values().any(|u| *u == uid) {
-        Ok(agents)
+        Ok(())
     } else {
         Err(BootError::NotAnAgent(uid))
     }

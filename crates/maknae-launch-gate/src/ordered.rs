@@ -651,6 +651,8 @@ impl OrderServer {
                 }
             }
         };
+        let deadline = admitted.deadline_ms;
+        drop(admitted);
         let (exit, step) = match exit {
             LaunchExit::Code(code) => (WireExit::Code(code), NotStartedStep::Other),
             LaunchExit::Stopped => (WireExit::Stopped, NotStartedStep::Other),
@@ -661,7 +663,7 @@ impl OrderServer {
         };
         let outcome = HeldLaunch {
             uid: subject.uid,
-            deadline: admitted.deadline_ms,
+            deadline,
             exit,
             step,
             diagnostic: cause.as_ref().map(|c| diagnostic(&filter, c)),

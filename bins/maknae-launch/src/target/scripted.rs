@@ -42,7 +42,6 @@ pub(super) fn refusal(code: LaunchRefusalCode) -> TargetError {
         | LaunchRefusalCode::Expired
         | LaunchRefusalCode::Issued
         | LaunchRefusalCode::Seen
-        | LaunchRefusalCode::Stops
         | LaunchRefusalCode::Frame
         | LaunchRefusalCode::Credentials
         | LaunchRefusalCode::NotMine
