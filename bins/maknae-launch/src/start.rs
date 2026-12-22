@@ -177,7 +177,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
         let locks = Arc::new(maknae_io::RamLocks::process().clone());
         let reporter = Arc::new(maknae_launch_gate::report::Reporter::connect(
-            boot::component_socket(is_agent).into(),
+            maknae_proto::component::COMPONENT_SOCKET.into(),
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
         ));
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))

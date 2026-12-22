@@ -436,14 +436,6 @@ pub struct Host<'a> {
     pub user_namespaces: &'a Path,
 }
 
-/// The component socket `maknaed` hears this helper's reports on (#772).
-pub fn component_socket(is_agent: bool) -> &'static Path {
-    Path::new(match is_agent {
-        true => maknae_proto::component::COMPONENT_AGENT_SOCKET,
-        false => maknae_proto::component::COMPONENT_SOCKET,
-    })
-}
-
 pub async fn prepare(
     site: &LaunchFile,
     runtime_path: &Path,
@@ -2342,18 +2334,6 @@ mod tests {
             );
             untouched(&exec, &own, &dir, &launches);
         }
-    }
-
-    #[test]
-    fn each_channel_reports_on_its_own_component_socket() {
-        assert_eq!(
-            component_socket(false),
-            Path::new("/run/maknae/component.sock")
-        );
-        assert_eq!(
-            component_socket(true),
-            Path::new("/run/maknae-agent/component.sock")
-        );
     }
 
     fn pause() -> &'static [PathBuf] {

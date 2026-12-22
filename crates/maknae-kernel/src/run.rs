@@ -13182,33 +13182,16 @@ where
         &session_ids,
         &transport,
     );
-    let components: Vec<tokio::task::JoinHandle<()>> = [
-        Some((
-            std::path::PathBuf::from(maknae_proto::component::COMPONENT_SOCKET),
-            gid,
-        )),
-        agents_gid.map(|g| {
-            (
-                std::path::PathBuf::from(maknae_proto::component::COMPONENT_AGENT_SOCKET),
-                g,
-            )
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|(path, gid)| {
-        serve_component_socket(
-            &path,
-            gid,
-            &authorizer,
-            &agents,
-            sink,
-            &wctx,
-            &session_ids,
-            &transport,
-        )
-    })
-    .collect();
+    let component = serve_component_socket(
+        std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET),
+        gid,
+        &authorizer,
+        &agents,
+        sink,
+        &wctx,
+        &session_ids,
+        &transport,
+    );
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
     let mut sweeper = tokio::spawn(sweep_tasks(
         agents.clone(),
@@ -13289,7 +13272,7 @@ where
     if let Some(proxy) = proxy {
         proxy.stop().await;
     }
-    for component in components {
+    if let Some(component) = component {
         component.abort();
     }
     let stop_seq = Seq::new();
@@ -13310,8 +13293,8 @@ where
     Ok(crate::handler::after_drain(outcome, drained))
 }
 
-/// A component socket's serve task (#772), or `None` with the reason journaled when it is
-/// not bound. Only Linux has launch helpers to report.
+/// The component socket's serve task (#772), or `None` with the reason journaled when it is
+/// not bound. Only a person's rootless helper on Linux reports.
 #[allow(clippy::too_many_arguments)]
 fn serve_component_socket<B: maknae_authz_basic::Baseline>(
     path: &Path,

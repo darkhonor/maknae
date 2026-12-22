@@ -66,14 +66,18 @@ pub(crate) fn launch_drop_in_dir(uid: u32) -> String {
 
 pub(crate) fn agent_wants_launch(uid: u32) -> String {
     let unit = launch_unit_name(uid);
-    format!("[Unit]\nWants={unit}\nAfter={unit}\n")
+    format!(
+        "[Unit]\nWants={unit} maknae-launch-order@{uid}.socket maknae-launch-relay@{uid}.socket\nAfter={unit}\n"
+    )
 }
 
 pub(crate) fn launch_binds_agent(agent: &AgentId, home: &str) -> String {
     let id = agent.as_str();
     format!(
-        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent {id}\"\n",
-        unit_name(agent)
+        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent {id}\"\nLoadCredentialEncrypted={}:{}\n",
+        unit_name(agent),
+        maknae_vault::agent_enroll::AGENT_CREDENTIAL_NAME,
+        super::agent::cred_path(agent).display()
     )
 }
 
@@ -81,18 +85,44 @@ pub(crate) fn launch_installed(probe: std::io::Result<bool>) -> bool {
     !matches!(probe, Ok(false))
 }
 
+/// Whether an agent's launch helper runs: only in `runtime.mode: rootless`, where the kernel
+/// orders it; in rootful mode the root runner launches and the helper unit is unbound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HelperUnit {
+    Absent,
+    Rootful,
+    Rootless,
+}
+
+pub(crate) fn helper_unit(installed: bool, mode: maknae_config::RuntimeMode) -> HelperUnit {
+    match (installed, mode) {
+        (false, _) => HelperUnit::Absent,
+        (true, maknae_config::RuntimeMode::Rootful) => HelperUnit::Rootful,
+        (true, maknae_config::RuntimeMode::Rootless) => HelperUnit::Rootless,
+    }
+}
+
+/// The helper uids whose drop-ins were removed and whose units are to be stopped.
 pub(crate) fn place_launch_drop_ins(
     units: &maknae_io::Anchor,
     root: u32,
-    installed: bool,
+    helper: HelperUnit,
     agent: &AgentId,
     uid: u32,
     home: &str,
     write: &mut dyn FnMut(&str, &str, &str) -> Result<(), EnrollError>,
 ) -> Result<Vec<u32>, EnrollError> {
-    if !installed {
-        remove_launch_drop_ins(units, root, agent, Some(uid))?;
-        return Ok(Vec::new());
+    match helper {
+        HelperUnit::Absent => {
+            remove_launch_drop_ins(units, root, agent, Some(uid))?;
+            return Ok(Vec::new());
+        }
+        HelperUnit::Rootful => {
+            let bound = bound_uids(units, root, agent, Some(uid))?;
+            remove_launch_drop_ins(units, root, agent, Some(uid))?;
+            return Ok(bound);
+        }
+        HelperUnit::Rootless => {}
     }
     let stale: Vec<u32> = launch_uids(units, root, agent)?
         .into_iter()
@@ -259,7 +289,7 @@ pub(crate) fn start(
     let unit = unit_name(agent);
     let stale = write()?;
     systemctl(r, &["daemon-reload"])?;
-    if helper.is_some() && !stale.is_empty() {
+    if !stale.is_empty() {
         let stale: Vec<String> = stale.into_iter().map(launch_unit_name).collect();
         let mut stop = vec!["stop"];
         stop.extend(stale.iter().map(String::as_str));
@@ -813,7 +843,7 @@ mod tests {
     fn the_agent_wants_its_helper() {
         assert_eq!(
             agent_wants_launch(990),
-            "[Unit]\nWants=maknae-launch@990.service\nAfter=maknae-launch@990.service\n"
+            "[Unit]\nWants=maknae-launch@990.service maknae-launch-order@990.socket maknae-launch-relay@990.socket\nAfter=maknae-launch@990.service\n"
         );
         assert_eq!(launch_unit_name(990), "maknae-launch@990.service");
         assert_eq!(LAUNCH_DROP_IN_FILE, "maknae-launch.conf");
@@ -834,12 +864,13 @@ mod tests {
             "Restart=always",
             "StartLimitBurst=5",
             "Environment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"",
+            "LoadCredentialEncrypted=maknae-agent-secret-id:/etc/maknae/private/agent-hobi-secret-id.cred",
         ] {
             assert!(d.contains(line), "{line}");
         }
         assert_eq!(
             d,
-            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"\n"
+            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"\nLoadCredentialEncrypted=maknae-agent-secret-id:/etc/maknae/private/agent-hobi-secret-id.cred\n"
         );
     }
 
@@ -1032,10 +1063,18 @@ mod tests {
         let (dir, units) = super::super::agent::tests::scratch_anchor("launch-write");
         let r = fenced();
         start(&r, &hobi(), &inputs(), None, || {
-            place_launch_drop_ins(&units, me(), true, &hobi(), 990, HOME, &mut |d, f, t| {
-                r.log.borrow_mut().push(format!("write {d}/{f}"));
-                write_in(&dir, d, f, t)
-            })
+            place_launch_drop_ins(
+                &units,
+                me(),
+                HelperUnit::Rootless,
+                &hobi(),
+                990,
+                HOME,
+                &mut |d, f, t| {
+                    r.log.borrow_mut().push(format!("write {d}/{f}"));
+                    write_in(&dir, d, f, t)
+                },
+            )
         })
         .unwrap();
         assert_eq!(
@@ -1067,9 +1106,15 @@ mod tests {
             &drop_in(&hobi(), &account()),
         )
         .unwrap();
-        place_launch_drop_ins(&units, me(), false, &hobi(), 990, HOME, &mut |_, _, _| {
-            panic!("nothing is written without the template")
-        })
+        place_launch_drop_ins(
+            &units,
+            me(),
+            HelperUnit::Absent,
+            &hobi(),
+            990,
+            HOME,
+            &mut |_, _, _| panic!("nothing is written without the template"),
+        )
         .unwrap();
         assert!(!agent_launch_conf(&dir).exists());
         assert!(!helper_conf(&dir, 990).exists());
@@ -1078,9 +1123,15 @@ mod tests {
             std::fs::read_to_string(dir.join(drop_in_dir(&hobi())).join(DROP_IN_FILE)).unwrap(),
             drop_in(&hobi(), &account())
         );
-        place_launch_drop_ins(&units, me(), false, &hobi(), 990, HOME, &mut |_, _, _| {
-            panic!("nothing is written without the template")
-        })
+        place_launch_drop_ins(
+            &units,
+            me(),
+            HelperUnit::Absent,
+            &hobi(),
+            990,
+            HOME,
+            &mut |_, _, _| panic!("nothing is written without the template"),
+        )
         .unwrap();
     }
 
@@ -1228,9 +1279,15 @@ mod tests {
         seed_launch_drop_ins(&dir, &hobi(), 980);
         let r = fenced();
         start(&r, &hobi(), &inputs(), Some(990), || {
-            place_launch_drop_ins(&units, me(), true, &hobi(), 990, HOME, &mut |d, f, t| {
-                write_in(&dir, d, f, t)
-            })
+            place_launch_drop_ins(
+                &units,
+                me(),
+                HelperUnit::Rootless,
+                &hobi(),
+                990,
+                HOME,
+                &mut |d, f, t| write_in(&dir, d, f, t),
+            )
         })
         .unwrap();
         let log = r.log.borrow().clone();
@@ -1245,14 +1302,45 @@ mod tests {
     }
 
     #[test]
-    fn a_start_without_the_launch_package_names_no_helper_to_stop() {
+    fn a_start_with_no_helper_still_stops_the_helpers_it_unbound() {
         let r = fenced();
         start(&r, &hobi(), &inputs(), None, || Ok(vec![980])).unwrap();
+        let log = r.log.borrow().clone();
+        let stops: Vec<&String> = log.iter().filter(|l| l.contains(" stop ")).collect();
+        assert_eq!(stops, ["/usr/bin/systemctl stop maknae-launch@980.service"]);
         assert!(
-            !r.log.borrow().iter().any(|l| l.contains("maknae-launch@")),
-            "{:?}",
-            r.log.borrow()
+            log.contains(&"/usr/bin/systemctl reset-failed maknae-agent@hobi.service".to_string())
         );
+    }
+
+    #[test]
+    fn a_rootful_host_unbinds_and_stops_every_helper_of_the_agent() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-rootful");
+        seed_launch_drop_ins(&dir, &hobi(), 980);
+        seed_launch_drop_ins(&dir, &hobi(), 990);
+        let stopped = place_launch_drop_ins(
+            &units,
+            me(),
+            HelperUnit::Rootful,
+            &hobi(),
+            990,
+            HOME,
+            &mut |_, _, _| panic!("a rootful host writes no launch drop-in"),
+        )
+        .unwrap();
+        assert_eq!(stopped, [980, 990]);
+        assert!(!agent_launch_conf(&dir).exists());
+        assert!(!dir.join(launch_drop_in_dir(980)).exists());
+        assert!(!dir.join(launch_drop_in_dir(990)).exists());
+    }
+
+    #[test]
+    fn only_a_rootless_host_with_the_template_runs_an_agents_helper() {
+        use maknae_config::RuntimeMode::{Rootful, Rootless};
+        assert_eq!(helper_unit(false, Rootless), HelperUnit::Absent);
+        assert_eq!(helper_unit(false, Rootful), HelperUnit::Absent);
+        assert_eq!(helper_unit(true, Rootful), HelperUnit::Rootful);
+        assert_eq!(helper_unit(true, Rootless), HelperUnit::Rootless);
     }
 
     #[test]
@@ -1272,9 +1360,15 @@ mod tests {
     fn enrolling_under_a_new_uid_unbinds_the_helper_of_the_old_one() {
         let (dir, units) = super::super::agent::tests::scratch_anchor("launch-moved");
         seed_launch_drop_ins(&dir, &hobi(), 980);
-        place_launch_drop_ins(&units, me(), true, &hobi(), 990, HOME, &mut |d, f, t| {
-            write_in(&dir, d, f, t)
-        })
+        place_launch_drop_ins(
+            &units,
+            me(),
+            HelperUnit::Rootless,
+            &hobi(),
+            990,
+            HOME,
+            &mut |d, f, t| write_in(&dir, d, f, t),
+        )
         .unwrap();
         assert!(!helper_conf(&dir, 980).exists());
         assert!(!dir.join(launch_drop_in_dir(980)).exists());

@@ -23,31 +23,35 @@ use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::time::MissedTickBehavior;
 
-pub const SOCKET_NAMES: &str = "order:relay";
+pub const ORDER_NAME: &str = "order";
+pub const RELAY_NAME: &str = "relay";
 pub const HELD_DIR: &str = "held";
 const TICK: Duration = Duration::from_secs(1);
 
 /// What the serving loop does every second: a member's gates pass their deadlines.
 pub type Tick = Arc<dyn Fn() + Send + Sync>;
 
-/// The order and relay sockets, in that order, named so by their unit.
+/// The order and relay sockets, each by the name its unit gives it, in either order.
 pub fn inherited(
     names: Option<&str>,
     mut take: impl FnMut(usize) -> io::Result<Option<std::os::unix::net::UnixListener>>,
 ) -> Result<(OwnedFd, std::os::unix::net::UnixListener), String> {
-    if names != Some(SOCKET_NAMES) {
-        return Err(format!(
-            "systemd passed sockets named {names:?}, not {SOCKET_NAMES:?}; start it through its \
-             .socket unit"
-        ));
-    }
+    let listed: Vec<&str> = names.map(|n| n.split(':').collect()).unwrap_or_default();
+    let at = |name: &str| match listed.iter().position(|l| *l == name) {
+        Some(i) if listed.len() == 2 => Ok(i),
+        _ => Err(format!(
+            "systemd passed sockets named {names:?}, not one \"{ORDER_NAME}\" and one \
+             \"{RELAY_NAME}\"; start it through its .socket units"
+        )),
+    };
+    let (order, relay) = (at(ORDER_NAME)?, at(RELAY_NAME)?);
     let mut taken = |n: usize, what: &str| {
         take(n)
             .map_err(|e| format!("the {what} socket systemd passes cannot be taken: {e}"))?
             .ok_or_else(|| format!("no {what} socket was passed"))
     };
-    let order = taken(0, "order")?;
-    let relay = taken(1, "relay")?;
+    let order = taken(order, ORDER_NAME)?;
+    let relay = taken(relay, RELAY_NAME)?;
     Ok((OwnedFd::from(order), relay))
 }
 

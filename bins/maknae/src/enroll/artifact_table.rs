@@ -100,8 +100,6 @@ pub enum ContentKind {
     RunnerRoleId,
     /// A tool runner's AppRole SecretID, sealed by `systemd-creds`.
     SealedRunnerSecretId,
-    /// A systemd unit drop-in.
-    UnitDropIn,
     /// An Agent Daemon's public seal key, read by the Egress Daemon.
     AgentSealPub,
     /// An Agent Daemon's private seal key, sealed by `systemd-creds`.
@@ -369,7 +367,6 @@ pub fn seal_pub_rows(home: maknae_vault::SealPubHome) -> Vec<Artifact> {
 /// The rows `maknae enroll` writes for the Egress Daemon's AppRole login (#168, #874).
 pub fn minting_rows() -> Vec<Artifact> {
     let etc = Path::new("/etc/maknae");
-    let units = Path::new("/etc/systemd/system/maknae-egress.service.d");
     vec![
         row(
             etc.join("egress").join(maknae_config::MINT_ROLE_ID_FILE),
@@ -395,18 +392,6 @@ pub fn minting_rows() -> Vec<Artifact> {
             Owner::RootRoot,
             0o600,
             ContentKind::EnrollState,
-        ),
-        row(
-            units.to_path_buf(),
-            Owner::RootRoot,
-            0o755,
-            ContentKind::Dir,
-        ),
-        row(
-            units.join("50-minting.conf"),
-            Owner::RootRoot,
-            0o644,
-            ContentKind::UnitDropIn,
         ),
     ]
 }

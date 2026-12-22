@@ -1,4 +1,4 @@
-//! The component socket (#772): a launch helper or the root runner reports why a launch it
+//! The component socket (#772): a person's rootless launch helper reports why a launch it
 //! accepted did not start. Each report is bound to a launch the kernel signed, decided as the
 //! channel action `launch.report` on that launch's own subject, recorded, and acknowledged. A
 //! report informs the audit and nothing acts on it.
@@ -28,51 +28,39 @@ use crate::proxy_identity::GrantStamp;
 use crate::workspace::DecidesPinned;
 
 pub(crate) const ACTION: &str = CHANNEL_ACTIONS[1];
-pub(crate) const RUNNER_DOMAIN: &str = "maknae_tool_run_t";
-pub(crate) const HELPER_DOMAINS: [&str; 2] = ["maknae_launch_t", "maknae_launch_user_t"];
+pub(crate) const HELPER_DOMAIN: &str = "maknae_launch_user_t";
 /// The (invocation, cause) pairs remembered for de-duplication.
 pub(crate) const SEEN_MAX: usize = 16_384;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 /// How long a reporter's connection may sit with no report before it is closed.
 pub(crate) const IDLE: Duration = Duration::from_secs(60);
 
-/// Who reported: the root runner, or a helper running as its uid.
+/// Who reported: a person's rootless helper, running as that person's uid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Peer {
-    Runner,
     Helper(u32),
 }
 
 impl Peer {
     fn as_str(self) -> &'static str {
         match self {
-            Peer::Runner => "runner",
             Peer::Helper(_) => "helper",
         }
     }
 }
 
-/// `context` is the peer's SELinux context, `None` where SELinux is off. A uid-0 peer is the
-/// runner; with SELinux on, the runner must be in its domain and a helper in one of theirs.
+/// `context` is the peer's SELinux context, `None` where SELinux is off. Only a non-root peer
+/// reports, and with SELinux on only one in a person's helper domain.
 pub(crate) fn admit(uid: u32, context: std::io::Result<Option<String>>) -> Result<Peer, String> {
     let context = context.map_err(|e| format!("its SELinux context cannot be read: {e}"))?;
-    let peer = match uid {
-        0 => Peer::Runner,
-        uid => Peer::Helper(uid),
-    };
-    let Some(context) = context else {
-        return Ok(peer);
-    };
-    let domain = context.split(':').nth(2).unwrap_or_default();
-    let admitted = match peer {
-        Peer::Runner => domain == RUNNER_DOMAIN,
-        Peer::Helper(_) => HELPER_DOMAINS.contains(&domain),
-    };
-    match admitted {
-        true => Ok(peer),
-        false => Err(format!(
-            "uid {uid} in {context:?} is not a launch helper or the runner"
-        )),
+    let refused = || format!("uid {uid} in {context:?} is not a person's launch helper");
+    if uid == 0 {
+        return Err(refused());
+    }
+    match &context {
+        None => Ok(Peer::Helper(uid)),
+        Some(c) if c.split(':').nth(2) == Some(HELPER_DOMAIN) => Ok(Peer::Helper(uid)),
+        Some(_) => Err(refused()),
     }
 }
 
@@ -83,11 +71,10 @@ pub(crate) enum Binding {
     Foreign(u32),
 }
 
-/// The runner may report any held launch; a helper only its own uid's.
+/// A helper may report only its own uid's launches.
 pub(crate) fn bind(peer: Peer, held: Option<Entry>) -> Binding {
     match (peer, held) {
         (_, None) => Binding::Unbound,
-        (Peer::Runner, Some(entry)) => Binding::Bound(entry),
         (Peer::Helper(uid), Some(entry)) if entry.uid == uid => Binding::Bound(entry),
         (Peer::Helper(_), Some(entry)) => Binding::Foreign(entry.uid),
     }
@@ -647,26 +634,26 @@ mod tests {
     }
 
     #[test]
-    fn admission_takes_the_runner_at_uid_0_and_a_helper_at_its_own_uid() {
-        assert_eq!(admit(0, Ok(None)), Ok(Peer::Runner));
+    fn admission_takes_only_a_persons_helper_at_its_own_uid() {
         assert_eq!(admit(1001, Ok(None)), Ok(Peer::Helper(1001)));
         let ctx = |t: &str| Ok(Some(format!("system_u:system_r:{t}:s0")));
-        assert_eq!(admit(0, ctx("maknae_tool_run_t")), Ok(Peer::Runner));
-        assert_eq!(admit(1001, ctx("maknae_launch_t")), Ok(Peer::Helper(1001)));
         assert_eq!(
             admit(1001, ctx("maknae_launch_user_t")),
             Ok(Peer::Helper(1001))
         );
-        assert_eq!(RUNNER_DOMAIN, "maknae_tool_run_t");
-        assert_eq!(HELPER_DOMAINS, ["maknae_launch_t", "maknae_launch_user_t"]);
+        assert_eq!(HELPER_DOMAIN, "maknae_launch_user_t");
+        let why = admit(0, Ok(None)).unwrap_err();
+        assert!(why.contains("uid 0"), "{why}");
     }
 
     #[test]
     fn a_peer_in_the_wrong_selinux_domain_is_refused() {
         let ctx = |t: &str| Ok(Some(format!("system_u:system_r:{t}:s0")));
         for (uid, t) in [
-            (0, "maknae_launch_t"),
+            (0, "maknae_tool_run_t"),
+            (0, "maknae_launch_user_t"),
             (0, "unconfined_t"),
+            (1001, "maknae_launch_t"),
             (1001, "maknae_tool_run_t"),
             (1001, "maknae_tool_t"),
             (1001, "unconfined_t"),
@@ -699,12 +686,7 @@ mod tests {
     #[test]
     fn binding_follows_the_ledger_and_the_peer() {
         let e = entry(1001, GrantStamp::Client);
-        assert_eq!(bind(Peer::Runner, None), Binding::Unbound);
         assert_eq!(bind(Peer::Helper(1001), None), Binding::Unbound);
-        assert_eq!(
-            bind(Peer::Runner, Some(e.clone())),
-            Binding::Bound(e.clone())
-        );
         assert_eq!(
             bind(Peer::Helper(1001), Some(e.clone())),
             Binding::Bound(e.clone())
@@ -763,7 +745,7 @@ mod tests {
             permitted.conversation.as_deref(),
             Some("sentinel-848-conversation")
         );
-        let denied = answered(&f, Peer::Runner, &confine(2, inv(2))).await;
+        let denied = answered(&f, Peer::Helper(4242), &confine(2, inv(2))).await;
         assert_eq!((denied.result, denied.posture), ("deny", "unauthorized"));
         assert!(denied.audit.bound && denied.audit.decided);
         assert_eq!(
@@ -893,10 +875,10 @@ mod tests {
         before
             .ledger
             .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
-        let r = answered(&before, Peer::Runner, &confine(1, inv(1))).await;
+        let r = answered(&before, Peer::Helper(nobody()), &confine(1, inv(1))).await;
         assert!(r.audit.bound);
         let after = fixture();
-        let r = answered(&after, Peer::Runner, &confine(1, inv(1))).await;
+        let r = answered(&after, Peer::Helper(nobody()), &confine(1, inv(1))).await;
         assert_eq!((r.result, r.reason.as_str()), ("recorded", UNBOUND));
         assert!(!r.audit.bound && !r.audit.decided);
         let expired = fixture();
@@ -906,7 +888,7 @@ mod tests {
         let r = recorded(
             expired
                 .channel
-                .answer(Peer::Runner, &confine(1, inv(1)), at(2_600))
+                .answer(Peer::Helper(nobody()), &confine(1, inv(1)), at(2_600))
                 .await,
         );
         assert!(!r.audit.bound);
@@ -922,36 +904,13 @@ mod tests {
             (Peer::Helper(nobody()), confine(1, inv(1))),
             (Peer::Helper(nobody()), confine(2, inv(1))),
             (Peer::Helper(nobody()), runtime(3, inv(1))),
-            (Peer::Runner, runtime(1, inv(2))),
-            (Peer::Runner, runtime(2, inv(2))),
+            (Peer::Helper(nobody()), runtime(1, inv(2))),
+            (Peer::Helper(nobody()), runtime(2, inv(2))),
         ] {
             let a = f.channel.answer(peer, &report, at(1_000)).await;
             f.channel.settle(a, &t, 0).await.unwrap();
         }
         assert_eq!(records(&t).len(), 3);
-        assert_eq!(f.channel.repeats(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_helpers_report_never_suppresses_the_runners() {
-        let f = fixture();
-        f.ledger
-            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
-        let t = trail(Recorder::default());
-        for (peer, report) in [
-            (Peer::Helper(nobody()), runtime(1, inv(1))),
-            (Peer::Runner, runtime(1, inv(1))),
-            (Peer::Runner, runtime(2, inv(1))),
-            (Peer::Helper(nobody()), runtime(2, inv(1))),
-        ] {
-            let a = f.channel.answer(peer, &report, at(1_000)).await;
-            f.channel.settle(a, &t, 0).await.unwrap();
-        }
-        let peers: Vec<String> = records(&t)
-            .into_iter()
-            .map(|r| r.launch.unwrap().peer)
-            .collect();
-        assert_eq!(peers, ["helper", "runner"]);
         assert_eq!(f.channel.repeats(), 2);
     }
 
@@ -1008,12 +967,12 @@ mod tests {
         let f = fixture();
         let a = f
             .channel
-            .answer(Peer::Runner, &confine(1, inv(1)), at(1_000))
+            .answer(Peer::Helper(nobody()), &confine(1, inv(1)), at(1_000))
             .await;
         assert!(f.channel.settle(a, &trail(Refuses), 0).await.is_err());
         let again = f
             .channel
-            .answer(Peer::Runner, &confine(1, inv(1)), at(1_000))
+            .answer(Peer::Helper(nobody()), &confine(1, inv(1)), at(1_000))
             .await;
         assert!(matches!(again, Answer::Record(_)));
     }

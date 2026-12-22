@@ -753,9 +753,10 @@ r_up() {
   [ -f "$r_audit" ] || die "$r_audit does not exist"
   systemctl is-active --quiet maknaed || die "maknaed is not running"
   [ ! -e "$r_state" ] || die "$r_state exists: run rootful-down first"
-  systemctl start maknae-tool-run.socket maknae-tool-run-agent.socket
+  systemctl start maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket
   for s in /run/maknae-tool/run.sock /run/maknae-tool/relay.sock /run/maknae-tool/run-agents.sock /run/maknae-tool/relay-agents.sock; do
-    [ -S "$s" ] || die "$s is not listening: the installed runners have no order and relay sockets yet (#874 packaging)"
+    [ -S "$s" ] || die "$s is not listening"
+    [ "$(stat -c %U:%G:%a "$s")" = root:_maknae:660 ] || die "$s is $(stat -c %U:%G:%a "$s"), not root:_maknae:660"
   done
   install -d -m 0700 "$r_state" "$r_state/tls" "$r_state/tmp" "$r_state/config"
   install -d -m 0755 "$r_run"

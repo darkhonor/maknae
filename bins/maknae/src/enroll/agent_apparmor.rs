@@ -423,7 +423,9 @@ mod tests {
 
     #[test]
     fn agentd_is_granted_no_launch_helper_path() {
-        assert!(!rules().iter().any(|l| l.contains("maknae-launch")));
+        assert!(!rules()
+            .iter()
+            .any(|l| !l.starts_with("deny ") && l.contains("maknae-launch")));
     }
 
     #[test]
@@ -439,6 +441,8 @@ mod tests {
             ("deny /var/lib/maknae/**", "rwklx"),
             ("deny /var/log/maknae/**", "rwklx"),
             ("deny /run/maknae-tool/**", "rwklx"),
+            ("deny /run/maknae-launch-order/**", "rwklx"),
+            ("deny /run/maknae-egress/**", "rwklx"),
             ("deny /dev/log", "w"),
             ("deny /run/systemd/journal/socket", "w"),
             ("deny /run/systemd/journal/dev-log", "w"),

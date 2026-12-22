@@ -279,13 +279,7 @@ pub fn transport_from_section(v: Option<&Value>) -> Result<TransportConfig, Conf
         ("socket_path", &socket_path),
         ("agent_socket_path", &agent_socket_path),
     ] {
-        if [
-            maknae_proto::component::COMPONENT_SOCKET,
-            maknae_proto::component::COMPONENT_AGENT_SOCKET,
-        ]
-        .iter()
-        .any(|c| path.as_path() == std::path::Path::new(c))
-        {
+        if path.as_path() == std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET) {
             return Err(err(
                 field,
                 format!("{} is a component socket's path", path.display()),
@@ -780,16 +774,8 @@ mod tests {
         for (field, path) in [
             ("socket_path", maknae_proto::component::COMPONENT_SOCKET),
             (
-                "socket_path",
-                maknae_proto::component::COMPONENT_AGENT_SOCKET,
-            ),
-            (
                 "agent_socket_path",
                 maknae_proto::component::COMPONENT_SOCKET,
-            ),
-            (
-                "agent_socket_path",
-                maknae_proto::component::COMPONENT_AGENT_SOCKET,
             ),
         ] {
             let v = Value::Map(vec![(field.to_string(), Value::Str(path.into()))]);

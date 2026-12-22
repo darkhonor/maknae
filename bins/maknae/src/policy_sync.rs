@@ -1841,7 +1841,7 @@ mod tests {
             !post.contains("maknae-policy-sync"),
             "%post never touches the sync units"
         );
-        assert!(spec.contains("%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service"));
+        assert!(spec.contains("%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service"));
         for f in [
             "deb/postinst",
             "rpm/maknae.spec",
@@ -1878,10 +1878,10 @@ mod tests {
                 || h.starts_with("%transfiletrigger")
         };
         let runner_sockets = [
-            "if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then",
-            "echo \"maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket\" >&2",
+            "if systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket; then",
+            "echo \"maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket\" >&2",
         ];
-        let runner_restore = "[ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo \"maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket\" >&2";
+        let runner_restore = "[ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket || echo \"maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket\" >&2";
         let mut section = "";
         let mut launch = false;
         for l in spec.lines() {

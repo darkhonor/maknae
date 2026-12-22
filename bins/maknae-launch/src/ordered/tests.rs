@@ -30,7 +30,7 @@ fn anchor(dir: &Path) -> maknae_io::Anchor {
 }
 
 #[test]
-fn the_sockets_are_the_ones_the_unit_names_order_and_relay() {
+fn the_sockets_are_taken_by_the_names_their_units_give_them() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let bind = |name: &str| std::os::unix::net::UnixListener::bind(dir.path().join(name));
     let (order, relay) = (bind("o").unwrap(), bind("r").unwrap());
@@ -50,15 +50,29 @@ fn the_sockets_are_the_ones_the_unit_names_order_and_relay() {
         relay.local_addr().unwrap().as_pathname().unwrap(),
         dir.path().join("r")
     );
+    let swapped = std::sync::Mutex::new(vec![Some(bind("r2").unwrap()), Some(bind("o2").unwrap())]);
+    let (order, relay) = inherited(Some("relay:order"), |n| {
+        Ok(swapped.lock().unwrap()[n].take())
+    })
+    .unwrap();
+    assert_eq!(named(&order), dir.path().join("o2"));
+    assert_eq!(
+        relay.local_addr().unwrap().as_pathname().unwrap(),
+        dir.path().join("r2")
+    );
     for names in [
         None,
-        Some("relay:order"),
         Some("order"),
+        Some("order:order"),
+        Some("relay:relay"),
         Some("maknae-tool-run.socket:maknae-tool-run.socket"),
         Some("order:relay:extra"),
     ] {
         let err = inherited(names, |_| Ok(None)).unwrap_err();
-        assert!(err.contains("not \"order:relay\""), "{names:?}: {err}");
+        assert!(
+            err.contains("not one \"order\" and one \"relay\""),
+            "{names:?}: {err}"
+        );
     }
     let err = inherited(Some("order:relay"), |_| Ok(None)).unwrap_err();
     assert_eq!(err, "no order socket was passed");

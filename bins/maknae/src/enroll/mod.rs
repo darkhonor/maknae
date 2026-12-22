@@ -2978,7 +2978,7 @@ fn runner_audiences(macos: bool, mode: maknae_config::RuntimeMode) -> Vec<maknae
     }
 }
 
-fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMode, EnrollError> {
+pub(crate) fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMode, EnrollError> {
     crate::login::runtime_mode_at(path).map_err(EnrollError::State)
 }
 
@@ -3026,7 +3026,7 @@ fn member_plan(
 #[allow(clippy::too_many_arguments)]
 async fn place_members<O: egress_minting::MintingOps>(
     locale: Locale,
-    files: &egress_minting::MintingFiles<'_>,
+    files: &egress_minting::MintingFiles,
     run: &dyn agent_access::Run,
     ops: impl Fn(egress_minting::Member) -> O,
     yaml: &egress_minting::MintingYaml,
@@ -3628,8 +3628,11 @@ mod tests {
     #[test]
     fn the_seal_names_are_the_names_the_shipped_units_load() {
         fn loaded(unit: &str) -> Vec<(String, String)> {
+            load(unit, "LoadCredentialEncrypted=")
+        }
+        fn load(unit: &str, key: &str) -> Vec<(String, String)> {
             unit.lines()
-                .filter_map(|l| l.trim().strip_prefix("LoadCredentialEncrypted="))
+                .filter_map(|l| l.trim().strip_prefix(key))
                 .map(|rest| {
                     let (name, path) = rest
                         .split_once(':')
@@ -3664,13 +3667,56 @@ mod tests {
         let egress = loaded(include_str!(
             "../../../../packaging/common/maknae-egress.service"
         ));
+        let path = |rows: Vec<artifact_table::Artifact>, kind| {
+            rows.into_iter()
+                .find(|a| a.content == kind)
+                .expect("the row exists")
+                .path
+                .to_string_lossy()
+                .into_owned()
+        };
         assert_eq!(
             egress,
-            vec![(
-                maknae_vault::EGRESS_SEAL_KEY_CRED_NAME.to_string(),
-                row(artifact_table::ContentKind::SealedEgressSealKey)
-            )]
+            vec![
+                (
+                    maknae_vault::EGRESS_SEAL_KEY_CRED_NAME.to_string(),
+                    row(artifact_table::ContentKind::SealedEgressSealKey)
+                ),
+                (
+                    maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
+                    path(
+                        artifact_table::minting_rows(),
+                        artifact_table::ContentKind::SealedEgressSecretId
+                    )
+                ),
+            ]
         );
+        for (audience, unit) in [
+            (
+                maknae_vault::Audience::People,
+                include_str!("../../../../packaging/launch/maknae-tool-run.service"),
+            ),
+            (
+                maknae_vault::Audience::Agents,
+                include_str!("../../../../packaging/launch/maknae-tool-run-agent.service"),
+            ),
+        ] {
+            let rows = || artifact_table::runner_rows(audience);
+            assert_eq!(
+                load(unit, "LoadCredential="),
+                vec![(
+                    maknae_vault::runner_role_id_credential(audience),
+                    path(rows(), artifact_table::ContentKind::RunnerRoleId)
+                )]
+            );
+            assert_eq!(
+                loaded(unit),
+                vec![(
+                    maknae_vault::runner_secret_id_credential(audience),
+                    path(rows(), artifact_table::ContentKind::SealedRunnerSecretId)
+                )]
+            );
+        }
     }
 
     #[test]
