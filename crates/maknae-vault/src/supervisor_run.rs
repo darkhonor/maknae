@@ -15,8 +15,11 @@
 //! `next_wake` mins over both. So a persistently-failing rotation can NEVER block a due
 //! token renewal from being attempted — the self-inflicted outage ADR-0018's periodic-
 //! token design exists to avoid. A token Vault will no longer renew (its max TTL, a
-//! refusal, a lapse) is replaced by a fresh AppRole login; fail-closed (`expire_now`)
-//! fires only when the leaf cannot be rotated before it expires.
+//! refusal, a lapse) is replaced by a fresh AppRole login, and the token it replaced is
+//! revoked, retried until Vault confirms it. Fail-closed (`expire_now`) fires when the
+//! leaf cannot be rotated before it expires, or when Vault denies the login once the
+//! token has lapsed.
+use crate::auth::LoginRefusal;
 use crate::client::{PlaneClient, SupervisorCtx};
 use crate::error::VaultError;
 use crate::plane::PlaneTokenSource;
@@ -94,7 +97,9 @@ trait SupervisorDriver {
     /// Re-mint the leaf on the current token.
     async fn rotate_leaf(&self) -> Result<(), VaultError>;
     /// A fresh AppRole login; returns its lease.
-    async fn log_in_again(&self) -> Result<u64, VaultError>;
+    async fn log_in_again(&self) -> Result<u64, LoginRefusal>;
+    /// Revokes the tokens logins replaced; true once none is left.
+    async fn revoke_superseded(&self) -> bool;
     /// Fail-closed retirement (clears the shared identity).
     fn expire_now(&self) -> VaultError;
 }
@@ -112,8 +117,11 @@ impl SupervisorDriver for SupervisorCtx {
     async fn rotate_leaf(&self) -> Result<(), VaultError> {
         SupervisorCtx::rotate_leaf(self).await
     }
-    async fn log_in_again(&self) -> Result<u64, VaultError> {
+    async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
         SupervisorCtx::log_in_again(self).await
+    }
+    async fn revoke_superseded(&self) -> bool {
+        SupervisorCtx::revoke_superseded(self).await
     }
     fn expire_now(&self) -> VaultError {
         SupervisorCtx::expire_now(self)
@@ -162,6 +170,8 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
     // `leaf_rotate_deadline` (constant until a rotation issues a fresh leaf) governs.
     let mut leaf_backoff_until: Option<u64> = None;
     let mut leaf_attempt: u32 = 0;
+    let mut superseded_at: Option<u64> = None;
+    let mut superseded_attempt: u32 = 0;
 
     loop {
         // Wake at the EARLIER of the token-renewal deadline and the leaf-rotation
@@ -175,7 +185,8 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
         // backoff deadline; otherwise the natural 2/3-TTL rotation point.
         let leaf_deadline =
             leaf_backoff_until.unwrap_or_else(|| leaf_rotate_deadline(t, leaf_age, leaf_ttl));
-        let wake = next_wake(t, token_deadline, leaf_deadline);
+        let wake =
+            next_wake(t, token_deadline, leaf_deadline).min(superseded_at.unwrap_or(u64::MAX));
         tokio::time::sleep(Duration::from_secs(wake.saturating_sub(t))).await;
 
         // --- Leaf rotation: at most ONE attempt when it is due. --------------------
@@ -212,8 +223,8 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
         // --- Token renewal: at most ONE attempt when ITS deadline is due. ----------
         // A renewal Vault caps below the lease before it means the token nears its max
         // TTL; that, a zero lease, a lapsed token or an exhausted renewal budget each
-        // log in again instead. A failed login retries on the capped backoff, never
-        // expiring the identity: only the leaf's own lapse does that.
+        // log in again instead. A login Vault refuses once the token has lapsed expires
+        // the identity; any other failed login retries on the capped backoff.
         if now() >= token_deadline {
             let mut log_in = now() >= token_expires_at;
             if !log_in {
@@ -247,6 +258,10 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
                         let n = now();
                         token_deadline = n.saturating_add(token_renew_after(lease));
                         token_expires_at = n.saturating_add(lease);
+                        superseded_at = Some(n);
+                    }
+                    Err(LoginRefusal::Denied(_)) if now() >= token_expires_at => {
+                        return ctx.expire_now();
                     }
                     _ => {
                         token_attempt = token_attempt.saturating_add(1);
@@ -255,6 +270,17 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
                                 .unwrap_or(u64::MAX);
                     }
                 }
+            }
+        }
+
+        if superseded_at.is_some_and(|d| now() >= d) {
+            if ctx.revoke_superseded().await {
+                superseded_at = None;
+                superseded_attempt = 0;
+            } else {
+                superseded_attempt = superseded_attempt.saturating_add(1);
+                superseded_at =
+                    retry_deadline(now(), &retry_action(u64::MAX, 0, superseded_attempt));
             }
         }
     }
@@ -287,6 +313,10 @@ mod tests {
         used_past_max: Arc<AtomicBool>,
         expired: Arc<AtomicBool>,
         probes: Arc<AtomicU32>,
+        login_denied: Arc<AtomicBool>,
+        superseded: Arc<AtomicU32>,
+        revoke_calls: Arc<AtomicU32>,
+        revoke_fail_first: Arc<AtomicU32>,
     }
 
     /// A driver probed this often is busy-spinning without advancing virtual time.
@@ -311,6 +341,10 @@ mod tests {
                 used_past_max: Arc::new(AtomicBool::new(false)),
                 expired: Arc::new(AtomicBool::new(false)),
                 probes: Arc::new(AtomicU32::new(0)),
+                login_denied: Arc::new(AtomicBool::new(false)),
+                superseded: Arc::new(AtomicU32::new(0)),
+                revoke_calls: Arc::new(AtomicU32::new(0)),
+                revoke_fail_first: Arc::new(AtomicU32::new(0)),
             }
         }
 
@@ -369,13 +403,29 @@ mod tests {
             *self.0.leaf_issued.lock().unwrap() = Instant::now();
             Ok(())
         }
-        async fn log_in_again(&self) -> Result<u64, VaultError> {
+        async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
             let n = self.0.login_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.0.login_denied.load(Ordering::Relaxed) {
+                return Err(LoginRefusal::Denied(VaultError::Auth("fake denial".into())));
+            }
             if n <= self.0.login_fail_first.load(Ordering::Relaxed) {
-                return Err(VaultError::Auth("fake login failure".into()));
+                return Err(LoginRefusal::Unavailable(VaultError::Auth(
+                    "fake login failure".into(),
+                )));
             }
             *self.0.token_born.lock().unwrap() = Instant::now();
+            self.0.superseded.fetch_add(1, Ordering::Relaxed);
             Ok(self.0.lease.load(Ordering::Relaxed))
+        }
+        async fn revoke_superseded(&self) -> bool {
+            self.0.revoke_calls.fetch_add(1, Ordering::Relaxed);
+            if self.0.revoke_fail_first.load(Ordering::Relaxed)
+                >= Shared::count(&self.0.revoke_calls)
+            {
+                return false;
+            }
+            self.0.superseded.store(0, Ordering::Relaxed);
+            true
         }
         fn expire_now(&self) -> VaultError {
             self.0.expired.store(true, Ordering::Relaxed);
@@ -492,7 +542,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_refused_login_is_retried_until_one_succeeds() {
+    async fn a_login_vault_cannot_answer_is_retried_until_one_succeeds() {
         let shared = Shared::new(100, 0, u64::MAX);
         shared.token_max.store(150, Ordering::Relaxed);
         shared.login_fail_first.store(3, Ordering::Relaxed);
@@ -516,5 +566,39 @@ mod tests {
             (5..=20).contains(&logins),
             "{logins} logins in 1000s of a 100s lease"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_vault_denies_expires_the_identity_once_the_token_has_lapsed() {
+        let shared = Shared::new(100, 0, u64::MAX);
+        shared.token_max.store(150, Ordering::Relaxed);
+        shared.login_denied.store(true, Ordering::Relaxed);
+        let probe = shared.clone();
+        let started = Instant::now();
+
+        let err = run_loop_bounded(FakeDriver(shared)).await;
+        assert!(matches!(err, VaultError::RenewalExpired));
+        assert!(probe.expired.load(Ordering::Relaxed));
+        assert!(Shared::count(&probe.login_calls) >= 2);
+        assert!(started.elapsed() >= Duration::from_secs(150));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_superseded_token_whose_revoke_fails_is_retried_until_revoked() {
+        let shared = Shared::new(100, 0, u64::MAX);
+        shared.token_max.store(150, Ordering::Relaxed);
+        shared.revoke_fail_first.store(3, Ordering::Relaxed);
+        let probe = shared.clone();
+
+        assert!(run_for(FakeDriver(shared), 300).await.is_none());
+        let (logins, revokes) = (
+            Shared::count(&probe.login_calls),
+            Shared::count(&probe.revoke_calls),
+        );
+        assert!(
+            logins >= 1 && revokes >= logins + 3,
+            "{logins} logins, {revokes} revokes"
+        );
+        assert_eq!(Shared::count(&probe.superseded), 0);
     }
 }

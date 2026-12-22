@@ -4,11 +4,13 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub type Seen = (String, String);
+type Logs = (Arc<Mutex<Vec<Seen>>>, Arc<Mutex<Vec<Seen>>>);
 
 pub struct StubVault {
     pub addr: String,
     pub ca_pem: String,
     seen: Arc<Mutex<Vec<Seen>>>,
+    tokens: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl StubVault {
@@ -43,7 +45,8 @@ impl StubVault {
         listener.set_nonblocking(true).unwrap();
         let addr = format!("https://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let log = (Arc::clone(&seen), Arc::clone(&tokens));
         let route = Arc::new(route);
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -57,7 +60,7 @@ impl StubVault {
                         return;
                     };
                     let (acceptor, log, route) =
-                        (acceptor.clone(), Arc::clone(&log), Arc::clone(&route));
+                        (acceptor.clone(), log.clone(), Arc::clone(&route));
                     tokio::spawn(async move {
                         let _ = serve(acceptor, tcp, &log, &*route).await;
                     });
@@ -68,18 +71,24 @@ impl StubVault {
             addr,
             ca_pem: ca.pem(),
             seen,
+            tokens,
         }
     }
 
     pub fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
+
+    /// `(path, X-Vault-Token)` of each request that carried a token.
+    pub fn tokens_seen(&self) -> Vec<Seen> {
+        self.tokens.lock().unwrap().clone()
+    }
 }
 
 async fn serve(
     acceptor: tokio_rustls::TlsAcceptor,
     tcp: tokio::net::TcpStream,
-    log: &Mutex<Vec<Seen>>,
+    log: &Logs,
     route: &(dyn Fn(&str, &str) -> (u16, String) + Send + Sync),
 ) -> std::io::Result<()> {
     let mut tls = acceptor.accept(tcp).await?;
@@ -116,8 +125,15 @@ async fn serve(
         first.next().unwrap_or("").to_string(),
         first.next().unwrap_or("").to_string(),
     );
+    if let Some(token) = head.lines().find_map(|l| {
+        l.split_once(':')
+            .filter(|(k, _)| k.eq_ignore_ascii_case("x-vault-token"))
+            .map(|(_, v)| v.trim().to_string())
+    }) {
+        log.1.lock().unwrap().push((path.clone(), token));
+    }
     let (status, body) = route(&method, &path);
-    log.lock().unwrap().push((method, path));
+    log.0.lock().unwrap().push((method, path));
     let reply = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
