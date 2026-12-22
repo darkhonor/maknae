@@ -192,9 +192,6 @@ pub trait TaskPlane: Plane {
     ) -> impl Future<Output = Result<TaskReportPage, TaskerFail>> + Send;
     /// Best effort: stops a working sub-task, or drops a queued one.
     fn end_sub(&mut self, task: &TaskRef, queued: bool) -> impl Future<Output = ()> + Send;
-    /// Stops every launch for `task` on the plane's helper, whichever launcher started it; no
-    /// obligation for `task` issued at or before the stop launches again (`Launcher::stop_task`).
-    fn stop_launched(&mut self, task: TaskId) -> impl Future<Output = ()> + Send;
 }
 
 #[derive(Debug, Clone)]
@@ -1045,7 +1042,6 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             let outcome = match ended {
                 Ended::Ran(outcome) => outcome,
                 Ended::Interrupted(halt) => {
-                    self.plane.stop_launched(held.id).await;
                     let ending = match halt {
                         Halt::Stop => Ending::Gone,
                         Halt::Refused => Ending::Held,
@@ -1564,9 +1560,6 @@ mod tests {
             Err(TaskerFail::Refused)
         }
         async fn end_sub(&mut self, _: &TaskRef, _: bool) {}
-        async fn stop_launched(&mut self, task: TaskId) {
-            self.log(format!("stop launched {}", tag(&task)));
-        }
         async fn store_report(&mut self, _: &str, p: &str, _: &[u8]) -> WriteOutcome {
             self.log(format!("write {p}"));
             WriteOutcome::Unavailable
@@ -3805,7 +3798,7 @@ mod tests {
     }
 
     fn stopped_then_idle() -> Vec<String> {
-        let mut v = strs(&["stop launched t1", "uncite", &format!("close {CONV}")]);
+        let mut v = strs(&["uncite", &format!("close {CONV}")]);
         v.extend(tail());
         v
     }
@@ -3878,7 +3871,7 @@ mod tests {
         let (log, events, after, taken) = halted(f).await;
         assert!(taken);
         assert_eq!(events, vec![ended(1, Ending::Held)]);
-        let mut expected = strs(&["stop launched t1", "uncite"]);
+        let mut expected = strs(&["uncite"]);
         expected.extend(tail());
         assert_eq!(after, expected, "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("close")));
@@ -3928,13 +3921,8 @@ mod tests {
             vec![ended(1, Ending::Gone), ended(2, Ending::Answered)]
         );
         assert_eq!(
-            after[..4],
-            strs(&[
-                "stop launched t1",
-                "uncite",
-                &format!("close {CONV}"),
-                "claim"
-            ])
+            after[..3],
+            strs(&["uncite", &format!("close {CONV}"), "claim"])
         );
         let cites: Vec<_> = after.iter().filter(|l| l.starts_with("cite")).collect();
         assert_eq!(cites, vec!["cite t2"], "{log:?}");
@@ -3984,24 +3972,5 @@ mod tests {
         );
         let launched = log.iter().filter(|l| l.starts_with("configured")).count();
         assert_eq!(launched, 1, "{log:?}");
-    }
-
-    #[tokio::test]
-    async fn a_stop_calls_stop_launched_for_the_halted_task() {
-        for (halt, ending) in [(Halt::Stop, Ending::Gone), (Halt::Refused, Ending::Held)] {
-            let mut f = halting(HaltAt::Call("configured"), halt);
-            f.configured_tools = vec![TOOL_771];
-            f.replies = VecDeque::from([call(TOOL_771, "c1", CARGO_BUILD)]);
-            let (log, events, after, taken) = halted(f).await;
-            assert!(taken, "{halt:?}");
-            assert_eq!(
-                log[log.len() - after.len() - 1],
-                format!("configured {TOOL_771} {}", part()),
-                "{halt:?}"
-            );
-            assert_eq!(after[..2], strs(&["stop launched t1", "uncite"]), "{log:?}");
-            assert_eq!(events, vec![ended(1, ending)], "{halt:?}");
-            assert!(reports(&log).is_empty(), "{halt:?}");
-        }
     }
 }

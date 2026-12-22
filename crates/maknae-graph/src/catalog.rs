@@ -504,6 +504,11 @@ pub fn entries(g: &Graph) -> Vec<&str> {
         .collect()
 }
 
+/// What the model reads of `entry`'s output, `None` for an entry the catalog does not hold.
+pub fn output(g: &Graph, entry: &str) -> Option<CatalogOutput> {
+    CatalogOutput::parse(str_of(g.lookup(ENTRY, entry)?.attrs.get(ATTR_OUTPUT))?)
+}
+
 pub fn forges<'g>(g: &'g Graph, kind: &str) -> Vec<(&'g str, &'g str)> {
     let Some(b) = g.lookup(BINDING_KIND, kind) else {
         return Vec::new();
@@ -630,6 +635,14 @@ mod tests {
         i.entries[1].programs[0].1.push(again);
         i.forges.push(i.forges[0].clone());
         i
+    }
+
+    #[test]
+    fn each_entrys_output_is_read_by_name() {
+        let g = build(&sample()).unwrap();
+        assert_eq!(output(&g, "cargo"), Some(CatalogOutput::Redacted));
+        assert_eq!(output(&g, "gh"), Some(CatalogOutput::StatusOnly));
+        assert_eq!(output(&g, "sentinel-874-absent"), None);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use maknae_graph::graph::Graph;
 use maknae_io::credential::{DeliveredCredential, LaunchCredentials};
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes, SecretError};
 use maknae_proto::launch as key;
-use maknae_proto::{InvocationId, ProxyIdentityHex, TaskId, WireAttr, WireObligation};
+use maknae_proto::{InvocationId, ProxyIdentityHex, WireAttr, WireObligation};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -37,7 +37,6 @@ impl Launcher for NoHelper {
     ) -> Result<Launched, LaunchError> {
         Err(LaunchError::NoHelper)
     }
-    async fn stop_task(&mut self, _: TaskId) {}
     async fn stop_all(&mut self) {}
 }
 
@@ -150,7 +149,7 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
 }
 
 /// The exit and what the model reads of the output: released only when nothing is withheld.
-fn shaped(
+pub(crate) fn shaped(
     invocation: InvocationId,
     code: i32,
     output: ToolOutput,
@@ -333,7 +332,6 @@ mod tests {
             )
             .await;
         assert_eq!(got.unwrap_err(), LaunchError::NoHelper);
-        helper.stop_task(TaskId([1; 16])).await;
         helper.stop_all().await;
     }
 
@@ -437,7 +435,6 @@ mod tests {
             }
             Ok(Launched::new(id, rx))
         }
-        async fn stop_task(&mut self, _: TaskId) {}
         async fn stop_all(&mut self) {
             self.stop_alls += 1;
         }

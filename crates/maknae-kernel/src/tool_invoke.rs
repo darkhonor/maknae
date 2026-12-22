@@ -32,6 +32,8 @@ const NO_PIN: &str = "tool: the authorizer pins no policy";
 const NO_DESCRIPTOR: &str = "workspace: descriptor missing";
 pub(crate) const NO_TASK: &str = "tool: the agent's request cites no task";
 pub(crate) const NOT_WORKING: &str = "tool.invoke: the cited task is no longer working";
+/// An agent's configured call is ordered by the kernel, so its `ToolInvoke` mints nothing.
+pub(crate) const AGENT_INVOKE: &str = "tool.invoke: an agent's configured call is a tool run";
 
 pub(crate) trait Wipe {
     fn wipe(&mut self);
@@ -418,6 +420,15 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     E: AuditEmit + Send + Sync,
     P: CatalogNow + Send + Sync + 'static,
 {
+    if deciding.stamped.is_some() {
+        let recorded = conversation
+            .as_deref()
+            .filter(|c| maknae_proto::conversation_id_is_acceptable(c));
+        let cited = Citation::default();
+        let posture = Posture::Unauthorized;
+        refuse_tool_invoke(stream, trail, recorded, None, &cited, AGENT_INVOKE, posture).await;
+        return;
+    }
     let launches = Arc::clone(&deciding.launches);
     let lane = deciding.lane;
     let stamp = grant_stamp(&deciding.stamped);

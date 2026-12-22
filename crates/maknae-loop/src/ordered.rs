@@ -1,0 +1,637 @@
+//! A configured call the kernel orders (#874): the front end sends `ToolRun`, its own credentials
+//! and the inputs, and reads `RunStarted`, the relayed output and the exit. Its write side stays
+//! open until the exit, since the kernel stops a launch whose front end closes. A connection lost
+//! after `RunStarted` is re-asked once with `ToolReattach`.
+use crate::launch::{shaped, LaunchInputs, LAUNCH_STOP_POLL};
+use crate::plane::Dial;
+use crate::send::{open_run, RunInputs, RunOpened};
+use maknae_agent::plane::ConfiguredOutcome;
+use maknae_config::OutputToModel;
+use maknae_io::credential::LaunchCredentials;
+use maknae_launch_gate::shape::Shaping;
+use maknae_launch_gate::ToolOutput;
+use maknae_proto::launch_wire::{
+    decode_frame, frame_len, Framed, LaunchInputsWire, WireExit, OUTPUT_CHUNK_MAX,
+};
+use maknae_proto::run_order::{RunDown, RunOutput};
+use maknae_proto::{Bytes, InvocationId, TaskId, ToolCall, Verb};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use zeroize::Zeroizing;
+
+/// From the first output frame, the rest through the exit must arrive within this.
+pub const RUN_TAIL_WITHIN: Duration = Duration::from_secs(30);
+
+/// One ordered call.
+pub(crate) struct OrderedCall {
+    pub(crate) call: ToolCall,
+    pub(crate) conversation: String,
+    pub(crate) inputs: LaunchInputs,
+    pub(crate) workspace: Option<std::os::fd::OwnedFd>,
+    pub(crate) output: Option<OutputToModel>,
+}
+
+/// What the catalog says the model reads of `entry`'s output; `None` releases no more than
+/// `status_only`.
+pub(crate) fn output_of(catalog: Option<&maknae_graph::graph::Graph>, entry: &str) -> Option<OutputToModel> {
+    match maknae_graph::catalog::output(catalog?, entry)? {
+        maknae_graph::catalog::CatalogOutput::Redacted => Some(OutputToModel::Redacted),
+        maknae_graph::catalog::CatalogOutput::StatusOnly => Some(OutputToModel::StatusOnly),
+    }
+}
+
+enum Read {
+    Ended(Box<ToolOutput>, RunDown),
+    Dropped,
+    Malformed(String),
+}
+
+async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<T> {
+    let mut prefix = [0u8; 4];
+    r.read_exact(&mut prefix).await?;
+    let len = frame_len::<T>(prefix).map_err(std::io::Error::other)?;
+    let mut frame = Zeroizing::new(vec![0u8; 4 + len]);
+    frame[..4].copy_from_slice(&prefix);
+    r.read_exact(&mut frame[4..]).await?;
+    decode_frame::<T>(&frame).map_err(std::io::Error::other)
+}
+
+/// The relayed output through `End`, then the exit; the member sends output only once the
+/// tool has exited.
+async fn read_run<R: AsyncRead + Unpin>(stream: &mut R, tail: Duration) -> Read {
+    let mut output = ToolOutput::preallocated();
+    let mut by = None;
+    loop {
+        let read = read_framed::<RunOutput, _>(stream);
+        let frame = match by {
+            None => read.await,
+            Some(by) => match tokio::time::timeout_at(by, read).await {
+                Ok(frame) => frame,
+                Err(_) => return Read::Dropped,
+            },
+        };
+        let by = *by.get_or_insert_with(|| tokio::time::Instant::now() + tail);
+        match frame {
+            Ok(RunOutput::Chunk { stream, bytes }) if bytes.0.len() <= OUTPUT_CHUNK_MAX => {
+                output.append(stream, &bytes.0);
+            }
+            Ok(RunOutput::Chunk { .. }) => {
+                return Read::Malformed("an output chunk over its cap".into())
+            }
+            Ok(RunOutput::Diagnostic(_)) => {
+                return Read::Malformed("a diagnostic frame on the front end's relay".into())
+            }
+            Ok(RunOutput::End { cut }) => {
+                output.cut |= cut;
+                return match tokio::time::timeout_at(by, read_framed::<RunDown, _>(stream)).await
+                {
+                    Ok(Ok(exit)) => Read::Ended(Box::new(output), exit),
+                    Ok(Err(_)) | Err(_) => Read::Dropped,
+                };
+            }
+            Err(_) => return Read::Dropped,
+        }
+    }
+}
+
+async fn stop_requested(stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        tokio::time::sleep(LAUNCH_STOP_POLL).await;
+    }
+}
+
+/// `f`, unless `stop` is set first; a stopped `f` is dropped, which closes its connection.
+async fn unless_stopped<T>(stop: &AtomicBool, f: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stop_requested(stop) => None,
+        got = f => Some(got),
+    }
+}
+
+fn wire_inputs(inputs: LaunchInputs) -> LaunchInputsWire {
+    LaunchInputsWire {
+        stdin: inputs.stdin.map(Bytes::new),
+        files: inputs
+            .files
+            .into_iter()
+            .map(|(path, bytes)| (path, Bytes::new(bytes)))
+            .collect(),
+    }
+}
+
+/// The exit and what the model reads of the output, screened for the front end's own
+/// credentials; the member has already masked every value it delivered.
+fn outcome(
+    invocation: InvocationId,
+    output: ToolOutput,
+    exit: RunDown,
+    shaping: Shaping,
+    filter: &maknae_io::filter::ValueFilter,
+    diagnostics: &mut Vec<String>,
+) -> ConfiguredOutcome {
+    match exit {
+        RunDown::Exit(WireExit::Code(code)) => {
+            let mut output = output;
+            let withheld = shaping.release(code, &mut output, filter);
+            shaped(invocation, code, output, withheld)
+        }
+        RunDown::Exit(WireExit::Stopped) => ConfiguredOutcome::Stopped,
+        RunDown::Exit(WireExit::NotStarted { code }) | RunDown::NotStarted { code, .. } => {
+            diagnostics.push(format!(
+                "the launch did not start the tool: {}",
+                code.as_str()
+            ));
+            ConfiguredOutcome::NotStarted(code)
+        }
+        RunDown::Accepted
+        | RunDown::Refused(_)
+        | RunDown::Running { .. }
+        | RunDown::Held { .. }
+        | RunDown::Unknown => {
+            diagnostics.push("maknae: the kernel ended a tool run with a frame that is not an exit".into());
+            ConfiguredOutcome::NotAvailable
+        }
+    }
+}
+
+/// An ordered call: nothing is sent once `stop` is set, and a stop at any later point closes the
+/// connection, which stops the launch.
+pub(crate) async fn run_ordered<D: Dial>(
+    dial: &D,
+    cited: Option<TaskId>,
+    transport: &maknae_config::TransportConfig,
+    ordered: OrderedCall,
+    stop: &AtomicBool,
+    diagnostics: &mut Vec<String>,
+) -> ConfiguredOutcome {
+    if stop.load(Ordering::Acquire) {
+        return ConfiguredOutcome::Stopped;
+    }
+    let credentials = LaunchCredentials::new([0; 16]);
+    let filter = match credentials.value_filter() {
+        Ok(filter) => filter,
+        Err(e) => {
+            diagnostics.push(format!(
+                "maknae: the tool run's credentials cannot be screened: {e}"
+            ));
+            return ConfiguredOutcome::NotAvailable;
+        }
+    };
+    let shaping = Shaping::for_output(&credentials, &filter, ordered.output);
+    let inputs = wire_inputs(ordered.inputs);
+    let verb = Verb::ToolRun {
+        call: ordered.call,
+        conversation: Some(ordered.conversation),
+    };
+    let sent = RunInputs {
+        credentials: &credentials,
+        inputs: &inputs,
+        workspace: ordered.workspace,
+    };
+    let opened = unless_stopped(
+        stop,
+        open_run(dial.dial(), cited, verb, Some(sent), transport),
+    )
+    .await;
+    drop(inputs);
+    let (mut stream, invocation) = match opened {
+        None => return ConfiguredOutcome::Stopped,
+        Some(Ok(RunOpened::Started(stream, invocation))) => (stream, invocation),
+        Some(Ok(RunOpened::Refused)) => return ConfiguredOutcome::NotAvailable,
+        Some(Err(why)) => {
+            diagnostics.push(why);
+            return ConfiguredOutcome::NotAvailable;
+        }
+    };
+    let mut reattached = false;
+    loop {
+        let read = unless_stopped(stop, read_run(&mut stream, RUN_TAIL_WITHIN)).await;
+        match read {
+            None => return ConfiguredOutcome::Stopped,
+            Some(Read::Ended(output, exit)) => {
+                return outcome(invocation, *output, exit, shaping, &filter, diagnostics)
+            }
+            Some(Read::Malformed(why)) => {
+                diagnostics.push(format!("maknae: the tool run's relay: {why}"));
+                return ConfiguredOutcome::NotAvailable;
+            }
+            Some(Read::Dropped) if reattached => {
+                diagnostics.push(
+                    "maknae: the kernel connection was lost again after the tool run was reattached"
+                        .into(),
+                );
+                return ConfiguredOutcome::NotAvailable;
+            }
+            Some(Read::Dropped) => {}
+        }
+        drop(stream);
+        reattached = true;
+        let verb = Verb::ToolReattach { invocation };
+        let again = unless_stopped(stop, open_run(dial.dial(), cited, verb, None, transport)).await;
+        stream = match again {
+            None => return ConfiguredOutcome::Stopped,
+            Some(Ok(RunOpened::Started(stream, again))) if again == invocation => stream,
+            Some(Ok(RunOpened::Started(..))) => {
+                diagnostics.push("maknae: the kernel reattached another tool run".into());
+                return ConfiguredOutcome::NotAvailable;
+            }
+            Some(Ok(RunOpened::Refused)) => return ConfiguredOutcome::NotAvailable,
+            Some(Err(why)) => {
+                diagnostics.push(why);
+                return ConfiguredOutcome::NotAvailable;
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_proto::launch_wire::{encode_frame, LaunchRefusalCode, OutputStream};
+    use maknae_proto::{FrameCaps, FrameClass, Payload, Request, RespResult, Response};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+
+    type Serve = Box<dyn FnOnce(DuplexStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+    fn serve<F, Fut>(f: F) -> Serve
+    where
+        F: FnOnce(DuplexStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Box::new(move |s| Box::pin(f(s)))
+    }
+
+    #[derive(Default)]
+    struct Kernel {
+        serves: Mutex<VecDeque<Serve>>,
+        dials: std::sync::atomic::AtomicUsize,
+        serving: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    }
+
+    impl Kernel {
+        fn serving(serves: Vec<Serve>) -> Kernel {
+            Kernel {
+                serves: Mutex::new(serves.into()),
+                ..Kernel::default()
+            }
+        }
+
+        fn dials(&self) -> usize {
+            self.dials.load(Ordering::SeqCst)
+        }
+
+        async fn finish(&self) {
+            let serving = std::mem::take(&mut *self.serving.lock().unwrap());
+            for s in serving {
+                s.await.unwrap();
+            }
+        }
+    }
+
+    impl Dial for Kernel {
+        type Stream = DuplexStream;
+        fn dial(
+            &self,
+        ) -> impl Future<Output = Result<DuplexStream, maknae_vault::VaultError>> + Send {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let (client, server) = tokio::io::duplex(1 << 16);
+            if let Some(serve) = self.serves.lock().unwrap().pop_front() {
+                self.serving
+                    .lock()
+                    .unwrap()
+                    .push(tokio::spawn(serve(server)));
+            }
+            std::future::ready(Ok(client))
+        }
+    }
+
+    const INVOCATION: InvocationId = InvocationId([0x87; 16]);
+
+    fn caps() -> FrameCaps {
+        FrameCaps {
+            control: 1 << 20,
+            attempt: 1 << 20,
+            prompt: 1 << 20,
+            launch_input: maknae_proto::launch::LAUNCH_FRAME_MAX,
+        }
+    }
+
+    async fn request(s: &mut DuplexStream) -> (FrameClass, Request) {
+        let (class, body) = maknae_proto::read_frame_zeroizing(s, &caps()).await.unwrap();
+        (class, maknae_proto::decode_request(&body).unwrap())
+    }
+
+    /// The `ToolRun` request, its credentials and its inputs.
+    async fn tool_run(s: &mut DuplexStream) -> (Request, LaunchCredentials, LaunchInputsWire) {
+        let (class, request) = request(s).await;
+        assert_eq!(class, FrameClass::Prompt);
+        let credentials = maknae_launch_gate::credential_frame::read_credentials(s)
+            .await
+            .unwrap();
+        let body = maknae_proto::read_frame_of_class(s, FrameClass::LaunchInput, &caps())
+            .await
+            .unwrap();
+        let inputs = ciborium::from_reader(&body[..]).unwrap();
+        (request, credentials, inputs)
+    }
+
+    async fn answer(s: &mut DuplexStream, class: FrameClass, result: RespResult) {
+        let body = maknae_proto::encode_response(&Response::new(
+            maknae_proto::PROTOCOL_VERSION,
+            result,
+            None,
+        ))
+        .unwrap();
+        maknae_proto::write_frame(s, class, &body).await.unwrap();
+    }
+
+    async fn started(s: &mut DuplexStream, class: FrameClass) {
+        let started = Payload::RunStarted {
+            invocation: INVOCATION,
+        };
+        answer(s, class, RespResult::Ok(started)).await;
+    }
+
+    async fn framed<T: Framed>(s: &mut DuplexStream, v: &T) {
+        s.write_all(&encode_frame(v).unwrap()).await.unwrap();
+    }
+
+    fn chunk(stream: OutputStream, text: &[u8]) -> RunOutput {
+        RunOutput::Chunk {
+            stream,
+            bytes: Bytes::new(Zeroizing::new(text.to_vec())),
+        }
+    }
+
+    async fn output_and_exit(s: &mut DuplexStream, exit: RunDown) {
+        framed(s, &chunk(OutputStream::Stdout, b"sentinel-874-out")).await;
+        framed(s, &chunk(OutputStream::Stderr, b"sentinel-874-err")).await;
+        framed(s, &RunOutput::End { cut: false }).await;
+        framed(s, &exit).await;
+    }
+
+    /// Whether the front end has closed its write side: a read that is not ready reads `false`.
+    async fn closed(s: &mut DuplexStream) -> bool {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let mut sink = [0u8; 8];
+        matches!(
+            tokio::time::timeout(Duration::ZERO, s.read(&mut sink)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    fn call() -> OrderedCall {
+        OrderedCall {
+            call: ToolCall {
+                entry: "sentinel-874-entry".into(),
+                program: Some("cargo".into()),
+                shape: maknae_proto::tool::ARGV_SHAPE.into(),
+                slots: Default::default(),
+            },
+            conversation: "sentinel-874-conversation".into(),
+            inputs: LaunchInputs {
+                stdin: Some(Zeroizing::new(b"sentinel-874-stdin".to_vec())),
+                files: Vec::new(),
+            },
+            workspace: None,
+            output: Some(OutputToModel::Redacted),
+        }
+    }
+
+    async fn run(kernel: &Kernel, ordered: OrderedCall) -> (ConfiguredOutcome, Vec<String>) {
+        let stop = AtomicBool::new(false);
+        let mut diagnostics = Vec::new();
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let cited = Some(TaskId([0x74; 16]));
+        let got = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_ordered(kernel, cited, &transport, ordered, &stop, &mut diagnostics),
+        )
+        .await
+        .expect("the run answers");
+        (got, diagnostics)
+    }
+
+    fn released(got: &ConfiguredOutcome) -> Option<String> {
+        match got {
+            ConfiguredOutcome::Exited { released, .. } => {
+                released.as_ref().map(|r| r.as_str().to_owned())
+            }
+            other => panic!("not an exit: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_run_sends_its_call_credentials_and_inputs_and_releases_the_exit() {
+        let seen = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&seen);
+        let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
+            let (request, credentials, inputs) = tool_run(&mut s).await;
+            started(&mut s, FrameClass::Prompt).await;
+            framed(&mut s, &chunk(OutputStream::Stdout, b"sentinel-874-out")).await;
+            let open = !closed(&mut s).await;
+            framed(&mut s, &RunOutput::End { cut: false }).await;
+            framed(&mut s, &RunDown::Exit(WireExit::Code(3))).await;
+            *kept.lock().unwrap() = Some((request, credentials, inputs, open));
+        })]);
+        let (got, diagnostics) = run(&kernel, call()).await;
+        kernel.finish().await;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let ConfiguredOutcome::Exited { code, ref meta, .. } = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!((code, meta.invocation), (3, INVOCATION));
+        assert_eq!(meta.withheld, maknae_proto::Withheld::None);
+        assert!(
+            released(&got).unwrap().contains("sentinel-874-out"),
+            "{got:?}"
+        );
+        let (request, credentials, inputs, open) = seen.lock().unwrap().take().unwrap();
+        assert!(open, "the front end closed its write side before the exit");
+        assert_eq!(request.task, Some(TaskId([0x74; 16])));
+        let maknae_proto::Verb::ToolRun { call, conversation } = request.verb else {
+            panic!("{:?}", request.verb);
+        };
+        assert_eq!(call.entry, "sentinel-874-entry");
+        assert_eq!(conversation.as_deref(), Some("sentinel-874-conversation"));
+        assert!(!credentials.carries_identity());
+        assert_eq!(credentials.slots().count(), 0);
+        assert_eq!(
+            inputs.stdin.map(|b| b.0.to_vec()),
+            Some(b"sentinel-874-stdin".to_vec())
+        );
+        assert_eq!(kernel.dials(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_status_only_or_unknown_entry_releases_no_output() {
+        for output in [Some(OutputToModel::StatusOnly), None] {
+            let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
+                tool_run(&mut s).await;
+                started(&mut s, FrameClass::Prompt).await;
+                output_and_exit(&mut s, RunDown::Exit(WireExit::Code(0))).await;
+            })]);
+            let (got, _) = run(&kernel, OrderedCall { output, ..call() }).await;
+            kernel.finish().await;
+            assert_eq!(released(&got), None, "{output:?}");
+            let ConfiguredOutcome::Exited { meta, .. } = got else {
+                unreachable!()
+            };
+            assert_eq!(meta.withheld, maknae_proto::Withheld::StatusOnly);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_run_is_not_available_and_never_reattached() {
+        let kernel = Kernel::serving(vec![serve(|mut s: DuplexStream| async move {
+            tool_run(&mut s).await;
+            let refused = maknae_proto::ProtoError {
+                code: maknae_proto::ProtoErrCode::Unauthorized,
+                message: "not authorized".into(),
+            };
+            answer(&mut s, FrameClass::Prompt, RespResult::Err(refused)).await;
+        })]);
+        let (got, diagnostics) = run(&kernel, call()).await;
+        kernel.finish().await;
+        assert!(matches!(got, ConfiguredOutcome::NotAvailable), "{got:?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(kernel.dials(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_lost_after_run_started_is_reattached_once() {
+        let reattach = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&reattach);
+        let kernel = Kernel::serving(vec![
+            serve(|mut s: DuplexStream| async move {
+                tool_run(&mut s).await;
+                started(&mut s, FrameClass::Prompt).await;
+                framed(&mut s, &chunk(OutputStream::Stdout, b"sentinel-874-lost")).await;
+            }),
+            serve(move |mut s: DuplexStream| async move {
+                let (class, request) = request(&mut s).await;
+                *kept.lock().unwrap() = Some((class, request));
+                started(&mut s, FrameClass::Control).await;
+                output_and_exit(&mut s, RunDown::Exit(WireExit::Code(0))).await;
+            }),
+        ]);
+        let (got, diagnostics) = run(&kernel, call()).await;
+        kernel.finish().await;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let text = released(&got).unwrap();
+        assert!(text.contains("sentinel-874-out"), "{text}");
+        assert!(!text.contains("sentinel-874-lost"), "{text}");
+        let (class, request) = reattach.lock().unwrap().take().unwrap();
+        assert_eq!(class, FrameClass::Control);
+        assert_eq!(request.task, Some(TaskId([0x74; 16])));
+        assert_eq!(
+            request.verb,
+            maknae_proto::Verb::ToolReattach {
+                invocation: INVOCATION
+            }
+        );
+        assert_eq!(kernel.dials(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reattach_lost_again_is_not_available_and_not_tried_a_third_time() {
+        let kernel = Kernel::serving(vec![
+            serve(|mut s: DuplexStream| async move {
+                tool_run(&mut s).await;
+                started(&mut s, FrameClass::Prompt).await;
+            }),
+            serve(|mut s: DuplexStream| async move {
+                request(&mut s).await;
+                started(&mut s, FrameClass::Control).await;
+            }),
+        ]);
+        let (got, diagnostics) = run(&kernel, call()).await;
+        kernel.finish().await;
+        assert!(matches!(got, ConfiguredOutcome::NotAvailable), "{got:?}");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(kernel.dials(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_run_closes_the_connection_and_reads_stopped() {
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
+            tool_run(&mut s).await;
+            started(&mut s, FrameClass::Prompt).await;
+            let mut sink = [0u8; 8];
+            let eof = matches!(s.read(&mut sink).await, Ok(0) | Err(_));
+            let _ = closed_tx.send(eof);
+        })]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let running = async {
+            let mut diagnostics = Vec::new();
+            run_ordered(&kernel, None, &transport, call(), &stop, &mut diagnostics).await
+        };
+        let stopping = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::Release);
+        };
+        let (got, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(running, stopping)
+        })
+        .await
+        .expect("the stop ends the run");
+        assert!(matches!(got, ConfiguredOutcome::Stopped), "{got:?}");
+        assert!(closed_rx.await.unwrap(), "the kernel saw the front end close");
+        kernel.finish().await;
+        assert_eq!(kernel.dials(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_before_it_is_sent_dials_nothing() {
+        let kernel = Kernel::default();
+        let stop = AtomicBool::new(true);
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let mut diagnostics = Vec::new();
+        let got = run_ordered(&kernel, None, &transport, call(), &stop, &mut diagnostics).await;
+        assert!(matches!(got, ConfiguredOutcome::Stopped), "{got:?}");
+        assert_eq!(kernel.dials(), 0);
+    }
+
+    #[tokio::test]
+    async fn each_exit_maps_to_its_outcome() {
+        let cases = [
+            (RunDown::Exit(WireExit::Stopped), "Stopped"),
+            (
+                RunDown::Exit(WireExit::NotStarted {
+                    code: LaunchRefusalCode::Runtime,
+                }),
+                "NotStarted(Runtime)",
+            ),
+            (
+                RunDown::NotStarted {
+                    code: LaunchRefusalCode::Confine,
+                    step: maknae_proto::run_order::NotStartedStep::Confine,
+                },
+                "NotStarted(Confine)",
+            ),
+            (RunDown::Accepted, "NotAvailable"),
+            (RunDown::Unknown, "NotAvailable"),
+        ];
+        for (exit, want) in cases {
+            let kernel = Kernel::serving(vec![serve(move |mut s: DuplexStream| async move {
+                tool_run(&mut s).await;
+                started(&mut s, FrameClass::Prompt).await;
+                output_and_exit(&mut s, exit).await;
+            })]);
+            let (got, _) = run(&kernel, call()).await;
+            kernel.finish().await;
+            assert_eq!(format!("{got:?}"), want);
+        }
+    }
+}

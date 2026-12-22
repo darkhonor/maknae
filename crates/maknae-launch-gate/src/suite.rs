@@ -831,17 +831,16 @@ pub async fn a_launch_running_at_its_deadline_is_stopped_with_no_stop_from_the_l
     assert_eq!(stop_calls(&h), 0);
 }
 
-pub async fn stop_task_stops_only_that_tasks_work<H: Harness>(start: &impl Fn(&Rig) -> H) {
+pub async fn a_task_stop_stops_only_that_tasks_work<H: Harness>(start: &impl Fn(&Rig) -> H) {
     let r = rig();
     let h = start(&r);
     h.target_runs();
     let mut l = h.launcher();
     let a = launch(&mut l, r.signed(1, Some(task(0xa)))).await.unwrap();
     let _b = launch(&mut l, r.signed(2, Some(task(0xb)))).await.unwrap();
-    l.stop_task(task(0xa)).await;
+    h.gate().order(&notice(StopScope::Task(task(0xa)))).unwrap();
     assert_eq!(exit_of(a).await, LaunchExit::Stopped);
     assert_eq!(running(&h), [(InvocationId([2; 16]), Some(task(0xb)))]);
-    assert_eq!(stop_requests(&h), [StopRequest::Task(task(0xa))]);
     let mut another = h.launcher();
     let later = launch(&mut another, r.signed(3, Some(task(0xa))))
         .await
@@ -875,7 +874,7 @@ pub async fn a_stopped_task_launches_again_only_on_obligations_issued_after_the_
     let running_launch = launch(&mut l, r.signed(1, Some(task(1)))).await.unwrap();
     let unused = r.signed(2, Some(task(1)));
     r.advance(1);
-    l.stop_task(task(1)).await;
+    h.gate().order(&notice(StopScope::Task(task(1)))).unwrap();
     assert_eq!(exit_of(running_launch).await, LaunchExit::Stopped);
     r.advance(1);
     let fresh = launch(&mut l, r.signed(3, Some(task(1)))).await.unwrap();
@@ -898,7 +897,7 @@ pub async fn an_obligation_issued_exactly_at_the_stop_is_refused<H: Harness>(
     h.target_runs();
     let mut l = h.launcher();
     let at = r.signed(1, Some(task(1)));
-    l.stop_task(task(1)).await;
+    h.gate().order(&notice(StopScope::Task(task(1)))).unwrap();
     let got = launch(&mut l, at).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Stopped);
     r.advance(1);
@@ -914,7 +913,7 @@ pub async fn a_restarted_helper_still_refuses_a_pre_stop_obligation<H: Harness>(
     let site = r.signed(2, Some(task(2)));
     let first = start(&r);
     first.target_runs();
-    first.launcher().stop_task(task(1)).await;
+    first.gate().order(&notice(StopScope::Task(task(1)))).unwrap();
     first.gate().order(&notice(StopScope::Site)).unwrap();
     first.gate().order(&release(StopScope::Site)).unwrap();
     drop(first);
@@ -960,7 +959,7 @@ pub async fn stop_records_are_pruned_after_the_longest_span<H: Harness>(
     h.target_exit(0);
     let mut l = h.launcher();
     let at = r.now();
-    l.stop_task(task(1)).await;
+    h.gate().order(&notice(StopScope::Task(task(1)))).unwrap();
     h.gate().order(&notice(StopScope::User(r.euid))).unwrap();
     assert_eq!(
         r.stop_records(),
@@ -1022,7 +1021,7 @@ pub async fn a_corrupt_stop_record_file_refuses_every_launch<H: Harness>(
             LaunchError::Refused
         );
     }
-    l.stop_task(task(1)).await;
+    let _ = h.gate().order(&notice(StopScope::Task(task(1))));
     assert_eq!(refusals(&h), [Refusal::Stops, Refusal::Stops]);
     assert_eq!(r.read_state(STOPS_FILE), garbage);
     nothing_ran(&h);
@@ -1037,7 +1036,7 @@ pub async fn a_stop_record_file_removed_after_start_refuses_every_launch<H: Harn
     let mut l = h.launcher();
     launch(&mut l, r.signed(1, None)).await.unwrap();
     r.remove_state(STOPS_FILE);
-    l.stop_task(task(1)).await;
+    let _ = h.gate().order(&notice(StopScope::Task(task(1))));
     let mut l = h.launcher();
     for id in [2, 3] {
         assert_eq!(
@@ -1141,14 +1140,13 @@ pub async fn a_task_stop_after_the_launch_future_is_dropped_still_cuts_it<H: Har
     h.target_runs();
     let mut l = h.launcher();
     let release_hook = held_at_the_hook(&h, &mut l, r.signed(1, Some(task(1)))).await;
-    l.stop_task(task(1)).await;
+    h.gate().order(&notice(StopScope::Task(task(1)))).unwrap();
     release_hook.send(()).unwrap();
     assert_eq!(
         until_exit(&h, InvocationId([1; 16])).await,
         LaunchExit::Stopped
     );
     assert!(running(&h).is_empty());
-    assert_eq!(stop_calls(&h), 1);
 }
 
 pub async fn a_launcher_dropped_while_a_launch_is_in_flight_cuts_it<H: Harness>(
@@ -1659,16 +1657,6 @@ mod direct {
             }
         }
 
-        async fn stop_task(&mut self, task: TaskId) {
-            if self
-                .gate
-                .stop_task(self.id, task, LaunchSeq(self.seq))
-                .is_err()
-            {
-                self.gate.drop_launcher(self.id);
-            }
-        }
-
         async fn stop_all(&mut self) {
             self.gate.stop_all(self.id, LaunchSeq(self.seq));
         }
@@ -1707,7 +1695,7 @@ mod direct {
         a_corrupt_seen_file_refuses_every_launch,
         a_seen_file_removed_after_start_refuses_every_launch,
         a_launch_running_at_its_deadline_is_stopped_with_no_stop_from_the_launcher,
-        stop_task_stops_only_that_tasks_work,
+        a_task_stop_stops_only_that_tasks_work,
         a_stopped_task_launches_again_only_on_obligations_issued_after_the_stop,
         an_obligation_issued_exactly_at_the_stop_is_refused,
         a_restarted_helper_still_refuses_a_pre_stop_obligation,

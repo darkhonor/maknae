@@ -187,7 +187,7 @@ async fn relay(
         None => assert!(
             matches!(
                 decoded.verb,
-                Verb::ToolInvoke { .. } | Verb::ToolCatalog { .. }
+                Verb::ToolInvoke { .. } | Verb::ToolCatalog { .. } | Verb::ToolRun { .. }
             ),
             "{:?}",
             decoded.verb
@@ -197,6 +197,10 @@ async fn relay(
     maknae_proto::write_frame(&mut kernel, class, &request)
         .await
         .unwrap();
+    if matches!(decoded.verb, Verb::ToolRun { .. }) {
+        let _ = tokio::io::copy_bidirectional(&mut near, &mut kernel).await;
+        return;
+    }
     let Ok((class, answer)) = maknae_proto::read_frame_zeroizing(&mut kernel, &caps).await else {
         return;
     };
@@ -2660,6 +2664,65 @@ fn script(exit: i32) -> Script {
         exit: WireExit::Code(exit),
         ..Script::default()
     }
+}
+
+/// The person's plane in `mode`, over a kernel whose people runner is `runner`, launching
+/// through a stand-in helper when it launches for itself.
+async fn person_in(
+    tag: &str,
+    mode: maknae_config::RuntimeMode,
+) -> (ConfiguredOutcome, Runner, StandIn, Vec<AuditRecord>) {
+    let (fx, ca) = run_fixture(tag);
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx
+        .with_launching(launching(&runner, &ca, (4, 4)))
+        .with_runtime_mode(mode);
+    let stand_in = stand_in_for(&fx, &ca, Behaviour::Exit(0));
+    let records = Records::new(0);
+    let mut plane = person_plane(&fx, &records, &stand_in).launching_in(mode);
+    let got = run_configured(
+        &mut plane,
+        argv_configured("sentinel-771-open", &["build", "x"]),
+    )
+    .await;
+    (got, runner, stand_in, tool_records(&records))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_in_rootful_mode_runs_through_the_kernel() {
+    let (got, runner, stand_in, recs) =
+        person_in("ti874-person-rootful", maknae_config::RuntimeMode::Rootful).await;
+    let orders = runner.seen(|s| s.orders.clone());
+    assert_eq!(orders.len(), 1, "{got:?} {recs:?}");
+    let ConfiguredOutcome::Exited { code: 0, meta, .. } = &got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(meta.invocation, orders[0].invocation);
+    assert_eq!(
+        orders[0].obligation.params.get("argv"),
+        Some(&WireAttr::List(vec!["build".into(), "x".into()]))
+    );
+    assert_eq!(
+        orders[0].obligation.params.get("subject.uid"),
+        Some(&WireAttr::Int(i64::from(nix::unistd::geteuid().as_raw())))
+    );
+    assert!(stand_in.launches().is_empty());
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.result, "permit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_in_rootless_mode_keeps_the_helper_path() {
+    let (got, runner, stand_in, recs) =
+        person_in("ti874-person-rootless", maknae_config::RuntimeMode::Rootless).await;
+    assert!(
+        matches!(got, ConfiguredOutcome::Exited { code: 0, .. }),
+        "{got:?} {recs:?}"
+    );
+    assert_eq!(stand_in.launches().len(), 1, "{:?}", stand_in.refusals());
+    assert!(runner.seen(|s| s.orders.is_empty()));
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.result, "permit");
 }
 
 fn not_authorized(answer: &Response) -> bool {

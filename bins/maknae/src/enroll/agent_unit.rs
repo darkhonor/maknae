@@ -889,10 +889,6 @@ mod tests {
         assert!(keyed(DEB_RUNTIME, "ExecStart").is_empty());
         let d = launch_binds_agent(&hobi(), "/home/hobi-svc");
         assert!(!d.contains("ExecStart"), "{d}");
-        assert_eq!(
-            Path::new("/run/maknae-launch/990").join("launch.sock"),
-            maknae_loop::reconnect::agent_helper_socket(990)
-        );
     }
 
     const PERSON_UNIT: &str =

@@ -17,7 +17,7 @@ pub mod throttle;
 
 pub use gate::{
     invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, NotDurable, Refusal,
-    Registration, StopRequest, MAX_TASK_CUTOFFS, MAX_TASK_STOPS_PER_LAUNCHER,
+    Registration, StopRequest, MAX_TASK_CUTOFFS,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gate::{Observations, Pause};
@@ -28,7 +28,7 @@ pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
 
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_proto::launch_wire::{LaunchRefusalCode, OutputStream};
-use maknae_proto::{InvocationId, TaskId, WireObligation};
+use maknae_proto::{InvocationId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -164,10 +164,8 @@ impl Launched {
 /// Dropping the launcher closes its connection, and the helper then stops everything it started.
 ///
 /// A launch is registered with the helper before its first await, so dropping its future at any
-/// await leaves a launch `stop_all` reaches. `stop_task(t)` is helper-wide:
-/// it stops `t`'s launches from every launcher, and refuses every obligation for `t` whose signed
-/// `issued` is at or before the stop, across a helper restart. `stop_all` stops what this
-/// launcher registered at or before it.
+/// await leaves a launch `stop_all` reaches. `stop_all` stops what this launcher registered at or
+/// before it.
 ///
 /// The helper checks `inputs` against the signed `stdin.sha256`, and each file against the
 /// `files.sha256` entry beside its own `files.path`, in any order.
@@ -181,13 +179,7 @@ pub trait Launcher: Send {
         inputs: LaunchInputs,
         workspace: Option<OwnedFd>,
     ) -> impl Future<Output = Result<Launched, LaunchError>> + Send;
-    fn stop_task(&mut self, task: TaskId) -> impl Future<Output = ()> + Send;
     fn stop_all(&mut self) -> impl Future<Output = ()> + Send;
-}
-
-/// The socket of an agent's helper, a system unit.
-pub fn agent_helper_socket(uid: u32) -> PathBuf {
-    PathBuf::from(format!("/run/maknae-launch/{uid}/launch.sock"))
 }
 
 /// The socket of a person's helper, a unit of their own user manager.
@@ -269,11 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_helper_socket_is_under_run_and_a_persons_under_their_runtime_dir() {
-        assert_eq!(
-            agent_helper_socket(990),
-            std::path::Path::new("/run/maknae-launch/990/launch.sock")
-        );
+    fn a_persons_helper_socket_is_under_their_runtime_dir() {
         assert_eq!(
             person_helper_socket(1001),
             std::path::Path::new("/run/user/1001/maknae-launch/launch.sock")

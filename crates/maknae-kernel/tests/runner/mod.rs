@@ -130,6 +130,7 @@ struct Shared {
     running: Mutex<BTreeMap<InvocationId, Arc<Live>>>,
     seen: Mutex<Seen>,
     tickets: Mutex<BTreeMap<InvocationId, (RelayTicket, oneshot::Sender<UnixStream>)>>,
+    ticketed: tokio::sync::Notify,
     held: Mutex<BTreeMap<InvocationId, Held>>,
     script: Mutex<Script>,
     written: AtomicUsize,
@@ -321,7 +322,18 @@ async fn serve_relays(listener: UnixListener, shared: Arc<Shared>) {
             let Ok(attach) = read_framed::<RelayAttach, _>(&mut stream).await else {
                 return;
             };
-            let pending = shared.tickets.lock().unwrap().remove(&attach.invocation);
+            let deadline = tokio::time::Instant::now() + WITHIN;
+            let pending = loop {
+                let ticketed = shared.ticketed.notified();
+                tokio::pin!(ticketed);
+                ticketed.as_mut().enable();
+                if let Some(p) = shared.tickets.lock().unwrap().remove(&attach.invocation) {
+                    break Some(p);
+                }
+                if tokio::time::timeout_at(deadline, ticketed).await.is_err() {
+                    break None;
+                }
+            };
             match pending {
                 Some((ticket, deliver)) if ticket.matches(&attach.ticket) => {
                     let _ = deliver.send(stream);
@@ -343,6 +355,7 @@ fn expect(
         .lock()
         .unwrap()
         .insert(invocation, (ticket, deliver));
+    shared.ticketed.notify_waiters();
     relay
 }
 

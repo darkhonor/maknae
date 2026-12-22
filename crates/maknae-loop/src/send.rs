@@ -571,6 +571,93 @@ pub(crate) async fn send_configured<S: Wire>(
     configured_reply(response).map_err(failure(true, true))
 }
 
+/// What a `ToolRun` or `ToolReattach` was answered: `RunStarted`, with the stream still open both
+/// ways, or the kernel's refusal.
+pub(crate) enum RunOpened<S> {
+    Started(S, maknae_proto::InvocationId),
+    Refused,
+}
+
+/// What a `ToolRun` sends after its request.
+pub(crate) struct RunInputs<'a> {
+    pub(crate) credentials: &'a maknae_io::credential::LaunchCredentials,
+    pub(crate) inputs: &'a maknae_proto::launch_wire::LaunchInputsWire,
+    pub(crate) workspace: Option<std::os::fd::OwnedFd>,
+}
+
+/// Sends `verb`, a `ToolRun` with `sent` or a `ToolReattach` without, and reads its first answer.
+pub(crate) async fn open_run<S: Wire>(
+    connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
+    task: Option<maknae_proto::TaskId>,
+    verb: maknae_proto::Verb,
+    sent: Option<RunInputs<'_>>,
+    transport: &maknae_config::TransportConfig,
+) -> Result<RunOpened<S>, String> {
+    let mut stream = connected(connect, transport).await?;
+    let (sent, workspace) = match sent {
+        Some(RunInputs {
+            credentials,
+            inputs,
+            workspace,
+        }) => (Some((credentials, inputs)), workspace),
+        None => (None, None),
+    };
+    if let Some(fd) = workspace {
+        if !stream.arm(fd) {
+            return Err("the workspace descriptor could not be delegated".into());
+        }
+    }
+    let class = class_of(&verb);
+    let cap = request_caps(&verb, transport).cap(class);
+    let wait = reply_wait(&verb, transport);
+    let caps = reply_caps(&verb, transport);
+    let request = Request {
+        task,
+        protocol_version: PROTOCOL_VERSION,
+        verb,
+    };
+    let body = encode_request_zeroizing(&request, cap).map_err(|e| e.to_string())?;
+    let _written = send_request_frame(&mut stream, class, &body, transport).await?;
+    if let Some((credentials, inputs)) = sent {
+        let bound = request_write_bound(maknae_proto::FrameClass::LaunchInput, transport);
+        let frame = maknae_proto::launch_wire::encode_frame(inputs).map_err(|e| e.to_string())?;
+        let written = tokio::time::timeout(bound, async {
+            maknae_launch_gate::credential_frame::write_credentials(&mut stream, credentials)
+                .await
+                .map_err(|e| e.to_string())?;
+            write_frame(
+                &mut stream,
+                maknae_proto::FrameClass::LaunchInput,
+                &frame[4..],
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => return Err(why),
+            Err(_) => {
+                return Err(format!(
+                    "the launch inputs did not reach the daemon within {}ms",
+                    bound.as_millis()
+                ))
+            }
+        }
+    }
+    let reply = await_reply(&mut stream, class, wait, &caps).await?;
+    let response = decode_response(&reply).map_err(|e| e.to_string())?;
+    match response.result {
+        RespResult::Ok(Payload::RunStarted { invocation }) => {
+            Ok(RunOpened::Started(stream, invocation))
+        }
+        RespResult::Ok(payload) => Err(format!(
+            "protocol error: unexpected reply to a tool run: {payload:?}"
+        )),
+        RespResult::Err(_) => Ok(RunOpened::Refused),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn exchange<S: Wire>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,

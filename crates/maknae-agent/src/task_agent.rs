@@ -324,7 +324,6 @@ mod tests {
     }
 
     impl TaskPlane for Fake {
-        async fn stop_launched(&mut self, _: TaskId) {}
         async fn claim(&mut self) -> Result<ClaimAnswer, String> {
             unreachable!()
         }

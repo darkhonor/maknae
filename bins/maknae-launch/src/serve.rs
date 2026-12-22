@@ -367,7 +367,7 @@ impl Shared {
     async fn control(&self, mut stream: UnixStream, first: ControlUp) {
         let launcher = match first {
             ControlUp::Hello { launcher } if self.hello(launcher) => launcher,
-            ControlUp::Hello { .. } | ControlUp::StopTask { .. } | ControlUp::StopAll { .. } => {
+            ControlUp::Hello { .. } | ControlUp::StopAll { .. } => {
                 let _ = write_async(&mut stream, &ControlDown::Refused).await;
                 return;
             }
@@ -379,20 +379,6 @@ impl Shared {
                 .and_then(|frame| decode_frame::<ControlUp>(&frame).map_err(io::Error::other));
             let gate = Arc::clone(&self.gate);
             let answer = match up {
-                Ok(ControlUp::StopTask { task, through }) => {
-                    match tokio::task::spawn_blocking(move || {
-                        gate.stop_task(launcher, task, through)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => Some(ControlDown::Done),
-                        Ok(Err(_)) => {
-                            let _ = write_async(&mut stream, &ControlDown::Refused).await;
-                            None
-                        }
-                        Err(_) => None,
-                    }
-                }
                 Ok(ControlUp::StopAll { through }) => {
                     tokio::task::spawn_blocking(move || gate.stop_all(launcher, through))
                         .await

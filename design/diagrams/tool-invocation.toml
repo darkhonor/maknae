@@ -3,7 +3,7 @@
 title = "One tool call: who decides, who launches it, what it reaches, what the model sees"
 subtitle = [
   "Any tool, the same steps for a person's maknae and for maknae-agentd working a task. A task changes only the inputs: the uid, the workspace, bindings and reach, the credential.",
-  "maknaed builds the menu on every turn. An in-kernel verb is performed by maknaed; a container tool is decided, signed, gets its credential (generated-tool-credentials.svg) and is started by the launch helper, or the root runner in rootful mode.",
+  "maknaed builds the menu on every turn. An in-kernel verb is performed by maknaed; a container tool is decided, signed, gets its credential (generated-tool-credentials.svg) and is started by the launch helper, or the root runner in rootful mode. maknae-agentd's calls, and a person's on a rootful host, are ToolRuns the kernel orders and relays; a person's rootless call goes to their own helper.",
   "The front end screens the output and maknaed records its account. Each step shows its build state, or the issue that builds it; «#772» marks a control-plane trust gap or hardening item.",
 ]
 svg_title = "Maknae tool invocation"
@@ -315,10 +315,30 @@ id = "launch"
 from = "front"
 to = "helper"
 kind = "call"
-label = "launch: the signed obligation, the credentials to place, the workspace descriptor"
+label = "a person's rootless call: launch on their own helper, with the signed obligation, the credentials to place, the workspace descriptor"
 status = "live"
 evidence = "ADR-0036 amendment 2026-12-08 · crates/maknae-loop/src/helper.rs"
 note = "One control connection per launcher, whose close is the helper's dead-man; one launch connection per launch. The helper is the only thing that talks to the runtime."
+
+[[step]]
+id = "tool-run"
+from = "front"
+to = "kernel"
+kind = "call"
+label = "maknae-agentd's call, or a person's on a rootful host: ToolRun, then the credentials and the inputs; RunStarted or not authorized"
+status = "live"
+evidence = "crates/maknae-loop/src/ordered.rs · crates/maknae-kernel/src/launch_order.rs · #874"
+note = "The front end never holds the obligation. Credentials carrying a pull or proxy identity are refused. The front end keeps its write side open for the run; its close makes the kernel stop the launch."
+
+[[step]]
+id = "order"
+from = "kernel"
+to = "helper"
+kind = "call"
+label = "order the launch: the agent's helper (rootless) or the root runner (rootful), over the order socket, with a relay for the I/O"
+status = "live"
+evidence = "crates/maknae-kernel/src/launch_order.rs · bins/maknae-launch/src/ordered.rs · bins/maknae-tool-run/src/order.rs"
+note = "The order and relay sockets admit only the kernel. A task stop, the deadline or the front end's close sends RunUp::Stop."
 
 [[step]]
 id = "verify"
@@ -328,16 +348,6 @@ kind = "self"
 label = "verify the signature, the uid, the invocation id once, the deadline, the workspace inode"
 status = "live"
 evidence = "ADR-0036 amendment 2026-12-08 · crates/maknae-launch-gate/src/gate.rs"
-
-[[step]]
-id = "rootful"
-from = "kernel"
-to = "kernel"
-kind = "self"
-label = "order the launch from the root runner; it verifies it and runs Podman"
-status = "unreachable"
-evidence = "ADR-0036 amendment 2026-12-14 · bins/maknae-tool-run/src/order.rs · crates/maknae-kernel/src/launch_order.rs"
-note = "Where rootless Podman cannot run. The runner admits only the kernel, spends the id in the subject's gate, and runs the tool as the subject's uid. No front end sends the kernel a ToolRun yet (#874)."
 
 [[step]]
 id = "start"
@@ -442,10 +452,10 @@ id = "down"
 from = "helper"
 to = "front"
 kind = "reply"
-label = "the Output frames, Cut, then the exit; or NotStarted(code)"
+label = "the Output frames, Cut, then the exit; or NotStarted(code); on a ToolRun, relayed through maknaed"
 status = "live"
-evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-loop/src/helper.rs"
-note = "The front end learns only NotStarted(code), and the model that the tool did not start (the tool did not start (<code>)); the cause goes to the audit record only."
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-loop/src/helper.rs · crates/maknae-kernel/src/launch_order.rs"
+note = "On a ToolRun the helper or the runner first masks every value it delivered with *. The front end learns only NotStarted(code), and the model that the tool did not start (the tool did not start (<code>)); the cause goes to the audit record only."
 
 [[step]]
 id = "filter"
@@ -516,9 +526,15 @@ evidence = "ADR-0036 decision 7 · crates/maknae-kernel/src/tool_invoke.rs"
 
 [[fragment]]
 operator = "opt"
-guard = "runtime.mode: rootful"
-first = "rootful"
-last = "rootful"
+guard = "a person's call, runtime.mode: rootless"
+first = "launch"
+last = "launch"
+
+[[fragment]]
+operator = "opt"
+guard = "an agent's call, or a person's under runtime.mode: rootful"
+first = "tool-run"
+last = "order"
 
 [[fragment]]
 operator = "loop"

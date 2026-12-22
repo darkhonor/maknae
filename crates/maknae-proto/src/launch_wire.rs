@@ -3,7 +3,7 @@
 //! credential frame, `LaunchInputsWire` and one workspace marker byte, and is answered with
 //! `LaunchDown`. Each frame is a big-endian `u32` length, then exactly that much CBOR.
 use crate::launch::{LaunchSeq, LauncherId, LAUNCH_FRAME_MAX};
-use crate::{Bytes, ProtoCodecError, TaskId, WireObligation};
+use crate::{Bytes, ProtoCodecError, WireObligation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -27,7 +27,6 @@ pub trait Framed: Serialize + DeserializeOwned {
 #[serde(deny_unknown_fields)]
 pub enum ControlUp {
     Hello { launcher: LauncherId },
-    StopTask { task: TaskId, through: LaunchSeq },
     StopAll { through: LaunchSeq },
 }
 
@@ -339,17 +338,13 @@ mod tests {
         assert_eq!(decode_frame::<T>(&frame).unwrap(), v);
     }
 
-    fn up() -> [ControlUp; 3] {
+    fn up() -> [ControlUp; 2] {
         [
             ControlUp::Hello {
                 launcher: launcher(),
             },
-            ControlUp::StopTask {
-                task: TaskId([7; 16]),
-                through: LaunchSeq(u64::MAX),
-            },
             ControlUp::StopAll {
-                through: LaunchSeq(3),
+                through: LaunchSeq(u64::MAX),
             },
         ]
     }

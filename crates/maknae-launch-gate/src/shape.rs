@@ -25,13 +25,24 @@ impl Shaping {
         filter: &ValueFilter,
         signed: &WireObligation,
     ) -> Self {
+        let to = match signed.params.get(key::OUTPUT_TO_MODEL) {
+            Some(WireAttr::Str(to)) => OutputToModel::parse(to),
+            _ => None,
+        };
+        Self::for_output(credentials, filter, to)
+    }
+
+    /// [`Shaping::of`] for an `output_to_model` the caller read elsewhere; `None` releases no
+    /// more than `status_only`.
+    pub fn for_output(
+        credentials: &LaunchCredentials,
+        filter: &ValueFilter,
+        to: Option<OutputToModel>,
+    ) -> Self {
         if credentials.delivers_file() {
             return Shaping::FileCredential;
         }
-        let redacted = matches!(
-            signed.params.get(key::OUTPUT_TO_MODEL),
-            Some(WireAttr::Str(to)) if OutputToModel::parse(to) == Some(OutputToModel::Redacted)
-        );
+        let redacted = to == Some(OutputToModel::Redacted);
         match (redacted, filter.too_short()) {
             (false, _) => Shaping::StatusOnly,
             (true, 0) => Shaping::Redacted,

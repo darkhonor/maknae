@@ -756,7 +756,9 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         expires_at: session.expires_at,
     };
     let euid = nix::unistd::geteuid().as_raw();
-    let launcher = crate::login::run_launcher(euid, crate::login::host_run_start());
+    let mode = crate::login::host_runtime_mode()?;
+    let start = crate::login::started_in(mode, crate::login::host_run_start());
+    let launcher = crate::login::run_launcher(euid, start);
     let mut plane = LoopPlane::new(
         transport,
         client,
@@ -765,7 +767,8 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         write_max,
         keys,
     )
-    .with_launcher(launcher);
+    .with_launcher(launcher)
+    .launching_in(mode);
     let budget = Budget {
         max_steps: agent.max_steps,
         max_tool_calls_per_step: agent.max_tool_calls_per_step,

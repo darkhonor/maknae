@@ -73,7 +73,6 @@ impl Refusal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopRequest {
-    Task(TaskId),
     All,
 }
 
@@ -89,7 +88,6 @@ pub enum GateError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotDurable;
 
-pub const MAX_TASK_STOPS_PER_LAUNCHER: usize = 1024;
 const ORDERED: LauncherId = LauncherId([0; 16]);
 pub const MAX_TASK_CUTOFFS: usize = 4096;
 
@@ -149,7 +147,6 @@ struct Running {
 #[derive(Default)]
 struct LauncherState {
     cutoff_all: u64,
-    task_stops: BTreeMap<TaskId, u64>,
     dropped: bool,
 }
 
@@ -160,7 +157,7 @@ pub struct Observations {
     pub launches: Vec<WireObligation>,
     pub exits: Vec<(InvocationId, LaunchExit)>,
     pub running: Vec<(InvocationId, Option<TaskId>)>,
-    /// Each `stop_task` and `stop_all` call, in order; the dead-man is not one.
+    /// Each `stop_all` call, in order; the dead-man is not one.
     pub stop_requests: Vec<StopRequest>,
     /// Agent names an order named that the gate's map does not hold.
     pub unresolved_agents: Vec<String>,
@@ -214,18 +211,16 @@ impl State {
     }
 
     /// Every stop cuts a launch registered at or before it, whenever its obligation was issued;
-    /// a launcher's own stops also cut each of its launches numbered at or below the stop's
+    /// a launcher's own `stop_all` also cuts each of its launches numbered at or below the stop's
     /// `through`, whichever the helper saw first.
     fn cut(&self, reg: &Registration, task: Option<TaskId>) -> bool {
         task.and_then(|t| self.task_cutoffs.get(&t))
             .is_some_and(|cutoff| reg.helper_seq <= *cutoff)
             || reg.helper_seq <= self.cutoff_helper
-            || self.launchers.get(&reg.launcher).is_none_or(|l| {
-                reg.seq <= l.cutoff_all
-                    || task
-                        .and_then(|t| l.task_stops.get(&t))
-                        .is_some_and(|through| reg.seq <= *through)
-            })
+            || self
+                .launchers
+                .get(&reg.launcher)
+                .is_none_or(|l| reg.seq <= l.cutoff_all)
     }
 }
 
@@ -599,41 +594,6 @@ impl Gate {
         }
     }
 
-    /// Stops `task`'s launches from every launcher, and refuses every obligation for it issued at
-    /// or before now. A launch of `task` from `launcher` numbered at or below `through` is cut
-    /// even when it reaches the gate after the stop; past `MAX_TASK_STOPS_PER_LAUNCHER` tasks
-    /// that widens to every launch of `launcher` at or below the highest `through`. The cut
-    /// happens even when the stop cannot be made durable.
-    pub fn stop_task(
-        &self,
-        launcher: LauncherId,
-        task: TaskId,
-        through: LaunchSeq,
-    ) -> Result<(), NotDurable> {
-        let mut st = self.lock();
-        st.journal
-            .note(|o| o.stop_requests.push(StopRequest::Task(task)));
-        let l = st.launchers.entry(launcher).or_default();
-        let mut widened = None;
-        if !l.dropped {
-            if !l.task_stops.contains_key(&task)
-                && l.task_stops.len() >= MAX_TASK_STOPS_PER_LAUNCHER
-            {
-                let highest = l.task_stops.values().fold(through.0, |a, b| a.max(*b));
-                l.task_stops.clear();
-                l.cutoff_all = l.cutoff_all.max(highest);
-                widened = Some(highest);
-            } else {
-                let cutoff = l.task_stops.entry(task).or_default();
-                *cutoff = (*cutoff).max(through.0);
-            }
-        }
-        if let Some(highest) = widened {
-            st.stop_where(Cut::Stopped, |r| r.launcher == launcher && r.seq <= highest);
-        }
-        self.stop_task_in(&mut st, task)
-    }
-
     /// Stops every launch of `launcher` numbered at or below `through`, and remembers `through`
     /// so such a launch that reaches the gate later is cut too.
     pub fn stop_all(&self, launcher: LauncherId, through: LaunchSeq) {
@@ -653,7 +613,6 @@ impl Gate {
         let l = st.launchers.entry(launcher).or_default();
         l.dropped = true;
         l.cutoff_all = u64::MAX;
-        l.task_stops.clear();
         st.stop_where(Cut::Stopped, |r| r.launcher == launcher);
         st.journal.note(|o| o.dropped_launchers += 1);
     }
@@ -941,6 +900,15 @@ mod tests {
         admitted.cut.now() == Some(Cut::Stopped)
     }
 
+    /// The kernel's order to stop `task`.
+    fn task_stop(g: &Gate, task: TaskId) -> Result<(), NotDurable> {
+        g.order(&Notice {
+            id: maknae_proto::NoticeId([0x51; 16]),
+            task: Some(task),
+            body: HelperNotice::Stop(StopScope::Task(task)),
+        })
+    }
+
     fn task_n(n: u16) -> TaskId {
         let mut id = [0u8; 16];
         id[..2].copy_from_slice(&n.to_be_bytes());
@@ -1021,7 +989,7 @@ mod tests {
         assert!(ran(&g, &one));
         g.stop_launch(InvocationId([0xee; 16]));
         assert!(ran(&g, &one));
-        g.stop_task(launcher(7), task(1), LaunchSeq(0)).unwrap();
+        task_stop(&g, task(1)).unwrap();
         assert_eq!(one.cut.now(), Some(Cut::Stopped));
         let after = ordered(&g, &r.signed(5, None)).unwrap();
         assert!(ran(&g, &after));
@@ -1138,7 +1106,7 @@ mod tests {
         let kept_before = signed_for(&r, 2, task_n(1000));
         r.advance(STOP_RECORDS_MAX as u64 - 600);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
             .unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
@@ -1163,7 +1131,7 @@ mod tests {
         full_stop_file(&r, &[]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(0), LaunchSeq(0)).unwrap();
+        task_stop(&g, task_n(0)).unwrap();
         g.order(&crate::suite::notice(StopScope::Site)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.contains_key(&records::task_key(task_n(0))));
@@ -1178,7 +1146,7 @@ mod tests {
         full_stop_file(&r, &[(records::MERGED_KEY, high, false)]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
             .unwrap();
         let on_disk = records_on_disk(&r);
         assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
@@ -1199,7 +1167,7 @@ mod tests {
         full_stop_file(&r, &[("agent:hobi", held_at, true)]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
             .unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
@@ -1229,29 +1197,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_task_cutoff_cuts_a_later_registration_of_that_launcher() {
-        let r = rig();
-        let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task(1), LaunchSeq(2)).unwrap();
-        r.advance(1);
-        let overtaken = r.signed(1, Some(task(1)));
-        let got = go(&g, 1, 2, &overtaken, &bare(&overtaken)).unwrap();
-        assert!(
-            cut_at_admission(&got),
-            "issued after the stop, but at or below the launcher's seq"
-        );
-        let next = r.signed(2, Some(task(1)));
-        let got = go(&g, 1, 3, &next, &bare(&next)).unwrap();
-        assert!(ran(&g, &got), "a seq past the stop runs");
-        let elsewhere = r.signed(3, Some(task(1)));
-        let got = go(&g, 2, 1, &elsewhere, &bare(&elsewhere)).unwrap();
-        assert!(ran(&g, &got), "another launcher's seq is its own");
-        let unrelated = r.signed(4, Some(task(2)));
-        let got = go(&g, 1, 1, &unrelated, &bare(&unrelated)).unwrap();
-        assert!(ran(&g, &got), "another task is not cut");
-    }
-
-    #[test]
     fn a_task_stop_cuts_another_launchers_launch_registered_before_it_whatever_its_issued() {
         let r = rig();
         let g = r.open_gate().unwrap();
@@ -1260,7 +1205,7 @@ mod tests {
         late.params
             .insert("issued".into(), WireAttr::Int(r.now() as i64 + 1));
         let late = r.sign(late);
-        g.stop_task(launcher(1), task(1), LaunchSeq(0)).unwrap();
+        task_stop(&g, task(1)).unwrap();
         let got = g
             .admit(
                 &in_flight,
@@ -1703,7 +1648,7 @@ mod tests {
             ),
             (
                 "task stop",
-                Box::new(|g, _, l, a| g.stop_task(l, a.task.unwrap(), LaunchSeq(0)).unwrap()),
+                Box::new(|g, _, _, a| task_stop(g, a.task.unwrap()).unwrap()),
             ),
             (
                 "stop all",
@@ -1746,11 +1691,11 @@ mod tests {
         let r = rig();
         let g = r.open_gate().unwrap();
         let before_first = signed_for(&r, 1, task_n(1));
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
+        task_stop(&g, task_n(1)).unwrap();
         let before_second = signed_for(&r, 2, task_n(2));
         r.advance(1);
         r.clock_unreadable(true);
-        g.stop_task(launcher(1), task_n(2), LaunchSeq(0)).unwrap();
+        task_stop(&g, task_n(2)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.contains_key(&records::task_key(task_n(1))));
         assert!(!on_disk.contains_key(&records::task_key(task_n(2))));
@@ -1782,7 +1727,7 @@ mod tests {
         let g = r.open_gate().unwrap();
         let before = signed_for(&r, 1, task_n(1));
         r.clock_unreadable(true);
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
+        task_stop(&g, task_n(1)).unwrap();
         drop(g);
         let g = r.open_gate().unwrap();
         assert_eq!(
@@ -1829,7 +1774,7 @@ mod tests {
         r.advance(10);
         let between = signed_for(&r, 2, task_n(1));
         script.lock().unwrap().push_back(None);
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
+        task_stop(&g, task_n(1)).unwrap();
         r.advance(1);
         script.lock().unwrap().push_back(Some(stale));
         let got = go(&g, 2, 1, &probe, &bare(&probe)).unwrap();
@@ -1850,7 +1795,7 @@ mod tests {
         let full = records_on_disk(&r);
         let g = r.open_gate().unwrap();
         r.clock_unreadable(true);
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+        task_stop(&g, task_n(STOP_RECORDS_MAX as u16))
             .unwrap();
         assert_eq!(records_on_disk(&r), full);
         assert_eq!(
@@ -1876,7 +1821,7 @@ mod tests {
         let hobi = || StopScope::Agent(maknae_proto::AgentName::parse("hobi").unwrap());
         let r = rig();
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
+        task_stop(&g, task_n(1)).unwrap();
         g.order(&notice(StopScope::Site)).unwrap();
         r.advance(records::span_ms() + 1);
         r.clock_unreadable(true);
@@ -1953,7 +1898,7 @@ mod tests {
         let before = r.read_state(STOPS_FILE);
         read_only_state(&r, true);
         assert_eq!(
-            g.stop_task(launcher(1), task_n(1), LaunchSeq(1)),
+            task_stop(&g, task_n(1)),
             Err(NotDurable)
         );
         assert_eq!(
@@ -1991,7 +1936,7 @@ mod tests {
             Err(NotDurable)
         );
         assert_eq!(
-            g.stop_task(launcher(1), task_n(1), LaunchSeq(0)),
+            task_stop(&g, task_n(1)),
             Err(NotDurable)
         );
         read_only_state(&r, false);
@@ -2088,7 +2033,7 @@ mod tests {
         let g = r.open_gate().unwrap();
         r.clock_unreadable(true);
         assert_eq!(
-            g.stop_task(launcher(1), task_n(1), LaunchSeq(0)),
+            task_stop(&g, task_n(1)),
             Err(NotDurable)
         );
         assert_eq!(r.read_state(PENDING_FILE), bytes);
@@ -2135,49 +2080,6 @@ mod tests {
             "{}",
             bytes.len()
         );
-    }
-
-    #[test]
-    fn task_stops_past_the_launcher_cap_widen_to_its_stop_all() {
-        let r = rig();
-        let g = r.open_gate().unwrap();
-        g.lock()
-            .launchers
-            .entry(launcher(1))
-            .or_default()
-            .task_stops
-            .extend((1..MAX_TASK_STOPS_PER_LAUNCHER as u16).map(|n| (task_n(n), 2)));
-        g.stop_task(launcher(1), task_n(0), LaunchSeq(5)).unwrap();
-        r.advance(1);
-        let running = r.signed(1, None);
-        let running = go(&g, 1, 4, &running, &bare(&running)).unwrap();
-        assert!(ran(&g, &running));
-        let other = r.signed(4, None);
-        let other = go(&g, 2, 1, &other, &bare(&other)).unwrap();
-        let unregistered = g.register(launcher(1), LaunchSeq(5)).unwrap();
-        g.stop_task(
-            launcher(1),
-            task_n(MAX_TASK_STOPS_PER_LAUNCHER as u16),
-            LaunchSeq(3),
-        )
-        .unwrap();
-        assert_eq!(running.cut.now(), Some(Cut::Stopped));
-        assert!(ran(&g, &other), "the widening cuts only its own launcher");
-        r.advance(1);
-        let covered = r.signed(2, None);
-        let got = g
-            .admit(
-                &unregistered,
-                &covered,
-                &bare(&covered),
-                &LaunchInputs::default(),
-                None,
-            )
-            .unwrap();
-        assert!(cut_at_admission(&got));
-        let past = r.signed(3, None);
-        let got = go(&g, 1, 6, &past, &bare(&past)).unwrap();
-        assert!(ran(&g, &got));
     }
 
     #[test]

@@ -4,7 +4,7 @@ title = "An agent's task: bindings and reach, the pull hand-off, the agentic loo
 subtitle = [
   "maknaed never dials an agent: maknae-agentd polls until a task is queued for it, then works it in the agentic loop. Each tool call is the one a person makes (generated-tool-invocation.svg).",
   "When the agent's forge credential is a stored token, the kernel first asks the agent for it through forge_auth on its notice poll (#168), then sends one Reach frame that works both sides.",
-  "Inside the loop, the tasker may add to the task, the agent may ask (#736), a tool call may wait for the tasker's approval (#174), and the tasker may stop it, which halts its containers through the launch helper. Each step shows its build state.",
+  "Inside the loop, the tasker may add to the task, the agent may ask (#736), a tool call may wait for the tasker's approval (#174), and the tasker may stop it, and the kernel then stops its containers through the launch helper, or the runner on a rootful host. Each step shows its build state.",
 ]
 svg_title = "Maknae agent task lifecycle"
 svg_desc = "UML sequence diagram of an agent task, each step marked live, unreachable or with the issue that builds it: binding recognition, the sealed tasker token, intake, forge_auth on the agent's notice poll for a stored-token agent, one Reach frame per server observing both sides in the Egress Daemon, the queue, the agent's claim poll, the hand-out, the agentic loop with the tool-call sequence, the credential's storage and re-mint, the heartbeat and the optional add, ask, approval and stop exchanges, then the report, the revoke and the collect."
@@ -464,13 +464,13 @@ note = "The heartbeat reply still reports the stop, so an agent that missed ever
 
 [[step]]
 id = "halt"
-from = "agentd"
+from = "kernel"
 to = "helper"
 kind = "call"
-label = "stop_task on the launch helper: it cuts the task's launches, and no obligation issued at or before the stop launches again"
+label = "RunUp::Stop on the order connection of each of the task's launches: the helper stops the container and answers the exit"
 status = "live"
-evidence = "ADR-0036 amendment 2026-12-08 · crates/maknae-agent/src/task_driver.rs · crates/maknae-loop/src/plane.rs · #481"
-note = "If agentd's control connection to the helper closes, the dead-man rule stops what it launched. #481 stays open: a compromised agent (its condition 6) is cut off only by the revoke (step 44, #168)."
+evidence = "ADR-0036 · crates/maknae-kernel/src/launch_order.rs · #874"
+note = "agentd holds no launcher: the kernel ordered the launch, so the kernel stops it, whatever agentd does. The kernel also stops a launch when agentd's run connection closes."
 
 [[step]]
 id = "report"

@@ -188,7 +188,7 @@ mod linux {
         a_corrupt_seen_file_refuses_every_launch,
         a_seen_file_removed_after_start_refuses_every_launch,
         a_launch_running_at_its_deadline_is_stopped_with_no_stop_from_the_launcher,
-        stop_task_stops_only_that_tasks_work,
+        a_task_stop_stops_only_that_tasks_work,
         a_stopped_task_launches_again_only_on_obligations_issued_after_the_stop,
         an_obligation_issued_exactly_at_the_stop_is_refused,
         a_restarted_helper_still_refuses_a_pre_stop_obligation,

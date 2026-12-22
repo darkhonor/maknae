@@ -279,6 +279,7 @@ pub struct LoopPlane<K: KeySupply + OwnCredentials, D: Dial = PlaneDial, L: Laun
     catalog_answered: bool,
     stamp: Option<CatalogDigest>,
     listener: crate::web::ListenerCheck,
+    ordered: bool,
 }
 
 impl<K: KeySupply + OwnCredentials> LoopPlane<K, PlaneDial> {
@@ -408,6 +409,7 @@ impl<K: KeySupply + OwnCredentials, D: Dial> LoopPlane<K, D> {
             catalog_answered: false,
             stamp: None,
             listener: crate::web::ListenerCheck::HOST,
+            ordered: false,
         }
     }
 
@@ -434,13 +436,18 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             catalog_answered: self.catalog_answered,
             stamp: self.stamp,
             listener: self.listener,
+            ordered: self.ordered,
         }
     }
 
-    /// Stops every launch for `task` on this plane's helper, whichever launcher started it; no
-    /// obligation for `task` issued at or before the stop launches again.
-    pub async fn stop_launched(&mut self, task: TaskId) {
-        self.launcher.stop_task(task).await;
+    /// Rootful, every configured call is a `ToolRun` the kernel orders and the launcher is never
+    /// reached; rootless, the launcher launches what the kernel signs.
+    pub fn launching_in(mut self, mode: maknae_config::RuntimeMode) -> Self {
+        self.ordered = match mode {
+            maknae_config::RuntimeMode::Rootful => true,
+            maknae_config::RuntimeMode::Rootless => false,
+        };
+        self
     }
 
     /// Fetched on the first ask, and again when a reply's stamp names another catalog.
@@ -504,6 +511,43 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             identities,
             inputs,
             for_helper,
+            stop,
+            &mut self.diagnostics,
+        )
+        .await
+    }
+
+    /// A configured call the kernel orders and relays (#874), raced against `stop`.
+    pub(crate) async fn launch_ordered(
+        &mut self,
+        conversation: &str,
+        cwd: Option<&Path>,
+        stop: &AtomicBool,
+        call: ConfiguredCall,
+        inputs: LaunchInputs,
+        output: Option<maknae_config::OutputToModel>,
+    ) -> ConfiguredOutcome {
+        let workspace = match cwd.map(maknae_io::open_directory_for_delegation) {
+            Some(Ok(fd)) => Some(fd),
+            Some(Err(e)) => {
+                self.diagnostics
+                    .push(format!("the working directory was not delegated: {e}"));
+                None
+            }
+            None => None,
+        };
+        let ordered = crate::ordered::OrderedCall {
+            call: wire_call(call),
+            conversation: conversation.to_string(),
+            inputs,
+            workspace,
+            output,
+        };
+        crate::ordered::run_ordered(
+            &self.link.dial,
+            self.link.cited(),
+            &self.link.transport,
+            ordered,
             stop,
             &mut self.diagnostics,
         )
@@ -762,7 +806,14 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K,
         stop: &AtomicBool,
         call: ConfiguredCall,
     ) -> ConfiguredOutcome {
-        let inputs = crate::launch::launch_inputs(self.catalog.current().as_deref(), &call);
+        let catalog = self.catalog.current();
+        let inputs = crate::launch::launch_inputs(catalog.as_deref(), &call);
+        if self.ordered {
+            let output = crate::ordered::output_of(catalog.as_deref(), &call.entry);
+            return self
+                .launch_ordered(conversation, cwd, stop, call, inputs, output)
+                .await;
+        }
         self.launch_configured(conversation, cwd, stop, call, inputs)
             .await
     }
@@ -2291,12 +2342,6 @@ mod tests {
                 }
                 Ok(Launched::new(id, rx))
             }
-            async fn stop_task(&mut self, task: TaskId) {
-                self.log
-                    .lock()
-                    .unwrap()
-                    .push(format!("stop task {}", task.0[0]));
-            }
             async fn stop_all(&mut self) {
                 self.stop_alls.fetch_add(1, Ordering::SeqCst);
             }
@@ -2705,15 +2750,6 @@ mod tests {
             assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
             let seen = plane.link_for_test().finish().await;
             assert_eq!(tool_invokes(&seen).len(), 1);
-        }
-
-        #[tokio::test]
-        async fn stop_launched_reaches_the_launcher_with_the_task() {
-            let launcher = Recording::default();
-            let log = Arc::clone(&launcher.log);
-            let mut plane = plane_with(vec![], launcher);
-            plane.stop_launched(TaskId([9; 16])).await;
-            assert_eq!(*log.lock().unwrap(), vec!["stop task 9".to_string()]);
         }
     }
 }

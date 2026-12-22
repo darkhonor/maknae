@@ -133,7 +133,7 @@ impl StandIn {
         self.shared.gate.observe().exits
     }
 
-    /// `stop_task` and `stop_all` calls from any launcher; the dead-man is not one.
+    /// `stop_all` calls from any launcher; the dead-man is not one.
     pub fn stop_calls(&self) -> usize {
         self.shared.gate.observe().stop_requests.len()
     }
@@ -151,7 +151,7 @@ impl StandIn {
         };
     }
 
-    /// Each `stop_task` and `stop_all` call from any launcher, in order.
+    /// Each `stop_all` call from any launcher, in order.
     pub fn stop_requests(&self) -> Vec<StopRequest> {
         self.shared.gate.observe().stop_requests
     }
@@ -264,14 +264,6 @@ impl Launcher for StandInLauncher {
         match answered.await {
             Ok(Ok((ended, cut))) => Ok(Launched::new(invocation, exit_channel(ended, cut))),
             Ok(Err(())) | Err(_) => Err(LaunchError::Refused),
-        }
-    }
-
-    /// A stop the gate cannot make durable drops this launcher, as the helper's client does.
-    async fn stop_task(&mut self, task: TaskId) {
-        let gate = &self.shared.gate;
-        if gate.stop_task(self.id, task, LaunchSeq(self.seq)).is_err() {
-            gate.drop_launcher(self.id);
         }
     }
 
@@ -450,7 +442,7 @@ mod tests {
         a_corrupt_seen_file_refuses_every_launch,
         a_seen_file_removed_after_start_refuses_every_launch,
         a_launch_running_at_its_deadline_is_stopped_with_no_stop_from_the_launcher,
-        stop_task_stops_only_that_tasks_work,
+        a_task_stop_stops_only_that_tasks_work,
         a_stopped_task_launches_again_only_on_obligations_issued_after_the_stop,
         an_obligation_issued_exactly_at_the_stop_is_refused,
         a_restarted_helper_still_refuses_a_pre_stop_obligation,

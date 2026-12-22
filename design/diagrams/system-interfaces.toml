@@ -333,7 +333,7 @@ from = "agentd"
 to = "daemon"
 status = "built"
 route = { leave = 0.3, via = 10, arrive = 0.2, label_up = 30 }
-mechanism = "AF_UNIX stream at transport.agent_socket_path (default /run/maknae-agent/maknaed.sock; macOS /usr/local/var/run/maknae-agent/maknaed.sock), group-gated on bind to `maknae-agents`, with TLS whose peer is verified as a plane leaf with an agent SAN; a control socket named beside it carries the control plane. The listener exists only in the host deployment modes."
+mechanism = "AF_UNIX stream at transport.agent_socket_path (default /run/maknae-agent/maknaed.sock; macOS /usr/local/var/run/maknae-agent/maknaed.sock), group-gated on bind to `maknae-agents`, with TLS whose peer is verified as a plane leaf with an agent SAN; a control socket named beside it carries the control plane. Every configured tool call is a ToolRun on this socket: the kernel orders the launch and relays its output and exit, and agentd never holds the obligation. The listener exists only in the host deployment modes."
 identity = "the agent's plane leaf, minted from its AppRole login (I17); admission is EnrolledAgent"
 evidence = "crates/maknae-config/src/transport.rs:26 · crates/maknae-kernel/src/run.rs:12330 · crates/maknae-kernel/src/handler.rs:43 · crates/maknae-kernel/src/deployment.rs:43 · bins/maknae-agentd/src/plane_impl.rs:109"
 

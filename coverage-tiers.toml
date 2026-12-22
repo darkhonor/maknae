@@ -796,6 +796,9 @@ files = [
   # #768: an own-forge permit's token is read once and copied into each delivery slot; any
   # unplaceable permit launches nothing (an_unknown_delivery_launches_nothing).
   "crates/maknae-loop/src/launch.rs",
+  # #874: a front end's ToolRun client. T2: the kernel decides and the runner launches; a defect
+  # loses or misreports a run, or releases output the shaping would withhold.
+  "crates/maknae-loop/src/ordered.rs",
   # #806: HelperLauncher, the launch protocol's client. T2: the helper's gate decides; a defect
   # loses or refuses a launch, or closes the control connection and the dead-man stops its work.
   "crates/maknae-loop/src/helper.rs",

@@ -2952,18 +2952,8 @@ fn runner_audiences(macos: bool, mode: maknae_config::RuntimeMode) -> Vec<maknae
     }
 }
 
-fn launch_path() -> PathBuf {
-    Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE)
-}
-
 fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMode, EnrollError> {
-    maknae_config::load_launch_file_if_present(path)
-        .map(|site| runtime_mode(site.as_ref()))
-        .map_err(|e| EnrollError::State(format!("{}: {e}", path.display())))
-}
-
-fn runtime_mode(site: Option<&maknae_config::LaunchFile>) -> maknae_config::RuntimeMode {
-    site.map_or_else(Default::default, |s| s.mode)
+    crate::login::runtime_mode_at(path).map_err(EnrollError::State)
 }
 
 fn check_member_mounts(
@@ -3002,7 +2992,7 @@ fn member_plan(
     }
     let agent_mounts = agent::recorded_agent_mounts()?;
     check_member_mounts(yaml.mount(), args, &agent_mounts)?;
-    let runners = runner_audiences(macos, read_runtime_mode(&launch_path())?);
+    let runners = runner_audiences(macos, read_runtime_mode(&crate::login::launch_path())?);
     Ok((yaml, runners))
 }
 
@@ -5806,7 +5796,7 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
 
     #[test]
     fn the_launch_file_is_the_one_the_launcher_reads_by_its_shared_constants() {
-        let p = launch_path();
+        let p = crate::login::launch_path();
         assert_eq!(p.parent(), Some(Path::new(maknae_config::LAUNCH_DIR)));
         assert_eq!(
             p.file_name().and_then(|n| n.to_str()),
@@ -5820,10 +5810,13 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             maknae_config::parse_launch_file("schema_version: 1\nruntime:\n  mode: rootful\n")
                 .unwrap();
         assert_eq!(
-            runtime_mode(Some(&rootful)),
+            crate::login::runtime_mode(Some(&rootful)),
             maknae_config::RuntimeMode::Rootful
         );
-        assert_eq!(runtime_mode(None), maknae_config::RuntimeMode::Rootless);
+        assert_eq!(
+            crate::login::runtime_mode(None),
+            maknae_config::RuntimeMode::Rootless
+        );
     }
 
     fn launch_file_in_private_dir(tag: &str, text: &str, mode: u32) -> (PathBuf, PathBuf) {

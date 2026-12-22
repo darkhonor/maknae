@@ -25,7 +25,7 @@ mod linux {
     };
     use maknae_launch::target::{ScriptedTarget, Target, TargetError};
     use maknae_launch_gate::report::Reporter;
-    use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
+    use maknae_launch_gate::suite::{notice, rig, Behaviour, Rig, MINUTE};
     use maknae_launch_gate::{
         invocation_of, Gate, GateError, LaunchExit, Refusal, TOOL_OUTPUT_MAX,
     };
@@ -40,7 +40,7 @@ mod linux {
     };
     use maknae_proto::Bytes;
     use maknae_proto::InvocationId;
-    use maknae_proto::{LaunchSeq, LauncherId, StopScope, TaskId, WireAttr, WireObligation};
+    use maknae_proto::{LaunchSeq, LauncherId, StopScope, WireAttr, WireObligation};
     use std::collections::BTreeMap;
     use std::io::{self, Read, Write};
     use std::os::fd::AsFd;
@@ -207,17 +207,6 @@ mod linux {
         send(
             c,
             &ControlUp::StopAll {
-                through: LaunchSeq(through),
-            },
-        );
-        assert_eq!(recv::<ControlDown>(c), ControlDown::Done);
-    }
-
-    fn stop_task(c: &mut UnixStream, t: TaskId, through: u64) {
-        send(
-            c,
-            &ControlUp::StopTask {
-                task: t,
                 through: LaunchSeq(through),
             },
         );
@@ -502,37 +491,6 @@ mod linux {
         assert!(h.gate.observe().running.is_empty());
     }
 
-    fn read_only_state(h: &Helper, read_only: bool) {
-        let mode = if read_only { 0o500 } else { 0o700 };
-        std::fs::set_permissions(h.rig.state_dir(), std::fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_stop_that_cannot_be_made_durable_is_refused_and_ends_the_launcher() {
-        if maknae_io::effective_uid() == 0 {
-            return;
-        }
-        let h = start();
-        h.scripted.set(Behaviour::Run);
-        let mut c = hello(&h, 1);
-        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, Some(task(1))));
-        read_only_state(&h, true);
-        send(
-            &mut c,
-            &ControlUp::StopTask {
-                task: task(2),
-                through: LaunchSeq(1),
-            },
-        );
-        assert_eq!(recv::<ControlDown>(&mut c), ControlDown::Refused);
-        assert!(closed(&mut c));
-        read_only_state(&h, false);
-        assert_eq!(exit(&mut l), WireExit::Stopped);
-        let _other = hello(&h, 2);
-        let mut later = open(&h, 2, 1, &h.rig.signed(2, None));
-        assert_eq!(answer(&mut later), refused(LaunchRefusalCode::Stops));
-    }
-
     fn hello_as(h: &Helper, id: LauncherId) -> (UnixStream, ControlDown) {
         let mut c = connect(h);
         send(&mut c, &ControlUp::Hello { launcher: id });
@@ -568,27 +526,6 @@ mod linux {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn stop_task_stops_launches_from_every_launcher() {
-        let h = start();
-        h.scripted.set(Behaviour::Run);
-        let mut a = hello(&h, 1);
-        let _b = hello(&h, 2);
-        let mut from_a = accepted(&h, 1, 1, &h.rig.signed(1, Some(task(5))));
-        let mut from_b = accepted(&h, 2, 1, &h.rig.signed(2, Some(task(5))));
-        let other = h.rig.signed(3, Some(task(6)));
-        let _other = accepted(&h, 1, 2, &other);
-        until("the targets started", || h.scripted.starts() == 3);
-        stop_task(&mut a, task(5), 2);
-        assert_eq!(exit(&mut from_a), WireExit::Stopped);
-        assert_eq!(exit(&mut from_b), WireExit::Stopped);
-        assert_eq!(h.scripted.kills(), 2);
-        assert_eq!(
-            h.gate.observe().running,
-            [(invocation(&other), Some(task(6)))]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stop_all_overtaking_its_launch_still_cuts_it() {
         let h = start();
         let mut c = hello(&h, 1);
@@ -597,20 +534,6 @@ mod linux {
         assert_eq!(exit(&mut l), WireExit::Stopped);
         assert_eq!(h.scripted.starts(), 0, "the target never started");
         let mut next = accepted(&h, 1, 2, &h.rig.signed(2, None));
-        assert_eq!(exit(&mut next), WireExit::Code(0));
-        assert_eq!(h.scripted.starts(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_stop_task_overtaking_its_launch_still_cuts_it() {
-        let h = start();
-        let mut c = hello(&h, 1);
-        stop_task(&mut c, task(5), 1);
-        h.rig.advance(1_000);
-        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, Some(task(5))));
-        assert_eq!(exit(&mut l), WireExit::Stopped, "issued after the stop");
-        assert_eq!(h.scripted.starts(), 0);
-        let mut next = accepted(&h, 1, 2, &h.rig.signed(2, Some(task(5))));
         assert_eq!(exit(&mut next), WireExit::Code(0));
         assert_eq!(h.scripted.starts(), 1);
     }
