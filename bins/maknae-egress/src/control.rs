@@ -47,8 +47,16 @@ pub(crate) async fn plane(
         .mint()
         .await
         .map_err(|e| format!("the plane leaf: {e}"))?;
+    armed(client, trust, &login.trust_domain)
+}
+
+fn armed(
+    client: PlaneClient,
+    trust: Arc<ControlTrust>,
+    trust_domain: &str,
+) -> Result<Plane, String> {
     let identity = ServerIdentity::attach(&client).map_err(|e| format!("the plane leaf: {e}"))?;
-    let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &login.trust_domain);
+    let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain);
     Ok(Plane {
         client: Arc::new(client),
         identity,
@@ -62,6 +70,7 @@ pub(crate) struct Control {
     pub(crate) kernel: KernelOnly,
     pub(crate) mint: Option<Arc<dyn MintFrames>>,
     pub(crate) say: Say,
+    pub(crate) within: Duration,
 }
 
 /// Serves orders from `listener` until it is dropped; accept failures are journalled and retried.
@@ -109,7 +118,7 @@ impl Control {
             (self.say)(&format!("control connection refused: uid {uid}: {why:?}"));
             return;
         }
-        let order = match tokio::time::timeout(ORDER_WITHIN, read_framed(&mut stream)).await {
+        let order = match tokio::time::timeout(self.within, read_framed(&mut stream)).await {
             Ok(Ok(order)) => order,
             Ok(Err(e)) => return (self.say)(&format!("control order unreadable: {e}")),
             Err(_) => return (self.say)("control order not read in time"),
@@ -125,7 +134,7 @@ impl Control {
                 }
             }
         };
-        match tokio::time::timeout(ORDER_WITHIN, write_framed(&mut stream, &reply)).await {
+        match tokio::time::timeout(self.within, write_framed(&mut stream, &reply)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => (self.say)(&format!("control reply not delivered: {e}")),
             Err(_) => (self.say)("control reply not delivered in time"),
@@ -258,6 +267,19 @@ mod tests {
         assert!(started(&blank).starts_with("the plane client: "));
         let why = started(&login);
         assert!(why.starts_with("the plane leaf: "), "{why}");
+
+        let client = PlaneClient::for_egress(&login, creds.path().to_str()).unwrap();
+        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap();
+        let armed = armed(client, Arc::clone(&trust), DOMAIN).unwrap();
+        assert_eq!(
+            armed.kernel,
+            SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
+        );
+        assert!(Arc::ptr_eq(&armed.trust, &trust));
+        let again = ServerIdentity::attach(&armed.client)
+            .err()
+            .map(|e| e.to_string());
+        assert!(again.is_some_and(|e| e.contains("already backs a listener")));
     }
 
     struct Panicking(maknae_config::MintingConfig);
@@ -342,7 +364,10 @@ mod tests {
 
     #[test]
     fn a_connection_past_every_slot_is_closed_unanswered() {
-        let rig = Rig::new();
+        let rig = Rig {
+            within: Duration::from_secs(10),
+            ..Rig::new()
+        };
         let (outcomes, said) = rig.exchanged(
             None,
             CONNECTIONS,
@@ -357,6 +382,17 @@ mod tests {
         assert!(
             said.iter()
                 .any(|l| l == "control connection closed unanswered: every slot is busy"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn an_order_not_sent_in_time_is_journalled_and_unanswered() {
+        let rig = Rig::new();
+        let (outcomes, said) = rig.exchanged(None, 0, vec![(rig.kernel(), Vec::new())]);
+        assert_eq!(outcomes, [None]);
+        assert!(
+            said.iter().any(|l| l == "control order not read in time"),
             "{said:?}"
         );
     }

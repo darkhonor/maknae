@@ -129,6 +129,10 @@ exclude_re = [
   # #874: serve_from_systemd needs the sockets systemd passes and a Vault login, so no test
   # process reaches it; what it wires is tested in ordered.rs and maknae-launch-gate.
   "^bins/maknae-launch/src/ordered\\.rs:[0-9]+:[0-9]+: replace serve_from_systemd -> Result<\\(\\), String> with Ok\\(\\(\\)\\)$",
+  # #874: from_init_system reads LISTEN_FDS, which only an init system sets; inherited, which takes
+  # each socket by name, is tested. main's bind arm runs only with both accounts and a Vault login.
+  "^bins/maknae-egress/src/listen\\.rs:[0-9]+:[0-9]+: replace from_init_system -> Result<Option<Inherited>, ListenError> with Ok\\(None\\)$",
+  "^bins/maknae-egress/src/main\\.rs:[0-9]+:[0-9]+: delete match arm \\(Some\\(p\\), Some\\(c\\)\\) in main$",
   # #874: host_runtime_mode differs from runtime_mode_at only by the fixed launch.yaml path; a test host without the file cannot tell the default from the real read, and the runtime_mode_at mutants are all tested.
   "^bins/maknae/src/login\\.rs:[0-9]+:[0-9]+: replace host_runtime_mode -> Result<maknae_config::RuntimeMode, String> with Ok\\(Default::default\\(\\)\\)$",
   # #566: the two host-table wrappers differ from their `_at` readers only by the fixed path; a test host without /etc/subuid or a resolver cannot tell `Ok(vec![])` from the real read, and the `_at` mutants are all tested.

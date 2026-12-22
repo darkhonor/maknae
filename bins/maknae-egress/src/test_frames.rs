@@ -221,6 +221,7 @@ pub(crate) struct Rig {
     pub(crate) root: TestCa,
     pub(crate) int: TestCa,
     pub(crate) kernel_uid: u32,
+    pub(crate) within: Duration,
 }
 
 impl Rig {
@@ -232,6 +233,7 @@ impl Rig {
             root,
             int,
             kernel_uid: maknae_io::effective_uid(),
+            within: Duration::from_millis(500),
         }
     }
 
@@ -275,6 +277,7 @@ impl Rig {
         let journal = Arc::clone(&said);
         let control = Arc::new(Control {
             kernel: KernelOnly::new(self.kernel_uid, false),
+            within: self.within,
             mint,
             say: Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
         });

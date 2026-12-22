@@ -1443,6 +1443,18 @@ why = "declaration-only string-table match arms, no decision logic (precedent: m
 # Fail-closed: zero/multi-match anchors, zero-region spans, all-covered
 # (stale) spans, blank why. Never a dodge for testable logic.
 [[exception]]
+path = "bins/maknae-egress/src/control.rs"
+anchor = "(control.say)(&format!(\"control accept failed: {e}\"));"
+end_anchor = "tokio::time::sleep(ACCEPT_RETRY).await;"
+why = "#874: an accept on a listening Unix socket fails only on fd or memory exhaustion, and a peer-credential read on a just-accepted socket does not fail for a live peer; neither is provokable from a unit test. The journal-and-retry is the whole arm"
+
+[[exception]]
+path = "bins/maknae-egress/src/control.rs"
+anchor = "Ok(Err(e)) => (self.say)(&format!(\"control reply not delivered: {e}\")),"
+end_anchor = "Err(_) => (self.say)(\"control reply not delivered in time\"),"
+why = "#874: the reply is under 1 KiB and fits the socket buffer, so its write succeeds even after the kernel has gone; a failed or stalled reply write is not provokable from a unit test. Both arms only journal"
+
+[[exception]]
 path = "crates/maknae-proto/src/frame.rs"
 anchor = "map_err(|_| ProtoFrameError::Oversize {"
 end_anchor = "max: u32::MAX as usize,"
