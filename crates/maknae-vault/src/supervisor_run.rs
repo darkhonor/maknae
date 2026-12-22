@@ -94,6 +94,7 @@ trait SupervisorDriver {
     async fn rotate_leaf(&self) -> Result<(), VaultError>;
     /// Fail-closed retirement (clears the shared identity).
     fn expire_now(&self) -> VaultError;
+    fn token_lapsed(&self);
 }
 
 impl SupervisorDriver for SupervisorCtx {
@@ -111,6 +112,9 @@ impl SupervisorDriver for SupervisorCtx {
     }
     fn expire_now(&self) -> VaultError {
         SupervisorCtx::expire_now(self)
+    }
+    fn token_lapsed(&self) {
+        SupervisorCtx::token_lapsed(self)
     }
 }
 
@@ -215,7 +219,10 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
                 // the identity and scheduling a retry would keep the daemon serving on
                 // an effectively-expired token (mirrors the initial-zero-lease check at
                 // the top of this function).
-                Ok(0) => return ctx.expire_now(),
+                Ok(0) => {
+                    ctx.token_lapsed();
+                    return ctx.expire_now();
+                }
                 Ok(new_lease) => {
                     lease = new_lease;
                     token_attempt = 0;
@@ -269,6 +276,7 @@ mod tests {
         renew_zero_lease: Arc<AtomicBool>,
         rotate_fail_first: Arc<AtomicU32>,
         expired: Arc<AtomicBool>,
+        lapsed: Arc<AtomicBool>,
         /// Loop-iteration probe counter (see `leaf_age_and_ttl_secs`) — the
         /// busy-spin circuit breaker for mutation testing.
         probes: Arc<AtomicU32>,
@@ -297,6 +305,7 @@ mod tests {
                 renew_zero_lease: Arc::new(AtomicBool::new(false)),
                 rotate_fail_first: Arc::new(AtomicU32::new(0)),
                 expired: Arc::new(AtomicBool::new(false)),
+                lapsed: Arc::new(AtomicBool::new(false)),
                 probes: Arc::new(AtomicU32::new(0)),
             }
         }
@@ -347,6 +356,9 @@ mod tests {
         fn expire_now(&self) -> VaultError {
             self.0.expired.store(true, Ordering::Relaxed);
             VaultError::RenewalExpired
+        }
+        fn token_lapsed(&self) {
+            self.0.lapsed.store(true, Ordering::Relaxed);
         }
     }
 
@@ -425,6 +437,7 @@ mod tests {
         let err = run_loop_bounded(FakeDriver(shared)).await;
         assert!(matches!(err, VaultError::RenewalExpired));
         assert!(probe.expired.load(Ordering::Relaxed));
+        assert!(!probe.lapsed.load(Ordering::Relaxed));
         assert!(probe.rotate_calls.load(Ordering::Relaxed) >= 1);
         assert_eq!(
             probe.renew_calls.load(Ordering::Relaxed),
@@ -448,6 +461,7 @@ mod tests {
         let err = run_loop_bounded(FakeDriver(shared)).await;
         assert!(matches!(err, VaultError::RenewalExpired));
         assert!(probe.expired.load(Ordering::Relaxed));
+        assert!(!probe.lapsed.load(Ordering::Relaxed));
         assert_eq!(
             probe.rotate_calls.load(Ordering::Relaxed),
             1,
@@ -474,6 +488,7 @@ mod tests {
             probe.expired.load(Ordering::Relaxed),
             "a zero-lease renewal must clear the identity (fail closed)"
         );
+        assert!(probe.lapsed.load(Ordering::Relaxed));
         assert_eq!(
             probe.renew_calls.load(Ordering::Relaxed),
             1,

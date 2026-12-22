@@ -260,7 +260,7 @@ pub struct PlaneClient {
     vault_addr: String,
     vault_ca: PathBuf,
     /// An AppRole token this client logged in for and has not revoked.
-    token_live: AtomicBool,
+    token_live: Arc<AtomicBool>,
 }
 
 fn member_credentials_dir(credentials_dir_env: Option<&str>) -> Result<PathBuf, VaultError> {
@@ -810,7 +810,7 @@ impl PlaneClient {
             secret_source_kind,
             vault_addr: addr.to_string(),
             vault_ca,
-            token_live: AtomicBool::new(false),
+            token_live: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1035,6 +1035,7 @@ impl PlaneClient {
             deployment_id: self.deployment_id.clone(),
             pki_int_mount: self.pki_int_mount.clone(),
             plane_key: self.plane_key,
+            token_live: Arc::clone(&self.token_live),
         }
     }
 
@@ -1143,6 +1144,7 @@ pub(crate) struct SupervisorCtx {
     deployment_id: String,
     pki_int_mount: String,
     plane_key: PlaneKey,
+    token_live: Arc<AtomicBool>,
 }
 
 impl SupervisorCtx {
@@ -1166,9 +1168,12 @@ impl SupervisorCtx {
     /// fresh lease so the caller can compute the next cadence / retry budget.
     pub(crate) async fn renew_token_once(&self) -> Result<u64, VaultError> {
         let c = self.client.lock().await;
-        let auth = vaultrs::token::renew_self(&*c, None)
-            .await
-            .map_err(|e| VaultError::Renew(crate::vault_error_text(&e)))?;
+        let auth = vaultrs::token::renew_self(&*c, None).await.map_err(|e| {
+            if matches!(e, vaultrs::error::ClientError::APIError { code: 403, .. }) {
+                self.token_lapsed();
+            }
+            VaultError::Renew(crate::vault_error_text(&e))
+        })?;
         self.lease_secs
             .store(auth.lease_duration, Ordering::Relaxed);
         Ok(auth.lease_duration)
@@ -1180,6 +1185,11 @@ impl SupervisorCtx {
     /// `PlaneClient::shutdown` / the old `spawn_renewal`'s `expire` closure. Used when
     /// the renewal retry budget is exhausted (`RetryAction::FailClosed`) and when
     /// leaf-rotation fails sustainedly.
+    /// Vault has said the token is gone, so shutdown sends it no revoke.
+    pub(crate) fn token_lapsed(&self) {
+        self.token_live.store(false, Ordering::Release);
+    }
+
     pub(crate) fn expire_now(&self) -> VaultError {
         let mut guard = self.identity.write().expect("identity lock poisoned");
         if let Some(slot) = self
@@ -2369,12 +2379,22 @@ mod tests {
         }
     }
 
-    /// An AppRole client against a stub Vault whose login answers `login` and whose
-    /// revoke-self answers each of `revokes` in turn, then 403; `pki/sign` fails.
+    /// An AppRole client against a stub Vault whose login answers `login`, whose
+    /// revoke-self answers each of `revokes` in turn, then 403, and whose renew-self
+    /// answers `renew`; `pki/sign` fails.
     fn stub_member(
         tag: &str,
         login: u16,
         revokes: &[u16],
+    ) -> (crate::stub_vault::StubVault, DispatchFixture, PlaneClient) {
+        stub_member_renewing(tag, login, revokes, 500)
+    }
+
+    fn stub_member_renewing(
+        tag: &str,
+        login: u16,
+        revokes: &[u16],
+        renew: u16,
     ) -> (crate::stub_vault::StubVault, DispatchFixture, PlaneClient) {
         let queue = std::sync::Mutex::new(std::collections::VecDeque::from(revokes.to_vec()));
         let vault = crate::stub_vault::StubVault::start(move |_, path| {
@@ -2382,6 +2402,8 @@ mod tests {
                 (200, r#"{"request_id":"r","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{"client_token":"hvs.sentinel-874","accessor":"a","policies":[],"token_policies":[],"metadata":null,"lease_duration":3600,"renewable":true,"entity_id":"","token_type":"service","orphan":true}}"#.into())
             } else if path.ends_with("/login") {
                 (login, r#"{"errors":["sentinel-874-login"]}"#.into())
+            } else if path.ends_with("/renew-self") {
+                (renew, r#"{"errors":["sentinel-874-renew"]}"#.into())
             } else if path.ends_with("/revoke-self") {
                 let status = queue.lock().unwrap().pop_front().unwrap_or(403);
                 (status, r#"{"errors":["sentinel-874-revoke"]}"#.into())
@@ -2451,6 +2473,30 @@ mod tests {
             rt.block_on(client.shutdown()),
             Err(RevokeFailure::Refused(_))
         ));
+        assert_eq!(revokes_sent(&vault), 2);
+    }
+
+    #[test]
+    fn a_token_vault_says_is_gone_is_not_revoked_at_shutdown() {
+        let (vault, _fx, client) = stub_member_renewing("874-lapsed", 200, &[500], 403);
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        assert!(rt
+            .block_on(client.supervisor_ctx().renew_token_once())
+            .is_err());
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
+        assert_eq!(revokes_sent(&vault), 1);
+    }
+
+    #[test]
+    fn a_renewal_that_fails_otherwise_leaves_the_token_to_be_revoked() {
+        let (vault, _fx, client) = stub_member_renewing("874-renew-500", 200, &[500, 204], 500);
+        let rt = current_thread(false);
+        assert!(rt.block_on(client.mint()).is_err());
+        assert!(rt
+            .block_on(client.supervisor_ctx().renew_token_once())
+            .is_err());
+        assert_eq!(rt.block_on(client.shutdown()), Ok(()));
         assert_eq!(revokes_sent(&vault), 2);
     }
 
