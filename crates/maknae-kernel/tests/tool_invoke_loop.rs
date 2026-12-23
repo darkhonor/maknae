@@ -1735,6 +1735,15 @@ async fn a_persons_refused_calls_all_read_not_available_and_launch_nothing() {
 const FORGE_768: &str = "sentinel-768.forge";
 const BASE_768: &str = "alice/sentinel-768";
 const TOOLS_768: &str = concat!(
+    "  sentinel-874-reattach-pos:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      git: { subcommands: [\"fetch *\"], timeout: 1m }\n",
     "  sentinel-768-pos:\n",
     "    executes_workspace: false\n",
     "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
@@ -1820,7 +1829,7 @@ const GITEA_768: &str = "sentinel-768-gitea.forge";
 
 fn bound_fixture(tag: &str) -> Fixture {
     let grants = format!(
-        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\", \"Tool(sentinel-768-gh gh:issue.view)\", \"Tool(sentinel-874-gh-env gh:issue.view)\", \"Tool(sentinel-768-silent gh:issue.view)\", \"Tool(sentinel-768-nobind gh api *)\", \"Tool(sentinel-768-vault vault read *)\""
+        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\", \"Tool(sentinel-768-gh gh:issue.view)\", \"Tool(sentinel-874-gh-env gh:issue.view)\", \"Tool(sentinel-768-silent gh:issue.view)\", \"Tool(sentinel-768-nobind gh api *)\", \"Tool(sentinel-768-vault vault read *)\", \"Tool(sentinel-874-reattach-pos git fetch *)\""
     );
     Fixture::with_rules(
         tag,
@@ -2052,6 +2061,12 @@ async fn two_remotes_need_a_selection() {
                 .into()
         ))
     );
+    let invocation = maknae_proto::InvocationId::parse_hex(param_str(&ob, "invocation.id"));
+    let held = fx
+        .launches()
+        .lookup(&invocation.unwrap(), std::time::SystemTime::now())
+        .expect("the launch is in the ledger");
+    assert_eq!(held.binding, Some(1), "a reattach selects the same binding");
 }
 
 #[tokio::test]
@@ -3387,6 +3402,14 @@ async fn every_refused_tool_run_answers_the_same_bytes() {
 /// ended after: the runner holds its outcome.
 async fn held_after_restart(tag: &str) -> (Fixture, TestCa, Runner, maknae_proto::InvocationId) {
     let (fx, ca) = run_fixture(tag);
+    held_after_restart_of(fx, ca, run("sentinel-771-open", &["build"])).await
+}
+
+async fn held_after_restart_of(
+    fx: Fixture,
+    ca: TestCa,
+    verb: Verb,
+) -> (Fixture, TestCa, Runner, maknae_proto::InvocationId) {
     let (release, held) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
         &ca,
@@ -3396,7 +3419,7 @@ async fn held_after_restart(tag: &str) -> (Fixture, TestCa, Runner, maknae_proto
         },
     );
     let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
-    let (client, task, invocation) = running_launch(&fx).await;
+    let (client, task, invocation) = running_launch_of(&fx, verb).await;
     task.abort();
     let _ = task.await;
     drop(client);
@@ -3468,6 +3491,44 @@ async fn after_a_kernel_restart_the_subject_reattaches_to_its_held_output() {
         Some(invocation.to_hex().as_str())
     );
     assert_eq!(recs[0].entry.as_deref(), Some("sentinel-771-open"));
+}
+
+#[tokio::test]
+async fn after_a_kernel_restart_a_bound_launch_is_reattached_on_its_conversations_binding() {
+    let (ca, signer) = ca_signer();
+    let fx = bound_fixture("ti874-reattach-bound")
+        .with_signer(signer)
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let fetch = configured(
+        "sentinel-874-reattach-pos",
+        Some("git"),
+        maknae_proto::tool::ARGV_SHAPE,
+        vec![(
+            maknae_proto::tool::ARGV_SLOT,
+            SlotValue::Args(vec![SecretText::new("fetch"), SecretText::new("origin")].into()),
+        )],
+    );
+    let Verb::ToolInvoke { call, .. } = citing(fetch, &conv) else {
+        unreachable!("a ToolInvoke")
+    };
+    let verb = Verb::ToolRun {
+        call,
+        conversation: Some(conv),
+    };
+    let (fx, _ca, runner, invocation) = held_after_restart_of(fx, ca, verb).await;
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "permit", "authorized: reattach"),
+        "{recs:?}"
+    );
+    assert_eq!(recs[0].entry.as_deref(), Some("sentinel-874-reattach-pos"));
+    assert_eq!(started(&ran.answer), invocation);
+    assert_eq!(ran.exit, Some(RunDown::Exit(WireExit::Code(7))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
 }
 
 #[tokio::test]

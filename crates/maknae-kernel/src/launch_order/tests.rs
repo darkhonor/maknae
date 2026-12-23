@@ -58,6 +58,17 @@ fn unwatched() -> Watch {
         kernel: quiet(),
         release: Release::Output,
         grace: STOP_GRACE,
+        front_within: ORDER_WITHIN,
+        deliver_within: DELIVER_WITHIN,
+    }
+}
+
+/// A watch whose bounds on writing to the front end and on delivering held output are short.
+fn stalled() -> Watch {
+    Watch {
+        front_within: Duration::from_millis(300),
+        deliver_within: Duration::from_millis(600),
+        ..unwatched()
     }
 }
 
@@ -298,6 +309,8 @@ async fn a_task_stop_stops_the_ordered_launch() {
             kernel: quiet(),
             release: Release::Output,
             grace: STOP_GRACE,
+            front_within: ORDER_WITHIN,
+            deliver_within: DELIVER_WITHIN,
         };
         let relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -347,6 +360,8 @@ async fn a_launch_past_its_deadline_is_stopped() {
             kernel: quiet(),
             release: Release::Output,
             grace: STOP_GRACE,
+            front_within: ORDER_WITHIN,
+            deliver_within: DELIVER_WITHIN,
         };
         let _relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -368,6 +383,8 @@ async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
             kernel,
             release: Release::Output,
             grace: STOP_GRACE,
+            front_within: ORDER_WITHIN,
+            deliver_within: DELIVER_WITHIN,
         };
         let relaying = tokio::spawn(async move {
             let finished = relay_launch(&mut kernel_front, &mut session, None, watch, None).await;
@@ -400,6 +417,8 @@ async fn a_dropped_kernel_watch_never_stops_the_relay() {
             kernel: quiet(),
             release: Release::Output,
             grace: STOP_GRACE,
+            front_within: ORDER_WITHIN,
+            deliver_within: DELIVER_WITHIN,
         };
         let relaying = tokio::spawn(async move {
             relay_launch(&mut kernel_front, &mut session, None, watch, None).await
@@ -764,7 +783,9 @@ fn the_reattach_is_decided_on_the_signed_tool_for_the_caller() {
         &Stamp::Client,
         Lane::Local,
         None,
-    );
+        (crate::tool_call::Work::Uncited, None),
+    )
+    .unwrap();
     assert_eq!(request.action.0, "tool.invoke");
     let r = &request.resource.0;
     assert_eq!(
@@ -789,7 +810,7 @@ fn the_reattach_is_decided_on_the_signed_tool_for_the_caller() {
         Some(&AttrValue::Set(BTreeSet::new()))
     );
     assert_eq!(
-        r.get(RESOURCE_BINDING_KINDS),
+        r.get(maknae_security::RESOURCE_BINDING_KINDS),
         Some(&AttrValue::Set(BTreeSet::new()))
     );
     let want = stamp_subject(1000, Some(home), &Stamp::Client);
@@ -800,7 +821,16 @@ fn the_reattach_is_decided_on_the_signed_tool_for_the_caller() {
         .params
         .insert(key::SHAPE.to_owned(), WireAttr::Str("issue.view".into()));
     shaped.params.remove(key::ARGV);
-    let request = reattach_request(&shaped, 1000, None, &Stamp::Client, Lane::Local, None);
+    let request = reattach_request(
+        &shaped,
+        1000,
+        None,
+        &Stamp::Client,
+        Lane::Local,
+        None,
+        (crate::tool_call::Work::Uncited, None),
+    )
+    .unwrap();
     assert_eq!(
         request.resource.0.get(RESOURCE_TOOL_SHAPE),
         Some(&AttrValue::Str("issue.view".into()))
@@ -1160,6 +1190,7 @@ fn a_reattach_is_bound_to_the_task_the_launch_was_signed_for() {
         deadline: far_future(),
         stamp,
         lane: Lane::Local,
+        binding: None,
     };
     let agent = AgentId::parse("hobi").unwrap();
     let stamped = crate::proxy_identity::GrantStamp::Agent {
@@ -1610,6 +1641,54 @@ async fn held_output_is_never_sent_a_stop_and_ends_at_once_when_the_front_end_is
         }
         drop(session);
         assert_eq!(next_up(&mut far.order).await, None, "no stop");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn held_output_to_a_front_end_that_stops_reading_ends_undelivered() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(64);
+        let sending = tokio::spawn(async move {
+            for _ in 0..8 {
+                let big = RunOutput::Chunk {
+                    stream: OutputStream::Stdout,
+                    bytes: Bytes::new(Zeroizing::new(vec![b'h'; 60 * 1024])),
+                };
+                if write_framed(&mut far.relay, &big).await.is_err() {
+                    break;
+                }
+            }
+            far
+        });
+        let known = Some(RunDown::Exit(WireExit::Code(0)));
+        let ended = relay_launch(&mut kernel_front, &mut session, known, stalled(), None).await;
+        assert_eq!(ended, undelivered(Outcome::Exit(0)), "sentinel-874-stalled");
+        drop(session);
+        let mut far = sending.await.unwrap();
+        assert_eq!(next_up(&mut far.order).await, None, "no stop, no delivered");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn held_output_a_member_trickles_ends_undelivered_at_its_delivery_bound() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        write_framed(&mut far.relay, &chunk(b"sentinel-874-trickle"))
+            .await
+            .unwrap();
+        let known = Some(RunDown::Exit(WireExit::Code(0)));
+        let ended = relay_launch(&mut kernel_front, &mut session, known, stalled(), None).await;
+        assert_eq!(ended, undelivered(Outcome::Exit(0)));
+        assert_eq!(
+            read_framed::<RunOutput, _>(&mut front).await.unwrap(),
+            chunk(b"sentinel-874-trickle")
+        );
+        drop(session);
+        assert_eq!(next_up(&mut far.order).await, None, "no stop, no delivered");
     })
     .await;
 }

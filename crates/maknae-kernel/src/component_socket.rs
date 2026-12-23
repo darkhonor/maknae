@@ -527,6 +527,7 @@ mod tests {
             deadline: at(2_000),
             stamp,
             lane: Lane::Local,
+            binding: None,
         }
     }
 

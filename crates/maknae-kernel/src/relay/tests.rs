@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+const WITHIN: Duration = Duration::from_secs(5);
+
 /// A relay test that hangs fails within this bound instead of outliving the mutation budget.
 async fn bounded<T>(test: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), test)
@@ -122,7 +124,7 @@ async fn a_slow_front_end_backpressures_the_runner() {
         });
         let (mut front, mut kernel_front) = tokio::io::duplex(1024);
         let relaying = tokio::spawn(async move {
-            relay_output(kernel_side, &mut kernel_front, Release::Output).await
+            relay_output(kernel_side, &mut kernel_front, Release::Output, WITHIN).await
         });
         tokio::time::sleep(Duration::from_millis(400)).await;
         let early = written.load(Ordering::SeqCst);
@@ -155,7 +157,7 @@ async fn a_diagnostic_stays_in_the_kernel_and_the_end_carries_the_cut() {
             RunOutput::End { cut: true },
         ]);
         let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-        let relayed = relay_output(kernel_side, &mut kernel_front, Release::Output).await;
+        let relayed = relay_output(kernel_side, &mut kernel_front, Release::Output, WITHIN).await;
         assert_eq!(
             relayed,
             Relayed::Ended {
@@ -176,7 +178,8 @@ async fn a_status_only_run_relays_its_end_and_no_output() {
     bounded(async move {
         let kernel_side = runner_sends(vec![chunk(3), chunk(4), RunOutput::End { cut: true }]);
         let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-        let relayed = relay_output(kernel_side, &mut kernel_front, Release::StatusOnly).await;
+        let relayed =
+            relay_output(kernel_side, &mut kernel_front, Release::StatusOnly, WITHIN).await;
         assert_eq!(
             relayed,
             Relayed::Ended {
@@ -198,7 +201,7 @@ async fn a_runner_gone_before_its_end_is_not_an_end() {
         let kernel_side = runner_sends(vec![chunk(2)]);
         let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
         assert_eq!(
-            relay_output(kernel_side, &mut kernel_front, Release::Output).await,
+            relay_output(kernel_side, &mut kernel_front, Release::Output, WITHIN).await,
             Relayed::RunnerGone
         );
     })
@@ -212,15 +215,40 @@ async fn a_front_end_gone_ends_the_relay() {
         let (front, mut kernel_front) = tokio::io::duplex(16);
         drop(front);
         assert_eq!(
-            relay_output(kernel_side, &mut kernel_front, Release::Output).await,
+            relay_output(kernel_side, &mut kernel_front, Release::Output, WITHIN).await,
             Relayed::FrontGone
         );
         let kernel_side = runner_sends(vec![RunOutput::End { cut: false }]);
         let (front, mut kernel_front) = tokio::io::duplex(16);
         drop(front);
         assert_eq!(
-            relay_output(kernel_side, &mut kernel_front, Release::Output).await,
+            relay_output(kernel_side, &mut kernel_front, Release::Output, WITHIN).await,
             Relayed::FrontGone
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_relay_lets_its_runner_connection_go() {
+    bounded(async move {
+        use tokio::io::AsyncReadExt;
+        let (kernel_side, mut runner) = UnixStream::pair().unwrap();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let mut relaying = Box::pin(relay_output(
+            kernel_side,
+            &mut kernel_front,
+            Release::Output,
+            WITHIN,
+        ));
+        let polled = tokio::time::timeout(Duration::from_millis(50), &mut relaying).await;
+        assert!(polled.is_err(), "the relay waits on its runner");
+        drop(relaying);
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), runner.read(&mut byte)).await;
+        assert!(
+            matches!(read, Ok(Ok(0))),
+            "the kernel's end of the relay is closed: {read:?}"
         );
     })
     .await;

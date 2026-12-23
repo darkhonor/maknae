@@ -4,7 +4,9 @@
 //! the output frames and the exit. `ToolReattach` re-asks for a launch the member still runs or
 //! holds, on behalf of its own subject only.
 use crate::handler::{lane_context, stamp_subject, Stamp, TaskStamp};
-use crate::relay::{read_framed, relay_output, write_framed, RelayBudget, RelayHold, Relayed};
+use crate::relay::{
+    read_framed, relay_output, write_framed, written, RelayBudget, RelayHold, Relayed,
+};
 use crate::run::Trail;
 use crate::task::{CitedTask, TaskStore};
 use crate::tool_invoke::{decide_configured, refuse_tool_invoke, Deciding, Extra, Posture};
@@ -26,8 +28,8 @@ use maknae_proto::{FrameCaps, FrameClass, InvocationId, Payload, ToolCall, WireA
 use maknae_security::tool_launch as key;
 use maknae_security::{
     combine, finalize, Action, AttrValue, Attributes, Authorizer, Context, Decision, Lane, Request,
-    Resource, RESOURCE_BINDING_KINDS, RESOURCE_TOOL_ARGV, RESOURCE_TOOL_ENTRY,
-    RESOURCE_TOOL_LABELS, RESOURCE_TOOL_MODE, RESOURCE_TOOL_PROGRAM, RESOURCE_TOOL_SHAPE,
+    Resource, RESOURCE_TOOL_ARGV, RESOURCE_TOOL_ENTRY, RESOURCE_TOOL_LABELS, RESOURCE_TOOL_MODE,
+    RESOURCE_TOOL_PROGRAM, RESOURCE_TOOL_SHAPE,
 };
 use maknae_vault::{AuthenticatedStream, ControlTrust, MemberEnd, PlaneClient};
 use std::collections::BTreeSet;
@@ -49,6 +51,8 @@ pub type LaunchVerify = Arc<dyn Fn(&WireObligation) -> bool + Send + Sync>;
 pub const ORDER_WITHIN: Duration = Duration::from_secs(10);
 /// How long the kernel waits for a member's answer to `Stop`.
 pub const STOP_GRACE: Duration = Duration::from_secs(30);
+/// How long a launch's held output and exit have to reach the front end.
+pub const DELIVER_WITHIN: Duration = Duration::from_secs(60);
 /// The record of how a kernel-ordered launch ended.
 pub(crate) const OUTCOME_ACTION: &str = "launch.outcome";
 const TASK_TICK: Duration = Duration::from_secs(1);
@@ -549,6 +553,10 @@ pub(crate) struct Watch {
     pub(crate) release: Release,
     /// How long after `Stop` the member has to end the launch.
     pub(crate) grace: Duration,
+    /// Each write to the front end.
+    pub(crate) front_within: Duration,
+    /// How long a launch whose exit is known has to be delivered.
+    pub(crate) deliver_within: Duration,
 }
 
 /// What a `ToolRun` needs beyond a configured call's decision.
@@ -760,6 +768,8 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         kernel,
         release,
         grace: STOP_GRACE,
+        front_within: running.read_timeout,
+        deliver_within: DELIVER_WITHIN,
     };
     let relayed = relay_launch(stream, &mut session, None, watch, hold).await;
     ended.record_relayed(&relayed).await;
@@ -1089,6 +1099,10 @@ pub(crate) struct Ended {
     pub(crate) cut: bool,
 }
 
+fn known_outcome(known_exit: Option<&RunDown>) -> Outcome {
+    known_exit.map_or(Outcome::RunnerGone, |exit| outcome_of(exit, None, None))
+}
+
 fn undelivered(outcome: Outcome) -> Ended {
     Ended {
         finished: Finished::Undelivered,
@@ -1129,12 +1143,14 @@ where
     let mut stopped: Option<StopCause> = None;
     let mut stop_by: Option<tokio::time::Instant> = None;
     let mut front_gone = false;
+    let deliver_by = ended.then(|| tokio::time::Instant::now() + watch.deliver_within);
     let relayed = {
-        let relaying = relay_output(relay, &mut front_w, watch.release);
+        let relaying = relay_output(relay, &mut front_w, watch.release, watch.front_within);
         tokio::pin!(relaying);
         loop {
             let cause = tokio::select! {
                 relayed = &mut relaying => break relayed,
+                () = until(deliver_by) => return undelivered(known_outcome(known_exit.as_ref())),
                 _ = front_closed(&mut front_r), if !front_gone => {
                     front_gone = true;
                     StopCause::FrontGone
@@ -1200,7 +1216,7 @@ where
         },
     };
     let outcome = outcome_of(&exit, stopped, diagnostic);
-    if front_gone || write_framed(&mut front_w, &exit).await.is_err() {
+    if front_gone || !written(&mut front_w, &exit, watch.front_within).await {
         return undelivered(outcome);
     }
     let finished = match session.up(&RunUp::Delivered).await {
@@ -1222,6 +1238,7 @@ pub(crate) struct Reattaching<P> {
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
     pub(crate) view: Arc<dyn crate::enrollment::EnrollmentView>,
     pub(crate) timeout: Duration,
+    pub(crate) read_timeout: Duration,
     pub(crate) mode: RuntimeMode,
     pub(crate) launching: Launching,
     pub(crate) kernel: watch::Receiver<bool>,
@@ -1258,8 +1275,9 @@ pub(crate) fn bound_to_caller(
     signed == Some(uid) && agent_holds
 }
 
-/// The `tool.invoke` request the reattach is decided on: the signed launch's tool and its
-/// conversation's facts now, for the caller.
+/// The `tool.invoke` request the reattach is decided on: the signed launch's tool, and its
+/// conversation's facts and its work's bindings now, for the caller; the audit reason when the
+/// bindings cannot be stamped.
 pub(crate) fn reattach_request(
     ob: &WireObligation,
     uid: u32,
@@ -1267,7 +1285,8 @@ pub(crate) fn reattach_request(
     stamp: &Stamp<'_>,
     lane: Lane,
     conversation: Option<&crate::conversation::facts::ConversationFacts>,
-) -> Request {
+    (work, binding): (crate::tool_call::Work<'_>, Option<usize>),
+) -> Result<Request, String> {
     let mut resource = Attributes::new();
     crate::handler::stamp_conversation(&mut resource, conversation);
     let copied = [
@@ -1285,13 +1304,14 @@ pub(crate) fn reattach_request(
         resource.insert(RESOURCE_TOOL_ARGV, AttrValue::List(argv.clone()));
     }
     resource.insert(RESOURCE_TOOL_LABELS, AttrValue::Set(BTreeSet::new()));
-    resource.insert(RESOURCE_BINDING_KINDS, AttrValue::Set(BTreeSet::new()));
-    Request {
+    let mode = str_param(ob, key::MODE).unwrap_or_default();
+    crate::tool_call::stamp_bindings(&mut resource, stamp, work, mode, binding)?;
+    Ok(Request {
         subject: stamp_subject(uid, home, stamp),
         resource: Resource(resource),
         action: Action(ACTION.into()),
         context: Context(lane_context(lane)),
-    }
+    })
 }
 
 fn launch_record<E: AuditEmit + Send + Sync>(
@@ -1416,6 +1436,8 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         reattaching.lane,
     );
     let request_of = ob.clone();
+    let task = reattaching.cited.clone();
+    let binding = decided_for.as_ref().and_then(|e| e.binding);
     let decided = crate::mutation::blocking(uid, reattaching.timeout, move || {
         let stamp = match &stamped {
             None => Stamp::Client,
@@ -1426,14 +1448,30 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         };
         let cited = str_param(&request_of, key::CONVERSATION);
         let gathered = crate::conversation::facts::gather(&*conversations, uid, cited, None);
-        let facts = gathered.as_ref().map(|(facts, _)| facts);
-        let request = reattach_request(&request_of, uid, home.as_deref(), &stamp, lane, facts);
+        let (facts, rec) = match &gathered {
+            Some((facts, rec)) => (Some(facts), rec.as_ref()),
+            None => (None, None),
+        };
+        let work = crate::tool_call::Work::of(task.as_ref(), rec, uid, &stamp);
+        let request = reattach_request(
+            &request_of,
+            uid,
+            home.as_deref(),
+            &stamp,
+            lane,
+            facts,
+            (work, binding),
+        )?;
         let decided = authorizer.decide_cited(&request);
-        (finalize(combine(vec![decided.verdict])), decided.role)
+        Ok::<_, String>((finalize(combine(vec![decided.verdict])), decided.role))
     })
     .await;
     let role = match decided {
-        Ok((Decision::Permit { obligations }, role)) => {
+        Ok(Err(reason)) => {
+            let rec = refuse(Some(&ob), &reason, Posture::Unauthorized, None);
+            return trail.unauthorized(stream, &rec).await;
+        }
+        Ok(Ok((Decision::Permit { obligations }, role))) => {
             match crate::handler::discharge_plan(&obligations) {
                 Ok(()) => role,
                 Err(crate::handler::UnhonorableObligation(id)) => {
@@ -1443,7 +1481,7 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
                 }
             }
         }
-        Ok((Decision::Deny { reason }, role)) => {
+        Ok(Ok((Decision::Deny { reason }, role))) => {
             let rec = refuse(Some(&ob), &reason, Posture::Unauthorized, role);
             return trail.unauthorized(stream, &rec).await;
         }
@@ -1470,6 +1508,7 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
             deadline: deadline_of(&ob),
             stamp: crate::tool_invoke::grant_stamp(&reattaching.stamped),
             lane: reattaching.lane,
+            binding,
         },
         std::time::SystemTime::now(),
     );
@@ -1507,6 +1546,8 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         kernel,
         release,
         grace: STOP_GRACE,
+        front_within: reattaching.read_timeout,
+        deliver_within: DELIVER_WITHIN,
     };
     let relayed = relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
     ended.record_relayed(&relayed).await;

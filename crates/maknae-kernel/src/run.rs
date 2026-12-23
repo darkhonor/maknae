@@ -1591,6 +1591,7 @@ async fn serve_connection<S, E, P>(
                     stamped,
                     view: Arc::clone(&agents.view),
                     timeout: authz_decide_timeout,
+                    read_timeout: Duration::from_millis(cfg.read_timeout_ms),
                     mode: agents.pulls.launch_file().mode,
                     launching: agents.launching.clone(),
                     kernel: lifeline.stop.clone(),

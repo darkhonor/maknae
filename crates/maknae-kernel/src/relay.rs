@@ -7,6 +7,7 @@ use maknae_proto::run_order::{Release, RunOutput};
 pub(crate) use maknae_vault::framed::{read_framed, write_framed};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
@@ -100,16 +101,21 @@ pub enum Relayed {
     FrontGone,
 }
 
-/// Relays the runner's output to the front end, `Chunk` and `End` frames as they come; a
-/// `Diagnostic` stays in the kernel, and unless `release` is `Output` so does every `Chunk` and
-/// `End`'s `cut`.
-pub async fn relay_output<R, W>(mut relay: R, front: &mut W, release: Release) -> Relayed
+/// Relays the runner's output to the front end, `Chunk` and `End` frames as they come, each
+/// written `within` or the front end is gone; a `Diagnostic` stays in the kernel, and unless
+/// `release` is `Output` so does every `Chunk` and `End`'s `cut`.
+pub async fn relay_output<R, W>(
+    mut relay: R,
+    front: &mut W,
+    release: Release,
+    within: Duration,
+) -> Relayed
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
     let (frames, mut queued) = mpsc::channel::<RunOutput>(RELAY_FRAMES);
-    let reading = tokio::spawn(async move {
+    let _reading = maknae_launch_gate::AbortOnDrop::spawn(async move {
         while let Ok(frame) = read_framed::<RunOutput, _>(&mut relay).await {
             if frames.send(frame).await.is_err() {
                 break;
@@ -124,7 +130,7 @@ where
         match frame {
             RunOutput::Diagnostic(text) => diagnostic = Some(text),
             RunOutput::Chunk { .. } => {
-                if released(release) && write_framed(front, &frame).await.is_err() {
+                if released(release) && !written(front, &frame, within).await {
                     break Relayed::FrontGone;
                 }
             }
@@ -132,15 +138,26 @@ where
                 let end = RunOutput::End {
                     cut: cut && released(release),
                 };
-                if write_framed(front, &end).await.is_err() {
+                if !written(front, &end, within).await {
                     break Relayed::FrontGone;
                 }
                 break Relayed::Ended { cut, diagnostic };
             }
         }
     };
-    reading.abort();
     relayed
+}
+
+/// Whether `frame` reached the front end within the bound.
+pub(crate) async fn written<W, T>(front: &mut W, frame: &T, within: Duration) -> bool
+where
+    W: AsyncWrite + Unpin,
+    T: maknae_proto::launch_wire::Framed,
+{
+    matches!(
+        tokio::time::timeout(within, write_framed(front, frame)).await,
+        Ok(Ok(()))
+    )
 }
 
 fn released(release: Release) -> bool {

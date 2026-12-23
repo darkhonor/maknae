@@ -17,7 +17,7 @@ pub const PER_UID_MAX: usize = 4096;
 pub const KEPT_PAST_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 /// What a signed launch was decided on: the uid it runs as, the conversation it cited, its
-/// deadline, and the stamp and lane of its `tool.invoke` decision.
+/// deadline, the stamp and lane of its `tool.invoke` decision, and the binding its call selected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub uid: u32,
@@ -25,6 +25,7 @@ pub struct Entry {
     pub deadline: SystemTime,
     pub stamp: GrantStamp,
     pub lane: Lane,
+    pub binding: Option<usize>,
 }
 
 impl Entry {
@@ -134,6 +135,7 @@ mod tests {
             deadline: at(deadline),
             stamp: GrantStamp::Client,
             lane: Lane::Local,
+            binding: None,
         }
     }
 

@@ -192,6 +192,7 @@ pub(crate) async fn refuse_tool_invoke<S, E>(
 pub(crate) struct Named {
     entry: String,
     program: String,
+    binding: Option<usize>,
 }
 
 impl Named {
@@ -199,6 +200,7 @@ impl Named {
         Self {
             entry: req.entry.clone(),
             program: req.program.clone(),
+            binding: req.binding,
         }
     }
 
@@ -381,6 +383,7 @@ impl Decided {
                 deadline: std::time::UNIX_EPOCH + Duration::from_millis(self.sealed.deadline_ms),
                 stamp,
                 lane,
+                binding: self.named.binding,
             },
             std::time::SystemTime::now(),
         );
