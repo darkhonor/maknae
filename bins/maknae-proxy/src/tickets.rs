@@ -210,30 +210,34 @@ impl Tickets {
         let covered: Vec<String> = state
             .tickets
             .iter()
-            .filter(|(_, e)| !e.revoked && state.stops.cutting(&e.scope).is_some())
+            .filter(|(_, e)| state.stops.cutting(&e.scope).is_some())
             .map(|(ticket, _)| ticket.clone())
             .collect();
-        let cut = covered.len();
-        self.end(state, covered, false);
-        cut
+        self.end(state, covered, false)
     }
 
-    /// Revokes each of `tickets`, so none has a screen rule from then on, and abandons any still
-    /// held after the grace.
+    /// Revokes each of `tickets` not already revoked, so none has a screen rule from then on, and
+    /// abandons any of those still held after the grace; the count revoked.
     fn end(
         self: &Arc<Self>,
         mut state: MutexGuard<'_, State>,
         tickets: Vec<String>,
         expired: bool,
-    ) {
-        for ticket in &tickets {
-            if let Some(entry) = state.tickets.get_mut(ticket) {
-                entry.expired = expired;
-                entry.revoked = true;
-                entry.revoker.revoke(RevokeReason::Revoked);
-            }
-        }
+    ) -> usize {
+        let tickets: Vec<String> = tickets
+            .into_iter()
+            .filter(|ticket| match state.tickets.get_mut(ticket) {
+                Some(entry) if !entry.revoked => {
+                    entry.expired = expired;
+                    entry.revoked = true;
+                    entry.revoker.revoke(RevokeReason::Revoked);
+                    true
+                }
+                Some(_) | None => false,
+            })
+            .collect();
         drop(state);
+        let revoked = tickets.len();
         let weak = Arc::downgrade(self);
         let grace = self.grace;
         tokio::spawn(async move {
@@ -244,6 +248,7 @@ impl Tickets {
                 }
             }
         });
+        revoked
     }
 
     /// How many held tickets the stop state in force covers, revoked or not.
@@ -1164,5 +1169,26 @@ mod tests {
         tokio::time::timeout(quiet, &mut uncovered)
             .await
             .expect("the last covered release resolves it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_ticket_is_not_relabelled_expired_by_its_identitys_expiry() {
+        let t = table(60_000);
+        let digest = t.digest(&identity('a'));
+        let r = t
+            .admit(
+                "a".into(),
+                ScreenRule::Named,
+                digest,
+                Duration::from_millis(100),
+                String::new(),
+                crate::test_fakes::a_person(),
+            )
+            .unwrap();
+        assert_eq!(t.replace_stops(vec![Resource::User(1000)]), 1);
+        assert!(revoked(r).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(t.groups(), 0, "the expiry timer has run");
+        assert_eq!(t.release("a"), Some(Released { expired: false }));
     }
 }

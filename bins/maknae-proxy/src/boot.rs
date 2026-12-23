@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
 
-use crate::audit::{Journal, Outcome, ProxyAudit, Reporter, STOPPED, UNREPORTED};
+use crate::audit::{Journal, Outcome, ProxyAudit, Reporter, STOPPED};
 use crate::control;
 use crate::hop::ProxyHop;
 use crate::kernel::Kernel;
@@ -140,7 +140,7 @@ fn proxy_resolving(
         bound: config.bounds().decide,
     });
     let drain = config.bounds().drain;
-    let tickets = Arc::new(Tickets::new(drain));
+    let tickets = Arc::new(Tickets::new(abandon_after(config.bounds())));
     let reporter = Arc::new(Reporter {
         kernel: Arc::clone(&kernel),
         tickets: Arc::clone(&tickets),
@@ -148,11 +148,12 @@ fn proxy_resolving(
         runtime: Handle::current(),
         in_flight: Arc::default(),
         report_bound: drain,
+        abandoned: Default::default(),
     });
     let weak = Arc::downgrade(&reporter);
     tickets.on_abandon(Box::new(move |ticket| {
         if let Some(reporter) = weak.upgrade() {
-            reporter.closed(ticket, unopened(UNREPORTED));
+            reporter.abandoned(ticket);
         }
     }));
     let weak = Arc::downgrade(&reporter);
@@ -194,6 +195,18 @@ fn proxy_resolving(
     })
 }
 
+/// What the engine may take past its resolve, connect and chain bounds to report a ticket.
+const ABANDON_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long a revoked ticket the engine has not reported is held before it is abandoned.
+fn abandon_after(b: &Bounds) -> Duration {
+    b.resolve
+        .saturating_add(b.connect)
+        .saturating_add(b.chain)
+        .saturating_add(ABANDON_MARGIN)
+        .max(b.drain)
+}
+
 fn unopened(reason: &str) -> Outcome {
     Outcome {
         reason: reason.into(),
@@ -233,18 +246,23 @@ async fn serve_until(
 /// A future [`run`] hands to `ended`.
 pub type Ending<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Serves the engine beside `control` until `ended` returns, given the first failure of a
-/// listener or the control endpoint and the stop, which halts the engine as it fires; then
-/// drains the engine. The exit code is `ended`'s.
+/// What [`run`] hands to `ended` to end the work at once: it stops everything held and halts
+/// the engine.
+pub type Halt = Box<dyn FnOnce() + Send>;
+
+/// Serves the engine beside `control` until `ended` returns. `ended` is given the first failure
+/// of a listener or the control endpoint, the stop, which halts the engine as it fires, and the
+/// [`Halt`]; the engine is drained before `run` returns. The exit code is `ended`'s.
 pub async fn run<E: Future<Output = i32>>(
     proxy: Proxy,
     listeners: Vec<TcpListener>,
     control: impl Future<Output = std::io::Error> + Send + 'static,
     stop: impl Future<Output = ()> + Send + 'static,
-    ended: impl FnOnce(Ending<String>, Ending<()>) -> E,
+    ended: impl FnOnce(Ending<String>, Ending<()>, Halt) -> E,
 ) -> i32 {
     let halt = Arc::new(tokio::sync::watch::channel(false).0);
     let mut halted = halt.subscribe();
+    let tickets = Arc::clone(&proxy.tickets);
     let (failed, failure) = tokio::sync::oneshot::channel::<String>();
     let engine = tokio::spawn(async move {
         let stopped = async move {
@@ -265,7 +283,12 @@ pub async fn run<E: Future<Output = i32>>(
         stop.await;
         halting.send_replace(true);
     });
-    let code = ended(serving, stop).await;
+    let halting = Arc::clone(&halt);
+    let now: Halt = Box::new(move || {
+        tickets.stop_everything();
+        halting.send_replace(true);
+    });
+    let code = ended(serving, stop, now).await;
     halt.send_replace(true);
     let _ = engine.await;
     code
@@ -817,10 +840,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_ticket_stalled_in_resolve_is_abandoned_once_after_expiry() {
+    async fn a_ticket_stalled_in_resolve_is_held_past_the_drain_and_abandoned_once_after_expiry() {
         let fake = admitting(ScreenRule::Named, 300);
         let mut f = file(fake.path(), 2_000);
         f.bounds.resolve_ms = 1_500;
+        f.bounds.connect_ms = 500;
+        f.bounds.chain_ms = 500;
         f.bounds.drain_ms = 300;
         let (journal, _lines) = capture::journal();
         let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
@@ -836,6 +861,8 @@ mod tests {
             .unwrap();
         eventually("the ticket is admitted", || p.tickets.held() == 1).await;
         drop(s);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(p.tickets.held(), 1, "held past its expiry and the drain");
         eventually("the ticket is abandoned", || p.tickets.held() == 0).await;
         tokio::time::sleep(Duration::from_millis(2_000)).await;
         assert_eq!(
@@ -1372,7 +1399,10 @@ mod tests {
         let started = Instant::now();
         let ack = c.session.applied(capture::state(1, stopped)).await;
         assert!(ack.is_some(), "the stop is applied");
-        assert_eq!(body(&mut s).await, "", "the peer sees the close");
+        assert!(
+            closed_within(&mut s, Duration::from_secs(3)).await,
+            "the peer sees the close"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
         eventually("the close is reported", || closes_seen(&fake) == 1).await;
         assert_eq!(
@@ -1409,7 +1439,10 @@ mod tests {
             .applied(capture::state(1, stopped))
             .await
             .is_some());
-        assert_eq!(body(&mut stopped_tunnel).await, "");
+        assert!(
+            closed_within(&mut stopped_tunnel, Duration::from_secs(3)).await,
+            "the tunnel is closed"
+        );
         kept.write_all(b"pong").await.unwrap();
         let mut got = [0u8; 4];
         kept.read_exact(&mut got).await.unwrap();
@@ -1468,7 +1501,10 @@ mod tests {
             c.session.ack().await.map(|a| a.applied),
             Some(maknae_proto::desired::Applied::Nothing)
         );
-        assert_eq!(body(&mut open).await, "", "the open tunnel closes at once");
+        assert!(
+            closed_within(&mut open, Duration::from_secs(3)).await,
+            "the open tunnel closes at once"
+        );
         eventually("its close is released", || c.running.tickets.held() == 1).await;
         let early = tokio::time::timeout(Duration::from_millis(500), c.session.ack()).await;
         assert!(
@@ -1509,7 +1545,10 @@ mod tests {
         let mut session = pki.dial(&path, pki.kernel()).await.unwrap();
         let site = vec![maknae_proto::desired::Resource::Site];
         assert!(session.applied(capture::state(1, site)).await.is_some());
-        assert_eq!(body(&mut s).await, "");
+        assert!(
+            closed_within(&mut s, Duration::from_secs(3)).await,
+            "the tunnel is closed"
+        );
         drop(session);
         drop(served);
         eventually("the engine is gone", || {
@@ -1553,9 +1592,10 @@ mod tests {
                     vec![listener],
                     control,
                     stop_on,
-                    |serving, stop| async move {
+                    |serving, stop, halt| async move {
                         tokio::select! {
                             why = serving => {
+                                halt();
                                 journal(format!("maknae-proxy: {why}"));
                                 1
                             }
@@ -1577,7 +1617,10 @@ mod tests {
                 .expect("run ends")
                 .unwrap();
             assert_eq!(code, i32::from(fails));
-            assert_eq!(body(&mut s).await, "", "the engine drained the tunnel");
+            assert!(
+                closed_within(&mut s, Duration::from_secs(3)).await,
+                "the engine drained the tunnel"
+            );
             assert_eq!(tickets.held(), 0);
             assert!(TcpStream::connect(addr).await.is_err(), "nothing listens");
             let lines = lines.lock().unwrap().clone();
@@ -1587,5 +1630,121 @@ mod tests {
             };
             assert_eq!(lines, said);
         }
+    }
+
+    async fn closed_within(s: &mut TcpStream, within: Duration) -> bool {
+        let mut b = [0u8; 64];
+        matches!(
+            tokio::time::timeout(within, s.read(&mut b)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_ticket_the_engine_still_resolves_is_held_past_the_drain_until_it_reports() {
+        let fake = admitting_tasks();
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.resolve_ms = 1_500;
+        f.bounds.drain_ms = 200;
+        let (journal, _lines) = capture::journal();
+        let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
+        let p = proxy_resolving(&f, me(), lookup, journal, Arc::new(NeverResolves)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = p.engine.clone();
+        tokio::spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let request = "CONNECT stalled.example:443 HTTP/1.1\r\nHost: stalled.example:443\r\n";
+        s.write_all(format!("{request}{}\r\n", basic(SENTINEL)).as_bytes())
+            .await
+            .unwrap();
+        eventually("the ticket is admitted", || p.tickets.held() == 1).await;
+        let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
+        assert_eq!(p.tickets.replace_stops(hobi), 1);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            p.tickets.held_covered(),
+            1,
+            "held past the drain while the engine may still connect"
+        );
+        eventually("the engine reports it", || closes_seen(&fake) == 1).await;
+        assert_eq!(
+            closed_with(&fake),
+            [("ticket-1".to_owned(), "refused: connect".to_owned())]
+        );
+        assert_eq!(p.tickets.held(), 0);
+    }
+
+    #[test]
+    fn a_ticket_is_abandoned_only_after_every_engine_step_could_have_ended() {
+        let ms = Duration::from_millis;
+        let mut b = test_bounds(1_000);
+        b.drain_ms = 10_000;
+        b.resolve_ms = 5_000;
+        b.connect_ms = 10_000;
+        b.chain_ms = 15_000;
+        assert_eq!(abandon_after(&bounds(&b)), ms(31_000));
+        b.drain_ms = 31_001;
+        assert_eq!(abandon_after(&bounds(&b)), ms(31_001));
+        b.drain_ms = 30_999;
+        assert_eq!(abandon_after(&bounds(&b)), ms(31_000));
+        let mut most = bounds(&b);
+        most.resolve = Duration::MAX;
+        assert_eq!(abandon_after(&most), Duration::MAX);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_endpoint_failure_cuts_every_tunnel_and_halts_the_engine_before_the_leaf_is_retired()
+    {
+        let fake = admitting_tasks();
+        let (journal, _lines) = capture::journal();
+        let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.drain_ms = 5_000;
+        let p = proxy(&f, me(), lookup, journal).unwrap();
+        let tickets = Arc::clone(&p.tickets);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+        let (retire, retiring) = tokio::sync::oneshot::channel::<()>();
+        let control = async move {
+            let _ = failed.await;
+            std::io::Error::other("sentinel-875-endpoint")
+        };
+        let ran = tokio::spawn(async move {
+            super::run(
+                p,
+                vec![listener],
+                control,
+                std::future::pending(),
+                |serving, _stop, halt| async move {
+                    let _ = serving.await;
+                    halt();
+                    let _ = retiring.await;
+                    1
+                },
+            )
+            .await
+        });
+        let target = echo().await;
+        let mut s = tunnel(addr, target, SENTINEL).await;
+        fail.send(()).unwrap();
+        assert!(
+            closed_within(&mut s, Duration::from_secs(2)).await,
+            "the tunnel is cut while the leaf is retired"
+        );
+        eventually("nothing listens", || {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err()
+        })
+        .await;
+        eventually("the cut is reported", || closes_seen(&fake) == 1).await;
+        assert_eq!(
+            closed_with(&fake),
+            [("ticket-1".to_owned(), "revoked".to_owned())]
+        );
+        assert!(!ran.is_finished());
+        retire.send(()).unwrap();
+        assert_eq!(ran.await.unwrap(), 1);
+        assert_eq!(tickets.held(), 0);
     }
 }

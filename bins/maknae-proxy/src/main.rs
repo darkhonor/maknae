@@ -107,8 +107,8 @@ fn main() {
         eprintln!("maknae-proxy: listening on {:?}", file.listen);
         let ctl = Arc::new(control::Control::new(kernel, &proxy, Arc::clone(&journal)));
         let serving = control::serve(endpoint, ctl);
-        boot::run(proxy, listeners, serving, stop, |serving, stop| {
-            control::until_ended(plane.client, serving, stop, &journal)
+        boot::run(proxy, listeners, serving, stop, |serving, stop, halt| {
+            control::until_ended(plane.client, serving, stop, halt, &journal)
         })
         .await
     });
@@ -147,7 +147,7 @@ mod tests {
         let run = at(concat!("boot::run", "(proxy, listeners, serving, stop, "));
         let ended = at(concat!(
             "control::until_ended",
-            "(plane.client, serving, stop, "
+            "(plane.client, serving, stop, halt, "
         ));
         assert!(scrub < crypto, "the scrub precedes the crypto install");
         assert!(crypto < plane_file, "the crypto install precedes the plane");

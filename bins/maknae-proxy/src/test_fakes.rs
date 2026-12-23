@@ -1,6 +1,8 @@
 //! Test-only stand-ins shared by the module test suites: a fake `maknaed`, a captured journal and
 //! a person's scope.
 
+#![cfg(test)]
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

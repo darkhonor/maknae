@@ -525,6 +525,7 @@ mod tests {
             runtime: tokio::runtime::Handle::current(),
             in_flight: Arc::default(),
             report_bound: Duration::from_secs(5),
+            abandoned: Default::default(),
         });
         let policy = KernelPolicy {
             kernel,
@@ -579,6 +580,7 @@ mod tests {
             runtime: tokio::runtime::Handle::current(),
             in_flight: Arc::default(),
             report_bound: Duration::from_secs(5),
+            abandoned: Default::default(),
         });
         let policy = KernelPolicy {
             kernel,

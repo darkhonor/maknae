@@ -170,12 +170,13 @@ pub fn stopped() -> io::Result<impl Future<Output = ()>> {
 }
 
 /// Runs the leaf's supervisor until a stop, `serving`'s failure or the leaf's lapse, then
-/// retires the leaf and revokes its token; a failure ready with a stop wins. The exit code is 0
-/// for a stop alone.
+/// retires the leaf and revokes its token; a failure ready with a stop wins, and is answered by
+/// `halt` before the leaf is retired. The exit code is 0 for a stop alone.
 pub async fn until_ended(
     client: Arc<PlaneClient>,
     serving: impl Future<Output = String>,
     stop: impl Future<Output = ()>,
+    halt: impl FnOnce(),
     journal: &Journal,
 ) -> i32 {
     let supervisor = client.spawn_supervisor();
@@ -187,6 +188,9 @@ pub async fn until_ended(
         () = stop => None,
     };
     abort.abort();
+    if failed.is_some() {
+        halt();
+    }
     retired(&client, failed, journal).await
 }
 

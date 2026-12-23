@@ -1,8 +1,9 @@
 //! The engine's audit seam: an admitted ticket's one outcome goes to `maknaed` as a `Closed`
 //! frame; a refusal before admission, which `maknaed` never saw, goes to the journal.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use maknae_proto::{ProxyFrame, ProxyReply};
@@ -22,6 +23,8 @@ pub(crate) const EXPIRED: &str = "expired";
 /// The reason a ticket `maknaed` admitted and the stop state refused is reported with.
 pub(crate) const STOPPED: &str = "refused: stopped";
 const NO_SUCH_TICKET: &str = "no such ticket";
+/// How many abandoned tickets are remembered, so an outcome the engine reports late is journalled.
+const ABANDONED_KEPT: usize = 1024;
 const REPORT_ATTEMPTS: u32 = 3;
 const REPORT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -73,6 +76,7 @@ pub(crate) struct Reporter {
     pub(crate) runtime: Handle,
     pub(crate) in_flight: Arc<InFlight>,
     pub(crate) report_bound: Duration,
+    pub(crate) abandoned: Mutex<VecDeque<String>>,
 }
 
 pub(crate) struct Outcome {
@@ -83,17 +87,52 @@ pub(crate) struct Outcome {
 }
 
 impl Reporter {
-    /// Forgets a held ticket and reports its outcome; a ticket not held reports nothing.
+    /// Forgets a held ticket and reports its outcome; the outcome of one reported abandoned is
+    /// journalled.
     pub(crate) fn closed(&self, ticket: &str, outcome: Outcome) {
         let Some(released) = self.tickets.release(ticket) else {
+            if !forget(&mut self.kept(), ticket) {
+                return;
+            }
+            (self.journal)(format!(
+                "maknae-proxy: ticket {ticket} ended after its outcome was reported: reason {}, {} bytes up, {} bytes down, {} ms",
+                outcome.reason,
+                outcome.bytes_up,
+                outcome.bytes_down,
+                duration_ms(outcome.duration)
+            ));
             return;
         };
-        let reason = if released.expired && outcome.reason == close_reason(CloseReason::Revoked) {
-            EXPIRED.to_owned()
-        } else {
-            outcome.reason
+        let revoked = close_reason(CloseReason::Revoked);
+        let reason = match outcome.reason.strip_prefix(revoked.as_str()) {
+            Some(rest) if released.expired => format!("{EXPIRED}{rest}"),
+            Some(_) | None => outcome.reason,
         };
         self.report(ticket, Outcome { reason, ..outcome });
+    }
+
+    /// Forgets a held ticket the engine never reported, and reports it abandoned.
+    pub(crate) fn abandoned(&self, ticket: &str) {
+        if self.tickets.release(ticket).is_none() {
+            return;
+        }
+        remember(&mut self.kept(), ticket);
+        self.report(
+            ticket,
+            Outcome {
+                reason: UNREPORTED.into(),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration: Duration::ZERO,
+            },
+        );
+    }
+
+    // Entries are pushed and removed whole, so a holder that panicked leaves the list valid.
+    fn kept(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        self.abandoned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Reports `ticket`'s outcome, held or not.
@@ -135,6 +174,24 @@ impl Reporter {
                 });
             }
         });
+    }
+}
+
+fn remember(kept: &mut VecDeque<String>, ticket: &str) {
+    if kept.len() == ABANDONED_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back(ticket.to_owned());
+}
+
+/// Whether `ticket` was remembered; it is forgotten.
+fn forget(kept: &mut VecDeque<String>, ticket: &str) -> bool {
+    match kept.iter().position(|t| t == ticket) {
+        Some(at) => {
+            kept.remove(at);
+            true
+        }
+        None => false,
     }
 }
 
@@ -187,6 +244,17 @@ pub(crate) fn stage_name(stage: Stage) -> &'static str {
     }
 }
 
+/// The outcome of an admission the engine refused after `maknaed` admitted it. A revoked one
+/// names its stage; at `chain` its CONNECT head may already have gone to the upstream proxy.
+fn refused_after_admit(stage: Stage, reason: &str) -> String {
+    let revoked = close_reason(CloseReason::Revoked);
+    match (reason == revoked, stage) {
+        (true, Stage::Chain) => format!("{revoked} at chain; the CONNECT head may have been sent"),
+        (true, stage) => format!("{revoked} at {}", stage_name(stage)),
+        (false, stage) => format!("refused: {}", stage_name(stage)),
+    }
+}
+
 pub(crate) fn close_reason(reason: CloseReason) -> String {
     match reason {
         CloseReason::Done => "done".into(),
@@ -234,10 +302,10 @@ impl Audit for ProxyAudit {
                     duration,
                 },
             ),
-            (EventKind::Refused { stage, .. }, Some(ticket)) => r.closed(
+            (EventKind::Refused { stage, reason, .. }, Some(ticket)) => r.closed(
                 ticket.as_str(),
                 Outcome {
-                    reason: format!("refused: {}", stage_name(stage)),
+                    reason: refused_after_admit(stage, &reason),
                     bytes_up: 0,
                     bytes_down: 0,
                     duration: Duration::ZERO,
@@ -305,7 +373,7 @@ mod tests {
     }
 
     fn rig_on(fake: FakeKernel, kernel: fn(PathBuf) -> Kernel) -> Rig {
-        let tickets = Arc::new(Tickets::default());
+        let tickets = Arc::new(Tickets::new(Duration::from_secs(60)));
         let (journal, lines) = capture_journal();
         let reporter = Arc::new(Reporter {
             kernel: Arc::new(kernel(fake.path())),
@@ -314,6 +382,7 @@ mod tests {
             runtime: Handle::current(),
             in_flight: Arc::default(),
             report_bound: Duration::from_secs(5),
+            abandoned: Default::default(),
         });
         Rig {
             fake,
@@ -711,5 +780,99 @@ mod tests {
             }]
         );
         assert!(r.lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outcome_after_its_ticket_was_abandoned_is_journalled_with_its_counts() {
+        let r = rig(ProxyReply::Recorded);
+        hold(&r, "t1");
+        r.audit.reporter.abandoned("t1");
+        r.audit.reporter.abandoned("t1");
+        settle().await;
+        assert_eq!(
+            r.fake.taken(),
+            vec![ProxyFrame::Closed {
+                ticket: "t1".into(),
+                reason: "abandoned".into(),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration_ms: 0,
+            }],
+            "reported abandoned once"
+        );
+        let closed = EventKind::Closed {
+            bytes_up: 5,
+            bytes_down: 6,
+            duration: Duration::from_millis(7),
+            reason: CloseReason::Revoked,
+        };
+        r.audit.record(event(Some("t1"), closed));
+        settle().await;
+        assert_eq!(r.fake.taken(), vec![], "nothing is sent for it again");
+        assert_eq!(
+            *r.lines.lock().unwrap(),
+            ["maknae-proxy: ticket t1 ended after its outcome was reported: reason revoked, 5 bytes up, 6 bytes down, 7 ms"]
+        );
+    }
+
+    #[test]
+    fn the_abandoned_tickets_remembered_are_the_latest_and_each_is_forgotten_once() {
+        let mut kept = VecDeque::new();
+        for n in 0..=ABANDONED_KEPT {
+            remember(&mut kept, &format!("t{n}"));
+        }
+        assert_eq!(kept.len(), ABANDONED_KEPT);
+        assert!(!forget(&mut kept, "t0"), "the oldest is dropped");
+        assert!(forget(&mut kept, "t1"));
+        assert!(!forget(&mut kept, "t1"));
+        assert!(forget(&mut kept, &format!("t{ABANDONED_KEPT}")));
+        assert_eq!(kept.len(), ABANDONED_KEPT - 2);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_admission_is_reported_revoked_at_its_stage_without_claiming_nothing_left() {
+        for (stage, expires_in, reason) in [
+            (Stage::Connect, 60_000, "revoked at connect"),
+            (Stage::Screen, 60_000, "revoked at screen"),
+            (
+                Stage::Chain,
+                60_000,
+                "revoked at chain; the CONNECT head may have been sent",
+            ),
+            (Stage::Connect, 10, "expired at connect"),
+        ] {
+            let r = rig(ProxyReply::Recorded);
+            let digest = 9;
+            let _held = r
+                .tickets
+                .admit(
+                    "t".into(),
+                    ScreenRule::Named,
+                    digest,
+                    Duration::from_millis(expires_in),
+                    String::new(),
+                    crate::test_fakes::a_person(),
+                )
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let refused = EventKind::Refused {
+                stage,
+                status: Some(http::StatusCode::FORBIDDEN),
+                reason: "revoked".into(),
+            };
+            r.audit.record(event(Some("t"), refused));
+            settle().await;
+            assert_eq!(
+                r.fake.taken(),
+                vec![ProxyFrame::Closed {
+                    ticket: "t".into(),
+                    reason: reason.into(),
+                    bytes_up: 0,
+                    bytes_down: 0,
+                    duration_ms: 0,
+                }],
+                "{stage:?}"
+            );
+        }
     }
 }

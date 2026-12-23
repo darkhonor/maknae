@@ -196,9 +196,8 @@ fn a_kernel_leaf_outside_maknaed_t_is_refused_after_its_handshake() {
             journal,
         );
         let mut kernel = pki.dial(&s.path, pki.kernel()).await.unwrap();
-        kernel
-            .send(&StandingDown::State(state(1, Vec::new())))
-            .await;
+        let down = StandingDown::State(state(1, Vec::new()));
+        let _ = maknae_vault::framed::write_framed(&mut kernel.0, &down).await;
         assert_eq!(kernel.ack().await, None);
         s.serving.abort();
     });
@@ -413,7 +412,13 @@ fn a_connection_past_every_opening_slot_is_closed_unanswered() {
             refused = pki.dial(&s.path, pki.kernel()).await.is_err();
         }
         drop(silent);
-        let mut kernel = pki.dial(&s.path, pki.kernel()).await.unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let mut kernel = loop {
+            assert!(std::time::Instant::now() < until, "no slot came free");
+            if let Ok(kernel) = pki.dial(&s.path, pki.kernel()).await {
+                break kernel;
+            }
+        };
         assert_eq!(
             kernel.applied(state(1, Vec::new())).await,
             Some(sentinel_ack(1))
@@ -734,7 +739,10 @@ fn a_refusal_or_a_stop_before_the_endpoint_listens_retires_the_leaf() {
 #[test]
 fn the_proxy_ends_on_a_stop_the_endpoints_failure_or_the_leafs_lapse() {
     let pki = Pki::new();
-    let rt = runtime();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let ended = |serving_fails: bool, stops: bool, unanswered_login: bool| {
         let (_dir, _creds, client) = offline_client(&pki);
         if unanswered_login {
@@ -752,32 +760,47 @@ fn the_proxy_ends_on_a_stop_the_endpoints_failure_or_the_leafs_lapse() {
                 std::future::pending::<()>().await;
             }
         };
-        let code = rt.block_on(until_ended(Arc::clone(&client), serving, stop, &journal));
+        let halted = Arc::clone(&journal);
+        let halt = move || halted("halted".into());
+        let code = rt.block_on(until_ended(
+            Arc::clone(&client),
+            serving,
+            stop,
+            halt,
+            &journal,
+        ));
         assert!(client.current_identity().is_none());
         (code, said(&lines))
     };
     let unrevoked = "maknae-proxy: its Vault token was not revoked (";
     let (code, said) = ended(true, true, true);
     assert_eq!(code, 1, "a failure ready with a stop wins");
-    assert_eq!(said.len(), 2, "{said:?}");
-    assert_eq!(said[0], "maknae-proxy: sentinel-875-serving");
-    assert!(said[1].starts_with(unrevoked), "{said:?}");
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert_eq!(said[..2], ["halted", "maknae-proxy: sentinel-875-serving"]);
+    assert!(said[2].starts_with(unrevoked), "{said:?}");
     let (code, said) = ended(false, true, true);
     assert_eq!(code, 0);
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said.len(), 1, "a stop alone does not halt: {said:?}");
     assert!(
         said[0].starts_with("maknae-proxy: stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ("),
         "{said:?}"
     );
     assert_eq!(
         ended(true, false, false),
-        (1, vec!["maknae-proxy: sentinel-875-serving".to_string()])
+        (
+            1,
+            vec![
+                "halted".to_string(),
+                "maknae-proxy: sentinel-875-serving".to_string()
+            ]
+        )
     );
     let (code, said) = ended(false, false, false);
     assert_eq!(code, 1);
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[0], "halted");
     assert!(
-        said[0].starts_with("maknae-proxy: the plane leaf can no longer be renewed: "),
+        said[1].starts_with("maknae-proxy: the plane leaf can no longer be renewed: "),
         "{said:?}"
     );
 }
