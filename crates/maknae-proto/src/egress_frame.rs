@@ -1844,14 +1844,27 @@ mod tests {
         }
     }
 
+    /// The scope the kernel stamps for `side`: a person's side names no agent.
+    fn side_scope(side: &ReachSide) -> WorkScope {
+        match side {
+            ReachSide::Tasker { .. } => WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
+            ReachSide::Agent { agent, .. } => scope(agent, None),
+        }
+    }
+
     fn reach(side: ReachSide, asks: Vec<RepoAsk>) -> Result<ReachRequest, crate::ProtoCodecError> {
+        let scope = side_scope(&side);
         ReachRequest::new(
             "forge.example".into(),
             "p".into(),
             20_000,
             side,
             asks,
-            scope("hobi", None),
+            scope,
         )
     }
 
@@ -2012,7 +2025,7 @@ mod tests {
                 1,
                 tasker_side(),
                 asks(1),
-                scope("hobi", None),
+                side_scope(&tasker_side()),
             ),
         );
         refused(
@@ -2023,7 +2036,7 @@ mod tests {
                 1,
                 tasker_side(),
                 asks(1),
-                scope("hobi", None),
+                side_scope(&tasker_side()),
             ),
         );
         refused(
@@ -2034,7 +2047,7 @@ mod tests {
                 0,
                 tasker_side(),
                 asks(1),
-                scope("hobi", None),
+                side_scope(&tasker_side()),
             ),
         );
 
@@ -2127,7 +2140,7 @@ mod tests {
         let shown = format!("{f:?}");
         assert_eq!(
             shown,
-            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<127 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }], scope: WorkScope { uid: 1000, agent: Some("hobi"), task: None } })"#
+            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<127 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }], scope: WorkScope { uid: 1000, agent: None, task: None } })"#
         );
         for secret in [VAULT_PATH, KEY_FIELD, NONCE, "a7", "167"] {
             assert!(!shown.contains(secret), "{secret} leaked: {shown}");
@@ -2319,10 +2332,10 @@ mod tests {
             12_345,
             agent_side(2),
             wanted.clone(),
-            scope("coder", None),
+            side_scope(&agent_side(2)),
         )
         .unwrap();
-        assert_eq!(r.scope(), &scope("coder", None));
+        assert_eq!(r.scope(), &scope("hobi", None));
         assert_eq!(
             (r.server(), r.provider(), r.deadline_ms(), r.asks()),
             ("forge.example", "prov", 12_345, &wanted[..])
