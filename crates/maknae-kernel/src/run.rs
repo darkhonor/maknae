@@ -7891,6 +7891,7 @@ pub fn run(config_dir: &Path) -> ExitCode {
         policy_load: maknae_authz_basic::PolicySource::load,
         conversations_open: production_conversations,
         tasks_open: production_tasks,
+        control_open: production_control,
         board_open: production_board,
         banner_load: maknae_config::load_banner,
         launch: LaunchSeam {
@@ -11203,6 +11204,7 @@ struct BootSeams {
     policy_load: PolicyLoader,
     conversations_open: ConversationsOpener,
     tasks_open: TasksOpener,
+    control_open: ControlOpener,
     board_open: BoardOpener,
     banner_load: BannerLoader,
     launch: LaunchSeam,
@@ -11248,22 +11250,75 @@ fn production_conversations(
     )?))
 }
 
-type TasksOpener = fn(
-    &Path,
-    u32,
-    WrappingKey,
-) -> Result<Arc<crate::task::TaskStore>, crate::task_store::StoreError>;
+type TasksOpener =
+    fn(&Path, u32, WrappingKey) -> Result<crate::task::TaskStore, crate::task_store::StoreError>;
 
 fn production_tasks(
     dir: &Path,
     owner: u32,
     key: WrappingKey,
-) -> Result<Arc<crate::task::TaskStore>, crate::task_store::StoreError> {
+) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
     let blobs =
         crate::conversation::dir_store::DirBlobs::open(dir, owner, key, crate::task_store::TASKS)
             .map_err(|e| crate::task_store::StoreError::Io(e.to_string()))?;
     crate::task::TaskStore::open(Box::new(blobs), Arc::new(crate::task_store::SystemClock))
+}
+
+type ControlOpener = fn(
+    &Path,
+    u32,
+    WrappingKey,
+    u64,
+) -> Result<crate::desired::Desired, crate::task_store::StoreError>;
+
+fn production_control(
+    dir: &Path,
+    owner: u32,
+    key: WrappingKey,
+    epoch: u64,
+) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
+    let blobs: Box<dyn crate::task_store::TaskBlobs> =
+        match crate::conversation::dir_store::DirBlobs::open(
+            dir,
+            owner,
+            key,
+            crate::desired::CONTROL,
+        ) {
+            Ok(blobs) => Box::new(blobs),
+            Err(crate::conversation::store::StoreError::NotFound) => {
+                Box::new(crate::desired::Absent(dir.display().to_string()))
+            }
+            Err(e) => return Err(crate::task_store::StoreError::Io(e.to_string())),
+        };
+    crate::desired::Desired::open(blobs, epoch)
+}
+
+/// Opens the control store with the graph key under a newly drawn epoch; a record it
+/// cannot read refuses start.
+fn open_control(
+    config_dir: &Path,
+    state_dir: &Path,
+    seams: &BootSeams,
+    owner: u32,
+) -> Result<Arc<crate::desired::Desired>, RunError> {
+    let dir = state_dir.join(maknae_config::state::CONTROL_DIR);
+    let refused = |e: String| {
+        RunError::Other(format!(
+            "control store {} cannot be opened: {e}",
+            dir.display()
+        ))
+    };
+    let epoch = crate::desired::Desired::draw_epoch().map_err(|e| refused(e.to_string()))?;
+    let key = (seams.graph_key)(config_dir).map_err(|e| refused(e.to_string()))?;
+    (seams.control_open)(&dir, owner, WrappingKey::new(key.into_zeroizing()), epoch)
         .map(Arc::new)
+        .map_err(|e| refused(e.to_string()))
+}
+
+/// Boot, before any listener serves and before the boot sweep: each stored cut whose
+/// record is still `Working` at that run marks the record with the cut's cause.
+fn reconcile_cuts_at_boot(tasks: &crate::task::TaskStore, desired: &crate::desired::Desired) {
+    tasks.mark_stored_cuts(&desired.stored_cuts());
 }
 
 /// Opens the task store with the graph key, records each pending or unreadable record in
@@ -11275,6 +11330,7 @@ async fn open_tasks(
     owner: u32,
     sink: &maknae_audit_append::AuditSink,
     ctx: &BootCtx<'_>,
+    desired: &Arc<crate::desired::Desired>,
 ) -> Result<Arc<crate::task::TaskStore>, RunError> {
     let dir = state_dir.join(maknae_config::state::TASKS_DIR);
     let refused = |e: String| {
@@ -11285,14 +11341,15 @@ async fn open_tasks(
     };
     let key = (seams.graph_key)(config_dir).map_err(|e| refused(e.to_string()))?;
     let store = (seams.tasks_open)(&dir, owner, WrappingKey::new(key.into_zeroizing()))
-        .map_err(|e| refused(e.to_string()))?;
+        .map_err(|e| refused(e.to_string()))?
+        .with_cut_log(Arc::clone(desired) as Arc<dyn crate::task::CutLog>);
     for finding in store.take_boot_findings() {
         sink.emit_within(&task_finding_record(ctx, &finding), AUDIT_APPEND_TIMEOUT)
             .await
             .map_err(|e| refused(format!("the trail refused a task record: {e}")))?;
         store.settle(&finding).map_err(|e| refused(e.to_string()))?;
     }
-    Ok(store)
+    Ok(Arc::new(store))
 }
 
 type BoardOpener = fn(
@@ -12705,6 +12762,7 @@ async fn boot_after_sink(
         lost,
     } = merged;
     let conversations = open_conversations(config_dir, state_dir, seams, euid)?;
+    let desired = open_control(config_dir, state_dir, seams, euid)?;
     let tasks = open_tasks(
         config_dir,
         state_dir,
@@ -12712,6 +12770,7 @@ async fn boot_after_sink(
         euid,
         sink.as_ref(),
         &graph_ctx,
+        &desired,
     )
     .await?;
     let board = open_board(
@@ -12820,6 +12879,7 @@ async fn boot_after_sink(
         .await;
     }
     let authorizer = Arc::new(authorizer);
+    reconcile_cuts_at_boot(&tasks, &desired);
     reconcile_tasks_at_boot(
         &tasks,
         &board,
@@ -12829,6 +12889,12 @@ async fn boot_after_sink(
         BLOCKING_OPERATION_TIMEOUT,
     )
     .await?;
+    let _refresher = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&desired).run(
+        Arc::clone(&tasks),
+        Arc::new(crate::enrollment::SnapshotEnrollment(Arc::clone(
+            &authorizer,
+        ))),
+    ));
     let identity = booted.status.identity.clone();
     let graph_revision = Arc::clone(&booted.status.revision);
     let baseline_status = booted.status.baseline.clone();
@@ -19604,6 +19670,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             scan: production_scan,
             policy_load: maknae_authz_basic::PolicySource::load,
             conversations_open: memory_conversations,
+            control_open: memory_control,
             tasks_open: memory_tasks,
             board_open: memory_board,
             banner_load: owned_banner,
@@ -19650,8 +19717,17 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         _: &Path,
         _: u32,
         _: WrappingKey,
-    ) -> Result<Arc<crate::task::TaskStore>, crate::task_store::StoreError> {
-        Ok(Arc::new(crate::task::TaskStore::new()))
+    ) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
+        Ok(crate::task::TaskStore::new())
+    }
+
+    fn memory_control(
+        _: &Path,
+        _: u32,
+        _: WrappingKey,
+        epoch: u64,
+    ) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
+        crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), epoch)
     }
 
     fn memory_board(
@@ -19815,7 +19891,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         _: &Path,
         _: u32,
         _: WrappingKey,
-    ) -> Result<Arc<crate::task::TaskStore>, crate::task_store::StoreError> {
+    ) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
         Err(crate::task_store::StoreError::Io(
             "sentinel-628-store-refused".into(),
         ))
@@ -19838,6 +19914,162 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 && m.contains("sentinel-628-store-refused")),
             "{r:?}"
         );
+    }
+
+    fn refusing_control(
+        _: &Path,
+        _: u32,
+        _: WrappingKey,
+        _: u64,
+    ) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
+        Err(crate::task_store::StoreError::Io(
+            "sentinel-875-control-refused".into(),
+        ))
+    }
+
+    #[test]
+    fn a_control_store_that_does_not_open_refuses_boot_naming_its_path() {
+        let _g = env_lock();
+        let d = fixture("control-refused");
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                control_open: refusing_control,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        let path = state_dir(&d.0).join(maknae_config::state::CONTROL_DIR);
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.contains(&path.display().to_string())
+                && m.contains("sentinel-875-control-refused")),
+            "{r:?}"
+        );
+    }
+
+    fn control_key(byte: u8) -> WrappingKey {
+        WrappingKey::new(maknae_io::Zeroizing::new(
+            [byte; maknae_state::envelope::KEY_LEN],
+        ))
+    }
+
+    fn boot_cut(task: maknae_proto::TaskId) -> crate::task::NewCut {
+        crate::task::NewCut {
+            run: maknae_proto::desired::TaskRun { task, run: 1 },
+            agent: maknae_config::AgentId::parse("hobi").unwrap(),
+            cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
+        }
+    }
+
+    #[test]
+    fn an_absent_control_store_starts_empty() {
+        use crate::task::CutLog;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(maknae_config::state::CONTROL_DIR);
+        let euid = nix::unistd::geteuid().as_raw();
+        let cut = boot_cut(maknae_proto::TaskId([3; 16]));
+        let absent = production_control(&dir, euid, control_key(7), 1).unwrap();
+        assert!(absent.stored_cuts().is_empty());
+        let refused = absent.store(std::slice::from_ref(&cut)).unwrap_err();
+        assert!(refused.to_string().contains("does not exist"), "{refused}");
+        assert!(absent.save().is_err());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let made = production_control(&dir, euid, control_key(7), 2).unwrap();
+        made.store(std::slice::from_ref(&cut)).unwrap();
+        drop(made);
+        let again = production_control(&dir, euid, control_key(7), 3).unwrap();
+        assert_eq!(again.stored_cuts(), [(cut.run, cut.cause)]);
+        drop(again);
+        assert!(
+            production_control(&dir, euid, control_key(8), 4).is_err(),
+            "a record that cannot be read refuses the open"
+        );
+    }
+
+    static CUT_AT_BOOT: std::sync::OnceLock<(
+        crate::task_store::MemTaskBlobs,
+        crate::task_store::MemTaskBlobs,
+        String,
+    )> = std::sync::OnceLock::new();
+
+    /// A record still `Working` at the run of a stored `Stopped` cut: the kernel stopped
+    /// between the cut's write and the close's.
+    fn cut_at_boot() -> &'static (
+        crate::task_store::MemTaskBlobs,
+        crate::task_store::MemTaskBlobs,
+        String,
+    ) {
+        use crate::task::CutLog;
+        CUT_AT_BOOT.get_or_init(|| {
+            let b = crate::task_store::MemTaskBlobs::default();
+            let store = crate::task::TaskStore::open(
+                Box::new(b.clone()),
+                Arc::new(crate::task_store::SystemClock),
+            )
+            .unwrap();
+            let signed = maknae_proto::SignedTask {
+                task: <maknae_proto::TaskObject as crate::task::TaskObjectForTest>::for_test(
+                    "hobi", 1000,
+                ),
+                signature: maknae_proto::TaskSignature {
+                    alg: "test".into(),
+                    leaf: maknae_proto::Bytes(maknae_io::Zeroizing::new(vec![1])),
+                    chain: Vec::new(),
+                    sig: maknae_proto::Bytes(maknae_io::Zeroizing::new(vec![2])),
+                },
+            };
+            let id = store.insert_for_test(signed, 2001).task.task_id;
+            store.start_for_test(&id);
+            let control = crate::task_store::MemTaskBlobs::default();
+            crate::desired::Desired::open(Box::new(control.clone()), 1)
+                .unwrap()
+                .store(&[boot_cut(id)])
+                .unwrap();
+            (b, control, id.to_string())
+        })
+    }
+
+    fn tasks_cut_at_boot(
+        _: &Path,
+        _: u32,
+        _: WrappingKey,
+    ) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
+        crate::task::TaskStore::open(
+            Box::new(cut_at_boot().0.clone()),
+            Arc::new(crate::task_store::SystemClock),
+        )
+    }
+
+    fn control_cut_at_boot(
+        _: &Path,
+        _: u32,
+        _: WrappingKey,
+        epoch: u64,
+    ) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
+        crate::desired::Desired::open(Box::new(cut_at_boot().1.clone()), epoch)
+    }
+
+    #[test]
+    fn boot_marks_a_record_working_at_a_stored_cut_with_its_cause_before_the_sweep() {
+        let _g = env_lock();
+        let d = fixture("cut-at-boot");
+        let (blobs, _, id) = cut_at_boot();
+        let _ = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                tasks_open: tasks_cut_at_boot,
+                control_open: control_cut_at_boot,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        let reopened = crate::task::TaskStore::open(
+            Box::new(blobs.clone()),
+            Arc::new(crate::task_store::SystemClock),
+        )
+        .unwrap();
+        let stored = reopened.record(&id.parse().unwrap()).unwrap();
+        assert_eq!(stored.close, Some(maknae_proto::TaskClose::Stopped));
     }
 
     static FOUND_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
@@ -19876,12 +20108,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         _: &Path,
         _: u32,
         _: WrappingKey,
-    ) -> Result<Arc<crate::task::TaskStore>, crate::task_store::StoreError> {
+    ) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
         crate::task::TaskStore::open(
             Box::new(found_at_boot().0.clone()),
             Arc::new(crate::task_store::SystemClock),
         )
-        .map(Arc::new)
     }
 
     static HELD_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
@@ -19916,12 +20147,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         _: &Path,
         _: u32,
         _: WrappingKey,
-    ) -> Result<Arc<crate::task::TaskStore>, crate::task_store::StoreError> {
+    ) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
         crate::task::TaskStore::open(
             Box::new(held_at_boot().0.clone()),
             Arc::new(crate::task_store::SystemClock),
         )
-        .map(Arc::new)
     }
 
     #[test]
@@ -29268,6 +29498,10 @@ mod reload_tests {
             self.installed.contained(uid)
         }
 
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            self.installed.contained_uids()
+        }
+
         fn contained_among(
             &self,
             uids: &std::collections::BTreeSet<u32>,
@@ -32686,6 +32920,9 @@ mod agent_listener_tests {
         fn contained(&self, _uid: u32) -> bool {
             false
         }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
+        }
         fn unresolved(&self, _uid: u32) -> bool {
             false
         }
@@ -32855,6 +33092,9 @@ mod agent_listener_tests {
         }
         fn contained(&self, _uid: u32) -> bool {
             false
+        }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
         }
         fn unresolved(&self, _uid: u32) -> bool {
             false
@@ -33716,6 +33956,9 @@ mod agent_listener_tests {
         }
         fn contained(&self, _uid: u32) -> bool {
             false
+        }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
         }
         fn unresolved(&self, _uid: u32) -> bool {
             false
@@ -34773,6 +35016,9 @@ mod task_sweep_tests {
         }
         fn contained(&self, _uid: u32) -> bool {
             false
+        }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
         }
         fn unresolved(&self, _uid: u32) -> bool {
             self.unresolves && self.swapped()

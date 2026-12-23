@@ -5752,6 +5752,9 @@ impl maknae_kernel::EnrollmentView for LoadChangesAfter {
     fn contained(&self, uid: u32) -> bool {
         self.inner.contained(uid)
     }
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.inner.contained_uids()
+    }
     fn unresolved(&self, uid: u32) -> bool {
         self.inner.unresolved(uid)
     }
@@ -7725,6 +7728,9 @@ mod board {
         fn contained(&self, uid: u32) -> bool {
             self.inner.contained(uid)
         }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            self.inner.contained_uids()
+        }
         fn contained_among(
             &self,
             uids: &std::collections::BTreeSet<u32>,
@@ -8169,6 +8175,9 @@ mod board {
             }
             fn contained(&self, uid: u32) -> bool {
                 self.inner.contained(uid)
+            }
+            fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+                self.inner.contained_uids()
             }
             fn unresolved(&self, uid: u32) -> bool {
                 self.inner.unresolved(uid)

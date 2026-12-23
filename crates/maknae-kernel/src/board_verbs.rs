@@ -1339,6 +1339,9 @@ mod tests {
         fn contained(&self, _: u32) -> bool {
             false
         }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
+        }
         fn unresolved(&self, _: u32) -> bool {
             false
         }

@@ -113,6 +113,11 @@ files = [
   "crates/maknae-kernel/src/notice.rs",
   # #628: the task store at rest; a wrong arm resets a counter or loads an unaudited task.
   "crates/maknae-kernel/src/task_store.rs",
+  # #875: what each component must hold stopped, its generation and the cuts it owes; a
+  # wrong arm retires a cut nobody applied, wraps a generation or drops a stored cut.
+  "crates/maknae-kernel/src/desired.rs",
+  "crates/maknae-kernel/src/desired/project.rs",
+  "crates/maknae-kernel/src/desired/store.rs",
   # #695: the board store's write-through and cursor rules; a wrong arm loses a post or
   # moves a reader's cursor past a post it was never sent.
   "crates/maknae-kernel/src/board.rs",
@@ -1211,6 +1216,18 @@ why = "#874: the order server's unit tests, a #[cfg(test)] module in its own fil
 [[t3]]
 path = "crates/maknae-kernel/src/launch_order/tests.rs"
 why = "#874: the ordered launch's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/tests.rs"
+why = "#875: the desired state's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/task/tests/cuts.rs"
+why = "#875: the task store's cut tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/task/tests/projections.rs"
+why = "#875: the projection tests over a real task store, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
 path = "crates/maknae-vault/src/standing/tests.rs"

@@ -1,0 +1,692 @@
+//! Desired state (#875): what each component must hold stopped, under its own generation,
+//! published to a watch per component; the cuts and generations are kept in the control store.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use maknae_config::AgentId;
+use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
+use maknae_proto::TaskId;
+use maknae_vault::Audience;
+use tokio::sync::watch;
+
+use crate::enrollment::EnrollmentView;
+use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
+use crate::task_store::{StoreError, TaskBlobs};
+
+mod project;
+mod store;
+#[cfg(test)]
+mod tests;
+
+pub use project::{project, Projection};
+pub use store::{Absent, CONTROL, CONTROL_RECORD_MAX};
+
+/// Cuts one component may owe for one agent before they fold into one `Agent` entry.
+pub const OWED_FOLD_AT: usize = 256;
+/// How far a component's reported generation may be ahead of the kernel's.
+pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
+/// Readings of the facts tried while a reload keeps replacing the view.
+const READINGS: usize = 4;
+const EPOCH_DRAWS: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Component {
+    Agent(AgentId),
+    Helper(AgentId),
+    Runner(Audience),
+    PersonHelper(u32),
+    Egress,
+    Proxy,
+}
+
+impl Component {
+    pub fn name(&self) -> String {
+        match self {
+            Component::Agent(a) => format!("agent-{}", a.as_str()),
+            Component::Helper(a) => format!("helper-{}", a.as_str()),
+            Component::Runner(audience) => format!("runner-{}", audience.as_str()),
+            Component::PersonHelper(uid) => format!("person-{uid}"),
+            Component::Egress => "egress".into(),
+            Component::Proxy => "proxy".into(),
+        }
+    }
+
+    fn rank(&self) -> (u8, &str, u32) {
+        match self {
+            Component::Agent(a) => (0, a.as_str(), 0),
+            Component::Helper(a) => (1, a.as_str(), 0),
+            Component::Runner(Audience::People) => (2, "", 0),
+            Component::Runner(Audience::Agents) => (2, "", 1),
+            Component::PersonHelper(uid) => (3, "", *uid),
+            Component::Egress => (4, "", 0),
+            Component::Proxy => (5, "", 0),
+        }
+    }
+}
+
+impl Ord for Component {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for Component {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A run the kernel cut, kept until every component in `owed` has applied it and its
+/// record has left `Working`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub ordinal: u64,
+    pub run: TaskRun,
+    pub agent: AgentId,
+    pub cause: CutCause,
+    pub owed: BTreeSet<Component>,
+}
+
+/// A component owed too many cuts for one agent: it is sent that agent whole instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Backlog(pub BTreeSet<(Component, AgentId)>);
+
+/// What a component's answer did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acked {
+    /// Its applied content covered this many cuts and backlog entries, now retired for it.
+    Retired(usize),
+    Resend,
+    /// Its report was ahead; the kernel's generation for it is now `to`.
+    Passed {
+        to: u64,
+    },
+    Kept,
+    Refused,
+}
+
+/// One component's new generation, and what it gained and lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub component: Component,
+    pub generation: u64,
+    pub added: Vec<Resource>,
+    pub removed: Vec<Resource>,
+}
+
+struct Published {
+    generation: u64,
+    content: Projection,
+    spent: bool,
+    member: watch::Sender<Arc<State<Resource>>>,
+    agent: Arc<State<AgentResource>>,
+}
+
+impl Published {
+    fn new(epoch: u64, c: &Component, stored: Option<&store::Stored>) -> Published {
+        let (generation, content) = match stored {
+            Some(s) => (s.generation, s.content.clone()),
+            None => (0, Projection::empty(c)),
+        };
+        let mut p = Published {
+            generation,
+            content,
+            spent: false,
+            member: watch::channel(Arc::new(State {
+                epoch,
+                generation,
+                stopped: Vec::new(),
+            }))
+            .0,
+            agent: Arc::new(State {
+                epoch,
+                generation,
+                stopped: Vec::new(),
+            }),
+        };
+        p.send(epoch, c);
+        p
+    }
+
+    fn send(&mut self, epoch: u64, c: &Component) {
+        let generation = self.generation;
+        self.member.send_replace(Arc::new(State {
+            epoch,
+            generation,
+            stopped: self.content.resources(c),
+        }));
+        self.agent = Arc::new(State {
+            epoch,
+            generation,
+            stopped: match &self.content {
+                Projection::Agent(set) => set.iter().copied().collect(),
+                Projection::Member(_) => Vec::new(),
+            },
+        });
+    }
+
+    /// Publishes `next` under the next generation; at `u64::MAX` nothing is published and
+    /// the component is spent.
+    fn offer(&mut self, epoch: u64, c: &Component, next: Projection) -> Option<Change> {
+        if next == self.content {
+            self.spent = false;
+            return None;
+        }
+        let Some(generation) = self.generation.checked_add(1) else {
+            self.spent = true;
+            return None;
+        };
+        let (before, after) = (self.content.resources(c), next.resources(c));
+        let added = after
+            .iter()
+            .filter(|r| !before.contains(r))
+            .cloned()
+            .collect();
+        let removed = before
+            .iter()
+            .filter(|r| !after.contains(r))
+            .cloned()
+            .collect();
+        (self.generation, self.content, self.spent) = (generation, next, false);
+        self.send(epoch, c);
+        Some(Change {
+            component: c.clone(),
+            generation,
+            added,
+            removed,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    held: BTreeSet<Component>,
+    cuts: BTreeMap<TaskId, Cut>,
+    backlog: Backlog,
+    ordinal: u64,
+    facts: StopFacts,
+    published: BTreeMap<Component, Published>,
+    stored: BTreeMap<Component, store::Stored>,
+    cuts_version: u64,
+    cuts_saved: u64,
+    dirty: BTreeSet<Component>,
+}
+
+impl Inner {
+    fn changed_cuts(&mut self) {
+        self.cuts_version += 1;
+    }
+
+    fn owed_by(&self, agent: &AgentId) -> BTreeSet<Component> {
+        self.held
+            .iter()
+            .filter(|c| project::routes_agent(c, agent))
+            .filter(|c| !self.backlog.0.contains(&((*c).clone(), agent.clone())))
+            .cloned()
+            .collect()
+    }
+
+    /// One cut per task, the highest run's; `false` when an equal or higher one is kept.
+    fn insert(&mut self, new: &NewCut) -> bool {
+        if self
+            .cuts
+            .get(&new.run.task)
+            .is_some_and(|c| c.run.run >= new.run.run)
+        {
+            return false;
+        }
+        self.ordinal += 1;
+        let cut = Cut {
+            ordinal: self.ordinal,
+            run: new.run,
+            agent: new.agent.clone(),
+            cause: new.cause,
+            owed: self.owed_by(&new.agent),
+        };
+        self.cuts.insert(new.run.task, cut);
+        self.changed_cuts();
+        true
+    }
+
+    /// A component owed more than `OWED_FOLD_AT` cuts for one agent owes none of them and
+    /// is sent that agent whole.
+    fn fold(&mut self) {
+        let mut owed: BTreeMap<(Component, AgentId), usize> = BTreeMap::new();
+        for cut in self.cuts.values() {
+            for c in &cut.owed {
+                *owed.entry((c.clone(), cut.agent.clone())).or_default() += 1;
+            }
+        }
+        let folded: Vec<(Component, AgentId)> = owed
+            .into_iter()
+            .filter(|(_, n)| *n > OWED_FOLD_AT)
+            .map(|(key, _)| key)
+            .collect();
+        for (c, agent) in folded {
+            for cut in self.cuts.values_mut().filter(|cut| cut.agent == agent) {
+                cut.owed.remove(&c);
+            }
+            self.backlog.0.insert((c, agent));
+            self.changed_cuts();
+        }
+    }
+
+    fn published(&mut self, epoch: u64, c: &Component) -> &mut Published {
+        if !self.published.contains_key(c) {
+            let p = Published::new(epoch, c, self.stored.get(c));
+            self.published.insert(c.clone(), p);
+        }
+        self.published
+            .get_mut(c)
+            .expect("the component was published above")
+    }
+
+    fn publish_to(&mut self, epoch: u64, c: &Component, cuts: &[Cut]) -> Option<Change> {
+        let next = project(&self.facts, cuts, &self.backlog, c);
+        let change = self.published(epoch, c).offer(epoch, c, next);
+        if change.is_some() {
+            self.dirty.insert(c.clone());
+        }
+        change
+    }
+
+    fn publish_held(&mut self, epoch: u64) -> Vec<Change> {
+        let cuts: Vec<Cut> = self.cuts.values().cloned().collect();
+        let held: Vec<Component> = self.held.iter().cloned().collect();
+        held.iter()
+            .filter_map(|c| self.publish_to(epoch, c, &cuts))
+            .collect()
+    }
+
+    fn kernel(&self) -> Vec<Resource> {
+        let mut set: BTreeSet<Resource> = self
+            .facts
+            .held
+            .iter()
+            .map(|(task, h)| {
+                Resource::Task(TaskRun {
+                    task: *task,
+                    run: h.run,
+                })
+            })
+            .chain(self.cuts.values().map(|c| Resource::Task(c.run)))
+            .collect();
+        set.extend(
+            self.facts
+                .agents
+                .iter()
+                .map(|a| Resource::Agent(a.as_str().to_owned())),
+        );
+        set.extend(self.facts.people.iter().copied().map(Resource::User));
+        if self.facts.site {
+            set.insert(Resource::Site);
+        }
+        set.into_iter().collect()
+    }
+}
+
+/// The kernel's desired state. `state` is the publish lock: held only to compute, compare
+/// and send, never across I/O.
+pub struct Desired {
+    epoch: u64,
+    state: Mutex<Inner>,
+    blobs: Box<dyn TaskBlobs>,
+    cut_writer: Mutex<()>,
+    component_writer: Mutex<()>,
+    kernel: watch::Sender<Arc<Vec<Resource>>>,
+    wake: tokio::sync::Notify,
+    unsaved: tokio::sync::Notify,
+    #[cfg(any(test, feature = "test-support"))]
+    site: std::sync::atomic::AtomicBool,
+}
+
+impl Desired {
+    /// Loads every stored component and cut; a blob that cannot be read or decoded
+    /// refuses the open.
+    pub fn open(blobs: Box<dyn TaskBlobs>, epoch: u64) -> Result<Self, StoreError> {
+        let loaded = store::load(&*blobs)?;
+        let mut inner = Inner {
+            cuts: loaded.cuts,
+            backlog: loaded.backlog,
+            ordinal: loaded.ordinal,
+            stored: loaded.components,
+            ..Inner::default()
+        };
+        let stored: Vec<Component> = inner.stored.keys().cloned().collect();
+        for c in &stored {
+            inner.published(epoch, c);
+        }
+        let kernel = watch::channel(Arc::new(inner.kernel())).0;
+        Ok(Desired {
+            epoch,
+            state: Mutex::new(inner),
+            blobs,
+            cut_writer: Mutex::new(()),
+            component_writer: Mutex::new(()),
+            kernel,
+            wake: tokio::sync::Notify::new(),
+            unsaved: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            site: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// One per kernel run: never stored, never 0.
+    pub fn draw_epoch() -> Result<u64, StoreError> {
+        for _ in 0..EPOCH_DRAWS {
+            let mut b = [0u8; 8];
+            maknae_crypto::random::fill(&mut b[..])
+                .map_err(|e| StoreError::Io(format!("no epoch could be drawn: {e}")))?;
+            let epoch = u64::from_le_bytes(b);
+            if epoch != 0 {
+                return Ok(epoch);
+            }
+        }
+        Err(StoreError::Io("no epoch could be drawn".into()))
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    // Every change is made whole under the lock and nothing in it panics mid-change, so a
+    // poisoned guard still holds a consistent state.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The components the kernel links. One dropped owes nothing any more and keeps its
+    /// generation; one added owes every stored cut routed to it.
+    pub fn reconcile(&self, held: BTreeSet<Component>) -> Vec<Change> {
+        let changes = {
+            let mut inner = self.lock();
+            let dropped: Vec<Component> = inner.held.difference(&held).cloned().collect();
+            let added: Vec<Component> = held.difference(&inner.held).cloned().collect();
+            for c in &dropped {
+                for cut in inner.cuts.values_mut() {
+                    cut.owed.remove(c);
+                }
+                inner.backlog.0.retain(|(b, _)| b != c);
+            }
+            for c in &added {
+                for cut in inner.cuts.values_mut() {
+                    if project::routes_agent(c, &cut.agent) {
+                        cut.owed.insert(c.clone());
+                    }
+                }
+            }
+            if !dropped.is_empty() || !added.is_empty() {
+                inner.changed_cuts();
+            }
+            inner.held = held;
+            inner.fold();
+            inner.publish_held(self.epoch)
+        };
+        self.unsaved.notify_one();
+        changes
+    }
+
+    /// One pass: the outbox merged, the landed cuts removed, every linked component's
+    /// projection compared and, where it differs, published under its next generation.
+    pub fn publish(&self, facts: &StopFacts, cuts: Vec<NewCut>) -> Vec<Change> {
+        let changes = {
+            let mut inner = self.lock();
+            let facts = self.injected(facts);
+            for cut in &cuts {
+                if facts.working.contains(&cut.run) {
+                    inner.insert(cut);
+                }
+            }
+            inner.fold();
+            let landed: Vec<TaskId> = inner
+                .cuts
+                .iter()
+                .filter(|(_, c)| c.owed.is_empty() && !facts.working.contains(&c.run))
+                .map(|(task, _)| *task)
+                .collect();
+            for task in &landed {
+                inner.cuts.remove(task);
+            }
+            if !landed.is_empty() {
+                inner.changed_cuts();
+            }
+            inner.facts = facts;
+            let changes = inner.publish_held(self.epoch);
+            let kernel = inner.kernel();
+            self.kernel.send_if_modified(|k| {
+                let moved = **k != kernel;
+                if moved {
+                    *k = Arc::new(kernel);
+                }
+                moved
+            });
+            changes
+        };
+        self.unsaved.notify_one();
+        changes
+    }
+
+    /// Takes the outbox and reads the facts; a reload that replaced the view between two
+    /// readings has them read again.
+    pub fn refresh(&self, tasks: &TaskStore, view: &dyn EnrollmentView) -> Vec<Change> {
+        let cuts = tasks.take_cuts();
+        let mut facts = StopFacts::default();
+        for _ in 0..READINGS {
+            let before = view.load();
+            facts = tasks.stop_facts(view);
+            if view.load().same(&before) {
+                break;
+            }
+        }
+        self.publish(&facts, cuts)
+    }
+
+    pub fn stored_cuts(&self) -> Vec<(TaskRun, CutCause)> {
+        self.lock()
+            .cuts
+            .values()
+            .map(|c| (c.run, c.cause))
+            .collect()
+    }
+
+    pub fn member(&self, c: &Component) -> watch::Receiver<Arc<State<Resource>>> {
+        self.lock().published(self.epoch, c).member.subscribe()
+    }
+
+    pub fn agent(&self, a: &AgentId) -> Arc<State<AgentResource>> {
+        let c = Component::Agent(a.clone());
+        Arc::clone(&self.lock().published(self.epoch, &c).agent)
+    }
+
+    /// D3. On `Retired` the component's next projection is already published.
+    pub fn acknowledged(&self, c: &Component, ack: &Ack) -> Acked {
+        let acked = {
+            let mut inner = self.lock();
+            let epoch = self.epoch;
+            let p = inner.published(epoch, c);
+            let generation = p.generation;
+            if generation == u64::MAX {
+                return Acked::Kept;
+            }
+            if ack.received > generation {
+                let next = ack
+                    .received
+                    .checked_add(1)
+                    .filter(|_| ack.received - generation <= RECEIVED_AHEAD_MAX);
+                let Some(to) = next else {
+                    return Acked::Refused;
+                };
+                p.generation = to;
+                p.send(epoch, c);
+                inner.dirty.insert(c.clone());
+                Acked::Passed { to }
+            } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
+                let content = p.content.clone();
+                let mut n = 0;
+                for cut in inner.cuts.values_mut() {
+                    if cut.owed.contains(c) && content.covers(cut) {
+                        cut.owed.remove(c);
+                        n += 1;
+                    }
+                }
+                let before = inner.backlog.0.len();
+                inner
+                    .backlog
+                    .0
+                    .retain(|(b, agent)| b != c || !content.stops_agent(agent));
+                n += before - inner.backlog.0.len();
+                if n == 0 {
+                    return Acked::Kept;
+                }
+                inner.changed_cuts();
+                let cuts: Vec<Cut> = inner.cuts.values().cloned().collect();
+                inner.publish_to(epoch, c, &cuts);
+                Acked::Retired(n)
+            } else if ack.epoch != epoch || ack.received < generation {
+                return Acked::Resend;
+            } else {
+                return Acked::Kept;
+            }
+        };
+        self.unsaved.notify_one();
+        if let Acked::Retired(_) = acked {
+            self.wake.notify_one();
+        }
+        acked
+    }
+
+    /// Its generation is at `u64::MAX` and its content has changed since.
+    pub fn spent(&self, c: &Component) -> bool {
+        self.lock().published.get(c).is_some_and(|p| p.spent)
+    }
+
+    pub fn kernel(&self) -> watch::Receiver<Arc<Vec<Resource>>> {
+        self.kernel.subscribe()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn injected(&self, facts: &StopFacts) -> StopFacts {
+        let site = self.site.load(std::sync::atomic::Ordering::SeqCst);
+        StopFacts {
+            site: facts.site || site,
+            ..facts.clone()
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn injected(&self, facts: &StopFacts) -> StopFacts {
+        facts.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inject_site(&self, on: bool) {
+        self.site.store(on, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn save_cuts(&self) -> Result<(), StoreError> {
+        let _w = self
+            .cut_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (version, plain) = {
+            let inner = self.lock();
+            if inner.cuts_saved >= inner.cuts_version {
+                return Ok(());
+            }
+            let plain = store::encode_cuts(inner.ordinal, &inner.cuts, &inner.backlog)?;
+            (inner.cuts_version, plain)
+        };
+        self.blobs.save(store::CUTS, &plain)?;
+        let mut inner = self.lock();
+        inner.cuts_saved = inner.cuts_saved.max(version);
+        Ok(())
+    }
+
+    /// Writes every component published since its last write, and the cuts; what fails
+    /// stays unsaved for the next call.
+    pub fn save(&self) -> Result<(), StoreError> {
+        let cuts = self.save_cuts();
+        let _w = self
+            .component_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dirty: Vec<(Component, u64, Projection)> = {
+            let mut inner = self.lock();
+            let dirty = std::mem::take(&mut inner.dirty);
+            dirty
+                .into_iter()
+                .filter_map(|c| {
+                    let p = inner.published.get(&c)?;
+                    Some((c, p.generation, p.content.clone()))
+                })
+                .collect()
+        };
+        let mut failed = None;
+        for (c, generation, content) in dirty {
+            let written = store::encode_component(&c, generation, &content)
+                .and_then(|plain| self.blobs.save(&c.name(), &plain));
+            if let Err(e) = written {
+                self.lock().dirty.insert(c);
+                failed.get_or_insert(e);
+            }
+        }
+        cuts.and(failed.map_or(Ok(()), Err))
+    }
+
+    /// The refresher: a pass on every stop, every retirement and every poll period; the
+    /// writes run beside it, so a stalled disk never delays a publish.
+    pub async fn run(self: Arc<Self>, tasks: Arc<TaskStore>, view: Arc<dyn EnrollmentView>) {
+        let saver = tokio::spawn(Arc::clone(&self).save_loop());
+        let mut stops = tasks.stops();
+        let mut tick = tokio::time::interval(maknae_proto::CONTROL_POLL_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            self.refresh(&tasks, &*view);
+            tokio::select! {
+                changed = stops.changed() => if changed.is_err() { break },
+                _ = self.wake.notified() => {}
+                _ = tick.tick() => {}
+            }
+        }
+        saver.abort();
+    }
+
+    async fn save_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(maknae_proto::CONTROL_POLL_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failing = false;
+        loop {
+            tokio::select! {
+                _ = self.unsaved.notified() => {}
+                _ = tick.tick() => {}
+            }
+            let me = Arc::clone(&self);
+            let saved = tokio::task::spawn_blocking(move || me.save()).await;
+            match (saved, failing) {
+                (Ok(Ok(())), _) => failing = false,
+                (Ok(Err(e)), false) => {
+                    eprintln!("maknaed: control store not written, retried each tick: {e}");
+                    failing = true;
+                }
+                (Err(e), false) => {
+                    eprintln!("maknaed: control store write did not finish: {e}");
+                    failing = true;
+                }
+                (Ok(Err(_)) | Err(_), true) => {}
+            }
+        }
+    }
+}
+
+impl CutLog for Desired {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        {
+            let mut inner = self.lock();
+            for cut in cuts {
+                inner.insert(cut);
+            }
+        }
+        self.save_cuts()
+    }
+}
