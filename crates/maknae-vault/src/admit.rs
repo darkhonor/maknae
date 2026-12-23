@@ -608,6 +608,25 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_socket_in_a_directory_another_uid_owns_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let path = at.join("control.sock");
+        let _held = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let me = nix::unistd::getuid().as_raw();
+        let end = |uid: u32| MemberEnd {
+            member: Member::Proxy,
+            uid,
+            walk_from: at.clone(),
+            walk_owner: socket_owner(&Member::Proxy, uid, true),
+        };
+        assert_eq!(end(me).resolve_path(&path).unwrap(), path);
+        assert!(end(me.wrapping_add(1)).resolve_path(&path).is_err());
+    }
+
+    #[test]
     fn the_san_rule_names_the_role_dialed() {
         let end = |r| MemberEnd::new(r, 1).unwrap();
         assert_eq!(

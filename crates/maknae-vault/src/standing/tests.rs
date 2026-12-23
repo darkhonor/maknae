@@ -95,11 +95,9 @@ impl Apply for Fake {
         })
     }
 
-    fn settled(&self) -> BoxFuture<'_, bool> {
-        Box::pin(async move {
-            self.asked.fetch_add(1, SeqCst);
-            self.settled.load(SeqCst)
-        })
+    fn settled(&self) -> bool {
+        self.asked.fetch_add(1, SeqCst);
+        self.settled.load(SeqCst)
     }
 
     fn stop_everything(&self) -> BoxFuture<'_, ()> {
@@ -353,6 +351,58 @@ async fn a_still_running_apply_is_checked_on_every_beat_and_answered_applied_whe
     assert_eq!(k.exchange(beat()).await, ack(E, 1, Applied::Through(1)));
     assert_eq!(k.exchange(beat()).await, ack(E, 1, Applied::Through(1)));
     assert_eq!(fake.asked.load(SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_right_after_a_beat_is_read_without_delay() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    fake.fail_with(ApplyFailure::StillRunning);
+    let mut k = session(&seat, &fake);
+    k.send(state(E, 1)).await;
+    k.ack().await;
+    assert_eq!(k.ack().await, ack(E, 1, still(1)));
+    *fake.fail.lock().unwrap() = None;
+    let began = Instant::now();
+    k.send(beat()).await;
+    k.send(state(E, 2)).await;
+    assert_eq!(k.ack().await, ack(E, 1, still(1)));
+    assert_eq!(k.ack().await, ack(E, 2, still(1)));
+    assert_eq!(k.ack().await, ack(E, 2, Applied::Through(2)));
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    assert_eq!(fake.asked.load(SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_owed_while_another_holds_the_member_runs_before_a_newer_state() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    let mut first = session(&seat, &fake);
+    first.send(state(E, 1)).await;
+    first.ack().await;
+    assert_eq!(first.ack().await, ack(E, 1, Applied::Through(1)));
+    let third_party = seat.acting.clone().lock_owned().await;
+
+    first.io.write_all(&[0, 0, 0, 1, 0xff]).await.unwrap();
+    let mut second = session(&seat, &fake);
+    second.send(state(E, 2)).await;
+    settle().await;
+    assert_eq!(first.ended().await, StandingEnd::Displaced);
+    assert_eq!(second.ack().await, ack(E, 2, Applied::Nothing));
+    assert_eq!(fake.log(), [Seen::Swapped(1), Seen::Waited(1)]);
+
+    drop(third_party);
+    assert_eq!(second.ack().await, ack(E, 2, Applied::Through(2)));
+    settle().await;
+    assert_eq!(
+        fake.log(),
+        [
+            Seen::Swapped(1),
+            Seen::Waited(1),
+            Seen::StoppedAll,
+            Seen::StopEnded,
+            Seen::Swapped(2),
+            Seen::Waited(2)
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -795,6 +845,27 @@ fn a_kept_entry_survives_a_state_of_a_new_epoch() {
     set.replace(vec![Resource::User(9)]);
     assert_eq!(set.refusing(&scope(T, 3)), Some(ResourceKind::Task));
     assert_eq!(set.cutting(&scope(T, 3)), None);
+}
+
+#[test]
+fn stop_everything_cuts_and_refuses_all_work_until_the_next_replace() {
+    let person = WorkScope {
+        uid: 1000,
+        agent: None,
+        task: None,
+    };
+    let mut set = StopSet::new();
+    set.replace(vec![task(T, 3)]);
+    set.stop_everything();
+    for s in [scope(T, 4), scope(TaskId([8; 16]), 1), person.clone()] {
+        assert_eq!(set.cutting(&s), Some(ResourceKind::Site), "{s:?}");
+        assert_eq!(set.refusing(&s), Some(ResourceKind::Site), "{s:?}");
+    }
+    set.replace(vec![]);
+    assert_eq!(set.cutting(&scope(T, 4)), None);
+    assert_eq!(set.refusing(&scope(T, 4)), None);
+    assert_eq!(set.refusing(&person), None);
+    assert_eq!(set.refusing(&scope(T, 3)), Some(ResourceKind::Task));
 }
 
 #[test]

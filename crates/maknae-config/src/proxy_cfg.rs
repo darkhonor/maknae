@@ -26,7 +26,9 @@ const DEFAULT_SOCKET_PATH: &str = if cfg!(target_os = "macos") {
 
 /// The proxy's control-plane endpoint (#875), where the kernel sends its stop state.
 pub const PROXY_CONTROL_SOCKET_PATH: &str = "/run/maknae-proxy/control.sock";
-pub const MACOS_PROXY_CONTROL_SOCKET_PATH: &str = "/usr/local/var/run/maknae-proxy/control.sock";
+/// The proxy binds it itself, so its directory is the proxy's, not the one `maknaed` binds in.
+pub const MACOS_PROXY_CONTROL_SOCKET_PATH: &str =
+    "/usr/local/var/run/maknae-proxy-control/control.sock";
 /// This platform's control socket: the proxy binds it and the kernel dials it.
 pub const PROXY_CONTROL_SOCKET: &str = match cfg!(target_os = "macos") {
     true => MACOS_PROXY_CONTROL_SOCKET_PATH,
@@ -132,14 +134,31 @@ mod tests {
     #[test]
     fn the_control_socket_is_this_platforms() {
         let want = match cfg!(target_os = "macos") {
-            true => "/usr/local/var/run/maknae-proxy/control.sock",
+            true => "/usr/local/var/run/maknae-proxy-control/control.sock",
             false => "/run/maknae-proxy/control.sock",
         };
         assert_eq!(PROXY_CONTROL_SOCKET, want);
         assert_eq!(PROXY_CONTROL_SOCKET_PATH, "/run/maknae-proxy/control.sock");
         assert_eq!(
             MACOS_PROXY_CONTROL_SOCKET_PATH,
-            "/usr/local/var/run/maknae-proxy/control.sock"
+            "/usr/local/var/run/maknae-proxy-control/control.sock"
+        );
+    }
+
+    #[test]
+    fn the_kernels_and_the_proxys_macos_sockets_do_not_share_a_directory() {
+        let dir = |p: &str| {
+            std::path::Path::new(p)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        };
+        assert_eq!(
+            dir(MACOS_PROXY_CONTROL_SOCKET_PATH),
+            Some(PathBuf::from("/usr/local/var/run/maknae-proxy-control"))
+        );
+        assert_ne!(
+            dir(MACOS_PROXY_CONTROL_SOCKET_PATH),
+            dir(MACOS_PROXY_SOCKET_PATH)
         );
     }
 

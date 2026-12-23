@@ -29,9 +29,10 @@ pub trait Apply: Send + Sync {
     /// Swaps the stop state and tells the work it covers to stop before the future's first await,
     /// then waits for that work to end. A future dropped or out of time has still swapped.
     fn apply(&self, state: State<Resource>) -> BoxFuture<'_, Result<(), ApplyFailure>>;
-    /// Nothing the applied state covers still runs.
-    fn settled(&self) -> BoxFuture<'_, bool>;
-    /// Tells every unit of work to stop before the future's first await, then waits for them.
+    /// Nothing the applied state covers still runs, answered from memory.
+    fn settled(&self) -> bool;
+    /// Tells every unit of work to stop before the future's first await, then waits for them. No
+    /// new work is admitted until the next `apply` ([`StopSet::stop_everything`]).
     fn stop_everything(&self) -> BoxFuture<'_, ()>;
 }
 
@@ -46,7 +47,7 @@ pub enum StandingEnd {
 /// A member's one standing session: a newer session displaces the older, and what it has read and
 /// applied outlasts both.
 pub struct Seat {
-    held: Mutex<Held>,
+    held: Arc<Mutex<Held>>,
     turn: watch::Sender<u64>,
     acting: Arc<tokio::sync::Mutex<()>>,
 }
@@ -58,6 +59,8 @@ struct Held {
     received: u64,
     done: Option<u64>,
     applied: Applied,
+    /// A stop everything not yet run: whoever next holds `acting` runs it first.
+    owed_stop: bool,
 }
 
 impl Default for Seat {
@@ -69,21 +72,21 @@ impl Default for Seat {
 impl Seat {
     pub fn new() -> Self {
         Self {
-            held: Mutex::new(Held {
+            held: Arc::new(Mutex::new(Held {
                 turn: 0,
                 epoch: 0,
                 received: 0,
                 done: None,
                 applied: Applied::Nothing,
-            }),
+                owed_stop: false,
+            })),
             turn: watch::Sender::new(0),
             acting: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    // Every write under the lock is a plain field store, so a panicking holder leaves it whole.
     fn held(&self) -> MutexGuard<'_, Held> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.held)
     }
 
     fn take(&self) -> u64 {
@@ -163,8 +166,8 @@ impl Seat {
         self.current(id).map(|held| answer(&held))
     }
 
-    /// Forgets the epoch and what was applied, so the next state is applied whole, and takes the
-    /// member for the stop if no one holds it, before a later session can.
+    /// Forgets the epoch and what was applied, so the next state is applied whole, owes the stop,
+    /// and takes the member for it if no one holds it.
     fn undecodable(
         &self,
         id: u64,
@@ -176,8 +179,26 @@ impl Seat {
             generation: held.received,
             code: ApplyFailure::Undecodable,
         };
+        held.owed_stop = true;
         let acting = self.acting.clone().try_lock_owned();
         Some((answer(&held), acting))
+    }
+}
+
+// Every write under the lock is a plain field store, so a panicking holder leaves it whole.
+fn lock(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn take_owed(held: &Mutex<Held>) -> bool {
+    std::mem::take(&mut lock(held).owed_stop)
+}
+
+/// Runs the owed stop; the caller holds `acting`, except past `ACT_WAIT`. A stop owed after the
+/// take is run by its own stopper, which waits for `acting`.
+async fn run_owed(held: &Mutex<Held>, apply: &dyn Apply) {
+    if take_owed(held) {
+        let _ = timeout(APPLY_WITHIN, apply.stop_everything()).await;
     }
 }
 
@@ -243,11 +264,13 @@ enum Outcome {
     Blocked,
 }
 
-/// Waits for the stop or apply before it to let go of the member, so none lands on a later one.
+/// Waits for the stop or apply before it to let go of the member and runs an owed stop, so
+/// neither lands on a later state.
 async fn applying(seat: &Seat, id: u64, apply: &dyn Apply, state: State<Resource>) -> Outcome {
     let Ok(_acting) = timeout(ACT_WAIT, seat.acting.lock()).await else {
         return Outcome::Blocked;
     };
+    run_owed(&seat.held, apply).await;
     if seat.current(id).is_none() {
         return Outcome::Displaced;
     }
@@ -360,14 +383,10 @@ where
                         match running {
                             None => None,
                             Some(None) => seat.answer(id),
-                            Some(Some(generation)) => {
-                                let settled =
-                                    timeout(io_within, apply.settled()).await.unwrap_or(false);
-                                match settled {
-                                    true => seat.settled(id, generation),
-                                    false => seat.answer(id),
-                                }
-                            }
+                            Some(Some(generation)) => match apply.settled() {
+                                true => seat.settled(id, generation),
+                                false => seat.answer(id),
+                            },
                         }
                     }
                 };
@@ -380,8 +399,9 @@ where
     }
 }
 
-/// The stop runs in its own task, so a displacing session cannot cancel it, and holds the member
-/// until it ends or runs out, so that session applies nothing before it.
+/// The stop runs in its own task, so a displacing session cannot cancel it. It is owed under the
+/// seat's lock, and whoever holds the member next runs it before any apply. Past `ACT_WAIT`
+/// without the member it runs without it.
 async fn stop_everything<F, W>(
     seat: &Seat,
     id: u64,
@@ -400,12 +420,13 @@ where
     };
     let stopper = apply.clone();
     let waiting = seat.acting.clone();
+    let held = seat.held.clone();
     let stopping = tokio::spawn(async move {
         let _acting = match acting {
-            Ok(held) => Some(held),
+            Ok(guard) => Some(guard),
             Err(_) => timeout(ACT_WAIT, waiting.lock_owned()).await.ok(),
         };
-        let _ = timeout(APPLY_WITHIN, stopper.stop_everything()).await;
+        run_owed(&held, &*stopper).await;
     });
     tokio::select! {
         biased;
@@ -428,6 +449,7 @@ where
 /// entries that have left it. A task run that left never works again, so keeping it is safe.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StopSet {
+    everything: bool,
     in_force: Vec<Resource>,
     kept: BTreeMap<TaskId, Kept>,
     order: BTreeMap<u64, TaskId>,
@@ -445,8 +467,10 @@ impl StopSet {
         Self::default()
     }
 
-    /// Puts `stopped` in force; a task entry that leaves it is kept, and nothing else is.
+    /// Puts `stopped` in force and lifts [`Self::stop_everything`]; a task entry that leaves it is
+    /// kept, and nothing else is.
     pub fn replace(&mut self, stopped: Vec<Resource>) {
+        self.everything = false;
         let mut highest = BTreeMap::new();
         for entry in &stopped {
             if let Resource::Task(t) = entry {
@@ -492,9 +516,17 @@ impl StopSet {
         }
     }
 
-    /// What running work is cut by: the entries in force.
+    /// Cuts and refuses every unit of work, as `Site`, until the next [`Self::replace`].
+    pub fn stop_everything(&mut self) {
+        self.everything = true;
+    }
+
+    /// What running work is cut by: everything after a stop of everything, else the entries in force.
     pub fn cutting(&self, scope: &WorkScope) -> Option<ResourceKind> {
-        scope.covering(&self.in_force)
+        match self.everything {
+            true => Some(ResourceKind::Site),
+            false => scope.covering(&self.in_force),
+        }
     }
 
     /// What new work is refused by: an entry in force, or a kept task entry.
