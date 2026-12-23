@@ -49,7 +49,7 @@ impl Drop for Served {
 struct NoGithub;
 
 impl ReachFrames for NoGithub {
-    fn reach(&self, _: &ReachRequest) -> ReachReply {
+    fn reach(&self, _: &ReachRequest, _: &dyn Fn() -> bool) -> ReachReply {
         ReachReply::Refused(ReachRefusal::Unanswered)
     }
 }

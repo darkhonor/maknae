@@ -499,8 +499,9 @@ mod tests {
         fn mint(
             &self,
             _: &maknae_deputy::mint::admit::AdmittedMint<'_>,
+            _: &dyn Fn() -> bool,
         ) -> (
-            maknae_proto::MintReply,
+            maknae_deputy::mint::minter::MintOutcome,
             maknae_deputy::mint::minter::LiveTokens,
         ) {
             unreachable!()
@@ -881,8 +882,9 @@ mod tests {
         fn mint(
             &self,
             _: &maknae_deputy::mint::admit::AdmittedMint<'_>,
+            _: &dyn Fn() -> bool,
         ) -> (
-            maknae_proto::MintReply,
+            maknae_deputy::mint::minter::MintOutcome,
             maknae_deputy::mint::minter::LiveTokens,
         ) {
             unreachable!()
@@ -1246,8 +1248,9 @@ mod tests {
         fn mint(
             &self,
             _: &maknae_deputy::mint::admit::AdmittedMint<'_>,
+            _: &dyn Fn() -> bool,
         ) -> (
-            maknae_proto::MintReply,
+            maknae_deputy::mint::minter::MintOutcome,
             maknae_deputy::mint::minter::LiveTokens,
         ) {
             unreachable!()

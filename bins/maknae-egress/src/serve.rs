@@ -21,7 +21,7 @@ use maknae_config::{AgentId, EgressBounds, GithubAppConfig, MintingConfig};
 use maknae_deputy::call::{fulfil, CallBounds, FulfilError};
 use maknae_deputy::handle::{decide, Refusal};
 use maknae_deputy::mint::admit::{admit_mint, AdmittedMint};
-use maknae_deputy::mint::minter::LiveTokens;
+use maknae_deputy::mint::minter::{LiveTokens, MintOutcome};
 use maknae_deputy::unseal::{KeyOpener, OpenFailure};
 use maknae_proto::desired::WorkScope;
 use maknae_proto::{
@@ -75,7 +75,11 @@ pub enum ServeError {
 /// every one is refused `Signer` before admission.
 pub trait MintFrames: Send + Sync {
     fn config(&self) -> Result<&MintingConfig, &'static str>;
-    fn mint(&self, admitted: &AdmittedMint<'_>) -> (MintReply, LiveTokens);
+    fn mint(
+        &self,
+        admitted: &AdmittedMint<'_>,
+        stopped: &dyn Fn() -> bool,
+    ) -> (MintOutcome, LiveTokens);
     fn revoke(&self, req: &RevokeRequest, agent: &AgentId, app: &GithubAppConfig) -> RevokeReply;
     fn revoke_all(&self, live: LiveTokens);
 }
@@ -83,7 +87,7 @@ pub trait MintFrames: Send + Sync {
 /// Egress's reach exchanges, driven on the connection's own thread. Admission,
 /// the exchange, any revoke and the journal line are all inside `reach`.
 pub trait ReachFrames: Send + Sync {
-    fn reach(&self, req: &ReachRequest) -> ReachReply;
+    fn reach(&self, req: &ReachRequest, stopped: &dyn Fn() -> bool) -> ReachReply;
 }
 
 /// The one `FulfilError` mapping, shared by `main` and the tests.
@@ -323,7 +327,7 @@ where
         }
         EgressFrame::Reach(req) => {
             committed.store(true, Ordering::Release);
-            let reply = frames.reach.reach(&req);
+            let reply = frames.reach.reach(&req, &|| turn.stopped().is_some());
             if turn.stopped().is_some() {
                 return refuse(
                     &mut stream,
@@ -414,10 +418,10 @@ fn serve_mint(
         Err(r) => return refused(stream, r),
     };
     committed.store(true, Ordering::Release);
-    let (reply, live) = m.mint(&admitted);
-    let answer = match turn.stopped() {
-        Some(_) => EgressSocketReply::StoppedInFlight,
-        None => EgressSocketReply::Mint(reply),
+    let (minted, live) = m.mint(&admitted, &|| turn.stopped().is_some());
+    let answer = match (turn.stopped(), minted) {
+        (None, MintOutcome::Reply(reply)) => EgressSocketReply::Mint(reply),
+        (Some(_), _) | (None, MintOutcome::Stopped) => EgressSocketReply::StoppedInFlight,
     };
     let written = write_reply(stream, &answer, io_timeout, committed);
     let cut = written.is_ok() && turn.close().is_some();
@@ -2395,6 +2399,8 @@ mod tests {
             hold_until_peer_closed: AtomicBool,
             released: std::sync::Arc<AtomicBool>,
             hold_until_released: AtomicBool,
+            hold_before_minter: AtomicBool,
+            issued: std::sync::Arc<AtomicBool>,
             after_mint: Mutex<Option<Box<dyn FnMut() + Send>>>,
             revoke_alls: AtomicUsize,
             revokes_done: AtomicUsize,
@@ -2442,6 +2448,8 @@ mod tests {
                     hold_until_peer_closed: AtomicBool::new(false),
                     released: std::sync::Arc::new(AtomicBool::new(false)),
                     hold_until_released: AtomicBool::new(false),
+                    hold_before_minter: AtomicBool::new(false),
+                    issued: std::sync::Arc::new(AtomicBool::new(false)),
                     after_mint: Mutex::new(None),
                     revoke_alls: AtomicUsize::new(0),
                     revokes_done: AtomicUsize::new(0),
@@ -2462,20 +2470,23 @@ mod tests {
                 Ok(&self.config)
             }
 
-            fn mint(&self, admitted: &AdmittedMint<'_>) -> (MintReply, LiveTokens) {
+            fn mint(
+                &self,
+                admitted: &AdmittedMint<'_>,
+                stopped: &dyn Fn() -> bool,
+            ) -> (MintOutcome, LiveTokens) {
                 self.mints.fetch_add(1, Ordering::SeqCst);
                 self.minting_started.store(true, Ordering::SeqCst);
-                for (hold, until) in [
-                    (&self.hold_until_peer_closed, &self.peer_closed),
-                    (&self.hold_until_released, &self.released),
-                ] {
+                let wait = |hold: &AtomicBool, until: &AtomicBool| {
                     if hold.load(Ordering::SeqCst) {
                         let by = Instant::now() + Duration::from_secs(10);
                         while !until.load(Ordering::SeqCst) && Instant::now() < by {
                             std::thread::sleep(Duration::from_millis(1));
                         }
                     }
-                }
+                };
+                wait(&self.hold_until_peer_closed, &self.peer_closed);
+                wait(&self.hold_before_minter, &self.released);
                 let mut journal = self.record();
                 let mut d = MintDeps {
                     signer: &self.signer,
@@ -2487,9 +2498,11 @@ mod tests {
                     journal: &mut journal,
                 };
                 let owner = nix::unistd::getuid().as_raw();
-                let minted = self
-                    .rt
-                    .block_on(minter::mint_with_recipient_owner(admitted, &mut d, owner));
+                let minted = self.rt.block_on(minter::mint_with_recipient_owner(
+                    admitted, &mut d, owner, stopped,
+                ));
+                self.issued.store(true, Ordering::SeqCst);
+                wait(&self.hold_until_released, &self.released);
                 if let Some(after) = self.after_mint.lock().unwrap().as_mut() {
                     after();
                 }
@@ -3222,7 +3235,7 @@ mod tests {
                 })
             };
             let by = Instant::now() + Duration::from_secs(10);
-            while !m.minting_started.load(Ordering::SeqCst) && Instant::now() < by {
+            while !m.issued.load(Ordering::SeqCst) && Instant::now() < by {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let rt = runtime();
@@ -3254,6 +3267,41 @@ mod tests {
                 )
             );
             assert_eq!(forge.revoked(), ["ghs_1"]);
+        }
+
+        #[test]
+        fn a_mint_stopped_before_it_began_makes_no_forge_call() {
+            let forge = Forge::start();
+            let (m, _agent) = TestMinting::new(&forge.base);
+            m.hold_before_minter.store(true, Ordering::SeqCst);
+            let m = std::sync::Arc::new(m);
+            let turns = Turns::default();
+            let minting = {
+                let (m, turns) = (m.clone(), turns.clone());
+                std::thread::spawn(move || {
+                    served_minting_in(&mint_frame(vec![set("a")]), &*m, None, &turns)
+                })
+            };
+            let by = Instant::now() + Duration::from_secs(10);
+            while !m.minting_started.load(Ordering::SeqCst) && Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(turns.replace(coder_stopped()), 1);
+            m.released.store(true, Ordering::SeqCst);
+            assert_eq!(
+                minting.join().unwrap(),
+                (
+                    Err(ServeError::Stopped),
+                    Some(EgressSocketReply::StoppedInFlight)
+                )
+            );
+            assert!(forge.seen.lock().unwrap().is_empty(), "no forge call began");
+            assert!(m
+                .journal
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.ends_with("set=0: stopped before this set")));
         }
 
         #[test]
@@ -3322,7 +3370,7 @@ mod tests {
                 })
             };
             let by = Instant::now() + Duration::from_secs(10);
-            while !m.minting_started.load(Ordering::SeqCst) && Instant::now() < by {
+            while !m.issued.load(Ordering::SeqCst) && Instant::now() < by {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let rt = tokio::runtime::Builder::new_current_thread()

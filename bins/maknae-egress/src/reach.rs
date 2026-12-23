@@ -7,7 +7,7 @@ use maknae_config::{EgressBounds, MintingFile};
 use maknae_deputy::mint::github::GithubClient;
 use maknae_deputy::mint::signer::{SignError, Signer};
 use maknae_deputy::reach::admit::ReachConfig;
-use maknae_deputy::reach::drive::{reach, ReachDeps, ReachGate};
+use maknae_deputy::reach::drive::{reach_unless_stopped, ReachDeps, ReachGate};
 use maknae_deputy::unseal::ForgeOpener;
 use maknae_proto::{ReachRefusal, ReachReply, ReachRequest};
 use std::future::Future;
@@ -76,7 +76,7 @@ where
     S: Signer + Send + Sync,
     O: ForgeOpener + Send + Sync,
 {
-    fn reach(&self, req: &ReachRequest) -> ReachReply {
+    fn reach(&self, req: &ReachRequest, stopped: &dyn Fn() -> bool) -> ReachReply {
         let Some(github) = &self.github else {
             (self.journal)("reach is unavailable: the GitHub client could not be built");
             return ReachReply::Refused(ReachRefusal::Unanswered);
@@ -96,7 +96,10 @@ where
             clock: &crate::minting::unix_now,
             journal: &mut log,
         };
-        crate::serve::block_on_connection(&self.rt, reach(req, &cfg, &mut d))
+        crate::serve::block_on_connection(
+            &self.rt,
+            reach_unless_stopped(req, &cfg, &mut d, stopped),
+        )
     }
 }
 
@@ -201,7 +204,7 @@ mod tests {
         let (base, stub) = one_answer(REPO_PUSH);
         let r = rig(Some(GithubClient::loopback_for_tests(&base)), None, &rt);
         recorded();
-        let reply = r.reach(&tasker_reach("github.example"));
+        let reply = r.reach(&tasker_reach("github.example"), &|| false);
         assert!(matches!(reply, ReachReply::Observed(_)), "{reply:?}");
         assert_eq!(stub.join().unwrap(), "GET /repos/o/r HTTP/1.1");
         assert_eq!(
@@ -224,7 +227,7 @@ mod tests {
             &rt,
         );
         assert_eq!(
-            r.reach(&agent_reach("github.example", "deploy")),
+            r.reach(&agent_reach("github.example", "deploy"), &|| false),
             ReachReply::NoForgeCredential
         );
         let signer = MinterSigner::<FakeSigner>(None);
@@ -241,6 +244,8 @@ mod tests {
     /// An App's forge for one agent-side reach, which applies `stop` as the listing arrives,
     /// while the reach holds its token. Joined, the request lines and their bearers.
     fn stopping_forge(
+        stop_at: &'static str,
+        calls: usize,
         stop: impl FnOnce() + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -248,7 +253,7 @@ mod tests {
         let h = std::thread::spawn(move || {
             let mut stop = Some(stop);
             let mut seen = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..calls {
                 let (mut s, _) = l.accept().unwrap();
                 let mut got = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -270,15 +275,16 @@ mod tests {
                     .unwrap_or_default()
                     .trim()
                     .to_owned();
-                let (status, body) = match line.split(' ').nth(1).unwrap_or_default() {
+                let path = line.split(' ').nth(1).unwrap_or_default();
+                if path.starts_with(stop_at) {
+                    if let Some(stop) = stop.take() {
+                        stop();
+                    }
+                }
+                let (status, body) = match path {
                     "/app/installations/77" => ("200 OK", INSTALLATION),
                     "/app/installations/77/access_tokens" => ("201 Created", GRANT),
-                    p if p.starts_with("/installation/repositories") => {
-                        if let Some(stop) = stop.take() {
-                            stop();
-                        }
-                        ("200 OK", LISTING)
-                    }
+                    p if p.starts_with("/installation/repositories") => ("200 OK", LISTING),
                     _ => ("204 No Content", ""),
                 };
                 seen.push((line, bearer));
@@ -296,13 +302,70 @@ mod tests {
     }
 
     #[test]
+    fn a_reach_stopped_between_forge_calls_makes_no_further_call_and_revokes_its_token() {
+        fips();
+        let rt = crate::test_frames::runtime();
+        let turns = crate::turns::Turns::default();
+        let (base, forge) = {
+            let turns = turns.clone();
+            stopping_forge("/app/installations/77/access_tokens", 3, move || {
+                let coder = maknae_proto::desired::Resource::Agent("coder".into());
+                assert_eq!(turns.replace(vec![coder]), 1);
+            })
+        };
+        let r = EgressReach::new(Parts {
+            file: Some(
+                maknae_config::minting_from_document(
+                    &maknae_config::load_str(crate::test_frames::MINTING_YAML).unwrap(),
+                )
+                .unwrap(),
+            ),
+            minter: Some(Arc::new(FakeSigner::signing(b"sig"))),
+            opener: Arc::new(Opener(Mutex::new(vec![]))),
+            github: Some(GithubClient::loopback_for_tests(&base)),
+            bounds: Arc::new(bounds()),
+            rt: rt.handle().clone(),
+            journal: record,
+        });
+        recorded();
+        let (out, reply) = crate::test_frames::served_frame_in(
+            &maknae_proto::EgressFrame::Reach(agent_reach("github.example", "deploy")),
+            None,
+            &r,
+            &turns,
+        );
+        let seen = forge.join().unwrap();
+        assert_eq!(
+            seen.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            [
+                "GET /app/installations/77 HTTP/1.1",
+                "POST /app/installations/77/access_tokens HTTP/1.1",
+                "DELETE /installation/token HTTP/1.1",
+            ]
+        );
+        assert_eq!(seen[2].1, "ghs_REACH_SENTINEL");
+        assert_eq!(out, Err(crate::serve::ServeError::Stopped));
+        assert_eq!(
+            reply,
+            Some(maknae_proto::EgressSocketReply::StoppedInFlight)
+        );
+        let lines = recorded();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with("reach outcome unknown: stopped")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn a_reach_in_flight_when_the_stop_lands_is_answered_stopped_after_its_own_revokes() {
         fips();
         let rt = crate::test_frames::runtime();
         let turns = crate::turns::Turns::default();
         let (base, forge) = {
             let turns = turns.clone();
-            stopping_forge(move || {
+            stopping_forge("/installation/repositories", 4, move || {
                 let coder = maknae_proto::desired::Resource::Agent("coder".into());
                 assert_eq!(
                     turns.replace(vec![coder]),
@@ -365,7 +428,7 @@ mod tests {
         let r = rig(None, Some(Arc::new(FakeSigner::signing(b"sig"))), &rt);
         recorded();
         assert_eq!(
-            r.reach(&tasker_reach("github.example")),
+            r.reach(&tasker_reach("github.example"), &|| false),
             ReachReply::Refused(ReachRefusal::Unanswered)
         );
         assert_eq!(

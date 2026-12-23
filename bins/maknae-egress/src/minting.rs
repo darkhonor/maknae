@@ -11,7 +11,7 @@ use maknae_config::{
 };
 use maknae_deputy::mint::admit::AdmittedMint;
 use maknae_deputy::mint::github::GithubClient;
-use maknae_deputy::mint::minter::{self, LiveTokens, MintDeps};
+use maknae_deputy::mint::minter::{self, LiveTokens, MintDeps, MintOutcome};
 use maknae_deputy::mint::signer::{ServiceSigner, SignError, VaultLogin, VaultSignError};
 use maknae_io::MaknaeSecret;
 use maknae_proto::{MintRefusal, MintReply, RevokeReply, RevokeRequest};
@@ -315,10 +315,14 @@ impl MintFrames for EgressMinting {
         self.ready.as_ref().map(|r| &r.config).map_err(|why| *why)
     }
 
-    fn mint(&self, admitted: &AdmittedMint<'_>) -> (MintReply, LiveTokens) {
+    fn mint(
+        &self,
+        admitted: &AdmittedMint<'_>,
+        stopped: &dyn Fn() -> bool,
+    ) -> (MintOutcome, LiveTokens) {
         let refused = || {
             (
-                MintReply::Refused(MintRefusal::Signer),
+                MintOutcome::Reply(MintReply::Refused(MintRefusal::Signer)),
                 LiveTokens {
                     api: admitted.app.api.clone(),
                     label: String::new(),
@@ -331,7 +335,7 @@ impl MintFrames for EgressMinting {
         };
         let mut log = |l: &str| (self.journal)(l);
         let mut d = r.deps(&mut log);
-        block_on_connection(&r.rt, minter::mint(admitted, &mut d))
+        block_on_connection(&r.rt, minter::mint(admitted, &mut d, stopped))
     }
 
     fn revoke(&self, req: &RevokeRequest, agent: &AgentId, app: &GithubAppConfig) -> RevokeReply {
@@ -769,14 +773,17 @@ mod tests {
             unreachable!()
         };
         let admitted = admit_mint(&req, Some(cfg)).unwrap();
-        let (reply, live) = m.mint(&admitted);
+        let (reply, live) = m.mint(&admitted, &|| false);
         assert_eq!(
             reply,
-            MintReply::Refused(MintRefusal::Recipient),
+            MintOutcome::Reply(MintReply::Refused(MintRefusal::Recipient)),
             "the minter ran, and found no recipient key"
         );
         assert!(live.tokens.is_empty());
         m.revoke_all(live);
+        let (stopped, live) = m.mint(&admitted, &|| true);
+        assert_eq!(stopped, MintOutcome::Stopped, "the minter read the stop");
+        assert!(live.tokens.is_empty());
 
         let r = revoke_request();
         let agent = AgentId::parse("coder").unwrap();
@@ -864,8 +871,11 @@ mod tests {
             unreachable!()
         };
         let admitted = admit_mint(&req, Some(&cfg)).unwrap();
-        let (reply, live) = m.mint(&admitted);
-        assert_eq!(reply, MintReply::Refused(MintRefusal::Signer));
+        let (reply, live) = m.mint(&admitted, &|| false);
+        assert_eq!(
+            reply,
+            MintOutcome::Reply(MintReply::Refused(MintRefusal::Signer))
+        );
         assert!(live.tokens.is_empty());
         assert_eq!(live.api, cfg.github_apps["deploy"].api);
 

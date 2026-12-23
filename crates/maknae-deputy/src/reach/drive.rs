@@ -48,6 +48,7 @@ struct Held {
     api: ApiBase,
     token: Option<MaknaeSecret>,
     minting: bool,
+    stopped: bool,
 }
 
 impl Held {
@@ -57,6 +58,7 @@ impl Held {
             api: api.clone(),
             token: None,
             minting: false,
+            stopped: false,
         }
     }
 }
@@ -94,6 +96,8 @@ fn unwound_line(revoke_status: Option<u16>) -> Option<&'static str> {
     }
 }
 
+const STOPPED: &str = "stopped";
+
 const UNWOUND: &str =
     "maknae-egress: a reach exchange unwound holding a metadata-read token that could not be revoked";
 
@@ -102,9 +106,20 @@ pub async fn reach<S: Signer, O: ForgeOpener>(
     cfg: &ReachConfig<'_>,
     d: &mut ReachDeps<'_, S, O>,
 ) -> ReachReply {
+    reach_unless_stopped(req, cfg, d, &|| false).await
+}
+
+/// [`reach`], with `stopped` read once the permit is held and before each forge call. A stopped
+/// exchange begins nothing more, and the token it already holds is still revoked.
+pub async fn reach_unless_stopped<S: Signer, O: ForgeOpener>(
+    req: &ReachRequest,
+    cfg: &ReachConfig<'_>,
+    d: &mut ReachDeps<'_, S, O>,
+    stopped: &dyn Fn() -> bool,
+) -> ReachReply {
     let by = tokio::time::Instant::now() + Duration::from_millis(req.deadline_ms());
     let (reply, unknown) = match admit_reach(req, cfg) {
-        Ok(admitted) => drive(&admitted, d, by).await,
+        Ok(admitted) => drive(&admitted, d, by, stopped).await,
         Err(r) => (ReachReply::Refused(r), None),
     };
     (d.journal)(&journal_line(req, &reply, unknown));
@@ -115,6 +130,7 @@ async fn drive<S: Signer, O: ForgeOpener>(
     a: &AdmittedReach<'_>,
     d: &mut ReachDeps<'_, S, O>,
     by: tokio::time::Instant,
+    stopped: &dyn Fn() -> bool,
 ) -> (ReachReply, Option<&'static str>) {
     if let AdmittedSide::NoForgeCredential = a.side() {
         return (ReachReply::NoForgeCredential, None);
@@ -125,8 +141,11 @@ async fn drive<S: Signer, O: ForgeOpener>(
             Some("at capacity"),
         );
     };
+    if stopped() {
+        return (ReachReply::Refused(ReachRefusal::Unanswered), Some(STOPPED));
+    }
     let mut held = Held::new(d.github, a.api());
-    let outcome = tokio::time::timeout_at(by, exchange(a, d, &mut held)).await;
+    let outcome = tokio::time::timeout_at(by, exchange(a, d, &mut held, stopped)).await;
     if held.minting {
         possibly_live(a.req().server(), ForgeError::Unanswered, d.journal);
     }
@@ -139,6 +158,9 @@ async fn drive<S: Signer, O: ForgeOpener>(
             d.journal,
         )
         .await;
+    }
+    if held.stopped {
+        return (ReachReply::Refused(ReachRefusal::Unanswered), Some(STOPPED));
     }
     match outcome {
         Ok(Ok(observed)) => (ReachReply::Observed(observed), None),
@@ -154,6 +176,7 @@ async fn exchange<S: Signer, O: ForgeOpener>(
     a: &AdmittedReach<'_>,
     d: &mut ReachDeps<'_, S, O>,
     held: &mut Held,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Observations, ReachRefusal> {
     let asks = a.req().asks();
     let (mut observer, tasker, app) = match a.side() {
@@ -175,7 +198,12 @@ async fn exchange<S: Signer, O: ForgeOpener>(
     let mut jwt = None;
     let mut last = None;
     for _ in 0..=observer.calls_max() {
-        last = match observer.next(last.take()) {
+        let step = observer.next(last.take());
+        if matches!(step, Step::Get { .. } | Step::MintMetadataRead { .. }) && stopped() {
+            held.stopped = true;
+            return Err(ReachRefusal::Unanswered);
+        }
+        last = match step {
             Step::Done(result) => return result,
             Step::Get { path, auth } => {
                 let bearer = match (auth, app) {
@@ -567,6 +595,7 @@ mod tests {
         gate: std::sync::Arc<ReachGate>,
         clock: Option<u64>,
         journal: Vec<String>,
+        stop_after: Option<usize>,
     }
 
     impl Rig {
@@ -581,6 +610,7 @@ mod tests {
                 gate: std::sync::Arc::new(ReachGate::new()),
                 clock: Some(NOW),
                 journal: vec![],
+                stop_after: None,
             }
         }
 
@@ -602,7 +632,17 @@ mod tests {
                 clock: &move || clock,
                 journal: &mut journal,
             };
-            let reply = reach(req, &cfg, &mut d).await;
+            let checks = std::cell::Cell::new(0);
+            let reply = match self.stop_after {
+                None => reach(req, &cfg, &mut d).await,
+                Some(n) => {
+                    let stopped = || {
+                        checks.set(checks.get() + 1);
+                        checks.get() > n
+                    };
+                    reach_unless_stopped(req, &cfg, &mut d, &stopped).await
+                }
+            };
             (reply, h.await.unwrap())
         }
 
@@ -631,7 +671,7 @@ mod tests {
             };
             let admitted = admit_reach(req, &cfg).unwrap().observed_by(reach);
             let by = tokio::time::Instant::now() + Duration::from_millis(req.deadline_ms());
-            let (reply, _) = drive(&admitted, &mut d, by).await;
+            let (reply, _) = drive(&admitted, &mut d, by, &|| false).await;
             (reply, h.await.unwrap())
         }
     }
@@ -755,6 +795,62 @@ mod tests {
         assert_eq!(calls[0].input, signing_input(5834363, NOW).into_bytes());
         assert_eq!((seen.bearer(0), seen.bearer(1)), (jwt(), jwt()));
         assert!(rig.opener.opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reach_stopped_once_it_holds_its_permit_begins_nothing() {
+        for frame in [tasker(), agent()] {
+            let mut rig = Rig::new();
+            rig.stop_after = Some(0);
+            let (reply, seen) = rig.run(&frame, vec![]).await;
+            assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
+            assert_eq!((seen.lines().len(), seen.extra), (0, 0));
+            assert!(rig.opener.opened.lock().unwrap().is_empty());
+            assert!(rig.signer.calls().is_empty());
+            assert!(
+                rig.journal
+                    .last()
+                    .unwrap()
+                    .ends_with("reach outcome unknown: stopped"),
+                "{:?}",
+                rig.journal
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reach_stopped_between_forge_calls_makes_no_more_and_revokes_its_token() {
+        let mut rig = Rig::new();
+        rig.stop_after = Some(2);
+        let (reply, seen) = rig.run(&agent(), vec![ok(INSTALLATION)]).await;
+        assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
+        assert_eq!(seen.lines(), ["GET /app/installations/77 HTTP/1.1"]);
+        assert_eq!(seen.extra, 0);
+
+        let mut rig = Rig::new();
+        rig.stop_after = Some(3);
+        let mut script = app_flow_until_listing();
+        script.push(Answer::Reply("204 No Content", String::new()));
+        let (reply, seen) = rig.run(&agent(), script).await;
+        assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
+        assert_eq!(
+            seen.lines(),
+            [
+                "GET /app/installations/77 HTTP/1.1",
+                "POST /app/installations/77/access_tokens HTTP/1.1",
+                "DELETE /installation/token HTTP/1.1",
+            ]
+        );
+        assert_eq!(seen.bearer(2), INSTALLATION_TOKEN);
+        assert_eq!(seen.extra, 0);
+        assert!(
+            rig.journal
+                .last()
+                .unwrap()
+                .ends_with("reach outcome unknown: stopped"),
+            "{:?}",
+            rig.journal
+        );
     }
 
     #[tokio::test]

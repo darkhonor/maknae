@@ -168,7 +168,7 @@ impl CannedReach {
 }
 
 impl ReachFrames for CannedReach {
-    fn reach(&self, _req: &ReachRequest) -> ReachReply {
+    fn reach(&self, _req: &ReachRequest, _: &dyn Fn() -> bool) -> ReachReply {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (self.reply)()
     }
