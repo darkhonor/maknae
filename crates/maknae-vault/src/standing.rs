@@ -31,8 +31,9 @@ pub trait Apply: Send + Sync {
     fn apply(&self, state: State<Resource>) -> BoxFuture<'_, Result<(), ApplyFailure>>;
     /// Nothing the applied state covers still runs, answered from memory.
     fn settled(&self) -> bool;
-    /// Tells every unit of work to stop before the future's first await, then waits for them. No
-    /// new work is admitted until the next `apply` ([`StopSet::stop_everything`]).
+    /// Tells every unit of work to stop before the future's first await, then waits for them; a
+    /// future dropped or out of time has still told them. No new work is admitted until the next
+    /// `apply` ([`StopSet::stop_everything`]).
     fn stop_everything(&self) -> BoxFuture<'_, ()>;
 }
 
@@ -399,9 +400,9 @@ where
     }
 }
 
-/// The stop runs in its own task, so a displacing session cannot cancel it. It is owed under the
-/// seat's lock, and whoever holds the member next runs it before any apply. Past `ACT_WAIT`
-/// without the member it runs without it.
+/// The stop is owed under the seat's lock: this session's own task runs it, which displacement
+/// does not cancel, or whoever holds the member first runs it before any apply. Past `ACT_WAIT`
+/// without the member, the task runs it anyway.
 async fn stop_everything<F, W>(
     seat: &Seat,
     id: u64,
