@@ -96,6 +96,7 @@ pub use fake::RecordingProc;
 #[cfg(any(test, feature = "test-support"))]
 mod fake {
     use super::*;
+    use crate::podman::seam::recorded;
     use std::sync::{Mutex, PoisonError};
 
     type Respond = dyn Fn(u32, &Path) -> io::Result<Reached> + Send + Sync;
@@ -196,10 +197,7 @@ mod fake {
 
     impl Proc for RecordingProc {
         fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached> {
-            self.reached
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((pid, path.to_path_buf()));
+            recorded(&self.reached, (pid, path.to_path_buf()));
             (self.respond)(pid, path)
         }
 
@@ -212,18 +210,12 @@ mod fake {
         }
 
         fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
-            self.pause_checked
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(pid_file.to_path_buf());
+            recorded(&self.pause_checked, pid_file.to_path_buf());
             Ok(self.live_pause)
         }
 
         fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
-            self.paused
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(pid_file.to_path_buf());
+            recorded(&self.paused, pid_file.to_path_buf());
             match self.pause_fails {
                 true => Err(io::Error::other("sentinel-807-pause")),
                 false => Ok(true),
@@ -236,10 +228,7 @@ mod fake {
             comms: &[&str],
             into: &dyn CgroupOps,
         ) -> io::Result<bool> {
-            self.adopted
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(pid_file.to_path_buf());
+            recorded(&self.adopted, pid_file.to_path_buf());
             let pid = match comms {
                 c if c.contains(&"pasta") && !self.no_pasta => FAKE_PASTA,
                 c if c.contains(&"conmon") && !self.no_conmon => FAKE_CONMON,
