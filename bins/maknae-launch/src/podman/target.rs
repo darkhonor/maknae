@@ -290,12 +290,13 @@ pub fn wiped(
 
 /// Kills `cgroup` until a read shows it empty; one that cannot be read is not empty.
 async fn killed(cgroup: &dyn CgroupOps, say: fn(&str), name: &str) {
-    for read in 0u64.. {
-        if read % KILL_POLLS == 0 {
-            let _ = cgroup.kill();
-        }
+    let _ = cgroup.kill();
+    for read in 1u64.. {
         if matches!(cgroup.populated(), Ok(false)) {
             return;
+        }
+        if read % KILL_POLLS == 0 {
+            let _ = cgroup.kill();
         }
         if read == KILL_JOURNAL_POLLS {
             say(&format!(
@@ -4954,7 +4955,14 @@ mod tests {
                 tokio::time::timeout(waited, &mut killing).await.is_err(),
                 "a launch still populated has not ended"
             );
-            assert!(kills(&b) > 1, "the kill is tried again");
+            let killing_for = waited - POPULATED_POLL * GRACE_POLLS;
+            let reads = killing_for.as_millis() / POPULATED_POLL.as_millis();
+            let retried = u128::try_from(kills(&b)).unwrap();
+            let expected = 1 + reads / u128::from(KILL_POLLS);
+            assert!(
+                (expected - 1..=expected + 1).contains(&retried),
+                "the kill is tried again every {KILL_POLLS} reads: {retried} of {expected}"
+            );
             assert!(!b.verbs().iter().any(|v| v == "rm"), "{:?}", b.verbs());
             let journalled: Vec<String> = said_for(&b.hex())
                 .into_iter()
