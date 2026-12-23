@@ -11277,24 +11277,14 @@ fn production_control(
     key: WrappingKey,
     epoch: u64,
 ) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
-    let blobs: Box<dyn crate::task_store::TaskBlobs> =
-        match crate::conversation::dir_store::DirBlobs::open(
-            dir,
-            owner,
-            key,
-            crate::desired::CONTROL,
-        ) {
-            Ok(blobs) => Box::new(blobs),
-            Err(crate::conversation::store::StoreError::NotFound) => {
-                Box::new(crate::desired::Absent(dir.display().to_string()))
-            }
-            Err(e) => return Err(crate::task_store::StoreError::Io(e.to_string())),
-        };
-    crate::desired::Desired::open(blobs, epoch)
+    let blobs =
+        crate::conversation::dir_store::DirBlobs::open(dir, owner, key, crate::desired::CONTROL)
+            .map_err(|e| crate::task_store::StoreError::Io(e.to_string()))?;
+    crate::desired::Desired::open(Box::new(blobs), epoch)
 }
 
-/// Opens the control store with the graph key under a newly drawn epoch; a record it
-/// cannot read refuses start.
+/// Opens the control store with the graph key under a newly drawn epoch; a missing
+/// directory or a record it cannot read refuses start.
 fn open_control(
     config_dir: &Path,
     state_dir: &Path,
@@ -19961,6 +19951,26 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
+    fn a_missing_control_directory_refuses_boot_naming_its_path() {
+        let _g = env_lock();
+        let d = fixture("control-missing");
+        let path = state_dir(&d.0).join(maknae_config::state::CONTROL_DIR);
+        assert!(!path.exists());
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                control_open: production_control,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.contains("control store")
+                && m.contains(&path.display().to_string())),
+            "{r:?}"
+        );
+    }
+
+    #[test]
     fn an_absent_control_store_starts_empty() {
         use crate::task::CutLog;
         use std::os::unix::fs::PermissionsExt;
@@ -19968,14 +19978,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let dir = tmp.path().join(maknae_config::state::CONTROL_DIR);
         let euid = nix::unistd::geteuid().as_raw();
         let cut = boot_cut(maknae_proto::TaskId([3; 16]));
-        let absent = production_control(&dir, euid, control_key(7), 1).unwrap();
-        assert!(absent.stored_cuts().is_empty());
-        let refused = absent.store(std::slice::from_ref(&cut)).unwrap_err();
-        assert!(refused.to_string().contains("does not exist"), "{refused}");
-        assert!(absent.save().is_err());
+        assert!(production_control(&dir, euid, control_key(7), 1).is_err());
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let made = production_control(&dir, euid, control_key(7), 2).unwrap();
+        assert!(made.stored_cuts().is_empty(), "a directory with no records");
         made.store(std::slice::from_ref(&cut)).unwrap();
         drop(made);
         let again = production_control(&dir, euid, control_key(7), 3).unwrap();

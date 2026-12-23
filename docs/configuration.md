@@ -424,7 +424,7 @@ The shipped `authz.yaml` carries no denies of its own: its `deny:` list is empty
 
 ### 2.6 Tasks (#628)
 
-The kernel stores each task given to an enrolled agent in the `tasks/` directory beside the kernel graph store, sealed under the same key: `/var/lib/maknae/tasks` on Linux (`StateDirectory=maknae maknae/conversations maknae/tasks maknae/board`), `/usr/local/var/db/maknae/state/tasks` on macOS, both `_maknae 0700`. Each task is one `<id>.task` file, and `counters.task` holds the sequence numbers already issued. A record holds the signed task with its prompt, its follow-ups and its report, so the directory holds task content. Tasks survive a restart.
+The kernel stores each task given to an enrolled agent in the `tasks/` directory beside the kernel graph store, sealed under the same key: `/var/lib/maknae/tasks` on Linux (`StateDirectory=maknae maknae/conversations maknae/tasks maknae/board maknae/control`), `/usr/local/var/db/maknae/state/tasks` on macOS, both `_maknae 0700`. Each task is one `<id>.task` file, and `counters.task` holds the sequence numbers already issued. A record holds the signed task with its prompt, its follow-ups and its report, so the directory holds task content. Tasks survive a restart.
 
 **At start.** A record whose submission was never confirmed is discarded, and an unreadable or oversized one is renamed `<id>.task.quarantine` and never read again; each is recorded first ([runbook: Tasks](runbook.md#tasks)). A missing, unreadable or lagging `counters.task` beside stored tasks refuses the start. Every working task's 15-minute lease begins again, and the tasks of an agent that is no longer enrolled are closed.
 
@@ -571,7 +571,7 @@ A port is 1 to 65535, written in decimal digits. Host names are compared without
 
 ### 2.9 The board (#695)
 
-The kernel keeps one message board for each person who gives an agent a task, in the `board/` directory beside the task store, sealed under the same key: `/var/lib/maknae/board` on Linux (`StateDirectory=maknae maknae/conversations maknae/tasks maknae/board`), `/usr/local/var/db/maknae/state/board` on macOS, both `_maknae 0700`. A board belongs to the person at the root of a task chain, so every agent working a task for that person is on that person's board, and on no one else's. A post informs and never authorizes: no decision reads a post's text, and a post cannot create a task or widen a grant.
+The kernel keeps one message board for each person who gives an agent a task, in the `board/` directory beside the task store, sealed under the same key: `/var/lib/maknae/board` on Linux (`StateDirectory=maknae maknae/conversations maknae/tasks maknae/board maknae/control`), `/usr/local/var/db/maknae/state/board` on macOS, both `_maknae 0700`. A board belongs to the person at the root of a task chain, so every agent working a task for that person is on that person's board, and on no one else's. A post informs and never authorizes: no decision reads a post's text, and a post cannot create a task or widen a grant.
 
 **Records.** Each record is one `.board` file: `post.<uid>.<post id>.board` for a post, `board.<uid>.board` for the board's sequence, its settings and the person's seen mark, and `cursor.<uid>.<agent id>.board` for the place one agent has read to. `<uid>` is the person the board belongs to. A post record holds the post's body and attachments, so the directory holds content. Posts, boards and cursors survive a restart. Every change is written before it is visible, and the kernel answers definitely only when the disk durably agrees.
 

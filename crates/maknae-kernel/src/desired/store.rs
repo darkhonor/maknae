@@ -100,37 +100,6 @@ struct CutsRecord {
     backlog: Vec<(StoredComponent, String)>,
 }
 
-/// A control directory that does not exist: it holds nothing, and every write is refused.
-pub struct Absent(pub String);
-
-impl Absent {
-    fn refused(&self) -> StoreError {
-        StoreError::Io(format!("the control directory {} does not exist", self.0))
-    }
-}
-
-impl TaskBlobs for Absent {
-    fn names(&self) -> Result<Vec<String>, StoreError> {
-        Ok(Vec::new())
-    }
-
-    fn load(&self, _: &str) -> Result<maknae_io::Zeroizing<Vec<u8>>, StoreError> {
-        Err(self.refused())
-    }
-
-    fn save(&self, _: &str, _: &[u8]) -> Result<(), StoreError> {
-        Err(self.refused())
-    }
-
-    fn delete(&self, _: &str) -> Result<(), StoreError> {
-        Err(self.refused())
-    }
-
-    fn quarantine(&self, _: &str) -> Result<(), StoreError> {
-        Err(self.refused())
-    }
-}
-
 /// A component's generation and the content last published to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stored {

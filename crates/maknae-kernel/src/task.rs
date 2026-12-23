@@ -2066,10 +2066,15 @@ impl TaskStore {
                 | TaskState::Held => return Err(TaskRefusal::Finished),
             }
             let prior = rec.clone();
-            let cuts = match close {
-                Some(close) => held.mark_and_cut(id, CutCause::Close(close)),
-                None => Vec::new(),
-            };
+            let mut cuts = Vec::new();
+            if let Some(close) = close {
+                let cause = CutCause::Close(close);
+                cuts = held.mark_and_cut(id, cause);
+                cuts.extend(
+                    held.working_cut(id, cause)
+                        .filter(|own| !cuts.contains(own)),
+                );
+            }
             (prior, cuts)
         };
         self.bump();

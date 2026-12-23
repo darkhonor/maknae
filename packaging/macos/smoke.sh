@@ -165,6 +165,18 @@ phase1() {
     grep -qF 'verify "$BOARD ownership/mode" "$MUID $MGID 700"' "$HERE/scripts/postinstall" \
         && ok "postinstall verifies the board store dir" \
         || fail "postinstall does not verify the board store dir"
+    grep -qE '^install -d .*/usr/local/var/db/maknae/state/control$' "$HERE/scripts/preinstall" \
+        && fail "preinstall creates the control store beneath a daemon-owned state dir" \
+        || ok "preinstall leaves the control store to postinstall"
+    grep -qF 'hold_dir "$CONTROL"' "$HERE/scripts/postinstall" \
+        && ok "postinstall holds the control store while root works on it" \
+        || fail "postinstall does not hold the control store"
+    grep -qF 'verify "$CONTROL ownership/mode" "$MUID $MGID 700"' "$HERE/scripts/postinstall" \
+        && ok "postinstall verifies the control store dir" \
+        || fail "postinstall does not verify the control store dir"
+    grep -qF ' /usr/local/var/db/maknae/state/control ' "$HERE/scripts/preinstall" \
+        && ok "preinstall refuses a symlinked control store" \
+        || fail "preinstall does not refuse a symlinked control store"
     grep -qF 'verify "$STATE ownership/mode" "$MUID $MGID 700"' "$HERE/scripts/postinstall" \
         && ok "postinstall verifies the kernel graph state dir" \
         || fail "postinstall does not verify the kernel graph state dir"

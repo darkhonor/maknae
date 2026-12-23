@@ -7,8 +7,8 @@ use maknae_proto::desired::{Ack, Applied};
 
 type During = Box<dyn FnOnce() + Send>;
 
-/// Records each cut with the state its record's blob held when it was stored, and
-/// refuses while `refusing`.
+/// Records each cut it stores with the state its record's blob held then, and refuses,
+/// recording nothing, while `refusing`.
 struct Recorder {
     blobs: MemTaskBlobs,
     seen: Mutex<Vec<(NewCut, Option<TaskState>)>>,
@@ -48,6 +48,9 @@ impl CutLog for Recorder {
         if let Some(during) = self.during.lock().unwrap().take() {
             during();
         }
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("sentinel-875-cut-refused".into()));
+        }
         let disk = self.blobs.records();
         for cut in cuts {
             let state = disk.get(&name_of(&cut.run.task)).map(|b| {
@@ -57,10 +60,7 @@ impl CutLog for Recorder {
             });
             self.seen.lock().unwrap().push((cut.clone(), state));
         }
-        match self.refusing.load(Ordering::SeqCst) {
-            true => Err(StoreError::Io("sentinel-875-cut-refused".into())),
-            false => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -864,4 +864,31 @@ fn a_run_is_cut_once() {
     };
     desired.publish(&facts, vec![cut.clone(), cut]);
     assert_eq!(desired.stored_cuts(), [(run(t, 1), stopped())]);
+}
+
+#[test]
+fn a_stop_retried_after_its_cut_was_refused_stores_the_cut_before_the_close() {
+    let f = fx();
+    let (t1, t2, _t3) = chain3(&f.store, true);
+    f.log.refuse(true);
+    assert!(f.store.stop(&t1, &Tasker::Uid(BOB)).is_err());
+    f.store.take_cuts();
+    f.log.refuse(false);
+    f.store.stop(&t1, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(f.log.stored(&t1), [Some(TaskState::Working)]);
+    assert_eq!(closed(&f.store, &t1), Some(TaskClose::Stopped));
+    f.store.close_all_due();
+    assert_eq!(f.log.stored(&t2), [Some(TaskState::Working)]);
+    assert!(f.store.record(&t2).is_none());
+
+    let tasks = MemTaskBlobs::default();
+    let (cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    cuts.fail(Some(Fail::Every));
+    assert!(store.stop(&t, &Tasker::Uid(BOB)).is_err());
+    cuts.fail(None);
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    let reopened = Desired::open(Box::new(cuts), 2).unwrap();
+    assert_eq!(reopened.stored_cuts(), [(run(t, 1), stopped())]);
 }

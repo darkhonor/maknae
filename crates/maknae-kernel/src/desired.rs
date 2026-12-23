@@ -19,7 +19,7 @@ mod store;
 mod tests;
 
 pub use project::{project, Projection};
-pub use store::{Absent, CONTROL, CONTROL_RECORD_MAX};
+pub use store::{CONTROL, CONTROL_RECORD_MAX};
 
 /// Cuts one component may owe for one agent before they fold into one `Agent` entry.
 pub const OWED_FOLD_AT: usize = 256;
