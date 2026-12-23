@@ -1452,45 +1452,35 @@ mod tests {
         assert_eq!(c.running.tickets.held(), 2);
     }
 
-    /// Resolves every name to loopback once its gate opens.
-    struct Gated(Arc<tokio::sync::Notify>);
+    /// Bounds under which a revoked ticket the engine never reports is abandoned 3.5 s after.
+    fn abandoning_soon(f: &mut ProxyFile) {
+        f.bounds.resolve_ms = 1_500;
+        f.bounds.connect_ms = 500;
+        f.bounds.chain_ms = 500;
+        f.bounds.drain_ms = 200;
+    }
 
-    impl Resolver for Gated {
-        fn resolve<'a>(
-            &'a self,
-            _host: &'a str,
-            _port: u16,
-        ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
-            Box::pin(async {
-                self.0.notified().await;
-                Ok(vec!["127.0.0.1".parse().unwrap()])
-            })
-        }
+    /// A CONNECT for a name that never resolves, whose client then goes away; the engine never
+    /// reports it.
+    async fn deserted(addr: SocketAddr, identity: &str) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let request = "CONNECT stalled.example:443 HTTP/1.1\r\nHost: stalled.example:443\r\n";
+        s.write_all(format!("{request}{}\r\n", basic(identity)).as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn applied_follows_the_last_covered_tunnels_close() {
         let fake = admitting_tasks();
         let mut f = file(fake.path(), 2_000);
-        f.bounds.resolve_ms = 10_000;
-        f.bounds.drain_ms = 10_000;
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let mut c = controlled_resolving(f, Arc::new(Gated(Arc::clone(&gate)))).await;
+        abandoning_soon(&mut f);
+        let mut c = controlled_resolving(f, Arc::new(NeverResolves)).await;
         let target = echo().await;
         let mut open = tunnel(c.running.addr, target, SENTINEL).await;
-        let named = format!("gated.example:{}", target.port());
-        let mut resolving = TcpStream::connect(c.running.addr).await.unwrap();
-        resolving
-            .write_all(
-                format!(
-                    "CONNECT {named} HTTP/1.1\r\nHost: {named}\r\n{}\r\n",
-                    basic(OTHER)
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        eventually("both are admitted", || c.running.tickets.held() == 2).await;
+        deserted(c.running.addr, OTHER).await;
+        assert_eq!(c.running.tickets.held(), 2);
         let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
         c.session
             .send(&maknae_proto::desired::StandingDown::State(capture::state(
@@ -1509,18 +1499,21 @@ mod tests {
         let early = tokio::time::timeout(Duration::from_millis(500), c.session.ack()).await;
         assert!(
             early.is_err(),
-            "applied while a covered tunnel is held: {early:?}"
+            "applied while a covered ticket is held: {early:?}"
         );
-        gate.notify_one();
         assert_eq!(
             c.session.ack().await.map(|a| a.applied),
-            Some(maknae_proto::desired::Applied::Through(3))
+            Some(maknae_proto::desired::Applied::Through(3)),
+            "applied once the unreported ticket is abandoned"
         );
         assert_eq!(c.running.tickets.held(), 0);
-        let mut h = String::new();
-        let _ =
-            tokio::time::timeout(Duration::from_secs(5), resolving.read_to_string(&mut h)).await;
-        assert!(!h.starts_with("HTTP/1.1 200"), "{h}");
+        assert_eq!(
+            closed_with(&fake),
+            [
+                ("ticket-1".to_owned(), "revoked".to_owned()),
+                ("ticket-2".to_owned(), "abandoned".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1641,11 +1634,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_stopped_ticket_the_engine_still_resolves_is_held_past_the_drain_until_it_reports() {
+    async fn a_stopped_ticket_the_engine_never_reports_is_held_past_the_drain_until_the_grace() {
         let fake = admitting_tasks();
         let mut f = file(fake.path(), 2_000);
-        f.bounds.resolve_ms = 1_500;
-        f.bounds.drain_ms = 200;
+        abandoning_soon(&mut f);
         let (journal, _lines) = capture::journal();
         let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
         let p = proxy_resolving(&f, me(), lookup, journal, Arc::new(NeverResolves)).unwrap();
@@ -1653,26 +1645,22 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let engine = p.engine.clone();
         tokio::spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        let request = "CONNECT stalled.example:443 HTTP/1.1\r\nHost: stalled.example:443\r\n";
-        s.write_all(format!("{request}{}\r\n", basic(SENTINEL)).as_bytes())
-            .await
-            .unwrap();
-        eventually("the ticket is admitted", || p.tickets.held() == 1).await;
+        deserted(addr, SENTINEL).await;
+        assert_eq!(p.tickets.held(), 1);
         let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
         assert_eq!(p.tickets.replace_stops(hobi), 1);
         tokio::time::sleep(Duration::from_millis(800)).await;
         assert_eq!(
             p.tickets.held_covered(),
             1,
-            "held past the drain while the engine may still connect"
+            "held past the drain while the engine may still act for it"
         );
-        eventually("the engine reports it", || closes_seen(&fake) == 1).await;
+        eventually("the ticket is abandoned", || p.tickets.held() == 0).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             closed_with(&fake),
-            [("ticket-1".to_owned(), "refused: connect".to_owned())]
+            [("ticket-1".to_owned(), "abandoned".to_owned())]
         );
-        assert_eq!(p.tickets.held(), 0);
     }
 
     #[test]
