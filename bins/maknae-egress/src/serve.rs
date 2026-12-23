@@ -2000,6 +2000,91 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_prompt_stops_uploading_before_its_state_is_applied() {
+        use maknae_vault::standing::Apply;
+        fips();
+        let rt = crate::test_frames::runtime();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let provider = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut seen = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let (head_end, content_length) = loop {
+                let n = s.read(&mut buf[..1024]).unwrap();
+                assert_ne!(n, 0, "the egress closed before sending its head");
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(brk) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&seen[..brk]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .expect("a content-length");
+                    break (brk + 4, len);
+                }
+            };
+            started_tx.send(()).unwrap();
+            go_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+            let mut received = seen.len() - head_end;
+            let closed = loop {
+                if received >= content_length {
+                    break false;
+                }
+                match s.read(&mut buf) {
+                    Ok(0) => break true,
+                    Ok(n) => received += n,
+                    Err(e) => break e.kind() != std::io::ErrorKind::WouldBlock,
+                }
+            };
+            (content_length, received, closed)
+        });
+        let turns = Turns::default();
+        let mut r = request(ALICE);
+        r.endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        r.scope = person(1000);
+        r.turns = vec![maknae_proto::Turn::User {
+            content: vec![ContentBlock::Text {
+                text: SecretText::from(zeroize::Zeroizing::new("x".repeat(12 * 1024 * 1024))),
+            }],
+        }];
+        let (stopping, rt) = (turns.clone(), &rt);
+        let (out, reply, open_when_applied) = std::thread::scope(|scope| {
+            let stopper = scope.spawn(move || {
+                started
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the prompt reached the provider");
+                let applied = rt.block_on(stopping.apply(maknae_proto::desired::State {
+                    epoch: 1,
+                    generation: 1,
+                    stopped: vec![Resource::User(1000)],
+                }));
+                assert_eq!(applied, Ok(()));
+                let open = crate::test_frames::open_to(port);
+                go.send(()).unwrap();
+                open
+            });
+            let (out, reply) = served_with_in(prefixed(&encoded(&r)), &turns, provider_call(rt));
+            (out, reply, stopper.join().unwrap())
+        });
+        assert_eq!(
+            open_when_applied, 0,
+            "applied while the provider connection was open"
+        );
+        assert_eq!(out, Err(ServeError::Stopped));
+        assert_eq!(reply, Some(EgressSocketReply::StoppedInFlight));
+        let (content_length, received, closed) = provider.join().unwrap();
+        eprintln!("content-length {content_length}, received {received}, closed={closed}");
+        assert!(
+            closed && received < content_length,
+            "{received} of {content_length}"
+        );
+    }
+
+    #[test]
     fn an_aborted_turn_of_one_person_leaves_anothers_running() {
         fips();
         let rt = crate::test_frames::runtime();

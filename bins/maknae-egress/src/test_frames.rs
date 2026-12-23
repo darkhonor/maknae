@@ -104,6 +104,24 @@ pub(crate) fn request(key: &str) -> EgressFrameRequest {
     }
 }
 
+/// Sockets in this process whose remote end is `port`; one already closed has no inode.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_to(port: u16) -> usize {
+    let port = format!(":{port:04X}");
+    std::fs::read_to_string("/proc/self/net/tcp")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|row| row.split_whitespace().collect::<Vec<_>>())
+        .filter(|cols| cols[2].ends_with(&port) && cols[9] != "0")
+        .count()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn open_to(_: u16) -> usize {
+    0
+}
+
 pub(crate) fn encoded_frame(f: &EgressFrame) -> Vec<u8> {
     maknae_proto::encode_egress_frame(f, maknae_proto::EGRESS_REQUEST_FRAME_ENCODE_BYTES)
         .unwrap()

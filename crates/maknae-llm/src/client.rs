@@ -19,6 +19,7 @@
 
 use crate::{take_capped, to_prompt_reply, ChatRequest, Completion, ReplyError};
 use maknae_io::MaknaeSecret;
+use std::future::Future;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -87,6 +88,27 @@ pub async fn chat_completion(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<Completion, CallError> {
+    call(
+        reqwest::Client::builder(),
+        endpoint,
+        api_key,
+        req,
+        offered,
+        timeout,
+        max_body_bytes,
+    )
+    .await
+}
+
+async fn call(
+    builder: reqwest::ClientBuilder,
+    endpoint: &str,
+    api_key: &MaknaeSecret,
+    req: &ChatRequest<'_>,
+    offered: &[crate::OfferedTool],
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<Completion, CallError> {
     // THE FIPS GATE, and it is not decorative. `rustls-no-provider` means
     // reqwest installs NO crypto provider of its own — building a client with
     // none configured panics, which is exactly the pin's purpose: the process
@@ -97,7 +119,7 @@ pub async fn chat_completion(
     maknae_crypto::assert_fips_provider()
         .map_err(|e| CallError::Transport(format!("refusing to call a provider: {e}")))?;
 
-    let client = reqwest::Client::builder()
+    let client = builder
         .timeout(timeout)
         // No redirect following: a redirect is a new destination, and the
         // destination is what the PDP decided on. Following one silently would
@@ -112,11 +134,29 @@ pub async fn chat_completion(
         .build()
         .map_err(|e| CallError::Transport(e.to_string()))?;
 
-    let resp = client
+    let request = client
         .post(endpoint)
         .bearer_auth(api_key.expose())
         .json(req)
-        .send()
+        .build()
+        .map_err(|e| CallError::Transport(e.to_string()))?;
+    let body = on_own_runtime(exchange(client, request, max_body_bytes)).await?;
+
+    let parsed = serde_json::from_slice(&body).map_err(|e| CallError::Reply {
+        error: ReplyError::Malformed(e.to_string()),
+        usage: None,
+    })?;
+    let usage = crate::usage_of(&parsed);
+    to_prompt_reply(parsed, offered).map_err(|error| CallError::Reply { error, usage })
+}
+
+async fn exchange(
+    client: reqwest::Client,
+    request: reqwest::Request,
+    max_body_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, CallError> {
+    let resp = client
+        .execute(request)
         .await
         .map_err(|e| CallError::Transport(e.to_string()))?;
 
@@ -182,11 +222,339 @@ pub async fn chat_completion(
             });
         }
     }
+    Ok(body)
+}
 
-    let parsed = serde_json::from_slice(&body).map_err(|e| CallError::Reply {
-        error: ReplyError::Malformed(e.to_string()),
-        usage: None,
-    })?;
-    let usage = crate::usage_of(&parsed);
-    to_prompt_reply(parsed, offered).map_err(|error| CallError::Reply { error, usage })
+/// Runs `call` on a runtime of its own, on a thread of its own. The runtime, and with it every
+/// connection the call opened, is shut down before this returns or its drop completes.
+async fn on_own_runtime<T: Send + 'static>(
+    call: impl Future<Output = Result<T, CallError>> + Send + 'static,
+) -> Result<T, CallError> {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new()
+        .name("maknae-llm-call".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = answer.send(Err(CallError::Transport(e.to_string())));
+                    return;
+                }
+            };
+            let out = rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = stopped => None,
+                    out = call => Some(out),
+                }
+            });
+            rt.shutdown_background();
+            if let Some(out) = out {
+                let _ = answer.send(out);
+            }
+        })
+        .map_err(|e| CallError::Transport(e.to_string()))?;
+    let owned = Owned {
+        stop: Some(stop),
+        thread: Some(thread),
+    };
+    let out = answered.await.unwrap_or_else(|_| {
+        Err(CallError::Transport(
+            "the provider call ended without an answer".into(),
+        ))
+    });
+    drop(owned);
+    out
+}
+
+struct Owned {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_crypto::rcgen;
+    use maknae_crypto::rustls;
+    use std::io::{ErrorKind, Read};
+    use std::net::TcpListener;
+    use std::sync::{mpsc, Arc};
+
+    const PROMPT_BYTES: usize = 12 * 1024 * 1024;
+
+    #[derive(Debug)]
+    struct Upload {
+        content_length: usize,
+        before_cut: usize,
+        after_cut: usize,
+        closed: bool,
+    }
+
+    enum Cut {
+        Dropped,
+        TimedOut,
+    }
+
+    struct Provider {
+        url: String,
+        port: u16,
+        builder: reqwest::ClientBuilder,
+        started: mpsc::Receiver<()>,
+        go: mpsc::Sender<()>,
+        upload: std::thread::JoinHandle<Upload>,
+    }
+
+    fn tls_pair() -> (Arc<rustls::ServerConfig>, reqwest::Certificate) {
+        let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(vec![]).unwrap();
+        leaf_params.subject_alt_names = vec![rcgen::SanType::IpAddress(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+        )];
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
+            .unwrap();
+        let cfg = maknae_crypto::tls::server_builder(&maknae_crypto::policy().unwrap().tls)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone(), ca.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        let root = reqwest::Certificate::from_der(ca.der()).unwrap();
+        (Arc::new(cfg), root)
+    }
+
+    fn provider(tls: bool) -> Provider {
+        maknae_crypto::init().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (server, builder, scheme) = if tls {
+            let (cfg, root) = tls_pair();
+            let builder = reqwest::Client::builder().tls_certs_only([root]);
+            (Some(cfg), builder, "https")
+        } else {
+            (None, reqwest::Client::builder(), "http")
+        };
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        let upload = std::thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut stream: Box<dyn Read> = match server {
+                Some(cfg) => Box::new(rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(cfg).unwrap(),
+                    tcp,
+                )),
+                None => Box::new(tcp),
+            };
+            read_cut_upload(&mut *stream, started_tx, go_rx)
+        });
+        Provider {
+            url: format!("{scheme}://{addr}/v1/chat/completions"),
+            port: addr.port(),
+            builder,
+            started,
+            go,
+            upload,
+        }
+    }
+
+    fn read_cut_upload(
+        s: &mut dyn Read,
+        started: mpsc::Sender<()>,
+        go: mpsc::Receiver<()>,
+    ) -> Upload {
+        let mut seen = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let (head_end, content_length) = loop {
+            let n = s.read(&mut buf[..1024]).unwrap();
+            assert_ne!(n, 0, "the client closed before sending its head");
+            seen.extend_from_slice(&buf[..n]);
+            if let Some(brk) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&seen[..brk]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .expect("a content-length");
+                break (brk + 4, len);
+            }
+        };
+        while seen.len() < head_end + 1024 {
+            let n = s.read(&mut buf[..1024]).unwrap();
+            seen.extend_from_slice(&buf[..n]);
+        }
+        let before_cut = seen.len() - head_end;
+        started.send(()).unwrap();
+        go.recv_timeout(Duration::from_secs(60)).unwrap();
+        let mut after_cut = 0;
+        let closed = loop {
+            if before_cut + after_cut >= content_length {
+                break false;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => after_cut += n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    break false
+                }
+                Err(_) => break true,
+            }
+        };
+        Upload {
+            content_length,
+            before_cut,
+            after_cut,
+            closed,
+        }
+    }
+
+    fn big_request(content: &str) -> ChatRequest<'_> {
+        ChatRequest {
+            model: "m",
+            messages: vec![crate::ChatMessage::user(maknae_proto::SecretText::from(
+                Zeroizing::new(content.to_string()),
+            ))],
+            tools: vec![],
+            tool_choice: None,
+            reasoning_effort: None,
+            max_completion_tokens: None,
+            max_tokens: None,
+            stream: false,
+        }
+    }
+
+    static ONE_CALL_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Sockets in this process whose remote end is `port`; one already closed has no inode.
+    #[cfg(target_os = "linux")]
+    fn open_to(port: u16) -> usize {
+        let port = format!(":{port:04X}");
+        std::fs::read_to_string("/proc/self/net/tcp")
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|row| row.split_whitespace().collect::<Vec<_>>())
+            .filter(|cols| cols[2].ends_with(&port) && cols[9] != "0")
+            .count()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_to(_: u16) -> usize {
+        0
+    }
+
+    async fn cut_mid_upload(tls: bool, cut: Cut) -> Upload {
+        let _one = ONE_CALL_AT_A_TIME.lock().await;
+        let p = provider(tls);
+        let key = MaknaeSecret::new(Zeroizing::new("sk-test".to_string())).unwrap();
+        let content = "x".repeat(PROMPT_BYTES);
+        let req = big_request(&content);
+        let started = p.started;
+        match cut {
+            Cut::Dropped => {
+                let started = tokio::task::spawn_blocking(move || {
+                    started.recv_timeout(Duration::from_secs(20))
+                });
+                let mut call = Box::pin(call(
+                    p.builder,
+                    &p.url,
+                    &key,
+                    &req,
+                    &[],
+                    Duration::from_secs(60),
+                    1024,
+                ));
+                tokio::select! {
+                    biased;
+                    r = started => r.unwrap().expect("the provider read the start of the body"),
+                    r = &mut call => panic!("the call ended before it was cut: {r:?}"),
+                }
+                if cfg!(target_os = "linux") {
+                    assert_eq!(
+                        open_to(p.port),
+                        1,
+                        "the call holds its connection until cut"
+                    );
+                }
+                let cutting = std::time::Instant::now();
+                drop(call);
+                assert!(
+                    cutting.elapsed() < Duration::from_secs(5),
+                    "the cut waited on the call"
+                );
+            }
+            Cut::TimedOut => {
+                let r = call(
+                    p.builder,
+                    &p.url,
+                    &key,
+                    &req,
+                    &[],
+                    Duration::from_secs(2),
+                    1024,
+                )
+                .await;
+                assert!(matches!(r, Err(CallError::Transport(_))), "{r:?}");
+            }
+        }
+        assert_eq!(open_to(p.port), 0, "the call's connection outlived it");
+        p.go.send(()).unwrap();
+        let upload = p.upload;
+        let upload = tokio::task::spawn_blocking(move || upload.join().unwrap())
+            .await
+            .unwrap();
+        eprintln!(
+            "tls={tls}: content-length {}, {} body bytes before the cut, {} after, closed={}",
+            upload.content_length, upload.before_cut, upload.after_cut, upload.closed
+        );
+        upload
+    }
+
+    fn assert_stopped(u: &Upload) {
+        assert!(u.closed, "the connection outlived its call: {u:?}");
+        assert!(
+            u.before_cut + u.after_cut < u.content_length,
+            "the whole body went after the cut: {u:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_call_closes_its_connection_before_the_rest_of_the_body_goes() {
+        assert_stopped(&cut_mid_upload(false, Cut::Dropped).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_tls_call_closes_its_connection_before_the_rest_of_the_body_goes() {
+        assert_stopped(&cut_mid_upload(true, Cut::Dropped).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_call_closes_its_connection_before_the_rest_of_the_body_goes() {
+        assert_stopped(&cut_mid_upload(false, Cut::TimedOut).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_tls_call_closes_its_connection_before_the_rest_of_the_body_goes() {
+        assert_stopped(&cut_mid_upload(true, Cut::TimedOut).await);
+    }
 }
