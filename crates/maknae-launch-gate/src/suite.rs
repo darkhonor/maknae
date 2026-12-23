@@ -197,6 +197,16 @@ impl Rig {
         )
     }
 
+    pub fn open_fed_gate(&self) -> Result<(Arc<Gate>, crate::StopFeed), GateError> {
+        Gate::open_fed(
+            &self.state_dir(),
+            self.trust(),
+            TRUST_DOMAIN,
+            self.euid,
+            self.clock(),
+        )
+    }
+
     pub fn unsigned(&self, id: u8, task: Option<TaskId>) -> WireObligation {
         let mut params = BTreeMap::from([
             (
@@ -296,6 +306,107 @@ impl Rig {
 
     pub fn seen_ids(&self) -> BTreeMap<[u8; 16], u64> {
         ciborium::from_reader(self.read_state(SEEN_FILE).as_slice()).expect("seen ids")
+    }
+}
+
+/// The kernel's end of a person's helper's component socket, which the helper's reporter
+/// connects to at once.
+pub struct FakeKernel {
+    pub reporter: Arc<crate::report::Reporter>,
+    link: tokio::task::JoinHandle<Option<tokio::net::UnixStream>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for FakeKernel {
+    fn drop(&mut self) {
+        self.link.abort();
+    }
+}
+
+impl FakeKernel {
+    /// A kernel that sends nothing until the test does, on [`FakeKernel::link`].
+    pub fn bind(stops: crate::StopFeed) -> FakeKernel {
+        Self::serving(stops, false)
+    }
+
+    /// A kernel whose first state stops nothing, and which then holds the link open.
+    pub fn nothing_stopped(stops: crate::StopFeed) -> FakeKernel {
+        Self::serving(stops, true)
+    }
+
+    fn serving(stops: crate::StopFeed, nothing_stopped: bool) -> FakeKernel {
+        let dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("a private directory");
+        let path = dir.path().join("component.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("a component socket");
+        let reporter = Arc::new(crate::report::Reporter::connect(
+            path,
+            Arc::new(|_: &str| {}),
+            Arc::new(stops),
+        ));
+        let link = tokio::spawn(async move {
+            let (mut link, _) = tokio::time::timeout(WAIT, listener.accept())
+                .await
+                .expect("the reporter connects at once")
+                .expect("an accepted link");
+            if !nothing_stopped {
+                return Some(link);
+            }
+            send_state(&mut link, 1, Vec::new()).await;
+            let _ = tokio::io::copy(&mut link, &mut tokio::io::sink()).await;
+            None
+        });
+        FakeKernel {
+            reporter,
+            link,
+            _dir: dir,
+        }
+    }
+
+    /// The reporter's connection, for a kernel from [`FakeKernel::bind`].
+    pub async fn link(&mut self) -> tokio::net::UnixStream {
+        tokio::time::timeout(WAIT, &mut self.link)
+            .await
+            .expect("a link in time")
+            .expect("the accept ran")
+            .expect("a kernel that sends its own states")
+    }
+}
+
+/// Sends the state stopping `stopped` and reads the helper's acks until it is applied.
+pub async fn send_state(
+    link: &mut tokio::net::UnixStream,
+    generation: u64,
+    stopped: Vec<maknae_proto::desired::Resource>,
+) {
+    use maknae_proto::component::{ComponentReply, ComponentUp};
+    use maknae_proto::desired::{Applied, State};
+    use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let state = ComponentReply::State(State {
+        epoch: 3,
+        generation,
+        stopped,
+    });
+    link.write_all(&encode_frame(&state).unwrap())
+        .await
+        .unwrap();
+    loop {
+        let mut prefix = [0u8; 4];
+        tokio::time::timeout(WAIT, link.read_exact(&mut prefix))
+            .await
+            .expect("an ack in time")
+            .unwrap();
+        let len = frame_len::<ComponentUp>(prefix).unwrap();
+        let mut frame = vec![0u8; 4 + len];
+        frame[..4].copy_from_slice(&prefix);
+        link.read_exact(&mut frame[4..]).await.unwrap();
+        match decode_frame::<ComponentUp>(&frame).unwrap() {
+            ComponentUp::Ack(ack) if ack.applied == Applied::Through(generation) => return,
+            ComponentUp::Ack(_) | ComponentUp::Report(_) => {}
+        }
     }
 }
 

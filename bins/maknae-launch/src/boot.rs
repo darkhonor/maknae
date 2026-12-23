@@ -12,7 +12,7 @@ use maknae_config::{
 use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::{Anchor, AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
-use maknae_launch_gate::{Clock, Gate, GateError};
+use maknae_launch_gate::{Clock, Gate, GateError, StopFeed};
 use maknae_vault::TrustBundle;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -36,6 +36,7 @@ pub struct GateInputs {
 
 pub struct Booted {
     pub gate: Arc<Gate>,
+    pub stops: StopFeed,
     pub listener: UnixListener,
     pub warnings: Vec<String>,
 }
@@ -205,17 +206,29 @@ pub fn boot(
     tmpfs: bool,
     gate: GateInputs,
 ) -> Result<Booted, BootError> {
-    let gated = boot_for_orders(runtime_dir, state_dir, site, swaps, tmpfs, gate)?;
+    let warnings = admissible(runtime_dir, site, swaps, tmpfs)?;
+    enrolled(gate.is_agent, gate.uid, gate.agents)?;
+    let (gate, stops) = Gate::open_fed(
+        state_dir,
+        gate.trust,
+        &gate.trust_domain,
+        gate.uid,
+        gate.clock,
+    )
+    .map_err(BootError::Gate)?;
     let listener = bind(socket_dir)?;
     Ok(Booted {
-        gate: gated.gate,
+        gate,
+        stops,
         listener,
-        warnings: gated.warnings,
+        warnings,
     })
 }
 
+/// A person's helper's gate comes with the feed for the kernel's stop state; an agent's has none.
 pub struct Gated {
     pub gate: Arc<Gate>,
+    pub stops: Option<StopFeed>,
     pub warnings: Vec<String>,
 }
 
@@ -239,6 +252,7 @@ pub fn boot_as(
     let booted = boot(runtime_dir, socket_dir, state_dir, site, swaps, tmpfs, gate)?;
     let gated = Gated {
         gate: booted.gate,
+        stops: Some(booted.stops),
         warnings: booted.warnings,
     };
     Ok((gated, Some(booted.listener)))
@@ -254,23 +268,7 @@ pub fn boot_for_orders(
     tmpfs: bool,
     gate: GateInputs,
 ) -> Result<Gated, BootError> {
-    if !tmpfs {
-        return Err(BootError::NotTmpfs(runtime_dir.to_path_buf()));
-    }
-    let exposed: Vec<String> = swaps
-        .iter()
-        .filter(|s| s.kind == SwapKind::Unencrypted)
-        .map(|s| s.name.clone())
-        .collect();
-    if !exposed.is_empty() && !site.allow_unencrypted_swap {
-        return Err(BootError::UnencryptedSwap(exposed));
-    }
-    let warnings = exposed
-        .iter()
-        .map(|name| {
-            format!("swap {name} is not encrypted; {SITE_FILE} swap.allow_unencrypted admits it")
-        })
-        .collect();
+    let warnings = admissible(runtime_dir, site, swaps, tmpfs)?;
     enrolled(gate.is_agent, gate.uid, gate.agents)?;
     let opened = Gate::open(
         state_dir,
@@ -282,8 +280,35 @@ pub fn boot_for_orders(
     .map_err(BootError::Gate)?;
     Ok(Gated {
         gate: Arc::new(opened),
+        stops: None,
         warnings,
     })
+}
+
+/// The host checks every helper passes before its gate opens; its warnings.
+fn admissible(
+    runtime_dir: &Path,
+    site: &LaunchFile,
+    swaps: &[SwapDevice],
+    tmpfs: bool,
+) -> Result<Vec<String>, BootError> {
+    if !tmpfs {
+        return Err(BootError::NotTmpfs(runtime_dir.to_path_buf()));
+    }
+    let exposed: Vec<String> = swaps
+        .iter()
+        .filter(|s| s.kind == SwapKind::Unencrypted)
+        .map(|s| s.name.clone())
+        .collect();
+    if !exposed.is_empty() && !site.allow_unencrypted_swap {
+        return Err(BootError::UnencryptedSwap(exposed));
+    }
+    Ok(exposed
+        .iter()
+        .map(|name| {
+            format!("swap {name} is not encrypted; {SITE_FILE} swap.allow_unencrypted admits it")
+        })
+        .collect())
 }
 
 pub const PROBE: &str = "probe";

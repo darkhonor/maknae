@@ -241,22 +241,65 @@ pub struct Gate {
     uid: u32,
     clock: Clock,
     places: Arc<watch::Sender<usize>>,
+    applied: watch::Sender<bool>,
     state: Mutex<State>,
     #[cfg(any(test, feature = "test-support"))]
     hooks: Hooks,
 }
 
+/// How long a launch at a person's helper waits for the kernel's first stop state: one connect
+/// to the component socket and one reconnect after the shortest backoff.
+pub const FIRST_STATE_WITHIN: Duration =
+    crate::report::REPORT_IO_TIMEOUT.saturating_add(crate::report::BACKOFF_MIN);
+
+/// What applies the kernel's stop state to a person's helper's gate, which admits nothing until
+/// this has applied a first one.
+#[derive(Clone)]
+pub struct StopFeed(Arc<Gate>);
+
 impl Gate {
-    /// `uid` is the subject uid every obligation must name. The state directory and its file
-    /// must be owned by the effective uid and private to it, or the gate does not open. A
-    /// missing seen-id file is a first run; one that does not decode refuses every launch and is
-    /// never overwritten.
+    /// A gate whose launches all come from the kernel's orders, which the kernel checks against
+    /// its own stops as it sends them. `uid` is the subject uid every obligation must name. The
+    /// state directory and its file must be owned by the effective uid and private to it, or the
+    /// gate does not open. A missing seen-id file is a first run; one that does not decode
+    /// refuses every launch and is never overwritten.
     pub fn open(
         state_dir: &Path,
         trust: Arc<TrustBundle>,
         trust_domain: &str,
         uid: u32,
         clock: Clock,
+    ) -> Result<Gate, GateError> {
+        Self::opened(state_dir, trust, trust_domain, uid, clock, true)
+    }
+
+    /// [`Gate::open`] for a person's helper, which takes launches from the person's own session:
+    /// it refuses every launch until its [`StopFeed`] has applied the kernel's first state.
+    pub fn open_fed(
+        state_dir: &Path,
+        trust: Arc<TrustBundle>,
+        trust_domain: &str,
+        uid: u32,
+        clock: Clock,
+    ) -> Result<(Arc<Gate>, StopFeed), GateError> {
+        let gate = Arc::new(Self::opened(
+            state_dir,
+            trust,
+            trust_domain,
+            uid,
+            clock,
+            false,
+        )?);
+        Ok((Arc::clone(&gate), StopFeed(gate)))
+    }
+
+    fn opened(
+        state_dir: &Path,
+        trust: Arc<TrustBundle>,
+        trust_domain: &str,
+        uid: u32,
+        clock: Clock,
+        applied: bool,
     ) -> Result<Gate, GateError> {
         let dir = StateDir::open(state_dir).map_err(|e| match e {
             IoError::Locked { path } => GateError::Held(path),
@@ -270,6 +313,7 @@ impl Gate {
             uid,
             clock,
             places: Arc::new(watch::Sender::new(0)),
+            applied: watch::Sender::new(applied),
             state: Mutex::new(State {
                 seen,
                 running: BTreeMap::new(),
@@ -400,7 +444,7 @@ impl Gate {
         if !inputs_match(signed, inputs) {
             return Err(Refusal::Inputs);
         }
-        if st.stops.refusing(&self.scope()).is_some() {
+        if !*self.applied.borrow() || st.stops.refusing(&self.scope()).is_some() {
             return Err(Refusal::Stopped);
         }
         let cut = st.cut(reg);
@@ -525,7 +569,16 @@ impl Gate {
     pub fn replace_stops(&self, stopped: Vec<Resource>) -> usize {
         let mut st = self.lock();
         st.stops.replace(stopped);
+        self.applied.send_replace(true);
         self.cut_covered(&mut st)
+    }
+
+    /// Waits, holding no lock, until a first stop state has been applied or
+    /// [`FIRST_STATE_WITHIN`] has passed; a gate still without one refuses the launch.
+    pub async fn first_state(&self) {
+        let mut applied = self.applied.subscribe();
+        let _ =
+            tokio::time::timeout(FIRST_STATE_WITHIN, applied.wait_for(|applied| *applied)).await;
     }
 
     fn cut_covered(&self, st: &mut State) -> usize {
@@ -626,24 +679,24 @@ impl Gate {
     }
 }
 
-impl Apply for Gate {
+impl Apply for StopFeed {
     fn apply(&self, state: StopState<Resource>) -> BoxFuture<'_, Result<(), ApplyFailure>> {
-        self.replace_stops(state.stopped);
-        Box::pin(self.covered_ended())
+        self.0.replace_stops(state.stopped);
+        Box::pin(self.0.covered_ended())
     }
 
     fn settled(&self) -> bool {
-        self.covered_running() == 0
+        self.0.covered_running() == 0
     }
 
     fn stop_everything(&self) -> BoxFuture<'_, ()> {
         {
-            let mut st = self.lock();
+            let mut st = self.0.lock();
             st.stops.stop_everything();
-            self.cut_covered(&mut st);
+            self.0.cut_covered(&mut st);
         }
         Box::pin(async move {
-            let _ = self.covered_ended().await;
+            let _ = self.0.covered_ended().await;
         })
     }
 }
@@ -1161,16 +1214,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_gates_apply_ends_only_when_each_cut_launch_has_ended() {
         let r = rig();
-        let g = r.open_gate().unwrap();
+        let (g, feed) = r.open_fed_gate().unwrap();
+        assert_eq!(feed.apply(stop_state(0, Vec::new())).await, Ok(()));
         let ob = r.signed(1, None);
         let running = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
-        let mut applying = g.apply(stop_state(1, vec![Resource::User(r.euid())]));
+        let mut applying = feed.apply(stop_state(1, vec![Resource::User(r.euid())]));
         assert_eq!(
             running.cut.now(),
             Some(Cut::Stopped),
             "cut before any await"
         );
-        assert!(!g.settled());
+        assert!(!feed.settled());
         assert!(
             tokio::time::timeout(Duration::from_secs(1), &mut applying)
                 .await
@@ -1179,28 +1233,29 @@ mod tests {
         );
         drop(running);
         assert_eq!(applying.await, Ok(()));
-        assert!(g.settled());
-        assert_eq!(g.apply(stop_state(2, Vec::new())).await, Ok(()));
+        assert!(feed.settled());
+        assert_eq!(feed.apply(stop_state(2, Vec::new())).await, Ok(()));
         let ob = r.signed(2, None);
         let held = go(&g, 1, 2, &ob, &bare(&ob)).unwrap();
         let started = tokio::time::Instant::now();
         assert_eq!(
-            g.apply(stop_state(3, vec![Resource::Site])).await,
+            feed.apply(stop_state(3, vec![Resource::Site])).await,
             Err(ApplyFailure::StillRunning)
         );
         assert_eq!(started.elapsed(), APPLY_WITHIN);
-        assert!(!g.settled());
+        assert!(!feed.settled());
         drop(held);
-        assert!(g.settled());
+        assert!(feed.settled());
     }
 
     #[tokio::test(start_paused = true)]
     async fn stop_everything_cuts_every_launch_and_refuses_until_the_next_state() {
         let r = rig();
-        let g = r.open_gate().unwrap();
+        let (g, feed) = r.open_fed_gate().unwrap();
+        assert_eq!(feed.apply(stop_state(0, Vec::new())).await, Ok(()));
         let ob = r.signed(1, None);
         let running = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
-        let stopping = g.stop_everything();
+        let stopping = feed.stop_everything();
         assert_eq!(
             running.cut.now(),
             Some(Cut::Stopped),
@@ -1213,14 +1268,117 @@ mod tests {
         );
         drop(running);
         stopping.await;
-        assert!(g.settled());
+        assert!(feed.settled());
         assert_eq!(
             go(&g, 1, 2, &next, &bare(&next)).unwrap_err(),
             Refusal::Stopped,
             "still refused after the stop has run"
         );
-        assert_eq!(g.apply(stop_state(1, Vec::new())).await, Ok(()));
+        assert_eq!(feed.apply(stop_state(1, Vec::new())).await, Ok(()));
         assert!(ran(&g, &go(&g, 1, 2, &next, &bare(&next)).unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_before_the_first_state_waits_and_then_runs() {
+        let r = rig();
+        let (g, feed) = r.open_fed_gate().unwrap();
+        let ob = r.signed(1, None);
+        let started = tokio::time::Instant::now();
+        let waiting = {
+            let g = Arc::clone(&g);
+            tokio::spawn(async move { g.first_state().await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished(), "it waits for the first state");
+        assert_eq!(feed.apply(stop_state(1, Vec::new())).await, Ok(()));
+        waiting.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert!(ran(&g, &go(&g, 1, 1, &ob, &bare(&ob)).unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_covered_by_the_first_state_is_refused_and_never_runs() {
+        let r = rig();
+        let (g, feed) = r.open_fed_gate().unwrap();
+        let ob = r.signed(1, None);
+        assert_eq!(
+            feed.apply(stop_state(1, vec![Resource::User(r.euid())]))
+                .await,
+            Ok(())
+        );
+        g.first_state().await;
+        assert_eq!(go(&g, 1, 1, &ob, &bare(&ob)).unwrap_err(), Refusal::Stopped);
+        assert!(g.observe().launches.is_empty());
+        assert_eq!(g.covered_running(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_with_no_kernel_reachable_is_refused_at_the_bound() {
+        let r = rig();
+        let (g, _feed) = r.open_fed_gate().unwrap();
+        let ob = r.signed(1, None);
+        let started = tokio::time::Instant::now();
+        g.first_state().await;
+        assert_eq!(started.elapsed(), FIRST_STATE_WITHIN);
+        assert_eq!(go(&g, 1, 1, &ob, &bare(&ob)).unwrap_err(), Refusal::Stopped);
+        assert!(g.observe().launches.is_empty());
+        assert_eq!(
+            FIRST_STATE_WITHIN,
+            crate::report::REPORT_IO_TIMEOUT + crate::report::BACKOFF_MIN
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_launch_holds_no_lock_and_does_not_block_a_stop() {
+        let r = rig();
+        let (g, feed) = r.open_fed_gate().unwrap();
+        let waiting = {
+            let g = Arc::clone(&g);
+            tokio::spawn(async move { g.first_state().await })
+        };
+        tokio::task::yield_now().await;
+        let before = tokio::time::Instant::now();
+        g.stop_all(launcher(1), LaunchSeq(1));
+        feed.stop_everything().await;
+        let reg = g.register(launcher(2), LaunchSeq(1)).unwrap();
+        g.refuse(reg, Refusal::Frame);
+        assert_eq!(
+            before.elapsed(),
+            Duration::ZERO,
+            "nothing waited on the launch"
+        );
+        assert!(!waiting.is_finished());
+        assert_eq!(
+            feed.apply(stop_state(1, vec![Resource::User(r.euid())]))
+                .await,
+            Ok(())
+        );
+        waiting.await.unwrap();
+        let ob = r.signed(1, None);
+        assert_eq!(go(&g, 1, 1, &ob, &bare(&ob)).unwrap_err(), Refusal::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_everything_is_not_a_first_state() {
+        let r = rig();
+        let (g, feed) = r.open_fed_gate().unwrap();
+        feed.stop_everything().await;
+        let started = tokio::time::Instant::now();
+        g.first_state().await;
+        assert_eq!(started.elapsed(), FIRST_STATE_WITHIN);
+        let ob = r.signed(1, None);
+        assert_eq!(go(&g, 1, 1, &ob, &bare(&ob)).unwrap_err(), Refusal::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_for_the_kernels_orders_never_waits() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let started = tokio::time::Instant::now();
+        g.first_state().await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let ob = r.signed(1, None);
+        assert!(ran(&g, &go(&g, 1, 1, &ob, &bare(&ob)).unwrap()));
     }
 
     fn credential(bytes: &[u8]) -> maknae_io::credential::DeliveredCredential {

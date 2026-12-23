@@ -868,6 +868,7 @@ async fn invoke(entry: &str, script: &str) -> Permit {
 
 struct Helper {
     socket: PathBuf,
+    _kernel: maknae_launch_gate::suite::FakeKernel,
     served: JoinHandle<Result<(), ServeError>>,
     runtime: tempfile::TempDir,
     state: tempfile::TempDir,
@@ -1066,6 +1067,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
     });
     booted.listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(booted.listener).unwrap();
+    let kernel = maknae_launch_gate::suite::FakeKernel::nothing_stopped(booted.stops);
     let served = tokio::spawn(serve(
         listener,
         booted.gate,
@@ -1077,6 +1079,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
     ));
     Helper {
         socket: runtime.path().join(SOCKET),
+        _kernel: kernel,
         served,
         runtime,
         state,

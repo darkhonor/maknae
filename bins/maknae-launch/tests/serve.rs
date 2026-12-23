@@ -25,9 +25,10 @@ mod linux {
     };
     use maknae_launch::target::{ScriptedTarget, Target, TargetError};
     use maknae_launch_gate::report::Reporter;
-    use maknae_launch_gate::suite::{rig, Behaviour, Rig, MINUTE};
+    use maknae_launch_gate::suite::{rig, send_state, Behaviour, FakeKernel, Rig, MINUTE};
     use maknae_launch_gate::{
-        invocation_of, Gate, GateError, LaunchExit, Refusal, TOOL_OUTPUT_MAX,
+        invocation_of, Gate, GateError, LaunchExit, Refusal, StopFeed, FIRST_STATE_WITHIN,
+        TOOL_OUTPUT_MAX,
     };
     use maknae_proto::component::{
         ComponentEvent, NotStartedCause, ReportText, Resource, RuntimeStep,
@@ -93,6 +94,8 @@ mod linux {
     struct Helper {
         rig: Rig,
         gate: Arc<Gate>,
+        stops: StopFeed,
+        kernel: FakeKernel,
         scripted: Arc<ScriptedTarget>,
         socket: PathBuf,
         switches: Switches,
@@ -106,10 +109,33 @@ mod linux {
         locks: RamLocks,
         idle: impl Into<Option<Duration>>,
     ) -> Helper {
+        start_with(peer, served, locks, idle, FakeKernel::nothing_stopped)
+    }
+
+    /// A helper whose kernel sends nothing until the test does.
+    fn start_unstated() -> Helper {
+        start_with(
+            peer_uid(),
+            Served::Scripted,
+            RamLocks::process().clone(),
+            LONG,
+            FakeKernel::bind,
+        )
+    }
+
+    fn start_with(
+        peer: PeerUid,
+        served: Served,
+        locks: RamLocks,
+        idle: impl Into<Option<Duration>>,
+        kernel: fn(StopFeed) -> FakeKernel,
+    ) -> Helper {
         let idle = idle.into();
         let r = rig();
         let runtime = private_dir();
         let b = booted(&r, runtime.path());
+        let stops = b.stops.clone();
+        let kernel = kernel(b.stops);
         b.listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::UnixListener::from_std(b.listener).unwrap();
         let scripted = Arc::new(ScriptedTarget::default());
@@ -140,6 +166,8 @@ mod linux {
             socket: runtime.path().join(SOCKET),
             rig: r,
             gate,
+            stops,
+            kernel,
             scripted,
             switches,
             served,
@@ -778,72 +806,37 @@ mod linux {
         let reporter = Arc::new(Reporter::connect(
             dir.path().join("absent-component.sock"),
             Arc::new(|_: &str| {}),
-            Arc::clone(&h.gate) as Arc<dyn maknae_vault::standing::Apply>,
+            Arc::new(h.stops.clone()),
         ));
         h.switches.report_to(Arc::clone(&reporter));
         (reporter, dir)
     }
 
-    async fn stop_state(
-        kernel: &mut tokio::net::UnixStream,
-        generation: u64,
-        stopped: Vec<maknae_proto::desired::Resource>,
-    ) {
-        use maknae_proto::component::{ComponentReply, ComponentUp};
-        use maknae_proto::desired::{Applied, State};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let state = ComponentReply::State(State {
-            epoch: 3,
-            generation,
-            stopped,
-        });
-        kernel
-            .write_all(&encode_frame(&state).unwrap())
-            .await
-            .unwrap();
-        loop {
-            let mut prefix = [0u8; 4];
-            tokio::time::timeout(Duration::from_secs(10), kernel.read_exact(&mut prefix))
-                .await
-                .expect("an ack in time")
-                .unwrap();
-            let len = frame_len::<ComponentUp>(prefix).unwrap();
-            let mut frame = vec![0u8; 4 + len];
-            frame[..4].copy_from_slice(&prefix);
-            kernel.read_exact(&mut frame[4..]).await.unwrap();
-            match decode_frame::<ComponentUp>(&frame).unwrap() {
-                ComponentUp::Ack(ack) if ack.applied == Applied::Through(generation) => return,
-                ComponentUp::Ack(ack) => assert_eq!(ack.received, generation),
-                ComponentUp::Report(report) => panic!("an unexpected report: {report:?}"),
-            }
-        }
+    fn quiet(l: &mut UnixStream, within: Duration) -> bool {
+        l.set_read_timeout(Some(within)).unwrap();
+        let mut byte = [0u8; 1];
+        let quiet = matches!(
+            l.read(&mut byte),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut
+        );
+        l.set_read_timeout(Some(IO)).unwrap();
+        quiet
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_contained_persons_helper_stops_its_launches_and_refuses_new_ones() {
-        let h = start();
-        let dir = private_dir();
-        let path = dir.path().join("component.sock");
-        let component = tokio::net::UnixListener::bind(&path).unwrap();
-        let reporter = Arc::new(Reporter::connect(
-            path,
-            Arc::new(|_: &str| {}),
-            Arc::clone(&h.gate) as Arc<dyn maknae_vault::standing::Apply>,
-        ));
-        h.switches.report_to(Arc::clone(&reporter));
-        let (mut kernel, _) = tokio::time::timeout(IO, component.accept())
-            .await
-            .expect("the reporter connects at once")
-            .unwrap();
+        let mut h = start_unstated();
+        let mut kernel = h.kernel.link().await;
+        send_state(&mut kernel, 1, Vec::new()).await;
         h.scripted.set(Behaviour::Run);
         let _c = hello(&h, 1);
         let ob = h.rig.signed(1, None);
         let mut l = accepted(&h, 1, 1, &ob);
         until("the launch runs", || h.scripted.starts() == 1);
         let euid = maknae_io::effective_uid();
-        stop_state(
+        send_state(
             &mut kernel,
-            1,
+            2,
             vec![maknae_proto::desired::Resource::User(euid)],
         )
         .await;
@@ -852,7 +845,7 @@ mod linux {
         let mut next = open(&h, 1, 2, &h.rig.signed(2, None));
         assert_eq!(answer(&mut next), refused(LaunchRefusalCode::Stopped));
         assert_eq!(refusals(&h).last(), Some(&Refusal::Stopped));
-        stop_state(&mut kernel, 2, Vec::new()).await;
+        send_state(&mut kernel, 3, Vec::new()).await;
         h.scripted.set(Behaviour::Exit(0));
         let mut after = accepted(&h, 1, 3, &h.rig.signed(3, None));
         assert_eq!(
@@ -860,6 +853,77 @@ mod linux {
             WireExit::Code(0),
             "the release admits at once"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_before_the_first_state_waits_and_then_runs() {
+        let mut h = start_unstated();
+        let mut kernel = h.kernel.link().await;
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = open(&h, 1, 1, &ob);
+        assert!(quiet(&mut l, Duration::from_millis(500)), "it waits");
+        assert!(h.gate.observe().launches.is_empty());
+        send_state(&mut kernel, 1, Vec::new()).await;
+        assert_eq!(answer(&mut l), LaunchDown::Accepted, "{:?}", refusals(&h));
+        assert_eq!(exit(&mut l), WireExit::Code(0));
+        assert_eq!(h.scripted.starts(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_covered_by_the_first_state_is_refused_and_never_runs() {
+        let mut h = start_unstated();
+        let mut kernel = h.kernel.link().await;
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = open(&h, 1, 1, &ob);
+        assert!(quiet(&mut l, Duration::from_millis(300)), "it waits");
+        let euid = maknae_io::effective_uid();
+        send_state(
+            &mut kernel,
+            1,
+            vec![maknae_proto::desired::Resource::User(euid)],
+        )
+        .await;
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::Stopped));
+        assert_eq!(refusals(&h), [Refusal::Stopped]);
+        assert_eq!(h.scripted.starts(), 0);
+        assert!(h.gate.observe().launches.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_with_no_kernel_reachable_is_refused_at_the_bound() {
+        let h = start_unstated();
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let began = Instant::now();
+        let mut l = open(&h, 1, 1, &ob);
+        l.set_read_timeout(Some(FIRST_STATE_WITHIN + IO)).unwrap();
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::Stopped));
+        assert!(
+            began.elapsed() >= FIRST_STATE_WITHIN,
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(h.scripted.starts(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_link_lost_after_the_first_state_still_admits() {
+        let mut h = start_unstated();
+        let mut kernel = h.kernel.link().await;
+        send_state(&mut kernel, 1, Vec::new()).await;
+        drop(kernel);
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let began = Instant::now();
+        let mut l = accepted(&h, 1, 1, &ob);
+        assert!(
+            began.elapsed() < FIRST_STATE_WITHIN,
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(exit(&mut l), WireExit::Code(0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

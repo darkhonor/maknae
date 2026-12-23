@@ -98,7 +98,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         gate_inputs,
     )
     .map_err(|e| e.to_string())?;
-    let (gate, warnings) = (gated.gate, gated.warnings);
+    let (gate, stops, warnings) = (gated.gate, gated.stops, gated.warnings);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -183,6 +183,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         });
     };
     let idle = dirs.idle;
+    let stops = stops.ok_or("a person's helper opened no feed for the kernel's stop state")?;
     let served = runtime.block_on(async move {
         use crate::serve;
 
@@ -192,7 +193,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         let reporter = Arc::new(maknae_launch_gate::report::Reporter::connect(
             maknae_proto::component::COMPONENT_SOCKET.into(),
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
-            Arc::clone(&gate) as Arc<dyn maknae_vault::standing::Apply>,
+            Arc::new(stops),
         ));
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
             .map_err(|e| format!("systemd cannot be told the helper is ready: {e}"))?;

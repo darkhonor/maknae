@@ -34,7 +34,7 @@ use maknae_launch::podman::target::{
     Places, Podman, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
-use maknae_launch_gate::suite::{rig_in, Rig, MINUTE};
+use maknae_launch_gate::suite::{rig_in, FakeKernel, Rig, MINUTE};
 use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher, TOOL_OUTPUT_MAX};
 use maknae_loop::helper::HelperLauncher;
 use maknae_proto::launch_wire::LaunchRefusalCode;
@@ -594,6 +594,7 @@ fn shared() -> &'static Shared {
 
 struct Live {
     rig: Rig,
+    _kernel: FakeKernel,
     socket: PathBuf,
     switches: Switches,
     served: JoinHandle<Result<(), ServeError>>,
@@ -898,6 +899,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     });
     booted.listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(booted.listener).unwrap();
+    let kernel = FakeKernel::nothing_stopped(booted.stops);
     let served = tokio::spawn(serve(
         listener,
         booted.gate,
@@ -910,6 +912,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     Live {
         socket: runtime.path().join(SOCKET),
         rig,
+        _kernel: kernel,
         switches,
         served,
         runtime,
