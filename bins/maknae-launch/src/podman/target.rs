@@ -311,7 +311,7 @@ async fn killed(cgroup: &dyn CgroupOps, say: fn(&str), name: &str) {
 pub async fn drained(killed: &[&dyn CgroupOps]) {
     for cgroup in killed {
         for _ in 0..GRACE_POLLS {
-            if !cgroup.populated().unwrap_or(false) {
+            if matches!(cgroup.populated(), Ok(false)) {
                 break;
             }
             tokio::time::sleep(POPULATED_POLL).await;
@@ -4966,6 +4966,18 @@ mod tests {
         }
         assert!(b.verbs().iter().any(|v| v == "rm"));
         assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_waits_out_its_bound_for_a_cgroup_it_cannot_read() {
+        let empty = RecordingCgroup::new(UNIT);
+        let unreadable = RecordingCgroup::new(UNIT);
+        unreadable.fail(CgroupOp::Populated);
+        let before = tokio::time::Instant::now();
+        drained(&[&empty]).await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        drained(&[&unreadable]).await;
+        assert_eq!(before.elapsed(), POPULATED_POLL * GRACE_POLLS);
     }
 
     #[tokio::test(start_paused = true)]

@@ -2516,6 +2516,31 @@ async fn a_stop_that_lands_while_the_relay_is_awaited_withholds_output_in_memory
 }
 
 #[tokio::test]
+async fn a_stop_that_lands_after_the_launch_exits_withholds_its_output() {
+    let h = harness(Options::default()).await;
+    let (at, go) = h.server.hook("run.relay");
+    let ob = h.rig.signed(29, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    reached(at).await;
+    let mut control = h.control().await;
+    write_framed(&mut control, &state(1, vec![Resource::User(me())]))
+        .await
+        .unwrap();
+    h.until(|h| !h.server.settled()).await;
+    go.send(()).unwrap();
+    assert!(closed(&mut l.relay).await, "no output byte is sent");
+    applied(&mut control, 1).await;
+    h.until(|h| h.held.held().contains(&inv)).await;
+    h.stop(&mut control, 2, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(9)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
 async fn held_output_with_no_scope_is_withheld_while_any_stop_is_in_force() {
     let h = harness(Options::default()).await;
     let (ob, inv) = held_on_disk(&h, 26).await;

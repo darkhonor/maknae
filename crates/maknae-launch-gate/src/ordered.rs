@@ -277,7 +277,6 @@ fn frames_of(outcome: &HeldLaunch) -> Vec<RunOutput> {
     frames
 }
 
-/// Whether every frame was written within `within`.
 async fn down<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T, within: Duration) -> bool {
     matches!(
         tokio::time::timeout(within, write_framed(w, v)).await,
@@ -285,6 +284,7 @@ async fn down<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T, within: Durati
     )
 }
 
+/// Whether every frame was written within `within`.
 async fn send_output(relay: &mut UnixStream, frames: &[RunOutput], within: Duration) -> bool {
     let sent = async {
         for frame in frames {
@@ -810,6 +810,12 @@ impl OrderServer {
         let mut outcome = Some(outcome);
         let mut sent = false;
         while let Some(mut relay) = self.relay_or_publish(&live, &mut outcome).await {
+            self.at("run.relay").await;
+            // A stopped outcome carries no tool output, only its end.
+            if exit != WireExit::Stopped && self.running().withholding(Some(&live.scope)) {
+                drop(relay);
+                continue;
+            }
             if send_output(&mut relay, &frames, self.within).await {
                 sent = true;
                 self.at("run.sent").await;
