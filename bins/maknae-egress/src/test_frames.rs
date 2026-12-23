@@ -33,6 +33,22 @@ pub(crate) fn bounds() -> EgressBounds {
     }
 }
 
+pub(crate) fn persons_scope() -> maknae_proto::desired::WorkScope {
+    maknae_proto::desired::WorkScope {
+        uid: 1000,
+        agent: None,
+        task: None,
+    }
+}
+
+pub(crate) fn coders_scope() -> maknae_proto::desired::WorkScope {
+    maknae_proto::desired::WorkScope {
+        uid: 2001,
+        agent: Some("coder".into()),
+        task: None,
+    }
+}
+
 pub(crate) fn request(key: &str) -> EgressFrameRequest {
     EgressFrameRequest {
         deadline_ms: None,
@@ -43,6 +59,7 @@ pub(crate) fn request(key: &str) -> EgressFrameRequest {
         key_field: "api_key".into(),
         reasoning_effort: None,
         conversation: "conv1".into(),
+        scope: persons_scope(),
         turns: vec![maknae_proto::Turn::User {
             content: vec![ContentBlock::Text {
                 text: SecretText::from(zeroize::Zeroizing::new("hi".into())),
@@ -170,6 +187,7 @@ pub(crate) fn tasker_reach(server: &str) -> ReachRequest {
             sealed: maknae_proto::SealedKey::new(vec![7; 200]).unwrap(),
         },
         vec![repo_ask("o/r")],
+        persons_scope(),
     )
     .unwrap()
 }
@@ -187,6 +205,7 @@ pub(crate) fn agent_reach(server: &str, app: &str) -> ReachRequest {
             }],
         },
         vec![repo_ask("o/r")],
+        coders_scope(),
     )
     .unwrap()
 }

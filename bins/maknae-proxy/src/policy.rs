@@ -119,6 +119,7 @@ pub(crate) fn settle(
             expires_at_unix_ms,
             screen,
             attribution,
+            scope: _,
         }) => {
             let expires_in =
                 Duration::from_millis(expires_at_unix_ms).saturating_sub(since_epoch());
@@ -318,6 +319,11 @@ mod tests {
             expires_at_unix_ms,
             screen: ScreenRule::Literal("192.0.2.7".parse().unwrap()),
             attribution: format!("subject=sentinel-566; invocation={ticket}"),
+            scope: maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
         }
     }
 

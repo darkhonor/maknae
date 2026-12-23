@@ -21,6 +21,7 @@ use maknae_kernel::{
 use maknae_loop::agent::{AgentPlane, PersonaFiles, PersonaRead, TaskTrust};
 use maknae_loop::keys::{AgentKeys, WrappedRead};
 use maknae_loop::plane::{Dial, LoopPlane};
+use maknae_proto::desired::{TaskRun, WorkScope};
 use maknae_proto::{
     ContentBlock, Payload, PromptReply, ProposedToolCall, RespResult, SecretText, TaskClose,
     TaskId, TaskState, TaskSubmission, Turn, Verb,
@@ -133,6 +134,7 @@ struct Model {
     agent: &'static str,
     replies: Mutex<VecDeque<Result<PromptReply, maknae_kernel::EgressFailure>>>,
     seen: Mutex<Vec<Vec<Turn>>>,
+    scopes: Mutex<Vec<WorkScope>>,
     menus: Mutex<Vec<maknae_proto::forms::MenuFrame>>,
     on_prompt: Mutex<Option<Hook<usize>>>,
     deadline: Option<Duration>,
@@ -158,6 +160,9 @@ impl Model {
     fn prompts(&self) -> Vec<Vec<Turn>> {
         self.seen.lock().unwrap().clone()
     }
+    fn scopes(&self) -> Vec<WorkScope> {
+        self.scopes.lock().unwrap().clone()
+    }
 }
 
 impl maknae_kernel::Egress for Model {
@@ -181,6 +186,7 @@ impl maknae_kernel::Egress for Model {
             let mut seen = self.seen.lock().unwrap();
             seen.push(r.turns.clone());
             self.menus.lock().unwrap().push(r.menu.clone());
+            self.scopes.lock().unwrap().push(r.scope.clone());
             seen.len()
         };
         if let Some(hook) = self.on_prompt.lock().unwrap().as_mut() {
@@ -2845,6 +2851,28 @@ fn encodings(hex: &str) -> Vec<Vec<u8>> {
         hex.to_ascii_uppercase().into_bytes(),
         raw,
     ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_prompts_and_launch_name_its_uid_task_and_run() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("task875-scope", runner::Script::default());
+    let id = w.submit("sentinel-875-scope-prompt").await;
+    let model = Model::script(vec![
+        cargo_call("c1", &["build", "x"]),
+        answer("sentinel-875-answer"),
+    ]);
+    let d = start(&w, &model);
+    d.until("the report", |d| d.ended(&id)).await;
+    d.stop().await;
+    let hobis = WorkScope {
+        uid: HOBI_UID,
+        agent: Some("hobi".into()),
+        task: Some(TaskRun { task: id, run: 1 }),
+    };
+    let [order] = ordered(&w).try_into().unwrap();
+    assert_eq!(order.scope, hobis);
+    assert_eq!(model.scopes(), [hobis.clone(), hobis]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

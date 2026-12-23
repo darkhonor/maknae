@@ -567,6 +567,7 @@ mod tests {
         EgressFrame::Mint(MintRequest {
             task: "task-1".into(),
             agent: "coder".into(),
+            scope: crate::test_frames::coders_scope(),
             class: "git-write".into(),
             kind: "github-app-installation".into(),
             app: "deploy".into(),

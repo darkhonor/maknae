@@ -32,6 +32,7 @@ pub struct Recording {
     pub reply_tool_calls: Vec<ProposedToolCall>,
     requested: Mutex<Vec<(Option<u64>, Option<maknae_proto::OutputTokensField>)>>,
     chosen: Mutex<Vec<(String, String, String, usize)>>,
+    scopes: Mutex<Vec<maknae_proto::desired::WorkScope>>,
     /// #240: the backend states its own outer deadline; `None` is a
     /// generous default so only the deadline test sets one.
     pub deadline: Option<Duration>,
@@ -88,6 +89,7 @@ impl maknae_kernel::Egress for Recording {
             .lock()
             .unwrap()
             .push((r.output_tokens, r.output_tokens_field));
+        self.scopes.lock().unwrap().push(r.scope.clone());
         self.chosen.lock().unwrap().push((
             r.model.clone(),
             r.key_vault_path.clone(),
@@ -254,6 +256,14 @@ async fn a_permitted_prompt_writes_the_intent_before_the_send_and_the_outcome_af
     assert!(
         matches!(resp.result, RespResult::Ok(Payload::PromptReply(_))),
         "{resp:?}"
+    );
+    assert_eq!(
+        *eg.scopes.lock().unwrap(),
+        [maknae_proto::desired::WorkScope {
+            uid: fx.peer_uid,
+            agent: None,
+            task: None,
+        }]
     );
     let trail = records.snapshot();
     let intent = trail

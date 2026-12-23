@@ -1924,6 +1924,14 @@ mod ordered_874 {
                 pull: Some(ProxyIdentityHex::new(Zeroizing::new(PULL.into())).unwrap()),
                 proxy: None,
                 ticket: RelayTicket::new([ticket; 32]),
+                scope: maknae_proto::desired::WorkScope {
+                    uid: self.rig.euid(),
+                    agent: Some("hobi".into()),
+                    task: Some(maknae_proto::desired::TaskRun {
+                        task: task(id),
+                        run: 1,
+                    }),
+                },
             })
         }
 

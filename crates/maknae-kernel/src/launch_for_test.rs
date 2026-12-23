@@ -53,6 +53,7 @@ fn cited(agent: &str, root: RootTasker) -> CitedTask {
         }),
         root,
         start: 0,
+        run: 1,
         addendum: None,
     }
 }

@@ -3883,6 +3883,7 @@ mod tests {
                     signed: maknae_proto::Bytes::new(Vec::new().into()),
                     partition: "tasks/users/alex".into(),
                     fresh: true,
+                    run: 1,
                 }),
                 "task delivery",
             ),

@@ -3197,6 +3197,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let cited = Stamp::Agent {
             agent: &hobi,
@@ -3272,6 +3273,7 @@ mod tests {
             tasker: "agent:jin".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         }));
         assert_eq!(shown(&cited), ["1000"]);
         assert!(shown(&decider(None)).is_empty());
@@ -3302,6 +3304,7 @@ mod tests {
                 tasker: "uid:1004".into(),
                 root: root.into(),
                 start: 0,
+                run: 1,
             };
             let stamp = Stamp::Agent {
                 agent: &hobi,

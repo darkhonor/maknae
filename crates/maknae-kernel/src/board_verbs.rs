@@ -1227,6 +1227,7 @@ mod tests {
             }),
             root,
             start: 1,
+            run: 1,
             addendum: None,
         }
     }

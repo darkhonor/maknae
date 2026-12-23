@@ -6,6 +6,7 @@
 use std::process::ExitCode;
 
 use crate::blocking_guard::BLOCKING_OPERATION_TIMEOUT;
+use maknae_proto::desired::{TaskRun, WorkScope};
 use maknae_proto::{Payload, Verb, WhoamiView};
 use maknae_vault::{ChannelPeer, PeerAuth, VaultError};
 
@@ -730,6 +731,24 @@ pub enum Stamp<'a> {
     },
 }
 
+impl Stamp<'_> {
+    /// Who a unit of work decided for `uid` on this stamp is for.
+    pub(crate) fn scope(&self, uid: u32) -> WorkScope {
+        let (agent, task) = match self {
+            Stamp::Client => (None, None),
+            Stamp::Agent { agent, task } => (Some(agent), *task),
+        };
+        WorkScope {
+            uid,
+            agent: agent.map(|a| a.as_str().to_owned()),
+            task: task.map(|t| TaskRun {
+                task: t.id,
+                run: t.run,
+            }),
+        }
+    }
+}
+
 /// The cited task's id, tasker and root partition, the only task facts a request is
 /// stamped with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -738,6 +757,7 @@ pub struct TaskStamp {
     pub tasker: String,
     pub root: String,
     pub start: u64,
+    pub run: u64,
 }
 
 impl TaskStamp {
@@ -747,6 +767,7 @@ impl TaskStamp {
             tasker: maknae_proto::tasker_text(&cited.signed.task.tasker),
             root: cited.root.partition(),
             start: cited.start,
+            run: cited.run,
         }
     }
 }
@@ -1365,6 +1386,7 @@ mod tests {
             }),
             root: crate::task_store::RootTasker::Person { uid: 1000 },
             start: 0,
+            run: 1,
             addendum: None,
         });
         let tasked = build_authz_request(
@@ -1434,6 +1456,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: root.into(),
             start: 0,
+            run: 1,
         };
         let person = stamp_of("users/1000");
         let agent_rooted = stamp_of("agents/hobi");
@@ -1539,6 +1562,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let listing = Verb::BoardList {
             before: Some(9),
@@ -1639,6 +1663,7 @@ mod tests {
             tasker: "uid:1002".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let facts = crate::conversation::facts::ConversationFacts {
             state: crate::conversation::facts::FactState::Active,

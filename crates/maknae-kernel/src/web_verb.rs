@@ -647,6 +647,7 @@ mod tests {
             tasker: format!("users/{}", nobody()),
             root: format!("users/{}", nobody()),
             start: 0,
+            run: 1,
         };
         let agent = AgentId::parse("hobi").unwrap();
         let asker = Asker {

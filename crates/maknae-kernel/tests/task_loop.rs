@@ -3841,6 +3841,22 @@ async fn a_started_task_is_delivered_fresh_until_a_request_cites_it() {
 }
 
 #[tokio::test]
+async fn a_claim_names_its_run_and_a_released_task_a_higher_one() {
+    let w = world("claim-run", "user", true);
+    let id = w.submit("hobi", "a").await;
+    let run = |answer| match answer {
+        RespResult::Ok(Payload::TaskDelivered(d)) => d.run,
+        other => panic!("claim: {other:?}"),
+    };
+    assert_eq!(run(w.agent("hobi", CLAIM, None).await), 1);
+    w.store().mark_unenrolled(&containing(&w, &[w.me]));
+    w.store().sweep();
+    assert_eq!(w.store().record(&id).unwrap().state, TaskState::Held);
+    w.store().release(&id, &everyone()).unwrap();
+    assert_eq!(run(w.agent("hobi", CLAIM, None).await), 2);
+}
+
+#[tokio::test]
 async fn a_claim_or_report_whose_record_fails_is_refused_and_recorded() {
     let w = world("claim-audit", "user", true);
     let id = w.submit("hobi", "a").await;

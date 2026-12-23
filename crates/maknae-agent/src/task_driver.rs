@@ -1640,6 +1640,7 @@ mod tests {
             signed: Bytes::new(Zeroizing::new(vec![n])),
             partition: partition.into(),
             fresh,
+            run: 1,
         }))
     }
     fn view(state: TaskState) -> TaskView {

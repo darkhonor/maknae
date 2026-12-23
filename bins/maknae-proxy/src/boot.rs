@@ -327,6 +327,11 @@ mod tests {
                         expires_at_unix_ms: now_ms() + expires_in_ms,
                         screen,
                         attribution: attribution(*n),
+                        scope: maknae_proto::desired::WorkScope {
+                            uid: PEER_UID,
+                            agent: None,
+                            task: None,
+                        },
                     })
                 }
                 ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
@@ -773,6 +778,11 @@ mod tests {
                     expires_at_unix_ms: now_ms() + 60_000,
                     screen: ScreenRule::Literal("127.0.0.1".parse().unwrap()),
                     attribution: attribution(1),
+                    scope: maknae_proto::desired::WorkScope {
+                        uid: PEER_UID,
+                        agent: None,
+                        task: None,
+                    },
                 }),
                 ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
             }),

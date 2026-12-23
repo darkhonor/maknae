@@ -122,6 +122,7 @@ mod tests {
             signed: maknae_proto::Bytes::new(zeroize::Zeroizing::new(vec![1, 2, 3])),
             partition: "tasks/users/1000".into(),
             fresh: false,
+            run: 1,
         }
     }
 

@@ -545,6 +545,7 @@ fn frame_of(
         sealed_key: req.sealed_key,
         reasoning_effort: req.reasoning_effort,
         conversation: req.conversation,
+        scope: req.scope,
         turns: req.turns,
         output_tokens: req.output_tokens,
         output_tokens_field: req.output_tokens_field,
@@ -660,11 +661,46 @@ mod tests {
                     )),
                 }],
             }],
+            scope: maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
             menu: maknae_proto::forms::MenuFrame {
                 index: vec![maknae_proto::forms::IndexLine::Entry("gh".into())],
                 forms: vec![],
             },
         }
+    }
+
+    #[test]
+    fn a_prompt_frame_names_the_session_uid_and_the_cited_run() {
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        let task = crate::handler::TaskStamp {
+            id: maknae_proto::TaskId([1; 16]),
+            tasker: "users/1001".into(),
+            root: "users/1001".into(),
+            start: 9,
+            run: 3,
+        };
+        let mut r = req();
+        r.scope = crate::handler::Stamp::Agent {
+            agent: &agent,
+            task: Some(&task),
+        }
+        .scope(2001);
+        let f = frame_of(r, Duration::from_secs(1), maknae_proto::WebTools::default());
+        assert_eq!(
+            f.scope,
+            maknae_proto::desired::WorkScope {
+                uid: 2001,
+                agent: Some("hobi".into()),
+                task: Some(maknae_proto::desired::TaskRun {
+                    task: task.id,
+                    run: 3
+                }),
+            }
+        );
     }
 
     #[test]
@@ -685,6 +721,7 @@ mod tests {
         assert_eq!(f.sealed_key, r.sealed_key);
         assert_eq!(f.reasoning_effort.as_deref(), Some("none"));
         assert_eq!(f.conversation, r.conversation);
+        assert_eq!(f.scope, r.scope);
         assert_eq!(f.turns, r.turns);
         assert_eq!(f.menu, r.menu);
         assert_eq!(f.output_tokens, Some(4_096));
@@ -1639,6 +1676,11 @@ mod tests {
                 change: Some(7),
                 head: None,
             }],
+            maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: Some("hobi".into()),
+                task: None,
+            },
         )
         .unwrap()
     }

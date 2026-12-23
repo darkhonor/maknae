@@ -68,6 +68,11 @@ pub(crate) fn app_frame(server: &str, provider: &str, creds: &[(&str, &str)]) ->
                 .collect(),
         },
         vec![ask("o/r")],
+        maknae_proto::desired::WorkScope {
+            uid: 1000,
+            agent: Some("coder".into()),
+            task: None,
+        },
     )
     .unwrap()
 }
@@ -85,6 +90,11 @@ pub(crate) fn tasker_frame(server: &str, provider: &str, deadline_ms: u64) -> Re
             sealed: SealedKey::new(vec![7; 200]).unwrap(),
         },
         vec![ask("o/r")],
+        maknae_proto::desired::WorkScope {
+            uid: 1000,
+            agent: None,
+            task: None,
+        },
     )
     .unwrap()
 }

@@ -1094,6 +1094,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         }
     }
 
@@ -1347,6 +1348,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
         let jin = maknae_config::AgentId::parse("jin").unwrap();
@@ -1859,6 +1861,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
         let tasked = Stamp::Agent {
@@ -2071,6 +2074,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let agent = maknae_config::AgentId::parse("hobi").unwrap();
         let call = maknae_config::ToolCall {

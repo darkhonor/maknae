@@ -2755,6 +2755,14 @@ async fn a_person_in_rootful_mode_runs_through_the_kernel() {
         person_in("ti874-person-rootful", maknae_config::RuntimeMode::Rootful).await;
     let orders = runner.seen(|s| s.orders.clone());
     assert_eq!(orders.len(), 1, "{got:?} {recs:?}");
+    assert_eq!(
+        orders[0].scope,
+        maknae_proto::desired::WorkScope {
+            uid: nix::unistd::geteuid().as_raw(),
+            agent: None,
+            task: None,
+        }
+    );
     let ConfiguredOutcome::Exited { code: 0, meta, .. } = &got else {
         panic!("{got:?}");
     };

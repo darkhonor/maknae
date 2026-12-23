@@ -668,6 +668,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                     grant.subject,
                     grant.invocation.to_hex()
                 ),
+                scope: grant.stamp.scope(grant.run_as_uid),
             },
             record: Some(record),
             admitted: Some((ticket, held)),
@@ -936,6 +937,7 @@ mod tests {
     use crate::test_fixtures::{shipped_composition_with, DirGuard};
     use maknae_audit_append::AuditRecord;
     use maknae_authz_basic::HermeticAuthorizer;
+    use maknae_proto::desired::WorkScope;
     use maknae_security::{guarded_decide_cited, Authorizer, Decided, Verdict};
     use std::time::UNIX_EPOCH;
 
@@ -1546,6 +1548,7 @@ mod tests {
             tasker: "users/1001".into(),
             root: "users/1001".into(),
             start: 0,
+            run: 1,
         };
         let mut g = grant();
         g.run_as_uid = 2001;
@@ -1689,6 +1692,62 @@ mod tests {
             );
             assert_eq!(a.record.unwrap().posture, "unauthorized");
         }
+    }
+
+    async fn admitted_scope(g: ProxyGrant, peer: u32) -> WorkScope {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(g, now()).unwrap();
+        let frame = decide(
+            &identity,
+            "example.com",
+            443,
+            Some(peer),
+            ProxyMethod::Connect,
+        );
+        let a = f.channel.answer(frame, now()).await;
+        let ProxyReply::Admit { scope, .. } = &a.reply else {
+            panic!("not admitted: {a:?}");
+        };
+        scope.clone()
+    }
+
+    #[tokio::test]
+    async fn an_admission_names_the_grants_uid_agent_task_and_run() {
+        let mut g = grant();
+        g.run_as_uid = 2001;
+        g.stamp = GrantStamp::Agent {
+            agent: maknae_config::AgentId::parse("hobi").unwrap(),
+            task: Some(crate::handler::TaskStamp {
+                id: maknae_proto::TaskId([1; 16]),
+                tasker: "users/1001".into(),
+                root: "users/1001".into(),
+                start: 9,
+                run: 3,
+            }),
+        };
+        assert_eq!(
+            admitted_scope(g, 2001).await,
+            WorkScope {
+                uid: 2001,
+                agent: Some("hobi".into()),
+                task: Some(maknae_proto::desired::TaskRun {
+                    task: maknae_proto::TaskId([1; 16]),
+                    run: 3,
+                }),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_grants_admission_names_no_agent() {
+        assert_eq!(
+            admitted_scope(grant(), nobody()).await,
+            WorkScope {
+                uid: nobody(),
+                agent: None,
+                task: None,
+            }
+        );
     }
 
     #[tokio::test]
@@ -3439,6 +3498,7 @@ mod tests {
                 tasker: "users/1001".into(),
                 root: "users/1001".into(),
                 start: 0,
+                run: 1,
             };
             let on_agent = |action: &str| {
                 let mut r = asked(2001, action, "example.com:443", &["example.com"]);

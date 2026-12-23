@@ -3307,6 +3307,7 @@ async fn serve_connection<S, E, P>(
                         conversation.clone(),
                         turns.clone(),
                         *output_tokens,
+                        stamp.scope(peer_uid),
                     );
                     req.menu = menu;
                     let deadline = egress.deadline();
@@ -5892,6 +5893,7 @@ async fn serve_task_verb<S, E, P>(
                         signed,
                         partition,
                         fresh,
+                        run,
                     } => {
                         let wire = crate::task_store::encode(&*signed)
                             .map_err(|e| crate::task::TaskRefusal::Store(e.to_string()))?;
@@ -5900,6 +5902,7 @@ async fn serve_task_verb<S, E, P>(
                             maknae_proto::Bytes::new(wire),
                             partition,
                             fresh,
+                            run,
                         )))
                     }
                 }
@@ -5920,7 +5923,7 @@ async fn serve_task_verb<S, E, P>(
                         )
                         .await;
                 }
-                Ok(Some((task, signed, partition, fresh))) => {
+                Ok(Some((task, signed, partition, fresh, run))) => {
                     let outcome = of(
                         trail.outcome(&intent, "delivered", "authorized"),
                         &task.task.task_id,
@@ -5930,6 +5933,7 @@ async fn serve_task_verb<S, E, P>(
                         signed,
                         partition,
                         fresh,
+                        run,
                     });
                     trail
                         .deliver_stamped(
@@ -14235,6 +14239,7 @@ mod record_widths {
                 tasker: "uid:1000".into(),
                 root: "users/1000".into(),
                 start: 0,
+                run: 1,
             };
             let (verdict, role, rule) = self.decision_citing(verb, None, &[], Some(&task));
             assert!(
@@ -14311,6 +14316,7 @@ mod record_widths {
                     tasker: held_tasker(),
                     root: "users/4294967295".into(),
                     start: u64::MAX,
+                    run: 1,
                 });
             }
             s

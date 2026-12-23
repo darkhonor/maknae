@@ -495,6 +495,11 @@ fn answer(
                     expires_at_unix_ms: (now_ms() + SPAN_MS) as u64,
                     screen: ScreenRule::Literal(registry),
                     attribution: "installed-live-828".into(),
+                    scope: maknae_proto::desired::WorkScope {
+                        uid: peer_uid.unwrap_or_else(maknae_io::effective_uid),
+                        agent: None,
+                        task: None,
+                    },
                 },
                 format!(
                     "admit {host}:{port} for uid {} identity {}",

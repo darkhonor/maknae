@@ -254,6 +254,7 @@ pub enum Claimed {
         signed: Arc<SignedTask>,
         partition: String,
         fresh: bool,
+        run: u64,
     },
     Idle,
 }
@@ -2016,6 +2017,7 @@ impl TaskStore {
         let lease = self.clock.now_secs() + CLAIM_LEASE.as_secs() as i64;
         let delivered = |rec: &TaskRecord, fresh: bool| Claimed::Delivered {
             fresh,
+            run: rec.starts,
             signed: rec.signed.clone(),
             partition: format!(
                 "{}/{}",
@@ -2366,6 +2368,7 @@ impl TaskStore {
             signed,
             root: rec.root.clone(),
             start: run_of(&held, id),
+            run: rec.starts,
             addendum: rec.addendum.clone(),
         })
     }
@@ -2993,6 +2996,8 @@ pub struct CitedTask {
     pub signed: Arc<SignedTask>,
     pub root: RootTasker,
     pub start: u64,
+    /// The durable count of the task's starts.
+    pub run: u64,
     pub addendum: Option<Arc<maknae_proto::SignedAddendum>>,
 }
 
@@ -3600,7 +3605,10 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
     };
     let agent_uid = enrolled.ok_or(TaskRefusal::AgentGone)?;
     let asker = match by {
-        Submitter::User { .. } => crate::reach::Asker::Person { username: ctx.user },
+        Submitter::User { .. } => crate::reach::Asker::Person {
+            username: ctx.user,
+            uid: attempt.uid,
+        },
         Submitter::Agent { agent, uid, .. } => match &parent {
             Some(p) => crate::reach::Asker::Parent(p.bound()),
             None => crate::reach::Asker::Agent { agent, uid: *uid },
@@ -3836,7 +3844,10 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
     let asker = match (&submitter, &parent) {
         (Some(_), Some(p)) => crate::reach::Asker::Parent(p.bound()),
         (Some(agent), None) => crate::reach::Asker::Agent { agent, uid },
-        (None, _) => crate::reach::Asker::Person { username: ctx.user },
+        (None, _) => crate::reach::Asker::Person {
+            username: ctx.user,
+            uid,
+        },
     };
     let reach = crate::reach::observe(
         &ctx.reach,
@@ -7019,6 +7030,47 @@ mod tests {
         assert!(!fresh(&reopen(&blobs)));
     }
 
+    fn run_delivered(store: &TaskStore) -> u64 {
+        match claim_head(store, &id("hobi"), HOBI, signer()) {
+            Ok(Claimed::Delivered { run, .. }) => run,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_claim_delivers_the_run_it_started() {
+        let (_blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        assert_eq!(run_delivered(&store), 1);
+        assert_eq!(run_delivered(&store), 1, "handed again, not started again");
+        assert_eq!(store.working(&task, &id("hobi"), HOBI).unwrap().run, 1);
+    }
+
+    #[test]
+    fn a_claim_after_a_release_delivers_a_higher_run() {
+        let (_blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        assert_eq!(run_delivered(&store), 1);
+        hold(&store, &[BOB]);
+        store.release(&task, &containing(&[])).unwrap();
+        assert_eq!(run_delivered(&store), 2);
+        assert_eq!(store.working(&task, &id("hobi"), HOBI).unwrap().run, 2);
+    }
+
+    #[test]
+    fn a_cited_task_names_its_durable_run_after_a_restart() {
+        let (blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        run_delivered(&store);
+        hold(&store, &[BOB]);
+        store.release(&task, &containing(&[])).unwrap();
+        run_delivered(&store);
+        let before = store.working(&task, &id("hobi"), HOBI).unwrap();
+        assert_eq!(before.run, 2);
+        let after = reopen(&blobs).working(&task, &id("hobi"), HOBI).unwrap();
+        assert_eq!((after.run, after.start), (2, 0));
+    }
+
     #[test]
     fn a_released_working_task_is_queued_and_handed_out_fresh() {
         let (_blobs, store) = mem();
@@ -7838,7 +7890,9 @@ mod tests {
                     signed,
                     partition,
                     fresh,
+                    run,
                 } => {
+                    assert_eq!(run, 1);
                     assert_eq!(signed.task.task_id, first);
                     assert_eq!(partition, "tasks/users/1000");
                     assert_eq!(fresh, fresh_now);
@@ -11162,6 +11216,14 @@ mod tests {
             }
         }
 
+        fn reach_scope(uid: u32, agent: Option<&str>) -> maknae_proto::desired::WorkScope {
+            maknae_proto::desired::WorkScope {
+                uid,
+                agent: agent.map(str::to_owned),
+                task: None,
+            }
+        }
+
         type Added = Result<(TaskView, Vec<Binding>, Vec<BindingReach>), TaskRefusal>;
 
         impl Reaching<'_> {
@@ -11323,6 +11385,17 @@ mod tests {
                 (2, format!("tasker {ACCOUNT}"))
             );
             assert_eq!(stub.side(1), "agent hobi");
+            let scopes: Vec<_> = stub
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f.scope().clone())
+                .collect();
+            assert_eq!(
+                scopes,
+                [reach_scope(me(), None), reach_scope(HOBI, Some("hobi"))]
+            );
             let (_, more, _) = Reaching::new(&pdp, &stub)
                 .add(
                     &store,
@@ -11976,6 +12049,8 @@ mod tests {
             assert_eq!(stub.side(0), format!("tasker {ACCOUNT}"));
             assert_eq!(stub.side(1), "agent hobi");
             let frames = stub.seen.lock().unwrap();
+            assert_eq!(*frames[0].scope(), reach_scope(me(), None));
+            assert_eq!(*frames[1].scope(), reach_scope(HOBI, Some("hobi")));
             let ReachSide::Tasker {
                 expected_path,
                 key_field,

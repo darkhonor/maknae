@@ -299,6 +299,11 @@ impl H {
             pull: Some(hex(PULL)),
             proxy: proxy.then(|| hex(IDENT)),
             ticket,
+            scope: maknae_proto::desired::WorkScope {
+                uid: me(),
+                agent: None,
+                task: None,
+            },
         })
     }
 

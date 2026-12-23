@@ -930,6 +930,11 @@ mod tests {
                 }],
             },
             agent().asks().to_vec(),
+            maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: Some("coder".into()),
+                task: None,
+            },
         )
         .unwrap()
     }

@@ -215,6 +215,11 @@ mod tests {
             key_field: "api_key".into(),
             reasoning_effort: None,
             conversation: "conv1".into(),
+            scope: maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
             turns: vec![Turn::User {
                 content: vec![ContentBlock::Text {
                     text: SecretText::from(zeroize::Zeroizing::new("hello".into())),

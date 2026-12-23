@@ -1137,6 +1137,8 @@ pub struct TaskDelivery {
     pub signed: Bytes,
     pub partition: String,
     pub fresh: bool,
+    /// The count of the task's starts from `Queued`, naming the run handed out.
+    pub run: u64,
 }
 
 /// `addendum` is the CBOR of the task's [`SignedAddendum`] when the agent has not seen it;
@@ -1676,6 +1678,7 @@ mod tests {
                 signed: Bytes::new(text.as_bytes().to_vec().into()),
                 partition: "tasks/users/alex".into(),
                 fresh: true,
+                run: 2,
             }),
             Payload::TaskFollowUps(TaskFollowUps {
                 task: TaskRef::from_id(&TaskId([7; 16])),
@@ -1736,6 +1739,7 @@ mod tests {
                     signed: Bytes::new(enc(&signed).into()),
                     partition: format!("tasks/agents/{agent}"),
                     fresh: true,
+                    run: u64::MAX,
                 })),
                 catalog_digest,
             )
@@ -1747,6 +1751,25 @@ mod tests {
         assert_eq!(stamped - bare, CATALOG_DIGEST_ENCODED_MAX);
         assert!(stamped <= prompt_response_cap(prompt_max), "{stamped}");
         stamped - prompt_max - TASK_SIGNATURE_MAX_BYTES
+    }
+
+    #[test]
+    fn a_delivery_without_its_run_does_not_decode() {
+        let delivery = TaskDelivery {
+            signed: Bytes::new(vec![1].into()),
+            partition: "tasks/users/alex".into(),
+            fresh: false,
+            run: 3,
+        };
+        assert_eq!(dec::<TaskDelivery>(&enc(&delivery)).unwrap(), delivery);
+        let mut v: ciborium::Value = ciborium::from_reader(enc(&delivery).as_slice()).unwrap();
+        let ciborium::Value::Map(fields) = &mut v else {
+            panic!("not a map: {v:?}");
+        };
+        fields.retain(|(k, _)| k.as_text() != Some("run"));
+        let mut without = Vec::new();
+        ciborium::into_writer(&v, &mut without).unwrap();
+        assert!(dec::<TaskDelivery>(&without).is_err());
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub struct EgressRequest {
     pub output_tokens: Option<u64>,
     pub output_tokens_field: Option<maknae_proto::OutputTokensField>,
     pub conversation: String,
+    pub scope: maknae_proto::desired::WorkScope,
     pub turns: Vec<Turn>,
     pub menu: maknae_proto::forms::MenuFrame,
 }
@@ -42,6 +43,7 @@ impl EgressRequest {
         conversation: String,
         turns: Vec<Turn>,
         output_tokens: Option<u64>,
+        scope: maknae_proto::desired::WorkScope,
     ) -> Self {
         let output_tokens_field =
             output_tokens.map(|_| match c.provider.output_tokens_field.as_deref() {
@@ -59,6 +61,7 @@ impl EgressRequest {
             output_tokens,
             output_tokens_field,
             conversation,
+            scope,
             turns: crate::launch_meta::without_meta(turns),
             menu: maknae_proto::forms::MenuFrame::default(),
         }
@@ -78,6 +81,7 @@ impl std::fmt::Debug for EgressRequest {
             .field("output_tokens", &self.output_tokens)
             .field("output_tokens_field", &self.output_tokens_field)
             .field("conversation", &self.conversation)
+            .field("scope", &self.scope)
             .field("turns", &format_args!("<{} turns>", self.turns.len()))
             .field("menu", &format_args!("<{} forms>", self.menu.forms.len()))
             .finish()
@@ -1360,6 +1364,14 @@ mod tests {
         }
     }
 
+    fn persons_scope() -> maknae_proto::desired::WorkScope {
+        maknae_proto::desired::WorkScope {
+            uid: 1000,
+            agent: None,
+            task: None,
+        }
+    }
+
     fn req() -> EgressRequest {
         EgressRequest {
             destination: "provider:x".into(),
@@ -1376,6 +1388,7 @@ mod tests {
             output_tokens: None,
             output_tokens_field: None,
             conversation: "c".into(),
+            scope: persons_scope(),
             turns: vec![Turn::User {
                 content: vec![text("a")],
             }],
@@ -1443,6 +1456,7 @@ mod tests {
             "c".into(),
             turns.clone(),
             None,
+            persons_scope(),
         );
         assert_eq!(
             r,
@@ -1457,6 +1471,7 @@ mod tests {
                 output_tokens: None,
                 output_tokens_field: None,
                 conversation: "c".into(),
+                scope: persons_scope(),
                 turns,
                 menu: maknae_proto::forms::MenuFrame::default(),
             }
@@ -2184,7 +2199,14 @@ mod tests {
                 None,
             )
             .unwrap();
-            let r = EgressRequest::for_choice(&a, "provider:openai".into(), "c".into(), vec![], o);
+            let r = EgressRequest::for_choice(
+                &a,
+                "provider:openai".into(),
+                "c".into(),
+                vec![],
+                o,
+                persons_scope(),
+            );
             (r.output_tokens, r.output_tokens_field)
         };
         let plain = set();
@@ -2639,7 +2661,7 @@ mod tests {
     fn an_egress_request_debug_omits_the_key_location_and_the_sealed_key() {
         assert_eq!(
             format!("{:?}", req()),
-            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", turns: <1 turns>, menu: <0 forms> }"#
+            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", scope: WorkScope { uid: 1000, agent: None, task: None }, turns: <1 turns>, menu: <0 forms> }"#
         );
     }
 

@@ -716,6 +716,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         pull,
         proxy,
         ticket,
+        scope: stamp.scope(trail.uid),
     };
     let mut kernel = running.kernel;
     let rec = decided.permit(trail);

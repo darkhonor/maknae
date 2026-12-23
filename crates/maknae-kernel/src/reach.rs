@@ -11,6 +11,7 @@ use std::time::Duration;
 use maknae_audit_append::{AuditEmit, AuditRecord};
 use maknae_config::{AgentId, CredentialKind, ForgeProvider, ForgeSet};
 use maknae_forge::{AgentSide, CredentialForge};
+use maknae_proto::desired::WorkScope;
 use maknae_proto::{
     AgentReach, Binding, BindingReach, CredentialRef, EmptyReason, ForgeTokens, GitReach,
     Observations, ReachRefusal, ReachReply, ReachRequest, ReachSide, RepoAsk, SealedForgeToken,
@@ -18,6 +19,7 @@ use maknae_proto::{
 };
 
 use crate::egress_socket::{ReachEgress, ReachOutcome, Unanswered};
+use crate::handler::Stamp;
 use crate::task::TaskRefusal;
 
 const KINDS: [CredentialKind; 6] = [
@@ -169,7 +171,7 @@ pub(crate) struct ReachCtx<'a> {
 
 /// Who the tasker side is.
 pub(crate) enum Asker<'a> {
-    Person { username: Option<&'a str> },
+    Person { username: Option<&'a str>, uid: u32 },
     Parent(WorkBound<'a>),
     Agent { agent: &'a AgentId, uid: u32 },
 }
@@ -299,7 +301,7 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
 
     async fn frame(
         &mut self,
-        side: ReachSide,
+        (side, scope): (ReachSide, WorkScope),
         server: &str,
         provider: ForgeProvider,
         asks: Vec<RepoAsk>,
@@ -326,6 +328,7 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
             left,
             side,
             asks,
+            scope,
         )
         .map_err(|e| unreached(format!("reach refused: request ({named}): {e}")))?;
         let tasker = matches!(req.side(), ReachSide::Tasker { .. });
@@ -475,7 +478,7 @@ pub(crate) async fn observe<E: AuditEmit>(
         Asker::Agent { .. } => TaskerBasis::Submitter,
     };
     match &asker {
-        Asker::Person { username } => {
+        Asker::Person { username, uid } => {
             let mut held: Vec<SealedForgeToken> = tokens.into_vec();
             for (server, provider, traits) in &forges {
                 if !traits.observes_reach {
@@ -498,7 +501,10 @@ pub(crate) async fn observe<E: AuditEmit>(
                         }
                     })
                     .collect();
-                let Answer::Observed(obs) = run.frame(side, server, *provider, asks).await? else {
+                let scope = Stamp::Client.scope(*uid);
+                let Answer::Observed(obs) =
+                    run.frame((side, scope), server, *provider, asks).await?
+                else {
                     return Err(unreached("reach refused: login: no forge credential"));
                 };
                 for (&i, o) in idx.iter().zip(obs.as_slice()) {
@@ -546,8 +552,14 @@ pub(crate) async fn observe<E: AuditEmit>(
                             agent: agent.as_str().to_owned(),
                             credentials,
                         };
+                        let scope = Stamp::Agent { agent, task: None }.scope(*uid);
                         match run
-                            .frame(side, server, *provider, asks_of(bindings, &idx, false))
+                            .frame(
+                                (side, scope),
+                                server,
+                                *provider,
+                                asks_of(bindings, &idx, false),
+                            )
                             .await?
                         {
                             Answer::Observed(obs) => {
@@ -592,8 +604,18 @@ pub(crate) async fn observe<E: AuditEmit>(
                     credentials,
                 };
                 let with_heads = !matches!(asker, Asker::Agent { .. });
+                let scope = Stamp::Agent {
+                    agent: target.agent,
+                    task: None,
+                }
+                .scope(target.uid);
                 match run
-                    .frame(side, server, *provider, asks_of(bindings, &idx, with_heads))
+                    .frame(
+                        (side, scope),
+                        server,
+                        *provider,
+                        asks_of(bindings, &idx, with_heads),
+                    )
                     .await?
                 {
                     Answer::Observed(obs) => {
@@ -863,6 +885,7 @@ mod tests {
         struct Fake {
             reply: Reply,
             asked: Mutex<Vec<String>>,
+            scopes: Mutex<Vec<WorkScope>>,
         }
 
         impl ReachEgress for Fake {
@@ -876,6 +899,7 @@ mod tests {
                     ReachSide::Agent { agent, .. } => agent.clone(),
                 };
                 self.asked.lock().unwrap().push(who);
+                self.scopes.lock().unwrap().push(req.scope().clone());
                 (self.reply)(&req)
             }
         }
@@ -993,6 +1017,7 @@ mod tests {
         struct Seen {
             out: Result<Vec<BindingReach>, TaskRefusal>,
             asked: Vec<String>,
+            scopes: Vec<WorkScope>,
             said: Vec<(String, String, String)>,
             emitted: usize,
         }
@@ -1006,6 +1031,7 @@ mod tests {
             let fake = Arc::new(Fake {
                 reply: w.reply,
                 asked: Mutex::default(),
+                scopes: Mutex::default(),
             });
             let egress: Arc<dyn ReachEgress> = fake.clone();
             let permits = tokio::sync::Semaphore::new(1);
@@ -1044,9 +1070,11 @@ mod tests {
             };
             let out = observe(&ctx, &trail, asker, tokens, target, bindings).await;
             let asked = fake.asked.lock().unwrap().clone();
+            let scopes = fake.scopes.lock().unwrap().clone();
             Seen {
                 out,
                 asked,
+                scopes,
                 said: said.into_inner().unwrap(),
                 emitted: emit.n.load(Ordering::SeqCst),
             }
@@ -1055,7 +1083,54 @@ mod tests {
         fn person() -> Asker<'static> {
             Asker::Person {
                 username: Some("alice"),
+                uid: SUBMITTER,
             }
+        }
+
+        fn reach_scope(uid: u32, agent: Option<&str>) -> WorkScope {
+            WorkScope {
+                uid,
+                agent: agent.map(str::to_owned),
+                task: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_tasker_side_reach_names_the_submitter_and_an_agent_side_reach_names_the_agent() {
+            let both = |req: &ReachRequest| {
+                observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
+            };
+            let mut bindings = [git(GH, "o/r", None)];
+            let w = World::new(Box::new(both));
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            got.out.as_ref().unwrap();
+            assert_eq!(got.asked, ["tasker", "coder"]);
+            assert_eq!(
+                got.scopes,
+                [
+                    reach_scope(SUBMITTER, None),
+                    reach_scope(TARGET, Some("coder"))
+                ]
+            );
+
+            let lead = AgentId::parse("lead").unwrap();
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(both));
+            w.submitter = vec![app("lead-app")];
+            let asker = Asker::Agent {
+                agent: &lead,
+                uid: SUBMITTER,
+            };
+            let got = run(w, asker, ForgeTokens::default(), &mut bindings).await;
+            got.out.as_ref().unwrap();
+            assert_eq!(got.asked, ["lead", "coder"]);
+            assert_eq!(
+                got.scopes,
+                [
+                    reach_scope(SUBMITTER, Some("lead")),
+                    reach_scope(TARGET, Some("coder"))
+                ]
+            );
         }
 
         fn unreached_why(s: &Seen) -> &str {
@@ -1079,6 +1154,7 @@ mod tests {
             let egress: Arc<dyn ReachEgress> = Arc::new(Fake {
                 reply: each(|| seen(None, &[], false)),
                 asked: Mutex::default(),
+                scopes: Mutex::default(),
             });
             let permits = tokio::sync::Semaphore::new(1);
             let none = |_| Vec::new();
@@ -1130,7 +1206,10 @@ mod tests {
             let mut b = [git(GH, "o/r", None)];
             let s = run(
                 World::new(each(|| seen(None, &[], false))),
-                Asker::Person { username: None },
+                Asker::Person {
+                    username: None,
+                    uid: SUBMITTER,
+                },
                 token(GH),
                 &mut b,
             )
