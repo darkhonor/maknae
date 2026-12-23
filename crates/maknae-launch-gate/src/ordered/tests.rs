@@ -2467,6 +2467,55 @@ async fn held_output_is_withheld_while_its_scope_is_stopped_and_read_again_after
 }
 
 #[tokio::test]
+async fn a_stop_that_lands_while_the_relay_is_awaited_withholds_held_output() {
+    let h = harness(Options::default()).await;
+    let (ob, inv) = held_on_disk(&h, 27).await;
+    let mut control = h.control().await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    h.stop(&mut control, 1, vec![Resource::User(me())]).await;
+    let mut relay = h.attach(inv, ticket(9)).await;
+    assert!(closed(&mut relay).await, "no output byte is sent");
+    assert!(h.held.held().contains(&inv), "the output is kept");
+    h.stop(&mut control, 2, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(10)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(10)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn a_stop_that_lands_while_the_relay_is_awaited_withholds_output_in_memory() {
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(28, None);
+    let inv = invocation_of(&ob).unwrap();
+    let Launched {
+        mut order,
+        mut relay,
+        ..
+    } = h.launch(&ob).await;
+    output_of(&mut relay).await;
+    assert_eq!(reply(&mut order).await, RunDown::Exit(WireExit::Code(3)));
+    let mut control = h.control().await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    h.stop(&mut control, 1, vec![Resource::User(me())]).await;
+    let mut again = h.attach(inv, ticket(9)).await;
+    assert!(closed(&mut again).await, "no output byte is sent");
+    drop((order, relay, k));
+    h.until(|h| h.held.held().contains(&inv)).await;
+    h.stop(&mut control, 2, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(10)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(10)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
 async fn held_output_with_no_scope_is_withheld_while_any_stop_is_in_force() {
     let h = harness(Options::default()).await;
     let (ob, inv) = held_on_disk(&h, 26).await;

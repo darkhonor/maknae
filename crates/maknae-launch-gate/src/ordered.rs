@@ -1064,6 +1064,9 @@ impl OrderServer {
             return;
         }
         if let Some(mut relay) = self.relay_for(invocation, ticket).await {
+            if self.running().withholding(held.scope.as_ref()) {
+                return;
+            }
             send_output(&mut relay, &frames_of(&held), self.within).await;
         }
         let (reader, mut writer) = tokio::io::split(stream);
@@ -1120,6 +1123,10 @@ impl OrderServer {
             return self.detach(&live, false).await;
         }
         let sent = match self.relay_for(live.invocation, ticket).await {
+            Some(relay) if self.running().withholding(Some(&live.scope)) => {
+                drop(relay);
+                return self.detach(&live, false).await;
+            }
             Some(mut relay) => send_output(&mut relay, &frames, self.within).await,
             None => false,
         };
