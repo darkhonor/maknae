@@ -126,10 +126,14 @@ fn halt_if_stopped(
     journal: &mut dyn FnMut(&str),
 ) -> Result<(), Halt> {
     if stopped() {
-        journal(&format!("{label} set={set}: stopped before this set"));
-        return Err(Halt::Stopped);
+        return Err(halted(label, set, journal));
     }
     Ok(())
+}
+
+fn halted(label: &str, set: u8, journal: &mut dyn FnMut(&str)) -> Halt {
+    journal(&format!("{label} set={set}: stopped before this set"));
+    Halt::Stopped
 }
 
 async fn mint_sets<S: Signer>(
@@ -149,8 +153,9 @@ async fn mint_sets<S: Signer>(
         if i > 0 {
             halt_if_stopped(stopped, label, index, d.journal)?;
         }
-        let token = match mint_one(m.app, set, d).await {
+        let token = match mint_one(m.app, set, d, stopped).await {
             Ok(t) => t,
+            Err(Failure::Stopped) => return Err(halted(label, index, d.journal)),
             Err(Failure::Signer) => return Err(MintRefusal::Signer.into()),
             Err(Failure::Jwt(e)) => {
                 (d.journal)(&format!(
@@ -205,12 +210,14 @@ enum Failure {
     Signer,
     Jwt(SecretError),
     Forge(ForgeError),
+    Stopped,
 }
 
 async fn mint_one<S: Signer>(
     app: &GithubAppConfig,
     set: &PermissionSet,
     d: &MintDeps<'_, S>,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<MintedToken, Failure> {
     let now = (d.clock)().ok_or(Failure::Signer)?;
     let input = signing_input(app.app_id, now);
@@ -222,6 +229,9 @@ async fn mint_one<S: Signer>(
     let jwt = assemble_jwt(&input, &signature).map_err(Failure::Jwt);
     drop(signature);
     let jwt = jwt?;
+    if stopped() {
+        return Err(Failure::Stopped);
+    }
     d.github
         .mint(&app.api, app.installation_id, jwt.expose(), set)
         .await
@@ -1033,7 +1043,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_before_a_later_set_mints_no_more_and_revokes_the_earlier() {
         let mut rig = Rig::new();
-        rig.stop_after = Some(1);
+        rig.stop_after = Some(2);
         let (outcome, live, seen, lines) = rig
             .mint_outcome(
                 &request(vec![set(&["a"]), set(&["b"])]),
@@ -1043,6 +1053,70 @@ mod tests {
         assert_eq!(outcome, MintOutcome::Stopped);
         assert!(live.tokens.is_empty(), "the minted token is revoked here");
         assert_eq!(seen.mints(), 1);
+        assert_eq!(seen.revoked_tokens(), ["ghs_one"]);
+        assert_eq!(seen.extra, 0);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with("set=1: stopped before this set")),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_a_sets_sign_sends_no_forge_request_for_it_and_revokes_the_earlier() {
+        struct StopOnSecondSign {
+            calls: std::sync::atomic::AtomicUsize,
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Signer for StopOnSecondSign {
+            fn sign(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+            ) -> impl std::future::Future<
+                Output = Result<Zeroizing<Vec<u8>>, super::super::signer::SignError>,
+            > + Send {
+                use std::sync::atomic::Ordering;
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.stop.store(true, Ordering::SeqCst);
+                }
+                std::future::ready(Ok(Zeroizing::new(SIGNATURE.to_vec())))
+            }
+        }
+        let rig = Rig::new();
+        let (base, h) = stub(vec![granted("ghs_one", &["a"]), revoked()]).await;
+        let github = GithubClient::loopback_for_tests(&base);
+        let req = request(vec![set(&["a"]), set(&["b"])]);
+        let admitted = admit_mint(&req, Some(&rig.minting)).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signer = StopOnSecondSign {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            stop: stop.clone(),
+        };
+        let mut lines = Vec::new();
+        let mut journal = |l: &str| lines.push(l.to_string());
+        let mut d = MintDeps {
+            signer: &signer,
+            github: &github,
+            own_pub: rig.own.public_key(),
+            own_key: &rig.own,
+            egress_dir: rig.egress.path(),
+            clock: &|| Some(NOW),
+            journal: &mut journal,
+        };
+        let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
+        let (outcome, live) =
+            mint_with_recipient_owner(&admitted, &mut d, rig.owner, &stopped).await;
+        assert_eq!(outcome, MintOutcome::Stopped);
+        assert!(live.tokens.is_empty());
+        let seen = h.await.unwrap();
+        assert_eq!(
+            seen.mints(),
+            1,
+            "no forge request for the set whose sign the stop landed in"
+        );
         assert_eq!(seen.revoked_tokens(), ["ghs_one"]);
         assert_eq!(seen.extra, 0);
         assert!(

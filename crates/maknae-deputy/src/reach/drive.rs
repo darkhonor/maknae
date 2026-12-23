@@ -200,8 +200,7 @@ async fn exchange<S: Signer, O: ForgeOpener>(
     for _ in 0..=observer.calls_max() {
         let step = observer.next(last.take());
         if matches!(step, Step::Get { .. } | Step::MintMetadataRead { .. }) && stopped() {
-            held.stopped = true;
-            return Err(ReachRefusal::Unanswered);
+            return Err(halted(held));
         }
         last = match step {
             Step::Done(result) => return result,
@@ -213,6 +212,7 @@ async fn exchange<S: Signer, O: ForgeOpener>(
                     (Auth::Installation, _) => held.token.as_ref().map(|t| t.expose()),
                 };
                 match bearer {
+                    Some(_) if stopped() => return Err(halted(held)),
                     Some(bearer) => d.github.get(a.api(), &path, bearer).await.ok(),
                     None => None,
                 }
@@ -220,6 +220,9 @@ async fn exchange<S: Signer, O: ForgeOpener>(
             Step::MintMetadataRead { installation } => match app {
                 Some(app) if installation == app.installation_id && held.token.is_none() => {
                     let bearer = app_jwt(app, d, &mut jwt).await?;
+                    if stopped() {
+                        return Err(halted(held));
+                    }
                     held.minting = true;
                     let minted = d
                         .github
@@ -268,6 +271,11 @@ async fn exchange<S: Signer, O: ForgeOpener>(
         };
     }
     Err(ReachRefusal::Request)
+}
+
+fn halted(held: &mut Held) -> ReachRefusal {
+    held.stopped = true;
+    ReachRefusal::Unanswered
 }
 
 fn empty(status: u16) -> HttpReply {
@@ -821,14 +829,14 @@ mod tests {
     #[tokio::test]
     async fn a_reach_stopped_between_forge_calls_makes_no_more_and_revokes_its_token() {
         let mut rig = Rig::new();
-        rig.stop_after = Some(2);
+        rig.stop_after = Some(3);
         let (reply, seen) = rig.run(&agent(), vec![ok(INSTALLATION)]).await;
         assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
         assert_eq!(seen.lines(), ["GET /app/installations/77 HTTP/1.1"]);
         assert_eq!(seen.extra, 0);
 
         let mut rig = Rig::new();
-        rig.stop_after = Some(3);
+        rig.stop_after = Some(5);
         let mut script = app_flow_until_listing();
         script.push(Answer::Reply("204 No Content", String::new()));
         let (reply, seen) = rig.run(&agent(), script).await;
@@ -850,6 +858,120 @@ mod tests {
                 .ends_with("reach outcome unknown: stopped"),
             "{:?}",
             rig.journal
+        );
+    }
+
+    enum During {
+        Sign,
+        Open,
+    }
+
+    /// Applies the stop inside the wrapped call when `armed`, then makes the call.
+    struct StopInside<T> {
+        inner: T,
+        armed: bool,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl<T: Signer + Sync> Signer for StopInside<T> {
+        fn sign(
+            &self,
+            mount: &str,
+            key: &str,
+            input: &[u8],
+        ) -> impl std::future::Future<
+            Output = Result<Zeroizing<Vec<u8>>, crate::mint::signer::SignError>,
+        > + Send {
+            if self.armed {
+                self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.sign(mount, key, input)
+        }
+    }
+
+    impl<T: ForgeOpener + Sync> ForgeOpener for StopInside<T> {
+        fn open(
+            &self,
+            sealed: &[u8],
+            req: &ForgeOpenRequest<'_>,
+        ) -> impl std::future::Future<Output = Result<MaknaeSecret, OpenFailure>> + Send {
+            if self.armed {
+                self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.open(sealed, req)
+        }
+    }
+
+    async fn stopped_inside(
+        req: &ReachRequest,
+        during: During,
+        reach_by: Option<&'static dyn ForgeReach>,
+    ) -> (ReachReply, Seen, Vec<String>) {
+        let rig = Rig::new();
+        let (base, h) = stub(vec![]).await;
+        let github = GithubClient::loopback_for_tests(&base);
+        let cfg = ReachConfig {
+            file: Some(&rig.file),
+            minter_ready: rig.minter_ready,
+            bounds: &rig.bounds,
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signer = StopInside {
+            inner: rig.signer,
+            armed: matches!(during, During::Sign),
+            stop: stop.clone(),
+        };
+        let opener = StopInside {
+            inner: rig.opener,
+            armed: matches!(during, During::Open),
+            stop: stop.clone(),
+        };
+        let mut lines = Vec::new();
+        let mut journal = |l: &str| lines.push(l.to_owned());
+        let mut d = ReachDeps {
+            signer: &signer,
+            opener: &opener,
+            github: &github,
+            gate: &rig.gate,
+            clock: &|| Some(NOW),
+            journal: &mut journal,
+        };
+        let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
+        let reply = match reach_by {
+            None => reach_unless_stopped(req, &cfg, &mut d, &stopped).await,
+            Some(by) => {
+                let admitted = admit_reach(req, &cfg).unwrap().observed_by(by);
+                let deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(req.deadline_ms());
+                drive(&admitted, &mut d, deadline, &stopped).await.0
+            }
+        };
+        (reply, h.await.unwrap(), lines)
+    }
+
+    #[tokio::test]
+    async fn a_stop_inside_the_jwt_sign_sends_no_get_and_no_metadata_post() {
+        let (reply, seen, _) = stopped_inside(&agent(), During::Sign, None).await;
+        assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
+        assert_eq!((seen.lines().len(), seen.extra), (0, 0), "no GET");
+
+        let mint_first = scripted(vec![Step::MintMetadataRead { installation: 77 }]);
+        let (reply, seen, _) = stopped_inside(&agent(), During::Sign, Some(mint_first)).await;
+        assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
+        assert_eq!((seen.lines().len(), seen.extra), (0, 0), "no metadata POST");
+    }
+
+    #[tokio::test]
+    async fn a_stop_inside_the_tasker_tokens_open_sends_no_get() {
+        let (reply, seen, lines) = stopped_inside(&tasker(), During::Open, None).await;
+        assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
+        assert_eq!((seen.lines().len(), seen.extra), (0, 0));
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .ends_with("reach outcome unknown: stopped"),
+            "{lines:?}"
         );
     }
 
