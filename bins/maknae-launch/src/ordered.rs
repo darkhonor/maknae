@@ -65,7 +65,7 @@ pub async fn serve(
 ) -> String {
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let ticker = tokio::spawn(async move {
+    let _ticker = maknae_launch_gate::AbortOnDrop::spawn(async move {
         loop {
             ticks.tick().await;
             tick();
@@ -77,7 +77,6 @@ pub async fn serve(
         }
         e = server.serve_relays(relay) => format!("the relay socket stopped accepting: {e}"),
     };
-    ticker.abort();
     why
 }
 

@@ -1292,6 +1292,47 @@ async fn a_launch_that_ends_between_its_relays_claim_and_install_sends_on_that_r
     assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Code(3)));
 }
 
+#[tokio::test]
+async fn a_reattach_answered_running_while_the_output_is_sent_still_gets_it_and_the_exit() {
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let release = h.released();
+    let ob = h.rig.signed(37, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut first = h.launch(&ob).await;
+    let (sent, publish) = h.server.hook("run.sent");
+    release.send(()).unwrap();
+    reached(sent).await;
+    let (out, _, _) = output_of(&mut first.relay).await;
+    assert_eq!(out, b"sentinel-874-out");
+    let mut k = h.reattach(inv, ticket(10)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Running {
+            obligation: ob.clone()
+        }
+    );
+    let mut relay = h.attach(inv, ticket(10)).await;
+    let live = h.server.running().get(&inv).cloned().unwrap();
+    h.until(|_| live.delivery().coming == 0).await;
+    publish.send(()).unwrap();
+    let (out, _, _) = output_of(&mut relay).await;
+    assert_eq!(out, b"sentinel-874-out", "sentinel-874-replacement");
+    assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Code(3)));
+}
+
+#[tokio::test]
+async fn an_order_connections_reader_goes_with_its_guard() {
+    let (ours, mut kernel) = UnixStream::pair().unwrap();
+    let (_up, reading) = OrderServer::frames_up(ours);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(reading);
+    assert!(closed(&mut kernel).await, "sentinel-874-reader-gone");
+}
+
 #[test]
 fn the_bounds_are_the_rulings() {
     assert_eq!(CONNECTIONS, 64);

@@ -671,20 +671,26 @@ impl OrderServer {
             output: screened(&filter, output),
         };
         let frames = frames_of(&outcome);
+        let mut outcome = Some(outcome);
         let mut sent = false;
-        while let Some(mut relay) = self.relay_of(&live).await {
+        while let Some(mut relay) = self.relay_or_publish(&live, &mut outcome).await {
             if send_output(&mut relay, &frames, self.within).await {
                 sent = true;
-                break;
+                self.at("run.sent").await;
             }
         }
-        live.delivery().outcome = Some(outcome);
         live.ended.send_replace(Some(Ended { exit, step }));
         self.settle(&live, !sent).await;
     }
 
-    /// The relay to send a launch's output on: the one attached, or one a reattach is bringing.
-    async fn relay_of(&self, live: &Live) -> Option<UnixStream> {
+    /// The next relay to send a launch's output on: the one attached, or one a reattach is
+    /// bringing. With none, `outcome` is published under the same lock a reattach decides by, so
+    /// a reattach answered `Running` always brings a relay this loop still sends on.
+    async fn relay_or_publish(
+        &self,
+        live: &Live,
+        outcome: &mut Option<HeldLaunch>,
+    ) -> Option<UnixStream> {
         loop {
             let mut set = {
                 let mut delivery = live.delivery();
@@ -692,6 +698,7 @@ impl OrderServer {
                     return Some(relay);
                 }
                 if delivery.coming == 0 {
+                    delivery.outcome = outcome.take();
                     return None;
                 }
                 live.relay_set.subscribe()
@@ -764,9 +771,9 @@ impl OrderServer {
     /// The order connection's frames after its first, read until it closes.
     fn frames_up<R: AsyncRead + Unpin + Send + 'static>(
         mut reader: R,
-    ) -> (mpsc::Receiver<RunUp>, tokio::task::JoinHandle<()>) {
+    ) -> (mpsc::Receiver<RunUp>, crate::AbortOnDrop) {
         let (ups, up) = mpsc::channel(4);
-        let reading = tokio::spawn(async move {
+        let reading = crate::AbortOnDrop::spawn(async move {
             while let Ok(frame) = read_framed::<RunUp, _>(&mut reader).await {
                 if ups.send(frame).await.is_err() {
                     break;
@@ -811,7 +818,7 @@ impl OrderServer {
             }
             None => false,
         };
-        reading.abort();
+        drop(reading);
         self.detach(&live, delivered).await;
     }
 
@@ -903,11 +910,10 @@ impl OrderServer {
             send_output(&mut relay, &frames_of(&held), self.within).await;
         }
         let (reader, mut writer) = tokio::io::split(stream);
-        let (mut up, reading) = Self::frames_up(reader);
+        let (mut up, _reading) = Self::frames_up(reader);
         if self.await_delivered(&mut up, &mut writer).await {
             self.delivered(invocation).await;
         }
-        reading.abort();
     }
 
     /// A reattach to a launch still running: the relay it brings replaces the attached one
@@ -966,7 +972,7 @@ impl OrderServer {
         let (reader, mut writer) = tokio::io::split(stream);
         let (mut up, reading) = Self::frames_up(reader);
         let delivered = self.await_delivered(&mut up, &mut writer).await;
-        reading.abort();
+        drop(reading);
         self.detach(&live, delivered).await;
     }
 

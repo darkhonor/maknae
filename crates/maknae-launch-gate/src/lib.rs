@@ -33,6 +33,22 @@ use std::path::PathBuf;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+/// A spawned task aborted when its guard drops, so a caller that is cancelled leaves nothing
+/// running.
+pub struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    pub fn spawn(task: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The call's stdin and file slot contents, which the helper checks against the signed hashes.
 #[derive(Default)]
 pub struct LaunchInputs {

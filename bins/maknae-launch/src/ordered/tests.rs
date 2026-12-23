@@ -97,8 +97,14 @@ impl Orders for Nobody {
     }
 }
 
-#[tokio::test]
-async fn serving_stops_naming_the_socket_that_failed_and_ticks_meanwhile() {
+/// `serve` over a fresh order socket and a relay listener whose accept fails once its peer
+/// writes, ticking `tick`.
+fn serving(
+    tick: Tick,
+) -> (
+    tokio::task::JoinHandle<String>,
+    std::os::unix::net::UnixStream,
+) {
     maknae_crypto::init().unwrap();
     let rig = rig_in(Path::new("/tmp"));
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
@@ -129,16 +135,26 @@ async fn serving_stops_naming_the_socket_that_failed_and_ticks_meanwhile() {
         SanRule::for_plane(Plane::Kernel, DOMAIN),
     )
     .unwrap();
-    let (end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let relay = std::os::unix::net::UnixListener::from(OwnedFd::from(end));
+    relay.set_nonblocking(true).unwrap();
+    let relay = UnixListener::from_std(relay).unwrap();
+    (tokio::spawn(serve(server, order, relay, tick)), peer)
+}
+
+fn counted() -> (Tick, Arc<std::sync::atomic::AtomicUsize>) {
     let ticked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let ticks = Arc::clone(&ticked);
     let tick: Tick = Arc::new(move || {
         ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
-    let relay = std::os::unix::net::UnixListener::from(OwnedFd::from(end));
-    relay.set_nonblocking(true).unwrap();
-    let relay = UnixListener::from_std(relay).unwrap();
-    let serving = tokio::spawn(serve(server, order, relay, tick));
+    (tick, ticked)
+}
+
+#[tokio::test]
+async fn serving_stops_naming_the_socket_that_failed_and_ticks_meanwhile() {
+    let (tick, ticked) = counted();
+    let (serving, mut peer) = serving(tick);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(
         ticked.load(std::sync::atomic::Ordering::SeqCst) >= 1,
@@ -152,6 +168,22 @@ async fn serving_stops_naming_the_socket_that_failed_and_ticks_meanwhile() {
     assert!(
         why.starts_with("the relay socket stopped accepting: "),
         "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_serve_stops_its_tick() {
+    let (tick, ticked) = counted();
+    let (serving, _peer) = serving(tick);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    serving.abort();
+    let _ = serving.await;
+    let at_cancel = ticked.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        ticked.load(std::sync::atomic::Ordering::SeqCst),
+        at_cancel,
+        "no tick runs once serving is cancelled"
     );
 }
 
