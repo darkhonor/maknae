@@ -5,7 +5,7 @@ subtitle = [
   "maknae-egress is a deputy that acts on the PDP's frames, a PEP only under #772/#168 if ruled. sees is what a frame carries, «#772» marks a trust gap or hardening item, and each D entry is an open decision.",
 ]
 svg_title = "Maknae control-plane messages, built and proposed under #772"
-svg_desc = "UML sequence diagram of the control-plane messages: the built launch report from the root runner and the launch helper to maknaed on the component socket and its acknowledgement, the confine status file, the agent's notice poll, and the orders, acknowledgements and liveness proposed by #772, #773 and #775, each marked with its build state, what it carries, and the open decisions with a recommendation."
+svg_desc = "UML sequence diagram of the control-plane messages: the built launch outcome a kernel-ordered member returns on the order connection and maknaed records, the launch report a person's rootless helper sends on the component socket and its acknowledgement, the confine status file, the agent's notice poll, and the orders, acknowledgements and liveness proposed by #772, #773 and #775, each marked with its build state, what it carries, and the open decisions with a recommendation."
 pitch = 205
 wrap_cols = 38
 
@@ -150,10 +150,10 @@ from = "runner"
 to = "kernel"
 kind = "call"
 label = "NotStarted on the order: a Podman step failed, or the confine refusal (rootful)"
-status = "unreachable"
-evidence = "bins/maknae-tool-run/src/order.rs · crates/maknae-launch-gate/src/ordered.rs · bins/maknae-launch/src/podman/target.rs"
+status = "live"
+evidence = "bins/maknae-tool-run/src/order.rs · crates/maknae-launch-gate/src/ordered.rs · bins/maknae-launch/src/podman/target.rs · crates/maknae-kernel/src/launch_order.rs"
 sees = "the refusal code and the step: Runtime(step), Confine or Other; no runtime text"
-note = "The scrubbed cause goes on the launch's relay as its Diagnostic, never on the order."
+note = "The scrubbed cause goes on the launch's relay as its Diagnostic, never on the order. maknaed records every ordered launch's outcome, not started, exit or stopped, as launch.outcome (#874)."
 
 [[step]]
 id = "helper-report"
@@ -259,18 +259,8 @@ kind = "reply"
 label = "the helper's projection: stops for what it launched, each launch's pull identity"
 status = "#772"
 evidence = "#772 · #481"
-sees = "g; HelperNotice Stop or Release for its launches; pull identities; never the agent's word"
+sees = "g; stops for its launches; pull identities; never the agent's word"
 note = "No production sender or transport exists today. Closes the hole #808 opened: the pull identity no longer reaches the helper through the front end."
-
-[[step]]
-id = "helper-gate"
-from = "helper"
-to = "helper"
-kind = "self"
-label = "Gate::order: Stop or Release over Task, Agent, User or Site; a non-task stop held until its Release"
-status = "unreachable"
-evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-proto/src/control.rs"
-note = "Built by #771, with no production sender. Stop records are durable; a stop cuts even when it cannot be made durable."
 
 [[step]]
 id = "helper-ack"

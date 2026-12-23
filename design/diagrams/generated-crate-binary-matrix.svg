@@ -213,7 +213,7 @@
   <text x="312.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#0F6E56">●</text>
   <text x="436.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#0F6E56">●</text>
   <text x="560.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C9C7C0">·</text>
-  <text x="684.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C9C7C0">·</text>
+  <text x="684.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#0F6E56">●</text>
   <text x="808.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#0F6E56">●</text>
   <text x="932.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C9C7C0">·</text>
   <text x="1056.0" y="475" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C9C7C0">·</text>
@@ -527,5 +527,5 @@
   <text x="410" y="1132" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">· not reachable</text>
   <text x="510" y="1132" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#0F6E56">● «linux» reachable on those targets only</text>
   <text x="44" y="1148" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">«unclassified»: in neither TRUSTED_ROOTS nor UNTRUSTED_BINS of ci/gates/lib.sh</text>
-  <text x="24" y="1222" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at f427e0e3 · 2026-12-22</text><text x="1382" y="1222" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+  <text x="24" y="1222" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at fc9661d6 · 2026-12-23</text><text x="1382" y="1222" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

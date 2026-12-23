@@ -235,6 +235,6 @@
   <text x="44" y="1827" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">41. model × prompt: it receives the conversation's turns, which is the point of the call — crates/maknae-deputy/src/call.rs:243</text>
   <text x="44" y="1843" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">42. model × meta: part: the request names the model and its reasoning and output settings, never the user, conversation or key path, though the bearer</text>
   <text x="44" y="1855" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">key identifies the user's account at the provider — crates/maknae-deputy/src/call.rs:243</text>
-  <text x="40" y="1889" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/isolation-matrix.toml@96ee3bfcc1 · maknae f427e0e3 · 2026-12-22</text>
+  <text x="40" y="1889" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/isolation-matrix.toml@96ee3bfcc1 · maknae fc9661d6 · 2026-12-23</text>
   <text x="1002" y="1889" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">Access-control matrix — B. W. Lampson, "Protection", 1971 (ACM SIGOPS OSR 8(1), 1974)</text>
 </svg>

@@ -115,11 +115,6 @@ glyph = "r"
 meaning = "reads, today and under #772"
 
 [[right]]
-id = "recv_rw"
-glyph = "⇅°"
-meaning = "TODAY built, no production sender (Gate::order takes HelperNotice); under #772 reads its own projection and writes its acknowledgements"
-
-[[right]]
 id = "new_rw"
 glyph = "⇅"
 meaning = "none today; under #772 reads its own projection and writes its acknowledgements"
@@ -223,9 +218,9 @@ evidence = "crates/maknae-kernel/src/handler.rs · packaging/common/maknae.sysus
 [[cell]]
 subject = "helper_p"
 object = "orders"
-right = "recv_rw"
-control = "TODAY built, no production sender: Gate::order applies HelperNotice Stop or Release over Task, Agent, User or Site, holds a non-task stop until its Release, and records stops durably; no kernel sender, no transport. PROPOSED: its own endpoint; reads stops for what it launched and each launch's pull identity, writes received and applied; candidate: mTLS (CA source configurable), with its leaf key's custody to be decided"
-evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-proto/src/control.rs · #772 · #481"
+right = "new_rw"
+control = "none today: a person's helper takes a stop only from its own front end (stop_all and the dead-man rule); the gate's HelperNotice handling and stop records are removed (#874). PROPOSED: its own endpoint; reads stops for what it launched and each launch's pull identity, writes received and applied; candidate: mTLS (CA source configurable), with its leaf key's custody to be decided"
+evidence = "crates/maknae-launch-gate/src/gate.rs · #772 · #481 · #874"
 
 [[cell]]
 subject = "helper_p"
