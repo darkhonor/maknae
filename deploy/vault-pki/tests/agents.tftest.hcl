@@ -4,6 +4,7 @@ variables {
   deployment_id     = "test"
   egress_bind_cidrs = ["10.0.0.5/32"]
   runner_bind_cidrs = ["10.0.0.6/32"]
+  proxy_bind_cidrs  = ["10.0.0.7/32"]
   maknae_agents = {
     hobi = {}
     suga = {}

@@ -32,6 +32,8 @@ pub enum Owner {
     /// `root:_maknae-egress` — the deputy's Vault CA copy, readable via its OWN
     /// group so the daemon's group is never on it; only root can modify.
     RootMaknaeEgressGroup,
+    /// `root:_maknae-proxy` — the proxy's plane files, readable through its own group.
+    RootMaknaeProxyGroup,
     /// `_maknae:_maknae` — the degraded plaintext SecretID (opt-out only): the
     /// `0o077` group/other-bit gate in `read_secret_credential` forbids a
     /// root-owned group-readable file here, so ownership is traded to `_maknae`.
@@ -111,6 +113,18 @@ pub enum ContentKind {
     /// The deputy's own copies of the root and intermediate CA, its plane leaf's pins (#874).
     EgressRootCaCopy,
     EgressIntCaCopy,
+    /// The proxy's plane facts (`proxy/plane.yaml`).
+    ProxyPlane,
+    /// The proxy's AppRole role id (`proxy/role-id`).
+    ProxyRoleId,
+    /// The proxy's copies of the Vault TLS CA and of the root and intermediate CA.
+    ProxyVaultCaCopy,
+    ProxyRootCaCopy,
+    ProxyIntCaCopy,
+    /// The proxy's AppRole SecretID, sealed by `systemd-creds`.
+    SealedProxySecretId,
+    /// The proxy's AppRole SecretID on macOS: a System keychain pointer.
+    ProxySecretIdPointer,
 }
 
 /// One row of the enroll-created artifact table.
@@ -389,6 +403,47 @@ pub fn minting_rows() -> Vec<Artifact> {
         ),
         row(
             etc.join("private/maknae-egress-enroll-state.yaml"),
+            Owner::RootRoot,
+            0o600,
+            ContentKind::EnrollState,
+        ),
+    ]
+}
+
+/// The rows of the proxy's plane login (#875): its directory and the files it reads there, and
+/// the sealed SecretID, keychain pointer and enroll state, which root alone reads.
+pub fn proxy_rows() -> Vec<Artifact> {
+    let etc = Path::new("/etc/maknae");
+    let dir = etc.join("proxy");
+    let file =
+        |name: &str, content| row(dir.join(name), Owner::RootMaknaeProxyGroup, 0o640, content);
+    vec![
+        row(
+            dir.clone(),
+            Owner::RootMaknaeProxyGroup,
+            0o750,
+            ContentKind::Dir,
+        ),
+        file("plane.yaml", ContentKind::ProxyPlane),
+        file(maknae_config::MINT_ROLE_ID_FILE, ContentKind::ProxyRoleId),
+        file(
+            maknae_vault::EGRESS_VAULT_CA_FILE,
+            ContentKind::ProxyVaultCaCopy,
+        ),
+        file(maknae_vault::ROOT_CA_FILE, ContentKind::ProxyRootCaCopy),
+        file(maknae_vault::INT_CA_FILE, ContentKind::ProxyIntCaCopy),
+        row(
+            etc.join("private/maknae-proxy-secret-id.cred"),
+            Owner::RootRoot,
+            0o400,
+            ContentKind::SealedProxySecretId,
+        ),
+        file(
+            maknae_vault::KeychainPlane::ProxySecretId.pointer_file(),
+            ContentKind::ProxySecretIdPointer,
+        ),
+        row(
+            etc.join("private/maknae-proxy-enroll-state.yaml"),
             Owner::RootRoot,
             0o600,
             ContentKind::EnrollState,
@@ -986,6 +1041,63 @@ mod tests {
         let seal_key_pointer = Path::new("/etc/maknae/egress")
             .join(maknae_vault::KeychainPlane::Egress.pointer_file());
         assert_ne!(pointer.path, seal_key_pointer);
+    }
+
+    #[test]
+    fn the_proxys_rows_are_named_as_the_proxy_reads_them_and_its_secret_is_root_only() {
+        let proxy = |p: &str, mode, content| {
+            row(PathBuf::from(p), Owner::RootMaknaeProxyGroup, mode, content)
+        };
+        assert_eq!(
+            proxy_rows(),
+            vec![
+                proxy("/etc/maknae/proxy", 0o750, ContentKind::Dir),
+                proxy(
+                    "/etc/maknae/proxy/plane.yaml",
+                    0o640,
+                    ContentKind::ProxyPlane
+                ),
+                proxy("/etc/maknae/proxy/role-id", 0o640, ContentKind::ProxyRoleId),
+                proxy(
+                    "/etc/maknae/proxy/vault-ca.crt",
+                    0o640,
+                    ContentKind::ProxyVaultCaCopy
+                ),
+                proxy(
+                    "/etc/maknae/proxy/maknae-root-ca.crt",
+                    0o640,
+                    ContentKind::ProxyRootCaCopy
+                ),
+                proxy(
+                    "/etc/maknae/proxy/maknae-int-ca.crt",
+                    0o640,
+                    ContentKind::ProxyIntCaCopy
+                ),
+                row(
+                    PathBuf::from("/etc/maknae/private/maknae-proxy-secret-id.cred"),
+                    Owner::RootRoot,
+                    0o400,
+                    ContentKind::SealedProxySecretId
+                ),
+                proxy(
+                    "/etc/maknae/proxy/maknae-proxy-secret-id.keychain",
+                    0o640,
+                    ContentKind::ProxySecretIdPointer
+                ),
+                row(
+                    PathBuf::from("/etc/maknae/private/maknae-proxy-enroll-state.yaml"),
+                    Owner::RootRoot,
+                    0o600,
+                    ContentKind::EnrollState
+                ),
+            ]
+        );
+        let egress: Vec<PathBuf> = artifact_table(Path::new("/home/op/.maknae"), false, false)
+            .into_iter()
+            .chain(minting_rows())
+            .map(|a| a.path)
+            .collect();
+        assert!(proxy_rows().iter().all(|a| !egress.contains(&a.path)));
     }
 
     #[test]

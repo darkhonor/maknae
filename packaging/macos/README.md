@@ -42,7 +42,9 @@ files `private/maknaed-secret-id.keychain` and `egress/maknae-egress-secret-id.k
 `/etc/maknae`. The daemon's item holds its AppRole SecretID; the Egress Daemon's holds the
 lower-case hex of its P-384 seal key's PKCS#8 DER
 ([ADR-0028](../../design/adr/ADR-0028-per-user-model-providers-and-kernel-blind-credentials.md)
-decision 6). Each process checks it runs as its own account before reading; the posture this
+decision 6). The forward proxy's Vault SecretID is the item `io.maknae.maknae-proxy.secret-id`
+(account `_maknae-proxy`), ACL'd to `maknae-proxy`'s designated requirement and named by
+`proxy/maknae-proxy-secret-id.keychain`. Each process checks it runs as its own account before reading; the posture this
 gives is `code_bound` — no Secure Enclave route reaches a launchd daemon
 ([ADR-0018](../../design/adr/ADR-0018-local-plane-authorization-deployment-model.md) decision 6).
 Enroll checks, in `bins/maknae/src/enroll/keychain_write.rs`: root-install (`check_install_path`),

@@ -1,7 +1,8 @@
-//! The control-plane members' AppRole logins (#168, #874, ADR-0038). Enroll writes the Egress
-//! Daemon's role id and `minting.yaml` vault section, and for each tool runner of a rootful host
-//! its role id, and keeps a SecretID of each in custody. Linux seals it for the unit's credentials;
-//! macOS keeps the Egress Daemon's in the System keychain.
+//! The control-plane members' AppRole logins (#168, #874, #875, ADR-0038). Enroll writes the
+//! Egress Daemon's role id and `minting.yaml` vault section, the proxy's role id, and for each tool
+//! runner of a rootful host its role id, and keeps a SecretID of each in custody. Linux seals it
+//! for the unit's credentials; macOS keeps the Egress Daemon's and the proxy's in the System
+//! keychain.
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 use super::agent::{dedup, io_error, is_not_found, AgentState};
 use super::agent_access::Run;
@@ -18,6 +19,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const ROLE: &str = "maknae-egress";
 pub(crate) const UNIT: &str = "maknae-egress.service";
 pub(crate) const DEFAULT_MOUNT: &str = "maknae-egress-approle";
+pub(crate) const PROXY_ROLE: &str = "maknae-proxy";
+pub(crate) const PROXY_UNIT: &str = "maknae-proxy.service";
+pub(crate) const DEFAULT_PROXY_MOUNT: &str = "maknae-proxy-approle";
 const SMALL_FILE: u64 = 64 * 1024;
 
 pub(crate) trait MintingOps {
@@ -33,6 +37,7 @@ pub(crate) trait MintingOps {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Member {
     Egress,
+    Proxy,
     Runner(Audience),
 }
 
@@ -40,6 +45,7 @@ impl Member {
     pub(crate) fn role(self) -> String {
         match self {
             Member::Egress => ROLE.to_string(),
+            Member::Proxy => PROXY_ROLE.to_string(),
             Member::Runner(audience) => format!("maknae-tool-run-{}", audience.as_str()),
         }
     }
@@ -47,6 +53,7 @@ impl Member {
     pub(crate) fn label(self) -> String {
         match self {
             Member::Egress => "the Egress Daemon".to_string(),
+            Member::Proxy => "the proxy".to_string(),
             Member::Runner(audience) => format!("the {} tool runner", audience.as_str()),
         }
     }
@@ -54,6 +61,7 @@ impl Member {
     fn unit(self) -> &'static str {
         match self {
             Member::Egress => UNIT,
+            Member::Proxy => PROXY_UNIT,
             Member::Runner(Audience::People) => "maknae-tool-run.service",
             Member::Runner(Audience::Agents) => "maknae-tool-run-agent.service",
         }
@@ -62,6 +70,7 @@ impl Member {
     fn rows(self) -> Vec<Artifact> {
         match self {
             Member::Egress => artifact_table::minting_rows(),
+            Member::Proxy => artifact_table::proxy_rows(),
             Member::Runner(audience) => artifact_table::runner_rows(audience),
         }
     }
@@ -69,6 +78,7 @@ impl Member {
     fn role_id_kind(self) -> ContentKind {
         match self {
             Member::Egress => ContentKind::MintRoleId,
+            Member::Proxy => ContentKind::ProxyRoleId,
             Member::Runner(_) => ContentKind::RunnerRoleId,
         }
     }
@@ -76,6 +86,7 @@ impl Member {
     fn sealed_kind(self) -> ContentKind {
         match self {
             Member::Egress => ContentKind::SealedEgressSecretId,
+            Member::Proxy => ContentKind::SealedProxySecretId,
             Member::Runner(_) => ContentKind::SealedRunnerSecretId,
         }
     }
@@ -83,6 +94,7 @@ impl Member {
     fn credential_name(self) -> String {
         match self {
             Member::Egress => maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
+            Member::Proxy => maknae_vault::PROXY_SECRET_ID_CRED_NAME.to_string(),
             Member::Runner(audience) => maknae_vault::runner_secret_id_credential(audience),
         }
     }
@@ -175,15 +187,18 @@ pub(crate) fn check_mount(
 }
 
 /// Where this host keeps the members' artifacts; `root` owns every one, and the Egress Daemon's
-/// role id is readable by `egress_group`.
+/// and the proxy's role ids are readable by `egress_group` and `proxy_group`.
 pub(crate) struct MintingFiles {
     pub egress: PathBuf,
+    pub proxy: PathBuf,
     pub private: PathBuf,
     /// The systemd unit directory; `None` where no unit runs the Egress Daemon (macOS).
     pub units: Option<PathBuf>,
     pub egress_custody: ContentKind,
+    pub proxy_custody: ContentKind,
     pub root: FileOwner,
     pub egress_group: u32,
+    pub proxy_group: u32,
 }
 
 /// Where systemd keeps the Egress Daemon's unit (not on macOS), and what holds its SecretID:
@@ -199,28 +214,47 @@ fn host_layout(macos: bool) -> (Option<PathBuf>, ContentKind) {
     }
 }
 
+/// What holds the proxy's SecretID: the sealed credential on Linux, the keychain pointer on macOS.
+fn proxy_custody(macos: bool) -> ContentKind {
+    if macos {
+        ContentKind::ProxySecretIdPointer
+    } else {
+        ContentKind::SealedProxySecretId
+    }
+}
+
 impl MintingFiles {
     pub(crate) fn host(
         resolver: &artifact_write::RealOwnerResolver,
     ) -> Result<MintingFiles, EnrollError> {
-        let egress_group = match resolver.resolve(artifact_table::Owner::RootMaknaeEgressGroup)? {
-            (_, Some(gid)) => gid.as_raw(),
-            (_, None) => return Err(EnrollError::Owner("no _maknae-egress group".to_string())),
+        let group = |owner, name: &str| match resolver.resolve(owner)? {
+            (_, Some(gid)) => Ok(gid.as_raw()),
+            (_, None) => Err(EnrollError::Owner(format!("no {name} group"))),
         };
-        let (units, egress_custody) = host_layout(cfg!(target_os = "macos"));
+        let egress_group = group(
+            artifact_table::Owner::RootMaknaeEgressGroup,
+            "_maknae-egress",
+        )?;
+        let proxy_group = group(artifact_table::Owner::RootMaknaeProxyGroup, "_maknae-proxy")?;
+        let macos = cfg!(target_os = "macos");
+        let (units, egress_custody) = host_layout(macos);
         Ok(MintingFiles {
             egress: parent(Member::Egress, ContentKind::MintRoleId),
+            proxy: parent(Member::Proxy, ContentKind::ProxyRoleId),
             private: parent(Member::Egress, ContentKind::SealedEgressSecretId),
             units,
             egress_custody,
+            proxy_custody: proxy_custody(macos),
             root: FileOwner { uid: 0, gid: 0 },
             egress_group,
+            proxy_group,
         })
     }
 
     pub(crate) fn custody_path(&self, member: Member) -> PathBuf {
         let kind = match member {
             Member::Egress => self.egress_custody,
+            Member::Proxy => self.proxy_custody,
             Member::Runner(_) => ContentKind::SealedRunnerSecretId,
         };
         self.login_dir(member, kind)
@@ -229,11 +263,15 @@ impl MintingFiles {
     }
 
     /// The directory a login file lives in, and the mode bits its anchor must not carry: the
-    /// Egress Daemon's role id and keychain pointer sit in `egress/`, everything else in `private/`.
+    /// Egress Daemon's and the proxy's role id and keychain pointer sit in their own directory,
+    /// everything else in `private/`.
     fn login_dir(&self, member: Member, kind: ContentKind) -> (&PathBuf, u32) {
         match (member, kind) {
             (Member::Egress, ContentKind::MintRoleId | ContentKind::EgressSecretIdPointer) => {
                 (&self.egress, 0o022)
+            }
+            (Member::Proxy, ContentKind::ProxyRoleId | ContentKind::ProxySecretIdPointer) => {
+                (&self.proxy, 0o022)
             }
             _ => (&self.private, 0o027),
         }
@@ -390,6 +428,10 @@ impl MintingFiles {
                 uid: self.root.uid,
                 gid: self.egress_group,
             },
+            Member::Proxy => FileOwner {
+                uid: self.root.uid,
+                gid: self.proxy_group,
+            },
             Member::Runner(_) => self.root,
         };
         let path = dir.join(leaf(&r));
@@ -453,8 +495,8 @@ impl MintingFiles {
                 }
                 try_restart(run, UNIT)
             }
-            (Member::Egress, None) => Ok(()),
-            (Member::Runner(_), _) => try_restart(run, member.unit()),
+            (Member::Egress | Member::Proxy, None) => Ok(()),
+            (Member::Proxy, Some(_)) | (Member::Runner(_), _) => try_restart(run, member.unit()),
         }
     }
 }
@@ -641,18 +683,20 @@ pub(crate) struct Enrolled {
     pub retired: usize,
 }
 
-/// The Egress Daemon first, then each runner; a failure stops the sequence where it is. A runner
-/// audience left out of `runners` is withdrawn.
+/// The Egress Daemon first, then the proxy, then each runner; a failure stops the sequence where
+/// it is. A runner audience left out of `runners` is withdrawn.
 pub(crate) async fn enroll_all<O: MintingOps>(
     ops: impl Fn(Member) -> O,
     files: &MintingFiles,
     run: &dyn Run,
     yaml: &MintingYaml,
+    proxy_mount: &str,
     runners: &[Audience],
     runner_mount: &str,
 ) -> Result<Vec<Enrolled>, EnrollError> {
     files.write_vault_section(yaml)?;
-    let members = std::iter::once((Member::Egress, yaml.mount()))
+    let members = [(Member::Egress, yaml.mount()), (Member::Proxy, proxy_mount)]
+        .into_iter()
         .chain(runners.iter().map(|a| (Member::Runner(*a), runner_mount)));
     let mut done = Vec::new();
     for (member, mount) in members {
@@ -736,19 +780,15 @@ impl MintingOps for RealMintingOps<'_> {
     #[cfg(target_os = "macos")]
     async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
         let _ = self.verbose;
-        if self.member != Member::Egress {
+        let Some((plane, binary)) = keychain_item(self.member) else {
             return Err(EnrollError::State(
                 "the tool runners exist only on Linux".to_string(),
             ));
-        }
-        super::keychain_write::seal_secret_macos(
-            secret.expose(),
-            maknae_vault::KeychainPlane::EgressSecretId,
-            super::keychain_write::EGRESS_BINARY,
-            self.release_team,
-        )
-        .await?;
+        };
+        super::keychain_write::seal_secret_macos(secret.expose(), plane, binary, self.release_team)
+            .await?;
         write_pointer(
+            self.member,
             custody,
             &artifact_write::RealOwnerResolver {
                 operator_uid: 0,
@@ -773,14 +813,50 @@ fn own_sealed(
     )
 }
 
+/// The System keychain item a member's SecretID is kept in on macOS, and the binary it is
+/// trusted to; `None` for a member that does not run there.
+#[cfg(any(test, target_os = "macos"))]
+fn keychain_item(member: Member) -> Option<(maknae_vault::KeychainPlane, &'static str)> {
+    match member {
+        Member::Egress => Some((
+            maknae_vault::KeychainPlane::EgressSecretId,
+            super::keychain_write::EGRESS_BINARY,
+        )),
+        Member::Proxy => Some((
+            maknae_vault::KeychainPlane::ProxySecretId,
+            super::keychain_write::PROXY_BINARY,
+        )),
+        Member::Runner(_) => None,
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn write_pointer(custody: &Path, resolver: &dyn OwnerResolver) -> Result<(), EnrollError> {
+fn write_pointer(
+    member: Member,
+    custody: &Path,
+    resolver: &dyn OwnerResolver,
+) -> Result<(), EnrollError> {
+    let (plane, kind) = match member {
+        Member::Egress => (
+            maknae_vault::KeychainPlane::EgressSecretId,
+            ContentKind::EgressSecretIdPointer,
+        ),
+        Member::Proxy => (
+            maknae_vault::KeychainPlane::ProxySecretId,
+            ContentKind::ProxySecretIdPointer,
+        ),
+        Member::Runner(_) => {
+            return Err(EnrollError::State(
+                "the tool runners exist only on Linux".to_string(),
+            ))
+        }
+    };
     artifact_write::write_file(
         &Artifact {
             path: custody.to_path_buf(),
-            ..row(Member::Egress, ContentKind::EgressSecretIdPointer)
+            ..row(member, kind)
         },
-        maknae_vault::pointer_document(maknae_vault::KeychainPlane::EgressSecretId).as_bytes(),
+        maknae_vault::pointer_document(plane).as_bytes(),
         resolver,
     )
 }
@@ -802,6 +878,7 @@ mod tests {
     const MOUNT: &str = "maknae-egress-approle";
     const RUNNER_MOUNT: &str = "maknae-runner-approle";
     const DAEMON_MOUNT: &str = "maknae-approle";
+    const PROXY_MOUNT: &str = "maknae-proxy-approle";
     const PEOPLE: Member = Member::Runner(Audience::People);
     const AGENTS: Member = Member::Runner(Audience::Agents);
 
@@ -929,7 +1006,7 @@ mod tests {
     }
 
     struct Host {
-        _dirs: [Scratch; 3],
+        _dirs: [Scratch; 4],
         files: MintingFiles,
     }
 
@@ -939,21 +1016,31 @@ mod tests {
             std::fs::set_permissions(&*d, std::fs::Permissions::from_mode(0o750)).unwrap();
             d
         };
-        let (e, p, u) = (dir("egress"), dir("private"), dir("units"));
+        let (e, x, p, u) = (dir("egress"), dir("proxy"), dir("private"), dir("units"));
         let me = FileOwner {
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
         };
+        let other = ["everyone", "staff", "admin", "wheel", "adm", "users"]
+            .into_iter()
+            .filter(|name| maknae_io::in_group(me.uid, name).unwrap_or(false))
+            .filter_map(|name| maknae_io::group_by_name(name).ok().flatten())
+            .map(|g| g.gid.as_raw())
+            .find(|g| *g != me.gid)
+            .unwrap_or(me.gid);
         let files = MintingFiles {
             egress: e.to_path_buf(),
+            proxy: x.to_path_buf(),
             private: p.to_path_buf(),
             units: Some(u.to_path_buf()),
             egress_custody: ContentKind::SealedEgressSecretId,
+            proxy_custody: ContentKind::SealedProxySecretId,
             root: me,
             egress_group: me.gid,
+            proxy_group: other,
         };
         Host {
-            _dirs: [e, p, u],
+            _dirs: [e, x, p, u],
             files,
         }
     }
@@ -1382,7 +1469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_egress_daemon_is_enrolled_first_then_each_runner_on_its_own_mount() {
+    async fn the_egress_daemon_then_the_proxy_then_each_runner_is_enrolled_on_its_own_mount() {
         let h = host("all");
         let fake = Fake::default();
         let done = enroll_all(
@@ -1390,6 +1477,7 @@ mod tests {
             &h.files,
             &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[Audience::People, Audience::Agents],
             RUNNER_MOUNT,
         )
@@ -1403,6 +1491,7 @@ mod tests {
             shown,
             vec![
                 (Member::Egress, MOUNT, 0),
+                (Member::Proxy, PROXY_MOUNT, 0),
                 (PEOPLE, RUNNER_MOUNT, 0),
                 (AGENTS, RUNNER_MOUNT, 0)
             ]
@@ -1419,6 +1508,7 @@ mod tests {
             minted,
             strings(&[
                 &format!("mint {MOUNT}"),
+                &format!("mint {PROXY_MOUNT}"),
                 &format!("mint {RUNNER_MOUNT}"),
                 &format!("mint {RUNNER_MOUNT}")
             ])
@@ -1435,6 +1525,7 @@ mod tests {
             &h.files,
             &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &both,
             RUNNER_MOUNT,
         )
@@ -1452,16 +1543,17 @@ mod tests {
             &h.files,
             &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[Audience::People],
             RUNNER_MOUNT,
         )
         .await
         .unwrap();
-        assert_eq!(done.len(), 2);
+        assert_eq!(done.len(), 3);
         for p in &gone {
             assert!(!p.exists(), "{}", p.display());
         }
-        assert!(fake.log()[before..].contains(&format!("destroy {RUNNER_MOUNT} acc-new-2")));
+        assert!(fake.log()[before..].contains(&format!("destroy {RUNNER_MOUNT} acc-new-3")));
         assert!(h.files.custody_path(PEOPLE).exists());
         assert!(h.files.state_path(PEOPLE).exists());
     }
@@ -1689,6 +1781,7 @@ mod tests {
             &h.files,
             &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[],
             RUNNER_MOUNT,
         )
@@ -1712,6 +1805,7 @@ mod tests {
             &h.files,
             &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[],
             RUNNER_MOUNT,
         )
@@ -1723,7 +1817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rootless_host_enrolls_the_egress_daemon_alone() {
+    async fn a_rootless_host_enrolls_the_egress_daemon_and_the_proxy_alone() {
         let h = host("rootless");
         let fake = Fake::default();
         let done = enroll_all(
@@ -1731,18 +1825,23 @@ mod tests {
             &h.files,
             &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[],
             RUNNER_MOUNT,
         )
         .await
         .unwrap();
-        assert_eq!(done.len(), 1);
+        assert_eq!(
+            done.iter().map(|e| e.member).collect::<Vec<_>>(),
+            [Member::Egress, Member::Proxy]
+        );
         assert!(!h
             .files
             .private
             .join("maknae-tool-run-people-approle-id")
             .exists());
         assert!(h.role_id().exists());
+        assert!(h.files.proxy.join("role-id").exists());
     }
 
     #[tokio::test]
@@ -1757,6 +1856,7 @@ mod tests {
             &h.files,
             &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[Audience::People, Audience::Agents],
             RUNNER_MOUNT,
         )
@@ -1767,9 +1867,10 @@ mod tests {
             "{e:?}"
         );
         assert!(h.files.custody_path(Member::Egress).exists());
+        assert!(h.files.custody_path(Member::Proxy).exists());
         assert!(!h.files.custody_path(AGENTS).exists());
         let minted = fake.log().iter().filter(|l| l.starts_with("mint ")).count();
-        assert_eq!(minted, 2);
+        assert_eq!(minted, 3);
     }
 
     #[test]
@@ -2095,11 +2196,18 @@ mod tests {
     fn the_keychain_pointer_is_written_where_the_seal_was_asked_to_put_it() {
         let h = host("pointer");
         let custody = h.files.egress.join("pointer-here");
-        write_pointer(&custody, &Mine).unwrap();
+        write_pointer(Member::Egress, &custody, &Mine).unwrap();
         assert_eq!(
             std::fs::read_to_string(&custody).unwrap(),
             maknae_vault::pointer_document(maknae_vault::KeychainPlane::EgressSecretId)
         );
+        let custody = h.files.proxy.join("pointer-here");
+        write_pointer(Member::Proxy, &custody, &Mine).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&custody).unwrap(),
+            maknae_vault::pointer_document(maknae_vault::KeychainPlane::ProxySecretId)
+        );
+        assert!(write_pointer(PEOPLE, &custody, &Mine).is_err());
     }
 
     #[tokio::test]
@@ -2112,6 +2220,7 @@ mod tests {
             &fake,
             |_| &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[Audience::People],
             RUNNER_MOUNT,
             "SUMMARY-LINE".to_string(),
@@ -2121,7 +2230,11 @@ mod tests {
         assert!(out.ends_with("\nSUMMARY-LINE"), "{out}");
         assert!(out.contains(MOUNT) && out.contains(RUNNER_MOUNT), "{out}");
         assert!(out.contains(&PEOPLE.label()), "{out}");
-        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(
+            out.contains(PROXY_MOUNT) && out.contains("the proxy"),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 4, "{out}");
     }
 
     #[tokio::test]
@@ -2137,6 +2250,7 @@ mod tests {
             &fake,
             |_| &fake,
             &MintingYaml::Absent,
+            PROXY_MOUNT,
             &[],
             RUNNER_MOUNT,
             String::new(),
@@ -2144,5 +2258,141 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(e, EnrollError::MintingFailed(_)), "{e:?}");
+    }
+
+    async fn proxy(h: &Host, fake: &Fake) -> Result<usize, EnrollError> {
+        enroll_member(fake, &h.files, fake, Member::Proxy, PROXY_MOUNT).await
+    }
+
+    const PROXY_RESTART: &str = "/usr/bin/systemctl try-restart maknae-proxy.service";
+
+    #[tokio::test]
+    async fn enrolling_the_proxy_writes_its_role_id_and_sealed_secret_id_and_restarts_it() {
+        let h = host("proxy");
+        let fake = Fake::default();
+        assert_eq!(proxy(&h, &fake).await.unwrap(), 0);
+        let role_id = h.files.proxy.join("role-id");
+        assert_eq!(std::fs::read_to_string(&role_id).unwrap(), ROLE_ID);
+        let meta = std::fs::metadata(&role_id).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o640);
+        assert_eq!(meta.gid(), h.files.proxy_group);
+        assert_eq!(
+            h.files.custody_path(Member::Proxy),
+            h.files.private.join("maknae-proxy-secret-id.cred")
+        );
+        assert_eq!(
+            std::fs::read_to_string(h.files.custody_path(Member::Proxy)).unwrap(),
+            SENTINEL
+        );
+        assert_eq!(
+            fake.log(),
+            strings(&[
+                &format!("read_role_id {PROXY_MOUNT}"),
+                &format!("mint {PROXY_MOUNT}"),
+                "seal",
+                &format!("list {PROXY_MOUNT}"),
+                PROXY_RESTART,
+            ])
+        );
+        assert_eq!(
+            h.files.state_path(Member::Proxy),
+            h.files.private.join("maknae-proxy-enroll-state.yaml")
+        );
+        assert_eq!(
+            h.read_state(Member::Proxy),
+            AgentState {
+                approle_mount: PROXY_MOUNT.into(),
+                role: "maknae-proxy".into(),
+                live: strings(&["acc-new"]),
+                ..AgentState::default()
+            }
+        );
+        assert!(!h.role_id().exists());
+        assert!(!h.state().exists());
+    }
+
+    #[tokio::test]
+    async fn on_macos_the_proxy_secret_id_goes_to_its_own_pointer_and_no_unit_is_touched() {
+        let mut h = host("proxy-darwin");
+        h.files.units = None;
+        h.files.proxy_custody = ContentKind::ProxySecretIdPointer;
+        let fake = Fake::default();
+        assert_eq!(proxy(&h, &fake).await.unwrap(), 0);
+        let pointer = h.files.proxy.join("maknae-proxy-secret-id.keychain");
+        assert_eq!(h.files.custody_path(Member::Proxy), pointer);
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), SENTINEL);
+        assert!(!h.files.private.join("maknae-proxy-secret-id.cred").exists());
+        assert_eq!(
+            fake.log(),
+            strings(&[
+                &format!("read_role_id {PROXY_MOUNT}"),
+                &format!("mint {PROXY_MOUNT}"),
+                "seal",
+                &format!("list {PROXY_MOUNT}"),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn re_enrolling_destroys_the_proxys_previous_secret_id() {
+        let h = host("proxy-again");
+        let fake = Fake::default();
+        proxy(&h, &fake).await.unwrap();
+        egress(&h, &fake).await.unwrap();
+        let fake = Fake {
+            listed: strings(&["acc-new", "stray"]),
+            ..Fake::default()
+        };
+        fake.minted.set(2);
+        assert_eq!(proxy(&h, &fake).await.unwrap(), 2);
+        assert_eq!(
+            fake.log(),
+            strings(&[
+                &format!("read_role_id {PROXY_MOUNT}"),
+                &format!("mint {PROXY_MOUNT}"),
+                "seal",
+                &format!("list {PROXY_MOUNT}"),
+                PROXY_RESTART,
+                &format!("destroy {PROXY_MOUNT} acc-new"),
+                &format!("destroy {PROXY_MOUNT} stray"),
+            ])
+        );
+        assert_eq!(h.read_state(Member::Proxy).live, strings(&["acc-new-2"]));
+        assert!(h.read_state(Member::Proxy).retiring.is_empty());
+        assert_eq!(h.read_state(Member::Egress).live, strings(&["acc-new-1"]));
+    }
+
+    #[test]
+    fn the_proxys_names_are_what_the_deployment_ships() {
+        assert_eq!(Member::Proxy.role(), "maknae-proxy");
+        assert_eq!(Member::Proxy.unit(), "maknae-proxy.service");
+        assert_eq!(DEFAULT_PROXY_MOUNT, "maknae-proxy-approle");
+        assert_eq!(Member::Proxy.label(), "the proxy");
+        assert_eq!(
+            Member::Proxy.credential_name(),
+            maknae_vault::PROXY_SECRET_ID_CRED_NAME
+        );
+        assert_eq!(proxy_custody(false), ContentKind::SealedProxySecretId);
+        assert_eq!(proxy_custody(true), ContentKind::ProxySecretIdPointer);
+    }
+
+    #[test]
+    fn each_macos_member_keeps_its_secret_id_in_its_own_keychain_item() {
+        assert_eq!(
+            keychain_item(Member::Egress),
+            Some((
+                maknae_vault::KeychainPlane::EgressSecretId,
+                "/usr/local/bin/maknae-egress"
+            ))
+        );
+        assert_eq!(
+            keychain_item(Member::Proxy),
+            Some((
+                maknae_vault::KeychainPlane::ProxySecretId,
+                "/usr/local/bin/maknae-proxy"
+            ))
+        );
+        assert_eq!(keychain_item(PEOPLE), None);
+        assert_eq!(keychain_item(AGENTS), None);
     }
 }

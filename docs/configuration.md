@@ -109,7 +109,7 @@ An exported `VAULT_ADDR` or `VAULT_TOKEN` is for **your** `vault` CLI, as `docs/
 
 | variable | who reads it | why removing it would break something |
 |---|---|---|
-| `CREDENTIALS_DIRECTORY` | `maknaed`, `maknae-egress` | the directory systemd decrypts sealed credentials into: `maknaed`'s SecretID, and the deputy's seal key `maknae-egress-seal-key` (`maknae-egress.service`'s `LoadCredentialEncrypted=`). Without it the deputy looks for the macOS keychain pointer instead (`egress/maknae-egress-secret-id.keychain`); with neither, it refuses to start |
+| `CREDENTIALS_DIRECTORY` | `maknaed`, `maknae-egress`, `maknae-proxy` | the directory systemd decrypts sealed credentials into: `maknaed`'s SecretID, the deputy's seal key `maknae-egress-seal-key` (`maknae-egress.service`'s `LoadCredentialEncrypted=`), and the proxy's SecretID `maknae-proxy-secret-id` (`maknae-proxy.service`'s). Without it the deputy looks for the macOS keychain pointer instead (`egress/maknae-egress-secret-id.keychain`); with neither, it refuses to start |
 | `LISTEN_FDS` `LISTEN_PID` `LISTEN_FDNAMES` | `maknae-egress` | socket activation — the listening fd itself, read *after* the scrub runs |
 | `MAKNAE_CONFIG_DIR` | `maknae` | relocates the CLI's config directory; documented operator workflow |
 | `XDG_RUNTIME_DIR` | `maknae login`'s token store; `maknae enroll`'s helper | `systemd-creds --user` locates the user runtime directory through it. `maknae login`'s token store runs it from a `maknae` process that has run the scrub; for enroll's helper, the parent *constructs* the variable for the child (`sudo -u <operator> env XDG_RUNTIME_DIR=/run/user/<uid>`) rather than passing its own through |
@@ -157,10 +157,17 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 │   ├── agents/           # Linux: 0750 root:_maknae-egress, created by `maknae enroll agent`
 │   │   └── <id>.seal.pub # an Agent Daemon's public seal key, 0640 root:_maknae-egress
 │   └── maknae-egress-secret-id.keychain   # macOS only: points at the System-keychain item holding the deputy's seal key
+├── proxy/                # 0750 root:_maknae-proxy, created by `maknae enroll`: maknae-proxy's Vault login files, each 0640 root:_maknae-proxy
+│   ├── plane.yaml        # the Vault address, trust domain, PKI mount, plane key and the proxy's AppRole mount
+│   ├── role-id           # the proxy's AppRole role id
+│   ├── vault-ca.crt maknae-root-ca.crt maknae-int-ca.crt   # its Vault TLS anchor and the plane's CA chain
+│   └── maknae-proxy-secret-id.keychain    # macOS only: points at the System-keychain item holding the proxy's SecretID
 ├── private/
 │   ├── maknae-egress-seal-key.cred        # Linux only: the deputy's seal key, sealed by systemd-creds, 0400 root:root
 │   ├── maknae-egress-secret-id.cred       # Linux: the deputy's AppRole SecretID, 0400 root:root
 │   ├── maknae-egress-enroll-state.yaml    # Linux: the minting SecretIDs enroll has issued and not yet destroyed, 0600 root:root
+│   ├── maknae-proxy-secret-id.cred        # Linux: the proxy's AppRole SecretID, 0400 root:root
+│   ├── maknae-proxy-enroll-state.yaml     # the proxy's SecretIDs enroll has issued and not yet destroyed, 0600 root:root
 │   └── agent-<id>-seal-key.cred           # Linux: an Agent Daemon's private seal key, 0400 root:root
 └── config.d/             # optional overlay directory of SECTION files
     ├── 10-provider.yaml  # the `providers` section (§6.1, worked example in §9.3)

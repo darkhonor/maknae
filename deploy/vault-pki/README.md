@@ -61,9 +61,9 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
   `spiffe://<deployment_id>/plane/agent/<id>` (TTL `agent_leaf_ttl_seconds`, default 1h, at
   most `leaf_ttl_seconds`), and an identity entity `maknae-agent-<id>` whose alias is the
   role's RoleID on the agent mount.
-- **Control-plane member roles** (#874) — `maknae-tool-run-people`, `maknae-tool-run-agents`
-  and `maknae-egress` on the intermediate mount: client and server, unstored, admitting only
-  `spiffe://<deployment_id>/plane/{runner/people,runner/agents,egress}` (TTL `leaf_ttl_seconds`).
+- **Control-plane member roles** (#874, #875) — `maknae-tool-run-people`, `maknae-tool-run-agents`,
+  `maknae-egress` and `maknae-proxy` on the intermediate mount: client and server, unstored, admitting only
+  `spiffe://<deployment_id>/plane/{runner/people,runner/agents,egress,proxy}` (TTL `leaf_ttl_seconds`).
   Each has a policy of its own name that signs that role, reads the issuer bundle and manages its own
   token, and nothing else.
 - **Runner AppRole mount** (`runner_approle_path`, default `maknae-runner-approle`) — the roles
@@ -73,6 +73,12 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
 - **`maknae-egress` AppRole** — always provisioned, on its own mount (`egress_approle_path`), under the
   `maknae-egress` member policy. With `github_apps` set, its token also carries
   `maknae-egress-minting` (sign with each App's Transit key); with none it has no Transit path.
+- **`maknae-proxy` AppRole** (#875) — on its own mount (`proxy_approle_path`, default
+  `maknae-proxy-approle`, which must differ from `approle_path`, `agent_approle_path`,
+  `runner_approle_path` and `egress_approle_path`), under the `maknae-proxy` member policy alone.
+  `proxy_bind_cidrs` is required and binds both the SecretID and the token; the token lives
+  `proxy_token_ttl` (default 900 s) up to `proxy_token_max_ttl` (default 3600 s), and its SecretID
+  is standing. The proxy logs in with it at every start, for its control-plane leaf.
 - **`maknae-helper-<id>` PKI role** (#874) — per agent: a client and server, unstored leaf role
   admitting only `spiffe://<deployment_id>/plane/helper/<id>` (TTL `agent_leaf_ttl_seconds`). The
   launch helper signs it with its agent's own token, so `maknae-agent-<id>` also signs this role.
@@ -83,8 +89,8 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
   and destroy its SecretIDs, on the agent mount only, and read and set only the `disabled`
   field of a `maknae-agent-*` entity.
 - **`maknae-enroll` policy** — what `maknae enroll` runs under: besides `maknaed`'s role it reads the
-  role id of, and mints, lists and destroys SecretIDs for, the `maknae-egress` and the two
-  `maknae-tool-run-*` roles, and seals them on the host.
+  role id of, and mints, lists and destroys SecretIDs for, the `maknae-egress`, `maknae-proxy` and
+  the two `maknae-tool-run-*` roles, and seals them on the host.
 
 ## Requirements
 
@@ -147,12 +153,15 @@ plan instead. The guard also blocks any other change that replaces them (`ttl`,
 ```bash
 cd deploy/vault-pki
 terraform init
-terraform plan  -var 'deployment_id=<your-deployment-id>' -var 'maknae_users={"alice"={password_version=1}}'
-terraform apply -var 'deployment_id=<your-deployment-id>' -var 'maknae_users={"alice"={password_version=1}}'
+terraform plan  -var 'deployment_id=<your-deployment-id>' -var 'maknae_users={"alice"={password_version=1}}' \
+  -var 'egress_bind_cidrs=["<host>/32"]' -var 'runner_bind_cidrs=["<host>/32"]' -var 'proxy_bind_cidrs=["<host>/32"]'
+terraform apply -var 'deployment_id=<your-deployment-id>' -var 'maknae_users={"alice"={password_version=1}}' \
+  -var 'egress_bind_cidrs=["<host>/32"]' -var 'runner_bind_cidrs=["<host>/32"]' -var 'proxy_bind_cidrs=["<host>/32"]'
 ```
 
 `deployment_id` has **no default** — you must pass an explicit value; it is branded
-into every leaf SAN. TTLs, mount paths, `approle_path`, `userpass_mount`, `kv_mount_path`
+into every leaf SAN. `egress_bind_cidrs`, `runner_bind_cidrs` and `proxy_bind_cidrs` have no
+default either: each names the addresses that member may log in from. TTLs, mount paths, `approle_path`, `userpass_mount`, `kv_mount_path`
 and `user_prefix` have dev defaults you can override with additional `-var`s (all TTLs
 are **seconds**). `userpass_mount`, `kv_mount_path` and `user_prefix` must equal the
 values passed to `maknae enroll` (`--userpass-mount`, `--kv-mount`, `--user-prefix`);
@@ -304,7 +313,7 @@ work for a policy-scoped token (see "Loading a user's provider key").
 
 ## GitHub App minting (#168)
 
-`github_apps = { acme = { transit_key = "gh-acme" } }` lets `maknae-egress` sign GitHub App JWTs. Whatever the map holds, Terraform creates an AppRole mount at `egress_approle_path` (default `maknae-egress-approle`, which must differ from `approle_path`, `agent_approle_path` and `runner_approle_path`) with the role `maknae-egress`, whose SecretID and token are bound to `egress_bind_cidrs` (required, CIDRs) and whose token lives `egress_token_ttl` (default 900 s) up to `egress_token_max_ttl` (default 3600 s). The Egress Daemon logs in with it at every start, for its control-plane leaf, under the `maknae-egress` member policy. With the map empty (the default) that is all. Otherwise Terraform also creates:
+`github_apps = { acme = { transit_key = "gh-acme" } }` lets `maknae-egress` sign GitHub App JWTs. Whatever the map holds, Terraform creates an AppRole mount at `egress_approle_path` (default `maknae-egress-approle`, which must differ from `approle_path`, `agent_approle_path`, `runner_approle_path` and `proxy_approle_path`) with the role `maknae-egress`, whose SecretID and token are bound to `egress_bind_cidrs` (required, CIDRs) and whose token lives `egress_token_ttl` (default 900 s) up to `egress_token_max_ttl` (default 3600 s). The Egress Daemon logs in with it at every start, for its control-plane leaf, under the `maknae-egress` member policy. With the map empty (the default) that is all. Otherwise Terraform also creates:
 
 - a Transit mount at `transit_mount_path` (default `maknae-transit`);
 - the policy `maknae-egress-minting`, one `update` grant on `<transit_mount_path>/sign/<transit_key>/sha2-256` per App, ordered by App name, and nothing else, which the `maknae-egress` role's token carries beside its member policy.
@@ -333,7 +342,8 @@ Each egress AppRole serves one minting host: enroll retires every SecretID on th
 Give each minting host its own `egress_approle_path`.
 `maknae enroll` reads the egress RoleID and mints its SecretID, so `maknae-enroll` carries
 `read` on `auth/<egress_approle_path>/role/maknae-egress/role-id`, `create`, `update` and `list`
-on `.../secret-id`, and `update` on `.../secret-id-accessor/destroy`.
+on `.../secret-id`, and `update` on `.../secret-id-accessor/destroy`; the same three grants on
+`auth/<proxy_approle_path>/role/maknae-proxy/...` let it do the same for the proxy.
 
 ## Offline validation (no Vault needed)
 
@@ -344,8 +354,8 @@ terraform validate
 terraform test
 ```
 
-`terraform test` runs `tests/agents.tftest.hcl`, `tests/minting.tftest.hcl` and `tests/plane_key.tftest.hcl` under a
-mocked Vault provider: it needs `init` but no Vault. It pins the agent and egress minting policies byte for byte,
+`terraform test` runs `tests/agents.tftest.hcl`, `tests/members.tftest.hcl`, `tests/minting.tftest.hcl` and `tests/plane_key.tftest.hcl` under a
+mocked Vault provider: it needs `init` but no Vault. It pins the agent, member, enroll and egress minting policies byte for byte,
 the validations that guard the agent ids, prefix, mount and token lifetimes, and the key
 algorithm of the root, intermediate and roles, and that any other `plane_key_algorithm` is refused. It does not exercise `prevent_destroy`, which needs
 existing state.

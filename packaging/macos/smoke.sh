@@ -114,6 +114,18 @@ phase1() {
         '')  fail "no deputy runtime-dir install line found in preinstall" ;;
         *)   fail "deputy runtime dir not -o \"\$EGRESS_UID\" -g \"\$MAKNAE_GID\": $ert_line" ;;
     esac
+    prc_line="$(grep -E '^install -d .*/usr/local/var/run/maknae-proxy-control$' "$HERE/scripts/preinstall" || true)"
+    case "$prc_line" in
+        *'-m 0750 -o "$PROXY_UID" -g "$MAKNAE_GID"'*) ok "proxy control dir is _maknae-proxy:_maknae 0750" ;;
+        '')  fail "no proxy control-dir install line found in preinstall" ;;
+        *)   fail "proxy control dir not -m 0750 -o \"\$PROXY_UID\" -g \"\$MAKNAE_GID\": $prc_line" ;;
+    esac
+    grep -qF '"/usr/local/var/run/maknae-proxy-control:$PROXY_UID $MAKNAE_GID 750"' "$HERE/scripts/preinstall" \
+        && ok "preinstall verifies the proxy control dir's owner and mode" || fail "preinstall does not verify /usr/local/var/run/maknae-proxy-control"
+    grep -Eq '^ +/usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control ' "$HERE/scripts/preinstall" \
+        && ok "preinstall refuses a symlinked proxy control dir" || fail "preinstall does not symlink-check /usr/local/var/run/maknae-proxy-control"
+    grep -qx 'rm -rf /usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control /usr/local/var/log/maknae-proxy' "$HERE/uninstall.sh" \
+        && ok "uninstall.sh removes the proxy control dir" || fail "uninstall.sh leaves /usr/local/var/run/maknae-proxy-control"
     art_line="$(grep -E '^install -d .*/usr/local/var/run/maknae-agent$' "$HERE/scripts/preinstall" || true)"
     case "$art_line" in
         *'-m 0750 -o "$MAKNAE_UID" -g "$AGENTS_GID"'*) ok "agent runtime dir is _maknae:maknae-agents 0750 (D1 for the agent socket)" ;;
@@ -609,6 +621,7 @@ REFUSE
     check_mode "drwxr-x--- _maknae maknae"  /usr/local/var/run/maknae
     check_mode "drwxr-x--- _maknae-egress _maknae" /usr/local/var/run/maknae-egress
     check_mode "drwxr-x--- _maknae _maknae-proxy" /usr/local/var/run/maknae-proxy
+    check_mode "drwxr-x--- _maknae-proxy _maknae" /usr/local/var/run/maknae-proxy-control
     check_mode "drwxr-x--- _maknae-proxy _maknae-proxy" /usr/local/var/log/maknae-proxy
     check_mode "drwxr-x--- _maknae maknae-agents" /usr/local/var/run/maknae-agent
     check_mode "drwxr-x--- _maknae _maknae"  /usr/local/var/log/maknae
@@ -797,7 +810,7 @@ PROBE
     fi
     local gone
     for gone in /usr/local/bin/maknae-egress /usr/local/bin/maknae-proxy /usr/local/bin/maknae-agentd /Library/LaunchDaemons/io.maknae.maknae-egress.plist /Library/LaunchDaemons/io.maknae.maknae-proxy.plist \
-                /usr/local/var/run/maknae-proxy /usr/local/var/log/maknae-proxy \
+                /usr/local/var/run/maknae-proxy /usr/local/var/run/maknae-proxy-control /usr/local/var/log/maknae-proxy \
                 /Library/LaunchDaemons/io.maknae.policy-sync.plist /Library/Logs/maknae-policy-sync.log \
                 /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress \
                 /usr/local/var/run/maknae /usr/local/var/log/maknae /usr/local/var/run/maknae-agent \

@@ -3,6 +3,7 @@ locals {
     "maknae-tool-run-people" = "runner/people"
     "maknae-tool-run-agents" = "runner/agents"
     "maknae-egress"          = "egress"
+    "maknae-proxy"           = "proxy"
   }
   runner_audiences = toset(["people", "agents"])
 }
@@ -67,6 +68,27 @@ resource "vault_approle_auth_backend_role" "runner" {
   token_explicit_max_ttl  = var.agent_token_max_ttl
   token_bound_cidrs       = var.runner_bind_cidrs
   secret_id_bound_cidrs   = var.runner_bind_cidrs
+  secret_id_ttl           = 0
+  secret_id_num_uses      = 0
+  token_no_default_policy = true
+  bind_secret_id          = true
+  token_type              = "service"
+}
+
+resource "vault_auth_backend" "proxy_approle" {
+  type = "approle"
+  path = var.proxy_approle_path
+}
+
+resource "vault_approle_auth_backend_role" "proxy" {
+  backend                 = vault_auth_backend.proxy_approle.path
+  role_name               = "maknae-proxy"
+  token_policies          = [vault_policy.member["maknae-proxy"].name]
+  token_ttl               = var.proxy_token_ttl
+  token_max_ttl           = var.proxy_token_max_ttl
+  token_explicit_max_ttl  = var.proxy_token_max_ttl
+  token_bound_cidrs       = var.proxy_bind_cidrs
+  secret_id_bound_cidrs   = var.proxy_bind_cidrs
   secret_id_ttl           = 0
   secret_id_num_uses      = 0
   token_no_default_policy = true
