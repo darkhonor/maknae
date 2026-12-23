@@ -17,6 +17,12 @@ case "$1" in
                 else
                     echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
                 fi
+            else
+                for r in maknae-tool-run maknae-tool-run-agent; do
+                    if systemctl is-enabled --quiet "$r.socket" && ! systemctl is-enabled --quiet "$r-relay.socket"; then
+                        systemctl enable --now "$r-relay.socket" || echo "maknae-launch: $r.socket is enabled but $r-relay.socket is not: run systemctl enable --now $r-relay.socket" >&2
+                    fi
+                done
             fi
         else
             why="runtime.mode is $mode"; [ -n "$mode" ] || why="maknae-tool-run --mode gave no answer"

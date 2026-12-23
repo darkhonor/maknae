@@ -222,6 +222,13 @@ for f in "$lt/deb/postinst" "$spec"; do
   guarded "$f" && ok "${f##*/} enables the runner sockets only when runtime.mode is rootful, and disables them otherwise" \
     || bad "${f##*/} does not enable the runner sockets under rootful() alone and disable them otherwise"
 done
+upgrade_relay='if systemctl is-enabled --quiet "$r.socket" && ! systemctl is-enabled --quiet "$r-relay.socket"; then'
+for f in "$lt/deb/postinst" "$spec"; do
+  grep -q "^ *for r in maknae-tool-run maknae-tool-run-agent; do$" "$f" && grep -qF "$upgrade_relay" "$f" \
+    && grep -qF 'systemctl enable --now "$r-relay.socket" || echo ' "$f" \
+    && ok "${f##*/} enables a runner's relay socket on upgrade when its order socket is enabled" \
+    || bad "${f##*/} does not enable a missing relay socket beside an enabled order socket"
+done
 sed 's/^\( *\)if rootful; then$/\1if true; then/' "$lt/deb/postinst" >"$scratch/postinst.unguarded"
 guarded "$scratch/postinst.unguarded" && bad "an unguarded enable passes the guard check" || ok "an unguarded enable fails the guard check"
 sed 's|^rootful() .*|rootful() { grep -q "mode: rootful" /etc/maknae-launch/launch.yaml; }|' "$lt/deb/postinst" >"$scratch/postinst.reader"
@@ -299,8 +306,8 @@ awk 'p && $0 ~ /^ *restorecon \/var\/lib\/maknae-tool-run\/sockets-enabled / { o
 grep -q 'mkdir -p /var/lib/maknae-tool-run &&' "$post" && bad "the RPM still makes the state tree after the sockets start" \
   || ok "the RPM makes no runner tree after the sockets start"
 el9='%if 0%{?rhel} == 9'
-before_rootful "$post" "$el9" && grep -qx '    setsebool -P maknae_tool_run_tmpfs_credentials on || echo "maknae-launch: setsebool -P maknae_tool_run_tmpfs_credentials on failed; the root runner cannot read its credentials until it is set" >&2' "$post" \
-  && ok "an el9 RPM lets the root runner read its tmpfs_t credentials before it can start the runner sockets" \
+before_rootful "$post" "$el9" && grep -qx '    setsebool -P maknae_tool_run_tmpfs_credentials on || echo "maknae-launch: setsebool -P maknae_tool_run_tmpfs_credentials on failed; the root runners and the agent helpers cannot read their credentials until it is set" >&2' "$post" \
+  && ok "an el9 RPM lets the root runners and the agent helpers read their tmpfs_t credentials before it can start the runner sockets" \
   || bad "the RPM's %post does not set maknae_tool_run_tmpfs_credentials on el9 before the rootful block"
 before_rootful "$lt/deb/postinst" '            apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run ' \
   && ok "the DEB loads the runner's AppArmor profile before it can start the runner sockets" \

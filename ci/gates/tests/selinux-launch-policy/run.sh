@@ -54,6 +54,10 @@ found="$(ours <<<"$clean")"
 found="$(base maknae_egress_control_sock_t <<<"$clean")"
 [ -z "$found" ] && ok "maknae.te's neverallows on the egress control socket hold over the whole policy" \
   || bad "maknae.te's egress control socket neverallows fail: $found"
+base_creds='(maknaed_cred_t|maknae_egress_cred_t|maknae_agentd_cred_t)'
+found="$(base "$base_creds" <<<"$clean")"
+[ -z "$found" ] && ok "maknae.te's credential neverallows hold over the whole policy" \
+  || bad "maknae.te's credential neverallows fail: $found"
 out="$(install "$scratch/clean" 0)" || die "the module does not install into the scratch store: $out"
 pol="$(ls "$root/etc/selinux/$store/policy/policy."* | sort -V | tail -1)"
 [ -f "$pol" ] || die "the scratch store wrote no binary policy"
@@ -534,9 +538,10 @@ for H in $runners maknae_launch_t; do
   has maknaed_t "$H" unix_stream_socket connectto
 done
 for H in maknae_launch_user_t maknae_tool_t maknae_tool_relay_t; do never "$H" maknae_vault_port_t tcp_socket name_connect; done
+has maknae_tool_run_agents_t maknae_agentd_t fd use
+for D in staff_t user_t; do has maknae_tool_run_people_t "$D" fd use; done
 never maknae_launch_user_t init_var_run_t file read
-has maknae_launch_t tmpfs_t file read
-for R in $runners; do
+for R in $runners maknae_launch_t; do
   unconditional "$R" tmpfs_t file read && bad "$R tmpfs_t:file read is allowed unconditionally" \
     || ok "no unconditional allow $R tmpfs_t:file read"
   reach "$R" tmpfs_t file read
@@ -561,6 +566,7 @@ for pair in maknae_tool_run_people_t:maknae_tool_run_people_cred_t maknae_tool_r
     never "$H" "$c" file read
   done
 done
+for c in $creds; do never maknae_proxy_t "$c" dir search; never maknae_proxy_t "$c" file read; done
 for top in maknae_tool_run_state_top_t maknae_tool_run_run_top_t; do
   for R in $runners init_t; do has "$R" "$top" dir search; done
   for R in $runners; do for p in write add_name remove_name rename reparent rmdir create setattr; do never "$R" "$top" dir "$p"; done; done
@@ -711,7 +717,7 @@ violation() { # $1=name $2=rule $3=source $4=class $5=store root, default $root
   local d="$scratch/v-$1" out
   build "$d" "$2" || { bad "violation $1: does not build: $(tail -3 "$d/make.log")"; return; }
   out="$(install "$d" 1 "${5:-}" || :)"
-  out="$(ours <<<"$out"; base maknae_egress_control_sock_t <<<"$out")"
+  out="$(ours <<<"$out"; base maknae_egress_control_sock_t <<<"$out"; base "$base_creds" <<<"$out")"
   grep -Eq "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" \
     && vio_n=$((vio_n+1)) && ok "violation $1: '$2' trips $(grep -Eo "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" | head -1 | sed 's/^ *//')" \
     || bad "violation $1: '$2' trips no maknae_launch neverallow on $3 $4: $(echo $out | head -c 300)"
@@ -831,6 +837,18 @@ violation agents-proc-people-dir 'allow maknae_tool_run_agents_t maknae_tool_run
 violation agents-proc-people-link 'allow maknae_tool_run_agents_t maknae_tool_run_people_t:lnk_file read;' maknae_tool_run_agents_t lnk_file
 violation agents-people-held-dir 'allow maknae_tool_run_agents_t maknae_tool_run_people_held_t:dir search;' maknae_tool_run_agents_t dir
 violation tool-runner-cred 'allow maknae_tool_t maknae_tool_run_people_cred_t:file read;' maknae_tool_t file
+violation agentd-kernel-cred-dir 'gen_require(` type maknaed_cred_t; '"'"') allow maknae_agentd_t maknaed_cred_t:dir search;' maknae_agentd_t dir
+violation proxy-kernel-cred 'gen_require(` type maknaed_cred_t; '"'"') allow maknae_proxy_t maknaed_cred_t:file read;' maknae_proxy_t file
+violation kernel-egress-cred-dir 'gen_require(` type maknae_egress_cred_t; '"'"') allow maknaed_t maknae_egress_cred_t:dir search;' maknaed_t dir
+violation agentd-egress-cred 'gen_require(` type maknae_egress_cred_t; '"'"') allow maknae_agentd_t maknae_egress_cred_t:file read;' maknae_agentd_t file
+violation egress-agentd-cred-dir 'gen_require(` type maknae_agentd_cred_t; '"'"') allow maknae_egress_t maknae_agentd_cred_t:dir search;' maknae_egress_t dir
+violation kernel-agentd-cred 'gen_require(` type maknae_agentd_cred_t; '"'"') allow maknaed_t maknae_agentd_cred_t:file read;' maknaed_t file
+violation kernel-people-runner-cred 'allow maknaed_t maknae_tool_run_people_cred_t:file read;' maknaed_t file
+violation agentd-agents-runner-cred-dir 'allow maknae_agentd_t maknae_tool_run_agents_cred_t:dir search;' maknae_agentd_t dir
+violation egress-helper-cred 'allow maknae_egress_t maknae_launch_cred_t:file read;' maknae_egress_t file
+violation proxy-people-runner-cred-dir 'allow maknae_proxy_t maknae_tool_run_people_cred_t:dir search;' maknae_proxy_t dir
+violation agentd-helper-cred 'allow maknae_agentd_t maknae_launch_cred_t:file read;' maknae_agentd_t file
+violation kernel-helper-cred-dir 'allow maknaed_t maknae_launch_cred_t:dir search;' maknaed_t dir
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
 bare="$scratch/bare"

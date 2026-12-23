@@ -525,7 +525,7 @@ if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
 fi
 %if 0%{?rhel} == 9
 if selinuxenabled; then
-    setsebool -P maknae_tool_run_tmpfs_credentials on || echo "maknae-launch: setsebool -P maknae_tool_run_tmpfs_credentials on failed; the root runner cannot read its credentials until it is set" >&2
+    setsebool -P maknae_tool_run_tmpfs_credentials on || echo "maknae-launch: setsebool -P maknae_tool_run_tmpfs_credentials on failed; the root runners and the agent helpers cannot read their credentials until it is set" >&2
 fi
 %endif
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
@@ -542,6 +542,12 @@ if rootful; then
         else
             echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
         fi
+    else
+        for r in maknae-tool-run maknae-tool-run-agent; do
+            if systemctl is-enabled --quiet "$r.socket" && ! systemctl is-enabled --quiet "$r-relay.socket"; then
+                systemctl enable --now "$r-relay.socket" || echo "maknae-launch: $r.socket is enabled but $r-relay.socket is not: run systemctl enable --now $r-relay.socket" >&2
+            fi
+        done
     fi
 else
     why="runtime.mode is $mode"; [ -n "$mode" ] || why="maknae-tool-run --mode gave no answer"
