@@ -2310,7 +2310,21 @@ mod tests {
             out.contains(PROXY_MOUNT) && out.contains("the proxy"),
             "{out}"
         );
-        assert_eq!(out.lines().count(), 4, "{out}");
+        let restarts: Vec<&str> = out.lines().filter(|l| l.contains("kickstart")).collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                restarts,
+                [
+                    "the Egress Daemon is loaded in launchd and keeps the SecretID it read at start, which enroll has replaced, so its next Vault login fails: restart it with `sudo launchctl kickstart -k system/io.maknae.maknae-egress`",
+                    "the proxy is loaded in launchd and keeps the SecretID it read at start, which enroll has replaced, so its next Vault login fails: restart it with `sudo launchctl kickstart -k system/io.maknae.maknae-proxy`",
+                ],
+                "{out}"
+            );
+        } else {
+            assert!(restarts.is_empty(), "{out}");
+            assert!(!fake.log().iter().any(|l| l.contains("launchctl")), "{out}");
+        }
+        assert_eq!(out.lines().count(), 4 + restarts.len(), "{out}");
     }
 
     #[tokio::test]

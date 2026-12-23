@@ -5115,13 +5115,6 @@ mod tests {
             );
         }
         assert_eq!(restart_lines(Locale::EnUs, Vec::new()).count(), 0);
-        let src = include_str!("mod.rs");
-        let place = &src[src.find("async fn place_members<").unwrap()..];
-        let place = &place[..place.find("\n}\n").unwrap()];
-        let flat: String = place.split_whitespace().collect();
-        assert!(flat.contains(
-            "#[cfg(target_os=\"macos\")]lines.extend(restart_lines(locale,egress_minting::loaded_jobs(run,&done),));"
-        ));
     }
 
     #[test]
