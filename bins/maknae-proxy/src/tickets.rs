@@ -1154,11 +1154,13 @@ mod tests {
         let _a = scoped(&t, "a", crate::test_fakes::a_person()).unwrap();
         let _b = scoped(&t, "b", crate::test_fakes::a_person()).unwrap();
         let _c = scoped(&t, "c", agent("hobi", 2000, 1, 1)).unwrap();
-        t.uncovered().await;
+        let quiet = Duration::from_millis(50);
+        tokio::time::timeout(quiet, t.uncovered())
+            .await
+            .expect("nothing is covered before a stop");
         t.replace_stops(vec![Resource::User(1000)]);
         let uncovered = t.uncovered();
         tokio::pin!(uncovered);
-        let quiet = Duration::from_millis(50);
         assert!(tokio::time::timeout(quiet, &mut uncovered).await.is_err());
         t.release("a");
         assert!(tokio::time::timeout(quiet, &mut uncovered).await.is_err());

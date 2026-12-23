@@ -177,7 +177,8 @@ impl Session {
         }
     }
 
-    /// Sends `state` and reads answers until one reports it applied, or the session ends.
+    /// Sends `state` and reads answers until one reports it applied; `None` once the session
+    /// ends or 10 s have passed.
     pub(crate) async fn applied(
         &mut self,
         state: maknae_proto::desired::State<maknae_proto::desired::Resource>,
@@ -185,12 +186,18 @@ impl Session {
         let through = maknae_proto::desired::Applied::Through(state.generation);
         self.send(&maknae_proto::desired::StandingDown::State(state))
             .await;
-        loop {
-            let ack = self.ack().await?;
-            if ack.applied == through {
-                return Some(ack);
+        let answered = async {
+            loop {
+                let ack = self.ack().await?;
+                if ack.applied == through {
+                    return Some(ack);
+                }
             }
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(10), answered)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
