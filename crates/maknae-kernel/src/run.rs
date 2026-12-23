@@ -33370,8 +33370,13 @@ mod agent_listener_tests {
             agents: &agents,
         };
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
-        ctx.write_reply_for_test(&mut server, &session, notices)
-            .await;
+        ctx.write_reply_for_test(
+            &mut server,
+            &session,
+            maknae_security::CONTROL_OP_NOTICE_POLL,
+            notices,
+        )
+        .await;
         drop(server);
         let mut written = Vec::new();
         client.read_to_end(&mut written).await.unwrap();
@@ -33402,6 +33407,48 @@ mod agent_listener_tests {
             )]
         );
         assert_eq!(session.ending(), Ending::Revisit);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undelivered_reply_is_recorded_under_the_operation_it_answers() {
+        let fx = enrolled_hobi("control-undelivered-op").await;
+        let emit = Arc::new(Recorder::default());
+        let agents = admission(&fx);
+        let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
+            .with_lifetime(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        let gate = agent_gate(Arc::default());
+        let cfg = maknae_config::transport_from_section(None).unwrap();
+        let ctx = crate::control::ControlCtx {
+            emit: &emit,
+            host: "h",
+            socket: "s",
+            peer_uri: None,
+            gate: &gate,
+            cfg: &cfg,
+            au3_1: &serde_json::Value::Null,
+            authorizer: &fx.reloader.authorizer,
+            live: fx.live_config(),
+            timeout: Duration::from_secs(5),
+            agents: &agents,
+        };
+        let (_client, mut server) = tokio::io::duplex(1 << 16);
+        ctx.write_reply_for_test(
+            &mut server,
+            &session,
+            maknae_security::CONTROL_OP_STATE_POLL,
+            Vec::new(),
+        )
+        .await;
+        let records: Vec<_> = emit
+            .records()
+            .into_iter()
+            .map(|r| (r.outcome.posture, r.subject.control_op))
+            .collect();
+        assert_eq!(
+            records,
+            [("undelivered".to_string(), Some("state_poll".to_string()))]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

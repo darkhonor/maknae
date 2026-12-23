@@ -11,8 +11,8 @@ use std::time::Duration;
 use maknae_audit_append::{AuditEmit, AuditRecord, NoticeAudit};
 use maknae_config::{AgentId, TransportConfig};
 use maknae_proto::{
-    AgentNotice, ControlDown, ControlResponse, FrameCaps, FrameClass, Notice, NoticeBody,
-    ProtoErrCode, ProtoError, ProtoFrameError, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
+    AgentNotice, ControlDown, ControlResponse, ControlVerb, FrameCaps, FrameClass, Notice,
+    NoticeBody, ProtoErrCode, ProtoError, ProtoFrameError, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
 use maknae_security::{finalize, Authorizer, Decision};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use crate::authz::{admission_facts, ending_reason, revalidate, DenyCause, Ending, Revalidation};
 use crate::blocking_guard::BlockingBreaker;
 use crate::handler::{
-    build_control_request, control_reply, discharge_plan, may_respond, ControlOutcome,
+    build_control_request, control_op, control_reply, discharge_plan, may_respond, ControlOutcome,
     ControlReply, Drain,
 };
 use crate::run::{
@@ -183,13 +183,14 @@ where
         &self,
         w: &mut W,
         session: &SessionRecord,
+        op: &'static str,
         notices: Vec<Notice<AgentNotice>>,
     ) {
         let (out_tx, out_rx) = mpsc::channel(1);
         out_tx
             .send(Outgoing {
                 result: Ok(notices),
-                undelivered: Some((session.user.clone(), Some("user"))),
+                undelivered: Some((session.user.clone(), op, Some("user"))),
             })
             .await
             .unwrap_or_else(|_| unreachable!("the receiver is held"));
@@ -275,7 +276,7 @@ pub(crate) fn poll_record(
     uid: u32,
     peer_uri: Option<&str>,
     user: Option<&str>,
-    role: Option<&'static str>,
+    (op, role): (&'static str, Option<&'static str>),
     (session_id, seq): (u64, u64),
     (result, reason, posture): (&str, &str, &str),
     notices: &[Notice<AgentNotice>],
@@ -295,7 +296,7 @@ pub(crate) fn poll_record(
         (result, reason, posture),
         au3_1,
     );
-    rec.subject.control_op = Some(maknae_security::CONTROL_OP_NOTICE_POLL.into());
+    rec.subject.control_op = Some(op.into());
     rec.notices = notices
         .iter()
         .map(|n| NoticeAudit {
@@ -346,11 +347,11 @@ async fn seated_on<'s>(
     }
 }
 
-/// A reply handed to the session's writer; `undelivered` names who the permit record
-/// was written for, so a reply that is never written is recorded as such.
+/// A reply handed to the session's writer; `undelivered` names who and what operation the
+/// permit record was written for, so a reply that is never written is recorded as such.
 pub(crate) struct Outgoing {
     result: Result<Vec<Notice<AgentNotice>>, ProtoError>,
-    undelivered: Option<(Option<String>, Option<&'static str>)>,
+    undelivered: Option<(Option<String>, &'static str, Option<&'static str>)>,
 }
 
 /// Whether the session reads another frame after this one.
@@ -377,7 +378,7 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
     out: Outgoing,
     why: &str,
 ) {
-    let (Ok(notices), Some((user, role))) = (out.result, out.undelivered) else {
+    let (Ok(notices), Some((user, op, role))) = (out.result, out.undelivered) else {
         return;
     };
     let rec = poll_record(
@@ -385,7 +386,7 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
         session.uid,
         ctx.peer_uri,
         user.as_deref(),
-        role,
+        (op, role),
         (session.session_id, session.seq.next()),
         ("permit", why, "undelivered"),
         &notices,
@@ -505,7 +506,16 @@ where
         return Flow::End;
     }
     let enrolled_now = agents.view.agent_uid(agent) == Some(uid);
-    let reply = control_reply(&outcome, enrolled_now);
+    let op = control_op(&request.verb);
+    // A state poll is not served: its permit releases nothing.
+    let (reply, unserved) = match (&request.verb, control_reply(&outcome, enrolled_now)) {
+        (ControlVerb::NoticePoll {}, reply) => (reply, false),
+        (ControlVerb::StatePoll { .. }, ControlReply::Notices) => (ControlReply::None, true),
+        (
+            ControlVerb::StatePoll { .. },
+            reply @ (ControlReply::Unauthorized | ControlReply::None),
+        ) => (reply, false),
+    };
     let role = outcome_role(&outcome);
     let moved = !enrolled_now && permitted(&outcome);
     let reason = if moved {
@@ -514,6 +524,8 @@ where
             "agent {} is no longer enrolled on uid {uid}",
             agent.as_str()
         )
+    } else if unserved {
+        "the state poll is not served".into()
     } else {
         outcome_reason(&outcome)
     };
@@ -523,7 +535,7 @@ where
             uid,
             ctx.peer_uri,
             user.as_deref(),
-            role,
+            (op, role),
             (session_id, session.seq.next()),
             (result, &reason, posture),
             notices,
@@ -539,7 +551,7 @@ where
             }
             let handed = Outgoing {
                 result: Ok(notices),
-                undelivered: Some((user.clone(), role)),
+                undelivered: Some((user.clone(), op, role)),
             };
             if let Some(ending) = session.expiry() {
                 let why = format!("delivery withheld: {}", ending_reason(&ending));

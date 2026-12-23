@@ -51,7 +51,7 @@ pub struct Subject {
     /// `board.manage` record, `release` on an `admin.release` record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_op: Option<String>,
-    /// The control-channel operation: `notice_poll`.
+    /// The control-channel operation: `notice_poll` or `state_poll`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_op: Option<String>,
     /// `uid:<n>`, `agent:<id>` or `remote:<id>` (`maknae_proto::tasker_text`).

@@ -11046,6 +11046,7 @@ mod control_plane {
         Indeterminate,
         Notify,
         Admin,
+        Permits,
     }
 
     struct OnControl {
@@ -11079,6 +11080,9 @@ mod control_plane {
                     }
                 }
                 Twist::Panics => panic!("sentinel-746-operand-panics"),
+                Twist::Permits => maknae_security::Verdict::Permit {
+                    obligations: Vec::new(),
+                },
                 Twist::Indeterminate => maknae_security::Verdict::Indeterminate,
                 Twist::Notify => maknae_security::Verdict::Permit {
                     obligations: vec![maknae_security::Obligation {
@@ -11799,6 +11803,81 @@ mod control_plane {
         let records = Records::new(0);
         assert_eq!(w.poll_with("hobi", &records).await, Some(Ok(Vec::new())));
         assert_eq!(said(&records), one("agent.control", "permit", "authorized"));
+    }
+
+    fn state_poll_frame() -> (FrameClass, Vec<u8>) {
+        let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
+        })
+        .unwrap();
+        (FrameClass::Control, body)
+    }
+
+    fn polls(records: &Records) -> Vec<(String, String, String, Option<String>, usize)> {
+        records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .map(|r| {
+                (
+                    r.outcome.result,
+                    r.outcome.reason,
+                    r.outcome.posture,
+                    r.subject.control_op,
+                    r.notices.len(),
+                )
+            })
+            .collect()
+    }
+
+    fn refused_state_poll(why: &str) -> Vec<(String, String, String, Option<String>, usize)> {
+        vec![(
+            "deny".into(),
+            why.into(),
+            "unauthorized".into(),
+            Some("state_poll".into()),
+            0,
+        )]
+    }
+
+    #[tokio::test]
+    async fn a_denied_state_poll_is_recorded_under_its_own_operation() {
+        let w = world("ctl-state-denied", "user", true);
+        let records = Records::new(0);
+        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
+        assert!(raw.is_empty(), "{} bytes were written", raw.len());
+        assert_eq!(
+            polls(&records),
+            refused_state_poll("agent.control: unknown operation")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permitted_state_poll_is_refused_and_releases_no_notice() {
+        let w = world("ctl-state-permitted", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        stopped(&w, &id).await;
+        let records = Records::new(0);
+        let (session, gate) = w.control_session("hobi");
+        let permits = Arc::new(OnControl {
+            inner: Arc::clone(&w.pdp),
+            twist: Twist::Permits,
+        });
+        let raw = w
+            .frame_as(permits, session, gate, Some(state_poll_frame()), &records)
+            .await;
+        assert!(raw.is_empty(), "{} bytes were written", raw.len());
+        assert_eq!(
+            polls(&records),
+            refused_state_poll("the state poll is not served")
+        );
+        assert_eq!(stops(&w), [Some(id)]);
     }
 
     #[tokio::test]
