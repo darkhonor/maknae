@@ -421,6 +421,15 @@ impl OrderServer {
         tokio::time::timeout(self.within, wait).await.ok().flatten()
     }
 
+    /// Output or a diagnostic is withheld while a stop covers `scope`; an end alone is not.
+    fn withheld(&self, scope: Option<&WorkScope>, frames: &[RunOutput]) -> bool {
+        let carries = frames.iter().any(|frame| match frame {
+            RunOutput::Chunk { .. } | RunOutput::Diagnostic(_) => true,
+            RunOutput::End { .. } => false,
+        });
+        carries && self.running().withholding(scope)
+    }
+
     async fn relay_for(&self, invocation: InvocationId, ticket: RelayTicket) -> Option<UnixStream> {
         let (serial, rx) = self.expect(invocation, ticket);
         let got = tokio::time::timeout(self.within, rx).await;
@@ -811,8 +820,7 @@ impl OrderServer {
         let mut sent = false;
         while let Some(mut relay) = self.relay_or_publish(&live, &mut outcome).await {
             self.at("run.relay").await;
-            // A stopped outcome carries no tool output, only its end.
-            if exit != WireExit::Stopped && self.running().withholding(Some(&live.scope)) {
+            if self.withheld(Some(&live.scope), &frames) {
                 drop(relay);
                 continue;
             }
@@ -1061,7 +1069,8 @@ impl OrderServer {
             down(&mut stream, &RunDown::Unknown, self.within).await;
             return;
         };
-        if self.running().withholding(held.scope.as_ref()) {
+        let frames = frames_of(&held);
+        if self.withheld(held.scope.as_ref(), &frames) {
             return self
                 .refuse(&mut stream, invocation, LaunchRefusalCode::Stopped)
                 .await;
@@ -1070,10 +1079,10 @@ impl OrderServer {
             return;
         }
         if let Some(mut relay) = self.relay_for(invocation, ticket).await {
-            if self.running().withholding(held.scope.as_ref()) {
+            if self.withheld(held.scope.as_ref(), &frames) {
                 return;
             }
-            send_output(&mut relay, &frames_of(&held), self.within).await;
+            send_output(&mut relay, &frames, self.within).await;
         }
         let (reader, mut writer) = tokio::io::split(stream);
         let (mut up, _reading) = Self::frames_up(reader);
@@ -1129,7 +1138,7 @@ impl OrderServer {
             return self.detach(&live, false).await;
         }
         let sent = match self.relay_for(live.invocation, ticket).await {
-            Some(relay) if self.running().withholding(Some(&live.scope)) => {
+            Some(relay) if self.withheld(Some(&live.scope), &frames) => {
                 drop(relay);
                 return self.detach(&live, false).await;
             }

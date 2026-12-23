@@ -52,6 +52,8 @@ struct Script {
     killed: AtomicBool,
     /// The launch's cut as its kill began.
     killed_by: Mutex<Option<crate::Cut>>,
+    /// Runs as the launch exits, before its exit is returned.
+    on_exit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     stdin: Mutex<Option<Vec<u8>>>,
 }
 
@@ -69,6 +71,9 @@ impl Started for Run {
             }
             if self.script.hold {
                 std::future::pending::<()>().await;
+            }
+            if let Some(exiting) = self.script.on_exit.lock().unwrap().take() {
+                exiting();
             }
             match &self.script.fail {
                 Some(f) => Err(f.clone()),
@@ -2538,6 +2543,69 @@ async fn a_stop_that_lands_after_the_launch_exits_withholds_its_output() {
     assert_eq!(reply(&mut k).await, held_as(&ob));
     let (out, _, _) = output_of(&mut h.attach(inv, ticket(9)).await).await;
     assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn output_taken_before_a_cut_is_withheld_while_the_stop_is_in_force() {
+    let h = harness(Options::default()).await;
+    let server = Arc::clone(&h.server);
+    *h.fake.script.on_exit.lock().unwrap() = Some(Box::new(move || {
+        drop(server.apply(State {
+            epoch: 9,
+            generation: 1,
+            stopped: vec![Resource::User(me())],
+        }));
+    }));
+    let ob = h.rig.signed(31, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    assert!(closed(&mut l.relay).await, "no output byte is sent");
+    h.until(|h| h.held.held().contains(&inv)).await;
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Held {
+            exit: WireExit::Stopped,
+            step: NotStartedStep::Other,
+            obligation: ob,
+        }
+    );
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(9)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn an_accepted_the_kernel_cannot_read_is_journalled_and_one_it_reads_is_not() {
+    let h = harness(Options::default()).await;
+    let ob = h.rig.signed(32, None);
+    let inv = invocation_of(&ob).unwrap();
+    let gone = inv.to_hex();
+    let journalled = |h: &H| {
+        h.said()
+            .iter()
+            .any(|l| l.contains(&gone) && l.contains("accepted with its kernel gone"))
+    };
+    let (at, go) = h.server.hook("fresh.registered");
+    let order = h.send_order(&ob, ticket(1), None).await;
+    let mut relay = h.attach(inv, ticket(1)).await;
+    H::deliver(&mut relay, &LaunchCredentials::new(inv.0)).await;
+    reached(at).await;
+    drop(order);
+    go.send(()).unwrap();
+    h.until(journalled).await;
+
+    let ob = h.rig.signed(33, None);
+    let read = invocation_of(&ob).unwrap().to_hex();
+    let l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    assert!(
+        !h.said().iter().any(|l| l.contains(&read)),
+        "{:?}",
+        h.said()
+    );
 }
 
 #[tokio::test]
