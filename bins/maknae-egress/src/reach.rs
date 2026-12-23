@@ -96,7 +96,7 @@ where
             clock: &crate::minting::unix_now,
             journal: &mut log,
         };
-        self.rt.block_on(reach(req, &cfg, &mut d))
+        crate::serve::block_on_connection(&self.rt, reach(req, &cfg, &mut d))
     }
 }
 

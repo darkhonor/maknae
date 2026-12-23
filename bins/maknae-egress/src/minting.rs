@@ -3,7 +3,7 @@
 
 use crate::opener::SealedOpener;
 use crate::reach::{EgressReach, Parts};
-use crate::serve::{Frames, MintFrames};
+use crate::serve::{block_on_connection, Frames, MintFrames};
 use crate::turns::Turns;
 use maknae_config::{
     AgentId, ConfigError, EgressBounds, GithubAppConfig, MintingConfig, MintingFile, MINTING_FILE,
@@ -331,7 +331,7 @@ impl MintFrames for EgressMinting {
         };
         let mut log = |l: &str| (self.journal)(l);
         let mut d = r.deps(&mut log);
-        r.rt.block_on(minter::mint(admitted, &mut d))
+        block_on_connection(&r.rt, minter::mint(admitted, &mut d))
     }
 
     fn revoke(&self, req: &RevokeRequest, agent: &AgentId, app: &GithubAppConfig) -> RevokeReply {
@@ -340,14 +340,15 @@ impl MintFrames for EgressMinting {
         };
         let mut log = |l: &str| (self.journal)(l);
         let mut d = r.deps(&mut log);
-        r.rt.block_on(minter::revoke(req, agent, app, &mut d))
+        block_on_connection(&r.rt, minter::revoke(req, agent, app, &mut d))
     }
 
     fn revoke_all(&self, live: LiveTokens) {
         if let Ok(r) = &self.ready {
-            r.rt.block_on(minter::revoke_all(&r.github, live, &mut |l| {
-                (self.journal)(l)
-            }));
+            block_on_connection(
+                &r.rt,
+                minter::revoke_all(&r.github, live, &mut |l| (self.journal)(l)),
+            );
         }
     }
 }

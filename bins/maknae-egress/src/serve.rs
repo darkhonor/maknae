@@ -29,6 +29,7 @@ use maknae_proto::{
     ReachRefusal, ReachReply, ReachRequest, ReachSide, RevokeReply, RevokeRequest, TaskId,
 };
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -219,13 +220,26 @@ pub fn fulfil_until_cut<O: KeyOpener>(
     journal: &mut dyn FnMut(&str),
 ) -> Result<EgressFrameReply, ServeError> {
     let cut = turn.cancelled();
-    rt.block_on(async move {
+    block_on_connection(rt, async move {
         tokio::select! {
             biased;
             () = cut => Err(ServeError::Stopped),
             done = fulfil(admitted, opener, bounds, journal) => done.map_err(serve_error),
         }
     })
+}
+
+/// `rt.block_on(call)` from a connection's thread. A current-thread runtime's handle drives no
+/// I/O or timer from here, so a call on one would never end; it is refused instead.
+pub(crate) fn block_on_connection<F: Future>(rt: &tokio::runtime::Handle, call: F) -> F::Output {
+    assert!(
+        matches!(
+            rt.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ),
+        "a connection's calls need a multi-thread runtime"
+    );
+    rt.block_on(call)
 }
 
 fn scope(frame: &EgressFrame) -> &WorkScope {
@@ -1575,6 +1589,49 @@ mod tests {
         let (out, reply) = served_with(prefixed(&frame("maknae/users-evil/alice/key")), canned);
         assert_eq!(out, Err(ServeError::Refused(Refusal::KeyPathOutsideBounds)));
         assert_eq!(reply, Some(EgressSocketReply::RefusedBeforeSend));
+    }
+
+    fn current_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_current_thread_runtime_is_refused_on_a_connections_thread() {
+        let rt = current_thread();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_connection(rt.handle(), async {})
+        }));
+        let why = refused.expect_err("a current-thread handle drives no I/O from here");
+        let why = why.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(why.contains("multi-thread runtime"), "{why}");
+    }
+
+    #[test]
+    fn a_provider_call_on_a_current_thread_runtime_fails_at_once_rather_than_hangs() {
+        fips();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = current_thread();
+            let mut r = request(ALICE);
+            r.endpoint = DEAD_PROVIDER.into();
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                served_with(prefixed(&encoded(&r)), |admitted, turn| {
+                    fulfil_until_cut(
+                        rt.handle(),
+                        admitted,
+                        turn,
+                        &Opens(Ok("sk-test-not-real")),
+                        CallBounds::default(),
+                        &mut |_| {},
+                    )
+                })
+            }));
+            let _ = tx.send(caught.is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
     #[test]

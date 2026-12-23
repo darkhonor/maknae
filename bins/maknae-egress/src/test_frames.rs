@@ -384,7 +384,8 @@ impl Rig {
         ));
         let trust = ControlTrust::from_pin(&self.root.pin_over(&self.int)).unwrap();
         let (chain, key) = self.as_plane(maknae_vault::Plane::Egress);
-        let serving = rt.block_on(async {
+        let serving = {
+            let _entered = rt.enter();
             let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
             let listener = PlaneListener::control_from_inherited(
                 fd,
@@ -394,7 +395,7 @@ impl Rig {
             )
             .unwrap();
             tokio::spawn(serve(listener, control))
-        });
+        };
         Endpoint {
             serving: Some(serving),
             rt,

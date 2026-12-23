@@ -430,7 +430,12 @@ mod tests {
         let turns = Turns::default();
         let endpoint = unlabelled.serve(None, turns.clone());
         endpoint.rt.block_on(async {
-            let mut session = endpoint.standing(unlabelled.kernel()).await;
+            let (chain, key) = unlabelled.kernel();
+            let mut session = endpoint
+                .connect(chain, key)
+                .await
+                .expect("the refusal comes after the handshake");
+            let _ = write_framed(&mut session, &EgressOrder::Control).await;
             let _ = write_framed(&mut session, &stopped).await;
             assert_eq!(
                 ack(&mut session).await,
