@@ -1880,6 +1880,8 @@ mod tests {
         let runner_sockets = [
             "if systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket; then",
             "echo \"maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket\" >&2",
+            "if systemctl is-enabled --quiet \"$r.socket\" && ! systemctl is-enabled --quiet \"$r-relay.socket\"; then",
+            "systemctl enable --now \"$r-relay.socket\" || echo \"maknae-launch: $r.socket is enabled but $r-relay.socket is not: run systemctl enable --now $r-relay.socket\" >&2",
         ];
         let runner_restore = "[ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket || echo \"maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket\" >&2";
         let mut section = "";
