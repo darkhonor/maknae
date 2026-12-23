@@ -348,7 +348,13 @@ where
         }
     };
     committed.store(true, Ordering::Release);
-    match fulfil(&admitted, &turn) {
+    let fulfilled = match fulfil(&admitted, &turn) {
+        Ok(_) | Err(ServeError::Unusable { .. }) if turn.stopped().is_some() => {
+            Err(ServeError::Stopped)
+        }
+        fulfilled => fulfilled,
+    };
+    match fulfilled {
         Ok(reply) => write_reply(
             &mut stream,
             &EgressSocketReply::Prompt(reply),
@@ -2000,6 +2006,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_in_hand_when_the_stop_lands_is_answered_stopped_in_flight() {
+        let answers: [fn() -> Result<EgressFrameReply, ServeError>; 2] = [
+            || {
+                Ok(EgressFrameReply::Reply(maknae_proto::PromptReply {
+                    menu_bytes: 0,
+                    reasoning: None,
+                    blocks: vec![ContentBlock::Text {
+                        text: SecretText::from(zeroize::Zeroizing::new("SENTINEL-875".into())),
+                    }],
+                    tool_calls: vec![],
+                    usage: None,
+                }))
+            },
+            || {
+                Err(ServeError::Unusable {
+                    defect: ReplyDefect::Malformed,
+                    usage: None,
+                })
+            },
+        ];
+        for answer in answers {
+            let turns = Turns::default();
+            let stopping = turns.clone();
+            let (out, reply) = served_with_in(
+                prompt_to("http://127.0.0.1:1/v1", person(1000)),
+                &turns,
+                |_, _| {
+                    assert_eq!(stopping.replace(vec![Resource::User(1000)]), 1);
+                    answer()
+                },
+            );
+            assert_eq!(out, Err(ServeError::Stopped));
+            assert_eq!(reply, Some(EgressSocketReply::StoppedInFlight));
+        }
+    }
+
+    #[test]
     fn a_stopped_prompt_stops_uploading_before_its_state_is_applied() {
         use maknae_vault::standing::Apply;
         fips();
@@ -3232,7 +3275,11 @@ mod tests {
             while m.revoke_alls.load(Ordering::SeqCst) == 0 && Instant::now() < by {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            assert_eq!(m.revoke_alls.load(Ordering::SeqCst), 1, "the revoke is held");
+            assert_eq!(
+                m.revoke_alls.load(Ordering::SeqCst),
+                1,
+                "the revoke is held"
+            );
             runtime().block_on(async {
                 use maknae_vault::standing::Apply;
                 let applied = turns.apply(maknae_proto::desired::State {
