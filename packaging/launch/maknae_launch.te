@@ -742,6 +742,8 @@ neverallow maknae_launch_domain { maknae_cred_type -maknae_launch_cred_t }:dir {
 neverallow maknae_launch_domain { maknae_cred_type -maknae_launch_cred_t }:file { read open };
 neverallow { maknae_tool_t maknae_tool_relay_t } { maknae_tool_run_people_cred_t maknae_tool_run_agents_cred_t }:dir { search read open };
 neverallow { maknae_tool_t maknae_tool_relay_t } { maknae_tool_run_people_cred_t maknae_tool_run_agents_cred_t }:file { read open };
+neverallow { maknae_tool_t maknae_tool_relay_t } { maknaed_cred_t maknae_egress_cred_t maknae_agentd_cred_t }:dir { search read open };
+neverallow { maknae_tool_t maknae_tool_relay_t } { maknaed_cred_t maknae_egress_cred_t maknae_agentd_cred_t }:file { read open };
 neverallow maknae_tool_run_people_t maknae_tool_run_agents_held_t:dir { manage_dir_perms relabelfrom relabelto mounton watch watch_reads watch_with_perm watch_mount watch_sb };
 neverallow maknae_tool_run_people_t maknae_tool_run_agents_held_t:file { manage_file_perms relabelfrom relabelto mounton execute watch watch_reads watch_with_perm watch_mount watch_sb };
 neverallow maknae_tool_run_agents_t maknae_tool_run_people_held_t:dir { manage_dir_perms relabelfrom relabelto mounton watch watch_reads watch_with_perm watch_mount watch_sb };

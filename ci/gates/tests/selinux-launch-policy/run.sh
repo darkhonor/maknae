@@ -566,7 +566,9 @@ for pair in maknae_tool_run_people_t:maknae_tool_run_people_cred_t maknae_tool_r
     never "$H" "$c" file read
   done
 done
-for c in $creds; do never maknae_proxy_t "$c" dir search; never maknae_proxy_t "$c" file read; done
+for H in maknae_proxy_t maknae_tool_t maknae_tool_relay_t; do
+  for c in $creds; do never "$H" "$c" dir search; never "$H" "$c" file read; done
+done
 for top in maknae_tool_run_state_top_t maknae_tool_run_run_top_t; do
   for R in $runners init_t; do has "$R" "$top" dir search; done
   for R in $runners; do for p in write add_name remove_name rename reparent rmdir create setattr; do never "$R" "$top" dir "$p"; done; done
@@ -713,14 +715,45 @@ fi
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 cases=$pass_n
 
+covers() { # $1=a neverallow's target $2=type $3=dir holding the modules' cil; whether $1 names $2
+  [ "$1" = "$2" ] && return 0
+  local sets set m in out
+  sets="$(cat "$3"/*.cil 2>/dev/null | sed -n "s/^(typeattributeset $1 \(.*\))\$/\1/p" || :)"
+  if [ -z "$sets" ]; then
+    seinfo "$pol" -a "$1" -x 2>/dev/null | awk '{print $1}' | tr -d ';' | grep -qx "$2"
+    return
+  fi
+  while read -r set; do
+    if [[ "$set" =~ ^\(not\ \(([a-z0-9_ ]+)\)\ \)$ ]]; then
+      out="${BASH_REMATCH[1]}" in=1
+      for m in $out; do covers "$m" "$2" "$3" && in=; done
+      [ -n "$in" ] && return 0
+    elif [[ "$set" =~ ^\(and\ \(([a-z0-9_]+)\ \)\ \(not\ \(([a-z0-9_ ]+)\)\)\)$ ]]; then
+      in="${BASH_REMATCH[1]}" out="${BASH_REMATCH[2]}"
+      if covers "$in" "$2" "$3"; then
+        in=1
+        for m in $out; do covers "$m" "$2" "$3" && in=; done
+        [ -n "$in" ] && return 0
+      fi
+    elif [[ "$set" =~ ^\(([a-z0-9_ ]+)\)$ ]]; then
+      for m in ${BASH_REMATCH[1]}; do covers "$m" "$2" "$3" && return 0; done
+    fi
+  done <<<"$sets"
+  return 1
+}
+
 violation() { # $1=name $2=rule $3=source $4=class $5=store root, default $root
-  local d="$scratch/v-$1" out
+  local d="$scratch/v-$1" out t line m hit=
   build "$d" "$2" || { bad "violation $1: does not build: $(tail -3 "$d/make.log")"; return; }
+  for m in maknae maknae_launch; do /usr/libexec/selinux/hll/pp "$d/$m.pp" "$d/$m.cil" >/dev/null 2>&1 || :; done
+  t="$(grep -Eo 'allow [a-z0-9_]+ [a-z0-9_]+:' <<<"$2" | tail -1 | awk '{print $3}' | tr -d :)"
   out="$(install "$d" 1 "${5:-}" || :)"
   out="$(ours <<<"$out"; base maknae_egress_control_sock_t <<<"$out"; base "$base_creds" <<<"$out")"
-  grep -Eq "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" \
-    && vio_n=$((vio_n+1)) && ok "violation $1: '$2' trips $(grep -Eo "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" | head -1 | sed 's/^ *//')" \
-    || bad "violation $1: '$2' trips no maknae_launch neverallow on $3 $4: $(echo $out | head -c 300)"
+  while read -r line; do
+    covers "$(awk '{print $3}' <<<"$line")" "$t" "$d" && { hit="$line"; break; }
+  done < <(grep -Eo "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" | sed 's/^ *//')
+  [ -n "$hit" ] && vio_n=$((vio_n+1)) && ok "violation $1: '$2' trips $hit" \
+    || bad "violation $1: '$2' trips no maknae_launch neverallow on $3 $t $4: $(echo $out | head -c 300)"
 }
 require='gen_require(` type http_port_t; '"'"')'
 violation process 'allow maknae_agentd_t maknae_launch_t:process signal;' maknae_agentd_t process
@@ -849,6 +882,12 @@ violation egress-helper-cred 'allow maknae_egress_t maknae_launch_cred_t:file re
 violation proxy-people-runner-cred-dir 'allow maknae_proxy_t maknae_tool_run_people_cred_t:dir search;' maknae_proxy_t dir
 violation agentd-helper-cred 'allow maknae_agentd_t maknae_launch_cred_t:file read;' maknae_agentd_t file
 violation kernel-helper-cred-dir 'allow maknaed_t maknae_launch_cred_t:dir search;' maknaed_t dir
+violation tool-kernel-cred 'allow maknae_tool_t maknaed_cred_t:file read;' maknae_tool_t file
+violation tool-egress-cred-dir 'allow maknae_tool_t maknae_egress_cred_t:dir search;' maknae_tool_t dir
+violation tool-agentd-cred 'allow maknae_tool_t maknae_agentd_cred_t:file open;' maknae_tool_t file
+violation relay-kernel-cred-dir 'allow maknae_tool_relay_t maknaed_cred_t:dir read;' maknae_tool_relay_t dir
+violation relay-egress-cred 'allow maknae_tool_relay_t maknae_egress_cred_t:file read;' maknae_tool_relay_t file
+violation relay-agentd-cred-dir 'allow maknae_tool_relay_t maknae_agentd_cred_t:dir search;' maknae_tool_relay_t dir
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
 bare="$scratch/bare"
