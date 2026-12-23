@@ -179,6 +179,12 @@ impl Framed for ComponentUp {
 impl Framed for ComponentReply {
     const NAME: &'static str = "component reply";
     const MAX: usize = COMPONENT_FRAME_MAX;
+    fn over_bound(&self) -> Option<&'static str> {
+        match self {
+            ComponentReply::State(state) => state.over_bound(),
+            ComponentReply::Received { .. } | ComponentReply::Beat { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]

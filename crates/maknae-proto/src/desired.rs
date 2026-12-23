@@ -118,6 +118,12 @@ where
     })
 }
 
+impl State<Resource> {
+    pub(crate) fn over_bound(&self) -> Option<&'static str> {
+        (self.stopped.len() > Resource::LIST_MAX).then_some("too many stopped entries")
+    }
+}
+
 /// Everything a component holds stopped, at one generation of one kernel run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -173,6 +179,8 @@ pub struct WorkScope {
     pub uid: u32,
     #[serde(deserialize_with = "scope_agent_id")]
     pub agent: Option<String>,
+    // Without it serde reads an absent key as `None`, which no task stop covers.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub task: Option<TaskRun>,
 }
 
@@ -214,6 +222,12 @@ pub enum StandingUp {
 impl Framed for StandingDown {
     const NAME: &'static str = "standing order";
     const MAX: usize = STANDING_DOWN_MAX;
+    fn over_bound(&self) -> Option<&'static str> {
+        match self {
+            StandingDown::State(state) => state.over_bound(),
+            StandingDown::Beat { .. } => None,
+        }
+    }
 }
 
 impl Framed for StandingUp {
@@ -224,6 +238,7 @@ impl Framed for StandingUp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::ComponentReply;
     use crate::launch_wire::{decode_frame, encode_frame, frame_len};
     use crate::{
         control_state_cap, decode_control_down, encode_control_down, AgentNotice, ControlDown,
@@ -435,7 +450,9 @@ mod tests {
         assert!(frame_len::<StandingDown>(past).is_err());
 
         let small = StandingDown::State(widest_state(Resource::Site, MEMBER_STOPPED_MAX + 1));
-        let frame = encode_frame(&small).unwrap();
+        let body = encoded(&small);
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend(body);
         refused(
             decode_frame::<StandingDown>(&frame),
             "4097 stopped entries are too many",
@@ -608,6 +625,42 @@ mod tests {
         assert!(reads::<StandingUp>(&down("Ack", map(ack_value()))));
         assert!(!reads::<StandingUp>(&down("Ack", with_stray(ack_value()))));
         assert!(!reads::<StandingUp>(&down("Report", map(ack_value()))));
+    }
+
+    #[test]
+    fn a_scope_needs_every_key_and_takes_no_other() {
+        let full = vec![
+            ("uid", Value::from(1000)),
+            ("agent", Value::from("hobi")),
+            ("task", Value::Null),
+        ];
+        let read = |fields| {
+            ciborium::from_reader::<WorkScope, _>(encoded(&map(fields)).as_slice())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(full.clone()), Ok(scope(1000, Some("hobi"), None)));
+        for at in 0..full.len() {
+            let mut fields = full.clone();
+            let key = fields.remove(at).0;
+            let got = read(fields);
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains(key)),
+                "without {key}: {got:?}"
+            );
+        }
+        assert!(!reads::<WorkScope>(&with_stray(full)));
+    }
+
+    #[test]
+    fn a_member_state_over_its_cap_is_not_written() {
+        let down = |len| StandingDown::State(widest_state(Resource::Site, len));
+        assert!(encode_frame(&down(MEMBER_STOPPED_MAX)).is_ok());
+        refused(
+            encode_frame(&down(MEMBER_STOPPED_MAX + 1)),
+            "too many stopped entries",
+        );
+        let reply = ComponentReply::State(widest_state(Resource::Site, MEMBER_STOPPED_MAX + 1));
+        refused(encode_frame(&reply), "too many stopped entries");
     }
 
     #[test]
