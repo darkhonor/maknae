@@ -774,6 +774,72 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_deletes_every_plane_item_enroll_writes_but_the_graph_key() {
+        use maknae_vault::{KeychainPlane, KEYCHAIN_ACCOUNT};
+        fn deleted(p: KeychainPlane) -> bool {
+            match p {
+                KeychainPlane::Daemon
+                | KeychainPlane::Egress
+                | KeychainPlane::EgressSecretId
+                | KeychainPlane::ProxySecretId => true,
+                KeychainPlane::Graph => false,
+            }
+        }
+        let planes = [
+            KeychainPlane::Daemon,
+            KeychainPlane::Egress,
+            KeychainPlane::EgressSecretId,
+            KeychainPlane::ProxySecretId,
+            KeychainPlane::Graph,
+        ];
+        let want: Vec<&str> = planes
+            .into_iter()
+            .filter(|p| deleted(*p))
+            .map(KeychainPlane::service)
+            .collect();
+        let read = |f: &str| {
+            std::fs::read_to_string(format!(
+                "{}/../../packaging/macos/{f}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+        };
+        let loops = |text: &str, head: &str| -> Vec<Vec<String>> {
+            let lines: Vec<&str> = text.lines().collect();
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    lines[i + 1..(i + 4).min(lines.len())]
+                        .iter()
+                        .any(|l| l.contains("-generic-password"))
+                })
+                .filter_map(|(_, l)| l.trim_start().strip_prefix(head))
+                .filter_map(|l| l.strip_suffix("; do"))
+                .map(|l| l.split_whitespace().map(str::to_string).collect())
+                .collect()
+        };
+        let uninstall = read("uninstall.sh");
+        assert_eq!(loops(&uninstall, "for s in "), std::slice::from_ref(&want));
+        assert!(uninstall.contains(&format!(
+            "security delete-generic-password -a {KEYCHAIN_ACCOUNT} -s \"$s\" /Library/Keychains/System.keychain"
+        )));
+        assert!(uninstall.contains(&format!(
+            "the graph key, System-keychain item {}",
+            KeychainPlane::Graph.service()
+        )));
+        let smoke = read("smoke.sh");
+        assert_eq!(loops(&smoke, "for svc in "), [want.clone(), want]);
+        for call in ["add-generic-password -U", "find-generic-password"] {
+            assert!(
+                smoke.contains(&format!(
+                    "security {call} -a {KEYCHAIN_ACCOUNT} -s \"$svc\""
+                )),
+                "{call}"
+            );
+        }
+    }
+    #[test]
     fn each_login_item_is_verified_as_its_own_members_binary() {
         assert_eq!(
             signing_identifier(KeychainPlane::EgressSecretId),

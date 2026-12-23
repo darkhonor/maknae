@@ -93,7 +93,7 @@ if [ -e /etc/maknae ]; then
 fi
 
 kc_left=""
-for s in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do
+for s in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.secret-id io.maknae.maknae-proxy.secret-id; do
     rc=0
     security delete-generic-password -a secret-id -s "$s" /Library/Keychains/System.keychain >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 44 ] || [ -f /Library/Keychains/System.keychain ] || rc="44, no System keychain file"
@@ -197,6 +197,7 @@ if [ -d /var/log/maknae ] && [ ! -L /var/log/maknae ]; then
 fi
 
 echo "RETAINED: /var/log/maknae and /etc/maknae; remove by hand for a full teardown."
+echo "NOT REVOKED: each SecretID enroll minted stays valid in Vault until destroyed there; destroy the accessors recorded in /etc/maknae/private/*enroll-state.yaml (vault write auth/<mount>/role/<role>/secret-id-accessor/destroy secret_id_accessor=<accessor>)."
 echo "RETAINED: the kernel graph state, conversation store, task store, board store and control store at /usr/local/var/db/maknae/state and the graph key, System-keychain item io.maknae.maknaed.graph; remove both by hand for a full teardown."
 [ "$ace_left" = false ] || echo "FAILED: /etc/maknae still carries, or could not be read back for, the deputy's ACE or an orphaned user:<UUID> ACE" >&2
 [ -z "$kc_left" ] || echo "FAILED: System-keychain item(s) remain:$kc_left" >&2

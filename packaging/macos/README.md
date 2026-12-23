@@ -43,7 +43,7 @@ files `private/maknaed-secret-id.keychain` and `egress/maknae-egress-secret-id.k
 lower-case hex of its P-384 seal key's PKCS#8 DER
 ([ADR-0028](../../design/adr/ADR-0028-per-user-model-providers-and-kernel-blind-credentials.md)
 decision 6). The forward proxy's Vault SecretID is the item `io.maknae.maknae-proxy.secret-id`
-(account `_maknae-proxy`), ACL'd to `maknae-proxy`'s designated requirement and named by
+(account `secret-id`), ACL'd to `maknae-proxy`'s designated requirement and named by
 `proxy/maknae-proxy-secret-id.keychain`. Each process checks it runs as its own account before reading; the posture this
 gives is `code_bound` — no Secure Enclave route reaches a launchd daemon
 ([ADR-0018](../../design/adr/ADR-0018-local-plane-authorization-deployment-model.md) decision 6).
@@ -59,7 +59,8 @@ write it.
 
 The CLI holds no SecretID. `maknae login` keeps the user's Vault token in that user's default
 keychain (usually login: service `maknae-cli`, account `maknae-vault-token`), and `maknae logout`
-revokes and erases it. `uninstall.sh` deletes the two plane items (the `kc_left` keychain loop)
+revokes and erases it. `uninstall.sh` deletes every plane item but the graph key (the `kc_left` keychain loop:
+`maknaed`'s SecretID, the Egress Daemon's seal key and SecretID, and the proxy's SecretID)
 and the published `seal.pub` (the `seal_left` block after it), and its closing `FAILED:` report
 exits non-zero if any remains; smoke phase 2 runs it as root. A user's token item is that user's: run `maknae logout` as each user before
 uninstalling.
