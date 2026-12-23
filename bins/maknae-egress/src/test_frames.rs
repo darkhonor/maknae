@@ -117,11 +117,6 @@ pub(crate) fn open_to(port: u16) -> usize {
         .count()
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn open_to(_: u16) -> usize {
-    0
-}
-
 pub(crate) fn encoded_frame(f: &EgressFrame) -> Vec<u8> {
     maknae_proto::encode_egress_frame(f, maknae_proto::EGRESS_REQUEST_FRAME_ENCODE_BYTES)
         .unwrap()

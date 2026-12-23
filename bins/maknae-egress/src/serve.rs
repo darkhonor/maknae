@@ -2046,6 +2046,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_stopped_prompt_stops_uploading_before_its_state_is_applied() {
         use maknae_vault::standing::Apply;

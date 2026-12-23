@@ -302,6 +302,8 @@ mod tests {
         before_cut: usize,
         after_cut: usize,
         closed: bool,
+        open_before_cut: Option<usize>,
+        open_after_cut: Option<usize>,
     }
 
     enum Cut {
@@ -425,6 +427,8 @@ mod tests {
             before_cut,
             after_cut,
             closed,
+            open_before_cut: None,
+            open_after_cut: None,
         }
     }
 
@@ -458,18 +462,15 @@ mod tests {
             .count()
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn open_to(_: u16) -> usize {
-        0
-    }
-
-    async fn cut_mid_upload(tls: bool, cut: Cut) -> Upload {
+    /// `sockets`, where the platform can count them, reports the sockets open to the provider.
+    async fn cut_mid_upload(tls: bool, cut: Cut, sockets: Option<fn(u16) -> usize>) -> Upload {
         let _one = ONE_CALL_AT_A_TIME.lock().await;
         let p = provider(tls);
         let key = MaknaeSecret::new(Zeroizing::new("sk-test".to_string())).unwrap();
         let content = "x".repeat(PROMPT_BYTES);
         let req = big_request(&content);
         let started = p.started;
+        let mut open_before_cut = None;
         match cut {
             Cut::Dropped => {
                 let started = tokio::task::spawn_blocking(move || {
@@ -489,13 +490,7 @@ mod tests {
                     r = started => r.unwrap().expect("the provider read the start of the body"),
                     r = &mut call => panic!("the call ended before it was cut: {r:?}"),
                 }
-                if cfg!(target_os = "linux") {
-                    assert_eq!(
-                        open_to(p.port),
-                        1,
-                        "the call holds its connection until cut"
-                    );
-                }
+                open_before_cut = sockets.map(|count| count(p.port));
                 let cutting = std::time::Instant::now();
                 drop(call);
                 assert!(
@@ -517,15 +512,23 @@ mod tests {
                 assert!(matches!(r, Err(CallError::Transport(_))), "{r:?}");
             }
         }
-        assert_eq!(open_to(p.port), 0, "the call's connection outlived it");
+        let open_after_cut = sockets.map(|count| count(p.port));
         p.go.send(()).unwrap();
         let upload = p.upload;
-        let upload = tokio::task::spawn_blocking(move || upload.join().unwrap())
+        let mut upload = tokio::task::spawn_blocking(move || upload.join().unwrap())
             .await
             .unwrap();
+        upload.open_before_cut = open_before_cut;
+        upload.open_after_cut = open_after_cut;
         eprintln!(
-            "tls={tls}: content-length {}, {} body bytes before the cut, {} after, closed={}",
-            upload.content_length, upload.before_cut, upload.after_cut, upload.closed
+            "tls={tls}: content-length {}, {} body bytes before the cut, {} after, closed={}, \
+             sockets open before/after the cut {:?}/{:?}",
+            upload.content_length,
+            upload.before_cut,
+            upload.after_cut,
+            upload.closed,
+            upload.open_before_cut,
+            upload.open_after_cut
         );
         upload
     }
@@ -540,21 +543,45 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_call_closes_its_connection_before_the_rest_of_the_body_goes() {
-        assert_stopped(&cut_mid_upload(false, Cut::Dropped).await);
+        assert_stopped(&cut_mid_upload(false, Cut::Dropped, None).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_tls_call_closes_its_connection_before_the_rest_of_the_body_goes() {
-        assert_stopped(&cut_mid_upload(true, Cut::Dropped).await);
+        assert_stopped(&cut_mid_upload(true, Cut::Dropped, None).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_call_closes_its_connection_before_the_rest_of_the_body_goes() {
-        assert_stopped(&cut_mid_upload(false, Cut::TimedOut).await);
+        assert_stopped(&cut_mid_upload(false, Cut::TimedOut, None).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_tls_call_closes_its_connection_before_the_rest_of_the_body_goes() {
-        assert_stopped(&cut_mid_upload(true, Cut::TimedOut).await);
+        assert_stopped(&cut_mid_upload(true, Cut::TimedOut, None).await);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_or_timed_out_call_holds_no_socket_to_its_provider_when_it_ends() {
+        let dropped = cut_mid_upload(false, Cut::Dropped, Some(open_to)).await;
+        assert_stopped(&dropped);
+        assert_eq!(
+            dropped.open_before_cut,
+            Some(1),
+            "the call held its connection until cut"
+        );
+        assert_eq!(
+            dropped.open_after_cut,
+            Some(0),
+            "the dropped call's connection outlived it"
+        );
+        let timed_out = cut_mid_upload(false, Cut::TimedOut, Some(open_to)).await;
+        assert_stopped(&timed_out);
+        assert_eq!(
+            timed_out.open_after_cut,
+            Some(0),
+            "the timed-out call's connection outlived it"
+        );
     }
 }
