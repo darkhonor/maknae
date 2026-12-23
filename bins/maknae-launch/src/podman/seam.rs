@@ -194,7 +194,7 @@ pub fn with_stderr(why: String, stderr: &[u8]) -> String {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub use fake::{RecordingExec, FAKE_PID};
+pub use fake::{recorded, RecordingExec, FAKE_PID};
 
 #[cfg(any(test, feature = "test-support"))]
 mod fake {
@@ -203,6 +203,14 @@ mod fake {
     use std::sync::{Arc, Mutex, PoisonError};
 
     type Respond = dyn Fn(&ExecSpec) -> io::Result<ExecOutput> + Send + Sync;
+
+    /// Pushes `item`, panicking past [`maknae_io::cgroup::RECORDED_MAX`] entries.
+    pub fn recorded<T>(into: &Mutex<Vec<T>>, item: T) {
+        let mut into = into.lock().unwrap_or_else(PoisonError::into_inner);
+        let max = maknae_io::cgroup::RECORDED_MAX;
+        assert!(into.len() < max, "{max} calls recorded: a loop without end");
+        into.push(item);
+    }
 
     /// Records every spec and answers each from `respond`; a spawned child exits with the code
     /// `respond` gives it, or only when killed if that is `None`, and a reporting one prints its
@@ -265,10 +273,7 @@ mod fake {
 
         fn answer(&self, spec: ExecSpec) -> io::Result<ExecOutput> {
             let out = (self.respond)(&spec);
-            self.calls
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(spec);
+            recorded(&self.calls, spec);
             out
         }
     }
@@ -366,10 +371,7 @@ mod fake {
             if spec.stdin.is_some() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            self.stdins
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(stdin);
+            recorded(&self.stdins, stdin);
             self.spawn_reporting(spec)
         }
     }
@@ -378,6 +380,33 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_holds_up_to_its_bound_and_panics_past_it() {
+        let max = maknae_io::cgroup::RECORDED_MAX;
+        let record = std::sync::Mutex::new(Vec::new());
+        for n in 0..max {
+            recorded(&record, n);
+        }
+        assert_eq!(record.lock().unwrap().len(), max);
+        let past = std::panic::catch_unwind(|| recorded(&record, max)).unwrap_err();
+        let why = past.downcast_ref::<String>().unwrap();
+        assert!(why.contains("a loop without end"), "{why}");
+    }
+
+    #[test]
+    #[should_panic(expected = "a loop without end")]
+    fn the_exec_and_proc_fakes_record_through_the_bound() {
+        use crate::podman::target::{Proc, RecordingProc};
+        let exec = RecordingExec::new(|_| Err(io::ErrorKind::NotFound.into()));
+        let proc = RecordingProc::default();
+        for _ in 0..maknae_io::cgroup::RECORDED_MAX {
+            let _ = exec.spawn(spec("inspect"));
+            let _ = proc.pause_alive(std::path::Path::new("/run/pause.pid"));
+        }
+        assert_eq!(exec.calls().len(), proc.pause_checked().len());
+        let _ = proc.pause_alive(std::path::Path::new("/run/pause.pid"));
+    }
 
     fn spec(arg: &str) -> ExecSpec {
         ExecSpec {

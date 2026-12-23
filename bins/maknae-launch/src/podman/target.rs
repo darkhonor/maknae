@@ -36,7 +36,7 @@ use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::program::Program;
 use maknae_io::{Anchor, IoError, IoKind, Zeroizing};
-use maknae_launch_gate::{CutHandle, ToolOutput};
+use maknae_launch_gate::{Cut, CutHandle, ToolOutput};
 use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::launch::confine::{Forward, PROXY_SOCKET};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
@@ -56,6 +56,10 @@ use tokio::io::AsyncReadExt;
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 pub const POPULATED_POLL: Duration = Duration::from_millis(100);
 pub const GRACE_POLLS: u32 = 100;
+/// A launch's cgroup still populated this many reads after its first kill is journalled once;
+/// the kill is tried again on every [`KILL_POLLS`]th read until it empties.
+pub const KILL_JOURNAL_POLLS: u64 = 100;
+pub const KILL_POLLS: u64 = 10;
 pub const EXIT_POLL: Duration = Duration::from_millis(100);
 pub const EXIT_WINDOW: Duration = Duration::from_secs(10);
 pub const UNKNOWN_EXIT: i32 = -1;
@@ -92,6 +96,7 @@ pub use fake::RecordingProc;
 #[cfg(any(test, feature = "test-support"))]
 mod fake {
     use super::*;
+    use crate::podman::seam::recorded;
     use std::sync::{Mutex, PoisonError};
 
     type Respond = dyn Fn(u32, &Path) -> io::Result<Reached> + Send + Sync;
@@ -192,10 +197,7 @@ mod fake {
 
     impl Proc for RecordingProc {
         fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached> {
-            self.reached
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((pid, path.to_path_buf()));
+            recorded(&self.reached, (pid, path.to_path_buf()));
             (self.respond)(pid, path)
         }
 
@@ -208,18 +210,12 @@ mod fake {
         }
 
         fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
-            self.pause_checked
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(pid_file.to_path_buf());
+            recorded(&self.pause_checked, pid_file.to_path_buf());
             Ok(self.live_pause)
         }
 
         fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
-            self.paused
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(pid_file.to_path_buf());
+            recorded(&self.paused, pid_file.to_path_buf());
             match self.pause_fails {
                 true => Err(io::Error::other("sentinel-807-pause")),
                 false => Ok(true),
@@ -232,10 +228,7 @@ mod fake {
             comms: &[&str],
             into: &dyn CgroupOps,
         ) -> io::Result<bool> {
-            self.adopted
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(pid_file.to_path_buf());
+            recorded(&self.adopted, pid_file.to_path_buf());
             let pid = match comms {
                 c if c.contains(&"pasta") && !self.no_pasta => FAKE_PASTA,
                 c if c.contains(&"conmon") && !self.no_conmon => FAKE_CONMON,
@@ -284,10 +277,31 @@ pub fn wiped(
     }
 }
 
+/// Kills `cgroup` until a read shows it empty; one that cannot be read is not empty.
+async fn killed(cgroup: &dyn CgroupOps, say: fn(&str), name: &str) {
+    let _ = cgroup.kill();
+    for read in 1u64.. {
+        if matches!(cgroup.populated(), Ok(false)) {
+            return;
+        }
+        if read % KILL_POLLS == 0 {
+            let _ = cgroup.kill();
+        }
+        if read == KILL_JOURNAL_POLLS {
+            say(&format!(
+                "maknae-launch: launch {}: its cgroup {} is not empty after a kill; it holds its place, and the kill is tried again",
+                name.trim_start_matches("maknae-"),
+                cgroup.relative()
+            ));
+        }
+        tokio::time::sleep(POPULATED_POLL).await;
+    }
+}
+
 pub async fn drained(killed: &[&dyn CgroupOps]) {
     for cgroup in killed {
         for _ in 0..GRACE_POLLS {
-            if !cgroup.populated().unwrap_or(false) {
+            if matches!(cgroup.populated(), Ok(false)) {
                 break;
             }
             tokio::time::sleep(POPULATED_POLL).await;
@@ -494,6 +508,7 @@ impl<L: LaunchLayout> Podman<L> {
 }
 
 struct Launch {
+    cut: CutHandle,
     podman: Runner,
     proc: Arc<dyn Proc>,
     layout: Layout,
@@ -676,16 +691,25 @@ impl Launch {
         Some(TargetError::Confine { reason })
     }
 
+    /// Returns only once the launch's cgroup is empty. A [`Cut::Isolated`] launch, or one that
+    /// becomes so during its grace, is killed with no grace.
     async fn end(&mut self) {
         if let Some(cgroup) = &self.cgroup {
-            let _ = cgroup.signal_subtree(Signal::Term);
-            for _ in 0..GRACE_POLLS {
-                if !cgroup.populated().unwrap_or(false) {
-                    break;
+            if self.cut.now() != Some(Cut::Isolated) {
+                let _ = cgroup.signal_subtree(Signal::Term);
+                let isolated = self.cut.isolated();
+                tokio::pin!(isolated);
+                for _ in 0..GRACE_POLLS {
+                    if !matches!(cgroup.populated(), Ok(true)) {
+                        break;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(POPULATED_POLL) => {}
+                        () = &mut isolated => break,
+                    }
                 }
-                tokio::time::sleep(POPULATED_POLL).await;
             }
-            let _ = cgroup.kill();
+            killed(&**cgroup, self.say, &self.podman.name).await;
         }
         if let Some(mut relay) = self.relay.take() {
             if tokio::time::timeout(RM_TIMEOUT, relay.wait())
@@ -700,8 +724,6 @@ impl Launch {
             let _ = child.wait().await;
         }
         let p = &self.podman;
-        let killed: Vec<&dyn CgroupOps> = self.cgroup.iter().map(|c| &**c).collect();
-        drained(&killed).await;
         let mut not_removed = None;
         if self.created {
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
@@ -1007,7 +1029,7 @@ async fn ended(relay: Option<Box<dyn ExecChild>>, say: fn(&str), dir: &Path) {
 }
 
 impl<L: LaunchLayout> Podman<L> {
-    fn launch(&self, hex: &str) -> Result<Launch, TargetError> {
+    fn launch(&self, hex: &str, cut: &CutHandle) -> Result<Launch, TargetError> {
         let dir = self.layout.launch_dir(hex);
         let cgroup_parent = format!(
             "{}/{}",
@@ -1016,6 +1038,7 @@ impl<L: LaunchLayout> Podman<L> {
         );
         let layout = self.layout.layout(hex, cgroup_parent, self.confine.clone());
         Ok(Launch {
+            cut: cut.clone(),
             podman: Runner {
                 exec: Arc::clone(&self.exec),
                 teardown: Arc::clone(&self.exec),
@@ -1825,7 +1848,7 @@ impl<L: LaunchLayout> Target for Podman<L> {
     ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
         Box::pin(async move {
             let hex = req.admitted.invocation.to_hex();
-            let mut launch = self.launch(&hex)?;
+            let mut launch = self.launch(&hex, &req.admitted.cut)?;
             match self.steps(&mut launch, &hex, &req).await {
                 Ok(capture) => Ok(Box::new(Started {
                     launch,
@@ -4889,26 +4912,179 @@ mod tests {
         assert_eq!(b.verbs().iter().filter(|v| *v == "rm").count(), 1);
     }
 
+    fn kills(b: &Bench) -> usize {
+        let kill = CgroupCall::Kill(b.launch_cgroup());
+        b.cgroup.calls().iter().filter(|c| **c == kill).count()
+    }
+
+    fn termed(b: &Bench) -> bool {
+        b.cgroup
+            .calls()
+            .contains(&CgroupCall::Signal(b.launch_cgroup(), Signal::Term))
+    }
+
+    fn isolate_all(gate: &Gate) {
+        let euid = maknae_io::effective_uid();
+        gate.replace_stops(vec![maknae_proto::desired::Resource::User(euid)]);
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_launch_that_never_empties_is_waited_for_a_bounded_time_then_ended() {
-        let b = bench();
+    async fn a_launch_that_never_empties_holds_its_place_and_is_journalled() {
+        let mut b = bench();
+        b.id = 200;
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
         b.cgroup.set_populated(true);
         b.cgroup.set_populated_after_kill(usize::MAX);
-        running.kill().await;
-        let calls = b.cgroup.calls();
-        let kill = calls
-            .iter()
-            .position(|c| *c == CgroupCall::Kill(b.launch_cgroup()))
-            .unwrap();
-        let after = calls[kill..]
-            .iter()
-            .filter(|c| **c == CgroupCall::Populated(b.launch_cgroup()))
-            .count();
-        assert_eq!(after, GRACE_POLLS as usize, "{calls:?}");
+        {
+            let killing = running.kill();
+            tokio::pin!(killing);
+            let waited = Duration::from_secs(120);
+            assert!(
+                tokio::time::timeout(waited, &mut killing).await.is_err(),
+                "a launch still populated has not ended"
+            );
+            let killing_for = waited - POPULATED_POLL * GRACE_POLLS;
+            let reads = killing_for.as_millis() / POPULATED_POLL.as_millis();
+            let retried = u128::try_from(kills(&b)).unwrap();
+            let expected = 1 + reads / u128::from(KILL_POLLS);
+            assert!(
+                (expected - 1..=expected + 1).contains(&retried),
+                "the kill is tried again every {KILL_POLLS} reads: {retried} of {expected}"
+            );
+            assert!(!b.verbs().iter().any(|v| v == "rm"), "{:?}", b.verbs());
+            let journalled: Vec<String> = said_for(&b.hex())
+                .into_iter()
+                .filter(|l| l.contains("is not empty after a kill"))
+                .collect();
+            assert_eq!(journalled.len(), 1, "{journalled:?}");
+            b.cgroup.set_populated(false);
+            killing.await;
+        }
         assert!(b.verbs().iter().any(|v| v == "rm"));
         assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_waits_out_its_bound_for_a_cgroup_it_cannot_read() {
+        let empty = RecordingCgroup::new(UNIT);
+        let unreadable = RecordingCgroup::new(UNIT);
+        unreadable.fail(CgroupOp::Populated);
+        let before = tokio::time::Instant::now();
+        drained(&[&empty]).await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        drained(&[&unreadable]).await;
+        assert_eq!(before.elapsed(), POPULATED_POLL * GRACE_POLLS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cgroup_that_cannot_be_read_is_not_ended() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.fail(CgroupOp::Populated);
+        let waited = Duration::from_secs(60);
+        assert!(tokio::time::timeout(waited, running.kill()).await.is_err());
+        assert!(kills(&b) > 1);
+        assert!(!b.verbs().iter().any(|v| v == "rm"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_state_cut_kills_a_term_ignoring_tool_at_once() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.set_populated(true);
+        isolate_all(&b.gate);
+        assert_eq!(r.admitted.cut.now(), Some(Cut::Isolated));
+        let before = tokio::time::Instant::now();
+        running.kill().await;
+        assert!(before.elapsed() < POPULATED_POLL, "{:?}", before.elapsed());
+        assert!(!termed(&b), "{:?}", b.cgroup.calls());
+        assert_eq!(kills(&b), 1);
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kernels_cut_order_kills_a_term_ignoring_tool_at_once() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.set_populated(true);
+        b.gate.isolate(r.admitted.invocation);
+        assert_eq!(r.admitted.cut.now(), Some(Cut::Isolated));
+        let before = tokio::time::Instant::now();
+        running.kill().await;
+        assert!(before.elapsed() < POPULATED_POLL, "{:?}", before.elapsed());
+        assert!(!termed(&b), "{:?}", b.cgroup.calls());
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_state_cut_during_a_stops_grace_kills_at_once() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.set_populated(true);
+        b.gate.stop_all(LAUNCHER, LaunchSeq(1));
+        assert_eq!(r.admitted.cut.now(), Some(Cut::Stopped));
+        let before = tokio::time::Instant::now();
+        {
+            let killing = running.kill();
+            tokio::pin!(killing);
+            let into_grace = Duration::from_secs(1);
+            assert!(tokio::time::timeout(into_grace, &mut killing)
+                .await
+                .is_err());
+            assert!(termed(&b), "the ordinary stop sent its TERM");
+            assert_eq!(kills(&b), 0, "and is in its grace");
+            isolate_all(&b.gate);
+            assert_eq!(r.admitted.cut.now(), Some(Cut::Isolated));
+            killing.await;
+        }
+        let elapsed = before.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1) + POPULATED_POLL,
+            "{elapsed:?}"
+        );
+        assert_eq!(kills(&b), 1);
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ordinary_stop_terms_first_and_keeps_its_grace() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.set_populated(true);
+        b.gate.stop_all(LAUNCHER, LaunchSeq(1));
+        let before = tokio::time::Instant::now();
+        running.kill().await;
+        assert!(before.elapsed() >= POPULATED_POLL * GRACE_POLLS);
+        let calls = b.cgroup.calls();
+        let term = calls
+            .iter()
+            .position(|c| *c == CgroupCall::Signal(b.launch_cgroup(), Signal::Term));
+        let kill = calls
+            .iter()
+            .position(|c| *c == CgroupCall::Kill(b.launch_cgroup()));
+        assert!(term.is_some() && term < kill, "{calls:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_state_cut_in_a_start_step_kills_at_once() {
+        let b = bench();
+        let r = b.request(&[], true);
+        b.cgroup.set_populated(true);
+        let gate = Arc::clone(&b.gate);
+        b.podman
+            .switches
+            .on(Step::Start, move || isolate_all(&gate));
+        let before = tokio::time::Instant::now();
+        assert_eq!(refused(&b, &r).await, TargetError::Stopped);
+        assert!(before.elapsed() < POPULATED_POLL, "{:?}", before.elapsed());
+        assert!(!termed(&b), "{:?}", b.cgroup.calls());
+        b.assert_made("Start", made(Step::Start));
     }
 
     #[tokio::test(start_paused = true)]

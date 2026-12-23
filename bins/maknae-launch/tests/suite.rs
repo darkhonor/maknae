@@ -5,7 +5,7 @@ mod linux {
     use maknae_launch::boot::{boot, BootError, GateInputs, SOCKET};
     use maknae_launch::serve::{peer_uid, serve_for_test, ServeError, Switches};
     use maknae_launch::target::{ScriptedTarget, Target};
-    use maknae_launch_gate::suite::{rig, task, Behaviour, Harness, Rig, WAIT};
+    use maknae_launch_gate::suite::{rig, task, Behaviour, FakeKernel, Harness, Rig, WAIT};
     use maknae_launch_gate::{invocation_of, Gate, GateError, LaunchExit, LaunchInputs, Launcher};
     use maknae_loop::helper::HelperLauncher;
     use maknae_proto::InvocationId;
@@ -19,6 +19,7 @@ mod linux {
 
     struct Helper {
         gate: Arc<Gate>,
+        _kernel: FakeKernel,
         scripted: Arc<ScriptedTarget>,
         socket: PathBuf,
         switches: Switches,
@@ -72,6 +73,7 @@ mod linux {
         let scripted = Arc::new(ScriptedTarget::default());
         let switches = Switches::default();
         let gate = Arc::clone(&booted.gate);
+        let kernel = FakeKernel::nothing_stopped(booted.stops);
         let served = tokio::spawn(serve_for_test(
             listener,
             booted.gate,
@@ -83,6 +85,7 @@ mod linux {
         ));
         Helper {
             gate,
+            _kernel: kernel,
             scripted,
             socket: runtime.path().join(SOCKET),
             switches,
