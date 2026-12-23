@@ -286,7 +286,7 @@ n = "I11"
 from = "daemon"
 to = "egress"
 status = "built"
-mechanism = "AF_UNIX stream at egress.socket_path (default /run/maknae-egress/egress.sock); one connection per decided request; the peer's uid is checked before the first write. The kernel's orders (a credential revoke) go on the Egress Daemon's own control endpoint, /run/maknae-egress/control.sock (on macOS /usr/local/var/run/maknae-egress/control.sock, which the daemon binds itself), over the control plane's Cnsa2 mutual TLS: the Egress Daemon admits only the kernel's leaf at maknaed's uid, and the kernel admits only a plane/egress leaf (#874)"
+mechanism = "AF_UNIX stream at egress.socket_path (default /run/maknae-egress/egress.sock); one connection per decided request; the peer's uid is checked before the first write. The Egress Daemon serves the kernel's orders (a credential revoke) on its own control endpoint, /run/maknae-egress/control.sock (on macOS /usr/local/var/run/maknae-egress/control.sock, which the daemon binds itself), over the control plane's Cnsa2 mutual TLS: the Egress Daemon admits only the kernel's leaf at maknaed's uid, and the kernel admits only a plane/egress leaf (#874). Nothing in the kernel sends an order yet (#875)"
 identity = "the Egress Daemon's uid, from the socket's peer credentials"
 evidence = "crates/maknae-kernel/src/egress_socket.rs · crates/maknae-config/src/egress_cfg.rs:27"
 

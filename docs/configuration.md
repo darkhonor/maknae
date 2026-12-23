@@ -1383,7 +1383,7 @@ egress:
   system /Library/LaunchDaemons/io.maknae.maknae-egress.plist`; a second `bootstrap` of a
   loaded job errors, so [first-provider step 5](first-provider.md#5-start)'s loop checks
   first and restarts a loaded job instead.
-- **The control socket.** The Egress Daemon also serves the kernel's orders (a credential revoke) on `/run/maknae-egress/control.sock` (`maknae-egress-control.socket` on Linux; on macOS the daemon binds `/usr/local/var/run/maknae-egress/control.sock` itself, group `_maknae`). The path is fixed, with no key. It admits only `maknaed`'s plane leaf at `_maknae`'s uid (and `maknaed_t` under SELinux), and `maknaed` admits the server end by the Egress Daemon's leaf and the socket's owner: on macOS that owner may be `_maknae-egress` or root, because root is in the trusted base.
+- **The control socket.** The Egress Daemon also serves the kernel's orders (a credential revoke) on `/run/maknae-egress/control.sock` (`maknae-egress-control.socket` on Linux; on macOS the daemon binds `/usr/local/var/run/maknae-egress/control.sock` itself, group `_maknae`). Nothing in `maknaed` sends an order yet ([#875](https://github.com/darkhonor/maknae/issues/875)), so a minted token lives to its TTL. The path is fixed, with no key. It admits only `maknaed`'s plane leaf at `_maknae`'s uid (and `maknaed_t` under SELinux), and `maknaed` admits the server end by the Egress Daemon's leaf and the socket's owner: on macOS that owner may be `_maknae-egress` or root, because root is in the trusted base.
 - Both keys are disclosed by `admin.config.show`; neither is a credential.
 
 ### 6.3 The `audit` section

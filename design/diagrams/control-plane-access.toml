@@ -219,7 +219,7 @@ evidence = "crates/maknae-kernel/src/handler.rs · packaging/common/maknae.sysus
 subject = "helper_p"
 object = "orders"
 right = "new_rw"
-control = "none today: a person's helper takes a stop only from its own front end (stop_all and the dead-man rule); the gate's HelperNotice handling and stop records are removed (#874). PROPOSED: its own endpoint; reads stops for what it launched and each launch's pull identity, writes received and applied; candidate: mTLS (CA source configurable), with its leaf key's custody to be decided"
+control = "none today: a person's helper takes a stop only from its own front end (stop_all and the dead-man rule). PROPOSED: its own endpoint; reads stops for what it launched and each launch's pull identity, writes received and applied; candidate: mTLS (CA source configurable), with its leaf key's custody to be decided"
 evidence = "crates/maknae-launch-gate/src/gate.rs · #772 · #481 · #874"
 
 [[cell]]
@@ -627,7 +627,7 @@ evidence = "packaging/common/maknae.sysusers"
 subject = "egress"
 object = "orders"
 right = "order"
-control = "TODAY (#874): its control endpoint admits only the kernel and takes a credential revoke. PROPOSED: a Stop cuts model turns and outbound access and revokes the task's credentials"
+control = "TODAY (#874): its control endpoint admits only the kernel and takes a credential revoke, which nothing in the kernel sends yet (#875). PROPOSED: a Stop cuts model turns and outbound access and revokes the task's credentials"
 evidence = "bins/maknae-egress/src/control.rs · crates/maknae-proto/src/egress_order.rs"
 
 [[cell]]
