@@ -195,13 +195,13 @@ fn proxy_resolving(
     })
 }
 
-/// What the engine may take past its resolve, connect and chain bounds to report a ticket.
+/// What the engine may take past its connect and chain bounds to report a ticket.
 const ABANDON_MARGIN: Duration = Duration::from_secs(1);
 
-/// How long a revoked ticket the engine has not reported is held before it is abandoned.
+/// How long a revoked ticket the engine has not reported is held before it is abandoned. The
+/// engine's connect bound covers its resolve.
 fn abandon_after(b: &Bounds) -> Duration {
-    b.resolve
-        .saturating_add(b.connect)
+    b.connect
         .saturating_add(b.chain)
         .saturating_add(ABANDON_MARGIN)
         .max(b.drain)
@@ -1452,7 +1452,7 @@ mod tests {
         assert_eq!(c.running.tickets.held(), 2);
     }
 
-    /// Bounds under which a revoked ticket the engine never reports is abandoned 3.5 s after.
+    /// Bounds under which a revoked ticket the engine never reports is abandoned 2 s after.
     fn abandoning_soon(f: &mut ProxyFile) {
         f.bounds.resolve_ms = 1_500;
         f.bounds.connect_ms = 500;
@@ -1671,14 +1671,29 @@ mod tests {
         b.resolve_ms = 5_000;
         b.connect_ms = 10_000;
         b.chain_ms = 15_000;
-        assert_eq!(abandon_after(&bounds(&b)), ms(31_000));
-        b.drain_ms = 31_001;
-        assert_eq!(abandon_after(&bounds(&b)), ms(31_001));
-        b.drain_ms = 30_999;
-        assert_eq!(abandon_after(&bounds(&b)), ms(31_000));
+        assert_eq!(abandon_after(&bounds(&b)), ms(26_000));
+        b.drain_ms = 26_001;
+        assert_eq!(abandon_after(&bounds(&b)), ms(26_001));
+        b.drain_ms = 25_999;
+        assert_eq!(abandon_after(&bounds(&b)), ms(26_000));
         let mut most = bounds(&b);
         most.resolve = Duration::MAX;
+        assert_eq!(
+            abandon_after(&most),
+            ms(26_000),
+            "the connect bound covers the resolve"
+        );
+        most.connect = Duration::MAX;
         assert_eq!(abandon_after(&most), Duration::MAX);
+        let shipped = include_str!("../../../packaging/common/proxy.yaml");
+        let shipped =
+            maknae_config::proxy_file_from_document(&maknae_config::load_str(shipped).unwrap())
+                .unwrap();
+        let grace = abandon_after(&bounds(&shipped.bounds));
+        assert!(
+            grace < maknae_proto::desired::APPLY_WITHIN,
+            "a stop whose ticket the engine never reports is still applied within its bound: {grace:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

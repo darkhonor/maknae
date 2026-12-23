@@ -90,10 +90,15 @@ impl Reporter {
     /// Forgets a held ticket and reports its outcome; the outcome of one reported abandoned is
     /// journalled.
     pub(crate) fn closed(&self, ticket: &str, outcome: Outcome) {
-        let Some(released) = self.tickets.release(ticket) else {
-            if !forget(&mut self.kept(), ticket) {
-                return;
+        let released = {
+            let mut kept = self.kept();
+            match self.tickets.release(ticket) {
+                Some(released) => Some(released),
+                None if forget(&mut kept, ticket) => None,
+                None => return,
             }
+        };
+        let Some(released) = released else {
             (self.journal)(format!(
                 "maknae-proxy: ticket {ticket} ended after its outcome was reported: reason {}, {} bytes up, {} bytes down, {} ms",
                 outcome.reason,
@@ -113,10 +118,13 @@ impl Reporter {
 
     /// Forgets a held ticket the engine never reported, and reports it abandoned.
     pub(crate) fn abandoned(&self, ticket: &str) {
-        if self.tickets.release(ticket).is_none() {
-            return;
+        {
+            let mut kept = self.kept();
+            if self.tickets.release(ticket).is_none() {
+                return;
+            }
+            remember(&mut kept, ticket);
         }
-        remember(&mut self.kept(), ticket);
         self.report(
             ticket,
             Outcome {
@@ -128,7 +136,8 @@ impl Reporter {
         );
     }
 
-    // Entries are pushed and removed whole, so a holder that panicked leaves the list valid.
+    // Held across `Tickets::release`, so a ticket is held or remembered, never neither. Entries
+    // are pushed and removed whole, so a holder that panicked leaves the list valid.
     fn kept(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
         self.abandoned
             .lock()
@@ -874,5 +883,68 @@ mod tests {
                 "{stage:?}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_outcome_racing_its_abandonment_is_reported_or_journalled_never_lost() {
+        const RACES: usize = 5_000;
+        let fake = start(Duration::ZERO, Arc::new(|_| Some(ProxyReply::Recorded)));
+        let r = rig_on(fake, fake_path_kernel);
+        let tickets: Vec<String> = (0..RACES).map(|i| format!("t{i}")).collect();
+        for t in &tickets {
+            hold(&r, t);
+        }
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let racer = |abandons: bool| {
+            let reporter = Arc::clone(&r.audit.reporter);
+            let start = Arc::clone(&start);
+            let tickets = tickets.clone();
+            std::thread::spawn(move || {
+                for t in &tickets {
+                    start.wait();
+                    if abandons {
+                        reporter.abandoned(t);
+                    } else {
+                        let outcome = Outcome {
+                            reason: "sentinel-875-outcome".into(),
+                            bytes_up: 1,
+                            bytes_down: 2,
+                            duration: Duration::ZERO,
+                        };
+                        reporter.closed(t, outcome);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let (abandoning, closing) = (racer(true), racer(false));
+        abandoning.join().unwrap();
+        closing.join().unwrap();
+        let mut frames = Vec::new();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while frames.len() < RACES && std::time::Instant::now() < until {
+            settle().await;
+            frames.extend(r.fake.taken());
+        }
+        let mut reasons = std::collections::BTreeMap::new();
+        for frame in frames {
+            let ProxyFrame::Closed { ticket, reason, .. } = frame else {
+                panic!("{frame:?}");
+            };
+            assert!(reasons.insert(ticket, reason).is_none(), "reported once");
+        }
+        assert_eq!(reasons.len(), RACES, "every ticket is reported");
+        let lines = r.lines.lock().unwrap().clone();
+        for (ticket, reason) in &reasons {
+            let journalled = format!(
+                "maknae-proxy: ticket {ticket} ended after its outcome was reported: reason sentinel-875-outcome, 1 bytes up, 2 bytes down, 0 ms"
+            );
+            match reason.as_str() {
+                "sentinel-875-outcome" => assert!(!lines.contains(&journalled), "{ticket}"),
+                "abandoned" => assert!(lines.contains(&journalled), "{ticket}'s outcome is lost"),
+                other => panic!("{ticket}: {other}"),
+            }
+        }
+        assert_eq!(r.tickets.held(), 0);
     }
 }
