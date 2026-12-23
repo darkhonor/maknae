@@ -972,17 +972,19 @@ mod tests {
                 rig.within,
             ));
             let serving = tokio::spawn(serve(listener, control));
-            let at = maknae_kernel::EgressControl::at(
-                maknae_vault::MemberEnd::egress(me).with_walk_for_test(sockets.path(), me),
-                path.clone(),
-                kernel,
-                trust,
-            );
-            let EgressOrder::Revoke(req) = order();
-            let reply = at.revoke(req).await;
+            let mut stream = maknae_vault::MemberEnd::egress(me)
+                .with_walk_for_test(sockets.path(), me)
+                .connect(&path, &kernel, &trust)
+                .await
+                .unwrap();
+            write_framed(&mut stream, &order()).await.unwrap();
+            let reply = read_framed::<EgressOrderReply, _>(&mut stream).await;
             serving.abort();
             reply
         });
-        assert_eq!(reply.unwrap(), RevokeReply::AlreadyGone);
+        assert_eq!(
+            reply.unwrap(),
+            EgressOrderReply::Revoke(RevokeReply::AlreadyGone)
+        );
     }
 }
