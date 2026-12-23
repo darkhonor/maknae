@@ -497,7 +497,7 @@ pub(crate) const MINTING_YAML: &str = concat!(
     "    transit_key: deploy-app\n",
 );
 
-async fn connect(
+pub(crate) async fn connect(
     path: &std::path::Path,
     chain: Vec<CertificateDer<'static>>,
     key: Vec<u8>,

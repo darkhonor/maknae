@@ -9,4 +9,6 @@ pub mod reach;
 pub mod serve;
 #[cfg(test)]
 mod test_frames;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod turns;

@@ -1685,6 +1685,10 @@ path = "crates/maknae-io/src/lib.rs"
 why = "crate rustdoc and re-exports only; no executable production regions, so a [t1] classification hard-fails coverage_check.py's absent-from-coverage check"
 
 [[t3]]
+path = "bins/maknae-egress/src/test_support.rs"
+why = "#875: the deputy over a test's own sockets, compiled only under the test-support feature; wiring over serve.rs (T2) and control.rs (T1) with no production regions"
+
+[[t3]]
 path = "bins/maknae-egress/src/lib.rs"
 why = "#875: crate rustdoc and module declarations only; no executable production regions — same treatment as bins/maknae-launch/src/lib.rs"
 
