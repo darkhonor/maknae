@@ -374,7 +374,9 @@ impl Egress for SocketEgress {
             EgressSocketReply::Prompt(EgressFrameReply::Unusable { defect, usage }) => {
                 Err(EgressFailure::ReplyUnusable { defect, usage })
             }
-            EgressSocketReply::RefusedBeforeSend => Err(EgressFailure::RefusedBeforeSend),
+            EgressSocketReply::RefusedBeforeSend | EgressSocketReply::Stopped => {
+                Err(EgressFailure::RefusedBeforeSend)
+            }
             EgressSocketReply::AtCapacity => Err(EgressFailure::DeputyAtCapacity),
             EgressSocketReply::Mint(_) | EgressSocketReply::Reach(_) => Err(Self::after_send(
                 Self::transport(maknae_proto::ProtoCodecError::Decode(
@@ -461,6 +463,7 @@ impl ReachEgress for SocketEgress {
             Ok(
                 EgressSocketReply::Prompt(_)
                 | EgressSocketReply::RefusedBeforeSend
+                | EgressSocketReply::Stopped
                 | EgressSocketReply::Mint(_),
             ) => ReachOutcome::Unanswered(Unanswered::Unknown(
                 "a non-reach reply to a reach frame".into(),
@@ -1003,6 +1006,20 @@ mod tests {
     fn a_deputy_that_refuses_before_any_provider_io_is_refused_before_send() {
         let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::RefusedBeforeSend));
+        let me = nix::unistd::getuid().as_raw();
+        let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
+        let intent = crate::egress::DurableEgressIntent::canned_for_test();
+        assert_eq!(
+            e.send(&intent, req()).unwrap_err(),
+            EgressFailure::RefusedBeforeSend
+        );
+        assert!(seen.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_stopped_refusal_is_refused_before_send() {
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::Stopped));
         let me = nix::unistd::getuid().as_raw();
         let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
         let intent = crate::egress::DurableEgressIntent::canned_for_test();
@@ -1703,6 +1720,7 @@ mod tests {
     fn a_non_reach_reply_to_a_reach_frame_is_outcome_unknown() {
         for reply in [
             EgressSocketReply::RefusedBeforeSend,
+            EgressSocketReply::Stopped,
             EgressSocketReply::Mint(maknae_proto::MintReply::Refused(
                 maknae_proto::MintRefusal::Request,
             )),

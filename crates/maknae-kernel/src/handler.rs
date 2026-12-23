@@ -861,6 +861,7 @@ pub fn build_authz_request(
 pub(crate) fn control_op(verb: &maknae_proto::ControlVerb) -> &'static str {
     match verb {
         maknae_proto::ControlVerb::NoticePoll {} => maknae_security::CONTROL_OP_NOTICE_POLL,
+        maknae_proto::ControlVerb::StatePoll { .. } => maknae_security::CONTROL_OP_STATE_POLL,
     }
 }
 
@@ -1413,6 +1414,14 @@ mod tests {
         assert_eq!(
             control_op(&maknae_proto::ControlVerb::NoticePoll {}),
             "notice_poll"
+        );
+        assert_eq!(
+            control_op(&maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            }),
+            "state_poll"
         );
     }
 

@@ -129,7 +129,7 @@ where
                 match session.downs.recv().await {
                     Some(ControlDown::Reply(reply)) => return Ok(reply),
                     Some(ControlDown::Ring) => *rung = true,
-                    None => return Err(PollFailure::Undecodable),
+                    Some(ControlDown::State(_)) | None => return Err(PollFailure::Undecodable),
                 }
             }
         })
@@ -176,7 +176,9 @@ where
             match &mut self.session {
                 Some(session) => match session.downs.recv().await {
                     Some(ControlDown::Ring) => return,
-                    Some(ControlDown::Reply(_)) | None => self.session = None,
+                    Some(ControlDown::Reply(_) | ControlDown::State(_)) | None => {
+                        self.session = None
+                    }
                 },
                 None => {
                     tokio::time::sleep(self.backoff).await;
@@ -411,6 +413,20 @@ mod tests {
                 "{class:?}"
             );
         }
+    }
+
+    fn state_frame() -> Vec<u8> {
+        maknae_proto::encode_control_down(&ControlDown::<AgentNotice>::State(
+            maknae_proto::StateResponse {
+                protocol_version: PROTOCOL_VERSION,
+                result: Ok(maknae_proto::desired::State {
+                    epoch: 1,
+                    generation: 1,
+                    stopped: vec![],
+                }),
+            },
+        ))
+        .unwrap()
     }
 
     #[tokio::test]
@@ -875,7 +891,7 @@ mod tests {
             },
         ))
         .unwrap();
-        for frame in [unsolicited, vec![0xff]] {
+        for frame in [unsolicited, state_frame(), vec![0xff]] {
             let (mut link, mut conns, _) = kernel(vec![true, true]);
             let served = tokio::spawn(async move {
                 let mut k = next_conn(&mut conns).await;
@@ -919,6 +935,25 @@ mod tests {
         let _k = served.await.unwrap();
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::pin::pin!(link.wake()).poll(&mut cx).is_ready());
+    }
+
+    #[tokio::test]
+    async fn a_state_answering_a_notice_poll_is_undecodable_whatever_follows() {
+        let (mut link, mut conns, _) = kernel(vec![true]);
+        let served = tokio::spawn(async move {
+            let mut k = next_conn(&mut conns).await;
+            next_poll(&mut k).await;
+            write_frame(&mut k, FrameClass::Control, &state_frame())
+                .await
+                .unwrap();
+            reply(&mut k, vec![stop(4)]).await;
+            k
+        });
+        assert_eq!(
+            link.notice_poll().await,
+            PollAnswer::Failed(PollFailure::Undecodable)
+        );
+        drop(bounded(served).await.unwrap());
     }
 
     #[tokio::test(start_paused = true)]

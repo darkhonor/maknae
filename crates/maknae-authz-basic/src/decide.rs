@@ -8514,6 +8514,16 @@ mod tests {
     }
 
     #[test]
+    fn a_state_poll_is_an_unknown_operation_until_it_is_served() {
+        let op = AttrValue::Str(maknae_security::CONTROL_OP_STATE_POLL.into());
+        let r = poll_by(HOBI_UID, control_plane(), Some(op));
+        assert_eq!(
+            decide_loaded_cited(&lp_agent("user", None), &principal(), &r).verdict,
+            deny("agent.control: unknown operation")
+        );
+    }
+
+    #[test]
     fn agent_control_without_the_control_plane_is_denied() {
         let lp = lp_agent("user", None);
         let person = poll_on(

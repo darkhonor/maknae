@@ -10998,6 +10998,7 @@ mod control_plane {
         match maknae_proto::decode_control_down(&body).expect("a control frame") {
             maknae_proto::ControlDown::Reply(reply) => Some(reply),
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+            maknae_proto::ControlDown::State(_) => panic!("a state, not a reply"),
         }
     }
 

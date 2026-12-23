@@ -1,0 +1,621 @@
+//! Desired state (#875): what a component holds stopped, and what it answers.
+use crate::board::{bounded, AGENT_ID_MAX_BYTES};
+use crate::launch_wire::Framed;
+use crate::TaskId;
+use serde::{de, Deserialize, Deserializer, Serialize};
+use std::time::Duration;
+
+pub const CONTROL_MISSED_MAX: u32 = 6;
+pub const APPLY_LATE_AFTER: Duration = Duration::from_secs(30);
+/// A member's own bound on a cut before it answers [`ApplyFailure::StillRunning`].
+pub const APPLY_WITHIN: Duration = Duration::from_secs(30);
+/// An agent's 256 live tasks, `Agent` and `Site`.
+pub const AGENT_STOPPED_MAX: usize = 258;
+pub const MEMBER_STOPPED_MAX: usize = 4096;
+/// The widest entry of either list, a `Task`.
+pub(crate) const STOPPED_ENTRY_MAX: usize = 42;
+/// `StandingDown::State`'s CBOR around its entries.
+const STANDING_DOWN_ENVELOPE: usize = 54;
+pub const STANDING_DOWN_MAX: usize =
+    MEMBER_STOPPED_MAX * STOPPED_ENTRY_MAX + STANDING_DOWN_ENVELOPE;
+pub const STANDING_UP_MAX: usize = 94;
+
+fn checked_agent_id<E: de::Error>(id: String) -> Result<String, E> {
+    match (1..=AGENT_ID_MAX_BYTES).contains(&id.len()) {
+        true => Ok(id),
+        false => Err(E::custom(format!(
+            "agent id is not 1 to {AGENT_ID_MAX_BYTES} bytes"
+        ))),
+    }
+}
+
+fn agent_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    checked_agent_id(String::deserialize(d)?)
+}
+
+fn scope_agent_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(checked_agent_id)
+        .transpose()
+}
+
+/// One run of a task: `run` is the durable count of its starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRun {
+    pub task: TaskId,
+    pub run: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Resource {
+    Task(TaskRun),
+    Agent(#[serde(deserialize_with = "agent_id")] String),
+    User(u32),
+    Site,
+}
+
+/// What an agent may be told to stop. It has no `User`, so a person's state cannot reach one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum AgentResource {
+    Task(TaskRun),
+    Agent,
+    Site,
+}
+
+impl AgentResource {
+    pub fn for_member(self, agent: &str) -> Resource {
+        match self {
+            AgentResource::Task(run) => Resource::Task(run),
+            AgentResource::Agent => Resource::Agent(agent.to_owned()),
+            AgentResource::Site => Resource::Site,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceKind {
+    Task,
+    Agent,
+    User,
+    Site,
+}
+
+impl ResourceKind {
+    /// The kind's stable name, for audit records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResourceKind::Task => "task",
+            ResourceKind::Agent => "agent",
+            ResourceKind::User => "user",
+            ResourceKind::Site => "site",
+        }
+    }
+}
+
+/// An entry type, and the most a [`State`] of it lists.
+pub trait Capped {
+    const LIST_MAX: usize;
+}
+
+impl Capped for Resource {
+    const LIST_MAX: usize = MEMBER_STOPPED_MAX;
+}
+
+impl Capped for AgentResource {
+    const LIST_MAX: usize = AGENT_STOPPED_MAX;
+}
+
+fn stopped_list<'de, D, R>(d: D) -> Result<Vec<R>, D::Error>
+where
+    D: Deserializer<'de>,
+    R: Capped + Deserialize<'de>,
+{
+    bounded(d, R::LIST_MAX, |n| {
+        format!("{n} stopped entries are too many")
+    })
+}
+
+/// Everything a component holds stopped, at one generation of one kernel run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "R: Capped + Deserialize<'de>")
+)]
+pub struct State<R> {
+    pub epoch: u64,
+    pub generation: u64,
+    #[serde(deserialize_with = "stopped_list")]
+    pub stopped: Vec<R>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ApplyFailure {
+    Undecodable,
+    StillRunning,
+}
+
+impl ApplyFailure {
+    /// The failure's stable name, for audit records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApplyFailure::Undecodable => "undecodable",
+            ApplyFailure::StillRunning => "still-running",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Applied {
+    Nothing,
+    Through(u64),
+    Failed { generation: u64, code: ApplyFailure },
+}
+
+/// A member's answer: the epoch it last read, the highest generation it has seen and what it
+/// has applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ack {
+    pub epoch: u64,
+    pub received: u64,
+    pub applied: Applied,
+}
+
+/// Who a unit of work is for, and which run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkScope {
+    pub uid: u32,
+    #[serde(deserialize_with = "scope_agent_id")]
+    pub agent: Option<String>,
+    pub task: Option<TaskRun>,
+}
+
+impl WorkScope {
+    /// The only test of whether a stopped list covers a unit of work.
+    pub fn covering(&self, stopped: &[Resource]) -> Option<ResourceKind> {
+        stopped.iter().find_map(|entry| {
+            let (covered, kind) = match entry {
+                Resource::Task(e) => (
+                    self.task
+                        .is_some_and(|t| t.task == e.task && t.run <= e.run),
+                    ResourceKind::Task,
+                ),
+                Resource::Agent(a) => (
+                    self.agent.as_deref() == Some(a.as_str()),
+                    ResourceKind::Agent,
+                ),
+                Resource::User(u) => (self.uid == *u, ResourceKind::User),
+                Resource::Site => (true, ResourceKind::Site),
+            };
+            covered.then_some(kind)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum StandingDown {
+    State(State<Resource>),
+    Beat { epoch: u64, generation: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum StandingUp {
+    Ack(Ack),
+}
+
+impl Framed for StandingDown {
+    const NAME: &'static str = "standing order";
+    const MAX: usize = STANDING_DOWN_MAX;
+}
+
+impl Framed for StandingUp {
+    const NAME: &'static str = "standing reply";
+    const MAX: usize = STANDING_UP_MAX;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch_wire::{decode_frame, encode_frame, frame_len};
+    use crate::{
+        control_state_cap, decode_control_down, encode_control_down, AgentNotice, ControlDown,
+        ProtoCodecError, StateResponse, PROTOCOL_VERSION,
+    };
+    use ciborium::Value;
+
+    const T: TaskId = TaskId([7; 16]);
+    const OTHER: TaskId = TaskId([8; 16]);
+
+    fn run(task: TaskId, run: u64) -> TaskRun {
+        TaskRun { task, run }
+    }
+
+    fn scope(uid: u32, agent: Option<&str>, task: Option<TaskRun>) -> WorkScope {
+        WorkScope {
+            uid,
+            agent: agent.map(str::to_owned),
+            task,
+        }
+    }
+
+    fn worked() -> WorkScope {
+        scope(1000, Some("hobi"), Some(run(T, 3)))
+    }
+
+    #[test]
+    fn a_scope_is_covered_by_each_resource_kind_and_by_no_other() {
+        let cases = [
+            (Resource::Task(run(T, 3)), Some(ResourceKind::Task)),
+            (Resource::Task(run(OTHER, 3)), None),
+            (Resource::Agent("hobi".into()), Some(ResourceKind::Agent)),
+            (Resource::Agent("hob".into()), None),
+            (Resource::User(1000), Some(ResourceKind::User)),
+            (Resource::User(1001), None),
+            (Resource::Site, Some(ResourceKind::Site)),
+        ];
+        for (entry, want) in cases {
+            assert_eq!(
+                worked().covering(std::slice::from_ref(&entry)),
+                want,
+                "{entry:?}"
+            );
+        }
+        assert_eq!(worked().covering(&[]), None);
+        let behind = [
+            Resource::User(1),
+            Resource::Agent("other".into()),
+            Resource::Task(run(T, 3)),
+        ];
+        assert_eq!(worked().covering(&behind), Some(ResourceKind::Task));
+        let untasked = scope(1000, Some("hobi"), None);
+        assert_eq!(untasked.covering(&[Resource::Task(run(T, u64::MAX))]), None);
+    }
+
+    #[test]
+    fn a_task_entry_covers_its_run_and_every_earlier_one_and_no_later_one() {
+        let entry = [Resource::Task(run(T, 3))];
+        for (at, covered) in [(0, true), (2, true), (3, true), (4, false)] {
+            let got = scope(1000, None, Some(run(T, at))).covering(&entry);
+            assert_eq!(got.is_some(), covered, "run {at}");
+        }
+    }
+
+    #[test]
+    fn site_covers_every_scope() {
+        for s in [
+            worked(),
+            scope(0, None, None),
+            scope(u32::MAX, Some("x"), None),
+            scope(5, None, Some(run(OTHER, u64::MAX))),
+        ] {
+            assert_eq!(s.covering(&[Resource::Site]), Some(ResourceKind::Site));
+        }
+    }
+
+    #[test]
+    fn a_user_stop_never_covers_another_uid() {
+        let stop = [Resource::User(1000)];
+        for uid in [0, 999, 1001, u32::MAX] {
+            let s = scope(uid, Some("hobi"), Some(run(T, 3)));
+            assert_eq!(s.covering(&stop), None, "{uid}");
+        }
+    }
+
+    #[test]
+    fn an_agent_stop_never_covers_a_person() {
+        let person = scope(1000, None, None);
+        for name in ["hobi", ""] {
+            assert_eq!(person.covering(&[Resource::Agent(name.into())]), None);
+        }
+    }
+
+    #[test]
+    fn an_agent_resource_has_three_variants_and_none_is_a_user() {
+        for resource in [
+            AgentResource::Task(run(T, 1)),
+            AgentResource::Agent,
+            AgentResource::Site,
+        ] {
+            match resource {
+                AgentResource::Task(_) | AgentResource::Agent | AgentResource::Site => {}
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_resource_for_a_member_names_that_agent() {
+        assert_eq!(
+            AgentResource::Task(run(T, 9)).for_member("hobi"),
+            Resource::Task(run(T, 9))
+        );
+        assert_eq!(
+            AgentResource::Agent.for_member("hobi"),
+            Resource::Agent("hobi".into())
+        );
+        assert_eq!(AgentResource::Site.for_member("hobi"), Resource::Site);
+    }
+
+    #[test]
+    fn the_bounds_and_the_names_are_pinned() {
+        assert_eq!(CONTROL_MISSED_MAX, 6);
+        assert_eq!(APPLY_LATE_AFTER, Duration::from_secs(30));
+        assert_eq!(APPLY_WITHIN, Duration::from_secs(30));
+        assert_eq!((AGENT_STOPPED_MAX, MEMBER_STOPPED_MAX), (258, 4096));
+        assert_eq!((STANDING_DOWN_MAX, STANDING_UP_MAX), (172_086, 94));
+        use ResourceKind::*;
+        assert_eq!(
+            [Task, Agent, User, Site].map(ResourceKind::as_str),
+            ["task", "agent", "user", "site"]
+        );
+        assert_eq!(
+            [ApplyFailure::Undecodable, ApplyFailure::StillRunning].map(ApplyFailure::as_str),
+            ["undecodable", "still-running"]
+        );
+    }
+
+    fn widest_run() -> TaskRun {
+        run(TaskId([0xff; 16]), u64::MAX)
+    }
+
+    fn widest_state<R: Clone>(entry: R, len: usize) -> State<R> {
+        State {
+            epoch: u64::MAX,
+            generation: u64::MAX,
+            stopped: vec![entry; len],
+        }
+    }
+
+    fn encoded(v: &impl Serialize) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(v, &mut out).unwrap();
+        out
+    }
+
+    fn agent_down(state: State<AgentResource>) -> ControlDown<AgentNotice> {
+        ControlDown::State(StateResponse {
+            protocol_version: PROTOCOL_VERSION,
+            result: Ok(state),
+        })
+    }
+
+    fn refused(e: Result<impl std::fmt::Debug, ProtoCodecError>, why: &str) {
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+
+    #[test]
+    fn a_full_agent_state_fits_its_cap() {
+        let entry = AgentResource::Task(widest_run());
+        for other in [AgentResource::Agent, AgentResource::Site] {
+            assert!(encoded(&other).len() <= encoded(&entry).len());
+        }
+        assert_eq!(encoded(&entry).len(), STOPPED_ENTRY_MAX);
+        let full = agent_down(widest_state(entry, AGENT_STOPPED_MAX));
+        let body = encode_control_down(&full).unwrap();
+        assert!(body.len() <= control_state_cap(), "{}", body.len());
+        assert_eq!(decode_control_down::<AgentNotice>(&body).unwrap(), full);
+
+        for extra in [entry, AgentResource::Site] {
+            let over = agent_down(widest_state(extra, AGENT_STOPPED_MAX + 1));
+            refused(encode_control_down(&over), "too many stopped entries");
+            refused(
+                decode_control_down::<AgentNotice>(&encoded(&over)),
+                "259 stopped entries are too many",
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_member_state_fits_its_cap() {
+        let entry = Resource::Task(widest_run());
+        for other in [
+            Resource::Agent("a".repeat(32)),
+            Resource::User(u32::MAX),
+            Resource::Site,
+        ] {
+            assert!(encoded(&other).len() <= encoded(&entry).len(), "{other:?}");
+        }
+        assert_eq!(encoded(&entry).len(), STOPPED_ENTRY_MAX);
+        let full = StandingDown::State(widest_state(entry.clone(), MEMBER_STOPPED_MAX));
+        let frame = encode_frame(&full).unwrap();
+        assert_eq!(frame.len() - 4, STANDING_DOWN_MAX);
+        assert_eq!(decode_frame::<StandingDown>(&frame).unwrap(), full);
+
+        let over = StandingDown::State(widest_state(entry, MEMBER_STOPPED_MAX + 1));
+        assert!(encode_frame(&over).is_err());
+        let past = u32::try_from(STANDING_DOWN_MAX + 1).unwrap().to_be_bytes();
+        assert!(frame_len::<StandingDown>(past).is_err());
+
+        let small = StandingDown::State(widest_state(Resource::Site, MEMBER_STOPPED_MAX + 1));
+        let frame = encode_frame(&small).unwrap();
+        refused(
+            decode_frame::<StandingDown>(&frame),
+            "4097 stopped entries are too many",
+        );
+    }
+
+    #[test]
+    fn a_list_that_only_declares_more_than_its_cap_is_refused_before_it_is_read() {
+        let mut body = encoded(&widest_state(Resource::Site, 0));
+        assert_eq!(body.pop(), Some(0x80));
+        body.push(0x9a);
+        body.extend_from_slice(&u32::MAX.to_be_bytes());
+        let e = ciborium::from_reader::<State<Resource>, _>(body.as_slice()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("4294967295 stopped entries are too many"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_agent_id_is_1_to_32_bytes_on_decode() {
+        let entry = |n: usize| {
+            ciborium::from_reader::<Resource, _>(
+                encoded(&Resource::Agent("a".repeat(n))).as_slice(),
+            )
+        };
+        let scoped = |n: usize| {
+            ciborium::from_reader::<WorkScope, _>(
+                encoded(&scope(1, Some(&"a".repeat(n)), None)).as_slice(),
+            )
+        };
+        for n in [1, 32] {
+            assert!(entry(n).is_ok() && scoped(n).is_ok(), "{n}");
+        }
+        for n in [0, 33] {
+            for e in [entry(n).unwrap_err(), scoped(n).unwrap_err()] {
+                assert!(
+                    e.to_string().contains("agent id is not 1 to 32 bytes"),
+                    "{e}"
+                );
+            }
+        }
+    }
+
+    fn acks() -> Vec<Ack> {
+        let mut applied = vec![Applied::Nothing, Applied::Through(u64::MAX)];
+        for code in [ApplyFailure::Undecodable, ApplyFailure::StillRunning] {
+            applied.push(Applied::Failed {
+                generation: u64::MAX,
+                code,
+            });
+        }
+        applied
+            .into_iter()
+            .map(|applied| Ack {
+                epoch: u64::MAX,
+                received: u64::MAX,
+                applied,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_standing_frame_round_trips_and_the_widest_answer_is_its_cap() {
+        let mut longest = 0;
+        for ack in acks() {
+            let up = StandingUp::Ack(ack);
+            let frame = encode_frame(&up).unwrap();
+            longest = longest.max(frame.len() - 4);
+            assert_eq!(decode_frame::<StandingUp>(&frame).unwrap(), up);
+        }
+        assert_eq!(longest, STANDING_UP_MAX);
+        let past = u32::try_from(STANDING_UP_MAX + 1).unwrap().to_be_bytes();
+        assert!(frame_len::<StandingUp>(past).is_err());
+
+        for down in [
+            StandingDown::Beat {
+                epoch: u64::MAX,
+                generation: 1,
+            },
+            StandingDown::State(State {
+                epoch: 1,
+                generation: 2,
+                stopped: vec![
+                    Resource::Task(run(T, 4)),
+                    Resource::Agent("hobi".into()),
+                    Resource::User(1000),
+                    Resource::Site,
+                ],
+            }),
+        ] {
+            let frame = encode_frame(&down).unwrap();
+            assert_eq!(decode_frame::<StandingDown>(&frame).unwrap(), down);
+        }
+    }
+
+    fn map(entries: Vec<(&str, Value)>) -> Value {
+        Value::Map(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+
+    fn state_value(entry: Value) -> Vec<(&'static str, Value)> {
+        vec![
+            ("epoch", 1.into()),
+            ("generation", 2.into()),
+            ("stopped", Value::Array(vec![entry])),
+        ]
+    }
+
+    fn ack_value() -> Vec<(&'static str, Value)> {
+        vec![
+            ("epoch", 1.into()),
+            ("received", 2.into()),
+            ("applied", "Nothing".into()),
+        ]
+    }
+
+    fn reads<T: serde::de::DeserializeOwned>(v: &Value) -> bool {
+        ciborium::from_reader::<T, _>(encoded(v).as_slice()).is_ok()
+    }
+
+    fn with_stray(mut entries: Vec<(&'static str, Value)>) -> Value {
+        entries.push(("sentinel", 1.into()));
+        map(entries)
+    }
+
+    #[test]
+    fn an_unknown_resource_or_a_stray_field_does_not_decode() {
+        let site = || Value::from("Site");
+        let task = || vec![("task", Value::Bytes(vec![7; 16])), ("run", Value::from(1))];
+
+        assert!(reads::<State<Resource>>(&map(state_value(site()))));
+        assert!(reads::<State<AgentResource>>(&map(state_value(site()))));
+        assert!(!reads::<State<Resource>>(&with_stray(state_value(site()))));
+        assert!(!reads::<State<Resource>>(&map(state_value("Host".into()))));
+        let user = map(vec![("User", 1.into())]);
+        assert!(reads::<State<Resource>>(&map(state_value(user.clone()))));
+        assert!(!reads::<State<AgentResource>>(&map(state_value(user))));
+        let of = |run| map(state_value(map(vec![("Task", run)])));
+        assert!(reads::<State<Resource>>(&of(map(task()))));
+        assert!(!reads::<State<Resource>>(&of(with_stray(task()))));
+
+        assert!(reads::<Ack>(&map(ack_value())));
+        assert!(!reads::<Ack>(&with_stray(ack_value())));
+        let failed = vec![
+            ("generation", Value::from(1)),
+            ("code", Value::from("StillRunning")),
+        ];
+        let applied = |fields| {
+            let mut ack = ack_value();
+            ack[2].1 = map(vec![("Failed", fields)]);
+            map(ack)
+        };
+        assert!(reads::<Ack>(&applied(map(failed.clone()))));
+        assert!(!reads::<Ack>(&applied(with_stray(failed))));
+
+        let beat = vec![("epoch", Value::from(1)), ("generation", Value::from(2))];
+        let down = |tag, v| map(vec![(tag, v)]);
+        assert!(reads::<StandingDown>(&down("Beat", map(beat.clone()))));
+        assert!(!reads::<StandingDown>(&down(
+            "Beat",
+            with_stray(beat.clone())
+        )));
+        assert!(!reads::<StandingDown>(&down("Stop", map(beat.clone()))));
+        assert!(!reads::<StandingDown>(&with_stray(vec![(
+            "Beat",
+            map(beat)
+        )])));
+
+        assert!(reads::<StandingUp>(&down("Ack", map(ack_value()))));
+        assert!(!reads::<StandingUp>(&down("Ack", with_stray(ack_value()))));
+        assert!(!reads::<StandingUp>(&down("Report", map(ack_value()))));
+    }
+
+    #[test]
+    fn a_state_without_its_epoch_does_not_decode() {
+        let mut state = state_value("Site".into());
+        state.remove(0);
+        let e = ciborium::from_reader::<State<Resource>, _>(encoded(&map(state)).as_slice())
+            .unwrap_err();
+        assert!(e.to_string().contains("epoch"), "{e}");
+    }
+}

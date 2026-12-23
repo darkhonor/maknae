@@ -181,7 +181,9 @@ async fn deliver(mut stream: UnixStream, shared: &Shared) -> bool {
             Ok(Some(ComponentReply::Received { through })) => {
                 shared.held().pending.retain(|r| r.seq > through);
             }
-            Ok(None) | Err(_) => return false,
+            Ok(Some(ComponentReply::State(_) | ComponentReply::Beat { .. }))
+            | Ok(None)
+            | Err(_) => return false,
         }
     }
 }
@@ -324,6 +326,40 @@ mod tests {
                 InvocationId([9; 16]).to_hex()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_state_or_a_beat_ends_the_connection_with_the_report_still_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (say, _) = recording();
+        let reporter = Reporter::connect(path, say);
+        reporter.send(report(1));
+        let unserved = [
+            ComponentReply::State(maknae_proto::desired::State {
+                epoch: 1,
+                generation: 1,
+                stopped: vec![maknae_proto::desired::Resource::Site],
+            }),
+            ComponentReply::Beat {
+                epoch: 1,
+                generation: 1,
+            },
+        ];
+        for reply in unserved {
+            let mut conn = accepted(&listener).await;
+            assert_eq!(read_report(&mut conn).await.unwrap().seq, 1);
+            conn.write_all(&encode_frame(&reply).unwrap())
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut rest))
+                .await
+                .expect("the connection ends")
+                .unwrap();
+            assert_eq!(seqs(&reporter), [1]);
+        }
     }
 
     #[tokio::test]

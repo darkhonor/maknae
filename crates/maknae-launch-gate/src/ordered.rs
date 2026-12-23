@@ -438,7 +438,7 @@ impl OrderServer {
                 drop(workspace);
                 self.reattach(stream, invocation, ticket).await;
             }
-            RunUp::Delivered | RunUp::Stop => {
+            RunUp::Delivered | RunUp::Stop | RunUp::Control => {
                 drop(workspace);
                 let _ =
                     write_framed(&mut stream, &RunDown::Refused(LaunchRefusalCode::Frame)).await;
@@ -803,7 +803,7 @@ impl OrderServer {
                     live.gate.stop_launch(live.invocation);
                 }
                 Some(RunUp::Delivered) => {}
-                Some(RunUp::Order(_) | RunUp::Reattach { .. }) => {
+                Some(RunUp::Order(_) | RunUp::Reattach { .. } | RunUp::Control) => {
                     let refused = RunDown::Refused(LaunchRefusalCode::Frame);
                     let _ = write_framed(&mut writer, &refused).await;
                     break None;
@@ -834,7 +834,7 @@ impl OrderServer {
                 match up.recv().await {
                     Some(RunUp::Delivered) => return true,
                     Some(RunUp::Stop) => {}
-                    Some(RunUp::Order(_) | RunUp::Reattach { .. }) => {
+                    Some(RunUp::Order(_) | RunUp::Reattach { .. } | RunUp::Control) => {
                         let _ =
                             write_framed(writer, &RunDown::Refused(LaunchRefusalCode::Frame)).await;
                         return false;

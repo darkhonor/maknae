@@ -13,6 +13,8 @@ pub const EGRESS_ORDER_REPLY_MAX: usize = 1024;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EgressOrder {
     Revoke(RevokeRequest),
+    /// The kernel's standing session, not one order.
+    Control,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +158,7 @@ mod tests {
                 ciborium::Value::Map(Vec::new()),
             )])))
         };
-        for tag in ["prompt", "mint", "reach", "stop"] {
+        for tag in ["prompt", "mint", "reach", "halt"] {
             assert!(decode_frame::<EgressOrder>(&order(tag)).is_err(), "{tag}");
         }
         let frame = encode_frame(&EgressOrder::Revoke(revoke(8))).unwrap();
@@ -166,6 +168,16 @@ mod tests {
         };
         outer.push(("mint".into(), ciborium::Value::Map(Vec::new())));
         assert!(decode_frame::<EgressOrder>(&framed(cbor(&v))).is_err());
+    }
+
+    #[test]
+    fn the_control_order_round_trips_as_its_tag_alone() {
+        let frame = encode_frame(&EgressOrder::Control).unwrap();
+        assert_eq!(&frame[4..], cbor(&"control".into()).as_slice());
+        assert_eq!(
+            decode_frame::<EgressOrder>(&frame).unwrap(),
+            EgressOrder::Control
+        );
     }
 
     #[test]

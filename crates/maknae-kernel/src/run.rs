@@ -32025,6 +32025,7 @@ mod agent_listener_tests {
         match maknae_proto::decode_control_down(&body).unwrap() {
             maknae_proto::ControlDown::Reply(reply) => reply,
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+            maknae_proto::ControlDown::State(_) => panic!("a state, not a reply"),
         }
     }
 

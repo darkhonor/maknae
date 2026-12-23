@@ -962,6 +962,42 @@ async fn a_second_order_or_reattach_on_a_live_connection_is_refused_and_closes_i
 }
 
 #[tokio::test]
+async fn a_standing_session_frame_on_a_live_connection_is_refused_and_closes_it() {
+    let h = harness(Options::default()).await;
+    let release = h.released();
+    let ob = h.rig.signed(45, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut running = h.launch(&ob).await;
+    assert_eq!(running.reply, RunDown::Accepted);
+    write_framed(&mut running.order, &RunUp::Control)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply(&mut running.order).await,
+        RunDown::Refused(LaunchRefusalCode::Frame)
+    );
+    assert!(closed(&mut running.order).await);
+    assert_eq!(h.server.running_ids(), [inv], "the launch runs on");
+
+    release.send(()).unwrap();
+    let ob = h.rig.signed(46, None);
+    let mut ended = h.launch(&ob).await;
+    output_of(&mut ended.relay).await;
+    assert_eq!(
+        reply(&mut ended.order).await,
+        RunDown::Exit(WireExit::Code(3))
+    );
+    write_framed(&mut ended.order, &RunUp::Control)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply(&mut ended.order).await,
+        RunDown::Refused(LaunchRefusalCode::Frame)
+    );
+    assert!(closed(&mut ended.order).await);
+}
+
+#[tokio::test]
 async fn a_launch_that_did_not_start_says_where_on_the_order_and_why_on_the_relay() {
     let h = harness(Options {
         script: Script {
@@ -1199,7 +1235,7 @@ async fn reattach_answers_running_held_or_unknown_with_the_signed_obligation() {
 #[tokio::test]
 async fn a_first_frame_that_is_not_an_order_or_reattach_is_refused() {
     let h = harness(Options::default()).await;
-    for up in [RunUp::Stop, RunUp::Delivered] {
+    for up in [RunUp::Stop, RunUp::Delivered, RunUp::Control] {
         let mut k = h.kernel().await;
         write_framed(&mut k, &up).await.unwrap();
         assert_eq!(

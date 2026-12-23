@@ -10,7 +10,7 @@ pub const BOARD_ENVELOPE: usize = 4096;
 pub const BOARD_ADDRESSEES_MAX: usize = 8;
 pub const BOARD_ATTACHMENTS_MAX: usize = 8;
 pub const BOARD_LABEL_MAX_BYTES: usize = 64;
-const AGENT_ID_MAX_BYTES: usize = 32;
+pub(crate) const AGENT_ID_MAX_BYTES: usize = 32;
 
 /// Kernel-assigned; 16 CBOR bytes on the wire, 32 lowercase hex digits in text.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -163,7 +163,11 @@ fn bounded_attachments<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Attachment
 }
 
 /// A sequence of at most `max` entries: past `max` the rest are counted, never decoded.
-fn bounded<'de, D, T>(d: D, max: usize, over: fn(usize) -> String) -> Result<Vec<T>, D::Error>
+pub(crate) fn bounded<'de, D, T>(
+    d: D,
+    max: usize,
+    over: fn(usize) -> String,
+) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

@@ -278,6 +278,7 @@ impl Control {
                     Err(e) => return (self.say)(&format!("control revoke ended: {e}")),
                 }
             }
+            EgressOrder::Control => return (self.say)("control order refused"),
         };
         match tokio::time::timeout(self.within, write_framed(&mut stream, &reply)).await {
             Ok(Ok(())) => {}
@@ -349,6 +350,14 @@ mod tests {
                 )),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn a_standing_session_is_refused_and_closed() {
+        let rig = Rig::new();
+        let (outcomes, said) = rig.ordered(None, vec![(rig.kernel(), EgressOrder::Control)]);
+        assert_eq!(outcomes, [None]);
+        assert_eq!(said, ["control order refused"]);
     }
 
     #[test]

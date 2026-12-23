@@ -291,6 +291,9 @@ files = [
   "crates/maknae-proto/src/board.rs",
   # #746: the agent control channel wire types; the reply cap and the notice bound are the controls.
   "crates/maknae-proto/src/control.rs",
+  # #875: the desired-state wire; a wrong arm in `covering` runs a stopped unit of work, and the
+  # list bounds are the refusal control.
+  "crates/maknae-proto/src/desired.rs",
   # #770: the one tool verb; unwrap_call's refusals and the kernel signatures are the control.
   "crates/maknae-proto/src/tool.rs",
   # #771: the signed launch's bytes and frame; a defect lets an edited obligation verify.

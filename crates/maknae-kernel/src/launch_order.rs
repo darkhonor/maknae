@@ -122,7 +122,8 @@ fn refused_posture(code: LaunchRefusalCode) -> Posture {
         | LaunchRefusalCode::Mount
         | LaunchRefusalCode::Runtime
         | LaunchRefusalCode::Confine
-        | LaunchRefusalCode::Unhardened => Posture::Unauthorized,
+        | LaunchRefusalCode::Unhardened
+        | LaunchRefusalCode::Stopped => Posture::Unauthorized,
     }
 }
 

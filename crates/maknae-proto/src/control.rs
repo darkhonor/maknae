@@ -1,4 +1,6 @@
-//! The agent control channel's wire types (#746): one verb, one closed notice set, no task and no credential.
+//! The agent control channel's wire types (#746, #875): the notice and state polls, with no task
+//! object and no credential.
+use crate::desired::{AgentResource, Applied, State, AGENT_STOPPED_MAX, STOPPED_ENTRY_MAX};
 use crate::{ProtoCodecError, ProtoError, TaskId, PROTOCOL_VERSION};
 use serde::de::DeserializeOwned;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
@@ -91,6 +93,12 @@ impl NoticeBody for AgentNotice {
 #[serde(deny_unknown_fields)]
 pub enum ControlVerb {
     NoticePoll {},
+    /// The member's [`crate::desired::Ack`], asking for the state it must hold.
+    StatePoll {
+        epoch: u64,
+        received: u64,
+        applied: Applied,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,10 +123,18 @@ pub struct ControlResponse<B: NoticeBody> {
     pub result: Result<Vec<Notice<B>>, ProtoError>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateResponse {
+    pub protocol_version: u16,
+    pub result: Result<State<AgentResource>, ProtoError>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub enum ControlDown<B: NoticeBody> {
     Reply(ControlResponse<B>),
+    State(StateResponse),
     Ring,
 }
 
@@ -126,6 +142,10 @@ const CONTROL_DOWN_TAG: usize = 8;
 
 pub const fn control_reply_cap<B: NoticeBody>() -> usize {
     NOTICES_MAX * B::NOTICE_MAX_BYTES + CONTROL_REPLY_ENVELOPE + CONTROL_DOWN_TAG
+}
+
+pub const fn control_state_cap() -> usize {
+    AGENT_STOPPED_MAX * STOPPED_ENTRY_MAX + CONTROL_REPLY_ENVELOPE + CONTROL_DOWN_TAG
 }
 
 pub fn encode_control_request(r: &ControlRequest) -> Result<Vec<u8>, ProtoCodecError> {
@@ -145,12 +165,23 @@ fn over_notices<B: NoticeBody>(d: &ControlDown<B>) -> bool {
     matches!(d, ControlDown::Reply(r) if matches!(&r.result, Ok(n) if n.len() > NOTICES_MAX))
 }
 
+fn over_stopped<B: NoticeBody>(d: &ControlDown<B>) -> bool {
+    matches!(d, ControlDown::State(r) if matches!(&r.result, Ok(s) if s.stopped.len() > AGENT_STOPPED_MAX))
+}
+
 pub fn encode_control_down<B: NoticeBody>(d: &ControlDown<B>) -> Result<Vec<u8>, ProtoCodecError> {
     if over_notices(d) {
         return Err(ProtoCodecError::Encode("too many notices".into()));
     }
+    if over_stopped(d) {
+        return Err(ProtoCodecError::Encode("too many stopped entries".into()));
+    }
     let buf = crate::wire::enc(d)?;
-    if buf.len() > control_reply_cap::<B>() {
+    let cap = match d {
+        ControlDown::State(_) => control_state_cap(),
+        ControlDown::Reply(_) | ControlDown::Ring => control_reply_cap::<B>(),
+    };
+    if buf.len() > cap {
         return Err(ProtoCodecError::Encode("control reply over its cap".into()));
     }
     Ok(buf)
@@ -159,10 +190,13 @@ pub fn encode_control_down<B: NoticeBody>(d: &ControlDown<B>) -> Result<Vec<u8>,
 pub fn decode_control_down<B: NoticeBody>(b: &[u8]) -> Result<ControlDown<B>, ProtoCodecError> {
     let d: ControlDown<B> =
         ciborium::from_reader(b).map_err(|e| ProtoCodecError::Decode(e.to_string()))?;
-    if let ControlDown::Reply(r) = &d {
-        if r.protocol_version != PROTOCOL_VERSION {
-            return Err(ProtoCodecError::UnsupportedVersion(r.protocol_version));
-        }
+    let version = match &d {
+        ControlDown::Reply(r) => Some(r.protocol_version),
+        ControlDown::State(r) => Some(r.protocol_version),
+        ControlDown::Ring => None,
+    };
+    if let Some(other) = version.filter(|v| *v != PROTOCOL_VERSION) {
+        return Err(ProtoCodecError::UnsupportedVersion(other));
     }
     if over_notices(&d) {
         return Err(ProtoCodecError::Decode("too many notices".into()));
@@ -173,6 +207,7 @@ pub fn decode_control_down<B: NoticeBody>(b: &[u8]) -> Result<ControlDown<B>, Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desired::ApplyFailure;
     use crate::{
         decode_request, decode_response, encode_request, encode_response, ProtoErrCode, Request,
         RespResult, Response, Verb, CONTROL_REQUEST_MAX, CONTROL_RESPONSE_MAX,
@@ -465,6 +500,98 @@ mod tests {
                     message: "x".repeat(m),
                 }),
             })
+        };
+        let raw = |m: usize| {
+            let mut b = Vec::new();
+            ciborium::into_writer(&sized(m), &mut b).unwrap();
+            b.len()
+        };
+        let m = (0..cap)
+            .find(|m| raw(*m) == cap)
+            .expect("a message length hits the cap exactly");
+        assert_eq!(encode_control_down(&sized(m)).unwrap().len(), cap);
+        assert!(encode_control_down(&sized(m + 1)).is_err());
+    }
+
+    fn state_reply(result: Result<State<AgentResource>, ProtoError>) -> StateResponse {
+        StateResponse {
+            protocol_version: PROTOCOL_VERSION,
+            result,
+        }
+    }
+
+    fn state() -> State<AgentResource> {
+        State {
+            epoch: 3,
+            generation: 4,
+            stopped: vec![AgentResource::Agent, AgentResource::Site],
+        }
+    }
+
+    #[test]
+    fn a_state_poll_and_a_state_reply_round_trip() {
+        let poll = ControlRequest {
+            protocol_version: PROTOCOL_VERSION,
+            verb: ControlVerb::StatePoll {
+                epoch: u64::MAX,
+                received: u64::MAX,
+                applied: Applied::Failed {
+                    generation: u64::MAX,
+                    code: ApplyFailure::StillRunning,
+                },
+            },
+        };
+        let b = encode_control_request(&poll).unwrap();
+        assert!(b.len() <= CONTROL_REQUEST_MAX);
+        assert_eq!(decode_control_request(&b).unwrap(), poll);
+        for result in [Ok(state()), Err(refusal())] {
+            let down = ControlDown::<AgentNotice>::State(state_reply(result));
+            let b = encode_control_down(&down).unwrap();
+            assert_eq!(decode_control_down::<AgentNotice>(&b).unwrap(), down);
+            assert!(decode_control_request(&b).is_err());
+            assert!(decode_response(&b).is_err());
+        }
+    }
+
+    #[test]
+    fn the_old_poll_still_decodes() {
+        use ciborium::Value::{Map, Text};
+        let mut b = Vec::new();
+        ciborium::into_writer(
+            &Map(vec![
+                (Text("protocol_version".into()), 1u16.into()),
+                (
+                    Text("verb".into()),
+                    Map(vec![(Text("NoticePoll".into()), Map(vec![]))]),
+                ),
+            ]),
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(decode_control_request(&b).unwrap(), poll());
+    }
+
+    #[test]
+    fn a_state_reply_of_another_version_is_refused() {
+        let mut reply = state_reply(Ok(state()));
+        reply.protocol_version = 2;
+        let b = encode_control_down::<AgentNotice>(&ControlDown::State(reply)).unwrap();
+        assert!(matches!(
+            decode_control_down::<AgentNotice>(&b),
+            Err(ProtoCodecError::UnsupportedVersion(2))
+        ));
+    }
+
+    #[test]
+    fn a_state_reply_of_exactly_its_cap_encodes_and_one_over_does_not() {
+        let cap = control_state_cap();
+        assert_eq!(cap, 11_100);
+        assert!(cap <= CONTROL_RESPONSE_MAX);
+        let sized = |m: usize| {
+            ControlDown::<AgentNotice>::State(state_reply(Err(ProtoError {
+                code: ProtoErrCode::Unauthorized,
+                message: "x".repeat(m),
+            })))
         };
         let raw = |m: usize| {
             let mut b = Vec::new();

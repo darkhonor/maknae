@@ -120,6 +120,8 @@ pub enum RunUp {
     },
     Delivered,
     Stop,
+    /// The member's standing session, not an order.
+    Control,
 }
 
 /// Where a launch that did not start failed, without the runtime's text.
@@ -272,7 +274,7 @@ mod tests {
         exits
     }
 
-    const CODES: [LaunchRefusalCode; 23] = [
+    const CODES: [LaunchRefusalCode; 24] = [
         LaunchRefusalCode::BadSignature,
         LaunchRefusalCode::Replayed,
         LaunchRefusalCode::Expired,
@@ -296,6 +298,7 @@ mod tests {
         LaunchRefusalCode::Runtime,
         LaunchRefusalCode::Confine,
         LaunchRefusalCode::Unhardened,
+        LaunchRefusalCode::Stopped,
     ];
 
     const STEPS: [RuntimeStep; 13] = [
@@ -363,6 +366,7 @@ mod tests {
             },
             RunUp::Delivered,
             RunUp::Stop,
+            RunUp::Control,
         ]
     }
 
@@ -427,9 +431,16 @@ mod tests {
 
     /// Every unit-variant name that may appear as a text value on the order connection.
     fn names() -> Vec<String> {
-        let mut names: Vec<String> = ["Accepted", "Unknown", "Delivered", "Stop", "Stopped"]
-            .map(String::from)
-            .to_vec();
+        let mut names: Vec<String> = [
+            "Accepted",
+            "Unknown",
+            "Delivered",
+            "Stop",
+            "Stopped",
+            "Control",
+        ]
+        .map(String::from)
+        .to_vec();
         for code in CODES {
             names.push(cbor_text(&code));
         }
@@ -505,7 +516,7 @@ mod tests {
             RunUp::Reattach { invocation, ticket } => {
                 let _: (InvocationId, RelayTicket) = (invocation, ticket);
             }
-            RunUp::Delivered | RunUp::Stop => {}
+            RunUp::Delivered | RunUp::Stop | RunUp::Control => {}
         }
         match down {
             RunDown::Accepted | RunDown::Unknown => {}

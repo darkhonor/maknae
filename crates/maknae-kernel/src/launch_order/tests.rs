@@ -943,6 +943,11 @@ fn each_launch_error_names_its_cause_and_posture() {
             Posture::Unauthorized,
         ),
         (
+            LaunchError::Refused(LaunchRefusalCode::Stopped),
+            "refused the launch: stopped",
+            Posture::Unauthorized,
+        ),
+        (
             LaunchError::Refused(LaunchRefusalCode::Busy),
             "refused the launch: busy",
             Posture::Unavailable,
