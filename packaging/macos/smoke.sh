@@ -78,6 +78,13 @@ phase1() {
         plutil -lint "$f" >/dev/null 2>&1 && ok "plutil -lint $(basename "$f")" \
                                           || fail "plutil -lint $(basename "$f")"
     done
+    local job lim
+    for job in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do
+        for lim in SoftResourceLimits HardResourceLimits; do
+            [ "$(plutil -extract "$lim.NumberOfFiles" raw -o - "$HERE/$job.plist" 2>/dev/null)" = 65536 ] \
+                && ok "$job.plist: $lim NumberOfFiles 65536" || fail "$job.plist: $lim NumberOfFiles is not 65536"
+        done
+    done
 
     xmllint --noout "$HERE/distribution.xml" 2>/dev/null \
         && ok "distribution.xml well-formed" || fail "distribution.xml malformed"

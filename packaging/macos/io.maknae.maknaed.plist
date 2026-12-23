@@ -34,6 +34,16 @@
   <string>_maknae</string>
   <key>GroupName</key>
   <string>_maknae</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
 
   <!-- systemd Restart=on-failure + RestartSec=5s.
        DELTA: launchd has no StartLimitBurst equivalent, so a fail-closed refusal

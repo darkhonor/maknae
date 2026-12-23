@@ -136,6 +136,9 @@ key "$ct/maknae-egress.socket" Wants=maknae-egress-control.socket
 grep -q '^WantedBy=' "$ct/maknae-egress-control.socket" && bad "maknae-egress-control.socket is enabled on its own" \
   || ok "maknae-egress-control.socket starts with maknae-egress.socket"
 member "$ct/maknae-proxy-control.socket" /run/maknae-proxy/control.sock control maknae-proxy.service 0751
+for u in "$ct/maknae-egress.service" "$ct/maknae-proxy.service" "$lt/maknae-launch@.service" "$lt/maknae-tool-run.service" "$lt/maknae-tool-run-agent.service"; do
+  key "$u" RestartSec=5s
+done
 for line in "Sockets=maknae-proxy-control.socket" "Requires=maknae-proxy-control.socket" User=_maknae-proxy \
     "LoadCredentialEncrypted=maknae-proxy-secret-id:/etc/maknae/private/maknae-proxy-secret-id.cred" \
     MemoryDenyWriteExecute=yes "SystemCallFilter=~@privileged @resources"; do
