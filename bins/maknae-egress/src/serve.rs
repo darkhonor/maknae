@@ -327,7 +327,7 @@ where
             if turn.stopped().is_some() {
                 return refuse(
                     &mut stream,
-                    &EgressSocketReply::Stopped,
+                    &EgressSocketReply::StoppedInFlight,
                     ServeError::Stopped,
                     io_timeout,
                     committed,
@@ -360,7 +360,7 @@ where
         }
         Err(e @ ServeError::Stopped) => refuse(
             &mut stream,
-            &EgressSocketReply::Stopped,
+            &EgressSocketReply::StoppedInFlight,
             e,
             io_timeout,
             committed,
@@ -376,7 +376,7 @@ where
 }
 
 /// The minted tokens are held until the reply is delivered; undelivered, or delivered to a turn a
-/// stop has cut, they are revoked before the turn ends.
+/// stop has cut, a revoke is sent for each before the turn ends.
 fn serve_mint(
     stream: &mut UnixStream,
     req: &MintRequest,
@@ -410,7 +410,7 @@ fn serve_mint(
     committed.store(true, Ordering::Release);
     let (reply, live) = m.mint(&admitted);
     let answer = match turn.stopped() {
-        Some(_) => EgressSocketReply::Stopped,
+        Some(_) => EgressSocketReply::StoppedInFlight,
         None => EgressSocketReply::Mint(reply),
     };
     let written = write_reply(stream, &answer, io_timeout, committed);
@@ -1995,7 +1995,7 @@ mod tests {
             "the provider saw the egress close before it answered"
         );
         assert_eq!(out, Err(ServeError::Stopped));
-        assert_eq!(reply, Some(EgressSocketReply::Stopped));
+        assert_eq!(reply, Some(EgressSocketReply::StoppedInFlight));
         assert_eq!(turns.running_covered(), 0, "the aborted turn ended");
     }
 
@@ -2021,7 +2021,10 @@ mod tests {
             assert_eq!(turns.replace(vec![Resource::User(1000)]), 1);
             assert_eq!(
                 alices.join().unwrap(),
-                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+                (
+                    Err(ServeError::Stopped),
+                    Some(EgressSocketReply::StoppedInFlight)
+                )
             );
             bob.answer.send(()).unwrap();
             let (out, reply) = bobs.join().unwrap();
@@ -2671,6 +2674,10 @@ mod tests {
 
         impl Forge {
             fn start() -> Self {
+                Self::revoking_with(revoked)
+            }
+
+            fn revoking_with(revoke: fn() -> String) -> Self {
                 let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 l.set_nonblocking(true).unwrap();
                 let base = format!("http://{}", l.local_addr().unwrap());
@@ -2687,7 +2694,7 @@ mod tests {
                         s.set_nonblocking(false).unwrap();
                         let req = read_http(&mut s);
                         let resp = match req.starts_with("DELETE") {
-                            true => revoked(),
+                            true => revoke(),
                             false => {
                                 granted_n += 1;
                                 let repo = req
@@ -2919,7 +2926,7 @@ mod tests {
         }
 
         #[test]
-        fn a_mint_in_flight_when_the_stop_lands_is_answered_stopped_and_every_token_is_revoked() {
+        fn a_mint_in_flight_when_the_stop_lands_is_answered_stopped_and_sends_a_revoke_per_token() {
             let forge = Forge::start();
             let (m, _agent) = TestMinting::new(&forge.base);
             let turns = Turns::default();
@@ -2937,7 +2944,7 @@ mod tests {
                 1,
                 "the stop found the mint in flight"
             );
-            assert_eq!(reply, Some(EgressSocketReply::Stopped));
+            assert_eq!(reply, Some(EgressSocketReply::StoppedInFlight));
             assert_eq!(out, Err(ServeError::Stopped));
             assert_eq!(forge.granted(), 2);
             assert_eq!(
@@ -2950,58 +2957,117 @@ mod tests {
         }
 
         #[test]
-        fn a_mint_that_completes_as_the_stop_lands_leaves_no_live_token() {
-            let forge = Forge::start();
-            let mut cut_held = 0;
-            for i in 0..40u64 {
-                let (m, _agent) = TestMinting::new(&forge.base);
-                let turns = Turns::default();
-                let (minted_tx, minted_rx) = std::sync::mpsc::channel::<()>();
+        fn a_stopped_mint_whose_revokes_the_forge_refuses_journals_each_and_its_turn_ends() {
+            let forge = Forge::revoking_with(|| http("500 Internal Server Error", "{}"));
+            let (m, _agent) = TestMinting::new(&forge.base);
+            let turns = Turns::default();
+            {
+                let turns = turns.clone();
                 *m.after_mint.lock().unwrap() = Some(Box::new(move || {
-                    let _ = minted_tx.send(());
+                    turns.replace(coder_stopped());
                 }));
-                let stopper = {
-                    let turns = turns.clone();
-                    std::thread::spawn(move || {
-                        minted_rx
-                            .recv_timeout(Duration::from_secs(10))
-                            .expect("the mint returned");
-                        std::thread::sleep(Duration::from_micros(i * 25));
-                        turns.replace(coder_stopped())
-                    })
-                };
-                let before = forge.revoked().len();
-                let (_, reply) = served_minting_in(&mint_frame(vec![set("a")]), &m, None, &turns);
-                let cut = stopper.join().unwrap();
-                let revoked = forge.revoked().len() - before;
-                match cut {
-                    1 => {
-                        cut_held += 1;
-                        assert_eq!(revoked, 1, "iteration {i}: {reply:?}");
-                        assert!(
-                            matches!(
-                                reply,
-                                Some(EgressSocketReply::Stopped)
-                                    | Some(EgressSocketReply::Mint(MintReply::Minted(_)))
-                            ),
-                            "iteration {i}: {reply:?}"
-                        );
-                    }
-                    0 => {
-                        assert_eq!(revoked, 0, "iteration {i}");
-                        assert!(
-                            matches!(reply, Some(EgressSocketReply::Mint(MintReply::Minted(_)))),
-                            "iteration {i}: the turn had ended, so its reply was delivered: {reply:?}"
-                        );
-                    }
-                    n => panic!("one turn, cut {n} times"),
+            }
+            let (out, reply) =
+                served_minting_in(&mint_frame(vec![set("a"), set("b")]), &m, None, &turns);
+            assert_eq!(
+                (out, reply),
+                (
+                    Err(ServeError::Stopped),
+                    Some(EgressSocketReply::StoppedInFlight)
+                )
+            );
+            assert_eq!(
+                forge.revoked(),
+                ["ghs_1", "ghs_2"],
+                "a revoke was sent for each"
+            );
+            let journal = m.journal.lock().unwrap().clone();
+            let failed: Vec<_> = journal
+                .iter()
+                .filter(|l| l.contains("a minted token could not be revoked"))
+                .collect();
+            assert_eq!(failed.len(), 2, "{journal:?}");
+            assert!(
+                failed[0].contains("set=0") && failed[1].contains("set=1"),
+                "{failed:?}"
+            );
+            assert!(
+                journal.iter().all(|l| !l.contains("ghs_")),
+                "no token in the journal: {journal:?}"
+            );
+            assert_eq!(turns.running_covered(), 0, "the turn ended");
+        }
+
+        /// The stop lands after the mint's reply passed its first check and before its write
+        /// ends: the server's send buffer is filled first, so the write waits on the peer, which
+        /// applies the stop before it drains.
+        #[test]
+        fn a_mint_cut_as_it_completes_sends_a_revoke_for_its_token() {
+            let forge = Forge::start();
+            let (m, _agent) = TestMinting::new(&forge.base);
+            let turns = Turns::default();
+            let (minted_tx, minted_rx) = std::sync::mpsc::channel::<()>();
+            *m.after_mint.lock().unwrap() = Some(Box::new(move || {
+                let _ = minted_tx.send(());
+            }));
+            let (a, mut b) = UnixStream::pair().unwrap();
+            b.set_nonblocking(true).unwrap();
+            let mut filled = 0;
+            loop {
+                match b.write(&[0u8; 4096]) {
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
                 }
             }
-            assert!(
-                cut_held > 0,
-                "no stop landed while the mint's turn was held"
+            b.set_nonblocking(false).unwrap();
+            let bytes = prefixed(&encoded_frame(&mint_frame(vec![set("a")])));
+            let peer = {
+                let turns = turns.clone();
+                std::thread::spawn(move || {
+                    let mut c = a;
+                    c.write_all(&bytes).unwrap();
+                    minted_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the mint returned");
+                    std::thread::sleep(Duration::from_millis(50));
+                    let cut = turns.replace(coder_stopped());
+                    let mut filler = vec![0u8; filled];
+                    c.read_exact(&mut filler).unwrap();
+                    let mut back = Vec::new();
+                    c.read_to_end(&mut back).unwrap();
+                    (cut, back)
+                })
+            };
+            let out = serve_one(
+                b,
+                nix::unistd::getuid().as_raw(),
+                &bounds(),
+                FRAME_IO_TIMEOUT,
+                &AtomicBool::new(false),
+                FrameRefs {
+                    mint: Some(&m),
+                    reach: &no_reach(),
+                    turns: &turns,
+                },
+                |_, _| panic!("a credential frame reached the provider path"),
             );
-            assert_eq!(forge.revoked().len(), cut_held);
+            let (cut, back) = peer.join().unwrap();
+            let n = u32::from_be_bytes(back[..4].try_into().unwrap()) as usize;
+            assert_eq!(back.len(), 4 + n);
+            let reply = maknae_proto::decode_egress_socket_reply(&back[4..]).unwrap();
+            assert_eq!(cut, 1, "the stop found the mint's turn held");
+            assert!(
+                matches!(reply, EgressSocketReply::Mint(MintReply::Minted(_))),
+                "the reply had passed its first check: {reply:?}"
+            );
+            assert_eq!(out, Err(ServeError::Stopped));
+            assert_eq!(
+                forge.revoked(),
+                ["ghs_1"],
+                "a revoke was sent for the token"
+            );
+            assert_eq!(turns.running_covered(), 0);
         }
 
         #[test]
@@ -3044,7 +3110,10 @@ mod tests {
             let (out, reply) = minting.join().unwrap();
             assert_eq!(
                 (out, reply),
-                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+                (
+                    Err(ServeError::Stopped),
+                    Some(EgressSocketReply::StoppedInFlight)
+                )
             );
             assert_eq!(forge.revoked(), ["ghs_1"]);
         }
@@ -3139,7 +3208,10 @@ mod tests {
             let (out, reply) = minting.join().unwrap();
             assert_eq!(
                 (out, reply),
-                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+                (
+                    Err(ServeError::Stopped),
+                    Some(EgressSocketReply::StoppedInFlight)
+                )
             );
             assert_eq!(forge.revoked(), ["ghs_1"]);
         }

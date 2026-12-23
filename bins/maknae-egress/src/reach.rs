@@ -347,7 +347,10 @@ mod tests {
             "the reach revoked its own token"
         );
         assert_eq!(out, Err(crate::serve::ServeError::Stopped));
-        assert_eq!(reply, Some(maknae_proto::EgressSocketReply::Stopped));
+        assert_eq!(
+            reply,
+            Some(maknae_proto::EgressSocketReply::StoppedInFlight)
+        );
         assert_eq!(turns.running_covered(), 0);
         let lines = recorded();
         assert!(
