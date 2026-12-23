@@ -4,6 +4,7 @@
 use crate::opener::SealedOpener;
 use crate::reach::{EgressReach, Parts};
 use crate::serve::{Frames, MintFrames};
+use crate::turns::Turns;
 use maknae_config::{
     AgentId, ConfigError, EgressBounds, GithubAppConfig, MintingConfig, MintingFile, MINTING_FILE,
     MINT_ROLE_ID_FILE,
@@ -97,13 +98,13 @@ fn sign_failure(e: &VaultError) -> VaultSignError {
 }
 
 /// What `minting_state` reads, so a test can count the reads.
-pub(crate) trait MintingReads {
+pub trait MintingReads {
     fn minting(&self, path: &Path) -> Result<Option<MintingFile>, ConfigError>;
     fn role_id(&self, path: &Path) -> Result<String, ConfigError>;
     fn secret_id(&self, credentials_dir: Option<&Path>) -> Result<MaknaeSecret, VaultError>;
 }
 
-pub(crate) struct FileReads;
+pub struct FileReads;
 
 impl MintingReads for FileReads {
     fn minting(&self, path: &Path) -> Result<Option<MintingFile>, ConfigError> {
@@ -130,12 +131,12 @@ pub(crate) enum MintingState {
 
 /// `minting.yaml` as loaded (its `apis:` serve reach with or without a minter) and minting's state.
 #[derive(Debug)]
-pub(crate) struct Minting {
+pub struct Minting {
     pub(crate) file: Option<MintingFile>,
     pub(crate) state: MintingState,
 }
 
-pub(crate) fn minting_state(
+pub fn minting_state(
     egress_dir: &Path,
     credentials_dir: Option<&Path>,
     api: &Arc<VaultApi>,
@@ -184,7 +185,7 @@ fn minter_state(
 
 /// The plane client's login (#874): the egress AppRole's role id, and the plane facts enroll
 /// writes into the bounds file. Nothing here reads `minting.yaml`.
-pub(crate) fn plane_login(
+pub fn plane_login(
     egress_dir: &Path,
     vault_addr: &str,
     plane: &maknae_config::EgressPlane,
@@ -241,15 +242,16 @@ pub(crate) struct EgressMinting {
     journal: Journal,
 }
 
-pub(crate) struct Wiring {
-    pub(crate) own_key: Arc<SealPrivateKey>,
-    pub(crate) opener: Arc<SealedOpener>,
-    pub(crate) bounds: Arc<EgressBounds>,
-    pub(crate) egress_dir: PathBuf,
-    pub(crate) rt: tokio::runtime::Handle,
+pub struct Wiring {
+    pub own_key: Arc<SealPrivateKey>,
+    pub opener: Arc<SealedOpener>,
+    pub bounds: Arc<EgressBounds>,
+    pub egress_dir: PathBuf,
+    pub rt: tokio::runtime::Handle,
+    pub turns: Turns,
 }
 
-pub(crate) fn frames(minting: Minting, w: Wiring) -> Frames {
+pub fn frames(minting: Minting, w: Wiring) -> Frames {
     frames_journaled(minting, w, stderr_journal)
 }
 
@@ -270,6 +272,7 @@ fn frames_journaled(minting: Minting, w: Wiring, journal: Journal) -> Frames {
     Frames {
         mint,
         reach: Arc::new(reach),
+        turns: w.turns,
     }
 }
 
@@ -423,22 +426,7 @@ mod tests {
         }
     }
 
-    const MINTING_YAML: &str = concat!(
-        "vault:\n",
-        "  approle_mount: approle-mint\n",
-        "apis:\n",
-        "  github.example:\n",
-        "    provider: github\n",
-        "    api: https://api.github.example\n",
-        "github_apps:\n",
-        "  deploy:\n",
-        "    app_id: 5834363\n",
-        "    installation_id: 77\n",
-        "    host: github.example\n",
-        "    api: https://api.github.example\n",
-        "    transit_mount: transit\n",
-        "    transit_key: deploy-app\n",
-    );
+    use crate::test_frames::MINTING_YAML;
 
     const APIS_ONLY_YAML: &str = concat!(
         "apis:\n",
@@ -521,7 +509,7 @@ mod tests {
     }
 
     fn runtime() -> tokio::runtime::Runtime {
-        crate::runtime().unwrap()
+        crate::test_frames::runtime()
     }
 
     fn wired(minting: Minting, rt: &tokio::runtime::Runtime) -> (Frames, tempfile::TempDir) {
@@ -537,6 +525,7 @@ mod tests {
             bounds: Arc::new(crate::test_frames::bounds()),
             egress_dir: egress.path().to_owned(),
             rt: rt.handle().clone(),
+            turns: Turns::default(),
         };
         (frames_journaled(minting, w, record), egress)
     }
@@ -565,7 +554,7 @@ mod tests {
 
     fn mint_frame(sets: Vec<PermissionSet>) -> EgressFrame {
         EgressFrame::Mint(MintRequest {
-            task: "task-1".into(),
+            task: crate::test_frames::coders_task(),
             agent: "coder".into(),
             scope: crate::test_frames::coders_task_scope(),
             class: "git-write".into(),

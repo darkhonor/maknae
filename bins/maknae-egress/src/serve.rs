@@ -16,15 +16,17 @@
 //! are each bounded as a whole, not per call.
 
 use crate::capacity::{Slot, Slots};
+use crate::turns::{Turn, Turns};
 use maknae_config::{AgentId, EgressBounds, GithubAppConfig, MintingConfig};
-use maknae_deputy::call::FulfilError;
+use maknae_deputy::call::{fulfil, CallBounds, FulfilError};
 use maknae_deputy::handle::{decide, Refusal};
 use maknae_deputy::mint::admit::{admit_mint, AdmittedMint};
 use maknae_deputy::mint::minter::LiveTokens;
-use maknae_deputy::unseal::OpenFailure;
+use maknae_deputy::unseal::{KeyOpener, OpenFailure};
+use maknae_proto::desired::WorkScope;
 use maknae_proto::{
     EgressFrame, EgressFrameReply, EgressSocketReply, MintRefusal, MintReply, MintRequest,
-    ReachReply, ReachRequest, RevokeReply, RevokeRequest,
+    ReachRefusal, ReachReply, ReachRequest, ReachSide, RevokeReply, RevokeRequest, TaskId,
 };
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::io::{Read, Write};
@@ -63,6 +65,8 @@ pub enum ServeError {
     OversizeFrame(usize),
     Io(String),
     Refused(Refusal),
+    /// The frame's scope is held stopped, or a stop cut it.
+    Stopped,
 }
 
 /// Egress's minting, driven on the connection's own thread. Absent, every
@@ -194,12 +198,70 @@ fn write_all_by(stream: &mut UnixStream, buf: &[u8], by: Instant) -> Result<(), 
 pub struct Frames {
     pub mint: Option<Arc<dyn MintFrames>>,
     pub reach: Arc<dyn ReachFrames>,
+    pub turns: Turns,
 }
 
 #[derive(Clone, Copy)]
 pub struct FrameRefs<'a> {
     pub mint: Option<&'a dyn MintFrames>,
     pub reach: &'a dyn ReachFrames,
+    pub turns: &'a Turns,
+}
+
+/// The provider call for `admitted`, on the connection's thread; a stop that cuts `turn` drops
+/// it, closing the provider's connection.
+pub fn fulfil_until_cut<O: KeyOpener>(
+    rt: &tokio::runtime::Handle,
+    admitted: &maknae_deputy::handle::Admitted<'_>,
+    turn: &Turn,
+    opener: &O,
+    bounds: CallBounds,
+    journal: &mut dyn FnMut(&str),
+) -> Result<EgressFrameReply, ServeError> {
+    let cut = turn.cancelled();
+    rt.block_on(async move {
+        tokio::select! {
+            biased;
+            () = cut => Err(ServeError::Stopped),
+            done = fulfil(admitted, opener, bounds, journal) => done.map_err(serve_error),
+        }
+    })
+}
+
+fn scope(frame: &EgressFrame) -> &WorkScope {
+    match frame {
+        EgressFrame::Prompt(req) => &req.scope,
+        EgressFrame::Mint(req) => &req.scope,
+        EgressFrame::Reach(req) => req.scope(),
+    }
+}
+
+/// The refusal for a frame whose own names disagree with its scope.
+fn disagreeing(frame: &EgressFrame) -> Option<EgressSocketReply> {
+    match frame {
+        EgressFrame::Prompt(_) => None,
+        EgressFrame::Mint(req) => {
+            let agrees = req.scope.agent.as_deref() == Some(req.agent.as_str())
+                && req
+                    .scope
+                    .task
+                    .is_some_and(|t| req.task.parse::<TaskId>().is_ok_and(|id| id == t.task));
+            (!agrees).then_some(EgressSocketReply::Mint(MintReply::Refused(
+                MintRefusal::Request,
+            )))
+        }
+        EgressFrame::Reach(req) => {
+            let agrees = match req.side() {
+                ReachSide::Tasker { .. } => true,
+                ReachSide::Agent { agent, .. } => {
+                    req.scope().agent.as_deref() == Some(agent.as_str())
+                }
+            };
+            (!agrees).then_some(EgressSocketReply::Reach(ReachReply::Refused(
+                ReachRefusal::Request,
+            )))
+        }
+    }
 }
 
 /// Serve exactly one connection: authenticate, read one frame, answer, close.
@@ -221,20 +283,42 @@ pub fn serve_one<F>(
     fulfil: F,
 ) -> Result<(), ServeError>
 where
-    F: FnOnce(&maknae_deputy::handle::Admitted<'_>) -> Result<EgressFrameReply, ServeError>,
+    F: FnOnce(&maknae_deputy::handle::Admitted<'_>, &Turn) -> Result<EgressFrameReply, ServeError>,
 {
     authenticate(&stream, expected_uid, io_timeout)?;
 
     let body = read_body_zeroizing(&mut stream, Instant::now() + io_timeout)?;
 
-    let req = match maknae_proto::decode_egress_frame(&body).map_err(io)? {
+    let frame = maknae_proto::decode_egress_frame(&body).map_err(io)?;
+    if let Some(malformed) = disagreeing(&frame) {
+        return write_reply(&mut stream, &malformed, io_timeout, committed);
+    }
+    let Ok(turn) = frames.turns.begin(scope(&frame).clone()) else {
+        return refuse(
+            &mut stream,
+            &EgressSocketReply::Stopped,
+            ServeError::Stopped,
+            io_timeout,
+            committed,
+        );
+    };
+    let req = match frame {
         EgressFrame::Prompt(req) => req,
         EgressFrame::Mint(req) => {
-            return serve_mint(&mut stream, &req, frames.mint, io_timeout, committed)
+            return serve_mint(&mut stream, &req, frames.mint, &turn, io_timeout, committed)
         }
         EgressFrame::Reach(req) => {
             committed.store(true, Ordering::Release);
             let reply = frames.reach.reach(&req);
+            if turn.stopped().is_some() {
+                return refuse(
+                    &mut stream,
+                    &EgressSocketReply::Stopped,
+                    ServeError::Stopped,
+                    io_timeout,
+                    committed,
+                );
+            }
             return write_reply(
                 &mut stream,
                 &EgressSocketReply::Reach(reply),
@@ -250,7 +334,7 @@ where
         }
     };
     committed.store(true, Ordering::Release);
-    match fulfil(&admitted) {
+    match fulfil(&admitted, &turn) {
         Ok(reply) => write_reply(
             &mut stream,
             &EgressSocketReply::Prompt(reply),
@@ -260,6 +344,13 @@ where
         Err(e @ ServeError::OpenFailed(_)) => {
             refuse_before_send(&mut stream, e, io_timeout, committed)
         }
+        Err(e @ ServeError::Stopped) => refuse(
+            &mut stream,
+            &EgressSocketReply::Stopped,
+            e,
+            io_timeout,
+            committed,
+        ),
         Err(ServeError::Unusable { defect, usage }) => write_reply(
             &mut stream,
             &EgressSocketReply::Prompt(EgressFrameReply::Unusable { defect, usage }),
@@ -270,11 +361,13 @@ where
     }
 }
 
-/// The minted tokens are held until the reply is delivered; undelivered, they are revoked.
+/// The minted tokens are held until the reply is delivered; undelivered, or delivered to a turn a
+/// stop has cut, they are revoked before the turn ends.
 fn serve_mint(
     stream: &mut UnixStream,
     req: &MintRequest,
     minting: Option<&dyn MintFrames>,
+    turn: &Turn,
     io_timeout: Duration,
     committed: &AtomicBool,
 ) -> Result<(), ServeError> {
@@ -302,16 +395,19 @@ fn serve_mint(
     };
     committed.store(true, Ordering::Release);
     let (reply, live) = m.mint(&admitted);
-    let written = write_reply(
-        stream,
-        &EgressSocketReply::Mint(reply),
-        io_timeout,
-        committed,
-    );
-    if written.is_err() {
+    let answer = match turn.stopped() {
+        Some(_) => EgressSocketReply::Stopped,
+        None => EgressSocketReply::Mint(reply),
+    };
+    let written = write_reply(stream, &answer, io_timeout, committed);
+    let cut = turn.close().is_some();
+    if written.is_err() || cut {
         m.revoke_all(live);
     }
-    written
+    match (cut, written) {
+        (true, Ok(())) => Err(ServeError::Stopped),
+        (_, written) => written,
+    }
 }
 
 pub(crate) fn unavailable(verb: &str, task: &str, agent: &str, why: &str) {
@@ -381,7 +477,7 @@ pub fn accept_loop<H>(
     frames: Frames,
     handler: Arc<H>,
 ) where
-    H: Fn(&maknae_deputy::handle::Admitted<'_>) -> Result<EgressFrameReply, ServeError>
+    H: Fn(&maknae_deputy::handle::Admitted<'_>, &Turn) -> Result<EgressFrameReply, ServeError>
         + Send
         + Sync
         + 'static,
@@ -400,11 +496,12 @@ pub fn accept_loop<H>(
             continue;
         };
         let fallback = stream.try_clone();
-        let (bounds, handler, minting, reach) = (
+        let (bounds, handler, minting, reach, turns) = (
             Arc::clone(&bounds),
             Arc::clone(&handler),
             frames.mint.clone(),
             Arc::clone(&frames.reach),
+            frames.turns.clone(),
         );
         let spawned = spawn_contained(
             "maknae-egress-conn",
@@ -422,8 +519,9 @@ pub fn accept_loop<H>(
                     FrameRefs {
                         mint: minting.as_deref(),
                         reach: &*reach,
+                        turns: &turns,
                     },
-                    |a| handler(a),
+                    |a, t| handler(a, t),
                 ) {
                     eprintln!("maknae-egress: connection refused: {e:?}");
                 }
@@ -520,13 +618,24 @@ fn refuse_before_send(
     io_timeout: Duration,
     committed: &AtomicBool,
 ) -> Result<(), ServeError> {
-    if let Err(w) = write_reply(
+    refuse(
         stream,
         &EgressSocketReply::RefusedBeforeSend,
+        why,
         io_timeout,
         committed,
-    ) {
-        eprintln!("maknae-egress: the refused-before-send reply was not delivered: {w:?}");
+    )
+}
+
+fn refuse(
+    stream: &mut UnixStream,
+    reply: &EgressSocketReply,
+    why: ServeError,
+    io_timeout: Duration,
+    committed: &AtomicBool,
+) -> Result<(), ServeError> {
+    if let Err(w) = write_reply(stream, reply, io_timeout, committed) {
+        eprintln!("maknae-egress: a refusal was not delivered: {w:?}");
     }
     Err(why)
 }
@@ -580,8 +689,7 @@ mod tests {
         bounds, canned, encoded_frame, no_reach, prefixed, request, served_frame_reaching,
         tasker_reach, CannedReach, ALICE,
     };
-    use maknae_deputy::call::{fulfil, CallBounds};
-    use maknae_deputy::unseal::{KeyOpener, OpenRequest};
+    use maknae_deputy::unseal::OpenRequest;
     use maknae_proto::{ContentBlock, EgressFrameRequest, ReplyDefect, SecretText};
     use std::path::PathBuf;
 
@@ -593,7 +701,10 @@ mod tests {
         fulfil: F,
     ) -> Result<(), ServeError>
     where
-        F: FnOnce(&maknae_deputy::handle::Admitted<'_>) -> Result<EgressFrameReply, ServeError>,
+        F: FnOnce(
+            &maknae_deputy::handle::Admitted<'_>,
+            &Turn,
+        ) -> Result<EgressFrameReply, ServeError>,
     {
         serve_one(
             stream,
@@ -604,6 +715,7 @@ mod tests {
             FrameRefs {
                 mint: None,
                 reach: &no_reach(),
+                turns: &Turns::default(),
             },
             fulfil,
         )
@@ -633,10 +745,7 @@ mod tests {
     }
 
     fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
+        crate::test_frames::runtime()
     }
 
     struct Opens(Result<&'static str, OpenFailure>);
@@ -657,7 +766,10 @@ mod tests {
         fulfil: F,
     ) -> (Result<(), ServeError>, Option<EgressSocketReply>)
     where
-        F: FnOnce(&maknae_deputy::handle::Admitted<'_>) -> Result<EgressFrameReply, ServeError>,
+        F: FnOnce(
+            &maknae_deputy::handle::Admitted<'_>,
+            &Turn,
+        ) -> Result<EgressFrameReply, ServeError>,
     {
         let (a, b) = UnixStream::pair().unwrap();
         let me = nix::unistd::getuid().as_raw();
@@ -868,7 +980,7 @@ mod tests {
 
     fn looping<H>(cap: usize, handler: H) -> (tempfile::TempDir, PathBuf, Arc<Slots>)
     where
-        H: Fn(&maknae_deputy::handle::Admitted<'_>) -> Result<EgressFrameReply, ServeError>
+        H: Fn(&maknae_deputy::handle::Admitted<'_>, &Turn) -> Result<EgressFrameReply, ServeError>
             + Send
             + Sync
             + 'static,
@@ -882,7 +994,7 @@ mod tests {
         reach: Arc<dyn ReachFrames>,
     ) -> (tempfile::TempDir, PathBuf, Arc<Slots>)
     where
-        H: Fn(&maknae_deputy::handle::Admitted<'_>) -> Result<EgressFrameReply, ServeError>
+        H: Fn(&maknae_deputy::handle::Admitted<'_>, &Turn) -> Result<EgressFrameReply, ServeError>
             + Send
             + Sync
             + 'static,
@@ -900,7 +1012,11 @@ mod tests {
                 me,
                 Arc::new(bounds()),
                 Duration::from_secs(5),
-                Frames { mint: None, reach },
+                Frames {
+                    mint: None,
+                    reach,
+                    turns: Turns::default(),
+                },
                 Arc::new(handler),
             )
         });
@@ -938,7 +1054,7 @@ mod tests {
         let inside = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         let both_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (i, seen) = (Arc::clone(&inside), Arc::clone(&both_seen));
-        let (_d, path, _slots) = looping(4, move |a| {
+        let (_d, path, _slots) = looping(4, move |a, t| {
             let (m, cv) = &*i;
             let mut n = m.lock().unwrap();
             *n += 1;
@@ -949,7 +1065,7 @@ mod tests {
             if *n >= 2 {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            canned(a)
+            canned(a, t)
         });
         let p = path.clone();
         let other = std::thread::spawn(move || ask(&p));
@@ -974,12 +1090,12 @@ mod tests {
     fn a_connection_past_capacity_is_answered_at_capacity_at_once() {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
-        let (_d, path, slots) = looping(1, move |a| {
+        let (_d, path, slots) = looping(1, move |a, t| {
             let _ = release_rx
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(10));
-            canned(a)
+            canned(a, t)
         });
         let p = path.clone();
         let held = std::thread::spawn(move || ask(&p));
@@ -1009,7 +1125,7 @@ mod tests {
         let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let a_done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let (o, done) = (Arc::clone(&order), Arc::clone(&a_done));
-        let (_d, path, slots) = looping(4, move |a| {
+        let (_d, path, slots) = looping(4, move |a, t| {
             let n = o.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 struct Signal(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
@@ -1035,7 +1151,7 @@ mod tests {
                     .unwrap();
                 assert!(*finished, "the first connection never panicked");
             }
-            canned(a)
+            canned(a, t)
         });
         let request = prefixed(&frame(ALICE));
         let mut first = UnixStream::connect(&path).unwrap();
@@ -1136,11 +1252,11 @@ mod tests {
             }
         }
         let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let (_d, path, slots) = looping(1, move |a| {
+        let (_d, path, slots) = looping(1, move |a, t| {
             if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 std::panic::panic_any(Bomb);
             }
-            canned(a)
+            canned(a, t)
         });
         let request = prefixed(&frame(ALICE));
         let mut c = UnixStream::connect(&path).unwrap();
@@ -1245,7 +1361,7 @@ mod tests {
         r.write_all(&prefixed(&frame(ALICE))).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let big = |_a: &maknae_deputy::handle::Admitted<'_>| {
+            let big = |_a: &maknae_deputy::handle::Admitted<'_>, _t: &Turn| {
                 Ok(EgressFrameReply::Reply(maknae_proto::PromptReply {
                     menu_bytes: 0,
                     reasoning: None,
@@ -1294,12 +1410,12 @@ mod tests {
     fn past_every_slot_a_connection_is_closed_unanswered() {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
-        let (_d, path, slots) = looping(1, move |a| {
+        let (_d, path, slots) = looping(1, move |a, t| {
             let _ = release_rx
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(10));
-            canned(a)
+            canned(a, t)
         });
         let p = path.clone();
         let held = std::thread::spawn(move || ask(&p));
@@ -1335,12 +1451,12 @@ mod tests {
     fn a_stalled_peer_past_capacity_does_not_stop_accepting() {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
-        let (_d, path, slots) = looping(2, move |a| {
+        let (_d, path, slots) = looping(2, move |a, t| {
             let _ = release_rx
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(10));
-            canned(a)
+            canned(a, t)
         });
         let held: Vec<_> = (0..2)
             .map(|_| {
@@ -1464,14 +1580,15 @@ mod tests {
     #[test]
     fn an_opener_failure_is_answered_refused_before_send() {
         let rt = runtime();
-        let (out, reply) = served_with(prefixed(&frame(ALICE)), |admitted| {
-            rt.block_on(fulfil(
+        let (out, reply) = served_with(prefixed(&frame(ALICE)), |admitted, turn| {
+            fulfil_until_cut(
+                rt.handle(),
                 admitted,
+                turn,
                 &Opens(Err(OpenFailure::Seal)),
                 CallBounds::default(),
                 &mut |_| {},
-            ))
-            .map_err(serve_error)
+            )
         });
         assert_eq!(out, Err(ServeError::OpenFailed(OpenFailure::Seal)));
         assert_eq!(reply, Some(EgressSocketReply::RefusedBeforeSend));
@@ -1483,14 +1600,15 @@ mod tests {
         let rt = runtime();
         let mut r = request(ALICE);
         r.endpoint = DEAD_PROVIDER.into();
-        let (out, reply) = served_with(prefixed(&encoded(&r)), |admitted| {
-            rt.block_on(fulfil(
+        let (out, reply) = served_with(prefixed(&encoded(&r)), |admitted, turn| {
+            fulfil_until_cut(
+                rt.handle(),
                 admitted,
+                turn,
                 &Opens(Ok("sk-test-not-real")),
                 CallBounds::default(),
                 &mut |_| {},
-            ))
-            .map_err(serve_error)
+            )
         });
         assert!(matches!(out, Err(ServeError::Fulfil(_))), "{out:?}");
         assert_eq!(reply, None);
@@ -1551,14 +1669,15 @@ mod tests {
         ] {
             let mut r = request(ALICE);
             r.endpoint = one_shot_provider(status, body);
-            let (out, reply) = served_with(prefixed(&encoded(&r)), |admitted| {
-                rt.block_on(fulfil(
+            let (out, reply) = served_with(prefixed(&encoded(&r)), |admitted, turn| {
+                fulfil_until_cut(
+                    rt.handle(),
                     admitted,
+                    turn,
                     &Opens(Ok("sk-test-not-real")),
                     CallBounds::default(),
                     &mut |_| {},
-                ))
-                .map_err(serve_error)
+                )
             });
             assert!(matches!(out, Ok(())), "{status}: {out:?}");
             assert_eq!(
@@ -1603,14 +1722,15 @@ mod tests {
         second.sealed_key =
             maknae_proto::SealedKey::new(vec![9u8; maknae_proto::SEALED_KEY_MIN_BYTES]).unwrap();
         for r in [&first, &second] {
-            let (out, reply) = served_with(prefixed(&encoded(r)), |admitted| {
-                rt.block_on(fulfil(
+            let (out, reply) = served_with(prefixed(&encoded(r)), |admitted, turn| {
+                fulfil_until_cut(
+                    rt.handle(),
                     admitted,
+                    turn,
                     &opener,
                     CallBounds::default(),
                     &mut |_| {},
-                ))
-                .map_err(serve_error)
+                )
             });
             assert!(matches!(out, Err(ServeError::Fulfil(_))), "{out:?}");
             assert_eq!(reply, None);
@@ -1640,10 +1760,313 @@ mod tests {
         );
     }
 
+    fn served_with_in<F>(
+        bytes: Vec<u8>,
+        turns: &Turns,
+        fulfil: F,
+    ) -> (Result<(), ServeError>, Option<EgressSocketReply>)
+    where
+        F: FnOnce(
+            &maknae_deputy::handle::Admitted<'_>,
+            &Turn,
+        ) -> Result<EgressFrameReply, ServeError>,
+    {
+        let (a, b) = UnixStream::pair().unwrap();
+        let me = nix::unistd::getuid().as_raw();
+        let h = std::thread::spawn(move || {
+            let mut c = a;
+            c.write_all(&bytes).unwrap();
+            let mut back = Vec::new();
+            c.read_to_end(&mut back).unwrap();
+            back
+        });
+        let out = serve_one(
+            b,
+            me,
+            &bounds(),
+            FRAME_IO_TIMEOUT,
+            &AtomicBool::new(false),
+            FrameRefs {
+                mint: None,
+                reach: &no_reach(),
+                turns,
+            },
+            fulfil,
+        );
+        let back = h.join().unwrap();
+        let reply = (!back.is_empty()).then(|| {
+            let n = u32::from_be_bytes(back[..4].try_into().unwrap()) as usize;
+            assert_eq!(back.len(), 4 + n, "one reply frame and nothing after it");
+            maknae_proto::decode_egress_socket_reply(&back[4..]).unwrap()
+        });
+        (out, reply)
+    }
+
+    /// The real provider call, cut by its turn, as `main` wires it.
+    fn provider_call(
+        rt: &tokio::runtime::Runtime,
+    ) -> impl FnOnce(
+        &maknae_deputy::handle::Admitted<'_>,
+        &Turn,
+    ) -> Result<EgressFrameReply, ServeError>
+           + '_ {
+        move |admitted, turn| {
+            fulfil_until_cut(
+                rt.handle(),
+                admitted,
+                turn,
+                &Opens(Ok("sk-test-not-real")),
+                CallBounds::default(),
+                &mut |_| {},
+            )
+        }
+    }
+
+    const ANSWER: &str =
+        r#"{"choices":[{"finish_reason":"stop","message":{"content":"SENTINEL-875"}}]}"#;
+
+    /// A provider that reads one request, says so, then answers when told to unless the egress
+    /// closes the connection first. Joined, it says whether it saw that close.
+    struct HeldProvider {
+        endpoint: String,
+        received: std::sync::mpsc::Receiver<()>,
+        answer: std::sync::mpsc::Sender<()>,
+        closed: std::thread::JoinHandle<bool>,
+    }
+
+    fn held_provider() -> HeldProvider {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", l.local_addr().unwrap());
+        let (received_tx, received) = std::sync::mpsc::channel();
+        let (answer, answer_rx) = std::sync::mpsc::channel::<()>();
+        let closed = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "the request ended early");
+                seen.extend_from_slice(&buf[..n]);
+                let Some(brk) = seen.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&seen[..brk]).to_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if seen.len() - (brk + 4) >= want {
+                    break;
+                }
+            }
+            let _ = received_tx.send(());
+            s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < until {
+                match s.read(&mut buf) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => return true,
+                }
+                if answer_rx.try_recv().is_ok() {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ANSWER}",
+                        ANSWER.len()
+                    );
+                    s.write_all(resp.as_bytes()).unwrap();
+                    return false;
+                }
+            }
+            panic!("the provider was neither closed nor told to answer");
+        });
+        HeldProvider {
+            endpoint,
+            received,
+            answer,
+            closed,
+        }
+    }
+
+    fn prompt_to(endpoint: &str, scope: maknae_proto::desired::WorkScope) -> Vec<u8> {
+        let mut r = request(ALICE);
+        r.endpoint = endpoint.into();
+        r.scope = scope;
+        prefixed(&encoded(&r))
+    }
+
+    fn person(uid: u32) -> maknae_proto::desired::WorkScope {
+        maknae_proto::desired::WorkScope {
+            uid,
+            ..crate::test_frames::persons_scope()
+        }
+    }
+
+    use maknae_proto::desired::Resource;
+
+    #[test]
+    fn a_covered_turn_is_aborted_and_its_upstream_connection_closes() {
+        fips();
+        let rt = crate::test_frames::runtime();
+        let provider = held_provider();
+        let turns = Turns::default();
+        let stopper = {
+            let turns = turns.clone();
+            std::thread::spawn(move || {
+                provider
+                    .received
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the request reached the provider");
+                let cut = turns.replace(vec![Resource::User(1000)]);
+                (cut, provider.closed.join().unwrap(), provider.answer)
+            })
+        };
+        let (out, reply) = served_with_in(
+            prompt_to(&provider.endpoint, person(1000)),
+            &turns,
+            provider_call(&rt),
+        );
+        let (cut, closed, _answer) = stopper.join().unwrap();
+        assert_eq!(cut, 1, "the stop found the turn running");
+        assert!(
+            closed,
+            "the provider saw the egress close before it answered"
+        );
+        assert_eq!(out, Err(ServeError::Stopped));
+        assert_eq!(reply, Some(EgressSocketReply::Stopped));
+        assert_eq!(turns.running_covered(), 0, "the aborted turn ended");
+    }
+
+    #[test]
+    fn an_aborted_turn_of_one_person_leaves_anothers_running() {
+        fips();
+        let rt = crate::test_frames::runtime();
+        let turns = Turns::default();
+        let (alice, bob) = (held_provider(), held_provider());
+        let serve = |endpoint: String, uid: u32| {
+            let (turns, rt) = (turns.clone(), &rt);
+            let bytes = prompt_to(&endpoint, person(uid));
+            move || served_with_in(bytes, &turns, provider_call(rt))
+        };
+        std::thread::scope(|scope| {
+            let alices = scope.spawn(serve(alice.endpoint.clone(), 1000));
+            let bobs = scope.spawn(serve(bob.endpoint.clone(), 1001));
+            for p in [&alice, &bob] {
+                p.received
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("both requests reached their providers");
+            }
+            assert_eq!(turns.replace(vec![Resource::User(1000)]), 1);
+            assert_eq!(
+                alices.join().unwrap(),
+                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+            );
+            bob.answer.send(()).unwrap();
+            let (out, reply) = bobs.join().unwrap();
+            assert_eq!(out, Ok(()));
+            let Some(EgressSocketReply::Prompt(EgressFrameReply::Reply(r))) = reply else {
+                panic!("bob's turn was not answered: {reply:?}");
+            };
+            assert_eq!(r.blocks.len(), 1);
+        });
+        assert!(
+            alice.closed.join().unwrap(),
+            "alice's provider saw the close"
+        );
+        assert!(!bob.closed.join().unwrap(), "bob's provider answered");
+    }
+
+    #[test]
+    fn a_new_turn_for_a_stopped_resource_is_refused_before_any_provider_io() {
+        fips();
+        let rt = crate::test_frames::runtime();
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            upstream.local_addr().unwrap()
+        );
+        for (entry, scope) in [
+            (Resource::User(1000), person(1000)),
+            (
+                Resource::Agent("coder".into()),
+                crate::test_frames::coders_scope(),
+            ),
+            (
+                Resource::Task(crate::test_frames::coders_task_scope().task.unwrap()),
+                crate::test_frames::coders_task_scope(),
+            ),
+            (Resource::Site, person(1001)),
+        ] {
+            let turns = Turns::default();
+            turns.replace(vec![entry.clone()]);
+            let (out, reply) =
+                served_with_in(prompt_to(&endpoint, scope), &turns, provider_call(&rt));
+            assert_eq!(out, Err(ServeError::Stopped), "{entry:?}");
+            assert_eq!(reply, Some(EgressSocketReply::Stopped), "{entry:?}");
+        }
+        assert_eq!(
+            upstream.accept().err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::WouldBlock),
+            "nothing was sent to the provider"
+        );
+    }
+
+    #[test]
+    fn a_release_lets_the_resource_prompt_again() {
+        let turns = Turns::default();
+        turns.replace(vec![Resource::User(1000)]);
+        let bytes = || prompt_to("https://api.example.test/v1", person(1000));
+        assert_eq!(
+            served_with_in(bytes(), &turns, canned).1,
+            Some(EgressSocketReply::Stopped)
+        );
+        turns.replace(vec![]);
+        let (out, reply) = served_with_in(bytes(), &turns, canned);
+        assert_eq!(out, Ok(()));
+        assert_eq!(reply, Some(crate::test_frames::canned_reply()));
+    }
+
+    #[test]
+    fn a_reach_for_a_stopped_resource_is_refused_before_any_forge_io() {
+        let reach = CannedReach::answering(|| ReachReply::NoForgeCredential);
+        for (entry, frame) in [
+            (
+                Resource::User(1000),
+                crate::test_frames::tasker_reach("github.com"),
+            ),
+            (
+                Resource::Agent("coder".into()),
+                crate::test_frames::agent_reach("github.com", "deploy"),
+            ),
+            (
+                Resource::Site,
+                crate::test_frames::tasker_reach("github.com"),
+            ),
+        ] {
+            let turns = Turns::default();
+            turns.replace(vec![entry.clone()]);
+            let (out, reply) = crate::test_frames::served_frame_in(
+                &EgressFrame::Reach(frame),
+                None,
+                &reach,
+                &turns,
+            );
+            assert_eq!(out, Err(ServeError::Stopped), "{entry:?}");
+            assert_eq!(reply, Some(EgressSocketReply::Stopped), "{entry:?}");
+        }
+        assert_eq!(reach.calls(), 0);
+    }
+
     #[test]
     fn a_mint_frame_without_minting_is_refused_as_a_request_and_never_fulfilled() {
         let mint = EgressFrame::Mint(maknae_proto::MintRequest {
-            task: "task-1".into(),
+            task: crate::test_frames::coders_task(),
             agent: "coder".into(),
             scope: crate::test_frames::coders_task_scope(),
             class: "github".into(),
@@ -1651,7 +2074,7 @@ mod tests {
             app: "maknae-bot".into(),
             sets: vec![],
         });
-        let (out, reply) = served_with(prefixed(&encoded_frame(&mint)), |_| {
+        let (out, reply) = served_with(prefixed(&encoded_frame(&mint)), |_, _| {
             panic!("a credential frame reached the provider path")
         });
         assert_eq!(out, Ok(()));
@@ -1688,8 +2111,9 @@ mod tests {
                 FrameRefs {
                     mint: None,
                     reach: &reach,
+                    turns: &Turns::default(),
                 },
-                |_| panic!("a reach frame reached the provider path"),
+                |_, _| panic!("a reach frame reached the provider path"),
             ),
             Err(ServeError::WrongPeer)
         );
@@ -1719,12 +2143,12 @@ mod tests {
         let release_rx = std::sync::Mutex::new(release_rx);
         let (_d, path, slots) = looping_reaching(
             1,
-            move |a| {
+            move |a, t| {
                 let _ = release_rx
                     .lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(10));
-                canned(a)
+                canned(a, t)
             },
             Arc::clone(&reach) as Arc<dyn ReachFrames>,
         );
@@ -1781,7 +2205,11 @@ mod tests {
             minting_started: std::sync::Arc<AtomicBool>,
             peer_closed: std::sync::Arc<AtomicBool>,
             hold_until_peer_closed: AtomicBool,
+            released: std::sync::Arc<AtomicBool>,
+            hold_until_released: AtomicBool,
+            after_mint: Mutex<Option<Box<dyn FnMut() + Send>>>,
             revoke_alls: AtomicUsize,
+            revokes_done: AtomicUsize,
             journal: Mutex<Vec<String>>,
         }
 
@@ -1822,7 +2250,11 @@ mod tests {
                     minting_started: std::sync::Arc::new(AtomicBool::new(false)),
                     peer_closed: std::sync::Arc::new(AtomicBool::new(false)),
                     hold_until_peer_closed: AtomicBool::new(false),
+                    released: std::sync::Arc::new(AtomicBool::new(false)),
+                    hold_until_released: AtomicBool::new(false),
+                    after_mint: Mutex::new(None),
                     revoke_alls: AtomicUsize::new(0),
+                    revokes_done: AtomicUsize::new(0),
                     journal: Mutex::new(Vec::new()),
                 };
                 (m, agent_key)
@@ -1841,10 +2273,15 @@ mod tests {
             fn mint(&self, admitted: &AdmittedMint<'_>) -> (MintReply, LiveTokens) {
                 self.mints.fetch_add(1, Ordering::SeqCst);
                 self.minting_started.store(true, Ordering::SeqCst);
-                if self.hold_until_peer_closed.load(Ordering::SeqCst) {
-                    let by = Instant::now() + Duration::from_secs(10);
-                    while !self.peer_closed.load(Ordering::SeqCst) && Instant::now() < by {
-                        std::thread::sleep(Duration::from_millis(1));
+                for (hold, until) in [
+                    (&self.hold_until_peer_closed, &self.peer_closed),
+                    (&self.hold_until_released, &self.released),
+                ] {
+                    if hold.load(Ordering::SeqCst) {
+                        let by = Instant::now() + Duration::from_secs(10);
+                        while !until.load(Ordering::SeqCst) && Instant::now() < by {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
                     }
                 }
                 let mut journal = self.record();
@@ -1858,8 +2295,13 @@ mod tests {
                     journal: &mut journal,
                 };
                 let owner = nix::unistd::getuid().as_raw();
-                self.rt
-                    .block_on(minter::mint_with_recipient_owner(admitted, &mut d, owner))
+                let minted = self
+                    .rt
+                    .block_on(minter::mint_with_recipient_owner(admitted, &mut d, owner));
+                if let Some(after) = self.after_mint.lock().unwrap().as_mut() {
+                    after();
+                }
+                minted
             }
 
             fn revoke(
@@ -1886,6 +2328,7 @@ mod tests {
                 let mut journal = self.record();
                 self.rt
                     .block_on(minter::revoke_all(&self.github, live, &mut journal));
+                self.revokes_done.fetch_add(1, Ordering::SeqCst);
             }
         }
 
@@ -1982,7 +2425,7 @@ mod tests {
 
         fn mint_frame(sets: Vec<PermissionSet>) -> EgressFrame {
             EgressFrame::Mint(MintRequest {
-                task: "task-1".into(),
+                task: crate::test_frames::coders_task(),
                 agent: "coder".into(),
                 scope: crate::test_frames::coders_task_scope(),
                 class: "git-write".into(),
@@ -1994,7 +2437,7 @@ mod tests {
 
         fn revoke_order(set: u8, blob: SealedCredentialBytes) -> EgressOrder {
             EgressOrder::Revoke(RevokeRequest {
-                task: "task-1".into(),
+                task: crate::test_frames::coders_task(),
                 agent: "coder".into(),
                 class: "git-write".into(),
                 kind: KIND.into(),
@@ -2011,6 +2454,15 @@ mod tests {
             frame: &EgressFrame,
             m: &dyn MintFrames,
             close_once_minting: Option<(std::sync::Arc<AtomicBool>, std::sync::Arc<AtomicBool>)>,
+        ) -> (Result<(), ServeError>, Option<EgressSocketReply>) {
+            served_minting_in(frame, m, close_once_minting, &Turns::default())
+        }
+
+        fn served_minting_in(
+            frame: &EgressFrame,
+            m: &dyn MintFrames,
+            close_once_minting: Option<(std::sync::Arc<AtomicBool>, std::sync::Arc<AtomicBool>)>,
+            turns: &Turns,
         ) -> (Result<(), ServeError>, Option<EgressSocketReply>) {
             let (a, b) = UnixStream::pair().unwrap();
             let bytes = prefixed(&encoded_frame(frame));
@@ -2042,8 +2494,9 @@ mod tests {
                 FrameRefs {
                     mint: Some(m),
                     reach: &no_reach(),
+                    turns,
                 },
-                |_| panic!("a credential frame reached the provider path"),
+                |_, _| panic!("a credential frame reached the provider path"),
             );
             let _ = done_tx.send(());
             let back = h.join().unwrap();
@@ -2096,10 +2549,11 @@ mod tests {
             let seen = stub.join().unwrap();
             assert_eq!(bearers(&seen, "DELETE").len(), 0);
             for (i, want) in [(0u8, "ghs_one"), (1, "ghs_two")] {
+                let task = crate::test_frames::coders_task();
                 let ctx = CredentialSealContext {
                     direction: CredentialDirection::ToAgent,
                     agent: "coder",
-                    task: "task-1",
+                    task: &task,
                     class: "git-write",
                     kind: KIND,
                     app: "deploy",
@@ -2142,6 +2596,495 @@ mod tests {
             assert_eq!(m.mints.load(Ordering::SeqCst), 0);
             assert!(m.signer.calls().is_empty());
             assert!(stub.join().unwrap().is_empty());
+        }
+
+        /// A forge that grants every mint a fresh token and answers every revoke, recording each
+        /// request, until the handle is dropped.
+        struct Forge {
+            base: String,
+            seen: std::sync::Arc<Mutex<Vec<String>>>,
+            done: std::sync::Arc<AtomicBool>,
+        }
+
+        impl Drop for Forge {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Forge {
+            fn start() -> Self {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.set_nonblocking(true).unwrap();
+                let base = format!("http://{}", l.local_addr().unwrap());
+                let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+                let done = std::sync::Arc::new(AtomicBool::new(false));
+                let (record, stop) = (seen.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut granted_n = 0;
+                    while !stop.load(Ordering::SeqCst) {
+                        let Ok((mut s, _)) = l.accept() else {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        };
+                        s.set_nonblocking(false).unwrap();
+                        let req = read_http(&mut s);
+                        let resp = match req.starts_with("DELETE") {
+                            true => revoked(),
+                            false => {
+                                granted_n += 1;
+                                let repo = req
+                                    .split_once("\"repositories\":[\"")
+                                    .and_then(|(_, rest)| rest.split_once('"'))
+                                    .map_or("", |(repo, _)| repo);
+                                granted(&format!("ghs_{granted_n}"), repo)
+                            }
+                        };
+                        record.lock().unwrap().push(req);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                });
+                Self { base, seen, done }
+            }
+
+            fn granted(&self) -> usize {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.starts_with("POST"))
+                    .count()
+            }
+
+            fn revoked(&self) -> Vec<String> {
+                bearers(&self.seen.lock().unwrap(), "DELETE")
+            }
+        }
+
+        fn coder_stopped() -> Vec<maknae_proto::desired::Resource> {
+            vec![maknae_proto::desired::Resource::Agent("coder".into())]
+        }
+
+        #[test]
+        fn a_mint_or_reach_whose_names_disagree_with_its_scope_is_refused() {
+            let (base, stub) = github_stub(vec![]);
+            let (m, _agent) = TestMinting::new(&base);
+            let base_req = || match mint_frame(vec![set("a")]) {
+                EgressFrame::Mint(r) => r,
+                _ => unreachable!(),
+            };
+            let scope = crate::test_frames::coders_task_scope;
+            for req in [
+                MintRequest {
+                    agent: "tester".into(),
+                    ..base_req()
+                },
+                MintRequest {
+                    scope: maknae_proto::desired::WorkScope {
+                        agent: None,
+                        ..scope()
+                    },
+                    ..base_req()
+                },
+                MintRequest {
+                    task: maknae_proto::TaskId([8; 16]).to_string(),
+                    ..base_req()
+                },
+                MintRequest {
+                    task: "task-1".into(),
+                    ..base_req()
+                },
+                MintRequest {
+                    scope: maknae_proto::desired::WorkScope {
+                        task: None,
+                        ..scope()
+                    },
+                    ..base_req()
+                },
+            ] {
+                let what = format!("{req:?}");
+                let (out, reply) = served_minting(&EgressFrame::Mint(req), &m, None);
+                assert_eq!(out, Ok(()), "{what}");
+                assert_eq!(
+                    reply,
+                    Some(EgressSocketReply::Mint(MintReply::Refused(
+                        MintRefusal::Request
+                    ))),
+                    "{what}"
+                );
+            }
+            assert_eq!(m.mints.load(Ordering::SeqCst), 0);
+            assert!(m.signer.calls().is_empty());
+            assert!(stub.join().unwrap().is_empty());
+
+            let reach = CannedReach::answering(|| ReachReply::NoForgeCredential);
+            for scope in [
+                maknae_proto::desired::WorkScope {
+                    agent: Some("tester".into()),
+                    ..crate::test_frames::coders_scope()
+                },
+                maknae_proto::desired::WorkScope {
+                    agent: None,
+                    ..crate::test_frames::coders_scope()
+                },
+            ] {
+                let frame = EgressFrame::Reach(crate::test_frames::agent_reach_for(
+                    "github.com",
+                    "deploy",
+                    scope.clone(),
+                ));
+                let (out, reply) =
+                    crate::test_frames::served_frame_in(&frame, None, &reach, &Turns::default());
+                assert_eq!(out, Ok(()), "{scope:?}");
+                assert_eq!(
+                    reply,
+                    Some(EgressSocketReply::Reach(ReachReply::Refused(
+                        ReachRefusal::Request
+                    ))),
+                    "{scope:?}"
+                );
+            }
+            assert_eq!(reach.calls(), 0);
+            let (_, reply) = crate::test_frames::served_frame_in(
+                &EgressFrame::Reach(crate::test_frames::tasker_reach("github.com")),
+                None,
+                &reach,
+                &Turns::default(),
+            );
+            assert_eq!(
+                reply,
+                Some(EgressSocketReply::Reach(ReachReply::NoForgeCredential)),
+                "a tasker's reach names no agent to disagree"
+            );
+            assert_eq!(reach.calls(), 1);
+        }
+
+        #[test]
+        fn a_mint_for_a_stopped_resource_is_refused_before_any_forge_or_vault_io() {
+            let (base, stub) = github_stub(vec![]);
+            let (m, _agent) = TestMinting::new(&base);
+            let run = crate::test_frames::coders_task_scope().task.unwrap();
+            for entry in [
+                maknae_proto::desired::Resource::Agent("coder".into()),
+                maknae_proto::desired::Resource::User(2001),
+                maknae_proto::desired::Resource::Task(run),
+                maknae_proto::desired::Resource::Site,
+            ] {
+                let turns = Turns::default();
+                turns.replace(vec![entry.clone()]);
+                let (out, reply) = served_minting_in(&mint_frame(vec![set("a")]), &m, None, &turns);
+                assert_eq!(out, Err(ServeError::Stopped), "{entry:?}");
+                assert_eq!(reply, Some(EgressSocketReply::Stopped), "{entry:?}");
+            }
+            assert_eq!(m.mints.load(Ordering::SeqCst), 0);
+            assert!(m.signer.calls().is_empty());
+            assert!(stub.join().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_turn_begun_after_its_runs_entry_left_the_state_is_refused_before_any_provider_io() {
+            fips();
+            let run = crate::test_frames::coders_task_scope().task.unwrap();
+            let turns = Turns::default();
+            assert_eq!(
+                turns.replace(vec![maknae_proto::desired::Resource::Task(run)]),
+                0
+            );
+            assert_eq!(turns.replace(vec![]), 0);
+
+            let rt = crate::test_frames::runtime();
+            let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            upstream.set_nonblocking(true).unwrap();
+            let endpoint = format!(
+                "http://{}/v1/chat/completions",
+                upstream.local_addr().unwrap()
+            );
+            let (out, reply) = served_with_in(
+                prompt_to(&endpoint, crate::test_frames::coders_task_scope()),
+                &turns,
+                provider_call(&rt),
+            );
+            assert_eq!(
+                (out, reply),
+                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+            );
+            assert_eq!(
+                upstream.accept().err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::WouldBlock),
+                "the provider was not connected to"
+            );
+
+            let forge = Forge::start();
+            let (m, _agent) = TestMinting::new(&forge.base);
+            let (out, reply) = served_minting_in(&mint_frame(vec![set("a")]), &m, None, &turns);
+            assert_eq!(
+                (out, reply),
+                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+            );
+            assert_eq!(m.mints.load(Ordering::SeqCst), 0);
+
+            let reach = CannedReach::answering(|| ReachReply::NoForgeCredential);
+            let (out, reply) = crate::test_frames::served_frame_in(
+                &EgressFrame::Reach(crate::test_frames::agent_reach_for(
+                    "github.com",
+                    "deploy",
+                    crate::test_frames::coders_task_scope(),
+                )),
+                None,
+                &reach,
+                &turns,
+            );
+            assert_eq!(
+                (out, reply),
+                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+            );
+            assert_eq!(reach.calls(), 0);
+            assert!(forge.seen.lock().unwrap().is_empty());
+
+            let resumed = maknae_proto::desired::WorkScope {
+                task: Some(maknae_proto::desired::TaskRun {
+                    run: run.run + 1,
+                    ..run
+                }),
+                ..crate::test_frames::coders_task_scope()
+            };
+            let (out, _) = crate::test_frames::served_frame_in(
+                &EgressFrame::Reach(crate::test_frames::agent_reach_for(
+                    "github.com",
+                    "deploy",
+                    resumed,
+                )),
+                None,
+                &reach,
+                &turns,
+            );
+            assert_eq!(out, Ok(()), "the resumed run is served");
+        }
+
+        #[test]
+        fn a_mint_in_flight_when_the_stop_lands_is_answered_stopped_and_every_token_is_revoked() {
+            let forge = Forge::start();
+            let (m, _agent) = TestMinting::new(&forge.base);
+            let turns = Turns::default();
+            let cut = std::sync::Arc::new(AtomicUsize::new(0));
+            {
+                let (turns, cut) = (turns.clone(), cut.clone());
+                *m.after_mint.lock().unwrap() = Some(Box::new(move || {
+                    cut.fetch_add(turns.replace(coder_stopped()), Ordering::SeqCst);
+                }));
+            }
+            let (out, reply) =
+                served_minting_in(&mint_frame(vec![set("a"), set("b")]), &m, None, &turns);
+            assert_eq!(
+                cut.load(Ordering::SeqCst),
+                1,
+                "the stop found the mint in flight"
+            );
+            assert_eq!(reply, Some(EgressSocketReply::Stopped));
+            assert_eq!(out, Err(ServeError::Stopped));
+            assert_eq!(forge.granted(), 2);
+            assert_eq!(
+                forge.revoked(),
+                ["ghs_1", "ghs_2"],
+                "one revoke per token issued"
+            );
+            assert_eq!(m.revokes_done.load(Ordering::SeqCst), 1);
+            assert_eq!(turns.running_covered(), 0);
+        }
+
+        #[test]
+        fn a_mint_that_completes_as_the_stop_lands_leaves_no_live_token() {
+            let forge = Forge::start();
+            let mut cut_held = 0;
+            for i in 0..40u64 {
+                let (m, _agent) = TestMinting::new(&forge.base);
+                let turns = Turns::default();
+                let (minted_tx, minted_rx) = std::sync::mpsc::channel::<()>();
+                *m.after_mint.lock().unwrap() = Some(Box::new(move || {
+                    let _ = minted_tx.send(());
+                }));
+                let stopper = {
+                    let turns = turns.clone();
+                    std::thread::spawn(move || {
+                        minted_rx
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("the mint returned");
+                        std::thread::sleep(Duration::from_micros(i * 25));
+                        turns.replace(coder_stopped())
+                    })
+                };
+                let before = forge.revoked().len();
+                let (_, reply) = served_minting_in(&mint_frame(vec![set("a")]), &m, None, &turns);
+                let cut = stopper.join().unwrap();
+                let revoked = forge.revoked().len() - before;
+                match cut {
+                    1 => {
+                        cut_held += 1;
+                        assert_eq!(revoked, 1, "iteration {i}: {reply:?}");
+                        assert!(
+                            matches!(
+                                reply,
+                                Some(EgressSocketReply::Stopped)
+                                    | Some(EgressSocketReply::Mint(MintReply::Minted(_)))
+                            ),
+                            "iteration {i}: {reply:?}"
+                        );
+                    }
+                    0 => {
+                        assert_eq!(revoked, 0, "iteration {i}");
+                        assert!(
+                            matches!(reply, Some(EgressSocketReply::Mint(MintReply::Minted(_)))),
+                            "iteration {i}: the turn had ended, so its reply was delivered: {reply:?}"
+                        );
+                    }
+                    n => panic!("one turn, cut {n} times"),
+                }
+            }
+            assert!(
+                cut_held > 0,
+                "no stop landed while the mint's turn was held"
+            );
+            assert_eq!(forge.revoked().len(), cut_held);
+        }
+
+        #[test]
+        fn applied_waits_for_a_stopped_mints_revokes() {
+            let forge = Forge::start();
+            let (m, _agent) = TestMinting::new(&forge.base);
+            m.hold_until_released.store(true, Ordering::SeqCst);
+            let m = std::sync::Arc::new(m);
+            let turns = Turns::default();
+            let minting = {
+                let (m, turns) = (m.clone(), turns.clone());
+                std::thread::spawn(move || {
+                    served_minting_in(&mint_frame(vec![set("a")]), &*m, None, &turns)
+                })
+            };
+            let by = Instant::now() + Duration::from_secs(10);
+            while !m.minting_started.load(Ordering::SeqCst) && Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let rt = runtime();
+            rt.block_on(async {
+                use maknae_vault::standing::Apply;
+                let applied = turns.apply(maknae_proto::desired::State {
+                    epoch: 1,
+                    generation: 1,
+                    stopped: coder_stopped(),
+                });
+                tokio::pin!(applied);
+                let wait = Duration::from_millis(100);
+                assert!(tokio::time::timeout(wait, &mut applied).await.is_err());
+                m.released.store(true, Ordering::SeqCst);
+                let applied = tokio::time::timeout(Duration::from_secs(10), applied).await;
+                assert_eq!(applied.expect("applied once the mint's turn ended"), Ok(()));
+                assert_eq!(
+                    m.revokes_done.load(Ordering::SeqCst),
+                    1,
+                    "applied after the mint's tokens were revoked"
+                );
+            });
+            let (out, reply) = minting.join().unwrap();
+            assert_eq!(
+                (out, reply),
+                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+            );
+            assert_eq!(forge.revoked(), ["ghs_1"]);
+        }
+
+        #[test]
+        fn a_mint_that_outlasts_the_bound_is_reported_still_running() {
+            use maknae_proto::desired::{
+                Ack, Applied, ApplyFailure, StandingDown, StandingUp, State,
+            };
+            use maknae_vault::framed::{read_framed, write_framed};
+            let forge = Forge::start();
+            let (m, _agent) = TestMinting::new(&forge.base);
+            m.hold_until_released.store(true, Ordering::SeqCst);
+            let m = std::sync::Arc::new(m);
+            let turns = Turns::default();
+            let minting = {
+                let (m, turns) = (m.clone(), turns.clone());
+                std::thread::spawn(move || {
+                    served_minting_in(&mint_frame(vec![set("a")]), &*m, None, &turns)
+                })
+            };
+            let by = Instant::now() + Duration::from_secs(10);
+            while !m.minting_started.load(Ordering::SeqCst) && Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (mut kernel, member) = tokio::io::duplex(64 * 1024);
+                let seat = std::sync::Arc::new(maknae_vault::standing::Seat::new());
+                let apply: std::sync::Arc<dyn maknae_vault::standing::Apply> =
+                    std::sync::Arc::new(turns.clone());
+                let session = {
+                    let seat = seat.clone();
+                    tokio::spawn(async move {
+                        maknae_vault::standing::serve_standing(
+                            member,
+                            &seat,
+                            apply,
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    })
+                };
+                let ack = |applied| {
+                    StandingUp::Ack(Ack {
+                        epoch: 7,
+                        received: 1,
+                        applied,
+                    })
+                };
+                let state = StandingDown::State(State {
+                    epoch: 7,
+                    generation: 1,
+                    stopped: coder_stopped(),
+                });
+                let beat = StandingDown::Beat {
+                    epoch: 7,
+                    generation: 1,
+                };
+                let still = Applied::Failed {
+                    generation: 1,
+                    code: ApplyFailure::StillRunning,
+                };
+                write_framed(&mut kernel, &state).await.unwrap();
+                let got: StandingUp = read_framed(&mut kernel).await.unwrap();
+                assert_eq!(got, ack(Applied::Nothing));
+                tokio::time::advance(Duration::from_secs(20)).await;
+                write_framed(&mut kernel, &beat).await.unwrap();
+                let got: StandingUp = read_framed(&mut kernel).await.unwrap();
+                assert_eq!(got, ack(Applied::Nothing), "still applying at 20 s");
+                let got: StandingUp = read_framed(&mut kernel).await.unwrap();
+                assert_eq!(got, ack(still), "past APPLY_WITHIN with the mint in flight");
+                write_framed(&mut kernel, &beat).await.unwrap();
+                let got: StandingUp = read_framed(&mut kernel).await.unwrap();
+                assert_eq!(got, ack(still), "a beat while the mint still runs");
+
+                m.released.store(true, Ordering::SeqCst);
+                let by = Instant::now() + Duration::from_secs(10);
+                while turns.running_covered() > 0 && Instant::now() < by {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                write_framed(&mut kernel, &beat).await.unwrap();
+                let got: StandingUp = read_framed(&mut kernel).await.unwrap();
+                assert_eq!(got, ack(Applied::Through(1)), "once its revokes ended");
+                drop(kernel);
+                let _ = session.await;
+            });
+            let (out, reply) = minting.join().unwrap();
+            assert_eq!(
+                (out, reply),
+                (Err(ServeError::Stopped), Some(EgressSocketReply::Stopped))
+            );
+            assert_eq!(forge.revoked(), ["ghs_1"]);
         }
 
         #[test]

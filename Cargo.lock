@@ -1218,6 +1218,7 @@ dependencies = [
  "maknae-config",
  "maknae-crypto",
  "maknae-deputy",
+ "maknae-egress",
  "maknae-io",
  "maknae-launch-gate",
  "maknae-proto",

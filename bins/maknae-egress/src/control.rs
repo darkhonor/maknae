@@ -1,12 +1,14 @@
 //! The Egress Daemon's control-plane endpoint (#874): its plane leaf, and the kernel's orders,
-//! one per connection, admitted from the kernel alone.
+//! one per connection, and its standing session (#875), admitted from the kernel alone.
 
 use crate::serve::MintFrames;
+use crate::turns::Turns;
 use maknae_deputy::mint::admit::admit_revoke;
 use maknae_launch_gate::accept::accepted;
 use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::{EgressOrder, EgressOrderReply, MintRefusal, RevokeReply, RevokeRequest};
 use maknae_vault::framed::{read_framed, write_framed};
+use maknae_vault::standing::{serve_standing, Apply, Seat};
 use maknae_vault::{
     AuthenticatedStream, ControlTrust, EgressLogin, KernelOnly, PeerCreds, PlaneClient,
     PlaneListener, RawAcceptError, RawPlaneConn, RejectReason, SanRule, ServerIdentity,
@@ -14,25 +16,28 @@ use maknae_vault::{
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
-/// Each read and write of an order connection; the revoke between them is bounded by its own
-/// forge call.
-pub(crate) const ORDER_WITHIN: Duration = Duration::from_secs(10);
+/// Each read and write of an order connection, and each write of a standing session; the revoke
+/// between them is bounded by its own forge call.
+pub const ORDER_WITHIN: Duration = Duration::from_secs(10);
+/// Connections held from accept to their first frame.
+pub(crate) const OPENING: usize = 8;
+/// Orders served at once; the standing session takes none.
 pub(crate) const CONNECTIONS: usize = 8;
 
-pub(crate) type Say = Arc<dyn Fn(&str) + Send + Sync>;
+pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The daemon's plane client before its leaf is minted, and the kernel's trust.
-pub(crate) struct Plane {
-    pub(crate) client: Arc<PlaneClient>,
-    pub(crate) trust: Arc<ControlTrust>,
-    pub(crate) kernel: SanRule,
+pub struct Plane {
+    pub client: Arc<PlaneClient>,
+    pub trust: Arc<ControlTrust>,
+    pub kernel: SanRule,
 }
 
 /// The CA pins and the plane client; nothing is minted.
-pub(crate) fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
+pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
     let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
         .map_err(|e| format!("the plane CA pins: {e}"))?;
     let trust = ControlTrust::from_pin(&ca).map_err(|e| format!("the plane CA pins: {e}"))?;
@@ -46,7 +51,7 @@ pub(crate) fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Resul
 }
 
 /// Where the control endpoint listens: the socket the init system passed, or one it binds.
-pub(crate) enum ControlSocket {
+pub enum ControlSocket {
     Inherited(std::os::fd::OwnedFd),
     Bound {
         path: std::path::PathBuf,
@@ -55,10 +60,7 @@ pub(crate) enum ControlSocket {
 }
 
 /// Mints the leaf and listens with it on `socket`; called on the runtime.
-pub(crate) async fn listening(
-    plane: &Plane,
-    socket: ControlSocket,
-) -> Result<PlaneListener, String> {
+pub async fn listening(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String> {
     plane
         .client
         .mint()
@@ -84,7 +86,7 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
 
 /// Waits for `started` to mint the leaf and listen with it. A stop first, or a failure of
 /// `started`, retires the leaf, revokes its token and is the exit code returned as the error.
-pub(crate) async fn start<S: std::future::Future<Output = ()> + Unpin>(
+pub async fn start<S: std::future::Future<Output = ()> + Unpin>(
     client: &PlaneClient,
     started: impl std::future::Future<Output = Result<PlaneListener, String>>,
     mut stop: S,
@@ -102,9 +104,12 @@ pub(crate) async fn start<S: std::future::Future<Output = ()> + Unpin>(
 }
 
 /// Who the endpoint answers, and with what.
-pub(crate) struct Control {
+pub struct Control {
     kernel: KernelOnly,
     mint: Option<Arc<dyn MintFrames>>,
+    seat: Seat,
+    apply: Arc<dyn Apply>,
+    orders: Arc<Semaphore>,
     say: Say,
     within: Duration,
     refused: PerUid,
@@ -113,10 +118,10 @@ pub(crate) struct Control {
     accept_errors: std::sync::Mutex<std::collections::VecDeque<RawAcceptError>>,
 }
 
-/// Serves orders from `listener` until an accept error ends it.
-pub(crate) async fn serve(listener: PlaneListener, control: Arc<Control>) -> io::Error {
+/// Serves orders and the standing session from `listener` until an accept error ends it.
+pub async fn serve(listener: PlaneListener, control: Arc<Control>) -> io::Error {
     let listener = Arc::new(listener);
-    let permits = Arc::new(Semaphore::new(CONNECTIONS));
+    let permits = Arc::new(Semaphore::new(OPENING));
     loop {
         let got = match next_accept(&listener, &control).await {
             Ok(got) => Ok(got),
@@ -150,13 +155,12 @@ pub(crate) async fn serve(listener: PlaneListener, control: Arc<Control>) -> io:
         };
         let (listener, control) = (Arc::clone(&listener), Arc::clone(&control));
         tokio::spawn(async move {
-            let _permit = permit;
             let uid = creds.uid;
             match listener
                 .finish_handshake(raw, creds, HANDSHAKE_WITHIN)
                 .await
             {
-                Ok(stream) => control.order(stream).await,
+                Ok(stream) => control.order(stream, permit).await,
                 Err(why) => control.refused(Some(uid), &format!("{:?}", why.reason)),
             }
         });
@@ -176,7 +180,7 @@ async fn next_accept(
 }
 
 /// SIGTERM or SIGINT, taken on the current runtime.
-pub(crate) fn stopped() -> io::Result<impl std::future::Future<Output = ()>> {
+pub fn stopped() -> io::Result<impl std::future::Future<Output = ()>> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
@@ -191,7 +195,7 @@ pub(crate) fn stopped() -> io::Result<impl std::future::Future<Output = ()>> {
 /// Runs the leaf's supervisor until a stop, the endpoint's failure or the leaf's lapse, then
 /// retires the leaf and revokes its token; a failure ready with a stop wins. The exit code is 0
 /// for a stop alone.
-pub(crate) async fn until_ended(
+pub async fn until_ended(
     client: Arc<PlaneClient>,
     serving: impl std::future::Future<Output = io::Error>,
     stop: impl std::future::Future<Output = ()>,
@@ -232,15 +236,19 @@ async fn retired(client: &PlaneClient, failed: Option<String>, say: &Say) -> i32
 }
 
 impl Control {
-    pub(crate) fn new(
+    pub fn new(
         kernel: KernelOnly,
         mint: Option<Arc<dyn MintFrames>>,
+        turns: Turns,
         say: Say,
         within: Duration,
     ) -> Self {
         Self {
             kernel,
             mint,
+            seat: Seat::new(),
+            apply: Arc::new(turns),
+            orders: Arc::new(Semaphore::new(CONNECTIONS)),
             say,
             within,
             refused: PerUid::default(),
@@ -257,8 +265,10 @@ impl Control {
         }
     }
 
-    /// One order connection: refused before its first frame unless its peer is the kernel.
-    pub(crate) async fn order(&self, mut stream: AuthenticatedStream) {
+    /// One connection: refused before its first frame unless its peer is the kernel. `opening`
+    /// is held until that frame is read; an order then takes an order slot, the standing session
+    /// the seat.
+    async fn order(&self, mut stream: AuthenticatedStream, opening: OwnedSemaphorePermit) {
         if let Err(why) = self.kernel.admit(&stream) {
             self.refused(Some(stream.peer_creds().uid), &format!("{why:?}"));
             return;
@@ -268,17 +278,33 @@ impl Control {
             Ok(Err(e)) => return (self.say)(&format!("control order unreadable: {e}")),
             Err(_) => return (self.say)("control order not read in time"),
         };
-        let reply = match order {
+        drop(opening);
+        let (reply, _slot) = match order {
+            EgressOrder::Control => {
+                let end =
+                    serve_standing(stream, &self.seat, Arc::clone(&self.apply), self.within).await;
+                return (self.say)(&format!("control session ended: {end:?}"));
+            }
             EgressOrder::Revoke(req) => {
+                let Ok(slot) = Arc::clone(&self.orders).try_acquire_owned() else {
+                    let uid = stream.peer_creds().uid;
+                    if let Some(tally) = self.busy.count(Some(uid)) {
+                        (self.say)(&throttle::line(
+                            tally,
+                            "control orders closed unanswered, every order slot busy,",
+                            Some(uid),
+                        ));
+                    }
+                    return;
+                };
                 let mint = self.mint.clone();
                 let revoked =
                     tokio::task::spawn_blocking(move || revoke(mint.as_deref(), &req)).await;
                 match revoked {
-                    Ok(reply) => EgressOrderReply::Revoke(reply),
+                    Ok(reply) => (EgressOrderReply::Revoke(reply), slot),
                     Err(e) => return (self.say)(&format!("control revoke ended: {e}")),
                 }
             }
-            EgressOrder::Control => return (self.say)("control order refused"),
         };
         match tokio::time::timeout(self.within, write_framed(&mut stream, &reply)).await {
             Ok(Ok(())) => {}
@@ -310,9 +336,37 @@ pub(crate) fn revoke(minting: Option<&dyn MintFrames>, req: &RevokeRequest) -> R
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use crate::test_frames::{order, Rig, DOMAIN};
+    use crate::test_frames::{ack, order, send, Rig, DOMAIN};
     use maknae_crypto::plane_key::PlaneKey;
+    use maknae_proto::desired::{
+        Ack, Applied, ApplyFailure, Resource, ResourceKind, StandingDown, StandingUp, State,
+        WorkScope,
+    };
     use maknae_vault::Audience;
+
+    fn person(uid: u32) -> WorkScope {
+        WorkScope {
+            uid,
+            agent: None,
+            task: None,
+        }
+    }
+
+    fn state(epoch: u64, generation: u64, stopped: Vec<Resource>) -> StandingDown {
+        StandingDown::State(State {
+            epoch,
+            generation,
+            stopped,
+        })
+    }
+
+    fn acked(epoch: u64, received: u64, applied: Applied) -> Option<StandingUp> {
+        Some(StandingUp::Ack(Ack {
+            epoch,
+            received,
+            applied,
+        }))
+    }
 
     #[test]
     fn the_control_endpoint_admits_only_the_kernel() {
@@ -335,11 +389,84 @@ mod tests {
             ],
         );
         assert_eq!(outcomes, [refused(), None, None, refused()], "{said:?}");
+        let turns = Turns::default();
+        let endpoint = rig.serve(None, turns.clone());
+        let stopped = state(4, 1, vec![Resource::User(1000)]);
+        endpoint.rt.block_on(async {
+            for plane in [
+                maknae_vault::Plane::Egress,
+                maknae_vault::Plane::Runner(Audience::People),
+            ] {
+                let (chain, key) = rig.as_plane(plane);
+                let Ok(mut session) = endpoint.connect(chain, key).await else {
+                    continue;
+                };
+                let _ = write_framed(&mut session, &EgressOrder::Control).await;
+                let _ = write_framed(&mut session, &stopped).await;
+                assert_eq!(
+                    ack(&mut session).await,
+                    None,
+                    "{plane:?} is answered nothing"
+                );
+            }
+        });
+        assert!(
+            turns.begin(person(1000)).is_ok(),
+            "no stranger's state was applied"
+        );
+        endpoint.rt.block_on(async {
+            let mut session = endpoint.standing(rig.kernel()).await;
+            send(&mut session, &stopped).await;
+            assert_eq!(ack(&mut session).await, acked(4, 1, Applied::Nothing));
+            assert_eq!(ack(&mut session).await, acked(4, 1, Applied::Through(1)));
+        });
+        assert_eq!(turns.begin(person(1000)).err(), Some(ResourceKind::User));
+        drop(endpoint);
+
+        let unlabelled = Rig {
+            selinux: true,
+            ..Rig::new()
+        };
+        let turns = Turns::default();
+        let endpoint = unlabelled.serve(None, turns.clone());
+        endpoint.rt.block_on(async {
+            let mut session = endpoint.standing(unlabelled.kernel()).await;
+            let _ = write_framed(&mut session, &stopped).await;
+            assert_eq!(
+                ack(&mut session).await,
+                None,
+                "a kernel leaf outside maknaed_t"
+            );
+        });
+        drop(endpoint);
+        assert!(
+            turns.begin(person(1000)).is_ok(),
+            "no unlabelled kernel's state was applied"
+        );
 
         let rig = Rig {
             kernel_uid: rig.kernel_uid + 1,
             ..rig
         };
+        let turns = Turns::default();
+        let endpoint = rig.serve(None, turns.clone());
+        endpoint.rt.block_on(async {
+            let (chain, key) = rig.kernel();
+            if let Ok(mut session) = endpoint.connect(chain, key).await {
+                let _ = write_framed(&mut session, &EgressOrder::Control).await;
+                let _ = write_framed(&mut session, &stopped).await;
+                assert_eq!(
+                    ack(&mut session).await,
+                    None,
+                    "a kernel leaf at another uid"
+                );
+            }
+        });
+        drop(endpoint);
+        assert!(
+            turns.begin(person(1000)).is_ok(),
+            "no state from another uid was applied"
+        );
         let (outcomes, said) = rig.ordered(None, vec![(rig.kernel(), order())]);
         assert_eq!(outcomes, [None]);
         assert!(
@@ -352,12 +479,204 @@ mod tests {
         );
     }
 
+    /// Holds every revoke until released, counting those inside.
+    struct Holding {
+        config: maknae_config::MintingConfig,
+        inside: std::sync::atomic::AtomicUsize,
+        release: std::sync::atomic::AtomicBool,
+    }
+
+    impl MintFrames for Holding {
+        fn config(&self) -> Result<&maknae_config::MintingConfig, &'static str> {
+            Ok(&self.config)
+        }
+
+        fn mint(
+            &self,
+            _: &maknae_deputy::mint::admit::AdmittedMint<'_>,
+        ) -> (
+            maknae_proto::MintReply,
+            maknae_deputy::mint::minter::LiveTokens,
+        ) {
+            unreachable!()
+        }
+
+        fn revoke(
+            &self,
+            _: &RevokeRequest,
+            _: &maknae_config::AgentId,
+            _: &maknae_config::GithubAppConfig,
+        ) -> RevokeReply {
+            use std::sync::atomic::Ordering;
+            self.inside.fetch_add(1, Ordering::SeqCst);
+            let by = std::time::Instant::now() + Duration::from_secs(20);
+            while !self.release.load(Ordering::SeqCst) && std::time::Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            RevokeReply::AlreadyGone
+        }
+
+        fn revoke_all(&self, _: maknae_deputy::mint::minter::LiveTokens) {}
+    }
+
     #[test]
-    fn a_standing_session_is_refused_and_closed() {
+    fn a_control_session_is_served_while_every_order_slot_is_busy() {
+        use std::sync::atomic::Ordering;
+        let rig = Rig {
+            within: Duration::from_secs(10),
+            ..Rig::new()
+        };
+        let holding = Arc::new(Holding {
+            config: deploy(),
+            inside: std::sync::atomic::AtomicUsize::new(0),
+            release: std::sync::atomic::AtomicBool::new(false),
+        });
+        let turns = Turns::default();
+        let running = turns.begin(person(1000)).unwrap();
+        let endpoint = rig.serve(Some(holding.clone()), turns.clone());
+        let bytes = maknae_proto::launch_wire::encode_frame(&order())
+            .unwrap()
+            .to_vec();
+        let endpoint = Arc::new(endpoint);
+        let rt = endpoint.rt.handle().clone();
+        let held: Vec<_> = (0..CONNECTIONS)
+            .map(|_| {
+                let (endpoint, bytes, (chain, key)) =
+                    (endpoint.clone(), bytes.clone(), rig.kernel());
+                rt.spawn(async move { endpoint.dial(chain, key, &bytes).await })
+            })
+            .collect();
+        let by = std::time::Instant::now() + Duration::from_secs(10);
+        while holding.inside.load(Ordering::SeqCst) < CONNECTIONS && std::time::Instant::now() < by
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(holding.inside.load(Ordering::SeqCst), CONNECTIONS);
+        rt.block_on(async {
+            let (chain, key) = rig.kernel();
+            assert_eq!(
+                endpoint.dial(chain, key, &bytes).await,
+                None,
+                "past every order slot"
+            );
+            let mut session = endpoint.standing(rig.kernel()).await;
+            send(&mut session, &state(9, 2, vec![Resource::User(1000)])).await;
+            assert_eq!(ack(&mut session).await, acked(9, 2, Applied::Nothing));
+            assert_eq!(running.stopped(), Some(ResourceKind::User));
+            drop(running);
+            assert_eq!(ack(&mut session).await, acked(9, 2, Applied::Through(2)));
+        });
+        assert_eq!(
+            holding.inside.load(Ordering::SeqCst),
+            CONNECTIONS,
+            "the ninth order never ran"
+        );
+        holding.release.store(true, Ordering::SeqCst);
+        for h in held {
+            assert_eq!(
+                rt.block_on(h).unwrap(),
+                Some(EgressOrderReply::Revoke(RevokeReply::AlreadyGone))
+            );
+        }
+        let said = endpoint.said();
+        assert!(
+            said.iter().any(|l| l.starts_with(
+                "1 control orders closed unanswered, every order slot busy, from uid "
+            )),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn an_undecodable_state_aborts_every_turn() {
         let rig = Rig::new();
-        let (outcomes, said) = rig.ordered(None, vec![(rig.kernel(), EgressOrder::Control)]);
-        assert_eq!(outcomes, [None]);
-        assert_eq!(said, ["control order refused"]);
+        let turns = Turns::default();
+        let endpoint = rig.serve(None, turns.clone());
+        let mut running = vec![
+            turns.begin(person(1000)).unwrap(),
+            turns
+                .begin(WorkScope {
+                    uid: 2001,
+                    agent: Some("coder".into()),
+                    task: None,
+                })
+                .unwrap(),
+        ];
+        endpoint.rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let mut session = endpoint.standing(rig.kernel()).await;
+            send(&mut session, &state(3, 1, vec![])).await;
+            assert_eq!(ack(&mut session).await, acked(3, 1, Applied::Nothing));
+            assert_eq!(ack(&mut session).await, acked(3, 1, Applied::Through(1)));
+            session
+                .write_all(&[0, 0, 0, 3, 0xff, 0xff, 0xff])
+                .await
+                .unwrap();
+            session.flush().await.unwrap();
+            let by = std::time::Instant::now() + Duration::from_secs(10);
+            while running.iter().any(|t| t.stopped().is_none()) && std::time::Instant::now() < by {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for t in &running {
+                assert_eq!(t.stopped(), Some(ResourceKind::Site));
+            }
+            assert_eq!(turns.begin(person(1001)).err(), Some(ResourceKind::Site));
+            running.clear();
+            assert_eq!(
+                ack(&mut session).await,
+                acked(
+                    0,
+                    1,
+                    Applied::Failed {
+                        generation: 1,
+                        code: ApplyFailure::Undecodable
+                    }
+                )
+            );
+            assert_eq!(ack(&mut session).await, None, "the session ends");
+
+            let mut session = endpoint.standing(rig.kernel()).await;
+            send(&mut session, &state(3, 1, vec![])).await;
+            assert_eq!(ack(&mut session).await, acked(3, 1, Applied::Nothing));
+            assert_eq!(ack(&mut session).await, acked(3, 1, Applied::Through(1)));
+        });
+        assert!(
+            turns.begin(person(1001)).is_ok(),
+            "the next state lifts the stop"
+        );
+        assert!(
+            endpoint
+                .said()
+                .iter()
+                .any(|l| l == "control session ended: Undecodable"),
+            "{:?}",
+            endpoint.said()
+        );
+    }
+
+    #[test]
+    fn a_lost_ack_on_the_control_session_is_answered_again_on_the_next_beat() {
+        let rig = Rig::new();
+        let turns = Turns::default();
+        let endpoint = rig.serve(None, turns.clone());
+        endpoint.rt.block_on(async {
+            let mut first = endpoint.standing(rig.kernel()).await;
+            send(&mut first, &state(5, 3, vec![Resource::User(1000)])).await;
+            assert_eq!(ack(&mut first).await, acked(5, 3, Applied::Nothing));
+            let _lost = ack(&mut first).await;
+            drop(first);
+            let mut second = endpoint.standing(rig.kernel()).await;
+            send(
+                &mut second,
+                &StandingDown::Beat {
+                    epoch: 5,
+                    generation: 3,
+                },
+            )
+            .await;
+            assert_eq!(ack(&mut second).await, acked(5, 3, Applied::Through(3)));
+        });
+        assert_eq!(turns.begin(person(1000)).err(), Some(ResourceKind::User));
     }
 
     #[test]
@@ -892,6 +1211,7 @@ mod tests {
             let control = Arc::new(Control::new(
                 KernelOnly::new(rig.kernel_uid, false),
                 None,
+                Turns::default(),
                 Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
                 rig.within,
             ));
@@ -977,6 +1297,7 @@ mod tests {
             let control = Arc::new(Control::new(
                 KernelOnly::new(me, false),
                 Some(Arc::new(Gone(deploy()))),
+                Turns::default(),
                 Arc::new(|_: &str| {}),
                 rig.within,
             ));

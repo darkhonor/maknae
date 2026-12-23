@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use crate::serve::{serve_one, FrameRefs, MintFrames, ReachFrames, ServeError, FRAME_IO_TIMEOUT};
+use crate::turns::{Turn, Turns};
 use maknae_config::EgressBounds;
 use maknae_proto::{
     ContentBlock, EgressFrame, EgressFrameReply, EgressFrameRequest, EgressSocketReply, ReachReply,
@@ -11,8 +12,19 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicBool;
 
 pub(crate) const ALICE: &str = "maknae/users/alice/openai/personal";
+
+/// A runtime connection threads can each `block_on`, as the daemon's is.
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 pub(crate) fn canned(
     _a: &maknae_deputy::handle::Admitted<'_>,
+    _t: &Turn,
 ) -> Result<EgressFrameReply, ServeError> {
     Ok(EgressFrameReply::Reply(maknae_proto::PromptReply {
         menu_bytes: 0,
@@ -49,11 +61,18 @@ pub(crate) fn coders_scope() -> maknae_proto::desired::WorkScope {
     }
 }
 
+pub(crate) const CODERS_TASK: maknae_proto::TaskId = maknae_proto::TaskId([7; 16]);
+
+/// `CODERS_TASK` as a mint frame names it.
+pub(crate) fn coders_task() -> String {
+    CODERS_TASK.to_string()
+}
+
 /// `coders_scope` inside a task run, for a frame that names a task.
 pub(crate) fn coders_task_scope() -> maknae_proto::desired::WorkScope {
     maknae_proto::desired::WorkScope {
         task: Some(maknae_proto::desired::TaskRun {
-            task: maknae_proto::TaskId([7; 16]),
+            task: CODERS_TASK,
             run: 1,
         }),
         ..coders_scope()
@@ -154,6 +173,16 @@ pub(crate) fn served_frame_reaching(
     minting: Option<&dyn MintFrames>,
     reach: &dyn ReachFrames,
 ) -> (Result<(), ServeError>, Option<EgressSocketReply>) {
+    served_frame_in(frame, minting, reach, &Turns::default())
+}
+
+/// One connection carrying `frame`, served against `turns`' stop state.
+pub(crate) fn served_frame_in(
+    frame: &EgressFrame,
+    minting: Option<&dyn MintFrames>,
+    reach: &dyn ReachFrames,
+    turns: &Turns,
+) -> (Result<(), ServeError>, Option<EgressSocketReply>) {
     let (a, b) = UnixStream::pair().unwrap();
     let bytes = prefixed(&encoded_frame(frame));
     let h = std::thread::spawn(move || {
@@ -173,6 +202,7 @@ pub(crate) fn served_frame_reaching(
         FrameRefs {
             mint: minting,
             reach,
+            turns,
         },
         canned,
     );
@@ -204,6 +234,15 @@ pub(crate) fn tasker_reach(server: &str) -> ReachRequest {
 }
 
 pub(crate) fn agent_reach(server: &str, app: &str) -> ReachRequest {
+    agent_reach_for(server, app, coders_scope())
+}
+
+/// `agent_reach` with `scope` in place of the coder's own.
+pub(crate) fn agent_reach_for(
+    server: &str,
+    app: &str,
+    scope: maknae_proto::desired::WorkScope,
+) -> ReachRequest {
     ReachRequest::new(
         server.into(),
         "github".into(),
@@ -216,7 +255,7 @@ pub(crate) fn agent_reach(server: &str, app: &str) -> ReachRequest {
             }],
         },
         vec![repo_ask("o/r")],
-        coders_scope(),
+        scope,
     )
     .unwrap()
 }
@@ -299,6 +338,35 @@ impl Rig {
         held: usize,
         sends: Vec<(Dialer, Vec<u8>)>,
     ) -> (Vec<Option<EgressOrderReply>>, Vec<String>) {
+        let endpoint = self.serve(mint, Turns::default());
+        let outcomes = endpoint.rt.block_on(async {
+            let mut silent = Vec::new();
+            for _ in 0..held {
+                let (chain, key) = self.kernel();
+                silent.push(endpoint.connect(chain, key).await.unwrap());
+            }
+            let mut outcomes = Vec::new();
+            for ((chain, key), bytes) in sends {
+                outcomes.push(
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        endpoint.dial(chain, key, &bytes),
+                    )
+                    .await
+                    .expect("an order connection ends"),
+                );
+            }
+            drop(silent);
+            outcomes
+        });
+        let said = Arc::clone(&endpoint.said);
+        drop(endpoint);
+        let said = said.lock().unwrap().clone();
+        (outcomes, said)
+    }
+
+    /// The real endpoint over `turns`, serving on its own runtime until dropped.
+    pub(crate) fn serve(&self, mint: Option<Arc<dyn MintFrames>>, turns: Turns) -> Endpoint {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -310,12 +378,13 @@ impl Rig {
         let control = Arc::new(Control::new(
             KernelOnly::new(self.kernel_uid, self.selinux),
             mint,
+            turns,
             Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
             self.within,
         ));
         let trust = ControlTrust::from_pin(&self.root.pin_over(&self.int)).unwrap();
         let (chain, key) = self.as_plane(maknae_vault::Plane::Egress);
-        let outcomes = rt.block_on(async {
+        let serving = rt.block_on(async {
             let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
             let listener = PlaneListener::control_from_inherited(
                 fd,
@@ -324,33 +393,108 @@ impl Rig {
                 SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
             )
             .unwrap();
-            let serving = tokio::spawn(serve(listener, control));
-            let mut silent = Vec::new();
-            for _ in 0..held {
-                let (chain, key) = self.kernel();
-                silent.push(connect(&path, chain, key, &trust).await.unwrap());
-            }
-            let mut outcomes = Vec::new();
-            for ((chain, key), bytes) in sends {
-                outcomes.push(
-                    tokio::time::timeout(
-                        Duration::from_secs(20),
-                        dial(&path, chain, key, &trust, &bytes),
-                    )
-                    .await
-                    .expect("an order connection ends"),
-                );
-            }
-            drop(silent);
-            serving.abort();
-            let _ = serving.await;
-            outcomes
+            tokio::spawn(serve(listener, control))
         });
-        drop(rt);
-        let said = said.lock().unwrap().clone();
-        (outcomes, said)
+        Endpoint {
+            serving: Some(serving),
+            rt,
+            path,
+            trust,
+            said,
+            _dir: dir,
+        }
     }
 }
+
+/// The control endpoint a test dials; dropping it stops the endpoint first.
+pub(crate) struct Endpoint {
+    serving: Option<tokio::task::JoinHandle<std::io::Error>>,
+    pub(crate) rt: tokio::runtime::Runtime,
+    path: std::path::PathBuf,
+    trust: Arc<ControlTrust>,
+    said: Arc<Mutex<Vec<String>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if let Some(serving) = self.serving.take() {
+            serving.abort();
+            let _ = self.rt.block_on(serving);
+        }
+    }
+}
+
+impl Endpoint {
+    pub(crate) fn said(&self) -> Vec<String> {
+        self.said.lock().unwrap().clone()
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        chain: Vec<CertificateDer<'static>>,
+        key: Vec<u8>,
+    ) -> Result<maknae_vault::AuthenticatedStream, maknae_vault::VaultError> {
+        connect(&self.path, chain, key, &self.trust).await
+    }
+
+    pub(crate) async fn dial(
+        &self,
+        chain: Vec<CertificateDer<'static>>,
+        key: Vec<u8>,
+        bytes: &[u8],
+    ) -> Option<EgressOrderReply> {
+        dial(&self.path, chain, key, &self.trust, bytes).await
+    }
+
+    /// A standing session from `dialer`: connected and its first frame sent.
+    pub(crate) async fn standing(&self, (chain, key): Dialer) -> maknae_vault::AuthenticatedStream {
+        let mut stream = self.connect(chain, key).await.unwrap();
+        maknae_vault::framed::write_framed(&mut stream, &EgressOrder::Control)
+            .await
+            .unwrap();
+        stream
+    }
+}
+
+/// The next answer on a standing session, or `None` once it has ended.
+pub(crate) async fn ack(
+    stream: &mut maknae_vault::AuthenticatedStream,
+) -> Option<maknae_proto::desired::StandingUp> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        maknae_vault::framed::read_framed(stream),
+    )
+    .await
+    .expect("a standing session answers or ends")
+    .ok()
+}
+
+pub(crate) async fn send(
+    stream: &mut maknae_vault::AuthenticatedStream,
+    down: &maknae_proto::desired::StandingDown,
+) {
+    maknae_vault::framed::write_framed(stream, down)
+        .await
+        .unwrap();
+}
+
+pub(crate) const MINTING_YAML: &str = concat!(
+    "vault:\n",
+    "  approle_mount: approle-mint\n",
+    "apis:\n",
+    "  github.example:\n",
+    "    provider: github\n",
+    "    api: https://api.github.example\n",
+    "github_apps:\n",
+    "  deploy:\n",
+    "    app_id: 5834363\n",
+    "    installation_id: 77\n",
+    "    host: github.example\n",
+    "    api: https://api.github.example\n",
+    "    transit_mount: transit\n",
+    "    transit_key: deploy-app\n",
+);
 
 async fn connect(
     path: &std::path::Path,
