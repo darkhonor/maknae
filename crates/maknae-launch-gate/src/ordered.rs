@@ -3,7 +3,8 @@
 //! inputs then arrive on a relay connection that presents the order's ticket; the gate admits the
 //! launch, and the connection takes `Stop` and `Delivered` until the exit is answered. A bare close
 //! leaves the launch running. Its screened outcome stays in memory, and reaches the held store on
-//! disk only when it cannot be delivered.
+//! disk only when it cannot be delivered. A `RunUp::Control` connection is the kernel's standing
+//! session (#875): its stop state cuts the launches it covers and refuses new ones.
 use crate::accept::accepted;
 use crate::credential_frame::read_credentials;
 use crate::held::{HeldLaunch, HeldStore};
@@ -12,15 +13,17 @@ use maknae_io::credential::LockedCredentials;
 use maknae_io::filter::ValueFilter;
 use maknae_io::{MaknaeSecretBytes, RamLocks, Zeroizing};
 use maknae_proto::component::{NotStartedCause, ReportText};
-use maknae_proto::launch::WORKSPACE_ROOT;
+use maknae_proto::desired::{ApplyFailure, Resource, State, WorkScope, APPLY_WITHIN};
+use maknae_proto::launch::{SUBJECT_UID, TASK, WORKSPACE_ROOT};
 use maknae_proto::launch_wire::{
-    LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX,
+    Framed, LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX,
 };
 use maknae_proto::run_order::{
     NotStartedStep, RelayAttach, RelayTicket, RunDown, RunOrder, RunOutput, RunUp,
 };
-use maknae_proto::{Bytes, InvocationId, ProxyIdentityHex, WireObligation};
+use maknae_proto::{Bytes, InvocationId, ProxyIdentityHex, TaskId, WireAttr, WireObligation};
 use maknae_vault::framed::{read_framed, write_framed};
+use maknae_vault::standing::{serve_standing, Apply, Seat, StandingEnd, StopSet};
 use maknae_vault::{AuthenticatedStream, KernelOnly, PeerCreds, PlaneListener};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -31,7 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
@@ -41,6 +44,8 @@ pub type RelayPeer =
 
 pub const ORDER_IO_WITHIN: Duration = Duration::from_secs(10);
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
+/// Order connections from accept to their first frame.
+pub const OPENING: usize = 8;
 /// Order and relay connections served at once, each.
 pub const CONNECTIONS: usize = 4 * crate::MAX_CONCURRENT_LAUNCHES;
 const TICK: Duration = Duration::from_secs(1);
@@ -84,9 +89,29 @@ pub struct Subject {
     pub launch: Arc<dyn Launch>,
 }
 
+/// The agent an order's scope must name at this member. No signed field names an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Serves {
+    People,
+    Agent(String),
+    /// Every agent: which one is not checked.
+    Agents,
+}
+
+impl Serves {
+    fn admits(&self, agent: Option<&str>) -> bool {
+        match (self, agent) {
+            (Serves::People, named) => named.is_none(),
+            (Serves::Agent(own), named) => named == Some(own.as_str()),
+            (Serves::Agents, named) => named.is_some(),
+        }
+    }
+}
+
 pub trait Orders: Send + Sync + 'static {
     /// May block on lookups; refused with the code the order is answered with.
     fn subject(&self, signed: &WireObligation) -> Result<Subject, LaunchRefusalCode>;
+    fn serves(&self) -> Serves;
 }
 
 type Admission = (
@@ -128,6 +153,7 @@ struct Delivery {
 struct Live {
     invocation: InvocationId,
     obligation: WireObligation,
+    scope: WorkScope,
     gate: Arc<Gate>,
     delivery: Mutex<Delivery>,
     relay_set: watch::Sender<()>,
@@ -142,6 +168,31 @@ impl Live {
     }
 }
 
+/// The launches in memory and the stop state, under one lock: a launch is registered, and the
+/// stops are swapped and the covered launches collected, only while it is held.
+#[derive(Default)]
+struct Registry {
+    live: BTreeMap<InvocationId, Arc<Live>>,
+    stops: StopSet,
+    /// Whether any stop is in force, which refuses held output that names no scope.
+    any_in_force: bool,
+}
+
+impl Registry {
+    fn withholding(&self, scope: Option<&WorkScope>) -> bool {
+        match scope {
+            Some(scope) => self.stops.refusing(scope).is_some(),
+            None => self.any_in_force,
+        }
+    }
+
+    fn cutting(&self) -> impl Iterator<Item = &Arc<Live>> {
+        self.live
+            .values()
+            .filter(|live| self.stops.cutting(&live.scope).is_some())
+    }
+}
+
 pub struct OrderServer {
     orders: Arc<dyn Orders>,
     kernel: KernelOnly,
@@ -150,7 +201,8 @@ pub struct OrderServer {
     say: Say,
     relay_peer: RelayPeer,
     within: Duration,
-    running: Mutex<BTreeMap<InvocationId, Arc<Live>>>,
+    running: Mutex<Registry>,
+    seat: Seat,
     tickets: Mutex<BTreeMap<InvocationId, Pending>>,
     tickets_set: watch::Sender<()>,
     serial: std::sync::atomic::AtomicU64,
@@ -225,6 +277,13 @@ fn frames_of(outcome: &HeldLaunch) -> Vec<RunOutput> {
     frames
 }
 
+async fn down<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T, within: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(within, write_framed(w, v)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Whether every frame was written within `within`.
 async fn send_output(relay: &mut UnixStream, frames: &[RunOutput], within: Duration) -> bool {
     let sent = async {
@@ -273,6 +332,7 @@ impl OrderServer {
             relay_peer,
             within,
             running: Mutex::default(),
+            seat: Seat::new(),
             tickets: Mutex::default(),
             tickets_set: watch::channel(()).0,
             serial: std::sync::atomic::AtomicU64::new(0),
@@ -299,7 +359,7 @@ impl OrderServer {
         }
     }
 
-    fn running(&self) -> MutexGuard<'_, BTreeMap<InvocationId, Arc<Live>>> {
+    fn running(&self) -> MutexGuard<'_, Registry> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -361,6 +421,15 @@ impl OrderServer {
         tokio::time::timeout(self.within, wait).await.ok().flatten()
     }
 
+    /// Output or a diagnostic is withheld while a stop covers `scope`; an end alone is not.
+    fn withheld(&self, scope: Option<&WorkScope>, frames: &[RunOutput]) -> bool {
+        let carries = frames.iter().any(|frame| match frame {
+            RunOutput::Chunk { .. } | RunOutput::Diagnostic(_) => true,
+            RunOutput::End { .. } => false,
+        });
+        carries && self.running().withholding(scope)
+    }
+
     async fn relay_for(&self, invocation: InvocationId, ticket: RelayTicket) -> Option<UnixStream> {
         let (serial, rx) = self.expect(invocation, ticket);
         let got = tokio::time::timeout(self.within, rx).await;
@@ -420,30 +489,84 @@ impl OrderServer {
         }
     }
 
-    /// One order connection: refused before its first frame unless its peer is the kernel.
-    pub async fn order(self: &Arc<Self>, mut stream: AuthenticatedStream) {
+    /// One order connection: refused before its first frame unless its peer is the kernel. Its
+    /// `opening` permit is let go at the first frame; an order or reattach then takes one of
+    /// `connections` or is refused busy, and the control session takes none.
+    async fn order(
+        self: &Arc<Self>,
+        mut stream: AuthenticatedStream,
+        opening: OwnedSemaphorePermit,
+        connections: &Arc<Semaphore>,
+    ) {
         if let Err(why) = self.kernel.admit(&stream) {
             let uid = stream.peer_creds().uid;
             self.refused_order(uid, why);
             return;
         }
         let first = tokio::time::timeout(self.within, read_framed::<RunUp, _>(&mut stream)).await;
+        drop(opening);
         let Ok(Ok(first)) = first else {
             return;
         };
         let workspace = stream.delegated().take();
+        let invocation = match &first {
+            RunUp::Order(order) => order.invocation,
+            RunUp::Reattach { invocation, .. } => *invocation,
+            RunUp::Control => {
+                drop(workspace);
+                self.control(stream).await;
+                return;
+            }
+            RunUp::Delivered | RunUp::Stop | RunUp::Cut => {
+                drop(workspace);
+                let _ = down(
+                    &mut stream,
+                    &RunDown::Refused(LaunchRefusalCode::Frame),
+                    self.within,
+                )
+                .await;
+                return;
+            }
+        };
+        let Ok(_permit) = Arc::clone(connections).try_acquire_owned() else {
+            drop(workspace);
+            return self
+                .refuse(&mut stream, invocation, LaunchRefusalCode::Busy)
+                .await;
+        };
         match first {
             RunUp::Order(order) => self.fresh(stream, order, workspace).await,
             RunUp::Reattach { invocation, ticket } => {
                 drop(workspace);
                 self.reattach(stream, invocation, ticket).await;
             }
-            RunUp::Delivered | RunUp::Stop | RunUp::Control => {
-                drop(workspace);
-                let _ =
-                    write_framed(&mut stream, &RunDown::Refused(LaunchRefusalCode::Frame)).await;
-            }
+            RunUp::Delivered | RunUp::Stop | RunUp::Control | RunUp::Cut => {}
         }
+    }
+
+    /// The kernel's standing session on this member.
+    pub async fn control<S>(self: &Arc<Self>, stream: S) -> StandingEnd
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let apply: Arc<dyn Apply> = Arc::clone(self) as Arc<dyn Apply>;
+        let end = serve_standing(stream, &self.seat, apply, self.within).await;
+        (self.say)(&format!("the kernel's control session ended: {end:?}"));
+        end
+    }
+
+    /// Swaps the stops with `swap` and cuts the launches they then cover.
+    fn cut(&self, swap: impl FnOnce(&mut StopSet), any_in_force: bool) -> Vec<Arc<Live>> {
+        let covered: Vec<Arc<Live>> = {
+            let mut registry = self.running();
+            swap(&mut registry.stops);
+            registry.any_in_force = any_in_force;
+            registry.cutting().cloned().collect()
+        };
+        for live in &covered {
+            live.gate.isolate(live.invocation);
+        }
+        covered
     }
 
     async fn refuse(
@@ -457,7 +580,7 @@ impl OrderServer {
             invocation.to_hex(),
             code.as_str()
         ));
-        let _ = write_framed(stream, &RunDown::Refused(code)).await;
+        down(stream, &RunDown::Refused(code), self.within).await;
     }
 
     async fn fresh(
@@ -474,15 +597,10 @@ impl OrderServer {
             Ok(admission) => admission,
             Err(code) => return self.refuse(&mut stream, invocation, code).await,
         };
-        if write_framed(&mut stream, &RunDown::Accepted).await.is_err() {
-            (self.say)(&format!(
-                "launch {} accepted with its kernel gone",
-                invocation.to_hex()
-            ));
-        }
         let live = Arc::new(Live {
             invocation,
             obligation: order.obligation,
+            scope: order.scope,
             gate: Arc::clone(&subject.gate),
             delivery: Mutex::new(Delivery {
                 relay: Some(relay),
@@ -493,7 +611,28 @@ impl OrderServer {
             ended: watch::channel(None).0,
             settled: watch::channel(false).0,
         });
-        self.running().insert(invocation, Arc::clone(&live));
+        let stopped = {
+            let mut registry = self.running();
+            let stopped = registry.stops.refusing(&live.scope);
+            if stopped.is_none() {
+                registry.live.insert(invocation, Arc::clone(&live));
+            }
+            stopped
+        };
+        if stopped.is_some() {
+            subject.gate.isolate(invocation);
+            drop((admitted, credentials, inputs, workspace, live));
+            return self
+                .refuse(&mut stream, invocation, LaunchRefusalCode::Stopped)
+                .await;
+        }
+        self.at("fresh.registered").await;
+        if !down(&mut stream, &RunDown::Accepted, self.within).await {
+            (self.say)(&format!(
+                "launch {} accepted with its kernel gone",
+                invocation.to_hex()
+            ));
+        }
         let server = Arc::clone(self);
         let run = Arc::clone(&live);
         tokio::spawn(async move {
@@ -520,8 +659,13 @@ impl OrderServer {
         workspace: Option<OwnedFd>,
         relay: oneshot::Receiver<UnixStream>,
     ) -> Result<Admission, LaunchRefusalCode> {
-        if invocation_of(&order.obligation) != Some(order.invocation) {
+        if invocation_of(&order.obligation) != Some(order.invocation)
+            || !scope_agrees(order, &self.orders.serves())
+        {
             return Err(LaunchRefusalCode::Frame);
+        }
+        if self.running().stops.refusing(&order.scope).is_some() {
+            return Err(LaunchRefusalCode::Stopped);
         }
         if workspace.is_some() && !order.obligation.params.contains_key(WORKSPACE_ROOT) {
             return Err(LaunchRefusalCode::WorkspaceMismatch);
@@ -669,11 +813,17 @@ impl OrderServer {
             diagnostic: cause.as_ref().map(|c| diagnostic(&filter, c)),
             obligation: live.obligation.clone(),
             output: screened(&filter, output),
+            scope: Some(live.scope.clone()),
         };
         let frames = frames_of(&outcome);
         let mut outcome = Some(outcome);
         let mut sent = false;
         while let Some(mut relay) = self.relay_or_publish(&live, &mut outcome).await {
+            self.at("run.relay").await;
+            if self.withheld(Some(&live.scope), &frames) {
+                drop(relay);
+                continue;
+            }
             if send_output(&mut relay, &frames, self.within).await {
                 sent = true;
                 self.at("run.sent").await;
@@ -729,7 +879,7 @@ impl OrderServer {
             self.hold(live.invocation, outcome).await;
         }
         live.settled.send_replace(true);
-        self.running().remove(&live.invocation);
+        self.running().live.remove(&live.invocation);
     }
 
     async fn hold(&self, invocation: InvocationId, outcome: HeldLaunch) {
@@ -756,7 +906,7 @@ impl OrderServer {
         if delivered {
             live.settled.send_replace(true);
             self.at("delivered.settled").await;
-            self.running().remove(&live.invocation);
+            self.running().live.remove(&live.invocation);
             self.delivered(live.invocation).await;
         } else {
             self.settle(live, false).await;
@@ -802,10 +952,11 @@ impl OrderServer {
                     live.delivery().stopped = true;
                     live.gate.stop_launch(live.invocation);
                 }
+                Some(RunUp::Cut) => live.gate.isolate(live.invocation),
                 Some(RunUp::Delivered) => {}
                 Some(RunUp::Order(_) | RunUp::Reattach { .. } | RunUp::Control) => {
                     let refused = RunDown::Refused(LaunchRefusalCode::Frame);
-                    let _ = write_framed(&mut writer, &refused).await;
+                    down(&mut writer, &refused, self.within).await;
                     break None;
                 }
                 None => break None,
@@ -813,7 +964,7 @@ impl OrderServer {
         };
         let delivered = match answered {
             Some(end) => {
-                write_framed(&mut writer, &reply_of(&end)).await.is_ok()
+                down(&mut writer, &reply_of(&end), self.within).await
                     && self.await_delivered(&mut up, &mut writer).await
             }
             None => false,
@@ -833,10 +984,14 @@ impl OrderServer {
             loop {
                 match up.recv().await {
                     Some(RunUp::Delivered) => return true,
-                    Some(RunUp::Stop) => {}
+                    Some(RunUp::Stop | RunUp::Cut) => {}
                     Some(RunUp::Order(_) | RunUp::Reattach { .. } | RunUp::Control) => {
-                        let _ =
-                            write_framed(writer, &RunDown::Refused(LaunchRefusalCode::Frame)).await;
+                        down(
+                            writer,
+                            &RunDown::Refused(LaunchRefusalCode::Frame),
+                            self.within,
+                        )
+                        .await;
                         return false;
                     }
                     None => return false,
@@ -853,8 +1008,19 @@ impl OrderServer {
         invocation: InvocationId,
         ticket: RelayTicket,
     ) {
-        let live = self.running().get(&invocation).cloned();
-        if let Some(live) = live {
+        let found = {
+            let registry = self.running();
+            registry.live.get(&invocation).map(|live| {
+                let stopped = registry.stops.refusing(&live.scope).is_some();
+                (Arc::clone(live), stopped)
+            })
+        };
+        if let Some((_, true)) = found {
+            return self
+                .refuse(&mut stream, invocation, LaunchRefusalCode::Stopped)
+                .await;
+        }
+        if let Some((live, _)) = found {
             enum Found {
                 Running(u64, oneshot::Receiver<UnixStream>),
                 Ended(RunDown, Vec<RunOutput>),
@@ -900,14 +1066,23 @@ impl OrderServer {
         let held = Arc::clone(&self.held);
         let found = tokio::task::spawn_blocking(move || held.get(invocation)).await;
         let Ok(Some(held)) = found else {
-            let _ = write_framed(&mut stream, &RunDown::Unknown).await;
+            down(&mut stream, &RunDown::Unknown, self.within).await;
             return;
         };
-        if write_framed(&mut stream, &held_reply(&held)).await.is_err() {
+        let frames = frames_of(&held);
+        if self.withheld(held.scope.as_ref(), &frames) {
+            return self
+                .refuse(&mut stream, invocation, LaunchRefusalCode::Stopped)
+                .await;
+        }
+        if !down(&mut stream, &held_reply(&held), self.within).await {
             return;
         }
         if let Some(mut relay) = self.relay_for(invocation, ticket).await {
-            send_output(&mut relay, &frames_of(&held), self.within).await;
+            if self.withheld(held.scope.as_ref(), &frames) {
+                return;
+            }
+            send_output(&mut relay, &frames, self.within).await;
         }
         let (reader, mut writer) = tokio::io::split(stream);
         let (mut up, _reading) = Self::frames_up(reader);
@@ -943,7 +1118,7 @@ impl OrderServer {
         let running = RunDown::Running {
             obligation: live.obligation.clone(),
         };
-        if write_framed(&mut stream, &running).await.is_err() {
+        if !down(&mut stream, &running, self.within).await {
             self.forget(live.invocation, serial);
             return self.detach(&live, false).await;
         }
@@ -959,10 +1134,14 @@ impl OrderServer {
         reply: RunDown,
         frames: Vec<RunOutput>,
     ) {
-        if write_framed(&mut stream, &reply).await.is_err() {
+        if !down(&mut stream, &reply, self.within).await {
             return self.detach(&live, false).await;
         }
         let sent = match self.relay_for(live.invocation, ticket).await {
+            Some(relay) if self.withheld(Some(&live.scope), &frames) => {
+                drop(relay);
+                return self.detach(&live, false).await;
+            }
             Some(mut relay) => send_output(&mut relay, &frames, self.within).await,
             None => false,
         };
@@ -976,11 +1155,12 @@ impl OrderServer {
         self.detach(&live, delivered).await;
     }
 
-    /// Serves order connections from `listener` until it fails; past [`CONNECTIONS`] a
-    /// connection is dropped before its handshake.
+    /// Serves order connections from `listener` until it fails; past [`OPENING`] connections
+    /// not yet at their first frame, a connection is dropped before its handshake.
     pub async fn serve_orders(self: Arc<Self>, listener: PlaneListener) -> io::Error {
         let listener = Arc::new(listener);
-        let permits = Arc::new(Semaphore::new(CONNECTIONS));
+        let opening = Arc::new(Semaphore::new(OPENING));
+        let connections = Arc::new(Semaphore::new(CONNECTIONS));
         let mut ticks = tokio::time::interval(TICK);
         let mut sweep: Option<tokio::task::JoinHandle<()>> = None;
         loop {
@@ -1000,16 +1180,16 @@ impl OrderServer {
                         self.refused_order(creds.uid, maknae_vault::RejectReason::NotTheKernel);
                         continue;
                     }
-                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    let Ok(permit) = Arc::clone(&opening).try_acquire_owned() else {
                         continue;
                     };
                     let server = Arc::clone(&self);
                     let listener = Arc::clone(&listener);
+                    let connections = Arc::clone(&connections);
                     tokio::spawn(async move {
-                        let _permit = permit;
                         let uid = creds.uid;
                         match listener.finish_handshake(raw, creds, HANDSHAKE_WITHIN).await {
-                            Ok(stream) => server.order(stream).await,
+                            Ok(stream) => server.order(stream, permit, &connections).await,
                             Err(why) => server.refused_order(uid, why.reason),
                         }
                     });
@@ -1050,7 +1230,7 @@ impl OrderServer {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn running_ids(&self) -> Vec<InvocationId> {
-        self.running().keys().copied().collect()
+        self.running().live.keys().copied().collect()
     }
 
     #[cfg(test)]
@@ -1063,6 +1243,65 @@ impl OrderServer {
             .insert(point, (reached, wait));
         (at, go)
     }
+}
+
+/// Whether every covered launch has ended within [`APPLY_WITHIN`].
+async fn ended(covered: Vec<Arc<Live>>) -> Result<(), ApplyFailure> {
+    let all = async {
+        for live in covered {
+            let mut ended = live.ended.subscribe();
+            let _ = ended.wait_for(Option::is_some).await;
+        }
+    };
+    tokio::time::timeout(APPLY_WITHIN, all)
+        .await
+        .map_err(|_| ApplyFailure::StillRunning)
+}
+
+impl Apply for OrderServer {
+    fn apply(&self, state: State<Resource>) -> BoxFuture<'_, Result<(), ApplyFailure>> {
+        let any_in_force = !state.stopped.is_empty();
+        let covered = self.cut(|stops| stops.replace(state.stopped), any_in_force);
+        Box::pin(ended(covered))
+    }
+
+    fn settled(&self) -> bool {
+        let registry = self.running();
+        let mut covered = registry.cutting();
+        !covered.any(|live| live.ended.borrow().is_none())
+    }
+
+    fn stop_everything(&self) -> BoxFuture<'_, ()> {
+        let covered = self.cut(StopSet::stop_everything, true);
+        Box::pin(async move {
+            let _ = ended(covered).await;
+        })
+    }
+}
+
+fn signed_uid(signed: &WireObligation) -> Option<u32> {
+    match signed.params.get(SUBJECT_UID)? {
+        WireAttr::Int(uid) => u32::try_from(*uid).ok(),
+        WireAttr::Str(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_) => None,
+    }
+}
+
+/// The task the obligation is signed for; `Err` when the field is there and names none.
+fn signed_task(signed: &WireObligation) -> Result<Option<TaskId>, ()> {
+    match signed.params.get(TASK) {
+        None => Ok(None),
+        Some(WireAttr::Str(task)) => task.parse().map(Some).map_err(|_| ()),
+        Some(WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_)) => {
+            Err(())
+        }
+    }
+}
+
+/// The scope names the signed subject and task, and an agent this member serves.
+fn scope_agrees(order: &RunOrder, serves: &Serves) -> bool {
+    signed_uid(&order.obligation) == Some(order.scope.uid)
+        && signed_task(&order.obligation) == Ok(order.scope.task.map(|t| t.task))
+        && serves.admits(order.scope.agent.as_deref())
 }
 
 #[cfg(test)]

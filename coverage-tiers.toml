@@ -631,6 +631,7 @@ files = [
   # opens a connection maknaed refused, outlives its expiry, or loses its outcome record.
   "bins/maknae-proxy/src/audit.rs",
   "bins/maknae-proxy/src/boot.rs",
+  "bins/maknae-proxy/src/control.rs",
   "bins/maknae-proxy/src/hop.rs",
   "bins/maknae-proxy/src/kernel.rs",
   "bins/maknae-proxy/src/policy.rs",
@@ -720,7 +721,7 @@ mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kerne
 # Contract: every key MUST appear in mutants_crates; every value MUST be a
 # list of strings; an absent table is legal. Validated in coverage-tiers.sh's
 # prologue (BOTH lanes).
-mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"], maknae-launch = ["test-support"] }
+mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"], maknae-launch = ["test-support"], maknae-proxy = ["test-support"] }
 
 [t2]
 floor_production_region = 90
@@ -926,7 +927,7 @@ why = "#629: the production assembly over a live Vault and kernel: the AgentLogi
 
 [[t3]]
 path = "bins/maknae-proxy/src/main.rs"
-why = "#566: thin main: arg parse + proxy.yaml load + the _maknae uid resolve + runtime + listener bind + signal-driven drain; every refusal is exit 1, and proxy.yaml must be root-owned, which no unit test can create. The assembly and the bounds and capacity mapping are T1 in boot.rs, exercised end to end against a fake maknaed there"
+why = "#566: thin main: arg parse + proxy.yaml and proxy/plane.yaml load + the _maknae uid and gid resolve + runtime + listener bind + the control socket + signal-driven drain; every refusal is exit 1, and both files must be root-owned, which no unit test can create. The assembly and the bounds and capacity mapping are T1 in boot.rs, exercised end to end against a fake maknaed there; the plane login, the leaf, the control endpoint and the retirement are T1 in control.rs. #875: the order (crypto installed and the plane loaded before anything listens, the leaf minted before the endpoint serves) is pinned by a source-order test in its own test module"
 
 [[t3]]
 path = "bins/maknaed/src/main.rs"
@@ -962,7 +963,15 @@ why = "test-only fixtures shared by the kernel's module test suites (the gate re
 
 [[t3]]
 path = "bins/maknae-proxy/src/test_fakes.rs"
-why = "#566: the fake maknaed and the captured journal shared by maknae-proxy's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod fake`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
+why = "#566: the fake maknaed and the captured journal shared by maknae-proxy's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod fake`); declared under `#[cfg(test)]` in lib.rs, so it has no production regions. #875: also the test PKI and the kernel's end of a standing session"
+
+[[t3]]
+path = "bins/maknae-proxy/src/lib.rs"
+why = "#875: crate rustdoc, module declarations and the test-support re-export only; no executable production regions, same treatment as maknae-launch/src/lib.rs"
+
+[[t3]]
+path = "bins/maknae-proxy/src/control/tests.rs"
+why = "#875: control.rs's test suite, a file of its own so control.rs stays readable; it is `#![cfg(test)]` and declared under `#[cfg(test)]` in control.rs, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-egress/src/test_frames.rs"

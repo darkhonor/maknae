@@ -387,6 +387,7 @@ async fn delivered(
                 Some(RunUp::Order(_)) => return Settled::Unexpected("Order"),
                 Some(RunUp::Reattach { .. }) => return Settled::Unexpected("Reattach"),
                 Some(RunUp::Control) => return Settled::Unexpected("Control"),
+                Some(RunUp::Cut) => return Settled::Unexpected("Cut"),
                 None => return Settled::KernelClosed,
             }
         }
@@ -412,7 +413,7 @@ async fn order(mut stream: AuthenticatedStream, shared: Arc<Shared>) {
         RunUp::Reattach { invocation, ticket } => {
             reattach(stream, shared, invocation, ticket).await
         }
-        RunUp::Delivered | RunUp::Stop | RunUp::Control => {}
+        RunUp::Delivered | RunUp::Stop | RunUp::Control | RunUp::Cut => {}
     }
 }
 

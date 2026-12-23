@@ -485,4 +485,15 @@ mod tests {
             assert!(!view.board(&id("suga")), "{wrapper}: unknown");
         }
     }
+
+    #[test]
+    fn the_snapshot_view_lists_a_contained_person_and_a_contained_enrolled_agent() {
+        let (_g, pdp) = crate::test_fixtures::shipped_composition_with(
+            "",
+            Some("schema_version: 1\nbindings:\n  adversary: [{uid: 4242}, {uid: 2001}]\n"),
+        );
+        let view = SnapshotEnrollment(Arc::new(pdp));
+        assert_eq!(view.agent_uid(&id("hobi")), Some(2001));
+        assert_eq!(view.contained_uids(), [2001, 4242].into());
+    }
 }

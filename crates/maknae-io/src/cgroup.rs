@@ -272,7 +272,11 @@ mod fake {
         failing: Vec<CgroupOp>,
     }
 
-    /// Records every call; its children share the record.
+    /// Past this many calls a fake's record panics rather than grow, so a loop without end
+    /// fails its test instead of exhausting the host.
+    pub const RECORDED_MAX: usize = 100_000;
+
+    /// Records every call, up to [`RECORDED_MAX`]; its children share the record.
     #[derive(Clone)]
     pub struct RecordingCgroup {
         relative: String,
@@ -323,6 +327,10 @@ mod fake {
 
         fn record(&self, op: CgroupOp, call: CgroupCall) -> io::Result<()> {
             self.with(|s| {
+                assert!(
+                    s.calls.len() < RECORDED_MAX,
+                    "{RECORDED_MAX} cgroup calls recorded: a loop without end"
+                );
                 s.calls.push(call);
                 if s.failing.contains(&op) {
                     Err(io::Error::other("injected cgroup failure"))
@@ -439,11 +447,23 @@ mod fake {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub use fake::{CgroupCall, CgroupOp, RecordingCgroup};
+pub use fake::{CgroupCall, CgroupOp, RecordingCgroup, RECORDED_MAX};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fake_records_up_to_its_bound_and_panics_past_it() {
+        let cgroup = RecordingCgroup::new("/user.slice");
+        for _ in 0..RECORDED_MAX {
+            let _ = cgroup.populated();
+        }
+        assert_eq!(cgroup.calls().len(), RECORDED_MAX);
+        let past = std::panic::catch_unwind(|| cgroup.populated()).unwrap_err();
+        let why = past.downcast_ref::<String>().unwrap();
+        assert!(why.contains("a loop without end"), "{why}");
+    }
 
     #[test]
     fn the_own_cgroup_is_the_unified_line() {

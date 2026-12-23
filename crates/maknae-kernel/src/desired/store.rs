@@ -1,5 +1,6 @@
 //! The control store at rest: one sealed blob per component, its generation and the
-//! content last published to it, and one for the cuts, the backlog and the ordinal.
+//! content last published to it, and one for the cuts, the backlog, the ordinal and the
+//! components held.
 use std::collections::{BTreeMap, BTreeSet};
 
 use maknae_config::AgentId;
@@ -98,6 +99,7 @@ struct CutsRecord {
     ordinal: u64,
     cuts: Vec<CutRecord>,
     backlog: Vec<(StoredComponent, String)>,
+    held: Vec<StoredComponent>,
 }
 
 /// A component's generation and the content last published to it.
@@ -114,6 +116,7 @@ pub(crate) struct Loaded {
     pub(crate) cuts: BTreeMap<TaskId, Cut>,
     pub(crate) backlog: Backlog,
     pub(crate) ordinal: u64,
+    pub(crate) held: BTreeSet<Component>,
 }
 
 fn refused(name: &str, why: impl std::fmt::Display) -> StoreError {
@@ -186,6 +189,9 @@ fn decode_cuts(rec: CutsRecord, into: &mut Loaded) -> Result<(), String> {
     for (c, a) in rec.backlog {
         into.backlog.0.insert((c.component()?, agent(a)?));
     }
+    for c in rec.held {
+        into.held.insert(c.component()?);
+    }
     Ok(())
 }
 
@@ -209,6 +215,7 @@ pub(crate) fn encode_cuts(
     ordinal: u64,
     cuts: &BTreeMap<TaskId, Cut>,
     backlog: &Backlog,
+    held: &BTreeSet<Component>,
 ) -> Result<maknae_io::Zeroizing<Vec<u8>>, StoreError> {
     encode(&CutsRecord {
         ordinal,
@@ -227,5 +234,6 @@ pub(crate) fn encode_cuts(
             .iter()
             .map(|(c, a)| (StoredComponent::of(c), a.as_str().to_owned()))
             .collect(),
+        held: held.iter().map(StoredComponent::of).collect(),
     })
 }

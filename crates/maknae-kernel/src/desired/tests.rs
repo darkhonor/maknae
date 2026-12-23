@@ -796,6 +796,7 @@ async fn the_refresher_publishes_on_a_wake_a_stop_and_each_poll() {
         Arc::new(crate::enrollment::FixedEnrollment(Default::default()));
     let mut egress = d.member(&Component::Egress);
     let refresher = tokio::spawn(Arc::clone(&d).run(Arc::clone(&tasks), view));
+    tokio::time::sleep(Duration::from_millis(1)).await;
     d.inject_site(true);
     tokio::time::timeout(Duration::from_millis(100), egress.changed())
         .await
@@ -812,4 +813,102 @@ async fn the_refresher_publishes_on_a_wake_a_stop_and_each_poll() {
     .unwrap();
     assert!(egress.borrow().stopped.is_empty());
     refresher.abort();
+}
+
+#[test]
+fn a_restart_owes_nothing_again_to_the_components_it_held() {
+    let (blobs, d) = one_cut();
+    for c in [Component::Egress, Component::Proxy] {
+        d.acknowledged(&c, &through(&d, &c));
+    }
+    assert!(owed(&d, 1).is_empty());
+    let before = [state(&d, &Component::Egress), state(&d, &Component::Proxy)];
+    d.save().unwrap();
+    let again = open(&blobs, EPOCH + 1);
+    assert!(
+        again.reconcile(egress_proxy()).is_empty(),
+        "no generation moves"
+    );
+    assert!(owed(&again, 1).is_empty(), "nothing is owed again");
+    assert_eq!(
+        [
+            state(&again, &Component::Egress),
+            state(&again, &Component::Proxy)
+        ],
+        before
+    );
+    let mut wider = egress_proxy();
+    wider.insert(Component::Runner(Audience::Agents));
+    again.reconcile(wider);
+    assert_eq!(
+        owed(&again, 1),
+        [Component::Runner(Audience::Agents)].into(),
+        "a component added later is still owed every stored cut routed to it"
+    );
+}
+
+#[test]
+fn a_replacement_cut_keeps_what_the_lower_run_was_still_owed_unless_a_backlog_covers_it() {
+    let (_blobs, d) = fresh();
+    let helper = Component::Helper(id("hobi"));
+    let mut held = egress_proxy();
+    held.insert(helper.clone());
+    d.reconcile(held);
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    assert!(owed(&d, 1).contains(&helper));
+    d.publish(&working(&[run(1, 2)]), vec![cut_of("jin", 1, 2)]);
+    let mut want = egress_proxy();
+    want.insert(helper.clone());
+    assert_eq!(owed(&d, 1), want, "jin's run is still owed hobi's helper");
+    d.lock().backlog.0.insert((helper.clone(), id("jin")));
+    d.publish(&working(&[run(1, 3)]), vec![cut_of("jin", 1, 3)]);
+    assert_eq!(owed(&d, 1), egress_proxy());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_saver_ends_with_the_refresher() {
+    let (_blobs, d) = fresh();
+    let d = Arc::new(d);
+    let tasks = Arc::new(TaskStore::new());
+    let view: Arc<dyn EnrollmentView> =
+        Arc::new(crate::enrollment::FixedEnrollment(Default::default()));
+    let refresher = tokio::spawn(Arc::clone(&d).run(tasks, view));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(Arc::strong_count(&d), 3, "the refresher and the saver");
+    refresher.abort();
+    let _ = refresher.await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(Arc::strong_count(&d), 1);
+}
+
+/// One tasker stops and resubmits against `agents` while egress never answers, `batch`
+/// stops to a pass.
+fn stop_and_resubmit(agents: &[&str], rounds: u32, batch: u32) {
+    let (_blobs, d) = fresh();
+    d.reconcile([Component::Egress].into());
+    let mut runs = Vec::new();
+    for first in (0..rounds).step_by(batch as usize) {
+        let cuts: Vec<NewCut> = (first..(first + batch).min(rounds))
+            .map(|n| cut_of(agents[n as usize % agents.len()], n, 1))
+            .collect();
+        runs.extend(cuts.iter().map(|c| c.run));
+        d.publish(&working(&runs), cuts);
+        let (_, stopped) = state(&d, &Component::Egress);
+        assert!(
+            stopped.len() <= maknae_proto::desired::MEMBER_STOPPED_MAX,
+            "round {first}: over the cap"
+        );
+        assert!(
+            !stopped.contains(&Resource::Site),
+            "round {first}: the site"
+        );
+    }
+}
+
+#[test]
+fn one_taskers_stop_and_resubmit_loop_never_makes_the_site() {
+    stop_and_resubmit(&["hobi"], 600, 1);
+    let several: Vec<String> = (0..17).map(|i| format!("agent{i}")).collect();
+    let several: Vec<&str> = several.iter().map(String::as_str).collect();
+    stop_and_resubmit(&several, 17 * 260, 34);
 }

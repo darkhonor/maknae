@@ -1,10 +1,10 @@
-//! What one component holds stopped: D2's routing over the facts, the cuts it owes and its
+//! What one component holds stopped: the facts routed to it, the cuts it owes and its
 //! backlog entries, coarsened past its wire cap and never truncated.
 use std::collections::{BTreeMap, BTreeSet};
 
 use maknae_config::AgentId;
 use maknae_proto::desired::{
-    AgentResource, Resource, TaskRun, AGENT_STOPPED_MAX, MEMBER_STOPPED_MAX,
+    AgentResource, Resource, TaskRun, WorkScope, AGENT_STOPPED_MAX, MEMBER_STOPPED_MAX,
 };
 use maknae_vault::Audience;
 
@@ -42,33 +42,29 @@ impl Projection {
 
     /// Whether a component holding this has cut `cut`'s run.
     pub(crate) fn covers(&self, cut: &Cut) -> bool {
-        let at = |t: &TaskRun| t.task == cut.run.task && t.run >= cut.run.run;
-        match self {
-            Projection::Agent(set) => set.iter().any(|r| match r {
-                AgentResource::Task(t) => at(t),
-                AgentResource::Agent | AgentResource::Site => true,
-            }),
-            Projection::Member(set) => set.iter().any(|r| match r {
-                Resource::Task(t) => at(t),
-                Resource::Agent(a) => a == cut.agent.as_str(),
-                Resource::User(_) => false,
-                Resource::Site => true,
-            }),
-        }
+        self.covering(&cut.agent, Some(cut.run))
     }
 
     /// Whether a component holding this has cut all of `agent`'s work.
     pub(crate) fn stops_agent(&self, agent: &AgentId) -> bool {
-        match self {
-            Projection::Agent(set) => set
+        self.covering(agent, None)
+    }
+
+    fn covering(&self, agent: &AgentId, task: Option<TaskRun>) -> bool {
+        let entries: Vec<Resource> = match self {
+            Projection::Agent(set) => set.iter().map(|r| r.for_member(agent.as_str())).collect(),
+            Projection::Member(set) => set
                 .iter()
-                .any(|r| matches!(r, AgentResource::Agent | AgentResource::Site)),
-            Projection::Member(set) => set.iter().any(|r| match r {
-                Resource::Agent(a) => a == agent.as_str(),
-                Resource::Site => true,
-                Resource::Task(_) | Resource::User(_) => false,
-            }),
-        }
+                .filter(|r| !matches!(r, Resource::User(_)))
+                .cloned()
+                .collect(),
+        };
+        let scope = WorkScope {
+            uid: 0,
+            agent: Some(agent.as_str().to_owned()),
+            task,
+        };
+        scope.covering(&entries).is_some()
     }
 }
 
@@ -198,6 +194,9 @@ fn member_projection(
         };
         tasks.remove(&busiest);
         whole.insert(busiest);
+    }
+    if len(&tasks, &whole) > MEMBER_STOPPED_MAX {
+        return [Resource::Site].into();
     }
     let mut set: BTreeSet<Resource> = tasks.into_values().flatten().map(Resource::Task).collect();
     set.extend(
@@ -511,6 +510,104 @@ mod tests {
         assert!(!exact.contains(&Resource::Agent("hobi".into())));
     }
 
+    fn agents(n: u32) -> Vec<AgentId> {
+        (0..n).map(|i| id(&format!("agent{i}"))).collect()
+    }
+
+    #[test]
+    fn a_member_still_past_its_cap_with_no_task_entries_left_holds_the_site() {
+        let people = StopFacts {
+            people: (0..=MEMBER_STOPPED_MAX as u32).collect(),
+            ..StopFacts::default()
+        };
+        let got = member(project(
+            &people,
+            &[],
+            &Backlog::default(),
+            &Component::Egress,
+        ));
+        assert_eq!(got, [Resource::Site].into());
+        let mut mixed = StopFacts {
+            people: (0..4000).collect(),
+            ..StopFacts::default()
+        };
+        for (n, agent) in agents(100).into_iter().enumerate() {
+            mixed.held.insert(task(n as u32), HeldRun { agent, run: 1 });
+        }
+        let got = member(project(
+            &mixed,
+            &[],
+            &Backlog::default(),
+            &Component::Egress,
+        ));
+        assert_eq!(got, [Resource::Site].into());
+        let fits = StopFacts {
+            people: (0..MEMBER_STOPPED_MAX as u32).collect(),
+            ..StopFacts::default()
+        };
+        let got = member(project(&fits, &[], &Backlog::default(), &Component::Egress));
+        assert_eq!(got.len(), MEMBER_STOPPED_MAX, "at the cap");
+        assert!(!got.contains(&Resource::Site));
+        let elsewhere = member(project(
+            &people,
+            &[],
+            &Backlog::default(),
+            &Component::Helper(id("hobi")),
+        ));
+        assert!(
+            elsewhere.is_empty(),
+            "only the components the people route to"
+        );
+    }
+
+    #[test]
+    fn more_distinct_agents_than_the_cap_make_the_site() {
+        let many = agents(MEMBER_STOPPED_MAX as u32 + 1);
+        let mut facts = StopFacts::default();
+        for (n, agent) in many.iter().enumerate() {
+            facts.held.insert(
+                task(n as u32),
+                HeldRun {
+                    agent: agent.clone(),
+                    run: 1,
+                },
+            );
+        }
+        let got = member(project(
+            &facts,
+            &[],
+            &Backlog::default(),
+            &Component::Egress,
+        ));
+        assert_eq!(got, [Resource::Site].into(), "from task entries");
+        let backlog = Backlog(
+            many.iter()
+                .map(|a| (Component::Egress, a.clone()))
+                .collect(),
+        );
+        let got = member(project(
+            &StopFacts::default(),
+            &[],
+            &backlog,
+            &Component::Egress,
+        ));
+        assert_eq!(got, [Resource::Site].into(), "from a backlog");
+        let one_short = Backlog(
+            many[1..]
+                .iter()
+                .map(|a| (Component::Egress, a.clone()))
+                .collect(),
+        );
+        let got = member(project(
+            &StopFacts::default(),
+            &[],
+            &one_short,
+            &Component::Egress,
+        ));
+        assert_eq!(got.len(), MEMBER_STOPPED_MAX);
+        assert!(!got.contains(&Resource::Site));
+    }
+
     #[test]
     fn of_two_agents_equally_busy_past_the_cap_the_first_by_id_is_coarsened() {
         let mut held_runs = held("hobi", 0..2100);
@@ -564,6 +661,10 @@ mod tests {
         assert!(agent.stops_agent(&id("hobi")) && !agent.stops_agent(&id("jin")));
         let user = Projection::Member([Resource::User(2001)].into());
         assert!(!user.covers(&cut("hobi", 1)) && !user.stops_agent(&id("hobi")));
+        for uid in [0, u32::MAX] {
+            let user = Projection::Member([Resource::User(uid)].into());
+            assert!(!user.covers(&cut("hobi", 1)) && !user.stops_agent(&id("hobi")));
+        }
         let site = Projection::Member([Resource::Site].into());
         assert!(site.covers(&cut("jin", 1)) && site.stops_agent(&id("jin")));
         let own = Projection::Agent(

@@ -1,9 +1,9 @@
 //! The kernel's orders to a launch member (#874). The order connection is control plane: the
 //! kernel sends one `RunUp::Order` (the workspace descriptor rides it) or `RunUp::Reattach`, then
-//! `Stop` or `Delivered`, and the member answers `RunDown`; no field on it carries tool input,
-//! output or free text. The relay socket is data plane: the kernel sends `RelayAttach`, then the
-//! credential frame and `LaunchInputsWire` for a fresh order, and the member sends `RunOutput`.
-//! Each frame is a big-endian `u32` length, then exactly that much CBOR.
+//! `Stop`, `Cut` or `Delivered`, and the member answers `RunDown`; no field on it carries tool
+//! input, output or free text. The relay socket is data plane: the kernel sends `RelayAttach`,
+//! then the credential frame and `LaunchInputsWire` for a fresh order, and the member sends
+//! `RunOutput`. Each frame is a big-endian `u32` length, then exactly that much CBOR.
 use crate::component::{NotStartedCause, ReportText, RuntimeStep};
 use crate::desired::WorkScope;
 use crate::launch::{InvocationId, LAUNCH_FRAME_MAX};
@@ -125,6 +125,8 @@ pub enum RunUp {
     Stop,
     /// The member's standing session, not an order.
     Control,
+    /// Ends the launch at once, with no grace, as a stop state's cut does (#875).
+    Cut,
 }
 
 /// Where a launch that did not start failed, without the runtime's text.
@@ -393,6 +395,7 @@ mod tests {
             RunUp::Delivered,
             RunUp::Stop,
             RunUp::Control,
+            RunUp::Cut,
         ]
     }
 
@@ -464,6 +467,7 @@ mod tests {
             "Stop",
             "Stopped",
             "Control",
+            "Cut",
         ]
         .map(String::from)
         .to_vec();
@@ -552,7 +556,7 @@ mod tests {
             RunUp::Reattach { invocation, ticket } => {
                 let _: (InvocationId, RelayTicket) = (invocation, ticket);
             }
-            RunUp::Delivered | RunUp::Stop | RunUp::Control => {}
+            RunUp::Delivered | RunUp::Stop | RunUp::Control | RunUp::Cut => {}
         }
         match down {
             RunDown::Accepted | RunDown::Unknown => {}

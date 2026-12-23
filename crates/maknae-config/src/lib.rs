@@ -196,8 +196,9 @@ pub use proxy_cfg::{
     MACOS_PROXY_SOCKET_PATH, PROXY_CONTROL_SOCKET, PROXY_CONTROL_SOCKET_PATH, PROXY_SECTION,
 };
 pub use proxy_file::{
-    load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile,
-    ProxyUpstream, PROXY_FILE, PROXY_PATH,
+    load_proxy_file, load_proxy_plane, proxy_file_from_document, proxy_plane_from_document,
+    ProxyBounds, ProxyCapacity, ProxyFile, ProxyPlane, ProxyUpstream, PROXY_FILE, PROXY_PATH,
+    PROXY_PLANE_FILE,
 };
 pub use registries::{
     image_registry, registries_from_value, validate_image_ref, Endpoint, Registries, RegistryTls,

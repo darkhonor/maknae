@@ -17,6 +17,7 @@ pub mod throttle;
 
 pub use gate::{
     invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, Refusal, Registration,
+    StopFeed, FIRST_STATE_WITHIN,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gate::{Observations, Pause};

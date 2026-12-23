@@ -95,6 +95,10 @@ impl Orders for Nobody {
     fn subject(&self, _: &WireObligation) -> Result<Subject, LaunchRefusalCode> {
         Err(LaunchRefusalCode::NotMine)
     }
+
+    fn serves(&self) -> Serves {
+        Serves::People
+    }
 }
 
 /// `serve` over a fresh order socket and a relay listener whose accept fails once its peer
@@ -339,9 +343,11 @@ fn a_helper_takes_orders_for_its_own_uid_alone() {
     let launch: Arc<dyn Launch> = Arc::new(NoLaunch);
     let orders = HelperOrders {
         uid: rig.euid(),
+        agent: "sentinel-875-hobi".into(),
         gate: Arc::clone(&gate),
         launch: Arc::clone(&launch),
     };
+    assert_eq!(orders.serves(), Serves::Agent("sentinel-875-hobi".into()));
     let mine = orders.subject(&rig.signed(1, None)).ok().unwrap();
     assert_eq!(mine.uid, rig.euid());
     assert!(Arc::ptr_eq(&mine.gate, &gate));
