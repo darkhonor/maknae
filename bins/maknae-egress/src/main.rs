@@ -1,8 +1,9 @@
 //! `maknae-egress` — the egress deputy (#240a).
 //!
 //! The only process with a route out, running as `_maknae-egress`. It holds
-//! its seal key and a socket, and no Vault identity unless `minting.yaml` is
-//! configured, when it holds a Transit-sign-only AppRole (ADR-0038). It holds
+//! its seal key, its sockets and the `maknae-egress` AppRole, with which it
+//! logs in at every start for its `plane/egress` leaf, and, when `minting.yaml`
+//! is configured, signs with Transit (ADR-0038, ADR-0041). It holds
 //! no policy, no provider registry, no identity map, no audit sink. It makes
 //! no identity decision: the kernel decided who the subject is before the
 //! frame existed, and the `key_vault_path` it is handed carries the
@@ -424,10 +425,10 @@ mod tests {
         );
     }
 
-    /// The Egress Daemon logs in to Vault only as its AppRole: the signer in minting.rs and the
-    /// plane client in control.rs (ADR-0038 decision 5, #874).
+    /// The signer's login is minting.rs's own, outside vaultrs, and the only other Vault login is
+    /// `PlaneClient::for_egress` in control.rs (ADR-0038 decision 5, #874).
     #[test]
-    fn the_only_vault_login_is_in_minting_rs() {
+    fn the_signer_logs_in_outside_vaultrs_and_the_plane_login_is_plane_client_alone() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -481,7 +482,6 @@ mod tests {
             .find_map(|l| l.strip_prefix("ExecStart="))
             .expect("ExecStart=");
         assert!(!exec.contains("--bind"), "{exec}");
-        assert!(!exec.contains("--control-bind"), "{exec}");
         assert!(!exec.contains("--bounds"), "{exec}");
     }
 

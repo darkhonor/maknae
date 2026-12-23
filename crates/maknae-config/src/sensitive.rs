@@ -925,6 +925,8 @@ mod tests {
             "/private/var/db/dslocal/nodes/Default/users/u.plist",
             "/private/tmp/krb5cc_501",
             "/Users/u/Library/Keychains/login.keychain-db",
+            "/usr/local/var/run/maknae-egress/control.sock",
+            "/usr/local/var/run/maknae-egress/egress.sock",
         ] {
             assert!(
                 matches!(at(&l, path, Some("/Users/u"), Fold::Case), Ok(Some(_))),
