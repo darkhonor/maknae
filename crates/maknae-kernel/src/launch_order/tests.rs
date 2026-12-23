@@ -1594,3 +1594,18 @@ fn a_redacted_launch_with_a_credential_releases_output_only_once_the_kernel_can_
         Release::Output
     );
 }
+
+#[test]
+fn each_target_names_its_member_for_the_outcome_record() {
+    let runner = RunnerTarget::new(
+        maknae_vault::Audience::People,
+        Dials::relaying(Err(LaunchError::Unknown)),
+    );
+    let helper = HelperTarget::new(
+        AgentId::parse("hobi").unwrap(),
+        2001,
+        Dials::relaying(Err(LaunchError::Unknown)),
+    );
+    assert_eq!(runner.member(), "runner");
+    assert_eq!(helper.member(), "helper");
+}
