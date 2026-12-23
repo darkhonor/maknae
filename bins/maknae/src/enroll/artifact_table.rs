@@ -424,7 +424,7 @@ pub fn proxy_rows() -> Vec<Artifact> {
             0o750,
             ContentKind::Dir,
         ),
-        file("plane.yaml", ContentKind::ProxyPlane),
+        file(maknae_config::PROXY_PLANE_FILE, ContentKind::ProxyPlane),
         file(maknae_config::MINT_ROLE_ID_FILE, ContentKind::ProxyRoleId),
         file(
             maknae_vault::EGRESS_VAULT_CA_FILE,

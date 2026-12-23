@@ -4438,40 +4438,16 @@ mod tests {
         let text = build_proxy_plane_yaml("https://v.example:8200", &proxy_plane());
         let doc = maknae_config::load_str(&text).unwrap();
         assert_eq!(
-            maknae_config::plane_from_document(&doc).unwrap(),
-            maknae_config::EgressPlane {
-                trust_domain: "td-sentinel".into(),
-                pki_int_mount: "pki-sentinel".into(),
-                plane_key: "ml-dsa-87".into(),
-                approle_mount: "proxy-approle-sentinel".into(),
+            maknae_config::proxy_plane_from_document(&doc).unwrap(),
+            maknae_config::ProxyPlane {
+                vault_addr: "https://v.example:8200".into(),
+                plane: maknae_config::EgressPlane {
+                    trust_domain: "td-sentinel".into(),
+                    pki_int_mount: "pki-sentinel".into(),
+                    plane_key: "ml-dsa-87".into(),
+                    approle_mount: "proxy-approle-sentinel".into(),
+                },
             }
-        );
-        let maknae_config::Value::Map(top) = &doc else {
-            panic!("{text}");
-        };
-        let keys = |m: &[(String, maknae_config::Value)]| -> Vec<String> {
-            m.iter().map(|(k, _)| k.clone()).collect()
-        };
-        assert_eq!(keys(top), ["vault"], "{text}");
-        let Some((_, maknae_config::Value::Map(vault))) = top.first() else {
-            panic!("{text}");
-        };
-        assert_eq!(
-            keys(vault),
-            [
-                "addr",
-                "trust_domain",
-                "pki_int_mount",
-                "plane_key",
-                "approle_mount"
-            ]
-        );
-        assert_eq!(
-            vault.first(),
-            Some(&(
-                "addr".to_string(),
-                maknae_config::Value::Str("https://v.example:8200".into())
-            ))
         );
     }
 
@@ -4532,12 +4508,12 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), want);
             assert_eq!(mode(&dir.join(name)), 0o640, "{name}");
         }
-        let plane = std::fs::read_to_string(dir.join("plane.yaml")).unwrap();
+        let plane_file = dir.join(maknae_config::PROXY_PLANE_FILE);
         assert_eq!(
-            plane,
+            std::fs::read_to_string(&plane_file).unwrap(),
             build_proxy_plane_yaml("https://v.example:8200", &proxy_plane())
         );
-        assert_eq!(mode(&dir.join("plane.yaml")), 0o640);
+        assert_eq!(mode(&plane_file), 0o640);
         assert!(!dir.join("role-id").exists());
         for macos in [false, true] {
             let table = artifact_table::artifact_table(Path::new("/home/op/.maknae"), macos, false);
