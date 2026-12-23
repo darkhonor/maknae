@@ -6,6 +6,7 @@ use crate::records::{self, FileState, Seen, StateDir, Unpublished};
 use crate::{delivery_slot, LaunchExit, LaunchInputs, MAX_CONCURRENT_LAUNCHES};
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::IoError;
+use maknae_proto::desired::{ApplyFailure, Resource, State as StopState, WorkScope, APPLY_WITHIN};
 use maknae_proto::launch::{
     CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA256, IMAGE_CREDENTIAL,
     IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, STDIN_SHA256, SUBJECT_UID,
@@ -16,12 +17,12 @@ use maknae_proto::{
     is_identity_hex, InvocationId, LaunchSeq, LauncherId, TaskId, WireAttr, WireObligation,
 };
 use maknae_vault::launch_sig::{verify_launch, LaunchSignatureError};
+use maknae_vault::standing::{Apply, BoxFuture, StopSet};
 use maknae_vault::TrustBundle;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -45,6 +46,7 @@ pub enum Refusal {
     Clock,
     Full,
     Busy,
+    Stopped,
 }
 
 impl Refusal {
@@ -65,6 +67,7 @@ impl Refusal {
             Refusal::Clock => LaunchRefusalCode::Clock,
             Refusal::Full => LaunchRefusalCode::Full,
             Refusal::Busy => LaunchRefusalCode::Busy,
+            Refusal::Stopped => LaunchRefusalCode::Stopped,
         }
     }
 }
@@ -109,11 +112,11 @@ impl CutHandle {
 
 /// Holds one of the gate's [`MAX_CONCURRENT_LAUNCHES`] places until it is dropped.
 #[derive(Debug)]
-struct Place(Arc<AtomicUsize>);
+struct Place(Arc<watch::Sender<usize>>);
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 
@@ -181,6 +184,7 @@ struct State {
     seen: FileState,
     running: BTreeMap<InvocationId, Running>,
     launchers: BTreeMap<LauncherId, LauncherState>,
+    stops: StopSet,
     journal: Journal,
 }
 
@@ -236,7 +240,7 @@ pub struct Gate {
     trust_domain: String,
     uid: u32,
     clock: Clock,
-    places: Arc<AtomicUsize>,
+    places: Arc<watch::Sender<usize>>,
     state: Mutex<State>,
     #[cfg(any(test, feature = "test-support"))]
     hooks: Hooks,
@@ -265,11 +269,12 @@ impl Gate {
             trust_domain: trust_domain.to_owned(),
             uid,
             clock,
-            places: Arc::new(AtomicUsize::new(0)),
+            places: Arc::new(watch::Sender::new(0)),
             state: Mutex::new(State {
                 seen,
                 running: BTreeMap::new(),
                 launchers: BTreeMap::new(),
+                stops: StopSet::new(),
                 journal: Journal::default(),
             }),
             #[cfg(any(test, feature = "test-support"))]
@@ -395,8 +400,11 @@ impl Gate {
         if !inputs_match(signed, inputs) {
             return Err(Refusal::Inputs);
         }
+        if st.stops.refusing(&self.scope()).is_some() {
+            return Err(Refusal::Stopped);
+        }
         let cut = st.cut(reg);
-        if !cut && self.places.load(Ordering::SeqCst) >= MAX_CONCURRENT_LAUNCHES {
+        if !cut && *self.places.borrow() >= MAX_CONCURRENT_LAUNCHES {
             return Err(Refusal::Busy);
         }
         seen.insert(invocation.0, deadline);
@@ -432,7 +440,7 @@ impl Gate {
             None => return Err(Refusal::Clock),
         }
         st.journal.note(|o| o.launches.push(signed.clone()));
-        self.places.fetch_add(1, Ordering::SeqCst);
+        self.places.send_modify(|n| *n += 1);
         let place = Place(Arc::clone(&self.places));
         let (tx, rx) = watch::channel(None);
         st.running.insert(
@@ -503,6 +511,60 @@ impl Gate {
         }
     }
 
+    /// What a person's helper runs is the gate's uid, for no agent and no task.
+    fn scope(&self) -> WorkScope {
+        WorkScope {
+            uid: self.uid,
+            agent: None,
+            task: None,
+        }
+    }
+
+    /// Puts `stopped` in force: every launch it covers is cut and every later one refused until
+    /// a state that does not cover them. Answers how many it cut.
+    pub fn replace_stops(&self, stopped: Vec<Resource>) -> usize {
+        let mut st = self.lock();
+        st.stops.replace(stopped);
+        self.cut_covered(&mut st)
+    }
+
+    fn cut_covered(&self, st: &mut State) -> usize {
+        if st.stops.cutting(&self.scope()).is_none() {
+            return 0;
+        }
+        let cut = st.running.len();
+        st.stop_where(Cut::Stopped, |_| true);
+        cut
+    }
+
+    /// The launches the stops in force cover that still hold their place.
+    pub fn covered_running(&self) -> usize {
+        let st = self.lock();
+        match st.stops.cutting(&self.scope()) {
+            Some(_) => *self.places.borrow(),
+            None => 0,
+        }
+    }
+
+    /// Whether every covered launch ended within [`APPLY_WITHIN`].
+    async fn covered_ended(&self) -> Result<(), ApplyFailure> {
+        let mut places = self.places.subscribe();
+        let ended = async {
+            loop {
+                places.borrow_and_update();
+                if self.covered_running() == 0 {
+                    return;
+                }
+                if places.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(APPLY_WITHIN, ended)
+            .await
+            .map_err(|_| ApplyFailure::StillRunning)
+    }
+
     /// Cuts every launch whose deadline has passed, and every launch while the clock is
     /// unreadable.
     pub fn tick(&self) {
@@ -561,6 +623,28 @@ impl Gate {
             let _ = p.reached.send(());
             let _ = p.release.recv_timeout(PAUSE_MAX);
         }
+    }
+}
+
+impl Apply for Gate {
+    fn apply(&self, state: StopState<Resource>) -> BoxFuture<'_, Result<(), ApplyFailure>> {
+        self.replace_stops(state.stopped);
+        Box::pin(self.covered_ended())
+    }
+
+    fn settled(&self) -> bool {
+        self.covered_running() == 0
+    }
+
+    fn stop_everything(&self) -> BoxFuture<'_, ()> {
+        {
+            let mut st = self.lock();
+            st.stops.stop_everything();
+            self.cut_covered(&mut st);
+        }
+        Box::pin(async move {
+            let _ = self.covered_ended().await;
+        })
     }
 }
 
@@ -770,6 +854,7 @@ mod tests {
             (Refusal::Clock, LaunchRefusalCode::Clock),
             (Refusal::Full, LaunchRefusalCode::Full),
             (Refusal::Busy, LaunchRefusalCode::Busy),
+            (Refusal::Stopped, LaunchRefusalCode::Stopped),
         ];
         for (why, code) in pairs {
             assert_eq!(why.code(), code, "{why:?}");
@@ -989,6 +1074,153 @@ mod tests {
         );
         let other = r.signed(2, None);
         assert!(ran(&g, &go(&g, 2, 2, &other, &bare(&other)).unwrap()));
+    }
+
+    fn stop_state(generation: u64, stopped: Vec<Resource>) -> StopState<Resource> {
+        StopState {
+            epoch: 1,
+            generation,
+            stopped,
+        }
+    }
+
+    #[test]
+    fn a_user_stop_cuts_every_launch_of_the_gates_uid_and_refuses_the_next() {
+        for stop in [Resource::User(maknae_io::effective_uid()), Resource::Site] {
+            let r = rig();
+            let g = r.open_gate().unwrap();
+            let one = r.signed(1, None);
+            let two = r.signed(2, Some(task(2)));
+            let one = go(&g, 1, 1, &one, &bare(&one)).unwrap();
+            let two = go(&g, 1, 2, &two, &bare(&two)).unwrap();
+            assert_eq!(g.covered_running(), 0, "{stop:?}");
+            assert_eq!(g.replace_stops(vec![stop.clone()]), 2, "{stop:?}");
+            assert_eq!(one.cut.now(), Some(Cut::Stopped), "{stop:?}");
+            assert_eq!(two.cut.now(), Some(Cut::Stopped), "{stop:?}");
+            assert_eq!(g.covered_running(), 2, "a cut launch runs until it ends");
+            let next = r.signed(3, None);
+            assert_eq!(
+                go(&g, 1, 3, &next, &bare(&next)).unwrap_err(),
+                Refusal::Stopped,
+                "{stop:?}"
+            );
+            assert_eq!(g.observe().refusals.last(), Some(&Refusal::Stopped));
+            drop(one);
+            assert_eq!(g.covered_running(), 1);
+            drop(two);
+            assert_eq!(g.covered_running(), 0);
+            assert_eq!(
+                g.replace_stops(vec![stop.clone()]),
+                0,
+                "nothing left to cut"
+            );
+            assert_eq!(g.replace_stops(Vec::new()), 0);
+            let after = go(&g, 1, 3, &next, &bare(&next)).unwrap();
+            assert!(ran(&g, &after), "a release admits at once: {stop:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_or_agent_entry_cuts_nothing_at_a_persons_helper() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, Some(task(1)));
+        let running = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
+        let stops = vec![
+            Resource::Task(maknae_proto::desired::TaskRun {
+                task: task(1),
+                run: u64::MAX,
+            }),
+            Resource::Agent("hobi".into()),
+        ];
+        assert_eq!(g.replace_stops(stops.clone()), 0);
+        assert!(ran(&g, &running));
+        assert_eq!(g.covered_running(), 0);
+        let next = r.signed(2, Some(task(1)));
+        assert!(ran(&g, &go(&g, 1, 2, &next, &bare(&next)).unwrap()));
+        assert_eq!(g.replace_stops(Vec::new()), 0);
+        let again = r.signed(3, Some(task(1)));
+        assert!(
+            ran(&g, &go(&g, 1, 3, &again, &bare(&again)).unwrap()),
+            "a task entry that left keeps nothing at a person's helper"
+        );
+    }
+
+    #[test]
+    fn a_stop_for_another_uid_cuts_nothing() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let running = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
+        assert_eq!(g.replace_stops(vec![Resource::User(r.euid() + 1)]), 0);
+        assert!(ran(&g, &running));
+        let next = r.signed(2, None);
+        assert!(ran(&g, &go(&g, 1, 2, &next, &bare(&next)).unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_gates_apply_ends_only_when_each_cut_launch_has_ended() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let running = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
+        let mut applying = g.apply(stop_state(1, vec![Resource::User(r.euid())]));
+        assert_eq!(
+            running.cut.now(),
+            Some(Cut::Stopped),
+            "cut before any await"
+        );
+        assert!(!g.settled());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut applying)
+                .await
+                .is_err(),
+            "the apply waits while the launch holds its place"
+        );
+        drop(running);
+        assert_eq!(applying.await, Ok(()));
+        assert!(g.settled());
+        assert_eq!(g.apply(stop_state(2, Vec::new())).await, Ok(()));
+        let ob = r.signed(2, None);
+        let held = go(&g, 1, 2, &ob, &bare(&ob)).unwrap();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            g.apply(stop_state(3, vec![Resource::Site])).await,
+            Err(ApplyFailure::StillRunning)
+        );
+        assert_eq!(started.elapsed(), APPLY_WITHIN);
+        assert!(!g.settled());
+        drop(held);
+        assert!(g.settled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_everything_cuts_every_launch_and_refuses_until_the_next_state() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let running = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
+        let stopping = g.stop_everything();
+        assert_eq!(
+            running.cut.now(),
+            Some(Cut::Stopped),
+            "cut before any await"
+        );
+        let next = r.signed(2, None);
+        assert_eq!(
+            go(&g, 1, 2, &next, &bare(&next)).unwrap_err(),
+            Refusal::Stopped
+        );
+        drop(running);
+        stopping.await;
+        assert!(g.settled());
+        assert_eq!(
+            go(&g, 1, 2, &next, &bare(&next)).unwrap_err(),
+            Refusal::Stopped,
+            "still refused after the stop has run"
+        );
+        assert_eq!(g.apply(stop_state(1, Vec::new())).await, Ok(()));
+        assert!(ran(&g, &go(&g, 1, 2, &next, &bare(&next)).unwrap()));
     }
 
     fn credential(bytes: &[u8]) -> maknae_io::credential::DeliveredCredential {

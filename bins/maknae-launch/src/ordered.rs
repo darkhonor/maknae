@@ -5,7 +5,7 @@ use crate::target::{LaunchRequest, Running, Target, TargetError};
 use maknae_launch_gate::exit::End;
 use maknae_launch_gate::held::HeldStore;
 use maknae_launch_gate::ordered::{
-    relay_peer, BoxFuture, Launch, LaunchFailure, OrderServer, OrderedRequest, Orders, Say,
+    relay_peer, BoxFuture, Launch, LaunchFailure, OrderServer, OrderedRequest, Orders, Say, Serves,
     Started, Subject, ORDER_IO_WITHIN,
 };
 use maknae_launch_gate::{Gate, ToolOutput};
@@ -317,9 +317,11 @@ pub fn subject_uid(signed: &WireObligation) -> Option<u32> {
     }
 }
 
-/// A rootless agent's helper takes orders for its own uid alone, on its own gate and target.
+/// A rootless agent's helper takes orders for its own uid and agent alone, on its own gate and
+/// target.
 pub struct HelperOrders {
     pub uid: u32,
+    pub agent: String,
     pub gate: Arc<Gate>,
     pub launch: Arc<dyn Launch>,
 }
@@ -335,6 +337,10 @@ impl Orders for HelperOrders {
             Some(_) => Err(LaunchRefusalCode::NotMine),
             None => Err(LaunchRefusalCode::Frame),
         }
+    }
+
+    fn serves(&self) -> Serves {
+        Serves::Agent(self.agent.clone())
     }
 }
 

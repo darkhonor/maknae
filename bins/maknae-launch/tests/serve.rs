@@ -778,9 +778,88 @@ mod linux {
         let reporter = Arc::new(Reporter::connect(
             dir.path().join("absent-component.sock"),
             Arc::new(|_: &str| {}),
+            Arc::clone(&h.gate) as Arc<dyn maknae_vault::standing::Apply>,
         ));
         h.switches.report_to(Arc::clone(&reporter));
         (reporter, dir)
+    }
+
+    async fn stop_state(
+        kernel: &mut tokio::net::UnixStream,
+        generation: u64,
+        stopped: Vec<maknae_proto::desired::Resource>,
+    ) {
+        use maknae_proto::component::{ComponentReply, ComponentUp};
+        use maknae_proto::desired::{Applied, State};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = ComponentReply::State(State {
+            epoch: 3,
+            generation,
+            stopped,
+        });
+        kernel
+            .write_all(&encode_frame(&state).unwrap())
+            .await
+            .unwrap();
+        loop {
+            let mut prefix = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(10), kernel.read_exact(&mut prefix))
+                .await
+                .expect("an ack in time")
+                .unwrap();
+            let len = frame_len::<ComponentUp>(prefix).unwrap();
+            let mut frame = vec![0u8; 4 + len];
+            frame[..4].copy_from_slice(&prefix);
+            kernel.read_exact(&mut frame[4..]).await.unwrap();
+            match decode_frame::<ComponentUp>(&frame).unwrap() {
+                ComponentUp::Ack(ack) if ack.applied == Applied::Through(generation) => return,
+                ComponentUp::Ack(ack) => assert_eq!(ack.received, generation),
+                ComponentUp::Report(report) => panic!("an unexpected report: {report:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_contained_persons_helper_stops_its_launches_and_refuses_new_ones() {
+        let h = start();
+        let dir = private_dir();
+        let path = dir.path().join("component.sock");
+        let component = tokio::net::UnixListener::bind(&path).unwrap();
+        let reporter = Arc::new(Reporter::connect(
+            path,
+            Arc::new(|_: &str| {}),
+            Arc::clone(&h.gate) as Arc<dyn maknae_vault::standing::Apply>,
+        ));
+        h.switches.report_to(Arc::clone(&reporter));
+        let (mut kernel, _) = tokio::time::timeout(IO, component.accept())
+            .await
+            .expect("the reporter connects at once")
+            .unwrap();
+        h.scripted.set(Behaviour::Run);
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        until("the launch runs", || h.scripted.starts() == 1);
+        let euid = maknae_io::effective_uid();
+        stop_state(
+            &mut kernel,
+            1,
+            vec![maknae_proto::desired::Resource::User(euid)],
+        )
+        .await;
+        assert_eq!(h.scripted.kills(), 1, "applied only once it has ended");
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        let mut next = open(&h, 1, 2, &h.rig.signed(2, None));
+        assert_eq!(answer(&mut next), refused(LaunchRefusalCode::Stopped));
+        assert_eq!(refusals(&h).last(), Some(&Refusal::Stopped));
+        stop_state(&mut kernel, 2, Vec::new()).await;
+        h.scripted.set(Behaviour::Exit(0));
+        let mut after = accepted(&h, 1, 3, &h.rig.signed(3, None));
+        assert_eq!(
+            exit(&mut after),
+            WireExit::Code(0),
+            "the release admits at once"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1851,6 +1930,7 @@ mod ordered_874 {
         let scripted = Arc::new(ScriptedTarget::default());
         let orders = HelperOrders {
             uid: rig.euid(),
+            agent: "hobi".into(),
             gate: Arc::new(rig.open_gate().unwrap()),
             launch: Arc::new(OnTarget(Arc::clone(&scripted) as Arc<dyn Target>)),
         };

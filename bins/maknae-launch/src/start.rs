@@ -64,6 +64,11 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         maknae_config::load_agent_enrollment(config_dir, id)
     })
     .map_err(|e| e.to_string())?);
+    let own_agent = agents
+        .as_ref()
+        .ok()
+        .and_then(|map| map.keys().next())
+        .map(|id| id.as_str().to_owned());
     let source = boot::trust_source(is_agent, uid, &agents, maknae_io::session_home())
         .map_err(|e| e.to_string())?;
     let inputs = boot::trust_inputs(&source, config_dir, maknae_config::load_agent_client)
@@ -158,8 +163,10 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         let say: maknae_launch_gate::ordered::Say =
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}"));
         let held = ordered::held_store(&state_dir, &dirs.state, &say)?;
+        let agent = own_agent.ok_or("an agent's helper resolved no agent")?;
         let orders = HelperOrders {
             uid,
+            agent,
             gate: Arc::clone(&gate),
             launch: Arc::new(OnTarget(target)),
         };
@@ -185,6 +192,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         let reporter = Arc::new(maknae_launch_gate::report::Reporter::connect(
             maknae_proto::component::COMPONENT_SOCKET.into(),
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
+            Arc::clone(&gate) as Arc<dyn maknae_vault::standing::Apply>,
         ));
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
             .map_err(|e| format!("systemd cannot be told the helper is ready: {e}"))?;
