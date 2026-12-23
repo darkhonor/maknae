@@ -2822,7 +2822,12 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     check_vault_reachable(vault_addr)?;
     let seal_home = seal_pub_home(macos, read_os_release)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
-    let (minting, runners) = member_plan(args, macos)
+    let member_files = egress_minting::MintingFiles::host(&artifact_write::RealOwnerResolver {
+        operator_uid: operator.uid,
+        operator_gid: operator.gid,
+    })
+    .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
+    let (minting, runners) = member_plan(args, macos, &member_files)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
     // Daemon-surface gate, pre-mint: Linux's TPM2 round-trip; macOS's release checks.
@@ -2842,18 +2847,9 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 })?;
                 keychain_write::check_install_path(&me)?;
                 let team = keychain_write::own_team().await?;
-                for (bin, plane) in [
-                    (
-                        keychain_write::DAEMON_BINARY,
-                        maknae_vault::KeychainPlane::Daemon,
-                    ),
-                    (
-                        keychain_write::EGRESS_BINARY,
-                        maknae_vault::KeychainPlane::Egress,
-                    ),
-                ] {
+                for (bin, identifier) in egress_minting::release_binaries(&runners) {
                     keychain_write::check_install_path(Path::new(bin))?;
-                    keychain_write::verify_release(bin, plane.service(), &team).await?;
+                    keychain_write::verify_release(bin, identifier, &team).await?;
                 }
                 Ok::<String, EnrollError>(team)
             }
@@ -2976,15 +2972,9 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     .await
     {
         Ok(summary) => {
-            let resolver = artifact_write::RealOwnerResolver {
-                operator_uid: operator.uid,
-                operator_gid: operator.gid,
-            };
-            let files = egress_minting::MintingFiles::host(&resolver)
-                .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
             place_members(
                 locale,
-                &files,
+                &member_files,
                 &agent_access::Host,
                 |member| egress_minting::RealMintingOps {
                     client: &client,
@@ -3064,6 +3054,7 @@ fn check_member_mounts(
 fn member_plan(
     args: &EnrollArgs,
     macos: bool,
+    files: &egress_minting::MintingFiles,
 ) -> Result<(egress_minting::MintingYaml, Vec<maknae_vault::Audience>), EnrollError> {
     let yaml = egress_minting::load(&egress_minting::minting_path())?;
     #[cfg(target_os = "macos")]
@@ -3073,6 +3064,13 @@ fn member_plan(
     let agent_mounts = agent::recorded_agent_mounts()?;
     check_member_mounts(yaml.mount(), args, &agent_mounts)?;
     let runners = runner_audiences(macos, read_runtime_mode(&crate::login::launch_path())?);
+    egress_minting::check_planned_mounts(
+        files,
+        yaml.mount(),
+        &args.proxy_approle_mount,
+        &runners,
+        &args.runner_approle_mount,
+    )?;
     Ok((yaml, runners))
 }
 
@@ -3093,7 +3091,8 @@ async fn place_members<O: egress_minting::MintingOps>(
         egress_minting::enroll_all(ops, files, run, yaml, proxy_mount, runners, runner_mount)
             .await
             .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
-    let lines: Vec<String> = done
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut lines: Vec<String> = done
         .iter()
         .map(|e| {
             msg(locale, MsgId::EnrollMintingEnrolled)
@@ -3102,7 +3101,24 @@ async fn place_members<O: egress_minting::MintingOps>(
                 .replace("{count}", &e.retired.to_string())
         })
         .collect();
+    #[cfg(target_os = "macos")]
+    lines.extend(restart_lines(
+        locale,
+        egress_minting::loaded_jobs(run, &done),
+    ));
     Ok(format!("{}\n{summary}", lines.join("\n")))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn restart_lines(
+    locale: Locale,
+    jobs: Vec<(egress_minting::Member, String)>,
+) -> impl Iterator<Item = String> {
+    jobs.into_iter().map(move |(member, restart)| {
+        msg(locale, MsgId::EnrollMemberRestartMacos)
+            .replace("{member}", &member.label())
+            .replace("{restart}", &restart)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5068,6 +5084,68 @@ mod tests {
         assert!(!maknae_policy_enforced(Ok(true), Ok(false)));
         assert!(!maknae_policy_enforced(Ok(false), Ok(true)));
         assert!(maknae_policy_enforced(err(), err()));
+    }
+
+    #[test]
+    fn the_recorded_member_mounts_are_checked_before_any_vault_step_on_the_files_enrolled() {
+        let src = include_str!("mod.rs");
+        let plan = &src[src.find("fn member_plan(").unwrap()..];
+        let plan = &plan[..plan.find("\n}\n").unwrap()];
+        assert!(plan.contains(
+            "check_planned_mounts(\n        files,\n        yaml.mount(),\n        &args.proxy_approle_mount,\n        &runners,\n        &args.runner_approle_mount,"
+        ));
+        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let plan_at = body
+            .find("member_plan(args, macos, &member_files)")
+            .unwrap();
+        assert!(plan_at < body.find("OperatorClient::new(").unwrap());
+        assert!(body[plan_at..].contains("&member_files,\n                &agent_access::Host,"));
+        assert_eq!(body.matches("MintingFiles::host(").count(), 1);
+    }
+
+    #[test]
+    fn the_macos_preflight_release_checks_every_planned_binary_after_the_plan() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let check = body
+            .find("egress_minting::release_binaries(&runners)")
+            .unwrap();
+        assert!(
+            body.find("member_plan(args, macos, &member_files)")
+                .unwrap()
+                < check
+        );
+        assert!(check < body.find("intake_token(").unwrap());
+        assert_eq!(body.matches("verify_release(").count(), 1);
+        assert!(body.contains("verify_release(bin, identifier, &team)"));
+    }
+
+    #[test]
+    fn a_loaded_member_job_gets_a_line_naming_it_and_its_restart() {
+        let jobs = vec![(
+            egress_minting::Member::Proxy,
+            "launchctl kickstart -k system/io.maknae.maknae-proxy".to_string(),
+        )];
+        for locale in [Locale::EnUs, Locale::KoKr] {
+            let lines: Vec<String> = restart_lines(locale, jobs.clone()).collect();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("the proxy"), "{}", lines[0]);
+            assert!(
+                lines[0].contains("`sudo launchctl kickstart -k system/io.maknae.maknae-proxy`"),
+                "{}",
+                lines[0]
+            );
+        }
+        assert_eq!(restart_lines(Locale::EnUs, Vec::new()).count(), 0);
+        let src = include_str!("mod.rs");
+        let place = &src[src.find("async fn place_members<").unwrap()..];
+        let place = &place[..place.find("\n}\n").unwrap()];
+        let flat: String = place.split_whitespace().collect();
+        assert!(flat.contains(
+            "#[cfg(target_os=\"macos\")]lines.extend(restart_lines(locale,egress_minting::loaded_jobs(run,&done),));"
+        ));
     }
 
     #[test]

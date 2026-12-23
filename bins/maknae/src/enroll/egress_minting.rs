@@ -683,6 +683,65 @@ pub(crate) struct Enrolled {
     pub retired: usize,
 }
 
+fn members(runners: &[Audience]) -> impl Iterator<Item = Member> + '_ {
+    [Member::Egress, Member::Proxy]
+        .into_iter()
+        .chain(runners.iter().map(|a| Member::Runner(*a)))
+}
+
+fn planned<'a>(
+    egress_mount: &'a str,
+    proxy_mount: &'a str,
+    runners: &'a [Audience],
+    runner_mount: &'a str,
+) -> impl Iterator<Item = (Member, &'a str, &'static str)> + 'a {
+    members(runners).map(move |member| match member {
+        Member::Egress => (member, egress_mount, "minting.yaml vault.approle_mount"),
+        Member::Proxy => (member, proxy_mount, "--proxy-approle-mount"),
+        Member::Runner(_) => (member, runner_mount, "--runner-approle-mount"),
+    })
+}
+
+/// maknaed's binary, then each binary a planned member's keychain item is trusted to, with the
+/// signing identifier its release check pins.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn release_binaries(runners: &[Audience]) -> Vec<(&'static str, &'static str)> {
+    use super::keychain_write::{signing_identifier, DAEMON_BINARY};
+    let mut out = vec![(
+        DAEMON_BINARY,
+        signing_identifier(maknae_vault::KeychainPlane::Daemon),
+    )];
+    for (plane, binary) in members(runners).filter_map(keychain_item) {
+        let entry = (binary, signing_identifier(plane));
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Refuses a member whose state file records a mount other than the one this enrollment names,
+/// before anything is minted or written.
+pub(crate) fn check_planned_mounts(
+    files: &MintingFiles,
+    egress_mount: &str,
+    proxy_mount: &str,
+    runners: &[Audience],
+    runner_mount: &str,
+) -> Result<(), EnrollError> {
+    for (member, mount, source) in planned(egress_mount, proxy_mount, runners, runner_mount) {
+        let recorded = files.read_state(member)?.approle_mount;
+        if !recorded.is_empty() && recorded != mount {
+            return Err(EnrollError::State(format!(
+                "{} records SecretIDs for {} on AppRole mount {recorded}, but {source} is {mount}; set {source} to {recorded} and run maknae enroll again, or destroy those SecretIDs in Vault and remove the file",
+                files.state_path(member).display(),
+                member.role(),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The Egress Daemon first, then the proxy, then each runner; a failure stops the sequence where
 /// it is. A runner audience left out of `runners` is withdrawn.
 pub(crate) async fn enroll_all<O: MintingOps>(
@@ -695,11 +754,8 @@ pub(crate) async fn enroll_all<O: MintingOps>(
     runner_mount: &str,
 ) -> Result<Vec<Enrolled>, EnrollError> {
     files.write_vault_section(yaml)?;
-    let members = [(Member::Egress, yaml.mount()), (Member::Proxy, proxy_mount)]
-        .into_iter()
-        .chain(runners.iter().map(|a| (Member::Runner(*a), runner_mount)));
     let mut done = Vec::new();
-    for (member, mount) in members {
+    for (member, mount, _) in planned(yaml.mount(), proxy_mount, runners, runner_mount) {
         let retired = enroll_member(&ops(member), files, run, member, mount).await?;
         done.push(Enrolled {
             member,
@@ -828,6 +884,26 @@ fn keychain_item(member: Member) -> Option<(maknae_vault::KeychainPlane, &'stati
         )),
         Member::Runner(_) => None,
     }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_label(member: Member) -> Option<&'static str> {
+    match member {
+        Member::Egress => Some("io.maknae.maknae-egress"),
+        Member::Proxy => Some("io.maknae.maknae-proxy"),
+        Member::Runner(_) => None,
+    }
+}
+
+/// The restart for each enrolled member whose launchd job may still hold the SecretID enroll
+/// replaced: one launchd holds, or one whose state `launchctl print` could not tell.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn loaded_jobs(run: &dyn Run, done: &[Enrolled]) -> Vec<(Member, String)> {
+    done.iter()
+        .filter_map(|e| launchd_label(e.member).map(|label| (e.member, format!("system/{label}"))))
+        .filter(|(_, target)| super::agent_launchd::job_loaded(run, target).unwrap_or(true))
+        .map(|(member, target)| (member, format!("launchctl kickstart -k {target}")))
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -2331,6 +2407,163 @@ mod tests {
                 &format!("list {PROXY_MOUNT}"),
             ])
         );
+    }
+
+    struct Launchd(
+        Vec<(&'static str, Result<i32, &'static str>)>,
+        RefCell<Vec<String>>,
+    );
+
+    impl Run for Launchd {
+        fn run(&self, program: Program, args: &[String]) -> Result<Ran, String> {
+            let line = format!("{program} {}", args.join(" "));
+            self.1.borrow_mut().push(line.clone());
+            let (_, answer) = self
+                .0
+                .iter()
+                .find(|(label, _)| line == format!("/bin/launchctl print system/{label}"))
+                .unwrap_or_else(|| panic!("unexpected {line}"));
+            answer
+                .map(|code| Ran {
+                    ok: code == 0,
+                    code: Some(code),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+                .map_err(str::to_string)
+        }
+    }
+
+    #[test]
+    fn each_loaded_member_job_is_named_with_its_restart_and_an_unreadable_one_too() {
+        let enrolled = |member| Enrolled {
+            member,
+            mount: String::new(),
+            retired: 1,
+        };
+        let done = [
+            enrolled(Member::Egress),
+            enrolled(Member::Proxy),
+            enrolled(Member::Runner(Audience::People)),
+        ];
+        let egress = (
+            Member::Egress,
+            "launchctl kickstart -k system/io.maknae.maknae-egress".to_string(),
+        );
+        let proxy = (
+            Member::Proxy,
+            "launchctl kickstart -k system/io.maknae.maknae-proxy".to_string(),
+        );
+        for (e, p, want) in [
+            (Ok(0), Ok(113), vec![egress.clone()]),
+            (Ok(113), Ok(0), vec![proxy.clone()]),
+            (Ok(113), Ok(113), vec![]),
+            (
+                Ok(1),
+                Err("no launchctl"),
+                vec![egress.clone(), proxy.clone()],
+            ),
+        ] {
+            let run = Launchd(
+                vec![
+                    ("io.maknae.maknae-egress", e),
+                    ("io.maknae.maknae-proxy", p),
+                ],
+                RefCell::default(),
+            );
+            assert_eq!(loaded_jobs(&run, &done), want, "{e:?} {p:?}");
+            assert_eq!(run.1.borrow().len(), 2);
+        }
+    }
+
+    #[test]
+    fn every_binary_a_planned_keychain_item_trusts_is_release_checked_under_its_signing_identifier()
+    {
+        use super::super::keychain_write::{
+            signing_identifier, DAEMON_BINARY, EGRESS_BINARY, PROXY_BINARY,
+        };
+        let want = vec![
+            (DAEMON_BINARY, "io.maknae.maknaed"),
+            (EGRESS_BINARY, "io.maknae.maknae-egress"),
+            (PROXY_BINARY, "io.maknae.maknae-proxy"),
+        ];
+        for runners in [&[][..], &[Audience::People, Audience::Agents][..]] {
+            let checked = release_binaries(runners);
+            assert_eq!(checked, want);
+            for member in [Member::Egress, Member::Proxy]
+                .into_iter()
+                .chain(runners.iter().map(|a| Member::Runner(*a)))
+            {
+                if let Some((plane, bin)) = keychain_item(member) {
+                    assert!(
+                        checked.contains(&(bin, signing_identifier(plane))),
+                        "{member:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mount_other_than_the_recorded_one_is_refused_before_anything_is_written_naming_its_source()
+    {
+        let both = [Audience::People, Audience::Agents];
+        for (member, source) in [
+            (Member::Egress, "minting.yaml vault.approle_mount"),
+            (Member::Proxy, "--proxy-approle-mount"),
+            (Member::Runner(Audience::People), "--runner-approle-mount"),
+            (Member::Runner(Audience::Agents), "--runner-approle-mount"),
+        ] {
+            let h = host(&format!("recorded-{}", member.role()));
+            check_planned_mounts(&h.files, MOUNT, PROXY_MOUNT, &both, RUNNER_MOUNT).unwrap();
+            h.files
+                .write_state(
+                    member,
+                    &AgentState {
+                        approle_mount: "custom".into(),
+                        role: member.role(),
+                        live: strings(&["acc-old"]),
+                        ..AgentState::default()
+                    },
+                )
+                .unwrap();
+            let before = std::fs::read_dir(&h.files.private).unwrap().count();
+            let EnrollError::State(m) =
+                check_planned_mounts(&h.files, MOUNT, PROXY_MOUNT, &both, RUNNER_MOUNT)
+                    .unwrap_err()
+            else {
+                panic!("{member:?}: not a state refusal")
+            };
+            for part in [
+                h.files.state_path(member).display().to_string(),
+                format!("on AppRole mount custom, but {source} is "),
+                format!("set {source} to custom"),
+            ] {
+                assert!(m.contains(&part), "{member:?}: {part} not in {m}");
+            }
+            assert_eq!(std::fs::read_dir(&h.files.private).unwrap().count(), before);
+            assert!(!h.files.egress.join("role-id").exists());
+            assert!(!h.files.proxy.join("role-id").exists());
+        }
+        let h = host("recorded-withdrawn");
+        h.files
+            .write_state(
+                Member::Runner(Audience::Agents),
+                &AgentState {
+                    approle_mount: "custom".into(),
+                    role: Member::Runner(Audience::Agents).role(),
+                    ..AgentState::default()
+                },
+            )
+            .unwrap();
+        check_planned_mounts(
+            &h.files,
+            MOUNT,
+            PROXY_MOUNT,
+            &[Audience::People],
+            RUNNER_MOUNT,
+        )
+        .unwrap();
     }
 
     #[tokio::test]
