@@ -13,12 +13,14 @@ use tokio::sync::Notify;
 use crate::kernel::Kernel;
 use crate::tickets::Tickets;
 
-pub(crate) type Journal = Arc<dyn Fn(String) + Send + Sync>;
+pub type Journal = Arc<dyn Fn(String) + Send + Sync>;
 
 /// The reason a ticket the engine never reported is closed with.
 pub(crate) const UNREPORTED: &str = "abandoned";
 /// The reason a tunnel closed by its identity's expiry is reported with.
 pub(crate) const EXPIRED: &str = "expired";
+/// The reason a ticket `maknaed` admitted and the stop state refused is reported with.
+pub(crate) const STOPPED: &str = "refused: stopped";
 const NO_SUCH_TICKET: &str = "no such ticket";
 const REPORT_ATTEMPTS: u32 = 3;
 const REPORT_BACKOFF: Duration = Duration::from_millis(100);
@@ -91,9 +93,14 @@ impl Reporter {
         } else {
             outcome.reason
         };
+        self.report(ticket, Outcome { reason, ..outcome });
+    }
+
+    /// Reports `ticket`'s outcome, held or not.
+    pub(crate) fn report(&self, ticket: &str, outcome: Outcome) {
         let frame = ProxyFrame::Closed {
             ticket: ticket.to_owned(),
-            reason,
+            reason: outcome.reason,
             bytes_up: outcome.bytes_up,
             bytes_down: outcome.bytes_down,
             duration_ms: duration_ms(outcome.duration),
@@ -335,13 +342,17 @@ mod tests {
 
     fn hold(r: &Rig, ticket: &str) {
         let d = 7;
-        let _ = r.tickets.admit(
-            ticket.into(),
-            ScreenRule::Named,
-            d,
-            Duration::from_secs(60),
-            String::new(),
-        );
+        let _ = r
+            .tickets
+            .admit(
+                ticket.into(),
+                ScreenRule::Named,
+                d,
+                Duration::from_secs(60),
+                String::new(),
+                crate::test_fakes::a_person(),
+            )
+            .unwrap();
     }
 
     #[tokio::test]
@@ -644,5 +655,61 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(b);
         assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_tickets_closed_frame_is_still_reported() {
+        let r = rig(ProxyReply::Recorded);
+        hold(&r, "t1");
+        assert_eq!(
+            r.tickets
+                .replace_stops(vec![maknae_proto::desired::Resource::User(1000)]),
+            1
+        );
+        let closed = EventKind::Closed {
+            bytes_up: 5,
+            bytes_down: 6,
+            duration: Duration::from_millis(7),
+            reason: CloseReason::Revoked,
+        };
+        r.audit.record(event(Some("t1"), closed));
+        settle().await;
+        assert_eq!(
+            r.fake.taken(),
+            vec![ProxyFrame::Closed {
+                ticket: "t1".into(),
+                reason: "revoked".into(),
+                bytes_up: 5,
+                bytes_down: 6,
+                duration_ms: 7,
+            }]
+        );
+        assert_eq!((r.tickets.held(), r.tickets.held_covered()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_report_of_a_ticket_not_held_is_sent_with_its_own_outcome() {
+        let r = rig(ProxyReply::Recorded);
+        r.audit.reporter.report(
+            "unheld",
+            Outcome {
+                reason: STOPPED.into(),
+                bytes_up: 1,
+                bytes_down: 2,
+                duration: Duration::from_millis(3),
+            },
+        );
+        settle().await;
+        assert_eq!(
+            r.fake.taken(),
+            vec![ProxyFrame::Closed {
+                ticket: "unheld".into(),
+                reason: "refused: stopped".into(),
+                bytes_up: 1,
+                bytes_down: 2,
+                duration_ms: 3,
+            }]
+        );
+        assert!(r.lines.lock().unwrap().is_empty());
     }
 }

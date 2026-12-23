@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 pub const PROXY_FILE: &str = "proxy.yaml";
 pub const PROXY_PATH: &str = "/etc/maknae/proxy.yaml";
+/// The proxy's plane facts, which `maknae enroll` writes into the proxy's own directory.
+pub const PROXY_PLANE_FILE: &str = "plane.yaml";
 
 const TOP_KEYS: [&str; 6] = [
     "listen",
@@ -266,6 +268,35 @@ pub fn proxy_file_from_document(v: &Value) -> Result<ProxyFile, ConfigError> {
 /// Read `proxy.yaml` through `maknae-io`: root-owned and not group- or other-writable.
 pub fn load_proxy_file(path: &Path) -> Result<ProxyFile, ConfigError> {
     proxy_file_from_document(&crate::load_root_file(path)?)
+}
+
+/// Where the proxy logs in for its plane leaf (#875), and the facts of that leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyPlane {
+    pub vault_addr: String,
+    pub plane: crate::EgressPlane,
+}
+
+pub fn proxy_plane_from_document(v: &Value) -> Result<ProxyPlane, ConfigError> {
+    let refuse = ConfigError::InvalidProxyPlane;
+    let Value::Map(m) = v else {
+        return Err(refuse("expected a mapping at the top level".into()));
+    };
+    let section = format!("proxy/{PROXY_PLANE_FILE}");
+    crate::reject_unknown_keys(&section, m, &["vault"])?;
+    let Some((_, Value::Map(vm))) = m.iter().find(|(k, _)| k == "vault") else {
+        return Err(refuse("'vault' is required and must be a mapping".into()));
+    };
+    crate::reject_unknown_keys(&format!("{section}/vault"), vm, &crate::bounds::VAULT_KEYS)?;
+    Ok(ProxyPlane {
+        vault_addr: crate::bounds::vault_addr_in(vm, refuse)?,
+        plane: crate::bounds::plane_in(vm, refuse)?,
+    })
+}
+
+/// Read `plane.yaml` through `maknae-io`: root-owned and not group- or other-writable.
+pub fn load_proxy_plane(path: &Path) -> Result<ProxyPlane, ConfigError> {
+    proxy_plane_from_document(&crate::load_root_file(path)?)
 }
 
 #[cfg(test)]
@@ -661,6 +692,127 @@ mod tests {
         }
         crate::tests::test_owner::hand_to_nobody_when_root(&[&p]);
         let refused = load_proxy_file(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(
+            matches!(&refused, Err(ConfigError::Io(m)) if m.contains("require 0")),
+            "{refused:?}"
+        );
+    }
+
+    const PLANE: &str = "vault:\n  addr: https://vault.example:8200\n  trust_domain: dev-01\n  pki_int_mount: pki-int\n  plane_key: ml-dsa-87\n  approle_mount: maknae-proxy-approle\n";
+
+    fn plane(text: &str) -> Result<ProxyPlane, ConfigError> {
+        proxy_plane_from_document(&crate::load_str(text).unwrap())
+    }
+
+    fn plane_reason(r: Result<ProxyPlane, ConfigError>) -> String {
+        match r {
+            Err(ConfigError::InvalidProxyPlane(m)) => m,
+            other => panic!("expected InvalidProxyPlane, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_plane_file_requires_every_fact() {
+        assert_eq!(
+            plane(PLANE).unwrap(),
+            ProxyPlane {
+                vault_addr: "https://vault.example:8200".into(),
+                plane: crate::EgressPlane {
+                    trust_domain: "dev-01".into(),
+                    pki_int_mount: "pki-int".into(),
+                    plane_key: "ml-dsa-87".into(),
+                    approle_mount: "maknae-proxy-approle".into(),
+                },
+            }
+        );
+        for fact in [
+            "addr",
+            "trust_domain",
+            "pki_int_mount",
+            "plane_key",
+            "approle_mount",
+        ] {
+            let without: String = PLANE
+                .lines()
+                .filter(|l| !l.trim_start().starts_with(&format!("{fact}:")))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let why = plane_reason(plane(&without));
+            assert!(
+                why.starts_with(&format!("'vault.{fact}' is required")),
+                "{fact}: {why}"
+            );
+        }
+        for (bad, key) in [
+            (
+                "addr: https://vault.example:8200",
+                "addr: \"https://v :8200\"",
+            ),
+            ("trust_domain: dev-01", "trust_domain: \"dev 01\""),
+            ("pki_int_mount: pki-int", "pki_int_mount: \"/pki\""),
+        ] {
+            let why = plane_reason(plane(&PLANE.replace(bad, key)));
+            assert!(why.starts_with("'vault."), "{key}: {why}");
+        }
+        assert_eq!(
+            plane_reason(plane("{}\n")),
+            "'vault' is required and must be a mapping"
+        );
+        assert_eq!(
+            plane_reason(plane("vault: https://vault.example:8200\n")),
+            "'vault' is required and must be a mapping"
+        );
+        assert_eq!(
+            plane_reason(plane("- vault\n")),
+            "expected a mapping at the top level"
+        );
+        assert_eq!(
+            ConfigError::InvalidProxyPlane("x".into()).to_string(),
+            "proxy/plane.yaml: x"
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_in_the_plane_file_is_refused() {
+        for (text, section, key) in [
+            (
+                format!("{PLANE}secret_id: s\n"),
+                "proxy/plane.yaml",
+                "secret_id",
+            ),
+            (
+                format!("{PLANE}  token: t\n"),
+                "proxy/plane.yaml/vault",
+                "token",
+            ),
+        ] {
+            assert_eq!(
+                plane(&text),
+                Err(ConfigError::UnknownKey {
+                    section: section.into(),
+                    key: key.into(),
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plane_file_is_loaded_through_the_root_owned_reader() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("maknae_proxy_plane_{}", std::process::id()));
+        std::fs::write(&p, PLANE).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let root = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&p).unwrap().uid() == 0
+        };
+        if root {
+            assert_eq!(load_proxy_plane(&p).unwrap(), plane(PLANE).unwrap());
+        }
+        crate::tests::test_owner::hand_to_nobody_when_root(&[&p]);
+        let refused = load_proxy_plane(&p);
         let _ = std::fs::remove_file(&p);
         assert!(
             matches!(&refused, Err(ConfigError::Io(m)) if m.contains("require 0")),

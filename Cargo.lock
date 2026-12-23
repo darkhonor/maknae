@@ -1408,11 +1408,15 @@ name = "maknae-proxy"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "ciborium",
  "http",
+ "listenfd",
  "maknae-config",
  "maknae-crypto",
  "maknae-io",
+ "maknae-launch-gate",
  "maknae-proto",
+ "maknae-proxy",
  "maknae-vault",
  "microkosmos-proxy-engine",
  "nix",

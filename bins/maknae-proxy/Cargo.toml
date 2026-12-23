@@ -11,23 +11,36 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "maknae-proxy"
+path = "src/main.rs"
+
+[features]
+test-support = ["maknae-vault/test-support", "maknae-crypto/test-support"]
+
 [dependencies]
 maknae-config = { path = "../../crates/maknae-config" }
+maknae-crypto = { path = "../../crates/maknae-crypto" }
 maknae-io = { path = "../../crates/maknae-io" }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
 maknae-proto = { path = "../../crates/maknae-proto" }
+maknae-vault = { path = "../../crates/maknae-vault" }
 # Pinned by rev so a push to the engine's default branch cannot change what ships.
 microkosmos-proxy-engine = { git = "https://github.com/darkhonor/microkosmos-proxy-engine", rev = "96c361a5c76731c6491d9cfa25794a23eb8f1ca2" }
 # The engine's seams name http 1.x's StatusCode, HeaderValue and HeaderName.
 http = "1"
+# The version maknae-egress pins: it hands back the socket systemd passes as an owned listener.
+listenfd = "=1.0.2"
+nix = { version = "0.32", default-features = false, features = ["user"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
 
 [dev-dependencies]
 base64 = "=0.23.1"
-# maknae-crypto, maknae-vault and serde_json: tests/e2e_linux.rs only, which sends a real
-# ToolInvoke to maknaed as the operator and reads the trail.
-maknae-crypto = { path = "../../crates/maknae-crypto" }
-maknae-vault = { path = "../../crates/maknae-vault" }
-nix = { version = "0.32", default-features = false, features = ["user"] }
+ciborium = { workspace = true }
+maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
+maknae-proxy = { path = ".", features = ["test-support"] }
+maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+nix = { version = "0.32", default-features = false, features = ["user", "signal"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

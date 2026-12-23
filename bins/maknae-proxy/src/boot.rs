@@ -1,5 +1,5 @@
-//! `proxy.yaml` into a running engine: bounds and capacity mapped field for field, and the
-//! seams that ask `maknaed`.
+//! `proxy.yaml` into a running engine: bounds and capacity mapped field for field, the seams
+//! that ask `maknaed`, and the engine served beside the control endpoint.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -14,7 +14,8 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
 
-use crate::audit::{Journal, Outcome, ProxyAudit, Reporter, UNREPORTED};
+use crate::audit::{Journal, Outcome, ProxyAudit, Reporter, STOPPED, UNREPORTED};
+use crate::control;
 use crate::hop::ProxyHop;
 use crate::kernel::Kernel;
 use crate::policy::{route, KernelPolicy, PeerLookup};
@@ -22,7 +23,7 @@ use crate::screen::TicketScreen;
 use crate::tickets::Tickets;
 
 /// The account `maknaed` runs as; the proxy socket's listener must be it or root.
-pub(crate) const KERNEL_USER: &str = "_maknae";
+pub const KERNEL_USER: &str = "_maknae";
 
 const DURATIONS: [&str; 11] = [
     "head_read",
@@ -108,7 +109,7 @@ pub(crate) fn caps(c: &ProxyCapacity) -> CountingCaps {
     }
 }
 
-pub(crate) struct Proxy {
+pub struct Proxy {
     pub(crate) engine: Engine,
     pub(crate) tickets: Arc<Tickets>,
     reporter: Arc<Reporter>,
@@ -116,7 +117,7 @@ pub(crate) struct Proxy {
 }
 
 /// The engine over `file`; called on the runtime that will serve it.
-pub(crate) fn proxy(
+pub fn proxy(
     file: &ProxyFile,
     kernel_uid: u32,
     lookup: PeerLookup,
@@ -151,13 +152,13 @@ fn proxy_resolving(
     let weak = Arc::downgrade(&reporter);
     tickets.on_abandon(Box::new(move |ticket| {
         if let Some(reporter) = weak.upgrade() {
-            let outcome = Outcome {
-                reason: UNREPORTED.into(),
-                bytes_up: 0,
-                bytes_down: 0,
-                duration: Duration::ZERO,
-            };
-            reporter.closed(ticket, outcome);
+            reporter.closed(ticket, unopened(UNREPORTED));
+        }
+    }));
+    let weak = Arc::downgrade(&reporter);
+    tickets.on_refused(Box::new(move |ticket| {
+        if let Some(reporter) = weak.upgrade() {
+            reporter.report(ticket, unopened(STOPPED));
         }
     }));
     let seams = Seams {
@@ -193,9 +194,18 @@ fn proxy_resolving(
     })
 }
 
+fn unopened(reason: &str) -> Outcome {
+    Outcome {
+        reason: reason.into(),
+        bytes_up: 0,
+        bytes_down: 0,
+        duration: Duration::ZERO,
+    }
+}
+
 /// Serves every listener until `stop`, then drains: the engine's relays, every ticket still
 /// held reported abandoned, and the reports in flight, each within `drain`.
-pub(crate) async fn serve_until(
+async fn serve_until(
     proxy: &Proxy,
     listeners: Vec<TcpListener>,
     stop: impl Future<Output = ()>,
@@ -218,6 +228,114 @@ pub(crate) async fn serve_until(
         (proxy.reporter.journal)("maknae-proxy: outcomes still unreported at shutdown".into());
     }
     Ok(())
+}
+
+/// A future [`run`] hands to `ended`.
+pub type Ending<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Serves the engine beside `control` until `ended` returns, given the first failure of a
+/// listener or the control endpoint and the stop, which halts the engine as it fires; then
+/// drains the engine. The exit code is `ended`'s.
+pub async fn run<E: Future<Output = i32>>(
+    proxy: Proxy,
+    listeners: Vec<TcpListener>,
+    control: impl Future<Output = std::io::Error> + Send + 'static,
+    stop: impl Future<Output = ()> + Send + 'static,
+    ended: impl FnOnce(Ending<String>, Ending<()>) -> E,
+) -> i32 {
+    let halt = Arc::new(tokio::sync::watch::channel(false).0);
+    let mut halted = halt.subscribe();
+    let (failed, failure) = tokio::sync::oneshot::channel::<String>();
+    let engine = tokio::spawn(async move {
+        let stopped = async move {
+            let _ = halted.wait_for(|halt| *halt).await;
+        };
+        if let Err(why) = serve_until(&proxy, listeners, stopped).await {
+            let _ = failed.send(why);
+        }
+    });
+    let serving = Box::pin(async move {
+        tokio::select! {
+            e = control => format!("the control endpoint failed: {e}"),
+            Ok(why) = failure => why,
+        }
+    });
+    let halting = Arc::clone(&halt);
+    let stop = Box::pin(async move {
+        stop.await;
+        halting.send_replace(true);
+    });
+    let code = ended(serving, stop).await;
+    halt.send_replace(true);
+    let _ = engine.await;
+    code
+}
+
+/// What [`serve_for_test`] runs; dropping it stops both.
+#[cfg(feature = "test-support")]
+pub struct Served(Vec<tokio::task::AbortHandle>);
+
+#[cfg(feature = "test-support")]
+impl Drop for Served {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// The real engine, policy and tickets on `listen`, asking the `maknaed` at `kernel`, and the
+/// real control endpoint on `control`, admitting the kernel at `kernel_uid`.
+#[cfg(feature = "test-support")]
+pub fn serve_for_test(
+    listen: TcpListener,
+    kernel: std::path::PathBuf,
+    control: maknae_vault::PlaneListener,
+    kernel_uid: u32,
+) -> Result<Served, String> {
+    let file = ProxyFile {
+        listen: Vec::new(),
+        kernel_socket: kernel,
+        bounds: ProxyBounds {
+            head_read_ms: 5_000,
+            head_max_bytes: 16_384,
+            head_max_count: 64,
+            decide_ms: 5_000,
+            challenges: 2,
+            resolve_ms: 1_000,
+            connect_ms: 2_000,
+            chain_ms: 1_000,
+            upstream_head_ms: 2_000,
+            idle_ms: 10_000,
+            stall_ms: 10_000,
+            lifetime_ms: 60_000,
+            drain_ms: 1_000,
+            copy_buffer: 16_384,
+            linger_ms: 100,
+            lingering: 4,
+        },
+        capacity: ProxyCapacity {
+            peer_total: 64,
+            per_peer_ip: 64,
+            total: 64,
+            per_subject: 64,
+        },
+        proc_net_max_bytes: 1 << 20,
+        upstream: None,
+    };
+    let journal: Journal = Arc::new(|line| eprintln!("{line}"));
+    let lookup: PeerLookup = Arc::new(maknae_io::tcp_owner::tcp_owner_uid);
+    let p = proxy(&file, kernel_uid, lookup, Arc::clone(&journal))?;
+    let ctl = Arc::new(control::Control::new(
+        maknae_vault::KernelOnly::new(kernel_uid, false),
+        &p,
+        journal,
+    ));
+    let served = tokio::spawn(async move {
+        let _ = serve_until(&p, vec![listen], std::future::pending()).await;
+    });
+    let endpoint = tokio::spawn(control::serve(control, ctl));
+    Ok(Served(vec![served.abort_handle(), endpoint.abort_handle()]))
 }
 
 #[cfg(test)]
@@ -837,13 +955,17 @@ mod tests {
         f.bounds.drain_ms = 2_000;
         let mut p = proxy(&f, me(), Arc::new(|_, _, _| Ok(PEER_UID)), journal).unwrap();
         p.drain = Duration::from_millis(100);
-        let _ = p.tickets.admit(
-            "held".into(),
-            ScreenRule::Named,
-            7,
-            Duration::from_secs(60),
-            String::new(),
-        );
+        let _ = p
+            .tickets
+            .admit(
+                "held".into(),
+                ScreenRule::Named,
+                7,
+                Duration::from_secs(60),
+                String::new(),
+                crate::test_fakes::a_person(),
+            )
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1130,5 +1252,340 @@ mod tests {
                 per_key: 4,
             }
         );
+    }
+
+    const OTHER: &str = "0566cafe0566cafe0566cafe0566cafe0566cafe0566cafe0566cafe0566cafe";
+
+    fn run_of(presented: &ProxyIdentityHex) -> maknae_proto::desired::TaskRun {
+        let task = if *presented == identity() { 1 } else { 2 };
+        maknae_proto::desired::TaskRun {
+            task: maknae_proto::TaskId([task; 16]),
+            run: 1,
+        }
+    }
+
+    /// A kernel admitting each identity as its own task's agent, `hobi` running both.
+    fn admitting_tasks() -> FakeKernel {
+        let n = Arc::new(Mutex::new(0u32));
+        start(
+            Duration::ZERO,
+            Arc::new(move |f| match f {
+                ProxyFrame::Decide { identity, .. } => {
+                    let mut n = n.lock().unwrap();
+                    *n += 1;
+                    Some(ProxyReply::Admit {
+                        ticket: format!("ticket-{n}"),
+                        capacity_key: "subject-875".into(),
+                        expires_at_unix_ms: now_ms() + 600_000,
+                        screen: ScreenRule::Literal("127.0.0.1".parse().unwrap()),
+                        attribution: format!("subject=sentinel-875; invocation={n}"),
+                        scope: maknae_proto::desired::WorkScope {
+                            uid: PEER_UID,
+                            agent: Some("hobi".into()),
+                            task: Some(run_of(identity)),
+                        },
+                    })
+                }
+                ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
+            }),
+        )
+    }
+
+    /// The engine and the control endpoint over `fake`, and the kernel's standing session to it.
+    struct Controlled {
+        running: Running,
+        session: capture::Session,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn controlled(fake: &FakeKernel) -> Controlled {
+        controlled_resolving(file(fake.path(), 2_000), Arc::new(SystemResolver)).await
+    }
+
+    async fn controlled_resolving(f: ProxyFile, resolver: Arc<dyn Resolver>) -> Controlled {
+        let pki = capture::Pki::new();
+        let (journal, lines) = capture::journal();
+        let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
+        let p = proxy_resolving(&f, me(), lookup, Arc::clone(&journal), resolver).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("control.sock");
+        let ctl = Arc::new(control::Control::new(
+            maknae_vault::KernelOnly::new(me(), false),
+            &p,
+            journal,
+        ));
+        tokio::spawn(control::serve(pki.listener(&path), ctl));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tickets = Arc::clone(&p.tickets);
+        tokio::spawn(async move { serve_until(&p, vec![listener], std::future::pending()).await });
+        let session = pki.dial(&path, pki.kernel()).await.unwrap();
+        Controlled {
+            running: Running {
+                addr,
+                tickets,
+                lines,
+            },
+            session,
+            _dir: dir,
+        }
+    }
+
+    async fn tunnel(addr: SocketAddr, target: SocketAddr, identity: &str) -> TcpStream {
+        let (mut s, h) = ask(addr, connect(target, &basic(identity))).await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        s.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+        s
+    }
+
+    fn closes_seen(fake: &FakeKernel) -> usize {
+        fake.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| matches!(f, ProxyFrame::Closed { .. }))
+            .count()
+    }
+
+    fn closed_with(fake: &FakeKernel) -> Vec<(String, String)> {
+        let mut got: Vec<_> = closes(fake)
+            .into_iter()
+            .map(|f| match f {
+                ProxyFrame::Closed { ticket, reason, .. } => (ticket, reason),
+                ProxyFrame::Decide { .. } => unreachable!(),
+            })
+            .collect();
+        got.sort();
+        got
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_closes_an_open_tunnel_and_the_peer_sees_the_close() {
+        let fake = admitting_tasks();
+        let mut c = controlled(&fake).await;
+        let target = echo().await;
+        let mut s = tunnel(c.running.addr, target, SENTINEL).await;
+        let stopped = vec![maknae_proto::desired::Resource::Task(run_of(&identity()))];
+        let started = Instant::now();
+        let ack = c.session.applied(capture::state(1, stopped)).await;
+        assert!(ack.is_some(), "the stop is applied");
+        assert_eq!(body(&mut s).await, "", "the peer sees the close");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        eventually("the close is reported", || closes_seen(&fake) == 1).await;
+        assert_eq!(
+            closed_with(&fake),
+            [("ticket-1".to_owned(), "revoked".to_owned())]
+        );
+        let (mut refused, h) = ask(c.running.addr, connect(target, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        assert!(body(&mut refused).await.contains("stopped"));
+        eventually("the refusal is reported", || closes_seen(&fake) == 1).await;
+        assert_eq!(
+            closed_with(&fake),
+            [("ticket-2".to_owned(), "refused: stopped".to_owned())]
+        );
+        assert_eq!(c.running.tickets.held(), 0);
+        assert_eq!(
+            *c.running.lines.lock().unwrap(),
+            [format!(
+                "maknae-proxy: refused {target} at policy: 403 stopped"
+            )]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_for_one_task_leaves_another_tasks_tunnel_open() {
+        let fake = admitting_tasks();
+        let mut c = controlled(&fake).await;
+        let target = echo().await;
+        let mut stopped_tunnel = tunnel(c.running.addr, target, SENTINEL).await;
+        let mut kept = tunnel(c.running.addr, target, OTHER).await;
+        let stopped = vec![maknae_proto::desired::Resource::Task(run_of(&identity()))];
+        assert!(c
+            .session
+            .applied(capture::state(1, stopped))
+            .await
+            .is_some());
+        assert_eq!(body(&mut stopped_tunnel).await, "");
+        kept.write_all(b"pong").await.unwrap();
+        let mut got = [0u8; 4];
+        kept.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pong");
+        assert_eq!(c.running.tickets.held(), 1);
+        let _again = tunnel(c.running.addr, target, OTHER).await;
+        assert_eq!(c.running.tickets.held(), 2);
+    }
+
+    /// Resolves every name to loopback once its gate opens.
+    struct Gated(Arc<tokio::sync::Notify>);
+
+    impl Resolver for Gated {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
+            Box::pin(async {
+                self.0.notified().await;
+                Ok(vec!["127.0.0.1".parse().unwrap()])
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn applied_follows_the_last_covered_tunnels_close() {
+        let fake = admitting_tasks();
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.resolve_ms = 10_000;
+        f.bounds.drain_ms = 10_000;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut c = controlled_resolving(f, Arc::new(Gated(Arc::clone(&gate)))).await;
+        let target = echo().await;
+        let mut open = tunnel(c.running.addr, target, SENTINEL).await;
+        let named = format!("gated.example:{}", target.port());
+        let mut resolving = TcpStream::connect(c.running.addr).await.unwrap();
+        resolving
+            .write_all(
+                format!(
+                    "CONNECT {named} HTTP/1.1\r\nHost: {named}\r\n{}\r\n",
+                    basic(OTHER)
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        eventually("both are admitted", || c.running.tickets.held() == 2).await;
+        let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
+        c.session
+            .send(&maknae_proto::desired::StandingDown::State(capture::state(
+                3, hobi,
+            )))
+            .await;
+        assert_eq!(
+            c.session.ack().await.map(|a| a.applied),
+            Some(maknae_proto::desired::Applied::Nothing)
+        );
+        assert_eq!(body(&mut open).await, "", "the open tunnel closes at once");
+        eventually("its close is released", || c.running.tickets.held() == 1).await;
+        let early = tokio::time::timeout(Duration::from_millis(500), c.session.ack()).await;
+        assert!(
+            early.is_err(),
+            "applied while a covered tunnel is held: {early:?}"
+        );
+        gate.notify_one();
+        assert_eq!(
+            c.session.ack().await.map(|a| a.applied),
+            Some(maknae_proto::desired::Applied::Through(3))
+        );
+        assert_eq!(c.running.tickets.held(), 0);
+        let mut h = String::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), resolving.read_to_string(&mut h)).await;
+        assert!(!h.starts_with("HTTP/1.1 200"), "{h}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_test_support_server_is_the_real_engine_and_control_endpoint_until_dropped() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let fake = admitting_tasks();
+        let pki = capture::Pki::new();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served =
+            crate::test_support::serve(listener, fake.path(), pki.listener(&path), me()).unwrap();
+        let target = echo().await;
+        let mut s = tunnel(addr, target, SENTINEL).await;
+        assert!(matches!(
+            &fake.taken()[..],
+            [ProxyFrame::Decide { peer_uid: Some(uid), .. }] if *uid == me()
+        ));
+        let mut session = pki.dial(&path, pki.kernel()).await.unwrap();
+        let site = vec![maknae_proto::desired::Resource::Site];
+        assert!(session.applied(capture::state(1, site)).await.is_some());
+        assert_eq!(body(&mut s).await, "");
+        drop(session);
+        drop(served);
+        eventually("the engine is gone", || {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err()
+        })
+        .await;
+        eventually("the endpoint is gone", || {
+            std::os::unix::net::UnixStream::connect(&path).is_err()
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_or_the_endpoints_failure_drains_the_engine() {
+        for fails in [false, true] {
+            let fake = admitting_tasks();
+            let (journal, lines) = capture::journal();
+            let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
+            let p = proxy(
+                &file(fake.path(), 2_000),
+                me(),
+                lookup,
+                Arc::clone(&journal),
+            )
+            .unwrap();
+            let tickets = Arc::clone(&p.tickets);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+            let control = async move {
+                let _ = failed.await;
+                std::io::Error::other("sentinel-875-endpoint")
+            };
+            let stop_on = async move {
+                let _ = stopped.await;
+            };
+            let ran = tokio::spawn(async move {
+                super::run(
+                    p,
+                    vec![listener],
+                    control,
+                    stop_on,
+                    |serving, stop| async move {
+                        tokio::select! {
+                            why = serving => {
+                                journal(format!("maknae-proxy: {why}"));
+                                1
+                            }
+                            () = stop => 0,
+                        }
+                    },
+                )
+                .await
+            });
+            let target = echo().await;
+            let mut s = tunnel(addr, target, SENTINEL).await;
+            assert_eq!(tickets.held(), 1);
+            match fails {
+                true => fail.send(()).unwrap(),
+                false => stop.send(()).unwrap(),
+            }
+            let code = tokio::time::timeout(Duration::from_secs(10), ran)
+                .await
+                .expect("run ends")
+                .unwrap();
+            assert_eq!(code, i32::from(fails));
+            assert_eq!(body(&mut s).await, "", "the engine drained the tunnel");
+            assert_eq!(tickets.held(), 0);
+            assert!(TcpStream::connect(addr).await.is_err(), "nothing listens");
+            let lines = lines.lock().unwrap().clone();
+            let said: &[&str] = match fails {
+                true => &["maknae-proxy: the control endpoint failed: sentinel-875-endpoint"],
+                false => &[],
+            };
+            assert_eq!(lines, said);
+        }
     }
 }
