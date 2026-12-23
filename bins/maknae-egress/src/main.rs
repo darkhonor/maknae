@@ -425,10 +425,10 @@ mod tests {
         );
     }
 
-    /// The signer's login is minting.rs's own, outside vaultrs, and the only other Vault login is
-    /// `PlaneClient::for_egress` in control.rs (ADR-0038 decision 5, #874).
+    /// The signer's login is minting.rs's own, outside the Vault client crate, and the only other
+    /// Vault login is the plane client's `for_egress` in control.rs (ADR-0038 decision 5, #874).
     #[test]
-    fn the_signer_logs_in_outside_vaultrs_and_the_plane_login_is_plane_client_alone() {
+    fn the_signer_logs_in_alone_and_the_plane_login_is_the_plane_clients() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
