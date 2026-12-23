@@ -42,6 +42,7 @@ mod secret_io;
 mod secret_source;
 #[cfg(unix)]
 mod socket;
+pub mod standing;
 #[cfg(unix)]
 mod stream;
 #[cfg(any(test, feature = "test-support"))]
@@ -116,7 +117,7 @@ pub use secret_source::{
     CredentialSourceKind, DaemonSecretSource, EgressSealKeySource, GraphKeySource,
     SecretSourceError, DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME,
     EGRESS_SECRET_ID_CRED_NAME, GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
-    MAX_SEAL_KEY_BYTES,
+    MAX_SEAL_KEY_BYTES, PROXY_SECRET_ID_CRED_NAME,
 };
 #[cfg(unix)]
 pub use socket::bind_listener as bind_group_gated_uds;

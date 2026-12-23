@@ -34,7 +34,9 @@ fn item_shape_error(e: maknae_vault::VaultError, shape: EnrollError) -> EnrollEr
 
 pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(), EnrollError> {
     match plane {
-        KeychainPlane::Daemon | KeychainPlane::EgressSecretId => validate_secret_id(s),
+        KeychainPlane::Daemon | KeychainPlane::EgressSecretId | KeychainPlane::ProxySecretId => {
+            validate_secret_id(s)
+        }
         KeychainPlane::Egress => maknae_vault::seal_key_from_hex(s)
             .map(drop)
             .map_err(|e| item_shape_error(e, EnrollError::SealKeyShape)),
@@ -751,6 +753,23 @@ mod tests {
                 ),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_login_item_holds_a_secret_id() {
+        let hex = "0f".repeat(32);
+        for plane in [KeychainPlane::EgressSecretId, KeychainPlane::ProxySecretId] {
+            assert!(validate_item_content(plane, UUID).is_ok(), "{plane:?}");
+            for bad in [hex.as_str(), "not-a-secret-id", ""] {
+                assert!(
+                    matches!(
+                        validate_item_content(plane, bad),
+                        Err(EnrollError::SecretIdShape)
+                    ),
+                    "{plane:?} {bad:?}"
+                );
+            }
         }
     }
 

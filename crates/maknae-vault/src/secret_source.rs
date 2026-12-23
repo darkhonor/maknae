@@ -26,6 +26,7 @@ pub fn daemon_sealed_credential(config_dir: &Path) -> PathBuf {
 
 pub const EGRESS_SEAL_KEY_CRED_NAME: &str = "maknae-egress-seal-key";
 pub const EGRESS_SECRET_ID_CRED_NAME: &str = "maknae-egress-secret-id";
+pub const PROXY_SECRET_ID_CRED_NAME: &str = "maknae-proxy-secret-id";
 pub const MAX_SEAL_KEY_BYTES: usize = 512;
 pub const GRAPH_KEY_CRED_NAME: &str = "maknaed-graph-key";
 pub const GRAPH_KEY_BYTES: usize = 32;
@@ -116,9 +117,11 @@ pub fn resolve_daemon_secret_source(
     ))
 }
 
-/// The Egress Daemon's login SecretID source: `$CREDENTIALS_DIRECTORY/<credential>` when set,
-/// else the keychain pointer, else a refusal; an exported-empty variable is refused.
-pub(crate) fn resolve_egress_login_source(
+/// A self-logging member's SecretID source (the Egress Daemon, the proxy):
+/// `$CREDENTIALS_DIRECTORY/<credential>` when set, else the keychain pointer, else a refusal; an
+/// exported-empty variable is refused.
+pub(crate) fn resolve_member_login_source(
+    who: &str,
     credentials_dir_env: Option<&str>,
     credential: &str,
     keychain_pointer: Option<&Path>,
@@ -132,10 +135,9 @@ pub(crate) fn resolve_egress_login_source(
             Path::new(dir).join(credential),
         )),
         (None, Some(p)) => Ok(DaemonSecretSource::Keychain(p.to_path_buf())),
-        (None, None) => Err(VaultError::CredentialSource(
-            "no egress SecretID source: $CREDENTIALS_DIRECTORY is unset and no keychain pointer is enrolled"
-                .to_string(),
-        )),
+        (None, None) => Err(VaultError::CredentialSource(format!(
+            "no {who} SecretID source: $CREDENTIALS_DIRECTORY is unset and no keychain pointer is enrolled"
+        ))),
     }
 }
 
@@ -401,16 +403,28 @@ mod tests {
     #[test]
     fn the_egress_login_source_follows_the_kernels_order() {
         let pointer = Path::new("/p/egress.keychain");
+        let resolve = |env, ptr| resolve_member_login_source("egress", env, "name", ptr);
         assert_eq!(
-            resolve_egress_login_source(Some("/run/c"), "name", Some(pointer)).unwrap(),
+            resolve(Some("/run/c"), Some(pointer)).unwrap(),
             DaemonSecretSource::CredentialsDirectory(PathBuf::from("/run/c/name"))
         );
         assert_eq!(
-            resolve_egress_login_source(None, "name", Some(pointer)).unwrap(),
+            resolve(None, Some(pointer)).unwrap(),
             DaemonSecretSource::Keychain(pointer.to_path_buf())
         );
-        assert!(resolve_egress_login_source(None, "name", None).is_err());
-        assert!(resolve_egress_login_source(Some(""), "name", Some(pointer)).is_err());
+        assert!(resolve(None, None).is_err());
+        assert!(resolve(Some(""), Some(pointer)).is_err());
+    }
+
+    #[test]
+    fn a_member_without_a_source_is_refused_by_its_own_name() {
+        for who in ["egress", "proxy"] {
+            assert!(matches!(
+                resolve_member_login_source(who, None, "name", None),
+                Err(VaultError::CredentialSource(m)) if m.starts_with(&format!("no {who} SecretID source"))
+            ));
+        }
+        assert_eq!(PROXY_SECRET_ID_CRED_NAME, "maknae-proxy-secret-id");
     }
 
     #[test]
