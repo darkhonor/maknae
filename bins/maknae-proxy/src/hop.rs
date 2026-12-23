@@ -62,13 +62,16 @@ mod tests {
 
     fn held(attribution: &str) -> Arc<Tickets> {
         let t = Arc::new(Tickets::default());
-        let _ = t.admit(
-            "t1".into(),
-            ScreenRule::Named,
-            1,
-            Duration::from_secs(60),
-            attribution.into(),
-        );
+        let _ = t
+            .admit(
+                "t1".into(),
+                ScreenRule::Named,
+                1,
+                Duration::from_secs(60),
+                attribution.into(),
+                crate::test_fakes::a_person(),
+            )
+            .unwrap();
         t
     }
 

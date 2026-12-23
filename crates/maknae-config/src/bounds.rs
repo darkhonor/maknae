@@ -212,7 +212,7 @@ pub fn prefixes_overlap(a: &str, b: &str) -> bool {
     a == b || path_is_within_prefix(a, b) || path_is_within_prefix(b, a)
 }
 
-const VAULT_KEYS: [&str; 5] = [
+pub(crate) const VAULT_KEYS: [&str; 5] = [
     "addr",
     "trust_domain",
     "pki_int_mount",
@@ -239,14 +239,22 @@ pub fn plane_from_document(v: &Value) -> Result<EgressPlane, ConfigError> {
     let Some(Value::Map(vm)) = vault else {
         return Err(err("'vault' is required and must be a mapping"));
     };
+    plane_in(vm, ConfigError::InvalidEgressBounds)
+}
+
+/// The plane facts of the `vault` mapping `vm`, each refusal raised through `refuse`.
+pub(crate) fn plane_in(
+    vm: &[(String, Value)],
+    refuse: fn(String) -> ConfigError,
+) -> Result<EgressPlane, ConfigError> {
     let fact = |name: &str| -> Result<String, ConfigError> {
         let Some((_, Value::Str(v))) = vm.iter().find(|(k, _)| k == name) else {
-            return Err(err(format!(
+            return Err(refuse(format!(
                 "'vault.{name}' is required and must be a string"
             )));
         };
         if v.is_empty() || v.chars().any(char::is_whitespace) || v.len() > MAX_KEY_PREFIX_BYTES {
-            return Err(err(format!(
+            return Err(refuse(format!(
                 "'vault.{name}' must be non-empty, without whitespace, at most {MAX_KEY_PREFIX_BYTES} bytes"
             )));
         }
@@ -254,7 +262,7 @@ pub fn plane_from_document(v: &Value) -> Result<EgressPlane, ConfigError> {
     };
     let mount = |name: &str| -> Result<String, ConfigError> {
         let m = fact(name)?;
-        mount_path_is_acceptable(&m).map_err(|why| err(format!("'vault.{name}' {why}")))?;
+        mount_path_is_acceptable(&m).map_err(|why| refuse(format!("'vault.{name}' {why}")))?;
         Ok(m)
     };
     Ok(EgressPlane {
@@ -263,6 +271,29 @@ pub fn plane_from_document(v: &Value) -> Result<EgressPlane, ConfigError> {
         plane_key: fact("plane_key")?,
         approle_mount: mount("approle_mount")?,
     })
+}
+
+/// `vault.addr` of the `vault` mapping `vm`, each refusal raised through `refuse`.
+pub(crate) fn vault_addr_in(
+    vm: &[(String, Value)],
+    refuse: fn(String) -> ConfigError,
+) -> Result<String, ConfigError> {
+    let Some((_, Value::Str(addr))) = vm.iter().find(|(k, _)| k == "addr") else {
+        return Err(refuse(
+            "'vault.addr' is required and must be a string".into(),
+        ));
+    };
+    if addr.is_empty() || addr.chars().any(char::is_whitespace) {
+        return Err(refuse(
+            "'vault.addr' must be a non-empty URL without whitespace".into(),
+        ));
+    }
+    if addr.len() > MAX_KEY_PREFIX_BYTES {
+        return Err(refuse(format!(
+            "'vault.addr' exceeds {MAX_KEY_PREFIX_BYTES} bytes"
+        )));
+    }
+    Ok(addr.clone())
 }
 
 /// Parse the bounds document. Shape-only and fail-closed: an absent or empty
@@ -324,19 +355,7 @@ pub fn bounds_from_document(v: &Value) -> Result<EgressBounds, ConfigError> {
         return Err(err("'vault' must be a mapping"));
     };
     crate::reject_unknown_keys(&format!("{EGRESS_BOUNDS_FILE}/vault"), vm, &VAULT_KEYS)?;
-    let Some((_, Value::Str(addr))) = vm.iter().find(|(k, _)| k == "addr") else {
-        return Err(err("'vault.addr' is required and must be a string"));
-    };
-    if addr.is_empty() || addr.chars().any(char::is_whitespace) {
-        return Err(err(
-            "'vault.addr' must be a non-empty URL without whitespace",
-        ));
-    }
-    if addr.len() > MAX_KEY_PREFIX_BYTES {
-        return Err(err(format!(
-            "'vault.addr' exceeds {MAX_KEY_PREFIX_BYTES} bytes"
-        )));
-    }
+    let vault_addr = vault_addr_in(vm, ConfigError::InvalidEgressBounds)?;
     let call_timeout_ms = match m.iter().find(|(k, _)| k == "call_timeout_ms") {
         None => DEFAULT_CALL_TIMEOUT_MS,
         Some((_, Value::Int(n))) if CALL_TIMEOUT_MS_RANGE.contains(n) => *n as u64,
@@ -353,7 +372,7 @@ pub fn bounds_from_document(v: &Value) -> Result<EgressBounds, ConfigError> {
         kv_mount,
         user_prefix,
         agent_prefix,
-        vault_addr: addr.clone(),
+        vault_addr,
         call_timeout_ms,
     })
 }
