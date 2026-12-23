@@ -192,8 +192,8 @@ pub use providers::{
     PROVIDERS_SECTION,
 };
 pub use proxy_cfg::{
-    default_proxy_socket_path, proxy_from_section, ProxyConfig, MACOS_PROXY_SOCKET_PATH,
-    PROXY_SECTION,
+    default_proxy_socket_path, proxy_from_section, ProxyConfig, MACOS_PROXY_CONTROL_SOCKET_PATH,
+    MACOS_PROXY_SOCKET_PATH, PROXY_CONTROL_SOCKET, PROXY_CONTROL_SOCKET_PATH, PROXY_SECTION,
 };
 pub use proxy_file::{
     load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile,

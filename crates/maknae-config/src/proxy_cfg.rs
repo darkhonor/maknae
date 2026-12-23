@@ -24,6 +24,15 @@ const DEFAULT_SOCKET_PATH: &str = if cfg!(target_os = "macos") {
     "/run/maknae/proxy.sock"
 };
 
+/// The proxy's control-plane endpoint (#875), where the kernel sends its stop state.
+pub const PROXY_CONTROL_SOCKET_PATH: &str = "/run/maknae-proxy/control.sock";
+pub const MACOS_PROXY_CONTROL_SOCKET_PATH: &str = "/usr/local/var/run/maknae-proxy/control.sock";
+/// This platform's control socket: the proxy binds it and the kernel dials it.
+pub const PROXY_CONTROL_SOCKET: &str = match cfg!(target_os = "macos") {
+    true => MACOS_PROXY_CONTROL_SOCKET_PATH,
+    false => PROXY_CONTROL_SOCKET_PATH,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub socket_path: PathBuf,
@@ -118,6 +127,20 @@ mod tests {
 
     fn map(pairs: Vec<(&str, Value)>) -> Value {
         Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    #[test]
+    fn the_control_socket_is_this_platforms() {
+        let want = match cfg!(target_os = "macos") {
+            true => "/usr/local/var/run/maknae-proxy/control.sock",
+            false => "/run/maknae-proxy/control.sock",
+        };
+        assert_eq!(PROXY_CONTROL_SOCKET, want);
+        assert_eq!(PROXY_CONTROL_SOCKET_PATH, "/run/maknae-proxy/control.sock");
+        assert_eq!(
+            MACOS_PROXY_CONTROL_SOCKET_PATH,
+            "/usr/local/var/run/maknae-proxy/control.sock"
+        );
     }
 
     fn with_caps(mut pairs: Vec<(&str, Value)>) -> Value {

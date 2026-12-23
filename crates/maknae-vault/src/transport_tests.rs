@@ -1965,6 +1965,19 @@ mod members {
     }
 
     #[tokio::test]
+    async fn the_kernel_reaches_the_proxys_endpoint_under_its_role() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("control.sock");
+        let proxy = "spiffe://d/plane/proxy";
+        let served = serve(&p, proxy, rule(Plane::Kernel), &path, None);
+        let stream = kernel_dials(&p, &path, Plane::Proxy).await.unwrap();
+        assert_eq!(Role::of(stream.peer()), Some(Role::Proxy));
+        let member = served.await.unwrap().unwrap();
+        assert_eq!(Role::of(member.peer()), Some(Role::Kernel));
+    }
+
+    #[tokio::test]
     async fn a_kernel_dial_fails_closed_when_the_server_context_cannot_be_read() {
         let p = control_pki();
         let dir = socket_dir();
@@ -2005,7 +2018,10 @@ mod members {
             (AGENTS, people()),
             (PEOPLE, Plane::Runner(crate::Audience::Agents)),
             (PEOPLE, Plane::Egress),
+            (PEOPLE, Plane::Proxy),
             ("spiffe://d/plane/egress", people()),
+            ("spiffe://d/plane/proxy", Plane::Egress),
+            ("spiffe://d/plane/egress", Plane::Proxy),
             (KERNEL, people()),
             (HELPER, people()),
         ] {
@@ -2375,6 +2391,7 @@ mod members {
             Role::Runner(crate::Audience::Agents),
             Role::Helper(hobi()),
             Role::Egress,
+            Role::Proxy,
         ] {
             assert!(MemberEnd::new(role, 1).is_some());
         }

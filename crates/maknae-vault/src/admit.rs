@@ -117,6 +117,7 @@ impl MemberDialError {
 enum Member {
     Runner(crate::Audience),
     Egress,
+    Proxy,
     Helper(crate::agent_enroll::AgentId),
 }
 
@@ -125,6 +126,7 @@ impl Member {
         match self {
             Member::Runner(audience) => Role::Runner(*audience),
             Member::Egress => Role::Egress,
+            Member::Proxy => Role::Proxy,
             Member::Helper(agent) => Role::Helper(agent.clone()),
         }
     }
@@ -145,6 +147,7 @@ impl MemberEnd {
         let member = match role {
             Role::Runner(audience) => Member::Runner(audience),
             Role::Egress => Member::Egress,
+            Role::Proxy => Member::Proxy,
             Role::Helper(agent) => Member::Helper(agent),
             Role::Kernel | Role::Cli | Role::Agent(_) => return None,
         };
@@ -164,6 +167,11 @@ impl MemberEnd {
     /// The Egress Daemon, served at `_maknae-egress`'s uid.
     pub fn egress(uid: u32) -> Self {
         Self::of(Member::Egress, uid)
+    }
+
+    /// The proxy, served at `_maknae-proxy`'s uid.
+    pub fn proxy(uid: u32) -> Self {
+        Self::of(Member::Proxy, uid)
     }
 
     fn of(member: Member, uid: u32) -> Self {
@@ -188,6 +196,7 @@ impl MemberEnd {
         match &self.member {
             Member::Runner(audience) => SanRule::for_plane(Plane::Runner(*audience), trust_domain),
             Member::Egress => SanRule::for_plane(Plane::Egress, trust_domain),
+            Member::Proxy => SanRule::for_plane(Plane::Proxy, trust_domain),
             Member::Helper(agent) => SanRule::Exact(helper_uri_san(trust_domain, agent)),
         }
     }
@@ -207,8 +216,8 @@ impl MemberEnd {
         }
     }
 
-    /// Every directory above the socket belongs to root (or, for the darwin egress socket, to
-    /// `_maknae-egress`) and none is writable by group or other, so no agent or person can replace
+    /// Every directory above the socket belongs to root (or, for a darwin egress or proxy socket,
+    /// to that member's account) and none is writable by group or other, so no agent or person can replace
     /// the socket the kernel dials. The socket belongs to the same owner and is not other-writable.
     fn resolve_path(&self, path: &Path) -> Result<PathBuf, maknae_io::IoError> {
         maknae_io::owned_socket_target_from(&self.walk_from, path, self.walk_owner)
@@ -281,11 +290,11 @@ impl MemberEnd {
 }
 
 /// Who owns the socket the kernel dials: root, which creates every socket-activated listener, or on
-/// darwin the Egress Daemon, which binds its own.
+/// darwin the Egress Daemon and the proxy, which bind their own.
 fn socket_owner(member: &Member, uid: u32, darwin: bool) -> u32 {
     match member {
-        Member::Egress if darwin => uid,
-        Member::Egress | Member::Runner(_) | Member::Helper(_) => 0,
+        Member::Egress | Member::Proxy if darwin => uid,
+        Member::Egress | Member::Proxy | Member::Runner(_) | Member::Helper(_) => 0,
     }
 }
 
@@ -341,10 +350,20 @@ mod tests {
             None,
             Some(Role::Kernel),
             Some(Role::Egress),
+            Some(Role::Proxy),
             Some(Role::Runner(Audience::Agents)),
             Some(Role::Helper(hobi.clone())),
         ] {
             assert!(!member_end_holds(&people(), 970, served, &creds(970)));
+        }
+        for (dialed, served) in [(Role::Proxy, Role::Egress), (Role::Egress, Role::Proxy)] {
+            assert!(!member_end_holds(&dialed, 970, Some(served), &creds(970)));
+            assert!(member_end_holds(
+                &dialed,
+                970,
+                Some(dialed.clone()),
+                &creds(970)
+            ));
         }
         assert!(!member_end_holds(
             &Role::Helper(hobi.clone()),
@@ -394,6 +413,7 @@ mod tests {
             (None, 7, at, false),
             (Some(Role::Cli), 7, at, true),
             (Some(Role::Egress), 7, at, false),
+            (Some(Role::Proxy), 7, at, false),
             (Some(Role::Runner(Audience::People)), 7, at, true),
             (Some(Role::Runner(Audience::Agents)), 7, at, false),
             (
@@ -496,6 +516,7 @@ mod tests {
             Role::Runner(Audience::People),
             Role::Runner(Audience::Agents),
             Role::Egress,
+            Role::Proxy,
             Role::Helper(hobi),
         ] {
             assert_eq!(MemberEnd::new(role.clone(), 1).unwrap().member.role(), role);
@@ -529,9 +550,12 @@ mod tests {
     }
 
     #[test]
-    fn only_darwins_egress_socket_belongs_to_its_member() {
+    fn only_darwins_self_bound_sockets_belong_to_their_member() {
         let hobi = AgentId::parse("hobi").unwrap();
-        assert_eq!(socket_owner(&Member::Egress, 970, true), 970);
+        for member in [Member::Egress, Member::Proxy] {
+            assert_eq!(socket_owner(&member, 970, true), 970, "{member:?}");
+            assert_eq!(socket_owner(&member, 970, false), 0, "{member:?}");
+        }
         for darwin in [false, true] {
             for member in [
                 Member::Runner(Audience::People),
@@ -548,6 +572,13 @@ mod tests {
         assert_eq!(
             end.walk_owner,
             socket_owner(&Member::Egress, 970, cfg!(target_os = "macos"))
+        );
+        let end = MemberEnd::proxy(971);
+        assert_eq!(end, MemberEnd::new(Role::Proxy, 971).unwrap());
+        assert_eq!(end.uid, 971);
+        assert_eq!(
+            end.walk_owner,
+            if cfg!(target_os = "macos") { 971 } else { 0 }
         );
     }
 
@@ -567,11 +598,13 @@ mod tests {
             walk_owner: socket_owner(&member, me, true),
         };
         assert_eq!(end(Member::Egress).resolve_path(&path).unwrap(), path);
+        assert_eq!(end(Member::Proxy).resolve_path(&path).unwrap(), path);
         assert!(end(Member::Runner(Audience::People))
             .resolve_path(&path)
             .is_err());
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o770)).unwrap();
         assert!(end(Member::Egress).resolve_path(&path).is_err());
+        assert!(end(Member::Proxy).resolve_path(&path).is_err());
     }
 
     #[test]
@@ -584,6 +617,10 @@ mod tests {
         assert_eq!(
             end(Role::Egress).san_rule("d"),
             SanRule::Exact("spiffe://d/plane/egress".into())
+        );
+        assert_eq!(
+            end(Role::Proxy).san_rule("d"),
+            SanRule::Exact("spiffe://d/plane/proxy".into())
         );
         assert_eq!(
             end(Role::Helper(AgentId::parse("hobi").unwrap())).san_rule("d"),
