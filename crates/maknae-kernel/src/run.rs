@@ -19971,7 +19971,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
-    fn an_absent_control_store_starts_empty() {
+    fn a_missing_control_directory_is_refused_and_an_empty_one_starts_empty() {
         use crate::task::CutLog;
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
