@@ -9,7 +9,7 @@ use maknae_io::IoError;
 use maknae_proto::launch::{
     CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA256, IMAGE_CREDENTIAL,
     IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, STDIN_SHA256, SUBJECT_UID,
-    TASK, VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
+    VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
 };
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{
@@ -122,7 +122,6 @@ impl Drop for Place {
 #[derive(Debug)]
 pub struct Admitted {
     pub invocation: InvocationId,
-    pub task: Option<TaskId>,
     pub deadline_ms: u64,
     pub cut: CutHandle,
     _place: Option<Place>,
@@ -380,10 +379,6 @@ impl Gate {
                     .is_some_and(|span| span <= records::span_ms())
             })
             .ok_or(Refusal::Issued)?;
-        let task = match signed.params.get(TASK) {
-            Some(WireAttr::Str(t)) => t.parse().ok(),
-            _ => None,
-        };
         let mut st = self.lock();
         let locked = (self.clock)().ok_or(Refusal::Clock)?;
         let mut seen = self.seen(&mut st, locked)?;
@@ -426,7 +421,6 @@ impl Gate {
             let (_, rx) = watch::channel(Some(Cut::Stopped));
             return Ok(Admitted {
                 invocation,
-                task,
                 deadline_ms: deadline,
                 cut: CutHandle { rx },
                 _place: None,
@@ -447,14 +441,16 @@ impl Gate {
                 launcher: reg.launcher,
                 seq: reg.seq,
                 #[cfg(any(test, feature = "test-support"))]
-                task,
+                task: match signed.params.get(maknae_proto::launch::TASK) {
+                    Some(WireAttr::Str(t)) => t.parse().ok(),
+                    _ => None,
+                },
                 deadline,
                 cut: tx,
             },
         );
         Ok(Admitted {
             invocation,
-            task,
             deadline_ms: deadline,
             cut: CutHandle { rx },
             _place: Some(place),

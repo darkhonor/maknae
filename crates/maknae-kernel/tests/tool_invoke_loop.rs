@@ -3061,6 +3061,7 @@ async fn with_the_relay_budget_exhausted_decisions_and_rings_are_still_answered(
     let fx = fx.with_launching(launching(&runner, &ca, (1, 1)));
     let (_client, running, _) = running_launch(&fx).await;
     let within = Duration::from_secs(1);
+    let fx = fx.with_runtime_mode(maknae_config::RuntimeMode::Rootless);
     let decided = tokio::time::timeout(
         within,
         raw_answer(&fx, argv_call("sentinel-771-open", &["build"])),
@@ -3069,12 +3070,9 @@ async fn with_the_relay_budget_exhausted_decisions_and_rings_are_still_answered(
     .expect("a decision from the uid filling its cap is answered within 1 s");
     assert_eq!(
         one_reason(&decided.1),
-        (
-            "tool.invoke",
-            "deny",
-            "tool.invoke: a configured call on a rootful host is a tool run"
-        )
+        ("tool.invoke", "permit", "authorized")
     );
+    let fx = fx.with_runtime_mode(maknae_config::RuntimeMode::Rootful);
     let ring = Verb::TaskStop {
         task: maknae_proto::TaskRef::from_id(&maknae_proto::TaskId([0x87; 16])),
     };
@@ -4455,6 +4453,17 @@ async fn a_tool_run_whose_permit_cannot_be_recorded_orders_nothing() {
         1,
         "a failed append orders nothing"
     );
+    let unrecorded = refusing.snapshot()[permit]
+        .object
+        .as_deref()
+        .and_then(maknae_proto::InvocationId::parse_hex)
+        .expect("the unrecorded permit names its invocation");
+    assert!(
+        fx.launches()
+            .lookup(&unrecorded, std::time::SystemTime::now())
+            .is_none(),
+        "a launch whose permit was not recorded is not in the ledger"
+    );
     let mut cursor = &bytes[..];
     let asked = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
     assert!(matches!(
@@ -4462,6 +4471,65 @@ async fn a_tool_run_whose_permit_cannot_be_recorded_orders_nothing() {
         RespResult::Ok(Payload::RunCredentials { .. })
     ));
     assert!(cursor.is_empty(), "nothing follows the ask");
+}
+
+#[tokio::test]
+async fn a_reattach_whose_permit_cannot_be_recorded_attaches_nothing() {
+    let (fx, ca) = run_fixture("ti874-reattach-unrecorded");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(6)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (client, task, invocation) = running_launch(&fx).await;
+    task.abort();
+    let _ = task.await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    let fx = fx.restarted();
+    let refusing = Records::new(2);
+    let verb = Verb::ToolReattach { invocation };
+    let (mut client, task, body) =
+        fx.start_in_session(Arc::new(fx.session()), verb, None, Arc::clone(&refusing));
+    common::write_frame(&mut client, &body).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut bytes),
+    )
+    .await
+    .expect("the kernel closes")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert!(bytes.is_empty(), "nothing answers an unrecorded permit");
+    let recs = request_records(&refusing);
+    assert_eq!(
+        recs.iter()
+            .map(|r| (r.action.as_str(), r.outcome.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [("tool.invoke", "authorized: reattach")],
+        "{recs:?}"
+    );
+    assert!(
+        fx.launches()
+            .lookup(&invocation, std::time::SystemTime::now())
+            .is_none(),
+        "an unrecorded reattach is not in the ledger"
+    );
+    assert!(
+        !runner.seen(|s| s.ups.contains(&Up::Stop(invocation))),
+        "an unrecorded reattach stops nothing"
+    );
+    release.send_replace(true);
 }
 
 /// The fixture's PDP, except that a cited decision permits with an obligation no PEP honors.

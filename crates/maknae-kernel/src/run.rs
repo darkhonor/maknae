@@ -4031,12 +4031,10 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         .await
     }
 
-    /// [`Self::deliver`] carrying a permitted tool call's signed launch.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn deliver_launch<S>(
+    /// [`Self::reply_recorded`] carrying a permitted tool call's signed launch.
+    pub(crate) async fn reply_launch<S>(
         &self,
         stream: &mut S,
-        outcome: &AuditRecord,
         payload: Payload,
         role: Option<&'static str>,
         rule: Option<&RuleCitation>,
@@ -4046,17 +4044,8 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.respond(
-            stream,
-            outcome,
-            payload,
-            role,
-            rule,
-            action,
-            None,
-            Some(obligations),
-        )
-        .await
+        self.reply(stream, payload, role, rule, action, None, Some(obligations))
+            .await
     }
 
     /// [`Self::deliver`] with the subject's catalog digest on the reply.

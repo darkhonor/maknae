@@ -365,14 +365,14 @@ impl Decided {
         }
     }
 
-    /// The permit record, after the launch is held in the ledger for its reports.
-    pub(crate) fn permit<E>(
+    /// Holds the launch in the ledger for its reports, once its permit is recorded.
+    pub(crate) fn hold<E>(
         &self,
         trail: &Trail<'_, E>,
         launches: &crate::launch_ledger::LaunchLedger,
         stamp: GrantStamp,
         lane: Lane,
-    ) -> maknae_audit_append::AuditRecord {
+    ) {
         launches.insert(
             self.sealed.invocation,
             crate::launch_ledger::Entry {
@@ -384,6 +384,10 @@ impl Decided {
             },
             std::time::SystemTime::now(),
         );
+    }
+
+    /// The permit record.
+    pub(crate) fn permit<E>(&self, trail: &Trail<'_, E>) -> maknae_audit_append::AuditRecord {
         let invocation = self.sealed.invocation.to_hex();
         let mut rec = request_outcome_record(
             trail.host,
@@ -452,12 +456,15 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     let Some(mut decided) = decided else {
         return;
     };
-    let rec = decided.permit(trail, &launches, stamp, lane);
+    let rec = decided.permit(trail);
+    if !trail.record_bounded(&rec).await {
+        return;
+    }
+    decided.hold(trail, &launches, stamp, lane);
     let bearers = std::mem::replace(&mut decided.bearers, Bearers::Remote);
     trail
-        .deliver_launch(
+        .reply_launch(
             stream,
-            &rec,
             bearers.payload(),
             decided.cited.role,
             decided.cited.rule.as_ref(),

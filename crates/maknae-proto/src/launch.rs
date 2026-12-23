@@ -25,8 +25,7 @@ pub const RUNNER_AGENT_RELAY_SOCKET: &str = "/run/maknae-tool/relay-agents.sock"
 
 pub const LAUNCH_SIGNING_CONTEXT: &[u8] = b"maknae.tool.launch.v1\0";
 pub const LAUNCH_FRAME_MAX: usize = 1 << 20;
-/// The longest a signed launch may live, from its `issued` to its `deadline`. A helper keeps a
-/// stop record this long after the stop, so every obligation it must refuse expires first.
+/// The longest a signed launch may live, from its `issued` to its `deadline`.
 pub const MAX_OBLIGATION_SPAN: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 pub const CREDENTIAL_SOURCE: &str = "credential.source";

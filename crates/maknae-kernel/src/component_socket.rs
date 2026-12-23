@@ -148,6 +148,7 @@ fn audit_of(report: &ComponentReport) -> (SeenKey, LaunchReportAudit) {
         bound: false,
         decided: false,
         launch_uid: None,
+        cut: false,
     };
     ((invocation, cause.kind()), audit)
 }
@@ -1078,6 +1079,7 @@ mod tests {
                 bound: true,
                 decided: true,
                 launch_uid: Some(nobody()),
+                cut: false,
             }))
         );
     }

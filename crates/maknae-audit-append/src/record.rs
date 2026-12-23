@@ -358,6 +358,9 @@ pub struct LaunchReportAudit {
     /// The uid the kernel signed the launch for, when it holds the launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_uid: Option<u32>,
+    /// On a `launch.outcome` record: the member cut the launch's output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// The launch block of a `session.prompt` record for a tool turn's launch meta (#767): what an

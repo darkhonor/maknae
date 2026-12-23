@@ -131,7 +131,8 @@ async fn an_ended_relay_and_a_received_exit_are_delivered() {
             relaying.await.unwrap().0,
             Ended {
                 finished: Finished::Delivered,
-                outcome: Outcome::Exit(3)
+                outcome: Outcome::Exit(3),
+                cut: false,
             }
         );
     })
@@ -305,7 +306,8 @@ async fn a_task_stop_stops_the_ordered_launch() {
             relaying.await.unwrap(),
             Ended {
                 finished: Finished::Delivered,
-                outcome: Outcome::Stopped(Some(StopCause::TaskClosed))
+                outcome: Outcome::Stopped(Some(StopCause::TaskClosed)),
+                cut: false,
             }
         );
     })
@@ -356,7 +358,8 @@ async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
             relaying.await.unwrap(),
             Ended {
                 finished: Finished::KernelStopping,
-                outcome: Outcome::KernelStopping
+                outcome: Outcome::KernelStopping,
+                cut: false,
             }
         );
         assert_eq!(next_up(&mut far.order).await, None);
@@ -524,11 +527,73 @@ async fn a_stop_whose_answer_never_comes_ends_at_its_bound() {
     .await;
 }
 
+#[tokio::test]
+async fn a_late_accepted_is_not_taken_as_the_answer_to_a_stop() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let by = tokio::time::Instant::now() + Duration::from_secs(5);
+        let answering = tokio::spawn(async move {
+            let answer = stop_answered(&mut session, false, &mut quiet(), None, by).await;
+            (answer, session)
+        });
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        write_framed(&mut far.order, &RunDown::Accepted)
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+            .await
+            .unwrap();
+        let (answer, _session) = answering.await.unwrap();
+        assert_eq!(answer, Some(RunDown::Exit(WireExit::Stopped)));
+        assert_eq!(
+            after_stop(answer, StopCause::OrderFailed),
+            Outcome::Stopped(Some(StopCause::OrderFailed))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_relay_the_member_cut_is_recorded_as_cut() {
+    bounded(async move {
+        for cut in [true, false] {
+            let (mut session, mut far) = session();
+            let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+            let watch = Watch {
+                release: Release::StatusOnly,
+                ..unwatched()
+            };
+            let relaying = tokio::spawn(async move {
+                relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+            });
+            write_framed(&mut far.relay, &RunOutput::End { cut })
+                .await
+                .unwrap();
+            write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+                .await
+                .unwrap();
+            let (output, _) = front_frames(&mut front).await;
+            assert_eq!(output, vec![RunOutput::End { cut: false }]);
+            let ended = relaying.await.unwrap();
+            assert_eq!((ended.outcome, ended.cut), (Outcome::Exit(0), cut));
+        }
+    })
+    .await;
+}
+
+#[test]
+fn the_outcome_record_carries_whether_the_output_was_cut() {
+    for cut in [true, false] {
+        let audit = Outcome::Exit(0).audit(ID, "runner", 2001, cut);
+        assert_eq!(audit.cut, cut);
+    }
+}
+
 #[test]
 fn each_outcome_is_recorded_in_the_launch_reports_shape() {
     let id = InvocationId([0x87; 16]);
     let audit = |o: Outcome| {
-        let a = o.audit(id, "runner", 2001);
+        let a = o.audit(id, "runner", 2001, false);
         assert_eq!(
             (a.invocation.as_str(), a.peer.as_str(), a.launch_uid),
             (id.to_hex().as_str(), "runner", Some(2001))
@@ -824,6 +889,16 @@ fn each_launch_error_names_its_cause_and_posture() {
             LaunchError::Refused(LaunchRefusalCode::Unhardened),
             "refused the launch: unhardened",
             Posture::Unauthorized,
+        ),
+        (
+            LaunchError::Refused(LaunchRefusalCode::Busy),
+            "refused the launch: busy",
+            Posture::Unavailable,
+        ),
+        (
+            LaunchError::Refused(LaunchRefusalCode::Full),
+            "refused the launch: full",
+            Posture::Unavailable,
         ),
         (
             LaunchError::Io("y".into()),
