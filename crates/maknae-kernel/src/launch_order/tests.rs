@@ -162,6 +162,28 @@ async fn a_relay_that_ends_early_stops_the_launch_and_delivers_nothing() {
 }
 
 #[tokio::test]
+async fn a_relay_that_ends_early_waits_its_grace_for_the_stops_answer() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        drop(far.relay);
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+            .await
+            .unwrap();
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Stopped(Some(StopCause::RunnerGone)))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_exit_the_front_end_never_received_is_not_delivered() {
     bounded(async move {
         let (mut session, mut far) = session();
