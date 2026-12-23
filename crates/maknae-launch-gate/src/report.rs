@@ -185,7 +185,7 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (from_kernel, mut to_kernel) = tokio::io::split(stream);
-    let (session, member) = tokio::io::duplex(4 * COMPONENT_FRAME_MAX);
+    let (session, member) = tokio::io::duplex(COMPONENT_FRAME_MAX);
     let (from_session, to_session) = tokio::io::split(session);
     let heard = Arc::new(AtomicBool::new(false));
     let _standing = {
@@ -532,6 +532,35 @@ mod tests {
                 "launch {}: report 4 (confine, confine) dropped unsent: sentinel-848-confine",
                 InvocationId([9; 16]).to_hex()
             )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unheard_connections_back_off_and_one_the_kernel_spoke_on_resets_the_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (say, _) = recording();
+        let _reporter = reporter(path, say);
+        let mut at = Vec::new();
+        for n in 0..12 {
+            let mut conn = accepted(&listener).await;
+            at.push(tokio::time::Instant::now());
+            if n == 8 {
+                send_down(&mut conn, &ComponentReply::Received { through: 0 }).await;
+            }
+        }
+        let gaps: Vec<u64> = at
+            .windows(2)
+            .map(|w| u64::try_from((w[1] - w[0]).as_millis()).unwrap())
+            .collect();
+        assert_eq!(
+            (BACKOFF_MIN, BACKOFF_MAX),
+            (Duration::from_millis(100), Duration::from_secs(5))
+        );
+        assert_eq!(
+            gaps,
+            [100, 200, 400, 800, 1600, 3200, 5000, 5000, 100, 100, 200]
         );
     }
 
