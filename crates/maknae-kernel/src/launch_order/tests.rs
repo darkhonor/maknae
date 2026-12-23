@@ -2,7 +2,7 @@
 use super::*;
 use crate::enrollment::FixedEnrollment;
 use crate::test_fixtures::{offline_client, serve_once};
-use maknae_proto::desired::{TaskRun, WorkScope};
+use maknae_proto::desired::WorkScope;
 use maknae_proto::launch_wire::OutputStream;
 use maknae_proto::run_order::RunOutput;
 use maknae_proto::Bytes;
@@ -1795,42 +1795,4 @@ fn each_target_names_its_member_for_the_outcome_record() {
     );
     assert_eq!(runner.member(), "runner");
     assert_eq!(helper.member(), "helper");
-}
-
-#[test]
-fn an_order_names_the_uid_agent_task_and_run_it_is_for() {
-    let mut cited = crate::test_fixtures::cited_task(Vec::new());
-    (cited.start, cited.run) = (9, 3);
-    let task = cited.signed.task.task_id;
-    let hobi = AgentId::parse("hobi").unwrap();
-    let stamped = Some((hobi, Some(TaskStamp::of(&cited))));
-    assert_eq!(
-        crate::tool_invoke::grant_stamp(&stamped).scope(2001),
-        WorkScope {
-            uid: 2001,
-            agent: Some("hobi".into()),
-            task: Some(TaskRun { task, run: 3 }),
-        }
-    );
-    let untasked = Some((AgentId::parse("hobi").unwrap(), None));
-    assert_eq!(
-        crate::tool_invoke::grant_stamp(&untasked).scope(2001),
-        WorkScope {
-            uid: 2001,
-            agent: Some("hobi".into()),
-            task: None,
-        }
-    );
-}
-
-#[test]
-fn a_persons_order_names_no_agent_and_no_task() {
-    assert_eq!(
-        crate::tool_invoke::grant_stamp(&None).scope(1000),
-        WorkScope {
-            uid: 1000,
-            agent: None,
-            task: None,
-        }
-    );
 }

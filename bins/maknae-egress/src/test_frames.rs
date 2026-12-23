@@ -49,6 +49,17 @@ pub(crate) fn coders_scope() -> maknae_proto::desired::WorkScope {
     }
 }
 
+/// `coders_scope` inside a task run, for a frame that names a task.
+pub(crate) fn coders_task_scope() -> maknae_proto::desired::WorkScope {
+    maknae_proto::desired::WorkScope {
+        task: Some(maknae_proto::desired::TaskRun {
+            task: maknae_proto::TaskId([7; 16]),
+            run: 1,
+        }),
+        ..coders_scope()
+    }
+}
+
 pub(crate) fn request(key: &str) -> EgressFrameRequest {
     EgressFrameRequest {
         deadline_ms: None,

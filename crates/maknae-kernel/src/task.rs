@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use maknae_audit_append::AuditEmit;
 use maknae_config::AgentId;
+use maknae_proto::desired::TaskRun;
 use maknae_proto::{
     AgentNotice, Binding, NoticeId, SecretText, SignedTask, TaskClose, TaskId, TaskObject,
     TaskReportPage, TaskState, TaskSubmission, TaskView, Tasker,
@@ -3630,6 +3631,10 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
             agent: &target,
             uid: agent_uid,
         },
+        parent.as_ref().map(|p| TaskRun {
+            task: p.signed.task.task_id,
+            run: p.run,
+        }),
         &mut bindings,
     )
     .await?;
@@ -3858,6 +3863,10 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
             agent: &rec.agent,
             uid: rec.agent_uid,
         },
+        Some(TaskRun {
+            task: rec.signed.task.task_id,
+            run: rec.starts,
+        }),
         &mut added,
     )
     .await?;
@@ -11026,6 +11035,11 @@ mod tests {
                 self.seen.lock().unwrap().len()
             }
 
+            fn scopes(&self) -> Vec<maknae_proto::desired::WorkScope> {
+                let seen = self.seen.lock().unwrap();
+                seen.iter().map(|f| f.scope().clone()).collect()
+            }
+
             fn side(&self, at: usize) -> String {
                 match self.seen.lock().unwrap()[at].side() {
                     ReachSide::Tasker { tasker, .. } => format!("tasker {tasker}"),
@@ -11216,11 +11230,15 @@ mod tests {
             }
         }
 
-        fn reach_scope(uid: u32, agent: Option<&str>) -> maknae_proto::desired::WorkScope {
+        fn reach_scope(
+            uid: u32,
+            agent: Option<&str>,
+            run: Option<(TaskId, u64)>,
+        ) -> maknae_proto::desired::WorkScope {
             maknae_proto::desired::WorkScope {
                 uid,
                 agent: agent.map(str::to_owned),
-                task: None,
+                task: run.map(|(task, run)| maknae_proto::desired::TaskRun { task, run }),
             }
         }
 
@@ -11385,16 +11403,13 @@ mod tests {
                 (2, format!("tasker {ACCOUNT}"))
             );
             assert_eq!(stub.side(1), "agent hobi");
-            let scopes: Vec<_> = stub
-                .seen
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|f| f.scope().clone())
-                .collect();
+            let run = Some((id, 1));
             assert_eq!(
-                scopes,
-                [reach_scope(me(), None), reach_scope(HOBI, Some("hobi"))]
+                stub.scopes(),
+                [
+                    reach_scope(me(), None, run),
+                    reach_scope(HOBI, Some("hobi"), run)
+                ]
             );
             let (_, more, _) = Reaching::new(&pdp, &stub)
                 .add(
@@ -11411,6 +11426,98 @@ mod tests {
             assert_eq!(addendum.seq(), 2);
             assert_eq!(addendum.bindings(), &[added[0].clone(), more[0].clone()]);
             assert_eq!(*crate::task_store::encode(&*rec.signed).unwrap(), *before);
+        }
+
+        /// `alpha_parent` on its second run, behind another task's start, so that neither a
+        /// first run nor the store's own start counter reads the same.
+        fn second_run(pdp: &Pdp, store: &Arc<TaskStore>) -> TaskId {
+            reached_parent(pdp, store, vec![], vec![]);
+            let id = alpha_parent(pdp, store).task.task_id;
+            store.start_for_test(&id);
+            id
+        }
+
+        #[tokio::test]
+        async fn an_addendums_reach_frames_name_the_tasks_run_on_both_sides() {
+            let (_g, pdp) = reach_pdp("addendum-run");
+            let stub = each_ask(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let id = second_run(&pdp, &store);
+            Reaching::new(&pdp, &stub)
+                .add(
+                    &store,
+                    person(id),
+                    "also beta",
+                    (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                    &Recorder::new(),
+                )
+                .await
+                .unwrap();
+            let run = Some((id, 2));
+            assert_eq!(
+                stub.scopes(),
+                [
+                    reach_scope(me(), None, run),
+                    reach_scope(HOBI, Some("hobi"), run)
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_subtasks_reach_frames_name_its_parents_run_until_it_has_its_own() {
+            let (_g, pdp) = reach_pdp("subtask-run");
+            let stub = each_ask(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let parent = second_run(&pdp, &store);
+            let r = Reaching::new(&pdp, &stub);
+            r.add(
+                &store,
+                person(parent),
+                "also beta",
+                (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                &Recorder::new(),
+            )
+            .await
+            .unwrap();
+            let submitted = stub.frames();
+            let child = r
+                .submit(
+                    &store,
+                    agent("hobi", HOBI, Some(parent)),
+                    (
+                        asking("jin", vec![change(HOST, BASE, Some(7))]),
+                        ForgeTokens::default(),
+                    ),
+                    &Recorder::new(),
+                )
+                .await
+                .unwrap()
+                .task
+                .task_id;
+            assert_eq!(
+                stub.scopes()[submitted..],
+                [reach_scope(JIN, Some("jin"), Some((parent, 2)))]
+            );
+            store.start_for_test(&child);
+            store.start_for_test(&child);
+            let added = stub.frames();
+            let hobi = Tasker::Agent {
+                agent: "hobi".into(),
+                uid: HOBI,
+            };
+            r.add(
+                &store,
+                (child, hobi, Some(parent), HOBI),
+                "and beta",
+                (vec![change(HOST, BETA, Some(9))], ForgeTokens::default()),
+                &Recorder::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                stub.scopes()[added..],
+                [reach_scope(JIN, Some("jin"), Some((child, 2)))]
+            );
         }
 
         #[tokio::test]
@@ -12049,8 +12156,8 @@ mod tests {
             assert_eq!(stub.side(0), format!("tasker {ACCOUNT}"));
             assert_eq!(stub.side(1), "agent hobi");
             let frames = stub.seen.lock().unwrap();
-            assert_eq!(*frames[0].scope(), reach_scope(me(), None));
-            assert_eq!(*frames[1].scope(), reach_scope(HOBI, Some("hobi")));
+            assert_eq!(*frames[0].scope(), reach_scope(me(), None, None));
+            assert_eq!(*frames[1].scope(), reach_scope(HOBI, Some("hobi"), None));
             let ReachSide::Tasker {
                 expected_path,
                 key_field,

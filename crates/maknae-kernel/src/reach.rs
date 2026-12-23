@@ -11,7 +11,7 @@ use std::time::Duration;
 use maknae_audit_append::{AuditEmit, AuditRecord};
 use maknae_config::{AgentId, CredentialKind, ForgeProvider, ForgeSet};
 use maknae_forge::{AgentSide, CredentialForge};
-use maknae_proto::desired::WorkScope;
+use maknae_proto::desired::{TaskRun, WorkScope};
 use maknae_proto::{
     AgentReach, Binding, BindingReach, CredentialRef, EmptyReason, ForgeTokens, GitReach,
     Observations, ReachRefusal, ReachReply, ReachRequest, ReachSide, RepoAsk, SealedForgeToken,
@@ -278,6 +278,8 @@ enum Answer {
 }
 
 struct Run<'c, 'a, E> {
+    /// The run every frame is made for.
+    task: Option<TaskRun>,
     ctx: &'c ReachCtx<'a>,
     trail: &'c FrameTrail<'a, E>,
     end: tokio::time::Instant,
@@ -322,6 +324,10 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
             return Err(unreached("the reach deadline passed"));
         }
         let wanted = asks.len();
+        let scope = WorkScope {
+            task: self.task,
+            ..scope
+        };
         let req = ReachRequest::new(
             server.to_owned(),
             provider.as_str().to_owned(),
@@ -440,6 +446,7 @@ pub(crate) async fn observe<E: AuditEmit>(
     asker: Asker<'_>,
     tokens: ForgeTokens,
     target: Target<'_>,
+    task: Option<TaskRun>,
     bindings: &mut [Binding],
 ) -> Result<Vec<BindingReach>, TaskRefusal> {
     admit_tokens(&asker, &tokens, bindings)?;
@@ -448,6 +455,7 @@ pub(crate) async fn observe<E: AuditEmit>(
     }
     let end = tokio::time::Instant::now() + Duration::from_millis(ctx.settings.deadline_ms);
     let mut run = Run {
+        task,
         ctx,
         trail,
         end,
@@ -1068,7 +1076,7 @@ mod tests {
                 agent: &coder,
                 uid: TARGET,
             };
-            let out = observe(&ctx, &trail, asker, tokens, target, bindings).await;
+            let out = observe(&ctx, &trail, asker, tokens, target, None, bindings).await;
             let asked = fake.asked.lock().unwrap().clone();
             let scopes = fake.scopes.lock().unwrap().clone();
             Seen {

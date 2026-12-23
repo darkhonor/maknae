@@ -1645,7 +1645,7 @@ mod tests {
         let mint = EgressFrame::Mint(maknae_proto::MintRequest {
             task: "task-1".into(),
             agent: "coder".into(),
-            scope: crate::test_frames::coders_scope(),
+            scope: crate::test_frames::coders_task_scope(),
             class: "github".into(),
             kind: "github-app-installation".into(),
             app: "maknae-bot".into(),
@@ -1984,7 +1984,7 @@ mod tests {
             EgressFrame::Mint(MintRequest {
                 task: "task-1".into(),
                 agent: "coder".into(),
-                scope: crate::test_frames::coders_scope(),
+                scope: crate::test_frames::coders_task_scope(),
                 class: "git-write".into(),
                 kind: KIND.into(),
                 app: "deploy".into(),
