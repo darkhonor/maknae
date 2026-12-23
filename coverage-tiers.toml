@@ -233,6 +233,9 @@ files = [
   # #874: who a control-plane endpoint admits: kernel_only_holds, member_end_holds and the root-owned
   # path rule; a wrong arm admits an agent as the kernel or a planted socket as a member.
   "crates/maknae-vault/src/admit.rs",
+  # #875: a member's standing session and stop state; a wrong arm skips a stop, reports one applied
+  # that is not, or admits work a kept entry refuses.
+  "crates/maknae-vault/src/standing.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
   "crates/maknae-crypto/src/plane_key.rs",
   # PR-J1 Task 4: per-plane SecretID credential-SOURCE resolution (spec §5.1) —
@@ -1208,6 +1211,10 @@ why = "#874: the order server's unit tests, a #[cfg(test)] module in its own fil
 [[t3]]
 path = "crates/maknae-kernel/src/launch_order/tests.rs"
 why = "#874: the ordered launch's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-vault/src/standing/tests.rs"
+why = "#875: the standing session's unit tests, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
 path = "crates/maknae-kernel/src/relay/tests.rs"

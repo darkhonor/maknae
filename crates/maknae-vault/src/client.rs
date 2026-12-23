@@ -203,8 +203,9 @@ pub enum Member {
     Helper(AgentLogin),
 }
 
-/// The Egress Daemon's plane login (#874), from its own files: `maknae.yaml` is denied to it. A
-/// `$CREDENTIALS_DIRECTORY` entry holds its SecretID; with that unset, the System-keychain pointer.
+/// The plane login of a member that reads its own files, the Egress Daemon (#874) or the proxy
+/// (#875): `maknae.yaml` is denied to it. A `$CREDENTIALS_DIRECTORY` entry holds its SecretID; with
+/// that unset, the System-keychain pointer.
 #[derive(Clone, Debug)]
 pub struct EgressLogin {
     pub addr: String,
@@ -219,6 +220,33 @@ pub struct EgressLogin {
     pub ca_dir: PathBuf,
     /// The directory holding the keychain pointer file.
     pub keychain_dir: PathBuf,
+}
+
+/// A member that logs in from its own [`EgressLogin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelfLogged {
+    Egress,
+    Proxy,
+}
+
+impl SelfLogged {
+    /// Its plane, its keychain item, and the names its refusals use.
+    fn names(self) -> (Plane, crate::KeychainPlane, &'static str, &'static str) {
+        match self {
+            SelfLogged::Egress => (
+                Plane::Egress,
+                crate::KeychainPlane::EgressSecretId,
+                "egress",
+                "egress SecretID",
+            ),
+            SelfLogged::Proxy => (
+                Plane::Proxy,
+                crate::KeychainPlane::ProxySecretId,
+                "proxy",
+                "proxy SecretID",
+            ),
+        }
+    }
 }
 
 pub fn runner_role_id_credential(audience: Audience) -> String {
@@ -722,7 +750,7 @@ impl PlaneClient {
         match plane {
             Plane::Kernel => {}
             Plane::Cli => return Err(cli_has_no_approle()),
-            Plane::Runner(_) | Plane::Egress => {
+            Plane::Runner(_) | Plane::Egress | Plane::Proxy => {
                 return Err(VaultError::CredentialSource(
                     "a control-plane member logs in through PlaneClient::for_member".to_string(),
                 ))
@@ -910,6 +938,23 @@ impl PlaneClient {
         login: &EgressLogin,
         credentials_dir_env: Option<&str>,
     ) -> Result<Self, VaultError> {
+        Self::self_logged(login, credentials_dir_env, SelfLogged::Egress)
+    }
+
+    /// The proxy's client (#875), as [`Self::for_egress`] with the proxy's plane and keychain item.
+    pub fn for_proxy(
+        login: &EgressLogin,
+        credentials_dir_env: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        Self::self_logged(login, credentials_dir_env, SelfLogged::Proxy)
+    }
+
+    fn self_logged(
+        login: &EgressLogin,
+        credentials_dir_env: Option<&str>,
+        member: SelfLogged,
+    ) -> Result<Self, VaultError> {
+        let (plane, keychain, who, what) = member.names();
         assert_fips_provider()?;
         validate_vault_addr(&login.addr)?;
         validate_deployment_id(&login.trust_domain)?;
@@ -918,7 +963,7 @@ impl PlaneClient {
             ("pki_int_mount", &login.pki_int_mount),
         ] {
             maknae_config::mount_path_is_acceptable(mount)
-                .map_err(|why| VaultError::InvalidMount(format!("egress {key} {why}")))?;
+                .map_err(|why| VaultError::InvalidMount(format!("{who} {key} {why}")))?;
         }
         if login.role_id.trim().is_empty() {
             return Err(VaultError::ConfigShape {
@@ -928,37 +973,30 @@ impl PlaneClient {
         }
         let _ca = crate::ca::load_ca_pin_in(&login.ca_dir)?;
         let pointer = match credentials_dir_env {
-            None => crate::keychain::observe_pointer(
-                &login.keychain_dir,
-                crate::KeychainPlane::EgressSecretId,
-            )?,
+            None => crate::keychain::observe_pointer(&login.keychain_dir, keychain)?,
             Some(_) => None,
         };
-        let src = crate::secret_source::resolve_egress_login_source(
+        let src = crate::secret_source::resolve_member_login_source(
+            who,
             credentials_dir_env,
             &login.credential,
             pointer.as_deref(),
         )?;
         let secret_id = match &src {
-            DaemonSecretSource::CredentialsDirectory(path) => {
-                read_member_secret(path, "egress SecretID")?
-            }
+            DaemonSecretSource::CredentialsDirectory(path) => read_member_secret(path, what)?,
             DaemonSecretSource::Keychain(pointer) => {
-                let text = crate::keychain::read_plane_secret(
-                    pointer,
-                    crate::KeychainPlane::EgressSecretId,
-                )?;
-                MaknaeSecret::new(text).map_err(|e| secret_error("egress SecretID", e))?
+                let text = crate::keychain::read_plane_secret(pointer, keychain)?;
+                MaknaeSecret::new(text).map_err(|e| secret_error(what, e))?
             }
             DaemonSecretSource::PlaintextPath(_) => {
-                return Err(VaultError::CredentialSource(
-                    "the egress SecretID has no plaintext source".to_string(),
-                ))
+                return Err(VaultError::CredentialSource(format!(
+                    "the {what} has no plaintext source"
+                )))
             }
         };
         Self::assemble(
             Signing {
-                subject: PlaneSubject::Fixed(Plane::Egress),
+                subject: PlaneSubject::Fixed(plane),
                 deployment_id: login.trust_domain.clone(),
                 pki_int_mount: login.pki_int_mount.clone(),
                 plane_key: login.plane_key,
@@ -2620,6 +2658,96 @@ mod tests {
         assert!(matches!(reached, Err(VaultError::WrongAccount { .. })));
     }
 
+    fn proxy_login(dir: &Path) -> EgressLogin {
+        EgressLogin {
+            trust_domain: "proxy-td-sentinel".into(),
+            pki_int_mount: "proxy-pki-sentinel".into(),
+            approle_mount: "proxy-approle-sentinel".into(),
+            role_id: "proxy-role-sentinel".into(),
+            credential: crate::PROXY_SECRET_ID_CRED_NAME.into(),
+            ..egress_login(dir)
+        }
+    }
+
+    #[test]
+    fn the_proxy_client_is_built_from_its_own_login_alone() {
+        let fx = DispatchFixture::with_addr("member-proxy", DEAD_VAULT, "");
+        let creds = credentials(&[
+            (crate::PROXY_SECRET_ID_CRED_NAME, "proxy-secret\n"),
+            (crate::EGRESS_SECRET_ID_CRED_NAME, "egress-secret\n"),
+        ]);
+        let env = creds.path().to_str();
+        let login = proxy_login(&fx.0);
+        let client = PlaneClient::for_proxy(&login, env).unwrap();
+        let auth = approle(&client);
+        assert_eq!(auth.role_id, "proxy-role-sentinel");
+        assert_eq!(auth.secret_id.expose(), "proxy-secret");
+        assert_eq!(auth.approle_mount, "proxy-approle-sentinel");
+        assert_eq!(client.subject, PlaneSubject::Fixed(Plane::Proxy));
+        assert_eq!(client.deployment_id(), "proxy-td-sentinel");
+        assert_eq!(client.pki_int_mount, "proxy-pki-sentinel");
+        assert_eq!(
+            client.secret_source(),
+            CredentialSourceKind::CredentialsDirectory
+        );
+        let refused = |login: EgressLogin| PlaneClient::for_proxy(&login, env).err();
+        assert!(matches!(
+            refused(EgressLogin {
+                approle_mount: "auth/x".into(),
+                ..login.clone()
+            }),
+            Some(VaultError::InvalidMount(m)) if m.starts_with("proxy approle_mount")
+        ));
+        let empty = credentials(&[(crate::PROXY_SECRET_ID_CRED_NAME, "\n")]);
+        assert!(matches!(
+            PlaneClient::for_proxy(&login, empty.path().to_str()).err(),
+            Some(VaultError::InvalidSecret {
+                what: "proxy SecretID",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_proxy_never_logs_in_with_a_plaintext_secret() {
+        let fx = DispatchFixture::with_addr("member-proxy-plaintext", DEAD_VAULT, "");
+        let login = proxy_login(&fx.0);
+        for dir in [&login.keychain_dir, &login.ca_dir] {
+            std::fs::write(dir.join(crate::PROXY_SECRET_ID_CRED_NAME), "proxy-secret\n").unwrap();
+        }
+        assert!(matches!(
+            PlaneClient::for_proxy(&login, None).err(),
+            Some(VaultError::CredentialSource(m)) if m.starts_with("no proxy SecretID source")
+        ));
+        assert!(matches!(
+            PlaneClient::for_proxy(&login, Some("")).err(),
+            Some(VaultError::CredentialSource(m)) if m.contains("exported but empty")
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_proxy_client_reads_only_its_own_keychain_pointer_on_darwin() {
+        let fx = DispatchFixture::with_addr("member-proxy-keychain", DEAD_VAULT, "");
+        let egress_pointer =
+            fx.0.join(crate::KeychainPlane::EgressSecretId.pointer_file());
+        std::fs::write(&egress_pointer, "").unwrap();
+        assert!(matches!(
+            PlaneClient::for_proxy(&proxy_login(&fx.0), None),
+            Err(VaultError::CredentialSource(_))
+        ));
+        let pointer =
+            fx.0.join(crate::KeychainPlane::ProxySecretId.pointer_file());
+        std::fs::write(&pointer, "").unwrap();
+        assert!(matches!(
+            PlaneClient::for_proxy(&proxy_login(&fx.0), None),
+            Err(VaultError::WrongAccount {
+                expected: "_maknae-proxy",
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn a_helper_logs_in_as_its_agent_under_its_own_subject() {
         let fx = DispatchFixture::with_addr("member-helper", DEAD_VAULT, "");
@@ -2666,6 +2794,7 @@ mod tests {
             Plane::Runner(Audience::People),
             Plane::Runner(Audience::Agents),
             Plane::Egress,
+            Plane::Proxy,
         ] {
             assert!(
                 matches!(

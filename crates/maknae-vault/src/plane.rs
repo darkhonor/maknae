@@ -14,6 +14,8 @@ pub enum Plane {
     Runner(Audience),
     /// The Egress Daemon's control endpoint (#874).
     Egress,
+    /// The proxy's control endpoint (#875).
+    Proxy,
 }
 
 /// Whose tools a runner launches: a person's, or an agent's.
@@ -41,13 +43,14 @@ impl Plane {
             Plane::Runner(Audience::People) => "maknae-tool-run-people",
             Plane::Runner(Audience::Agents) => "maknae-tool-run-agents",
             Plane::Egress => "maknae-egress",
+            Plane::Proxy => "maknae-proxy",
         }
     }
 
     pub fn config_prefix(&self) -> Option<&'static str> {
         match self {
             Plane::Kernel => Some("maknaed"),
-            Plane::Cli | Plane::Runner(_) | Plane::Egress => None,
+            Plane::Cli | Plane::Runner(_) | Plane::Egress | Plane::Proxy => None,
         }
     }
 
@@ -59,6 +62,7 @@ impl Plane {
             Plane::Runner(Audience::People) => "runner/people",
             Plane::Runner(Audience::Agents) => "runner/agents",
             Plane::Egress => "egress",
+            Plane::Proxy => "proxy",
         };
         format!("spiffe://{trust_domain}/plane/{plane}")
     }
@@ -226,6 +230,31 @@ mod tests {
         assert_eq!(Audience::Agents.as_str(), "agents");
         assert_eq!(Plane::Runner(Audience::People).config_prefix(), None);
         assert_eq!(Plane::Egress.config_prefix(), None);
+    }
+
+    #[test]
+    fn the_proxy_role_has_its_pki_role_and_san() {
+        let subject = PlaneSubject::Fixed(Plane::Proxy);
+        assert_eq!(subject.pki_sign_role(), "maknae-proxy");
+        assert_eq!(subject.san("dev-01"), "spiffe://dev-01/plane/proxy");
+        assert_eq!(Plane::Proxy.config_prefix(), None);
+        assert_eq!(
+            crate::SanRule::for_subject(&subject, "dev-01"),
+            crate::SanRule::Exact("spiffe://dev-01/plane/proxy".into())
+        );
+        for k in maknae_crypto::plane_key::PlaneKey::ALL {
+            let (_, csr) = crate::generate_plane_csr(&subject, "dev-01", k).unwrap();
+            assert!(crate::csr::csr_matches_plane_shape(
+                &csr,
+                "spiffe://dev-01/plane/proxy",
+                k
+            ));
+            assert!(!crate::csr::csr_matches_plane_shape(
+                &csr,
+                "spiffe://dev-01/plane/egress",
+                k
+            ));
+        }
     }
 
     #[test]
