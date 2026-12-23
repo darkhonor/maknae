@@ -4,7 +4,7 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 use maknae_io::program::{command, Program};
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const DAEMON_BINARY: &str = "/usr/local/bin/maknaed";
 pub(crate) const EGRESS_BINARY: &str = "/usr/local/bin/maknae-egress";
 pub(crate) const PROXY_BINARY: &str = "/usr/local/bin/maknae-proxy";
