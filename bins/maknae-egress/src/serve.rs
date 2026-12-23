@@ -414,7 +414,7 @@ fn serve_mint(
         None => EgressSocketReply::Mint(reply),
     };
     let written = write_reply(stream, &answer, io_timeout, committed);
-    let cut = turn.close().is_some();
+    let cut = written.is_ok() && turn.close().is_some();
     if written.is_err() || cut {
         m.revoke_all(live);
     }
@@ -2355,6 +2355,8 @@ mod tests {
             after_mint: Mutex<Option<Box<dyn FnMut() + Send>>>,
             revoke_alls: AtomicUsize,
             revokes_done: AtomicUsize,
+            hold_revoke: AtomicBool,
+            revoke_released: AtomicBool,
             journal: Mutex<Vec<String>>,
         }
 
@@ -2400,6 +2402,8 @@ mod tests {
                     after_mint: Mutex::new(None),
                     revoke_alls: AtomicUsize::new(0),
                     revokes_done: AtomicUsize::new(0),
+                    hold_revoke: AtomicBool::new(false),
+                    revoke_released: AtomicBool::new(false),
                     journal: Mutex::new(Vec::new()),
                 };
                 (m, agent_key)
@@ -2470,6 +2474,12 @@ mod tests {
 
             fn revoke_all(&self, live: LiveTokens) {
                 self.revoke_alls.fetch_add(1, Ordering::SeqCst);
+                if self.hold_revoke.load(Ordering::SeqCst) {
+                    let by = Instant::now() + Duration::from_secs(10);
+                    while !self.revoke_released.load(Ordering::SeqCst) && Instant::now() < by {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 let mut journal = self.record();
                 self.rt
                     .block_on(minter::revoke_all(&self.github, live, &mut journal));
@@ -3200,6 +3210,50 @@ mod tests {
                     Some(EgressSocketReply::StoppedInFlight)
                 )
             );
+            assert_eq!(forge.revoked(), ["ghs_1"]);
+        }
+
+        #[test]
+        fn a_mint_whose_reply_was_not_written_holds_a_covering_state_until_its_revoke_ends() {
+            let forge = Forge::start();
+            let (m, _agent) = TestMinting::new(&forge.base);
+            m.hold_until_peer_closed.store(true, Ordering::SeqCst);
+            m.hold_revoke.store(true, Ordering::SeqCst);
+            let m = std::sync::Arc::new(m);
+            let turns = Turns::default();
+            let minting = {
+                let (m, turns) = (m.clone(), turns.clone());
+                std::thread::spawn(move || {
+                    let close = Some((m.minting_started.clone(), m.peer_closed.clone()));
+                    served_minting_in(&mint_frame(vec![set("a")]), &*m, close, &turns)
+                })
+            };
+            let by = Instant::now() + Duration::from_secs(10);
+            while m.revoke_alls.load(Ordering::SeqCst) == 0 && Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(m.revoke_alls.load(Ordering::SeqCst), 1, "the revoke is held");
+            runtime().block_on(async {
+                use maknae_vault::standing::Apply;
+                let applied = turns.apply(maknae_proto::desired::State {
+                    epoch: 1,
+                    generation: 1,
+                    stopped: coder_stopped(),
+                });
+                tokio::pin!(applied);
+                let wait = Duration::from_millis(100);
+                assert!(
+                    tokio::time::timeout(wait, &mut applied).await.is_err(),
+                    "applied while the mint's revoke was still running"
+                );
+                m.revoke_released.store(true, Ordering::SeqCst);
+                let applied = tokio::time::timeout(Duration::from_secs(10), applied).await;
+                assert_eq!(applied.expect("applied once the revoke ended"), Ok(()));
+                assert_eq!(m.revokes_done.load(Ordering::SeqCst), 1);
+            });
+            let (out, reply) = minting.join().unwrap();
+            assert!(matches!(out, Err(ServeError::Io(_))), "{out:?}");
+            assert_eq!(reply, None);
             assert_eq!(forge.revoked(), ["ghs_1"]);
         }
 
