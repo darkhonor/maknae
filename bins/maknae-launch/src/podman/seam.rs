@@ -394,6 +394,7 @@ mod tests {
         assert!(why.contains("a loop without end"), "{why}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[should_panic(expected = "a loop without end")]
     fn the_exec_and_proc_fakes_record_through_the_bound() {
