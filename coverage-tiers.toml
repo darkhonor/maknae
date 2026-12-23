@@ -303,9 +303,9 @@ files = [
   # #874: the order and relay wire; a defect puts data-plane bytes on the control plane, admits an
   # oversized frame or lets a ticket compare in variable time or print.
   "crates/maknae-proto/src/run_order.rs",
-  # #806: the launch helper's gate. Every check a signed launch passes, the seen ids, the
-  # stop records and every cut; a defect runs a launch the kernel never signed, a replay, or
-  # a launch a stop must cut.
+  # #806: the launch helper's gate. Every check a signed launch passes, the seen ids and
+  # every cut; a defect runs a launch the kernel never signed, a replay, or a launch a stop
+  # must cut.
   "crates/maknae-launch-gate/src/gate.rs",
   "crates/maknae-launch-gate/src/records.rs",
   # #806: the launcher interface both sides share.
