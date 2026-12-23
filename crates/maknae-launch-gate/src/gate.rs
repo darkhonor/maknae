@@ -1304,6 +1304,26 @@ mod tests {
         assert_eq!(g.covered_running(), 0, "the refused launch holds no place");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_isolation_wakes_a_launch_waiting_in_an_ordinary_cuts_grace() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let admitted = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
+        let isolated = admitted.cut.isolated();
+        tokio::pin!(isolated);
+        let poll = Duration::from_secs(1);
+        let pending = tokio::time::timeout(poll, &mut isolated).await;
+        assert!(pending.is_err(), "a launch not cut is not isolated");
+        g.stop_all(launcher(1), LaunchSeq(1));
+        let pending = tokio::time::timeout(poll, &mut isolated).await;
+        assert!(pending.is_err(), "an ordinary cut is not an isolation");
+        g.isolate(admitted.invocation);
+        tokio::time::timeout(poll, &mut isolated)
+            .await
+            .expect("the isolation wakes it");
+    }
+
     #[test]
     fn an_isolation_reaches_a_launch_already_ending_under_an_ordinary_cut() {
         let r = rig();
