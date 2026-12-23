@@ -679,6 +679,31 @@ impl Held {
         })
     }
 
+    /// What a close of `id` stores before its record leaves `Working`: its own run's cut
+    /// and that of each `Working` task open under the run, to any depth, whoever marked it.
+    fn closing_cuts(&self, id: &TaskId, cause: CutCause) -> Vec<NewCut> {
+        let mut cuts: Vec<NewCut> = self.working_cut(id, cause).into_iter().collect();
+        let Some(rec) = self.live(id) else {
+            return cuts;
+        };
+        let mut seen = BTreeSet::from([*id]);
+        let mut under = vec![(*id, rec.starts)];
+        while let Some((parent, start)) = under.pop() {
+            for (sub, r) in self.tasks.iter().filter(|(_, r)| {
+                open(r) && r.parent == Some(parent) && r.parent_start.is_none_or(|s| s == start)
+            }) {
+                if !seen.insert(*sub) {
+                    continue;
+                }
+                let close = self.closing.get(sub).copied();
+                let cause = CutCause::Close(close.unwrap_or(TaskClose::ParentEnded));
+                cuts.extend(self.working_cut(sub, cause));
+                under.push((*sub, r.starts));
+            }
+        }
+        cuts
+    }
+
     fn owe(&mut self, id: &TaskId, why: String) {
         if self.owed_said.insert(*id) {
             self.note(Notice::Owed { task: *id, why });
@@ -1441,6 +1466,9 @@ impl TaskStore {
                 }
                 (still, rings)
             };
+            if still {
+                self.bump();
+            }
             if rings {
                 self.ring(&d.agent);
             }
@@ -2070,10 +2098,11 @@ impl TaskStore {
             if let Some(close) = close {
                 let cause = CutCause::Close(close);
                 cuts = held.mark_and_cut(id, cause);
-                cuts.extend(
-                    held.working_cut(id, cause)
-                        .filter(|own| !cuts.contains(own)),
-                );
+                for cut in held.closing_cuts(id, cause) {
+                    if !cuts.iter().any(|c| c.run == cut.run) {
+                        cuts.push(cut);
+                    }
+                }
             }
             (prior, cuts)
         };

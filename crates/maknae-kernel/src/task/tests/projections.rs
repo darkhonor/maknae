@@ -1,10 +1,11 @@
-//! D2's projections and their retirement, from the facts of a real `TaskStore`.
+//! The projections and their retirement, from the facts of a real `TaskStore`.
 use super::cuts::{apply_all, control, idle, over_control, run, sub_task, three, working_task};
 use super::*;
 use crate::desired::{Component, Desired};
 use crate::enrollment::{Containing, Load};
 use crate::task_store::{name_of, MemTaskBlobs};
 use maknae_proto::desired::{AgentResource, Resource};
+use std::time::Duration;
 
 struct Wired {
     tasks: MemTaskBlobs,
@@ -431,4 +432,217 @@ fn a_component_added_after_a_stop_is_owed_its_cut_and_one_dropped_is_not() {
         w.desired.stored_cuts().is_empty(),
         "the dropped egress owes nothing"
     );
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// Runs `during` while the first pass reads who is contained.
+struct During {
+    base: FixedEnrollment,
+    during: Mutex<Option<Hook>>,
+}
+
+impl During {
+    fn new(during: impl FnOnce() + Send + 'static) -> During {
+        During {
+            base: three(),
+            during: Mutex::new(Some(Box::new(during))),
+        }
+    }
+}
+
+impl EnrollmentView for During {
+    fn agent_uid(&self, id: &AgentId) -> Option<u32> {
+        self.base.agent_uid(id)
+    }
+    fn agents(&self) -> Vec<(AgentId, u32)> {
+        self.base.agents()
+    }
+    fn is_enrolled(&self, uid: u32) -> bool {
+        self.base.is_enrolled(uid)
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.base.contained(uid)
+    }
+    fn contained_uids(&self) -> BTreeSet<u32> {
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        self.base.contained_uids()
+    }
+    fn unresolved(&self, uid: u32) -> bool {
+        self.base.unresolved(uid)
+    }
+    fn board(&self, agent: &AgentId) -> bool {
+        self.base.board(agent)
+    }
+}
+
+#[test]
+fn a_cut_stored_while_a_pass_reads_the_facts_outlives_that_pass() {
+    let w = wired(&[]);
+    let late = TaskId([9; 16]);
+    let desired = Arc::clone(&w.desired);
+    let v = During::new(move || {
+        let cut = NewCut {
+            run: run(late, 1),
+            agent: id("hobi"),
+            cause: CutCause::Close(TaskClose::Stopped),
+        };
+        desired.store(&[cut]).unwrap();
+    });
+    w.desired.refresh(&w.store, &v);
+    assert_eq!(
+        w.desired.stored_cuts(),
+        [(run(late, 1), CutCause::Close(TaskClose::Stopped))]
+    );
+    w.desired.refresh(&w.store, &three());
+    assert!(
+        w.desired.stored_cuts().is_empty(),
+        "the next pass reads that it is not working"
+    );
+}
+
+#[test]
+fn two_passes_never_overlap() {
+    let w = wired(&[Component::Egress]);
+    let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = |first: bool| {
+        let (inside, most) = (Arc::clone(&inside), Arc::clone(&most));
+        During::new(move || {
+            let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(n, Ordering::SeqCst);
+            if first {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            inside.fetch_sub(1, Ordering::SeqCst);
+        })
+    };
+    let (first, second) = (entered(true), entered(false));
+    std::thread::scope(|s| {
+        s.spawn(|| w.desired.refresh(&w.store, &first));
+        let began = std::time::Instant::now();
+        while inside.load(Ordering::SeqCst) == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the first pass began"
+            );
+            std::thread::yield_now();
+        }
+        s.spawn(|| w.desired.refresh(&w.store, &second));
+    });
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+}
+
+/// A refresher running over a store whose cuts go to `log`, once its first passes are done.
+async fn refreshing(
+    held: &[Component],
+    clock: Arc<dyn crate::task_store::Clock>,
+    log: impl FnOnce(Arc<Desired>) -> Arc<dyn CutLog>,
+) -> (Arc<Desired>, Arc<TaskStore>, tokio::task::JoinHandle<()>) {
+    let (_cuts, desired) = control();
+    desired.reconcile(held.iter().cloned().collect());
+    let store = Arc::new(
+        TaskStore::open(Box::new(MemTaskBlobs::default()), clock)
+            .unwrap()
+            .with_cut_log(log(Arc::clone(&desired))),
+    );
+    let view: Arc<dyn EnrollmentView> = Arc::new(three());
+    let refresher = tokio::spawn(Arc::clone(&desired).run(Arc::clone(&store), view));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    (desired, store, refresher)
+}
+
+fn as_log(d: Arc<Desired>) -> Arc<dyn CutLog> {
+    d
+}
+
+const AT_ONCE: Duration = Duration::from_millis(500);
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_reaches_a_members_watch_well_inside_the_poll() {
+    assert!(AT_ONCE * 10 <= maknae_proto::CONTROL_POLL_EVERY);
+    let clock = Arc::new(crate::task_store::SystemClock);
+    let (d, store, refresher) = refreshing(&[Component::Egress], clock, as_log).await;
+    let t = working_task(&store, Tasker::Uid(BOB));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut egress = d.member(&Component::Egress);
+    egress.borrow_and_update();
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    tokio::time::timeout(AT_ONCE, egress.changed())
+        .await
+        .expect("published before the poll")
+        .unwrap();
+    assert_eq!(stopped_of(&d, &Component::Egress), [task_of(t, 1)].into());
+    refresher.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retirement_reaches_the_kernels_watch_well_inside_the_poll() {
+    let clock = Arc::new(crate::task_store::SystemClock);
+    let (d, store, refresher) = refreshing(&[Component::Egress], clock, as_log).await;
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut kernel = d.kernel();
+    assert!(kernel.borrow_and_update().contains(&task_of(t, 1)));
+    let mut egress = d.member(&Component::Egress);
+    egress.borrow_and_update();
+    apply_all(&d, &Component::Egress, d.epoch());
+    assert!(egress.has_changed().unwrap(), "its own next state at once");
+    tokio::time::timeout(AT_ONCE, kernel.changed())
+        .await
+        .expect("the landed cut left before the poll")
+        .unwrap();
+    assert!(!kernel.borrow().contains(&task_of(t, 1)));
+    refresher.abort();
+}
+
+/// Holds the first store until released, for at most three seconds.
+struct Stalls {
+    desired: Arc<Desired>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl CutLog for Stalls {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release {
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        }
+        self.desired.store(cuts)
+    }
+}
+
+#[tokio::test]
+async fn a_close_the_sweep_marks_reaches_a_members_watch_while_its_cut_is_being_stored() {
+    let clock = Arc::new(crate::task_store::ManualClock::at(1_000));
+    let (go, release) = std::sync::mpsc::channel();
+    let (d, store, refresher) = refreshing(&[Component::Egress], clock.clone(), |desired| {
+        Arc::new(Stalls {
+            desired,
+            release: Mutex::new(Some(release)),
+        })
+    })
+    .await;
+    let t = working_task(&store, Tasker::Uid(BOB));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut egress = d.member(&Component::Egress);
+    egress.borrow_and_update();
+    clock.set(1_000 + CLAIM_LEASE.as_secs() as i64 + 1);
+    let sweep = tokio::task::spawn_blocking({
+        let store = Arc::clone(&store);
+        move || store.close_all_due()
+    });
+    let reached = tokio::time::timeout(AT_ONCE, egress.changed()).await;
+    let _ = go.send(());
+    sweep.await.unwrap();
+    reached
+        .expect("published while the cut was stalled")
+        .unwrap();
+    assert!(stopped_of(&d, &Component::Egress).contains(&task_of(t, 1)));
+    assert_eq!(closed(&store, &t), Some(TaskClose::AgentLost));
+    refresher.abort();
 }

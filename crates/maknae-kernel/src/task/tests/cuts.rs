@@ -1,4 +1,4 @@
-//! D2: every place a `Working` record leaves that state marks and cuts it in one section,
+//! Every place a `Working` record leaves that state marks and cuts it in one section,
 //! and no record leaves `Working` on disk before its cut is stored.
 use super::*;
 use crate::desired::{Component, Desired};
@@ -876,9 +876,14 @@ fn a_stop_retried_after_its_cut_was_refused_stores_the_cut_before_the_close() {
     f.log.refuse(false);
     f.store.stop(&t1, &Tasker::Uid(BOB)).unwrap();
     assert_eq!(f.log.stored(&t1), [Some(TaskState::Working)]);
+    assert_eq!(f.log.stored(&t2), [Some(TaskState::Working)], "with T1's");
     assert_eq!(closed(&f.store, &t1), Some(TaskClose::Stopped));
     f.store.close_all_due();
-    assert_eq!(f.log.stored(&t2), [Some(TaskState::Working)]);
+    assert!(f
+        .log
+        .stored(&t2)
+        .iter()
+        .all(|s| *s == Some(TaskState::Working)));
     assert!(f.store.record(&t2).is_none());
 
     let tasks = MemTaskBlobs::default();
@@ -891,4 +896,54 @@ fn a_stop_retried_after_its_cut_was_refused_stores_the_cut_before_the_close() {
     store.stop(&t, &Tasker::Uid(BOB)).unwrap();
     let reopened = Desired::open(Box::new(cuts), 2).unwrap();
     assert_eq!(reopened.stored_cuts(), [(run(t, 1), stopped())]);
+}
+
+#[test]
+fn a_stop_of_a_task_another_site_marked_stores_every_cut_before_the_close() {
+    let f = fx();
+    let (t1, t2, t3) = chain3(&f.store, true);
+    f.store
+        .mark_unenrolled(&view(&[("jin", JIN), ("suga", SUGA)]));
+    assert!(f.log.seen().is_empty(), "the marks stored nothing");
+    f.store.stop(&t1, &Tasker::Uid(BOB)).unwrap();
+    for t in [t1, t2, t3] {
+        assert_eq!(f.log.stored(&t), [Some(TaskState::Working)]);
+    }
+    assert_ne!(on_disk(&f.blobs, &t1), Some(TaskState::Working));
+
+    let tasks = MemTaskBlobs::default();
+    let (cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.mark_unenrolled(&view(&[]));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    let reopened = Desired::open(Box::new(cuts), 2).unwrap();
+    assert_eq!(reopened.stored_cuts(), [(run(t, 1), stopped())]);
+    assert_eq!(closed(&store, &t), Some(TaskClose::Stopped));
+}
+
+#[test]
+fn a_working_sub_task_whose_parent_is_found_ended_with_no_mark_stores_its_cut_first() {
+    let f = fx();
+    let t1 = working_task(&f.store, Tasker::Uid(BOB));
+    let t2 = sub_task(&f.store, ("hobi", HOBI), t1, ("jin", JIN));
+    f.store.start_for_test(&t2);
+    f.store.stop(&t1, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(on_disk(&f.blobs, &t2), Some(TaskState::Working));
+    let log = Recorder::over(&f.blobs);
+    let again = TaskStore::open(Box::new(f.blobs.clone()), f.clock.clone())
+        .unwrap()
+        .with_cut_log(log.clone());
+    assert_eq!(
+        again
+            .due(64)
+            .iter()
+            .map(|d| (d.task, d.why))
+            .collect::<Vec<_>>(),
+        [(t2, DueFor::Close(TaskClose::ParentEnded))]
+    );
+    again.close_all_due();
+    assert_eq!(log.stored(&t2), [Some(TaskState::Working)]);
+    assert!(again.record(&t2).is_none() && on_disk(&f.blobs, &t2).is_none());
 }

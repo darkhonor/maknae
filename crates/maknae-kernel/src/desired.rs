@@ -226,22 +226,27 @@ impl Inner {
             .collect()
     }
 
-    /// One cut per task, the highest run's; `false` when an equal or higher one is kept.
+    /// One cut per task, the highest run's, which is also owed wherever the lower run
+    /// still was and no backlog covers it; `false` when an equal or higher one is kept.
     fn insert(&mut self, new: &NewCut) -> bool {
-        if self
-            .cuts
-            .get(&new.run.task)
-            .is_some_and(|c| c.run.run >= new.run.run)
-        {
-            return false;
-        }
+        let lower = match self.cuts.get(&new.run.task) {
+            Some(c) if c.run.run >= new.run.run => return false,
+            Some(c) => c.owed.clone(),
+            None => BTreeSet::new(),
+        };
+        let mut owed = self.owed_by(&new.agent);
+        owed.extend(
+            lower
+                .into_iter()
+                .filter(|c| !self.backlog.0.contains(&(c.clone(), new.agent.clone()))),
+        );
         self.ordinal += 1;
         let cut = Cut {
             ordinal: self.ordinal,
             run: new.run,
             agent: new.agent.clone(),
             cause: new.cause,
-            owed: self.owed_by(&new.agent),
+            owed,
         };
         self.cuts.insert(new.run.task, cut);
         self.changed_cuts();
@@ -331,6 +336,7 @@ pub struct Desired {
     epoch: u64,
     state: Mutex<Inner>,
     blobs: Box<dyn TaskBlobs>,
+    refreshing: Mutex<()>,
     cut_writer: Mutex<()>,
     component_writer: Mutex<()>,
     kernel: watch::Sender<Arc<Vec<Resource>>>,
@@ -346,6 +352,7 @@ impl Desired {
     pub fn open(blobs: Box<dyn TaskBlobs>, epoch: u64) -> Result<Self, StoreError> {
         let loaded = store::load(&*blobs)?;
         let mut inner = Inner {
+            held: loaded.held,
             cuts: loaded.cuts,
             backlog: loaded.backlog,
             ordinal: loaded.ordinal,
@@ -361,6 +368,7 @@ impl Desired {
             epoch,
             state: Mutex::new(inner),
             blobs,
+            refreshing: Mutex::new(()),
             cut_writer: Mutex::new(()),
             component_writer: Mutex::new(()),
             kernel,
@@ -429,6 +437,12 @@ impl Desired {
     /// One pass: the outbox merged, the landed cuts removed, every linked component's
     /// projection compared and, where it differs, published under its next generation.
     pub fn publish(&self, facts: &StopFacts, cuts: Vec<NewCut>) -> Vec<Change> {
+        self.pass(facts, cuts, u64::MAX)
+    }
+
+    /// A pass whose facts were read once every cut up to `read_after` was in; a cut stored
+    /// after that is not removed, whatever the facts say of its run.
+    fn pass(&self, facts: &StopFacts, cuts: Vec<NewCut>, read_after: u64) -> Vec<Change> {
         let changes = {
             let mut inner = self.lock();
             let facts = self.injected(facts);
@@ -441,7 +455,9 @@ impl Desired {
             let landed: Vec<TaskId> = inner
                 .cuts
                 .iter()
-                .filter(|(_, c)| c.owed.is_empty() && !facts.working.contains(&c.run))
+                .filter(|(_, c)| {
+                    c.owed.is_empty() && !facts.working.contains(&c.run) && c.ordinal <= read_after
+                })
                 .map(|(task, _)| *task)
                 .collect();
             for task in &landed {
@@ -467,9 +483,14 @@ impl Desired {
     }
 
     /// Takes the outbox and reads the facts; a reload that replaced the view between two
-    /// readings has them read again.
+    /// readings has them read again. Passes run one at a time.
     pub fn refresh(&self, tasks: &TaskStore, view: &dyn EnrollmentView) -> Vec<Change> {
+        let _one = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let cuts = tasks.take_cuts();
+        let read_after = self.lock().ordinal;
         let mut facts = StopFacts::default();
         for _ in 0..READINGS {
             let before = view.load();
@@ -478,7 +499,7 @@ impl Desired {
                 break;
             }
         }
-        self.publish(&facts, cuts)
+        self.pass(&facts, cuts, read_after)
     }
 
     pub fn stored_cuts(&self) -> Vec<(TaskRun, CutCause)> {
@@ -498,7 +519,7 @@ impl Desired {
         Arc::clone(&self.lock().published(self.epoch, &c).agent)
     }
 
-    /// D3. On `Retired` the component's next projection is already published.
+    /// On `Retired` the component's next projection is already published.
     pub fn acknowledged(&self, c: &Component, ack: &Ack) -> Acked {
         let acked = {
             let mut inner = self.lock();
@@ -594,7 +615,8 @@ impl Desired {
             if inner.cuts_saved >= inner.cuts_version {
                 return Ok(());
             }
-            let plain = store::encode_cuts(inner.ordinal, &inner.cuts, &inner.backlog)?;
+            let plain =
+                store::encode_cuts(inner.ordinal, &inner.cuts, &inner.backlog, &inner.held)?;
             (inner.cuts_version, plain)
         };
         self.blobs.save(store::CUTS, &plain)?;
@@ -637,7 +659,7 @@ impl Desired {
     /// The refresher: a pass on every stop, every retirement and every poll period; the
     /// writes run beside it, so a stalled disk never delays a publish.
     pub async fn run(self: Arc<Self>, tasks: Arc<TaskStore>, view: Arc<dyn EnrollmentView>) {
-        let saver = tokio::spawn(Arc::clone(&self).save_loop());
+        let _saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&self).save_loop());
         let mut stops = tasks.stops();
         let mut tick = tokio::time::interval(maknae_proto::CONTROL_POLL_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -649,7 +671,6 @@ impl Desired {
                 _ = tick.tick() => {}
             }
         }
-        saver.abort();
     }
 
     async fn save_loop(self: Arc<Self>) {
