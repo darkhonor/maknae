@@ -20,6 +20,7 @@ pub const VAULT_SECTION: &str = "vault";
 /// overrides those Terraform vars stays compatible with the client.
 pub const DEFAULT_APPROLE_MOUNT: &str = "maknae-approle";
 pub const DEFAULT_PKI_INT_MOUNT: &str = "maknae-pki-int";
+pub const DEFAULT_RUNNER_APPROLE_MOUNT: &str = "maknae-runner-approle";
 
 pub const DEFAULT_USERPASS_MOUNT: &str = "maknae-userpass";
 
@@ -125,10 +126,11 @@ pub fn user_auth_from_value(user_auth: Option<&Value>) -> Result<UserAuth, Vault
 
 /// #210: the keys this section's parser reads — the closed vocabulary, held
 /// EQUAL to `VaultConfig`'s fields by a test below.
-pub(crate) const VAULT_KEYS: [&str; 9] = [
+pub(crate) const VAULT_KEYS: [&str; 10] = [
     "addr",
     "approle_mount",
     "pki_int_mount",
+    "runner_approle_path",
     "deployment_id",
     "insecure_plaintext_secret_path",
     "user_auth",
@@ -207,6 +209,8 @@ pub struct VaultConfig {
     pub approle_mount: String,
     /// Intermediate PKI mount (Terraform `int_mount_path`); defaults to `maknae-pki-int`.
     pub pki_int_mount: String,
+    /// The tool runners' AppRole auth mount (`vault.runner_approle_path`).
+    pub runner_approle_path: String,
     /// Operator-opted-in plaintext SecretID path (spec §5.1's last-resort daemon
     /// source, `resolve_daemon_secret_source`'s third arm) — `None` unless the
     /// deployment explicitly sets `vault.insecure_plaintext_secret_path`. Absent by
@@ -400,6 +404,11 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
         .to_string();
     maknae_config::mount_path_is_acceptable(&pki_int_mount)
         .map_err(|why| VaultError::InvalidMount(format!("vault.pki_int_mount {why}")))?;
+    let runner_approle_path = get_str(vault, "runner_approle_path")
+        .unwrap_or(DEFAULT_RUNNER_APPROLE_MOUNT)
+        .to_string();
+    maknae_config::mount_path_is_acceptable(&runner_approle_path)
+        .map_err(|why| VaultError::InvalidMount(format!("vault.runner_approle_path {why}")))?;
     // Optional — absent (or non-string, since get_str only matches Value::Str) means
     // None, i.e. no plaintext fallback source at all (fail-closed default).
     let insecure_plaintext_secret_path =
@@ -434,6 +443,7 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
         deployment_id,
         approle_mount,
         pki_int_mount,
+        runner_approle_path,
         insecure_plaintext_secret_path,
         user_auth,
         kv_mount,
@@ -758,6 +768,34 @@ mod tests {
             e.starts_with("invalid Vault mount: vault.pki_int_mount must not start with '/'"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn the_runner_approle_mount_defaults_overrides_and_is_shape_checked() {
+        let d = TempDir::new("runner-mount");
+        let yaml = |extra: &str| {
+            format!(
+                "vault:\n  addr: https://v.example:8200\n{extra}core:\n  deployment_id: dev-01\n"
+            )
+        };
+        d.write("maknae.yaml", &yaml(""));
+        let c = load_vault_config(&d.0).unwrap();
+        assert_eq!(c.runner_approle_path, DEFAULT_RUNNER_APPROLE_MOUNT);
+        assert_eq!(DEFAULT_RUNNER_APPROLE_MOUNT, "maknae-runner-approle");
+        d.write("maknae.yaml", &yaml("  runner_approle_path: alt-runner\n"));
+        assert_eq!(
+            load_vault_config(&d.0).unwrap().runner_approle_path,
+            "alt-runner"
+        );
+        d.write(
+            "maknae.yaml",
+            &yaml("  runner_approle_path: auth/alt-runner\n"),
+        );
+        let e = match load_vault_config(&d.0) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("this mount must be refused"),
+        };
+        assert!(e.contains("vault.runner_approle_path"), "{e}");
     }
 
     #[test]

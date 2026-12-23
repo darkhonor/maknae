@@ -1219,6 +1219,7 @@ dependencies = [
  "maknae-crypto",
  "maknae-deputy",
  "maknae-io",
+ "maknae-launch-gate",
  "maknae-proto",
  "maknae-seal",
  "maknae-vault",
@@ -1272,6 +1273,7 @@ dependencies = [
  "maknae-io",
  "maknae-kernel",
  "maknae-launch",
+ "maknae-launch-gate",
  "maknae-loop",
  "maknae-msgs",
  "maknae-plane",
@@ -1296,14 +1298,19 @@ name = "maknae-launch"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "listenfd",
+ "maknae-agent",
  "maknae-config",
  "maknae-confine",
  "maknae-crypto",
+ "maknae-deputy",
+ "maknae-forge",
  "maknae-io",
  "maknae-launch",
  "maknae-launch-gate",
  "maknae-loop",
  "maknae-proto",
+ "maknae-seal",
  "maknae-security",
  "maknae-vault",
  "rustix",
@@ -1323,6 +1330,8 @@ dependencies = [
  "maknae-io",
  "maknae-proto",
  "maknae-vault",
+ "rustix",
+ "serde",
  "tempfile",
  "tokio",
  "zeroize",
@@ -1476,7 +1485,6 @@ dependencies = [
 name = "maknae-tool-run"
 version = "0.0.0"
 dependencies = [
- "listenfd",
  "maknae-config",
  "maknae-crypto",
  "maknae-io",

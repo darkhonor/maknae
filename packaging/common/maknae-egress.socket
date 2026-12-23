@@ -1,6 +1,7 @@
 [Unit]
 Description=maknae egress deputy socket
 Documentation=https://github.com/darkhonor/maknae
+Wants=maknae-egress-control.socket
 
 [Socket]
 # The init system creates and owns the socket, so the deputy never chgrps it
@@ -9,6 +10,7 @@ Documentation=https://github.com/darkhonor/maknae
 # deputy re-checks that per connection with peer credentials — the mode here
 # is defence in depth, not the boundary.
 ListenStream=/run/maknae-egress/egress.sock
+FileDescriptorName=egress
 SocketUser=_maknae-egress
 SocketGroup=_maknae
 SocketMode=0660

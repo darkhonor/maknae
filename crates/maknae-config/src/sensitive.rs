@@ -894,9 +894,15 @@ mod tests {
                 "/proc/thread-self/environ",
                 "/run/user/1000/keyring/control",
                 "/tmp/krb5cc_1000",
-                "/run/maknae-launch/1000/launch.sock",
+                "/run/maknae-launch/1000/launches/l1/status",
                 "/var/lib/maknae-launch/1000/containers/storage.conf",
-                "/run/maknae-tool/agent.sock",
+                "/run/maknae-tool/run-agents.sock",
+                "/run/maknae-tool/relay.sock",
+                "/run/maknae-tool/relay-agents.sock",
+                "/run/maknae-launch-order/1001.sock",
+                "/run/maknae-launch-order/1001-relay.sock",
+                "/run/maknae-egress/control.sock",
+                "/run/maknae-egress/egress.sock",
                 "/run/maknae-tool-run/people/1000/l1/status",
                 "/var/lib/maknae-tool-run/people/1000/images/overlay",
             ] {
@@ -919,6 +925,8 @@ mod tests {
             "/private/var/db/dslocal/nodes/Default/users/u.plist",
             "/private/tmp/krb5cc_501",
             "/Users/u/Library/Keychains/login.keychain-db",
+            "/usr/local/var/run/maknae-egress/control.sock",
+            "/usr/local/var/run/maknae-egress/egress.sock",
         ] {
             assert!(
                 matches!(at(&l, path, Some("/Users/u"), Fold::Case), Ok(Some(_))),

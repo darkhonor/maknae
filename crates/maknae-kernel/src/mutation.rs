@@ -1252,6 +1252,7 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin, E: AuditEmit>(
                     control: 0,
                     attempt: caps.request,
                     prompt: 0,
+                    launch_input: 0,
                 },
             ),
         )
@@ -1937,6 +1938,7 @@ mod tests {
                         control: 0,
                         attempt: maknae_proto::ATTEMPT_RESPONSE_MAX,
                         prompt: 0,
+                        launch_input: 0,
                     },
                 ),
             )
@@ -2851,6 +2853,7 @@ mod tests {
                 control: 0,
                 attempt: maknae_proto::ATTEMPT_RESPONSE_MAX,
                 prompt: 0,
+                launch_input: 0,
             },
         )
         .await
@@ -3428,6 +3431,7 @@ mod tests {
             control: 0,
             attempt: maknae_proto::ATTEMPT_RESPONSE_MAX,
             prompt: 0,
+            launch_input: 0,
         }
     }
     fn whole_listing(granted: &str) -> Vec<maknae_proto::ListChunk> {

@@ -63,6 +63,11 @@ pub fn socket_listening<Fd: AsFd>(fd: &Fd) -> io::Result<bool> {
     crate::syscall::socket_listening(fd.as_fd())
 }
 
+/// Whether the socket `fd` is a byte stream (`SO_TYPE` is `SOCK_STREAM`), not a datagram or seqpacket socket.
+pub fn socket_is_stream<Fd: AsFd>(fd: &Fd) -> io::Result<bool> {
+    crate::syscall::socket_is_stream(fd.as_fd())
+}
+
 /// One trailing NUL, which SELinux includes, is not part of the context.
 fn context_of(mut raw: Vec<u8>) -> io::Result<String> {
     if raw.last() == Some(&0) {
@@ -97,6 +102,16 @@ mod tests {
         assert!(socket_listening(&tcp).unwrap());
         let client = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
         assert!(!socket_listening(&client).unwrap());
+    }
+
+    #[test]
+    fn only_a_stream_socket_is_a_stream() {
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(socket_is_stream(&stream).unwrap());
+        let dgram = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        assert!(!socket_is_stream(&dgram).unwrap());
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(socket_is_stream(&file).is_err());
     }
 
     #[test]

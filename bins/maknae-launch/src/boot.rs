@@ -205,6 +205,55 @@ pub fn boot(
     tmpfs: bool,
     gate: GateInputs,
 ) -> Result<Booted, BootError> {
+    let gated = boot_for_orders(runtime_dir, state_dir, site, swaps, tmpfs, gate)?;
+    let listener = bind(socket_dir)?;
+    Ok(Booted {
+        gate: gated.gate,
+        listener,
+        warnings: gated.warnings,
+    })
+}
+
+pub struct Gated {
+    pub gate: Arc<Gate>,
+    pub warnings: Vec<String>,
+}
+
+/// A person's helper boots to serve `launch.sock`; an agent's binds nothing and takes the
+/// kernel's orders (#874).
+pub fn boot_as(
+    runtime_dir: &Path,
+    socket_dir: &Path,
+    state_dir: &Path,
+    site: &LaunchFile,
+    swaps: &[SwapDevice],
+    tmpfs: bool,
+    gate: GateInputs,
+) -> Result<(Gated, Option<UnixListener>), BootError> {
+    if gate.is_agent {
+        return Ok((
+            boot_for_orders(runtime_dir, state_dir, site, swaps, tmpfs, gate)?,
+            None,
+        ));
+    }
+    let booted = boot(runtime_dir, socket_dir, state_dir, site, swaps, tmpfs, gate)?;
+    let gated = Gated {
+        gate: booted.gate,
+        warnings: booted.warnings,
+    };
+    Ok((gated, Some(booted.listener)))
+}
+
+/// [`boot`] for a rootless agent's helper (#874): the kernel orders it on the sockets systemd
+/// passes, so it binds no launch socket of its own.
+pub fn boot_for_orders(
+    runtime_dir: &Path,
+    state_dir: &Path,
+    site: &LaunchFile,
+    swaps: &[SwapDevice],
+    tmpfs: bool,
+    gate: GateInputs,
+) -> Result<Gated, BootError> {
     if !tmpfs {
         return Err(BootError::NotTmpfs(runtime_dir.to_path_buf()));
     }
@@ -222,20 +271,17 @@ pub fn boot(
             format!("swap {name} is not encrypted; {SITE_FILE} swap.allow_unencrypted admits it")
         })
         .collect();
-    let agents = agents_for(gate.is_agent, gate.uid, gate.agents)?;
+    enrolled(gate.is_agent, gate.uid, gate.agents)?;
     let opened = Gate::open(
         state_dir,
         gate.trust,
         &gate.trust_domain,
         gate.uid,
-        agents,
         gate.clock,
     )
     .map_err(BootError::Gate)?;
-    let listener = bind(socket_dir)?;
-    Ok(Booted {
+    Ok(Gated {
         gate: Arc::new(opened),
-        listener,
         warnings,
     })
 }
@@ -387,22 +433,6 @@ pub struct Host<'a> {
     pub pause: &'a [PathBuf],
     pub euid: u32,
     pub user_namespaces: &'a Path,
-    pub runner_socket: &'a Path,
-}
-
-pub fn runner_socket(is_agent: bool) -> &'static Path {
-    Path::new(match is_agent {
-        true => maknae_proto::launch::RUNNER_AGENT_SOCKET,
-        false => maknae_proto::launch::RUNNER_SOCKET,
-    })
-}
-
-/// The component socket `maknaed` hears this helper's reports on (#772).
-pub fn component_socket(is_agent: bool) -> &'static Path {
-    Path::new(match is_agent {
-        true => maknae_proto::component::COMPONENT_AGENT_SOCKET,
-        false => maknae_proto::component::COMPONENT_SOCKET,
-    })
 }
 
 pub async fn prepare(
@@ -411,19 +441,11 @@ pub async fn prepare(
     runtime_dir: &Anchor,
     host: Host<'_>,
 ) -> Result<Vec<String>, BootError> {
-    use crate::podman::runtime;
     if host.euid == 0 {
         return Err(BootError::Runtime(RuntimeRefusal::HelperIsRoot));
     }
     match site.mode {
-        RuntimeMode::Rootful => {
-            runtime::runner_socket(host.runner_socket, host.root_owner)
-                .map_err(BootError::Runtime)?;
-            Ok(std::iter::once(runtime::Warning::Rootful)
-                .chain(runtime::site_warnings(site))
-                .map(|w| w.to_string())
-                .collect())
-        }
+        RuntimeMode::Rootful => Err(BootError::Runtime(RuntimeRefusal::Rootful)),
         RuntimeMode::Rootless => rootless(site, runtime_path, runtime_dir, host).await,
     }
 }
@@ -585,6 +607,8 @@ pub enum TrustSource {
 pub struct TrustInputs {
     pub trust_domain: String,
     pub ca_dir: PathBuf,
+    /// An agent's client file, which also names its Vault login.
+    pub agent: Option<AgentClientConfig>,
 }
 
 /// The helper trusts what its subject's own client trusts: an agent its client file, a
@@ -617,8 +641,9 @@ pub fn trust_inputs(
         TrustSource::Agent(id) => {
             let client = agent_client(etc, id).map_err(BootError::AgentClient)?;
             Ok(TrustInputs {
-                trust_domain: client.trust_domain,
+                trust_domain: client.trust_domain.clone(),
                 ca_dir: etc.to_path_buf(),
+                agent: Some(client),
             })
         }
         TrustSource::Person(dir) => {
@@ -630,6 +655,7 @@ pub fn trust_inputs(
             Ok(TrustInputs {
                 trust_domain: vault.deployment_id,
                 ca_dir: dir.clone(),
+                agent: None,
             })
         }
     }
@@ -648,19 +674,18 @@ fn person_specs() -> [SectionSpec; 3] {
     })
 }
 
-/// A person's helper has no agent map, since no `Agent` scope can cover a person's uid. An
-/// agent's helper must find its own uid in the map, or `Stop(Agent)` would never reach it.
-fn agents_for(
+/// A person's helper reads no agent map; an agent's helper must find its own uid in it.
+fn enrolled(
     is_agent: bool,
     uid: u32,
     agents: Result<BTreeMap<AgentId, u32>, ConfigError>,
-) -> Result<BTreeMap<AgentId, u32>, BootError> {
+) -> Result<(), BootError> {
     if !is_agent {
-        return Ok(BTreeMap::new());
+        return Ok(());
     }
     let agents = agents.map_err(BootError::Agents)?;
     if agents.values().any(|u| *u == uid) {
-        Ok(agents)
+        Ok(())
     } else {
         Err(BootError::NotAnAgent(uid))
     }
@@ -768,6 +793,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
         if slot.replace(PathBuf::from(value)).is_some() {
             return Err(format!("{flag} is given twice; {USAGE}"));
         }
+    }
+    if agent.is_some() && socket.is_some() {
+        return Err(format!(
+            "--socket-dir is a person's; an agent's helper binds no launch socket; {USAGE}"
+        ));
     }
     match (runtime, state) {
         (Some(runtime), Some(state)) => Ok(Dirs {
@@ -934,6 +964,26 @@ mod tests {
                 "--socket-dir"
             ])),
             Err("--socket-dir needs a value".into())
+        );
+    }
+
+    #[test]
+    fn an_agents_helper_takes_no_socket_dir() {
+        let given = parse_args(args(&[
+            "--runtime-dir",
+            "/r",
+            "--state-dir",
+            "/s",
+            "--agent",
+            "hobi",
+            "--socket-dir",
+            "/run/maknae-launch/1001",
+        ]));
+        assert!(
+            given
+                .as_ref()
+                .is_err_and(|e| e.starts_with("--socket-dir is a person's")),
+            "{given:?}"
         );
     }
 
@@ -1163,6 +1213,10 @@ mod tests {
             TrustInputs {
                 trust_domain: "sentinel-806-agent".into(),
                 ca_dir: etc.to_path_buf(),
+                agent: Some(
+                    maknae_config::parse_agent_client(&id("jin"), &CLIENT.replace("hobi", "jin"))
+                        .unwrap()
+                ),
             }
         );
         let refused = trust_inputs(&source, etc, |_, _| {
@@ -1217,6 +1271,7 @@ mod tests {
             TrustInputs {
                 trust_domain: "sentinel-806-person".into(),
                 ca_dir: dir.clone(),
+                agent: None,
             }
         );
 
@@ -1435,7 +1490,6 @@ mod tests {
             pause: pause(),
             euid: HELPER_UID,
             user_namespaces: Path::new(NO_USERNS),
-            runner_socket: Path::new(NO_RUNNER),
         }
     }
 
@@ -2101,12 +2155,10 @@ mod tests {
                 .with_file_name("catatonit")])),
             euid: HELPER_UID,
             user_namespaces,
-            runner_socket: Path::new(NO_RUNNER),
         }
     }
 
     const HELPER_UID: u32 = 1001;
-    const NO_RUNNER: &str = "/nonexistent-845/run.sock";
     const NO_USERNS: &str = "/nonexistent-845/max_user_namespaces";
 
     struct UserNs {
@@ -2165,8 +2217,6 @@ mod tests {
         let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
-        let runner = dir.join("run.sock");
-        let _listener = UnixListener::bind(&runner).unwrap();
         for site in [launch_site(false, &dir), rootful(launch_site(false, &dir))] {
             let exec = never();
             let own = RecordingCgroup::new(UNIT);
@@ -2176,7 +2226,6 @@ mod tests {
                 &anchor,
                 Host {
                     euid: 0,
-                    runner_socket: &runner,
                     ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
                 },
             )
@@ -2283,149 +2332,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rootful_prepare_runs_no_podman() {
+    async fn a_rootful_host_runs_no_helper() {
         let zero_ns = userns("0\n");
         let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
-        let runner = dir.join("run.sock");
-        let _listener = UnixListener::bind(&runner).unwrap();
-        let exec = never();
-        let own = RecordingCgroup::new(UNIT);
-        let site = LaunchFile {
-            runtime: RuntimePaths {
-                conmon: dir.join("sentinel-845-absent-conmon"),
-                ..planted(&dir)
-            },
-            ..rootful(launch_site(true, &dir))
-        };
-        let warnings = prepare(
-            &site,
-            &dir,
-            &anchor,
-            Host {
-                user_namespaces: zero_ns.path(),
-                runner_socket: &runner,
-                pause: &[],
-                ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            warnings,
-            [
-                crate::podman::runtime::Warning::Rootful.to_string(),
-                crate::podman::runtime::Warning::SwapOverride.to_string()
-            ]
-        );
-        untouched(&exec, &own, &dir, &launches);
-    }
-
-    #[tokio::test]
-    async fn a_rootful_start_warns_for_each_check_turned_off() {
-        use crate::podman::runtime::Warning;
-        let ns = userns("63229\n");
-        let (_t, dir, anchor) = runtime();
-        let launches = dead_helper(&dir);
-        let runner = dir.join("run.sock");
-        let _listener = UnixListener::bind(&runner).unwrap();
-        let mut site = rootful(launch_site(true, &dir));
-        site.images.signature = false;
-        site.images.sbom = false;
-        site.registries = maknae_config::parse_launch_file(concat!(
-            "schema_version: 1\n",
-            "registries:\n",
-            "  mirrors:\n",
-            "    docker.io:\n",
-            "      endpoint: [\"http://sentinel-845.lab.example:8080\"]\n",
-        ))
-        .unwrap()
-        .registries;
-        for _ in 0..2 {
-            let exec = never();
-            let own = RecordingCgroup::new(UNIT);
-            let warnings = prepare(
-                &site,
-                &dir,
-                &anchor,
-                Host {
-                    runner_socket: &runner,
-                    ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                warnings,
-                [
-                    Warning::Rootful,
-                    Warning::CheckOff("signature"),
-                    Warning::CheckOff("sbom"),
-                    Warning::SwapOverride,
-                    Warning::InsecureRegistry("http://sentinel-845.lab.example:8080".into()),
-                ]
-                .map(|w| w.to_string())
-            );
-            untouched(&exec, &own, &dir, &launches);
-        }
-    }
-
-    #[tokio::test]
-    async fn rootful_prepare_refuses_when_the_runner_socket_is_missing() {
-        let ns = userns("63229\n");
-        let (_t, dir, anchor) = runtime();
-        let launches = dead_helper(&dir);
-        let runner = dir.join("run.sock");
-        let plain = dir.join("sentinel-845-plain.sock");
-        std::fs::write(&plain, b"sentinel-845").unwrap();
-        for (at, why) in [
-            (runner.as_path(), "it does not exist"),
-            (plain.as_path(), "it is not a socket"),
-        ] {
+        for host_ns in [zero_ns.path(), ns.path()] {
             let exec = never();
             let own = RecordingCgroup::new(UNIT);
             let refused = prepare(
-                &rootful(launch_site(false, &dir)),
+                &rootful(launch_site(true, &dir)),
                 &dir,
                 &anchor,
                 Host {
-                    runner_socket: at,
+                    user_namespaces: host_ns,
                     ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
                 },
             )
             .await
             .unwrap_err();
             assert!(
-                matches!(
-                    &refused,
-                    BootError::Runtime(RuntimeRefusal::RunnerSocket(path, w)) if path == at && w == why
-                ),
+                matches!(refused, BootError::Runtime(RuntimeRefusal::Rootful)),
                 "{refused}"
             );
             untouched(&exec, &own, &dir, &launches);
         }
-    }
-
-    #[test]
-    fn each_channel_has_its_own_runner_socket() {
-        assert_eq!(runner_socket(false), Path::new("/run/maknae-tool/run.sock"));
-        assert_eq!(
-            runner_socket(true),
-            Path::new("/run/maknae-tool/agent.sock")
-        );
-    }
-
-    #[test]
-    fn each_channel_reports_on_its_own_component_socket() {
-        assert_eq!(
-            component_socket(false),
-            Path::new("/run/maknae/component.sock")
-        );
-        assert_eq!(
-            component_socket(true),
-            Path::new("/run/maknae-agent/component.sock")
-        );
     }
 
     fn pause() -> &'static [PathBuf] {

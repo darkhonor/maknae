@@ -173,16 +173,20 @@ pub enum EnrollError {
         path: PathBuf,
         detail: String,
     },
-    EgressOrphanedAccessor {
+    MemberOrphanedAccessor {
+        member: String,
         accessor: String,
         cause: String,
+        state: PathBuf,
         recorded: bool,
     },
-    EgressRetireFailed {
+    MemberRetireFailed {
+        member: String,
         accessors: Vec<String>,
+        state: PathBuf,
+        cause: Option<String>,
     },
-    /// maknaed's enrollment completed; the minting step after it did not.
-    #[cfg(not(target_os = "macos"))]
+    /// maknaed's enrollment completed; the step enrolling the Egress Daemon and the runners did not.
     MintingFailed(Box<EnrollError>),
     /// Rotate's PRE-MINT cleanup (spec §4.1) could not destroy every
     /// previously-recorded accessor — FATAL: enroll aborts before minting
@@ -380,38 +384,49 @@ impl std::fmt::Display for EnrollError {
             #[cfg(target_os = "macos")]
             EnrollError::MintingOnMacos => write!(
                 f,
-                "credential minting is Linux-only: custody of maknae-egress-secret-id and agent-<id>-seal-key is not built on macOS (ADR-0038); remove /etc/maknae/egress/minting.yaml and do not pass --rotate-seal-key"
+                "credential minting is Linux-only: custody of agent-<id>-seal-key is not built on macOS (ADR-0038); remove github_apps from /etc/maknae/egress/minting.yaml and do not pass --rotate-seal-key"
             ),
             EnrollError::MintingConfig { path, detail } => write!(
                 f,
-                "{}: {detail}; it must be owned root:_maknae-egress with mode 0640 (no other bits) and hold a valid minting configuration, or be absent to turn minting off",
+                "{}: {detail}; it must be owned root:_maknae-egress with mode 0640 (no other bits) and hold a valid minting configuration, or be absent",
                 path.display()
             ),
-            EnrollError::EgressOrphanedAccessor {
+            EnrollError::MemberOrphanedAccessor {
+                member,
                 accessor,
                 cause,
                 recorded: false,
+                ..
             } => write!(
                 f,
-                "{cause}; the Egress Daemon SecretID just minted (accessor {accessor}) could not be destroyed and is not recorded; the next `maknae enroll` finds it in Vault's accessor list and retires it"
+                "{cause}; the SecretID just minted for {member} (accessor {accessor}) could not be destroyed and is not recorded; the next `maknae enroll` finds it in Vault's accessor list and retires it"
             ),
-            EnrollError::EgressOrphanedAccessor {
+            EnrollError::MemberOrphanedAccessor {
+                member,
                 accessor,
                 cause,
+                state,
                 recorded: true,
             } => write!(
                 f,
-                "{cause}; the Egress Daemon SecretID just minted (accessor {accessor}) could not be destroyed; it stays recorded under pending in /etc/maknae/private/maknae-egress-enroll-state.yaml, and the next `maknae enroll` retires it"
+                "{cause}; the SecretID just minted for {member} (accessor {accessor}) could not be destroyed; it stays recorded under pending in {}, and the next `maknae enroll` retires it",
+                state.display()
             ),
-            EnrollError::EgressRetireFailed { accessors } => write!(
+            EnrollError::MemberRetireFailed {
+                member,
+                accessors,
+                state,
+                cause,
+            } => write!(
                 f,
-                "these Egress Daemon SecretID accessors could not be destroyed: {}; they stay recorded in /etc/maknae/private/maknae-egress-enroll-state.yaml, and the next `maknae enroll` retries them",
-                accessors.join(", ")
+                "these SecretID accessors of {member} could not be destroyed: {}{}; they stay recorded in {}, and the next `maknae enroll` retries them",
+                accessors.join(", "),
+                cause.as_deref().map(|c| format!(" ({c})")).unwrap_or_default(),
+                state.display()
             ),
-            #[cfg(not(target_os = "macos"))]
             EnrollError::MintingFailed(e) => write!(
                 f,
-                "maknaed is enrolled; enrolling the Egress Daemon for minting failed: {e}"
+                "maknaed is enrolled; enrolling the Egress Daemon and the tool runners failed: {e}"
             ),
             EnrollError::RotateDestroyFailed { mount, detail } => write!(
                 f,
@@ -752,6 +767,9 @@ pub struct EnrollArgs {
     /// The AppRole auth mount `maknaed` logs in through (persisted into the daemon config).
     #[arg(long, default_value_t = maknae_vault::DEFAULT_APPROLE_MOUNT.to_string())]
     pub approle_mount: String,
+    /// The AppRole auth mount the tool runners log in through (persisted into the daemon config).
+    #[arg(long, default_value_t = maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT.to_string())]
+    pub runner_approle_mount: String,
     /// The intermediate PKI mount (always persisted).
     #[arg(long, default_value_t = maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string())]
     pub pki_int_mount: String,
@@ -979,6 +997,7 @@ fn build_daemon_yaml(
     deployment_id: &str,
     vault_addr: &str,
     approle_mount: &str,
+    runner_approle_mount: &str,
     pki_int_mount: &str,
     userpass_mount: &str,
     insecure_plaintext_path: Option<&Path>,
@@ -992,6 +1011,10 @@ fn build_daemon_yaml(
     let mut vault_pairs = vec![
         ("addr", Yaml::String(vault_addr.to_string())),
         ("approle_mount", Yaml::String(approle_mount.to_string())),
+        (
+            "runner_approle_path",
+            Yaml::String(runner_approle_mount.to_string()),
+        ),
         ("pki_int_mount", Yaml::String(pki_int_mount.to_string())),
         ("user_auth", user_auth_yaml(userpass_mount)),
         ("plane_key", Yaml::String(plane_key.to_string())),
@@ -1106,11 +1129,36 @@ fn user_auth_yaml(mount: &str) -> Yaml {
     ])
 }
 
-fn build_egress_bounds_yaml(vault_addr: &str, kv_mount: &str, user_prefix: &str) -> String {
+/// The Egress Daemon's plane facts, copied from the root `maknae.yaml` it may not read.
+struct EgressPlaneFacts<'a> {
+    trust_domain: &'a str,
+    pki_int_mount: &'a str,
+    plane_key: &'a str,
+    approle_mount: &'a str,
+}
+
+fn build_egress_bounds_yaml(
+    vault_addr: &str,
+    plane: &EgressPlaneFacts<'_>,
+    kv_mount: &str,
+    user_prefix: &str,
+) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![
         (
             "vault",
-            artifact_write::yaml_map(vec![("addr", Yaml::String(vault_addr.to_string()))]),
+            artifact_write::yaml_map(vec![
+                ("addr", Yaml::String(vault_addr.to_string())),
+                ("trust_domain", Yaml::String(plane.trust_domain.to_string())),
+                (
+                    "pki_int_mount",
+                    Yaml::String(plane.pki_int_mount.to_string()),
+                ),
+                ("plane_key", Yaml::String(plane.plane_key.to_string())),
+                (
+                    "approle_mount",
+                    Yaml::String(plane.approle_mount.to_string()),
+                ),
+            ]),
         ),
         ("kv_mount", Yaml::String(kv_mount.to_string())),
         ("user_prefix", Yaml::String(user_prefix.to_string())),
@@ -2733,22 +2781,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     check_vault_reachable(vault_addr)?;
     let seal_home = seal_pub_home(macos, read_os_release)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
-    let (minting, agent_mounts) = egress_minting::load(&egress_minting::minting_path())
-        .and_then(|m| {
-            #[cfg(target_os = "macos")]
-            if m.is_some() {
-                return Err(EnrollError::MintingOnMacos);
-            }
-            let agent_mounts = match &m {
-                Some(c) => {
-                    let agent_mounts = agent::recorded_agent_mounts()?;
-                    egress_minting::check_mount(c, &args.approle_mount, &agent_mounts)?;
-                    agent_mounts
-                }
-                None => Vec::new(),
-            };
-            Ok((m, agent_mounts))
-        })
+    let (minting, runners) = member_plan(args, macos)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
     // Daemon-surface gate, pre-mint: Linux's TPM2 round-trip; macOS's release checks.
@@ -2897,17 +2930,31 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         &int_ca_pem,
         &minted,
         &bindings_owners,
+        minting.mount(),
     )
     .await
     {
         Ok(summary) => {
-            place_minting(
-                args,
+            let resolver = artifact_write::RealOwnerResolver {
+                operator_uid: operator.uid,
+                operator_gid: operator.gid,
+            };
+            let files = egress_minting::MintingFiles::host(&resolver)
+                .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
+            place_members(
                 locale,
-                &operator,
-                &client,
-                minting.as_ref(),
-                &agent_mounts,
+                &files,
+                &agent_access::Host,
+                |member| egress_minting::RealMintingOps {
+                    client: &client,
+                    verbose: args.verbose,
+                    member,
+                    #[cfg(target_os = "macos")]
+                    release_team: &release_team,
+                },
+                &minting,
+                &runners,
+                &args.runner_approle_mount,
                 summary,
             )
             .await
@@ -2919,63 +2966,87 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     }
 }
 
-/// Runs once maknaed's enrollment is complete, so a minting failure leaves it in place.
-#[cfg(not(target_os = "macos"))]
-async fn place_minting(
-    args: &EnrollArgs,
-    locale: Locale,
-    operator: &Operator,
-    client: &maknae_vault::OperatorClient,
-    minting: Option<&maknae_config::MintingConfig>,
-    agent_mounts: &[String],
-    summary: String,
-) -> Result<String, EnrollError> {
-    let resolver = artifact_write::RealOwnerResolver {
-        operator_uid: operator.uid,
-        operator_gid: operator.gid,
-    };
-    let files = egress_minting::MintingFiles::host(&resolver)
-        .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
-    let outcome = egress_minting::enroll_minting(
-        &egress_minting::RealMintingOps {
-            client,
-            verbose: args.verbose,
-        },
-        &files,
-        &agent_access::Host,
-        minting,
-        &args.approle_mount,
-        agent_mounts,
-    )
-    .await
-    .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
-    let line = match outcome {
-        egress_minting::Minting::Off => return Ok(summary),
-        egress_minting::Minting::Enrolled { retired } => msg(locale, MsgId::EnrollMintingEnrolled)
-            .replace(
-                "{mount}",
-                minting.map_or("", |c| c.vault.approle_mount.as_str()),
-            )
-            .replace("{count}", &retired.to_string()),
-        egress_minting::Minting::Withdrawn { destroyed } => {
-            msg(locale, MsgId::EnrollMintingWithdrawn).replace("{count}", &destroyed.to_string())
-        }
-    };
-    Ok(format!("{line}\n{summary}"))
+/// The members this host enrolls beyond maknaed: the Egress Daemon always, a runner per audience
+/// when `launch.yaml` sets `runtime.mode: rootful`.
+fn runner_audiences(macos: bool, mode: maknae_config::RuntimeMode) -> Vec<maknae_vault::Audience> {
+    match (macos, mode) {
+        (false, maknae_config::RuntimeMode::Rootful) => vec![
+            maknae_vault::Audience::People,
+            maknae_vault::Audience::Agents,
+        ],
+        (true, _) | (false, maknae_config::RuntimeMode::Rootless) => Vec::new(),
+    }
 }
 
-/// Preflight refused a present `minting.yaml` on macOS (ADR-0038).
-#[cfg(target_os = "macos")]
-async fn place_minting(
-    _args: &EnrollArgs,
-    _locale: Locale,
-    _operator: &Operator,
-    _client: &maknae_vault::OperatorClient,
-    _minting: Option<&maknae_config::MintingConfig>,
-    _agent_mounts: &[String],
+pub(crate) fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMode, EnrollError> {
+    crate::login::runtime_mode_at(path).map_err(EnrollError::State)
+}
+
+fn check_member_mounts(
+    egress_mount: &str,
+    args: &EnrollArgs,
+    agent_mounts: &[String],
+) -> Result<(), EnrollError> {
+    egress_minting::check_mount(
+        "minting.yaml vault.approle_mount",
+        egress_mount,
+        &[
+            ("maknaed", &args.approle_mount),
+            ("the tool runner", &args.runner_approle_mount),
+        ],
+        agent_mounts,
+    )?;
+    egress_minting::check_mount(
+        "--runner-approle-mount",
+        &args.runner_approle_mount,
+        &[
+            ("maknaed", &args.approle_mount),
+            ("the Egress Daemon", egress_mount),
+        ],
+        agent_mounts,
+    )
+}
+
+fn member_plan(
+    args: &EnrollArgs,
+    macos: bool,
+) -> Result<(egress_minting::MintingYaml, Vec<maknae_vault::Audience>), EnrollError> {
+    let yaml = egress_minting::load(&egress_minting::minting_path())?;
+    #[cfg(target_os = "macos")]
+    if yaml.mints() {
+        return Err(EnrollError::MintingOnMacos);
+    }
+    let agent_mounts = agent::recorded_agent_mounts()?;
+    check_member_mounts(yaml.mount(), args, &agent_mounts)?;
+    let runners = runner_audiences(macos, read_runtime_mode(&crate::login::launch_path())?);
+    Ok((yaml, runners))
+}
+
+/// Runs once maknaed's enrollment is complete, so a failure here leaves it in place.
+#[allow(clippy::too_many_arguments)]
+async fn place_members<O: egress_minting::MintingOps>(
+    locale: Locale,
+    files: &egress_minting::MintingFiles,
+    run: &dyn agent_access::Run,
+    ops: impl Fn(egress_minting::Member) -> O,
+    yaml: &egress_minting::MintingYaml,
+    runners: &[maknae_vault::Audience],
+    runner_mount: &str,
     summary: String,
 ) -> Result<String, EnrollError> {
-    Ok(summary)
+    let done = egress_minting::enroll_all(ops, files, run, yaml, runners, runner_mount)
+        .await
+        .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
+    let lines: Vec<String> = done
+        .iter()
+        .map(|e| {
+            msg(locale, MsgId::EnrollMintingEnrolled)
+                .replace("{member}", &e.member.label())
+                .replace("{mount}", &e.mount)
+                .replace("{count}", &e.retired.to_string())
+        })
+        .collect();
+    Ok(format!("{}\n{summary}", lines.join("\n")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2994,6 +3065,7 @@ async fn finish_enrollment(
     int_ca_pem: &str,
     minted: &[(String, String)],
     bindings_owners: &crate::policy_sync::Owners,
+    egress_approle_mount: &str,
 ) -> Result<String, EnrollError> {
     // ---- Step 4: write the daemon's config artifacts -----------------------
     let (vault_addr, deployment_id) = args.host_required()?;
@@ -3016,6 +3088,7 @@ async fn finish_enrollment(
         deployment_id,
         vault_addr,
         &args.approle_mount,
+        &args.runner_approle_mount,
         &args.pki_int_mount,
         &args.userpass_mount,
         insecure_plaintext_path(args).as_deref(),
@@ -3054,9 +3127,24 @@ async fn finish_enrollment(
         etc.join("egress").join(maknae_vault::EGRESS_VAULT_CA_FILE),
         vault_ca_pem.to_vec(),
     );
+    let plane = EgressPlaneFacts {
+        trust_domain: deployment_id,
+        pki_int_mount: &args.pki_int_mount,
+        plane_key: &args.plane_key,
+        approle_mount: egress_approle_mount,
+    };
     contents.insert(
         etc.join(maknae_config::EGRESS_BOUNDS_FILE),
-        build_egress_bounds_yaml(vault_addr, &args.kv_mount, &args.user_prefix).into_bytes(),
+        build_egress_bounds_yaml(vault_addr, &plane, &args.kv_mount, &args.user_prefix)
+            .into_bytes(),
+    );
+    contents.insert(
+        etc.join("egress").join(maknae_vault::ROOT_CA_FILE),
+        root_ca_pem.as_bytes().to_vec(),
+    );
+    contents.insert(
+        etc.join("egress").join(maknae_vault::INT_CA_FILE),
+        int_ca_pem.as_bytes().to_vec(),
     );
     contents.insert(
         etc.join("tls/maknae-root-ca.crt"),
@@ -3463,21 +3551,88 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn a_minting_failure_says_maknaed_is_enrolled() {
+    fn only_a_rootful_linux_host_enrolls_the_runners() {
+        use maknae_config::RuntimeMode::{Rootful, Rootless};
+        use maknae_vault::Audience::{Agents, People};
+        assert_eq!(runner_audiences(false, Rootful), vec![People, Agents]);
+        assert!(runner_audiences(false, Rootless).is_empty());
+        assert!(runner_audiences(true, Rootful).is_empty());
+        assert!(runner_audiences(true, Rootless).is_empty());
+    }
+
+    #[test]
+    fn the_runner_mount_default_is_the_one_the_runner_reads() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: EnrollArgs,
+        }
+        let cli = Cli::parse_from([
+            "t",
+            "--vault-addr",
+            "https://v:8200",
+            "--deployment-id",
+            "d",
+            "--vault-ca",
+            "/x",
+        ]);
+        assert_eq!(cli.args.runner_approle_mount, "maknae-runner-approle");
+        assert_eq!(
+            cli.args.runner_approle_mount,
+            maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT
+        );
+    }
+
+    #[test]
+    fn the_member_mounts_must_all_differ() {
+        let args = |runner: &str| EnrollArgs {
+            runner_approle_mount: runner.to_string(),
+            ..default_args()
+        };
+        assert!(
+            check_member_mounts("maknae-egress-approle", &args("maknae-runner-approle"), &[])
+                .is_ok()
+        );
+        for (egress, runner) in [
+            ("maknae-egress-approle", "maknae-approle"),
+            ("maknae-approle", "maknae-runner-approle"),
+            ("same", "same"),
+        ] {
+            let e = check_member_mounts(egress, &args(runner), &[]).unwrap_err();
+            assert!(
+                matches!(e, EnrollError::InvalidVaultMount(_)),
+                "{egress} {runner}: {e:?}"
+            );
+        }
+        let agents = vec!["maknae-runner-approle".to_string()];
+        assert!(check_member_mounts(
+            "maknae-egress-approle",
+            &args("maknae-runner-approle"),
+            &agents
+        )
+        .is_err());
+        assert!(check_member_mounts("maknae-egress-approle", &args("auth/runner"), &[]).is_err());
+    }
+
+    #[test]
+    fn a_member_failure_says_maknaed_is_enrolled() {
         let e = EnrollError::MintingFailed(Box::new(EnrollError::State("boom".into())));
         assert_eq!(
             e.to_string(),
-            "maknaed is enrolled; enrolling the Egress Daemon for minting failed: boom"
+            "maknaed is enrolled; enrolling the Egress Daemon and the tool runners failed: boom"
         );
     }
 
     #[test]
     fn the_seal_names_are_the_names_the_shipped_units_load() {
         fn loaded(unit: &str) -> Vec<(String, String)> {
+            load(unit, "LoadCredentialEncrypted=")
+        }
+        fn load(unit: &str, key: &str) -> Vec<(String, String)> {
             unit.lines()
-                .filter_map(|l| l.trim().strip_prefix("LoadCredentialEncrypted="))
+                .filter_map(|l| l.trim().strip_prefix(key))
                 .map(|rest| {
                     let (name, path) = rest
                         .split_once(':')
@@ -3512,13 +3667,56 @@ mod tests {
         let egress = loaded(include_str!(
             "../../../../packaging/common/maknae-egress.service"
         ));
+        let path = |rows: Vec<artifact_table::Artifact>, kind| {
+            rows.into_iter()
+                .find(|a| a.content == kind)
+                .expect("the row exists")
+                .path
+                .to_string_lossy()
+                .into_owned()
+        };
         assert_eq!(
             egress,
-            vec![(
-                maknae_vault::EGRESS_SEAL_KEY_CRED_NAME.to_string(),
-                row(artifact_table::ContentKind::SealedEgressSealKey)
-            )]
+            vec![
+                (
+                    maknae_vault::EGRESS_SEAL_KEY_CRED_NAME.to_string(),
+                    row(artifact_table::ContentKind::SealedEgressSealKey)
+                ),
+                (
+                    maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
+                    path(
+                        artifact_table::minting_rows(),
+                        artifact_table::ContentKind::SealedEgressSecretId
+                    )
+                ),
+            ]
         );
+        for (audience, unit) in [
+            (
+                maknae_vault::Audience::People,
+                include_str!("../../../../packaging/launch/maknae-tool-run.service"),
+            ),
+            (
+                maknae_vault::Audience::Agents,
+                include_str!("../../../../packaging/launch/maknae-tool-run-agent.service"),
+            ),
+        ] {
+            let rows = || artifact_table::runner_rows(audience);
+            assert_eq!(
+                load(unit, "LoadCredential="),
+                vec![(
+                    maknae_vault::runner_role_id_credential(audience),
+                    path(rows(), artifact_table::ContentKind::RunnerRoleId)
+                )]
+            );
+            assert_eq!(
+                loaded(unit),
+                vec![(
+                    maknae_vault::runner_secret_id_credential(audience),
+                    path(rows(), artifact_table::ContentKind::SealedRunnerSecretId)
+                )]
+            );
+        }
     }
 
     #[test]
@@ -3973,6 +4171,7 @@ mod tests {
             vault_addr: Some("https://v.example:8200".to_string()),
             deployment_id: Some("dev-01".to_string()),
             approle_mount: maknae_vault::DEFAULT_APPROLE_MOUNT.to_string(),
+            runner_approle_mount: maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT.to_string(),
             pki_int_mount: maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string(),
             userpass_mount: "maknae-userpass".to_string(),
             kv_mount: "maknae-kv".to_string(),
@@ -4046,7 +4245,23 @@ mod tests {
 
     #[test]
     fn the_egress_bounds_enroll_writes_parse_through_the_parser_both_daemons_use() {
-        let text = build_egress_bounds_yaml("https://v.example:8200", "corp-kv", "corp/users");
+        let plane = EgressPlaneFacts {
+            trust_domain: "td-sentinel",
+            pki_int_mount: "pki-sentinel",
+            plane_key: "ml-dsa-87",
+            approle_mount: "approle-sentinel",
+        };
+        let text =
+            build_egress_bounds_yaml("https://v.example:8200", &plane, "corp-kv", "corp/users");
+        assert_eq!(
+            maknae_config::plane_from_document(&maknae_config::load_str(&text).unwrap()).unwrap(),
+            maknae_config::EgressPlane {
+                trust_domain: "td-sentinel".into(),
+                pki_int_mount: "pki-sentinel".into(),
+                plane_key: "ml-dsa-87".into(),
+                approle_mount: "approle-sentinel".into(),
+            }
+        );
         let bounds = maknae_config::bounds_from_document(&maknae_config::load_str(&text).unwrap())
             .expect("the kernel's and the Egress Daemon's parser accepts it");
         assert_eq!(
@@ -4123,6 +4338,7 @@ mod tests {
             "dev-01",
             "https://v.example:8200",
             "am",
+            "rm",
             "pm",
             "corp-userpass",
             None,
@@ -4135,11 +4351,13 @@ mod tests {
         );
         assert!(!linux.contains("transport"));
         assert!(linux.contains("plane_key: ml-dsa-87"), "{linux}");
+        assert!(linux.contains("runner_approle_path: rm"), "{linux}");
 
         let macos = build_daemon_yaml(
             "dev-01",
             "https://v.example:8200",
             "am",
+            "rm",
             "pm",
             "corp-userpass",
             None,
@@ -4167,6 +4385,7 @@ mod tests {
             "dev-01",
             "https://v.example:8200",
             "am",
+            "rm",
             "pm",
             "corp-userpass",
             None,
@@ -4253,6 +4472,7 @@ mod tests {
                 "dev-01",
                 "https://v.example:8200",
                 "am",
+                "rm",
                 "pm",
                 "corp-userpass",
                 None,
@@ -4329,6 +4549,7 @@ mod tests {
             "dev-01",
             "https://v.example:8200",
             "am",
+            "rm",
             "pm",
             "corp-userpass",
             None,
@@ -4400,6 +4621,7 @@ mod tests {
             "dev-01",
             "https://v.example:8200",
             "am",
+            "rm",
             "pm",
             "corp-userpass",
             None,
@@ -4500,7 +4722,7 @@ mod tests {
         for later in [
             "bindings_owners()",
             "check_vault_reachable(",
-            "egress_minting::load(",
+            "member_plan(args",
         ] {
             assert!(clock < body.find(later).unwrap(), "{later}");
         }
@@ -5674,5 +5896,79 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         ])
         .unwrap();
         assert_eq!(run_enroll(cli.args).await, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn the_launch_file_is_the_one_the_launcher_reads_by_its_shared_constants() {
+        let p = crate::login::launch_path();
+        assert_eq!(p.parent(), Some(Path::new(maknae_config::LAUNCH_DIR)));
+        assert_eq!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some(maknae_config::LAUNCH_FILE)
+        );
+    }
+
+    #[test]
+    fn the_runtime_mode_comes_from_the_launch_file_and_defaults_to_rootless() {
+        let rootful =
+            maknae_config::parse_launch_file("schema_version: 1\nruntime:\n  mode: rootful\n")
+                .unwrap();
+        assert_eq!(
+            crate::login::runtime_mode(Some(&rootful)),
+            maknae_config::RuntimeMode::Rootful
+        );
+        assert_eq!(
+            crate::login::runtime_mode(None),
+            maknae_config::RuntimeMode::Rootless
+        );
+    }
+
+    fn launch_file_in_private_dir(tag: &str, text: &str, mode: u32) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("maknae-launch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p = dir.join("launch.yaml");
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        (dir, p)
+    }
+
+    #[test]
+    fn a_launch_file_the_loader_refuses_is_an_error_naming_its_path() {
+        let (dir, p) = launch_file_in_private_dir("refused", "schema_version: 1\n", 0o666);
+        let e = read_runtime_mode(&p).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(&e, EnrollError::State(m) if m.contains(&*p.display().to_string())),
+            "{e:?}"
+        );
+        assert_eq!(
+            read_runtime_mode(Path::new("/nonexistent-maknae/launch.yaml")).unwrap(),
+            maknae_config::RuntimeMode::Rootless
+        );
+    }
+
+    #[test]
+    fn a_trusted_rootful_launch_file_reads_as_rootful_and_a_group_writable_one_is_refused() {
+        if nix::unistd::geteuid().as_raw() != 0 {
+            eprintln!("skipped: the loader trusts only root-owned files");
+            return;
+        }
+        let (dir, p) = launch_file_in_private_dir(
+            "rootful",
+            "schema_version: 1\nruntime:\n  mode: rootful\n",
+            0o644,
+        );
+        assert_eq!(
+            read_runtime_mode(&p).unwrap(),
+            maknae_config::RuntimeMode::Rootful
+        );
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let refused = read_runtime_mode(&p);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(refused, Err(EnrollError::State(_))), "{refused:?}");
     }
 }

@@ -32,6 +32,7 @@ pub mod identity_report;
 mod launch_for_test;
 pub mod launch_ledger;
 pub(crate) mod launch_meta;
+pub mod launch_order;
 mod listing;
 pub mod live;
 mod membership;
@@ -45,6 +46,7 @@ mod provider_choice;
 mod proxy_identity;
 mod proxy_socket;
 mod reach;
+pub mod relay;
 pub mod reload;
 mod run;
 mod sensitive_authz;
@@ -102,6 +104,8 @@ pub use egress_socket::{
     no_reach, production_reach, production_reach_with, reach_socket_wait, ReachEgress,
     ReachOutcome, SocketEgress, Unanswered,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use egress_socket::{EgressControl, EGRESS_ORDER_WITHIN};
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 pub use enrollment::{Boarding, Containing, FixedEnrollment, Unresolving};
 pub use enrollment::{EnrollmentView, Load, SnapshotEnrollment};
@@ -125,6 +129,8 @@ pub use provider_choice::{
 };
 pub use proxy_identity::{GrantOrigin, GrantStamp, MintRefusal, ProxyGrant, ProxyIdentities};
 pub use reach::{kernel_reach_permits, ForgeTraits, ReachSettings};
+#[cfg(feature = "test-support")]
+pub use run::handle_until_stopped;
 pub use run::{
     accept_loop, handle, handle_with_attempt_caps, run, AcceptAnswer, AdminOps, AgentAdmission,
     BaselineOps, BoxFuture, ConfigView, Conn, ContainAnswer, ContainRequest, ContainmentOps,

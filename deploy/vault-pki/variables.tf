@@ -179,7 +179,7 @@ variable "agent_approle_path" {
 }
 
 variable "agent_token_ttl" {
-  description = "Agent token TTL, in seconds. Default 1h."
+  description = "Agent and runner token TTL, in seconds. Default 1h."
   type        = number
   default     = 3600
 
@@ -190,7 +190,7 @@ variable "agent_token_ttl" {
 }
 
 variable "agent_token_max_ttl" {
-  description = "Hard ceiling on an agent token's life, in seconds. Never 0: an agent token is bounded, unlike maknaed's periodic token (ADR-0006 decision 9). Default 24h."
+  description = "Hard ceiling on an agent or runner token's life, in seconds. Never 0: an agent token is bounded, unlike maknaed's periodic token (ADR-0006 decision 9). Default 24h."
   type        = number
   default     = 86400
 
@@ -201,7 +201,7 @@ variable "agent_token_max_ttl" {
 }
 
 variable "github_apps" {
-  description = "GitHub Apps maknae-egress may sign with, keyed by App name. Each transit_key names a Transit key that is imported by CLI (never through Terraform: a key resource would put the private key in state). Empty disables minting: no Transit mount, egress AppRole or policy is created."
+  description = "GitHub Apps maknae-egress may sign with, keyed by App name. Each transit_key names a Transit key that is imported by CLI (never through Terraform: a key resource would put the private key in state). Empty disables minting: no Transit mount or minting policy is created; the egress AppRole and PKI role exist either way."
   type = map(object({
     transit_key = string
   }))
@@ -235,22 +235,42 @@ variable "egress_approle_path" {
   }
   validation {
     condition     = var.egress_approle_path != var.approle_path && var.egress_approle_path != var.agent_approle_path
-    error_message = "egress_approle_path must differ from approle_path and agent_approle_path: egress, maknaed and agent logins must not share a lease prefix."
+    error_message = "egress_approle_path must differ from approle_path and agent_approle_path (runner_approle_path's own check covers the runner mount): egress, maknaed and agent logins must not share a lease prefix."
+  }
+}
+
+variable "runner_approle_path" {
+  description = "AppRole auth mount for the tool runners. Must differ from approle_path (maknaed's), agent_approle_path and egress_approle_path, and equal vault.runner_approle_path in maknae.yaml."
+  type        = string
+  default     = "maknae-runner-approle"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_-]{1,64}$", var.runner_approle_path))
+    error_message = "runner_approle_path must be 1-64 bytes of [A-Za-z0-9_-], a bare mount name."
+  }
+  validation {
+    condition     = var.runner_approle_path != var.approle_path && var.runner_approle_path != var.agent_approle_path && var.runner_approle_path != var.egress_approle_path
+    error_message = "runner_approle_path must differ from approle_path, agent_approle_path and egress_approle_path: runner, maknaed, agent and egress logins must not share a lease prefix."
   }
 }
 
 variable "egress_bind_cidrs" {
-  description = "Addresses maknae-egress may log in from: binds both its SecretID and its token. Required when github_apps is non-empty."
+  description = "Addresses maknae-egress may log in from: binds both its SecretID and its token. Required and never empty: the egress login is never unbound."
   type        = list(string)
-  default     = []
 
   validation {
-    condition     = alltrue([for c in var.egress_bind_cidrs : can(cidrhost(c, 0))])
-    error_message = "Each egress_bind_cidrs entry must be a CIDR such as 10.0.0.5/32."
+    condition     = length(var.egress_bind_cidrs) > 0 && alltrue([for c in var.egress_bind_cidrs : can(cidrhost(c, 0))])
+    error_message = "egress_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
   }
+}
+
+variable "runner_bind_cidrs" {
+  description = "Addresses the tool runners may log in from: binds both their SecretIDs and their tokens. Required and never empty: a runner login is never unbound."
+  type        = list(string)
+
   validation {
-    condition     = length(var.github_apps) == 0 || length(var.egress_bind_cidrs) > 0
-    error_message = "egress_bind_cidrs must name at least one CIDR when github_apps is set: the egress login is never unbound."
+    condition     = length(var.runner_bind_cidrs) > 0 && alltrue([for c in var.runner_bind_cidrs : can(cidrhost(c, 0))])
+    error_message = "runner_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
   }
 }
 

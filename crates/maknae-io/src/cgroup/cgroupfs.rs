@@ -8,9 +8,8 @@ use nix::sys::stat::Mode as NixMode;
 use nix::unistd::UnlinkatFlags;
 
 use super::{
-    checked_name, child_relative, confirmed, join_relative, own_relative, pid_in_fdinfo, pids_in,
-    populated_in, remove_walk, signal_walk, start_in_stat, subtree_control, CgroupOps, Children,
-    Limits, Sighting, Signal, Tree,
+    checked_name, child_relative, join_relative, own_relative, pids_in, populated_in, remove_walk,
+    signal_walk, subtree_control, CgroupOps, Children, Limits, Signal, Tree,
 };
 use crate::anchor::Kind;
 
@@ -224,124 +223,6 @@ pub fn spawn_within(cmd: &mut std::process::Command, relative: &str) -> io::Resu
     Ok(())
 }
 
-/// A connection's peer process, held by a pidfd so a read of `/proc/<pid>/cgroup` is known
-/// to be its own.
-#[derive(Debug)]
-pub struct PeerProcess {
-    pidfd: OwnedFd,
-    held: Held,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Held {
-    /// `SO_PEERPIDFD`: the kernel's reference to the process that connected.
-    Peer,
-    /// `pidfd_open` on `SO_PEERCRED`'s pid, for a kernel without `SO_PEERPIDFD`.
-    ByPid(Sighting),
-}
-
-impl PeerProcess {
-    /// Holds the peer of `socket`. Without `SO_PEERPIDFD` it is held by pid only when
-    /// `by_pid` allows it, and refused otherwise; `by_pid` is asked only then.
-    pub fn of<Fd: AsFd>(
-        socket: &Fd,
-        by_pid: impl FnOnce() -> io::Result<bool>,
-    ) -> io::Result<Self> {
-        match nix::sys::socket::getsockopt(socket, nix::sys::socket::sockopt::PeerPidfd) {
-            Ok(pidfd) => Ok(Self {
-                pidfd,
-                held: Held::Peer,
-            }),
-            Err(nix::errno::Errno::ENOPROTOOPT) => match by_pid() {
-                Ok(true) => {
-                    let pid = crate::peercred::capture(socket)?
-                        .pid
-                        .ok_or_else(|| io::Error::other("the peer has no pid"))?;
-                    Self::by_pid(pid)
-                }
-                Ok(false) => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "this kernel has no SO_PEERPIDFD, and without it the peer is held only while SELinux is enforcing",
-                )),
-                Err(e) => Err(io::Error::other(format!(
-                    "this kernel has no SO_PEERPIDFD, and whether SELinux is enforcing cannot be read: {e}"
-                ))),
-            },
-            Err(e) => Err(errno(e)),
-        }
-    }
-
-    fn by_pid(pid: u32) -> io::Result<Self> {
-        let pidfd = pidfd_open(pid)?;
-        let start = Some(start_time(pid)?);
-        Ok(Self {
-            pidfd,
-            held: Held::ByPid(Sighting { pid, start }),
-        })
-    }
-
-    /// The unified cgroup `/proc/<pid>/cgroup` names for the held peer of `socket`.
-    pub fn cgroup<Fd: AsFd>(&self, socket: &Fd) -> io::Result<String> {
-        let before = match self.held {
-            Held::Peer => self.sighting(socket)?,
-            Held::ByPid(pinned) => pinned,
-        };
-        let text = cgroup_file(&format!("/proc/{}/cgroup", before.pid))?;
-        let relative = own_relative(&text)?.to_owned();
-        let alive = self.alive()?;
-        confirmed(before, relative, alive, self.sighting(socket)?)
-    }
-
-    fn sighting<Fd: AsFd>(&self, socket: &Fd) -> io::Result<Sighting> {
-        match self.held {
-            Held::Peer => Ok(Sighting {
-                pid: pidfd_pid(&self.pidfd)?,
-                start: None,
-            }),
-            Held::ByPid(_) => {
-                let pid = crate::peercred::capture(socket)?
-                    .pid
-                    .ok_or_else(|| io::Error::other("the peer has no pid"))?;
-                Ok(Sighting {
-                    pid,
-                    start: Some(start_time(pid)?),
-                })
-            }
-        }
-    }
-
-    fn alive(&self) -> io::Result<bool> {
-        let mut fds = [nix::poll::PollFd::new(
-            self.pidfd.as_fd(),
-            nix::poll::PollFlags::POLLIN,
-        )];
-        Ok(nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO).map_err(errno)? == 0)
-    }
-}
-
-fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
-    let raw = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a pid"))?;
-    Ok(rustix::process::pidfd_open(
-        raw,
-        rustix::process::PidfdFlags::empty(),
-    )?)
-}
-
-/// The pid a pidfd names in this pid namespace, from `/proc/self/fdinfo/<fd>`.
-fn pidfd_pid(pidfd: &OwnedFd) -> io::Result<u32> {
-    use std::os::fd::AsRawFd;
-    let text = cgroup_file(&format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
-    pid_in_fdinfo(&text)
-}
-
-fn start_time(pid: u32) -> io::Result<u64> {
-    let text = cgroup_file(&format!("/proc/{pid}/stat"))?;
-    start_in_stat(&text)
-}
-
 impl Cgroupfs {
     pub fn own() -> io::Result<Self> {
         let text = own_cgroup()?;
@@ -520,84 +401,6 @@ mod tests {
             "a host without swap accounting refuses the bound"
         );
         assert_eq!(read("cpu.max"), "max");
-    }
-
-    #[test]
-    fn a_connected_peer_is_held_and_reads_its_own_cgroup() {
-        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let own = own_relative(&own_cgroup().unwrap()).unwrap().to_owned();
-        let peerpidfd = nix::sys::socket::getsockopt(&a, nix::sys::socket::sockopt::PeerPidfd);
-        match peerpidfd {
-            Ok(_) => {
-                for by_pid in [false, true] {
-                    let held = PeerProcess::of(&a, || Ok(by_pid)).unwrap();
-                    assert_eq!(held.held, Held::Peer);
-                    assert_eq!(held.cgroup(&a).unwrap(), own);
-                }
-                let unasked = PeerProcess::of(&a, || panic!("by_pid was asked")).unwrap();
-                assert_eq!(unasked.held, Held::Peer);
-            }
-            Err(nix::errno::Errno::ENOPROTOOPT) => {
-                let refused = PeerProcess::of(&a, || Ok(false)).unwrap_err();
-                assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
-                assert!(
-                    refused.to_string().contains("SELinux is enforcing"),
-                    "{refused}"
-                );
-                let unread = PeerProcess::of(&a, || Err(io::Error::other("sentinel-845-enforce")));
-                assert!(unread
-                    .unwrap_err()
-                    .to_string()
-                    .contains("sentinel-845-enforce"));
-                let held = PeerProcess::of(&a, || Ok(true)).unwrap();
-                assert!(matches!(held.held, Held::ByPid(s) if s.pid == std::process::id()));
-                assert_eq!(held.cgroup(&a).unwrap(), own);
-            }
-            Err(e) => panic!("SO_PEERPIDFD: {e}"),
-        }
-    }
-
-    #[test]
-    fn a_held_process_that_exits_reads_no_cgroup() {
-        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let held = PeerProcess {
-            pidfd: pidfd_open(child.id()).unwrap(),
-            held: Held::Peer,
-        };
-        assert_eq!(pidfd_pid(&held.pidfd).unwrap(), child.id());
-        assert_eq!(
-            held.cgroup(&a).unwrap(),
-            own_relative(&own_cgroup().unwrap()).unwrap()
-        );
-        child.kill().unwrap();
-        let stat = format!("/proc/{}/stat", child.id());
-        let until = Instant::now() + Duration::from_secs(10);
-        while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
-            assert!(Instant::now() < until, "the child never exited");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(
-            held.cgroup(&a).unwrap_err().to_string(),
-            "the process exited while its cgroup was read"
-        );
-        child.wait().unwrap();
-        assert!(pidfd_pid(&held.pidfd).is_err());
-        assert!(held.cgroup(&a).is_err());
-        assert_eq!(
-            pidfd_open(0).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert!(pidfd_open(u32::MAX).is_err());
-    }
-
-    #[test]
-    fn a_live_start_time_is_read_from_its_stat_line() {
-        let own = start_time(std::process::id()).unwrap();
-        assert_eq!(start_time(std::process::id()).unwrap(), own);
     }
 
     #[test]

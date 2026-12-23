@@ -312,6 +312,7 @@ pub(crate) async fn run<S, E, P>(
                     control: 0,
                     attempt: caps.request,
                     prompt: 0,
+                    launch_input: 0,
                 },
             ),
         )

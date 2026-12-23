@@ -207,6 +207,8 @@ pub struct SessionRecord {
     pub(crate) ending: OnceLock<Ending>,
     /// The `task_id` and `tasker` of the task the session's request cited, once resolved.
     pub(crate) task: OnceLock<(String, String)>,
+    /// The peer's SELinux context, read from its socket at accept.
+    pub context: Option<String>,
 }
 
 impl SessionRecord {
@@ -305,7 +307,14 @@ impl SessionRecord {
             platform: Platform::of_build(),
             ending: OnceLock::new(),
             task: OnceLock::new(),
+            context: None,
         }
+    }
+
+    #[cfg(any(test, feature = "hermetic-test-seam"))]
+    pub fn with_context(mut self, context: &str) -> Self {
+        self.context = Some(context.to_owned());
+        self
     }
 
     #[cfg(any(test, feature = "hermetic-test-seam"))]

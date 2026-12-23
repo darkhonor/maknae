@@ -8,7 +8,7 @@ use maknae_graph::graph::Graph;
 use maknae_io::credential::{DeliveredCredential, LaunchCredentials};
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes, SecretError};
 use maknae_proto::launch as key;
-use maknae_proto::{InvocationId, ProxyIdentityHex, TaskId, WireAttr, WireObligation};
+use maknae_proto::{InvocationId, ProxyIdentityHex, WireAttr, WireObligation};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -37,7 +37,6 @@ impl Launcher for NoHelper {
     ) -> Result<Launched, LaunchError> {
         Err(LaunchError::NoHelper)
     }
-    async fn stop_task(&mut self, _: TaskId) {}
     async fn stop_all(&mut self) {}
 }
 
@@ -150,7 +149,7 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
 }
 
 /// The exit and what the model reads of the output: released only when nothing is withheld.
-fn shaped(
+pub(crate) fn shaped(
     invocation: InvocationId,
     code: i32,
     output: ToolOutput,
@@ -231,10 +230,8 @@ async fn own_credentials<O: OwnCredentials>(
             "maknae: image credential {class} has no value to deliver"
         ));
     }
-    let mut credentials = LaunchCredentials::new(id.0);
-    let unplaceable = |why: &str| format!("maknae: the permitted launch's credential {why}");
     match signed.params.get(key::CREDENTIAL_SOURCE) {
-        None => return Ok(credentials),
+        None => return Ok(LaunchCredentials::new(id.0)),
         Some(WireAttr::Str(source)) if source == key::OWN_FORGE => {}
         Some(_) => return Err(unplaceable("source is not one this front end places")),
     }
@@ -245,6 +242,21 @@ async fn own_credentials<O: OwnCredentials>(
         Some(WireAttr::Set(delivery)) if !delivery.is_empty() => delivery,
         _ => return Err(unplaceable("names no delivery")),
     };
+    place_own_forge(own, server, delivery, id).await
+}
+
+fn unplaceable(why: &str) -> String {
+    format!("maknae: the permitted launch's credential {why}")
+}
+
+/// The front end's own token for `server`, placed in each slot `delivery` names.
+pub(crate) async fn place_own_forge<O: OwnCredentials>(
+    own: &mut O,
+    server: &str,
+    delivery: &[String],
+    id: InvocationId,
+) -> Result<LaunchCredentials, String> {
+    let mut credentials = LaunchCredentials::new(id.0);
     let mut slots = Vec::with_capacity(delivery.len());
     for d in delivery {
         let slot = delivery_slot(d)
@@ -333,7 +345,6 @@ mod tests {
             )
             .await;
         assert_eq!(got.unwrap_err(), LaunchError::NoHelper);
-        helper.stop_task(TaskId([1; 16])).await;
         helper.stop_all().await;
     }
 
@@ -437,7 +448,6 @@ mod tests {
             }
             Ok(Launched::new(id, rx))
         }
-        async fn stop_task(&mut self, _: TaskId) {}
         async fn stop_all(&mut self) {
             self.stop_alls += 1;
         }

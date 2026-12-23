@@ -170,15 +170,15 @@
   <text x="42" y="545" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#B0602A">BUILT</text>
   <text x="92" y="545" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#582F14">#848, #831 — channel action, not one of the 68; its class, launch, is ungrantable</text>
   <text x="48" y="564" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#582F14">launch.report</text>
-  <text x="48" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
-  <text x="96" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">agents&#x27; socket: without SELinux, maknae-agentd is admitted as its helper (#861 on Debian)</text>
+  <text x="48" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">#874</text>
+  <text x="96" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">a person&#x27;s rootless helper only; a launch the kernel orders reports on its order</text>
   <text x="48" y="603" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
   <text x="96" y="603" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">report text (Podman&#x27;s stderr, the confine refusal) comes from untrusted sources</text>
   <text x="48" y="618" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
   <text x="96" y="618" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">a report that matches no launch is recorded, not refused</text>
   <text x="48" y="633" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
   <text x="96" y="633" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">hardening only: no process the model drives can write the confine status file</text>
-  <text x="42" y="667" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#B0602A">component.sock and the agent component.sock; decided on the launch&#x27;s own subject, stamp, lane and tool.invoke grant</text>
+  <text x="42" y="667" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#B0602A">component.sock (people); decided on the launch&#x27;s own subject, stamp, lane and tool.invoke grant</text>
   </g>
   <text x="30" y="708" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 1 — Ready now</text>
   <text x="30" y="723" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">12 issues, 28 terms; no open blocker in this map</text>

@@ -1,7 +1,7 @@
 //! The runner's start (#845): the host checks the rootful helper does not run, the sweep of what
 //! a previous run left, and the per-uid pieces each launch's rootful Podman target is built from.
-use crate::admit::{Bounded, Bounds, Gates, Host};
-use crate::serve::{peer_label, peer_process, peer_uid, Caller, Runner, Targets};
+use crate::admit::{Bounded, Gates, Host};
+use crate::order::{Caller, Ordered, Targets};
 use crate::trust::HostTrust;
 use crate::Audience;
 use maknae_config::LaunchFile;
@@ -20,6 +20,7 @@ use maknae_launch::podman::runtime::{self, RuntimeRefusal};
 use maknae_launch::podman::seam::{Exec, ExecChild, ExecSpec};
 use maknae_launch::podman::target::{drained, rm_retried, Podman, PodmanHost, Site};
 use maknae_launch::relay::{LISTEN_STDIN, SUBCOMMAND, UPSTREAM};
+use maknae_launch_gate::exit::End;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
@@ -118,25 +119,6 @@ impl Relays for SetprivRelays {
             listener,
             into,
         )
-    }
-}
-
-/// Without `SO_PEERPIDFD` a peer is held by pid only while SELinux enforces its socket rules,
-/// read for each connection, since `setenforce` changes it at run time.
-pub fn by_pid(enforce: &Path) -> io::Result<bool> {
-    if !maknae_io::presence(enforce)? {
-        return Ok(false);
-    }
-    let shown =
-        maknae_io::read_kernel_attribute(enforce, maknae_io::TargetRequired::OS_DAC_REGULAR, 16)
-            .map_err(|e| io::Error::other(format!("{} cannot be read: {e}", enforce.display())))?;
-    match shown.trim_ascii_end() {
-        b"1" => Ok(true),
-        b"0" => Ok(false),
-        _ => Err(io::Error::other(format!(
-            "{} is neither 0 nor 1",
-            enforce.display()
-        ))),
     }
 }
 
@@ -608,18 +590,20 @@ pub fn rootful_only(site: &LaunchFile, file: &Path) -> Result<(), String> {
     }
 }
 
-/// Reads what the runner trusts, checks the host and serves its socket until it fails.
-pub fn main(
-    args: impl IntoIterator<Item = String>,
-    etc: &Path,
-) -> Result<std::convert::Infallible, String> {
+/// Reads what the runner trusts, checks the host and serves its sockets until one fails or a
+/// signal stops it.
+pub fn main(args: impl IntoIterator<Item = String>, etc: &Path) -> Result<(), End> {
     let audience = crate::parse_args(args)?;
-    let trust = crate::trust::host_trust(etc)?;
-    start(audience, trust)
+    let (trust, document) = crate::trust::host_config(etc)?;
+    start(audience, trust, document)
 }
 
-/// Runs the runner for `audience` until its socket fails.
-pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infallible, String> {
+/// Runs the runner for `audience` until one of its sockets fails or a signal stops it.
+pub fn start(
+    audience: Audience,
+    trust: HostTrust,
+    document: maknae_config::Document,
+) -> Result<(), End> {
     use maknae_launch::podman::exec::{HostExec, HostProc};
     use maknae_launch::podman::render::CONFINE_BINARY;
     use maknae_launch::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
@@ -628,7 +612,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
     maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     if maknae_io::effective_uid() != 0 {
-        return Err(RuntimeRefusal::RunnerNotRoot.to_string());
+        return Err(RuntimeRefusal::RunnerNotRoot.to_string().into());
     }
     let site_file = Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE);
     let site = maknae_config::load_launch_file_if_present(&site_file).map_err(|e| e.to_string())?;
@@ -686,18 +670,20 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
         confine: CONFINE_BINARY.into(),
         landlock_abi: maknae_io::landlock_abi,
     };
-    let runner = Arc::new(Runner {
+    let gates = Arc::new(Gates::new(
+        &audience.state_root(),
+        bundle,
+        &trust.trust_domain,
+        boot::system_clock(),
+    ));
+    let say: maknae_launch_gate::ordered::Say =
+        Arc::new(|line: &str| eprintln!("maknae-tool-run: {line}"));
+    let ordered = Ordered {
         audience,
         identity: Bounded::new(Arc::new(Host {
             etc: trust.ca_dir.clone(),
         })),
-        bounds: Bounds::default(),
-        gates: Gates::new(
-            &audience.state_root(),
-            bundle,
-            &trust.trust_domain,
-            boot::system_clock(),
-        ),
+        gates: Arc::clone(&gates),
         targets: targets(
             host,
             trees,
@@ -706,38 +692,37 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
             Arc::default(),
             profile,
         ),
-        peer: peer_uid(),
-        process: peer_process(|| by_pid(Path::new(maknae_io::SELINUX_ENFORCE))),
-        label: peer_label(selinux, audience),
-        locks: Arc::new(maknae_io::RamLocks::process().clone()),
-        receive: maknae_io::credential::LaunchCredentials::receive,
-        say: Arc::new(|line: &str| eprintln!("{line}")),
-        reporter: Some({
-            let _entered = runtime.enter();
-            Arc::new(maknae_launch_gate::report::Reporter::connect(
-                audience.component_socket().into(),
-                Arc::new(|line: &str| eprintln!("maknae-tool-run: {line}")),
-            ))
-        }),
-        pre_read: crate::serve::PRE_READ_WITHIN,
-    });
-    let listener = listenfd::ListenFd::from_env()
-        .take_unix_listener(0)
-        .map_err(|e| format!("the socket systemd passes cannot be taken: {e}"))?
-        .ok_or_else(|| {
-            format!(
-                "no socket was passed; start {} through its .socket unit",
-                audience.socket()
-            )
-        })?;
-    let served = runtime.block_on(async move {
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
-        maknae_launch::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
-            .map_err(|e| format!("systemd cannot be told the runner is ready: {e}"))?;
-        Ok::<_, String>(crate::serve::serve(listener, runner).await)
-    })?;
-    Err(served.to_string())
+        label: crate::order::label(selinux, audience),
+        say: Arc::clone(&say),
+    };
+    let held = held_store(&audience.state_root(), &say)?;
+    let member = maknae_launch::ordered::Member {
+        orders: Arc::new(ordered),
+        held,
+        say,
+        ca_dir: &trust.ca_dir,
+        trust_domain: &trust.trust_domain,
+        tick: Arc::new(move || gates.tick()),
+    };
+    let client = || {
+        maknae_vault::PlaneClient::for_member(
+            &document,
+            &trust.ca_dir,
+            maknae_vault::Member::Runner(audience.member()),
+        )
+        .map_err(|e| e.to_string())
+    };
+    maknae_launch::ordered::serve_from_systemd(&runtime, member, client)
+}
+
+/// The held-output store under the audience's state root, private to the runner.
+pub fn held_store(
+    state_root: &Path,
+    say: &maknae_launch_gate::ordered::Say,
+) -> Result<Arc<maknae_launch_gate::held::HeldStore>, String> {
+    let root = maknae_io::open_anchor(state_root, root_owned(), StrategyPref::Auto)
+        .map_err(|e| format!("{} cannot be used: {e}", state_root.display()))?;
+    maknae_launch::ordered::held_store(&root, state_root, say)
 }
 
 #[cfg(test)]
@@ -749,6 +734,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const ANN: u32 = 4_100_000_101;
+    const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":false,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json","selinuxEnabled":true,"apparmorEnabled":false},"idMappings":{}}}"#;
     const UNIT: &str = "system.slice/maknae-tool-run.service";
     const INV: &str = "0a1b2c3d";
 
@@ -878,7 +864,7 @@ mod tests {
             Ok(SocketLabel::Unlabeled)
         );
         let own = at.join("current");
-        std::fs::write(&own, b"system_u:system_r:maknae_tool_run_t:s0\0").unwrap();
+        std::fs::write(&own, b"system_u:system_r:maknae_tool_run_agents_t:s0\0").unwrap();
         assert_eq!(
             socket_label(true, &own),
             Ok(SocketLabel::Context(
@@ -898,18 +884,23 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_is_held_by_pid_only_while_selinux_enforces() {
+    fn the_held_store_is_private_beneath_the_audience_state_root() {
         let (_t, at) = base();
-        let enforce = at.join("enforce");
-        assert!(!by_pid(&enforce).unwrap(), "no SELinux");
-        for (shown, want) in [("1", true), ("1\n", true), ("0", false), ("0\n", false)] {
-            std::fs::write(&enforce, shown).unwrap();
-            assert_eq!(by_pid(&enforce).unwrap(), want, "{shown:?}");
-        }
-        for garbage in ["", "2", "enforcing"] {
-            std::fs::write(&enforce, garbage).unwrap();
-            assert!(by_pid(&enforce).is_err(), "{garbage:?}");
-        }
+        let state = at.join("state");
+        dir(&state, 0o755);
+        let said: maknae_launch_gate::ordered::Say = Arc::new(|_: &str| {});
+        held_store(&state, &said).unwrap();
+        let mode = std::fs::metadata(state.join(maknae_launch::ordered::HELD_DIR))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(
+            held_store(&state, &said).is_ok(),
+            "an existing store reopens"
+        );
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(held_store(&state, &said).is_err());
     }
 
     #[test]
@@ -1062,7 +1053,7 @@ mod tests {
             ) {
                 (Program::Cosign, _, _) => out(br#"{"gitVersion":"v3.1.6"}"#),
                 (_, true, _) => out(br#"{"Client":{"Version":"5.8.2"}}"#),
-                (_, _, true) => out(br#"{"host":{"cgroupVersion":"v2","security":{"rootless":false},"idMappings":{}}}"#),
+                (_, _, true) => out(INFO),
                 _ => out(b""),
             }
         })
@@ -1587,6 +1578,46 @@ mod tests {
         );
         refused(&s);
 
+        for (security, refusal) in [
+            (
+                r#""seccompEnabled":true,"seccompProfilePath":"unconfined","selinuxEnabled":true"#,
+                RuntimeRefusal::Unconfined,
+            ),
+            (
+                r#""seccompEnabled":false,"apparmorEnabled":true"#,
+                RuntimeRefusal::Unconfined,
+            ),
+            (
+                r#""seccompEnabled":true,"selinuxEnabled":false,"apparmorEnabled":false"#,
+                RuntimeRefusal::NoMac,
+            ),
+        ] {
+            let mut s = starting();
+            let info = format!(
+                r#"{{"host":{{"cgroupVersion":"v2","security":{{"rootless":false,{security}}}}}}}"#
+            );
+            s.exec = RecordingExec::new(move |spec| {
+                let body: Vec<u8> = if spec.args.iter().any(|a| a == "info") {
+                    info.clone().into_bytes()
+                } else if spec.program == Program::Cosign {
+                    br#"{"gitVersion":"v3.1.6"}"#.to_vec()
+                } else {
+                    br#"{"Client":{"Version":"5.8.2"}}"#.to_vec()
+                };
+                Ok(ExecOutput {
+                    code: Some(0),
+                    stdout: body,
+                    stderr: Vec::new(),
+                })
+            });
+            assert_eq!(
+                s.prepare().await.err(),
+                Some(refusal.to_string()),
+                "{security}"
+            );
+            refused(&s);
+        }
+
         let mut s = starting();
         s.exec = RecordingExec::new(|spec| {
             let body: &[u8] = if spec.args.iter().any(|a| a == "info") {
@@ -1760,9 +1791,13 @@ mod tests {
     #[test]
     fn start_refuses_bad_arguments_and_an_untrusted_configuration() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let Err(usage) = main(args(&["--audience"]), dir.path());
+        let usage = main(args(&["--audience"]), dir.path())
+            .unwrap_err()
+            .to_string();
         assert!(usage.starts_with("usage:"), "{usage}");
-        let Err(untrusted) = main(args(&["--audience", "agents"]), dir.path());
+        let untrusted = main(args(&["--audience", "agents"]), dir.path())
+            .unwrap_err()
+            .to_string();
         assert!(
             untrusted.contains("the host configuration in"),
             "{untrusted}"
@@ -1783,8 +1818,13 @@ mod tests {
             ca_dir: "/nonexistent-845".into(),
         };
         assert_eq!(
-            start(Audience::People, trust).err(),
-            Some(RuntimeRefusal::RunnerNotRoot.to_string())
+            start(
+                Audience::People,
+                trust,
+                maknae_config::Document::from_sections_for_test(Vec::new())
+            )
+            .err(),
+            Some(End::Refused(RuntimeRefusal::RunnerNotRoot.to_string()))
         );
     }
 }

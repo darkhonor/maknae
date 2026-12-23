@@ -4,12 +4,10 @@ use maknae_agent::budget::ContextBudget;
 use maknae_agent::drive::{Budget, LoopEvent};
 use maknae_agent::task_driver::{self, DriverConfig, DriverEvent};
 use maknae_config::{AgentClientConfig, AgentId, TransportConfig};
-use maknae_crypto::plane_key::PlaneKey;
 use maknae_loop::agent::{AgentPlane, PersonaFiles, TaskTrust};
 use maknae_loop::control::ControlLink;
 use maknae_loop::keys::AgentKeys;
 use maknae_loop::plane::{ControlDial, LoopPlane, PlaneDial};
-use maknae_loop::reconnect::{agent_helper_socket, NoStart, ReconnectingLauncher};
 use maknae_vault::{AgentLogin, ControlTrust, PlaneClient, TrustBundle, VaultError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -20,25 +18,10 @@ use tokio::sync::watch;
 pub const MAX_STEPS: u32 = 8;
 pub const MAX_TOOL_CALLS_PER_STEP: u32 = 4;
 
-pub type Plane = AgentPlane<AgentKeys, PersonaFiles, PlaneDial, ReconnectingLauncher<NoStart>>;
+pub type Plane = AgentPlane<AgentKeys, PersonaFiles, PlaneDial>;
 
 pub fn login(config_dir: &Path, cfg: &AgentClientConfig) -> Result<AgentLogin, String> {
-    let plane_key = PlaneKey::parse(&cfg.plane_key).ok_or_else(|| {
-        format!(
-            "agent.yaml: vault.plane_key {:?} is not a plane key algorithm",
-            cfg.plane_key
-        )
-    })?;
-    Ok(AgentLogin {
-        config_dir: config_dir.to_path_buf(),
-        addr: cfg.vault_addr.clone(),
-        trust_domain: cfg.trust_domain.clone(),
-        pki_int_mount: cfg.pki_int_mount.clone(),
-        plane_key,
-        approle_mount: cfg.approle_mount.clone(),
-        role_id: cfg.role_id.clone(),
-        agent: cfg.agent.clone(),
-    })
+    AgentLogin::from_client(config_dir, cfg)
 }
 
 pub fn persona_mode(mode: maknae_config::PersonaMode) -> task_driver::PersonaMode {
@@ -160,9 +143,8 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
             eprintln!("maknae-agentd: {line}");
         }
     });
-    let launcher = ReconnectingLauncher::unconnected(agent_helper_socket(a.owner), NoStart);
     Ok(Connected {
-        plane: AgentPlane::new(plane, trust, personas, note).with_launcher(launcher),
+        plane: AgentPlane::new(plane, trust, personas, note),
         control,
     })
 }
@@ -281,7 +263,7 @@ where
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(format!("revoking the plane login failed: {e}")),
             Err(_elapsed) => Err(format!(
-                "revoking the plane login did not finish within {}s; the token lives to its TTL",
+                "revoking the plane login did not finish within {}s; the token may stay valid until its TTL",
                 maknae_vault::PLANE_SHUTDOWN_BOUND.as_secs()
             )),
         };
@@ -303,6 +285,7 @@ pub fn agent_id(args: &[String]) -> Result<AgentId, String> {
 mod tests {
     use super::*;
     use maknae_agent::task_driver::{Ending, VerifyClass};
+    use maknae_crypto::plane_key::PlaneKey;
     use maknae_proto::TaskId;
 
     fn cfg() -> AgentClientConfig {
@@ -524,7 +507,7 @@ mod tests {
         let ran = run_minted(Arc::clone(&login), async { Ok(()) }).await;
         let err = ran.unwrap_err();
         assert!(err.contains("did not finish"), "{err}");
-        assert!(err.contains("lives to its TTL"), "{err}");
+        assert!(err.contains("may stay valid until its TTL"), "{err}");
         assert_eq!(start.elapsed(), maknae_vault::PLANE_SHUTDOWN_BOUND);
         assert_eq!(
             login.revoked_with_supervisor_running.lock().unwrap().len(),

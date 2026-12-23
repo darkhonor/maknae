@@ -2108,7 +2108,6 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
         euid: maknae_io::effective_uid(),
         user_namespaces: Path::new(maknae_launch::podman::runtime::USER_NAMESPACES),
-        runner_socket: maknae_launch::boot::runner_socket(false),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -2233,7 +2232,6 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
         euid: maknae_io::effective_uid(),
         user_namespaces: Path::new(maknae_launch::podman::runtime::USER_NAMESPACES),
-        runner_socket: maknae_launch::boot::runner_socket(false),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");

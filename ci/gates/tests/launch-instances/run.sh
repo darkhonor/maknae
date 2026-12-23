@@ -316,9 +316,9 @@ deb_cases() { # $1=label $2=prerm $3=postinst $4=postrm
   rm -rf -- "${root:?}"
 }
 
-sockets='enable --now maknae-tool-run.socket maknae-tool-run-agent.socket'
+sockets='enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket'
 runners='try-restart maknae-tool-run.service maknae-tool-run-agent.service'
-unrun='disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service'
+unrun='disable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket maknae-tool-run.service maknae-tool-run-agent.service'
 # $1=label $2=erase-time script $3=its erase argument $4=install-time script $5=its first-install
 # argument $6=its upgrade argument $7=upgrade-time script $8..=its upgrade arguments
 runner() {

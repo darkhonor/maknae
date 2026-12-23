@@ -6,9 +6,7 @@ mod linux {
     use maknae_launch::serve::{peer_uid, serve_for_test, ServeError, Switches};
     use maknae_launch::target::{ScriptedTarget, Target};
     use maknae_launch_gate::suite::{rig, task, Behaviour, Harness, Rig, WAIT};
-    use maknae_launch_gate::{
-        invocation_of, Gate, GateError, LaunchExit, LaunchInputs, Launcher, StopRequest,
-    };
+    use maknae_launch_gate::{invocation_of, Gate, GateError, LaunchExit, LaunchInputs, Launcher};
     use maknae_loop::helper::HelperLauncher;
     use maknae_proto::InvocationId;
     use std::os::unix::fs::PermissionsExt;
@@ -52,7 +50,10 @@ mod linux {
                     trust_domain: r.trust_domain().into(),
                     uid: r.euid(),
                     is_agent: true,
-                    agents: Ok(r.agents()),
+                    agents: Ok(std::collections::BTreeMap::from([(
+                        maknae_config::AgentId::parse("hobi").unwrap(),
+                        r.euid(),
+                    )])),
                     clock: r.clock(),
                 },
             )
@@ -157,7 +158,7 @@ mod linux {
         assert_eq!(h.scripted.starts(), 0);
         assert!(seen.running.is_empty(), "{:?}", seen.running);
         assert!(seen.refusals.is_empty(), "{:?}", seen.refusals);
-        assert_eq!(seen.stop_requests, [StopRequest::All]);
+        assert_eq!(seen.stop_calls, 1);
     }
 
     macro_rules! cases {
@@ -188,29 +189,11 @@ mod linux {
         a_corrupt_seen_file_refuses_every_launch,
         a_seen_file_removed_after_start_refuses_every_launch,
         a_launch_running_at_its_deadline_is_stopped_with_no_stop_from_the_launcher,
-        stop_task_stops_only_that_tasks_work,
-        a_stopped_task_launches_again_only_on_obligations_issued_after_the_stop,
-        an_obligation_issued_exactly_at_the_stop_is_refused,
-        a_restarted_helper_still_refuses_a_pre_stop_obligation,
-        a_restarted_helper_still_holds_an_unreleased_scope_stop,
-        stop_records_are_pruned_after_the_longest_span,
-        a_held_stop_is_never_pruned,
-        a_scope_stopped_again_after_its_release_is_held_again,
-        a_corrupt_stop_record_file_refuses_every_launch,
-        a_stop_record_file_removed_after_start_refuses_every_launch,
         an_obligation_with_no_issued_time_or_over_the_span_is_refused,
         stop_all_stops_everything_this_launcher_started_and_nothing_else,
         a_stop_between_write_and_register_still_stops_the_launch,
-        a_task_stop_after_the_launch_future_is_dropped_still_cuts_it,
         a_launcher_dropped_while_a_launch_is_in_flight_cuts_it,
         dropping_the_launcher_stops_what_it_started,
-        a_helper_stop_order_stops_by_scope,
-        an_agent_stop_in_flight_cuts_the_launch,
-        a_user_stop_in_flight_cuts_the_launch,
-        a_site_stop_in_flight_cuts_the_launch,
-        a_scope_stop_holds_until_its_release,
-        a_release_lifts_only_its_own_scope,
-        a_release_of_a_scope_not_stopped_is_recorded_and_changes_nothing,
         mismatched_inputs_are_refused,
         files_are_matched_by_their_signed_path_not_their_order,
         a_full_frame_reaches_the_helper,

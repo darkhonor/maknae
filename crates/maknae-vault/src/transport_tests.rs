@@ -1098,6 +1098,236 @@ async fn neither_control_side_resumes_a_session() {
     );
 }
 
+fn runner_client(p: &ControlPki) -> Arc<maknae_crypto::rustls::ClientConfig> {
+    let (chain, key) = ml(&p.int, "spiffe://d/plane/kernel");
+    crate::tls::control_client_config_with(
+        &p.trust,
+        SanRule::for_plane(Plane::Runner(crate::Audience::People), "d"),
+        chain,
+        PrivateKeyDer::Pkcs8(key.into()),
+    )
+    .unwrap()
+}
+
+fn member_identity(p: &ControlPki) -> Arc<crate::ServerIdentity> {
+    let (chain, key) = ml(&p.int, "spiffe://d/plane/runner/people");
+    crate::ServerIdentity::over_resolver_for_test(resolver_for(chain, key))
+}
+
+fn datagram_socket(dir: &tempfile::TempDir) -> std::os::fd::OwnedFd {
+    use nix::sys::socket::{bind, socket, AddressFamily, SockFlag, SockType, UnixAddr};
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Datagram,
+        SockFlag::empty(),
+        None,
+    )
+    .unwrap();
+    bind(
+        std::os::fd::AsRawFd::as_raw_fd(&fd),
+        &UnixAddr::new(&dir.path().join("dgram.sock")).unwrap(),
+    )
+    .unwrap();
+    fd
+}
+
+fn socket_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
+#[tokio::test]
+async fn an_inherited_control_listener_completes_a_cnsa2_handshake() {
+    let p = control_pki();
+    let dir = socket_dir();
+    let path = dir.path().join("order.sock");
+    let fd = std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let listener = crate::PlaneListener::control_from_inherited(
+        fd,
+        member_identity(&p),
+        Arc::clone(&p.trust),
+        SanRule::for_plane(Plane::Kernel, "d"),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (raw, creds) = listener.accept_raw().await.unwrap();
+        let stream = listener
+            .finish_handshake(raw, creds, std::time::Duration::from_secs(10))
+            .await
+            .map_err(|r| r.reason)
+            .unwrap();
+        (listener, stream)
+    });
+    let sock = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let tls = crate::stream::connect_tls(runner_client(&p), sock)
+        .await
+        .unwrap();
+    let (listener, stream) = server.await.unwrap();
+    assert_eq!(
+        stream.peer(),
+        &ChannelPeer::Certified("spiffe://d/plane/kernel".to_string())
+    );
+    assert_eq!(crate::Role::of(stream.peer()), Some(crate::Role::Kernel));
+    assert_eq!(stream.peer_creds().uid, nix::unistd::getuid().as_raw());
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        maknae_crypto::rustls::NamedGroup::MLKEM1024
+    );
+    drop(listener);
+    assert!(path.exists(), "systemd owns an inherited socket's path");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_inherited_control_listener_passes_credentials_to_accepted_sockets() {
+    use nix::sys::socket::{getsockopt, sockopt::PassCred};
+    let p = control_pki();
+    let dir = socket_dir();
+    let path = dir.path().join("order.sock");
+    let fd = std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let listener = crate::PlaneListener::control_from_inherited(
+        fd,
+        member_identity(&p),
+        Arc::clone(&p.trust),
+        SanRule::for_plane(Plane::Kernel, "d"),
+    )
+    .unwrap();
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let (raw, _creds) = listener.accept_raw().await.unwrap();
+    assert!(getsockopt(raw.stream(), PassCred).unwrap());
+}
+
+#[tokio::test]
+async fn an_inherited_control_listener_refuses_a_wrong_leaf_and_a_non_listener() {
+    let p = control_pki();
+    let dir = socket_dir();
+    let path = dir.path().join("order.sock");
+    let fd = std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let listener = crate::PlaneListener::control_from_inherited(
+        fd,
+        member_identity(&p),
+        Arc::clone(&p.trust),
+        SanRule::for_plane(Plane::Kernel, "d"),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (raw, creds) = listener.accept_raw().await.unwrap();
+        listener
+            .finish_handshake(raw, creds, std::time::Duration::from_secs(10))
+            .await
+            .map(|_| ())
+            .map_err(|r| r.reason)
+    });
+    let (chain, key) = ml(&p.int, "spiffe://d/plane/agent/hobi");
+    let agent = crate::tls::control_client_config_with(
+        &p.trust,
+        SanRule::for_plane(Plane::Runner(crate::Audience::People), "d"),
+        chain,
+        PrivateKeyDer::Pkcs8(key.into()),
+    )
+    .unwrap();
+    let sock = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let _ = crate::stream::connect_tls(agent, sock).await;
+    assert_eq!(server.await.unwrap(), Err(crate::RejectReason::WrongPlane));
+
+    let datagram = datagram_socket(&dir);
+    let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+    for not_a_listener in [
+        datagram,
+        std::os::fd::OwnedFd::from(a),
+        std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
+        std::os::fd::OwnedFd::from(std::net::TcpListener::bind("127.0.0.1:0").unwrap()),
+    ] {
+        let got = crate::PlaneListener::control_from_inherited(
+            not_a_listener,
+            member_identity(&p),
+            Arc::clone(&p.trust),
+            SanRule::for_plane(Plane::Kernel, "d"),
+        );
+        assert!(matches!(got, Err(crate::VaultError::SocketBind(_))));
+    }
+}
+
+#[tokio::test]
+async fn peer_context_is_captured_at_accept() {
+    const CONTEXT: &str = "sentinel_874_u:sentinel_r:maknaed_t:s0";
+    let p = control_pki();
+    let resolver = {
+        let (chain, key) = ml(&p.int, "spiffe://d/plane/runner/people");
+        resolver_for(chain, key)
+    };
+    let anchor = crate::stream::Anchor::Control {
+        trust: Arc::clone(&p.trust),
+        accept: SanRule::for_plane(Plane::Kernel, "d"),
+    };
+    let auth = PeerAuth::PlaneLeaf {
+        accept: SanRule::for_plane(Plane::Kernel, "d"),
+    };
+    let dir = socket_dir();
+    let path = dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    #[cfg(target_os = "linux")]
+    nix::sys::socket::setsockopt(&listener, nix::sys::socket::sockopt::PassCred, &true).unwrap();
+
+    for injected in [Some(CONTEXT.to_string()), None] {
+        let client = tokio::spawn({
+            let cfg = runner_client(&p);
+            let path = path.clone();
+            async move {
+                let sock = tokio::net::UnixStream::connect(&path).await.unwrap();
+                crate::stream::connect_tls(cfg, sock).await.map(|_| ())
+            }
+        });
+        let seam = injected.clone();
+        let (raw, creds) = crate::stream::accept_raw_with(&listener, move |_| Ok(seam))
+            .await
+            .unwrap();
+        let stream = crate::stream::finish_handshake_on(
+            &resolver,
+            &anchor,
+            &auth,
+            raw,
+            creds,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|r| r.reason)
+        .unwrap();
+        client.await.unwrap().unwrap();
+        assert_eq!(stream.peer_context(), injected.as_deref());
+    }
+
+    let failing = tokio::spawn({
+        let path = path.clone();
+        async move { tokio::net::UnixStream::connect(&path).await }
+    });
+    let refused =
+        crate::stream::accept_raw_with(&listener, |_| Err(std::io::Error::other("no context")))
+            .await;
+    let _ = failing.await;
+    assert!(
+        matches!(refused, Err(crate::RawAcceptError::PeerContext(m)) if m.contains("no context"))
+    );
+}
+
+#[tokio::test]
+async fn the_real_context_seam_is_the_kernels_answer() {
+    let dir = socket_dir();
+    let path = dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let (raw, _creds) = crate::stream::accept_raw_on(&listener).await.unwrap();
+    assert_eq!(
+        raw.context(),
+        maknae_io::peer_identity::peer_security_context(&client)
+            .unwrap()
+            .as_deref()
+    );
+}
+
 struct Pki {
     ca: Ca,
     kernel: (Vec<CertificateDer<'static>>, Vec<u8>),
@@ -1628,6 +1858,606 @@ mod plane_key_algorithms {
                 handshake(s, c).await,
                 Err(NO_CLIENT_CERT.to_string()),
                 "{alg:?}: absent client cert must fail"
+            );
+        }
+    }
+}
+
+mod members {
+    use super::*;
+    use crate::{AuthenticatedStream, KernelOnly, MemberEnd, PlaneConnector, RejectReason, Role};
+    use std::path::Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const CONTEXT: &str = "sentinel_874_u:sentinel_r:sentinel_t:s0";
+    const PEOPLE: &str = "spiffe://d/plane/runner/people";
+    const AGENTS: &str = "spiffe://d/plane/runner/agents";
+    const HELPER: &str = "spiffe://d/plane/helper/hobi";
+
+    fn me() -> u32 {
+        nix::unistd::getuid().as_raw()
+    }
+
+    fn rule(plane: Plane) -> SanRule {
+        SanRule::for_plane(plane, "d")
+    }
+
+    fn people() -> Plane {
+        Plane::Runner(crate::Audience::People)
+    }
+
+    fn client_as(
+        p: &ControlPki,
+        san: &str,
+        expect: SanRule,
+    ) -> Arc<maknae_crypto::rustls::ClientConfig> {
+        let (chain, key) = ml(&p.int, san);
+        crate::tls::control_client_config_with(
+            &p.trust,
+            expect,
+            chain,
+            PrivateKeyDer::Pkcs8(key.into()),
+        )
+        .unwrap()
+    }
+
+    fn kernel_client(p: &ControlPki, expect: SanRule) -> Arc<maknae_crypto::rustls::ClientConfig> {
+        client_as(p, KERNEL, expect)
+    }
+
+    type Served = tokio::task::JoinHandle<Result<AuthenticatedStream, RejectReason>>;
+
+    fn serve(
+        p: &ControlPki,
+        san: &str,
+        accept: SanRule,
+        path: &Path,
+        context: Option<&str>,
+    ) -> Served {
+        let (chain, key) = ml(&p.int, san);
+        let identity = crate::ServerIdentity::over_resolver_for_test(resolver_for(chain, key));
+        let fd = std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(path).unwrap());
+        let listener = crate::PlaneListener::control_from_inherited(
+            fd,
+            identity,
+            Arc::clone(&p.trust),
+            accept,
+        )
+        .unwrap();
+        let context = context.map(str::to_owned);
+        tokio::spawn(async move {
+            let (raw, creds) = listener.accept_raw().await.unwrap();
+            let raw = raw.with_context_for_test(context);
+            listener
+                .finish_handshake(raw, creds, std::time::Duration::from_secs(10))
+                .await
+                .map_err(|r| r.reason)
+        })
+    }
+
+    async fn kernel_dials(
+        p: &ControlPki,
+        path: &Path,
+        expect: Plane,
+    ) -> Result<AuthenticatedStream, crate::VaultError> {
+        PlaneConnector::connect_over(path, kernel_client(p, rule(expect)), rule(expect), |_| {
+            Ok(Some(CONTEXT.to_string()))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_kernel_reaches_a_member_endpoint() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let stream = kernel_dials(&p, &path, people()).await.unwrap();
+        assert_eq!(stream.peer(), &ChannelPeer::Certified(PEOPLE.to_string()));
+        assert_eq!(
+            Role::of(stream.peer()),
+            Some(Role::Runner(crate::Audience::People))
+        );
+        assert_eq!(stream.peer_creds().uid, me());
+        assert_eq!(stream.peer_context(), Some(CONTEXT));
+        let member = served.await.unwrap().unwrap();
+        assert_eq!(Role::of(member.peer()), Some(Role::Kernel));
+    }
+
+    #[tokio::test]
+    async fn a_kernel_dial_fails_closed_when_the_server_context_cannot_be_read() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let failed = PlaneConnector::connect_over(
+            &path,
+            kernel_client(&p, rule(people())),
+            rule(people()),
+            |_| Err(std::io::Error::other("sentinel-874-seam")),
+        )
+        .await;
+        assert!(
+            matches!(failed, Err(crate::VaultError::PeerCred(m)) if m.contains("sentinel-874-seam"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kernel_dial_without_selinux_records_no_context() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let stream = PlaneConnector::connect_over(
+            &path,
+            kernel_client(&p, rule(people())),
+            rule(people()),
+            |_| Ok(None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.peer_context(), None);
+    }
+
+    #[tokio::test]
+    async fn a_kernel_dial_refuses_a_server_with_the_wrong_role() {
+        for (served_as, expect) in [
+            (AGENTS, people()),
+            (PEOPLE, Plane::Runner(crate::Audience::Agents)),
+            (PEOPLE, Plane::Egress),
+            ("spiffe://d/plane/egress", people()),
+            (KERNEL, people()),
+            (HELPER, people()),
+        ] {
+            let p = control_pki();
+            let dir = socket_dir();
+            let path = dir.path().join("order.sock");
+            let _served = serve(&p, served_as, rule(Plane::Kernel), &path, None);
+            let got = kernel_dials(&p, &path, expect).await;
+            assert!(
+                matches!(
+                    got,
+                    Err(crate::VaultError::Handshake(_)
+                        | crate::VaultError::PeerIdentity(_)
+                        | crate::VaultError::PeerCertificate(_))
+                ),
+                "{served_as} as {expect:?}: {:?}",
+                got.err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_passes_kernel_to_member() {
+        use std::os::unix::fs::MetadataExt;
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let mut kernel = kernel_dials(&p, &path, people()).await.unwrap();
+        let mut member = served.await.unwrap().unwrap();
+
+        let obj = dir.path().join("obj");
+        std::fs::write(&obj, b"delegated").unwrap();
+        let f = std::fs::File::open(&obj).unwrap();
+        let want = f.metadata().unwrap().ino();
+        kernel.armer().unwrap().arm(std::os::fd::OwnedFd::from(f));
+        kernel.write_all(b"FRAME").await.unwrap();
+        kernel.flush().await.unwrap();
+
+        let mut buf = [0u8; 5];
+        member.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"FRAME");
+        let got = member.delegated().take().expect("the descriptor arrives");
+        assert_eq!(std::fs::File::from(got).metadata().unwrap().ino(), want);
+    }
+
+    fn member_end(role: Role, uid: u32) -> MemberEnd {
+        MemberEnd::new(role, uid).unwrap()
+    }
+
+    fn hobi() -> crate::agent_enroll::AgentId {
+        crate::agent_enroll::AgentId::parse("hobi").unwrap()
+    }
+
+    /// A person's plane client under `p`'s trust domain, holding `identity` as its minted leaf.
+    fn plane_client(
+        p: &ControlPki,
+        identity: Option<crate::PlaneIdentity>,
+    ) -> (tempfile::TempDir, crate::PlaneClient) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir_all(d.join("tls")).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let yaml = d.join("maknae.yaml");
+        std::fs::write(
+            &yaml,
+            "core:\n  deployment_id: d\nvault:\n  addr: https://127.0.0.1:1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(d.join("tls/maknae-root-ca.crt"), p.root.pem()).unwrap();
+        std::fs::write(d.join("tls/maknae-int-ca.crt"), p.int.pem()).unwrap();
+        std::fs::write(d.join("tls/vault-ca.crt"), p.root.pem()).unwrap();
+        let doc = maknae_config::load_config(
+            d,
+            &[maknae_config::SectionSpec {
+                name: "vault".to_string(),
+                required: true,
+            }],
+        )
+        .unwrap();
+        let token = maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new(
+            "hvs.sentinel-874".into(),
+        ))
+        .unwrap();
+        let client = crate::PlaneClient::for_user(&doc, d, token).unwrap();
+        if let Some(identity) = identity {
+            client.install_identity_for_test(identity);
+        }
+        (dir, client)
+    }
+
+    #[tokio::test]
+    async fn member_end_connects_under_the_clients_minted_leaf() {
+        let p = control_pki();
+        let (_config, client) = plane_client(&p, Some(p.int.kernel(MLDSA87, None)));
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let stream = end.connect(&path, &client, &p.trust).await.unwrap();
+        assert_eq!(stream.peer(), &ChannelPeer::Certified(PEOPLE.to_string()));
+        let member = served.await.unwrap().unwrap();
+        assert_eq!(
+            member.peer(),
+            &ChannelPeer::Certified(Plane::Kernel.uri_san("d"))
+        );
+    }
+
+    #[tokio::test]
+    async fn member_end_without_a_minted_leaf_dials_nothing() {
+        let p = control_pki();
+        let (_config, client) = plane_client(&p, None);
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let refused = end.connect(&path, &client, &p.trust).await;
+        assert!(
+            matches!(&refused, Err(crate::MemberDialError::Dial(e)) if e.to_string().contains("no minted identity")),
+            "{:?}",
+            refused.err()
+        );
+        let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), served).await;
+        assert!(accepted.is_err(), "no connection is made without a leaf");
+    }
+
+    #[tokio::test]
+    async fn member_end_refuses_the_right_role_served_at_another_uid() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let end = member_end(Role::Runner(crate::Audience::People), me() + 1)
+            .with_walk_for_test(dir.path(), me());
+        let refused = end
+            .connect_with(&path, kernel_client(&p, rule(people())), "d")
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    detail,
+                }) if detail.contains(&format!("at uid {}", me())) && detail.contains("Runner(People)")
+            ),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_member_that_never_answers_its_dial_is_given_up_on_in_bound() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let start = tokio::time::Instant::now();
+        let given_up = end
+            .connect_with(&path, kernel_client(&p, rule(people())), "d")
+            .await;
+        assert!(
+            matches!(&given_up, Err(crate::MemberDialError::Dial(e))
+                if e.to_string().contains("did not answer within 10s")),
+            "{:?}",
+            given_up.err()
+        );
+        assert_eq!(start.elapsed(), crate::admit::MEMBER_DIAL_WITHIN);
+    }
+
+    #[tokio::test]
+    async fn member_end_relay_with_no_listener_is_a_dial_error() {
+        let dir = socket_dir();
+        let path = dir.path().join("relay.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        assert!(matches!(
+            end.connect_relay(&path).await,
+            Err(crate::MemberDialError::Dial(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn member_end_admits_the_role_it_dialed_at_the_right_uid() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let stream = kernel_dials(&p, &path, people()).await.unwrap();
+        let people = Role::Runner(crate::Audience::People);
+        assert_eq!(member_end(people.clone(), me()).admit(&stream), Ok(()));
+        assert_eq!(
+            member_end(people, me() + 1).admit(&stream),
+            Err(RejectReason::NotTheMember)
+        );
+        assert_eq!(
+            member_end(Role::Runner(crate::Audience::Agents), me()).admit(&stream),
+            Err(RejectReason::NotTheMember)
+        );
+    }
+
+    #[tokio::test]
+    async fn member_end_refuses_a_correct_helper_leaf_from_a_socket_the_agent_owns() {
+        let p = control_pki();
+        let end = member_end(Role::Helper(hobi()), me());
+        let dir = socket_dir();
+        let path = dir.path().join("relay.sock");
+        let served = serve(&p, HELPER, rule(Plane::Kernel), &path, None);
+
+        let cfg = kernel_client(&p, SanRule::Exact(HELPER.to_string()));
+        let refused = end
+            .with_walk_for_test(dir.path(), 0)
+            .connect_with(&path, cfg, "d")
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    ..
+                })
+            ),
+            "{:?}",
+            refused.err()
+        );
+        let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), served).await;
+        assert!(accepted.is_err(), "a refused path must not be dialed");
+    }
+
+    #[tokio::test]
+    async fn member_end_takes_a_root_owned_path_and_refuses_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = control_pki();
+        let dir = socket_dir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("relay.sock");
+        let served = serve(&p, HELPER, rule(Plane::Kernel), &path, None);
+        let cfg = kernel_client(&p, SanRule::Exact(HELPER.to_string()));
+        let end = member_end(Role::Helper(hobi()), me()).with_walk_for_test(dir.path(), me());
+        let ok = end.connect_with(&path, cfg.clone(), "d").await;
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        served.await.unwrap().unwrap();
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let again = end.connect_with(&path, cfg, "d").await;
+        assert!(matches!(
+            again,
+            Err(crate::MemberDialError::Refused {
+                reason: RejectReason::NotTheMember,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn member_end_dials_an_order_and_a_relay_socket_at_the_shipped_0660() {
+        use std::os::unix::fs::PermissionsExt;
+        let shipped = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).unwrap()
+        };
+        let p = control_pki();
+        let dir = socket_dir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let order = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &order, None);
+        shipped(&order);
+        let relay = dir.path().join("relay.sock");
+        let relays = tokio::net::UnixListener::bind(&relay).unwrap();
+        shipped(&relay);
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let dialed = end
+            .connect_with(&order, kernel_client(&p, rule(people())), "d")
+            .await;
+        assert!(dialed.is_ok(), "{:?}", dialed.err());
+        served.await.unwrap().unwrap();
+        let attached = end.connect_relay(&relay).await;
+        assert!(attached.is_ok(), "{:?}", attached.err());
+        relays.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn member_end_dialing_a_server_of_another_role_fails_in_the_handshake() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _served = serve(&p, AGENTS, rule(Plane::Kernel), &path, None);
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let cfg = kernel_client(&p, rule(people()));
+        assert!(matches!(
+            end.connect_with(&path, cfg, "d").await,
+            Err(crate::MemberDialError::Dial(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn member_end_relay_takes_its_path_rule_and_the_members_uid() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = socket_dir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("relay.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (seen, mut first) = tokio::sync::mpsc::channel(4);
+        let _accepting = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut byte = [0u8; 1];
+                    if s.read_exact(&mut byte).await.is_ok() {
+                        let _ = seen.send(byte[0]).await;
+                    }
+                });
+            }
+        });
+        let people = Role::Runner(crate::Audience::People);
+        let end = member_end(people.clone(), me()).with_walk_for_test(dir.path(), me());
+        let mut relay = end.connect_relay(&path).await.unwrap();
+        relay.write_all(&[0x74]).await.unwrap();
+        assert_eq!(first.recv().await, Some(0x74));
+
+        let other = member_end(people.clone(), me() + 1).with_walk_for_test(dir.path(), me());
+        let refused = other.connect_relay(&path).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    detail,
+                }) if detail.contains("relay served at uid")
+            ),
+            "{:?}",
+            refused.err()
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let writable = end.connect_relay(&path).await;
+        assert!(
+            matches!(
+                &writable,
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    detail,
+                }) if !detail.contains("relay served at uid")
+            ),
+            "{:?}",
+            writable.err()
+        );
+        let production = member_end(people, me());
+        assert!(production.connect_relay(&path).await.is_err());
+        let gone = end
+            .with_walk_for_test(dir.path(), me())
+            .connect_relay(&dir.path().join("absent.sock"))
+            .await;
+        assert!(gone.is_err());
+    }
+
+    #[test]
+    fn only_a_member_role_is_a_member_end() {
+        for role in [
+            Role::Runner(crate::Audience::People),
+            Role::Runner(crate::Audience::Agents),
+            Role::Helper(hobi()),
+            Role::Egress,
+        ] {
+            assert!(MemberEnd::new(role, 1).is_some());
+        }
+        for role in [Role::Kernel, Role::Cli, Role::Agent(hobi())] {
+            assert!(MemberEnd::new(role, 1).is_none());
+        }
+    }
+
+    async fn member_side(
+        p: &ControlPki,
+        client_san: &str,
+        accept: SanRule,
+        context: Option<&str>,
+    ) -> AuthenticatedStream {
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let served = serve(p, PEOPLE, accept, &path, context);
+        let cfg = client_as(p, client_san, rule(people()));
+        let sock = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let _ = crate::stream::connect_tls(cfg, sock).await;
+        served.await.unwrap().unwrap()
+    }
+
+    const MAKNAED: &str = "system_u:system_r:maknaed_t:s0";
+
+    #[tokio::test]
+    async fn kernel_only_admits_the_kernel_at_its_uid_in_its_domain() {
+        let p = control_pki();
+        let s = member_side(&p, KERNEL, rule(Plane::Kernel), Some(MAKNAED)).await;
+        assert_eq!(KernelOnly::new(me(), true).admit(&s), Ok(()));
+        assert_eq!(KernelOnly::new(me(), false).admit(&s), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn kernel_only_refuses_an_agent_leaf() {
+        let p = control_pki();
+        let s = member_side(
+            &p,
+            "spiffe://d/plane/agent/hobi",
+            agent_rule(),
+            Some(MAKNAED),
+        )
+        .await;
+        for selinux in [true, false] {
+            assert_eq!(
+                KernelOnly::new(me(), selinux).admit(&s),
+                Err(RejectReason::NotTheKernel)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kernel_only_refuses_a_kernel_leaf_at_another_uid() {
+        let p = control_pki();
+        let s = member_side(&p, KERNEL, rule(Plane::Kernel), Some(MAKNAED)).await;
+        for uid in [me() + 1, me() + 2] {
+            assert_eq!(
+                KernelOnly::new(uid, true).admit(&s),
+                Err(RejectReason::NotTheKernel)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kernel_only_refuses_a_kernel_leaf_outside_maknaed_t() {
+        let p = control_pki();
+        for context in [
+            Some("system_u:system_r:unconfined_t:s0"),
+            Some("system_u:system_r:maknaed_t_x:s0"),
+            Some("maknaed_t"),
+            Some(""),
+            None,
+        ] {
+            let s = member_side(&p, KERNEL, rule(Plane::Kernel), context).await;
+            assert_eq!(
+                KernelOnly::new(me(), true).admit(&s),
+                Err(RejectReason::NotTheKernel),
+                "{context:?}"
+            );
+            assert_eq!(
+                KernelOnly::new(me(), false).admit(&s),
+                Ok(()),
+                "{context:?}"
             );
         }
     }

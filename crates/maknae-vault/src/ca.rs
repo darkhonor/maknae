@@ -6,6 +6,9 @@ use crate::VaultError;
 use std::path::Path;
 use x509_parser::prelude::FromDer;
 
+pub const ROOT_CA_FILE: &str = "maknae-root-ca.crt";
+pub const INT_CA_FILE: &str = "maknae-int-ca.crt";
+
 /// The pinned CA material (DER). Root is the trust anchor; intermediate builds chains.
 pub struct CaBundle {
     pub root_der: Vec<u8>,
@@ -31,10 +34,14 @@ fn first_cert_der(path: &Path) -> Result<Vec<u8>, VaultError> {
 
 /// Load `<dir>/tls/maknae-root-ca.crt` + `<dir>/tls/maknae-int-ca.crt`.
 pub fn load_ca_pin(dir: &Path) -> Result<CaBundle, VaultError> {
-    let tls = dir.join("tls");
+    load_ca_pin_in(&dir.join("tls"))
+}
+
+/// Load `<tls>/maknae-root-ca.crt` + `<tls>/maknae-int-ca.crt`.
+pub fn load_ca_pin_in(tls: &Path) -> Result<CaBundle, VaultError> {
     Ok(CaBundle {
-        root_der: first_cert_der(&tls.join("maknae-root-ca.crt"))?,
-        int_der: first_cert_der(&tls.join("maknae-int-ca.crt"))?,
+        root_der: first_cert_der(&tls.join(ROOT_CA_FILE))?,
+        int_der: first_cert_der(&tls.join(INT_CA_FILE))?,
     })
 }
 

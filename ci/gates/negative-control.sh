@@ -1243,6 +1243,13 @@ pub enum Payload {
     ToolPermittedProxy {
         identity: crate::ProxyIdentityHex,
     },
+    RunCredentials {
+        own_forge: Option<crate::run_order::OwnForge>,
+    },
+    RunStarted {
+        invocation: crate::InvocationId,
+        release: crate::run_order::Release,
+    },
     WebPermitted {
         identity: crate::ProxyIdentityHex,
         proxy: std::net::SocketAddr,
@@ -1503,6 +1510,7 @@ const DISCLOSABLE: &[&str] = &[
     "vault.addr",
     "vault.approle_mount",
     "vault.pki_int_mount",
+    "vault.runner_approle_path",
     "vault.deployment_id",
     "vault.user_auth",
     "vault.user_auth.type",
@@ -1546,6 +1554,8 @@ pub struct TransportConfig {
     pub prompt_max_bytes: usize,
     pub handshake_timeout_ms: u64,
     pub read_timeout_ms: ${5:-u64},
+    pub relay_max_launches: u32,
+    pub relay_max_per_uid: u32,
     ${2:-}
 }
 FIX
@@ -1653,6 +1663,7 @@ pub struct VaultConfig {
     pub addr: String,
     pub approle_mount: String,
     pub pki_int_mount: String,
+    pub runner_approle_path: String,
     pub deployment_id: String,
     pub insecure_plaintext_secret_path: Option<PathBuf>,
     pub user_auth: UserAuthConfig,
@@ -1679,6 +1690,7 @@ mask	audit.readers	the accounts that read the trail
 omit	audit.au3_1	deployer-authored, unenumerable
 disclose	vault.approle_mount	mount name
 disclose	vault.pki_int_mount	mount name
+disclose	vault.runner_approle_path	mount name
 disclose	vault.deployment_id	fallback spelling
 disclose	vault.user_auth	the user authentication block
 disclose	vault.user_auth.type	the method
@@ -1871,7 +1883,7 @@ mask	lake	the Knowledge Lake schema, not ours
 # the whole loop kept finding, and the shape the regex extraction could not see.
 fx="$(cfg_fixture "$CFG_OK" 'pub debug_core_dump_path: PathBuf,')"
 expect_reject_because "config-disclosure-drift/config-struct-field-changes-the-count" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: check 4b -- a counted field with no manifest decision. Named
 # `struct-field-with-no-decision` and probed by APPENDING a field, this fired on
@@ -1882,16 +1894,16 @@ expect_reject_because "config-disclosure-drift/config-struct-field-changes-the-c
 # config surface, while the harness printed neg-ok. Bump the SURFACE count so
 # the field is legitimately counted, and decide the transport fields
 # INDIVIDUALLY (as the real manifest does) so the new one is genuinely undecided.
-fx="$(cfg_fixture "$(printf '%s' "$CFG_OK" | sed "s|^disclose${TABCH}transport${TABCH}.*|disclose${TABCH}transport.socket_path${TABCH}shape\ndisclose${TABCH}transport.agent_socket_path${TABCH}shape\ndisclose${TABCH}transport.max_connections${TABCH}shape\ndisclose${TABCH}transport.prompt_max_bytes${TABCH}shape\ndisclose${TABCH}transport.handshake_timeout_ms${TABCH}shape\ndisclose${TABCH}transport.read_timeout_ms${TABCH}shape|")" \
+fx="$(cfg_fixture "$(printf '%s' "$CFG_OK" | sed "s|^disclose${TABCH}transport${TABCH}.*|disclose${TABCH}transport.socket_path${TABCH}shape\ndisclose${TABCH}transport.agent_socket_path${TABCH}shape\ndisclose${TABCH}transport.max_connections${TABCH}shape\ndisclose${TABCH}transport.prompt_max_bytes${TABCH}shape\ndisclose${TABCH}transport.handshake_timeout_ms${TABCH}shape\ndisclose${TABCH}transport.read_timeout_ms${TABCH}shape\ndisclose${TABCH}transport.relay_max_launches${TABCH}shape\ndisclose${TABCH}transport.relay_max_per_uid${TABCH}shape|")" \
   'pub debug_core_dump_path: PathBuf,')"
 python3 - "$fx" <<'PY'
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 g = root / "ci/gates/config-disclosure-drift.sh"
 s = g.read_text()
-old = "TransportConfig|transport|6|config"
+old = "TransportConfig|transport|8|config"
 assert s.count(old) == 1, "fixture count anchor moved"
-g.write_text(s.replace(old, "TransportConfig|transport|7|config"))
+g.write_text(s.replace(old, "TransportConfig|transport|9|config"))
 # The CODE side must itemize too, or check 3 (DISCLOSABLE-vs-manifest
 # agreement) fires first and 4b is again never reached.
 d = root / "crates/maknae-config/src/document.rs"
@@ -1900,7 +1912,8 @@ assert t.count('    "transport",\n') == 1, "fixture DISCLOSABLE anchor moved"
 d.write_text(t.replace('    "transport",\n', "".join(
     '    "transport.%s",\n' % f for f in
     ("socket_path", "agent_socket_path", "max_connections", "prompt_max_bytes",
-     "handshake_timeout_ms", "read_timeout_ms"))))
+     "handshake_timeout_ms", "read_timeout_ms", "relay_max_launches",
+     "relay_max_per_uid"))))
 PY
 expect_reject_because "config-disclosure-drift/struct-field-with-no-decision" \
   "NO recorded disclosure decision" "$fx/ci/gates/config-disclosure-drift.sh"
@@ -1940,10 +1953,10 @@ expect_reject "config-disclosure-drift/struct-anchor-not-found" "$fx/ci/gates/co
 # the reader to delete manifest rows that were correct.
 fx="$(cfg_fixture "$CFG_OK")"
 cat > "$fx/crates/maknae-config/src/document.rs" <<'FIX'
-const DISCLOSABLE: &[&str] = &["transport", "providers[].name", "providers[].endpoint", "providers[].models", "providers[].models[]", "providers[].reasoning_effort", "providers[].output_tokens_field", "forges[].name", "forges[].kind", "forges[].host", "forges[].provider", "vault.addr", "vault.approle_mount", "vault.pki_int_mount", "vault.deployment_id", "vault.user_auth", "vault.user_auth.type", "vault.user_auth.mount", "vault.kv_mount", "vault.user_prefix", "vault.plane_key", "audit.jsonl_path", "principal", "egress.socket_path", "egress.deadline_ms", "egress.reach_deadline_ms", "deployment.mode", "deployment.account_source", "board.enabled", "proxy.socket_path", "proxy.address", "proxy.max_identities", "proxy.max_identities_per_subject", "web.proxy", "web.sites", "web.sites[]", "web.max_bytes", "web.timeout_ms"];
+const DISCLOSABLE: &[&str] = &["transport", "providers[].name", "providers[].endpoint", "providers[].models", "providers[].models[]", "providers[].reasoning_effort", "providers[].output_tokens_field", "forges[].name", "forges[].kind", "forges[].host", "forges[].provider", "vault.addr", "vault.approle_mount", "vault.pki_int_mount", "vault.runner_approle_path", "vault.deployment_id", "vault.user_auth", "vault.user_auth.type", "vault.user_auth.mount", "vault.kv_mount", "vault.user_prefix", "vault.plane_key", "audit.jsonl_path", "principal", "egress.socket_path", "egress.deadline_ms", "egress.reach_deadline_ms", "deployment.mode", "deployment.account_source", "board.enabled", "proxy.socket_path", "proxy.address", "proxy.max_identities", "proxy.max_identities_per_subject", "web.proxy", "web.sites", "web.sites[]", "web.max_bytes", "web.timeout_ms"];
 const SUPPRESSED: &[&str] = &["vault.insecure_plaintext_secret_path", "web.search", "core.handling", "audit.au3_1"];
 FIX
-expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 193 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 194 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a section registered in boot.rs with no SURFACE entry. THE THIRD
 # fail-open, and the one that closes the PROPERTY rather than an instance: the
@@ -1965,13 +1978,13 @@ expect_reject "config-disclosure-drift/registered-section-with-no-surface-entry"
 # while the count stayed put.
 fx="$(cfg_fixture "$CFG_OK" 'pub(crate) session_token_path: PathBuf,')"
 expect_reject_because "config-disclosure-drift/pub-crate-field-not-counted" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a raw-identifier field. `type` is a Rust keyword and an entirely
 # ordinary YAML key.
 fx="$(cfg_fixture "$CFG_OK" 'pub r#type: String,')"
 expect_reject_because "config-disclosure-drift/raw-identifier-field-not-counted" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a SectionSpec registered with a STRING LITERAL name. boot.rs's own
 # grammar accepts it, and keying the cross-check on `[A-Z_]+_SECTION` const
@@ -1992,7 +2005,7 @@ expect_reject "config-disclosure-drift/string-literal-section-registration" "$fx
 # the two are the same property, one keyword apart.
 fx="$(cfg_fixture "$CFG_OK" 'session_token_path: PathBuf,')"
 expect_reject_because "config-disclosure-drift/private-field-not-counted" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a scalar field turned into a config STRUCT. The silent variant of
 # the depth-blind tally: the field count does not change, so nothing else in
@@ -2379,7 +2392,7 @@ python3 - "$fx" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]) / "ci/gates/config-disclosure-drift.sh"
 s = p.read_text()
-row = '  "crates/maknae-vault/src/config.rs|VaultConfig|vault|9|config"\n'
+row = '  "crates/maknae-vault/src/config.rs|VaultConfig|vault|10|config"\n'
 last = '  "crates/maknae-proto/src/wire.rs|WhoamiView|whoami|2|wire"\n'
 assert s.count(row) == 1 and s.count(last) == 1, "fixture reorder anchors moved"
 p.write_text(s.replace(row, "").replace(last, last + row))
@@ -2535,7 +2548,7 @@ fi
 # go check a sed flag. This probe pins the corrected order.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'std::sync::Arc<String>')"
 expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
-  ": 193 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 194 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the config-surface `Vec` exemption holds for the QUALIFIED spelling
 # too. Under the old post-loop `s/.*:://`, `Vec<crate::Principal>` reduced to
@@ -2544,7 +2557,7 @@ expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
 # the unqualified `config-vec-of-struct-is-a-leaf` probe below cannot see.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<crate::Principal>')"
 expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
-  ": 193 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 194 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the mirror image. `Vec<WorkspaceStruct>` on a CONFIG surface is a
 # LEAF -- only a sequence whose element paths are declared is walked;
@@ -2553,12 +2566,12 @@ expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
 # did not, and every config row was silently held to the wire rule.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<Principal>')"
 expect_accept "config-disclosure-drift/config-vec-of-struct-is-a-leaf" \
-  ": 193 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 194 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the clean fixture passes and reports both counts. Without this every
 # rejection above would stay green against a gate that refuses everything.
 fx="$(cfg_fixture "$CFG_OK")"
-expect_accept "config-disclosure-drift/clean-fixture-passes" ": 193 paths decided, 219 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/clean-fixture-passes" ": 194 paths decided, 222 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
 
 fx="$(cfg_fixture "$CFG_OK")"
 python3 - "$fx" <<'PYFIX'
@@ -2673,7 +2686,7 @@ expect_reported_count "p1-manifest/packages-match-the-workspace" "ok (" "$exp_p1
 # control; asserting it here means any future silent shrink is a red build.
 
 expect_accept "config-disclosure-drift/real-repo-counts-pinned" \
-  ": 205 paths decided, 219 struct fields covered" "$here/config-disclosure-drift.sh"
+  ": 208 paths decided, 222 struct fields covered" "$here/config-disclosure-drift.sh"
 
 
 # #158: a grant's own disclosure inventory must reject new data and type changes.

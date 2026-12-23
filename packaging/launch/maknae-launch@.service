@@ -1,16 +1,20 @@
 [Unit]
 Description=Maknae launch helper for uid %i
+Requires=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
+After=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
 
 [Service]
 Type=notify
+Sockets=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
 User=%i
 RuntimeDirectory=maknae-launch/%i
 RuntimeDirectoryMode=0700
 StateDirectory=maknae-launch/%i
 StateDirectoryMode=0700
 Environment=MAKNAE_LAUNCH_RUNTIME_DIR=/run/maknae-launch/%i
-ExecStart=/usr/bin/maknae-launch --runtime-dir ${MAKNAE_LAUNCH_RUNTIME_DIR} --socket-dir /run/maknae-launch/%i --state-dir /var/lib/maknae-launch/%i $MAKNAE_LAUNCH_FLAGS
+ExecStart=/usr/bin/maknae-launch --runtime-dir ${MAKNAE_LAUNCH_RUNTIME_DIR} --state-dir /var/lib/maknae-launch/%i $MAKNAE_LAUNCH_FLAGS
 TimeoutStartSec=120
+TimeoutStopSec=75
 Delegate=yes
 OOMPolicy=continue
 MemoryMax=4G

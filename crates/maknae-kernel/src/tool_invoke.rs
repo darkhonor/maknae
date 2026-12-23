@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use maknae_config::{AgentId, LaunchFile, Registries, Site};
+use maknae_config::{AgentId, LaunchFile, Registries, RuntimeMode, Site};
 use maknae_io::DirectoryIdentity;
 use maknae_proto::launch::{MAX_OBLIGATION_SPAN, VIA_PROXY};
 use maknae_proto::tool::{ARGV_SHAPE, ARGV_SLOT, BINDING_SLOT};
@@ -30,8 +30,12 @@ use maknae_audit_append::AuditEmit;
 const ACTION: &str = "tool.invoke";
 const NO_PIN: &str = "tool: the authorizer pins no policy";
 const NO_DESCRIPTOR: &str = "workspace: descriptor missing";
-const NO_TASK: &str = "tool: the agent's request cites no task";
-const NOT_WORKING: &str = "tool.invoke: the cited task is no longer working";
+pub(crate) const NO_TASK: &str = "tool: the agent's request cites no task";
+pub(crate) const NOT_WORKING: &str = "tool.invoke: the cited task is no longer working";
+/// An agent's configured call is ordered by the kernel, so its `ToolInvoke` mints nothing.
+pub(crate) const AGENT_INVOKE: &str = "tool.invoke: an agent's configured call is a tool run";
+pub(crate) const ROOTFUL_INVOKE: &str =
+    "tool.invoke: a configured call on a rootful host is a tool run";
 
 pub(crate) trait Wipe {
     fn wipe(&mut self);
@@ -142,7 +146,7 @@ pub(crate) enum Posture {
 }
 
 impl Posture {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Posture::Unauthorized => "unauthorized",
             Posture::Unavailable => "unavailable",
@@ -188,6 +192,7 @@ pub(crate) async fn refuse_tool_invoke<S, E>(
 pub(crate) struct Named {
     entry: String,
     program: String,
+    binding: Option<usize>,
 }
 
 impl Named {
@@ -195,6 +200,7 @@ impl Named {
         Self {
             entry: req.entry.clone(),
             program: req.program.clone(),
+            binding: req.binding,
         }
     }
 
@@ -273,6 +279,7 @@ fn sealed_or_refused(
     decision: Option<ToolCallDecision>,
     decided_at: Option<u64>,
     conversation: Option<&str>,
+    context: Option<&str>,
     workspace: Option<DirectoryIdentity>,
     local: Option<&LocalSite<'_>>,
     signer: &dyn TaskSigner,
@@ -286,9 +293,17 @@ fn sealed_or_refused(
             mount_cited,
             audited: _,
         }) => {
-            let sealed = decided_at
-                .ok_or(SealRefusal::Clock)
-                .and_then(|now| seal(obligations, conversation, workspace, now, local, signer));
+            let sealed = decided_at.ok_or(SealRefusal::Clock).and_then(|now| {
+                seal(
+                    obligations,
+                    conversation,
+                    context,
+                    workspace,
+                    now,
+                    local,
+                    signer,
+                )
+            });
             match sealed {
                 Ok(sealed) => Outcome::Sealed {
                     sealed: Box::new(sealed),
@@ -323,6 +338,84 @@ pub(crate) struct Deciding<P> {
     pub(crate) launches: Arc<crate::launch_ledger::LaunchLedger>,
 }
 
+/// What a `ToolRun` adds to a configured call's decision: the caller's security context for the
+/// signed launch, and the relay budget the launch must hold a place in.
+#[derive(Default)]
+pub(crate) struct Extra {
+    pub(crate) context: Option<String>,
+    pub(crate) budget: Option<Arc<crate::relay::RelayBudget>>,
+}
+
+/// A configured call decided and sealed, its permit not yet recorded.
+pub(crate) struct Decided {
+    pub(crate) sealed: Box<Sealed>,
+    pub(crate) cited: Citation,
+    mount: Option<Box<Citation>>,
+    bearers: Bearers,
+    pub(crate) named: Named,
+    pub(crate) conversation: Option<String>,
+    pub(crate) workspace: Option<std::os::fd::OwnedFd>,
+    pub(crate) hold: Option<crate::relay::RelayHold>,
+}
+
+impl Decided {
+    /// The pull and tool proxy identities minted for the launch, on the local lane.
+    pub(crate) fn identities(&mut self) -> (Option<ProxyIdentityHex>, Option<ProxyIdentityHex>) {
+        match std::mem::replace(&mut self.bearers, Bearers::Remote) {
+            Bearers::Remote => (None, None),
+            Bearers::Local { pull, tool } => (Some(pull), tool),
+        }
+    }
+
+    /// Holds the launch in the ledger for its reports, once its permit is recorded.
+    pub(crate) fn hold<E>(
+        &self,
+        trail: &Trail<'_, E>,
+        launches: &crate::launch_ledger::LaunchLedger,
+        stamp: GrantStamp,
+        lane: Lane,
+    ) {
+        launches.insert(
+            self.sealed.invocation,
+            crate::launch_ledger::Entry {
+                uid: trail.uid,
+                conversation: self.conversation.clone(),
+                deadline: std::time::UNIX_EPOCH + Duration::from_millis(self.sealed.deadline_ms),
+                stamp,
+                lane,
+                binding: self.named.binding,
+            },
+            std::time::SystemTime::now(),
+        );
+    }
+
+    /// The permit record.
+    pub(crate) fn permit<E>(&self, trail: &Trail<'_, E>) -> maknae_audit_append::AuditRecord {
+        let invocation = self.sealed.invocation.to_hex();
+        let mut rec = request_outcome_record(
+            trail.host,
+            trail.socket,
+            trail.uid,
+            trail.peer_uri,
+            trail.peer_user,
+            self.cited.role,
+            self.cited.rule.as_ref(),
+            trail.session_id,
+            trail.seq.next(),
+            (ACTION, Some(&invocation), None),
+            ("permit", "authorized", "authorized"),
+            trail.au3_1,
+        );
+        rec.mount_rule = self
+            .mount
+            .as_ref()
+            .and_then(|m| m.rule.as_ref().map(rule_audit));
+        rec.conversation = self.conversation.clone();
+        self.named.stamp(&mut rec);
+        rec
+    }
+}
+
 /// A mounting entry is decided on the directory `delegated` holds, never on a path name.
 pub(crate) async fn serve_tool_invoke<S, E, P>(
     stream: &mut S,
@@ -336,6 +429,80 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     E: AuditEmit + Send + Sync,
     P: CatalogNow + Send + Sync + 'static,
 {
+    let ordered = match (&deciding.stamped, deciding.pulls.launch_file().mode) {
+        (Some(_), _) => Some(AGENT_INVOKE),
+        (None, RuntimeMode::Rootful) => Some(ROOTFUL_INVOKE),
+        (None, RuntimeMode::Rootless) => None,
+    };
+    if let Some(reason) = ordered {
+        let recorded = conversation
+            .as_deref()
+            .filter(|c| maknae_proto::conversation_id_is_acceptable(c));
+        let cited = Citation::default();
+        let posture = Posture::Unauthorized;
+        refuse_tool_invoke(stream, trail, recorded, None, &cited, reason, posture).await;
+        return;
+    }
+    let launches = Arc::clone(&deciding.launches);
+    let lane = deciding.lane;
+    let stamp = grant_stamp(&deciding.stamped);
+    let decided = decide_configured(
+        stream,
+        trail,
+        call,
+        conversation,
+        delegated,
+        deciding,
+        Extra::default(),
+    )
+    .await;
+    let Some(mut decided) = decided else {
+        return;
+    };
+    let rec = decided.permit(trail);
+    if !trail.record_bounded(&rec).await {
+        return;
+    }
+    decided.hold(trail, &launches, stamp, lane);
+    let bearers = std::mem::replace(&mut decided.bearers, Bearers::Remote);
+    trail
+        .reply_launch(
+            stream,
+            bearers.payload(),
+            decided.cited.role,
+            decided.cited.rule.as_ref(),
+            ACTION,
+            vec![decided.sealed.obligation],
+        )
+        .await;
+}
+
+pub(crate) fn grant_stamp(stamped: &Option<(AgentId, Option<TaskStamp>)>) -> GrantStamp {
+    match stamped {
+        None => GrantStamp::Client,
+        Some((agent, task)) => GrantStamp::Agent {
+            agent: agent.clone(),
+            task: task.clone(),
+        },
+    }
+}
+
+/// Decides and seals a configured call; a refusal is recorded and answered here, and `None`
+/// returned.
+pub(crate) async fn decide_configured<S, E, P>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    call: ToolCall,
+    conversation: Option<String>,
+    delegated: Option<std::os::fd::OwnedFd>,
+    deciding: Deciding<P>,
+    extra: Extra,
+) -> Option<Decided>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+    P: CatalogNow + Send + Sync + 'static,
+{
     if conversation
         .as_deref()
         .is_some_and(|c| !maknae_proto::conversation_id_is_acceptable(c))
@@ -343,7 +510,8 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         let reason = "tool: malformed request: conversation id";
         let posture = Posture::Unauthorized;
         let cited = Citation::default();
-        return refuse_tool_invoke(stream, trail, None, None, &cited, reason, posture).await;
+        refuse_tool_invoke(stream, trail, None, None, &cited, reason, posture).await;
+        return None;
     }
     let cited_conversation = conversation.clone();
     let recorded = cited_conversation.as_deref();
@@ -352,8 +520,8 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         Err(why) => {
             let reason = format!("tool: malformed request: {why}");
             let (cited, posture) = (Citation::default(), Posture::Unauthorized);
-            return refuse_tool_invoke(stream, trail, recorded, None, &cited, &reason, posture)
-                .await;
+            refuse_tool_invoke(stream, trail, recorded, None, &cited, &reason, posture).await;
+            return None;
         }
     };
     let named = Named::of(&req);
@@ -372,38 +540,33 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         forges,
         proxies,
         pulls,
-        launches,
+        launches: _,
     } = deciding;
+    let Extra { context, budget } = extra;
     if stamped.is_some() && cited.is_none() {
         let (cited, posture) = (Citation::default(), Posture::Unauthorized);
-        return refuse_tool_invoke(stream, trail, recorded, names, &cited, NO_TASK, posture).await;
+        refuse_tool_invoke(stream, trail, recorded, names, &cited, NO_TASK, posture).await;
+        return None;
     }
     let home = match home {
         Ok(home) => home,
         Err(cause) => {
             let (reason, posture) = (cause.reason(), Posture::of_home(cause));
             let cited = Citation::default();
-            return refuse_tool_invoke(stream, trail, recorded, names, &cited, &reason, posture)
-                .await;
+            refuse_tool_invoke(stream, trail, recorded, names, &cited, &reason, posture).await;
+            return None;
         }
     };
     let grantee = trail
         .peer_user
         .map_or_else(|| format!("uid:{uid}"), str::to_owned);
-    let launch_stamp = match &stamped {
-        None => GrantStamp::Client,
-        Some((agent, task)) => GrantStamp::Agent {
-            agent: agent.clone(),
-            task: task.clone(),
-        },
-    };
-    let grant_stamp = launch_stamp.clone();
+    let grant_stamp = grant_stamp(&stamped);
     let decided = crate::mutation::blocking(uid, timeout, move || {
         let decided_at = match &cited {
             None => now_ms(),
             Some(task) => match tasks.while_working(task, now_ms) {
                 Some(now) => now,
-                None => return refused(NOT_WORKING, Citation::default()),
+                None => return (refused(NOT_WORKING, Citation::default()), delegated, None),
             },
         };
         let workspace = match &delegated {
@@ -467,20 +630,24 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             decision,
             decided_at,
             conversation.as_deref(),
+            context.as_deref(),
             identity,
             (lane == Lane::Local).then_some(&local),
             &*signer,
         );
+        let (outcome, hold) = held_in(outcome, budget.as_ref(), uid);
         let who = Grantee {
             subject: grantee,
             uid,
             lane,
             stamp: grant_stamp,
         };
-        minted(outcome, &proxies, who, std::time::SystemTime::now())
+        let outcome = minted(outcome, &proxies, who, std::time::SystemTime::now());
+        (outcome, delegated, hold)
     })
     .await
-    .unwrap_or_else(|_| unevaluated());
+    .unwrap_or_else(|_| (unevaluated(), None, None));
+    let (decided, workspace, hold) = decided;
     match decided {
         Outcome::Refused {
             audit,
@@ -488,53 +655,45 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             posture,
         } => {
             refuse_tool_invoke(stream, trail, recorded, names, &cited, &audit, posture).await;
+            None
         }
         Outcome::Sealed {
             sealed,
             cited,
             mount,
             bearers,
-        } => {
-            launches.insert(
-                sealed.invocation,
-                crate::launch_ledger::Entry {
-                    uid,
-                    conversation: cited_conversation.clone(),
-                    deadline: std::time::UNIX_EPOCH + Duration::from_millis(sealed.deadline_ms),
-                    stamp: launch_stamp,
-                    lane,
-                },
-                std::time::SystemTime::now(),
-            );
-            let invocation = sealed.invocation.to_hex();
-            let mut rec = request_outcome_record(
-                trail.host,
-                trail.socket,
-                uid,
-                trail.peer_uri,
-                trail.peer_user,
-                cited.role,
-                cited.rule.as_ref(),
-                trail.session_id,
-                trail.seq.next(),
-                (ACTION, Some(&invocation), None),
-                ("permit", "authorized", "authorized"),
-                trail.au3_1,
-            );
-            rec.mount_rule = mount.and_then(|m| m.rule.as_ref().map(rule_audit));
-            rec.conversation = cited_conversation;
-            named.stamp(&mut rec);
-            trail
-                .deliver_launch(
-                    stream,
-                    &rec,
-                    bearers.payload(),
-                    cited.role,
-                    cited.rule.as_ref(),
-                    ACTION,
-                    vec![sealed.obligation],
-                )
-                .await;
+        } => Some(Decided {
+            sealed,
+            cited,
+            mount,
+            bearers,
+            named,
+            conversation: cited_conversation,
+            workspace,
+            hold,
+        }),
+    }
+}
+
+/// A sealed launch takes its place in `budget` before any identity is minted for it.
+fn held_in(
+    outcome: Outcome,
+    budget: Option<&Arc<crate::relay::RelayBudget>>,
+    uid: u32,
+) -> (Outcome, Option<crate::relay::RelayHold>) {
+    let (Some(budget), Outcome::Sealed { cited, .. }) = (budget, &outcome) else {
+        return (outcome, None);
+    };
+    match budget.take(uid) {
+        Ok(hold) => (outcome, Some(hold)),
+        Err(bound) => {
+            let cited = cited.clone();
+            let refused = Outcome::Refused {
+                audit: bound.audit().into(),
+                cited,
+                posture: Posture::Unavailable,
+            };
+            (refused, None)
         }
     }
 }
@@ -811,6 +970,7 @@ fn int(n: u64) -> Option<AttrValue> {
 pub(crate) fn seal(
     obligations: Vec<Obligation>,
     conversation: Option<&str>,
+    context: Option<&str>,
     workspace: Option<DirectoryIdentity>,
     now_ms: u64,
     local: Option<&LocalSite<'_>>,
@@ -869,6 +1029,9 @@ pub(crate) fn seal(
     p.insert(key::ISSUED, issued);
     if let Some(conversation) = conversation {
         p.insert(key::CONVERSATION, AttrValue::Str(conversation.to_string()));
+    }
+    if let Some(context) = context {
+        p.insert(key::SUBJECT_CONTEXT, AttrValue::Str(context.to_string()));
     }
     p.insert(key::WORKSPACE_MASK, AttrValue::List(patterns));
     if p.get(key::WORKSPACE_ROOT).is_some() {
@@ -973,11 +1136,12 @@ mod tests {
     fn seal_refuses_an_entry_with_no_deadline() {
         let signer = Recording::default();
         for ob in [launch(&[]), launch(&[(key::TIMEOUT, "soon")])] {
-            let got = seal(vec![ob], None, None, 0, None, &signer);
+            let got = seal(vec![ob], None, None, None, 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::NoDeadline));
         }
         let got = seal(
             vec![launch(&[(key::TIMEOUT, "1ms")])],
+            None,
             None,
             None,
             i64::MAX as u64,
@@ -1003,12 +1167,20 @@ mod tests {
             vec![timed(), mask(&[]), mask(&[])],
             vec![timed(), foreign],
         ] {
-            let got = seal(set, None, None, 0, None, &signer);
+            let got = seal(set, None, None, None, 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::Malformed));
         }
         let mut patternless = mask(&[]);
         patternless.params = Attributes::new();
-        let got = seal(vec![timed(), patternless], None, None, 0, None, &signer);
+        let got = seal(
+            vec![timed(), patternless],
+            None,
+            None,
+            None,
+            0,
+            None,
+            &signer,
+        );
         assert_eq!(got.err(), Some(SealRefusal::Malformed));
         assert!(signer.0.lock().unwrap().is_empty());
     }
@@ -1020,6 +1192,7 @@ mod tests {
         let sealed = seal(
             vec![mask(&["/w/.env"]), ob],
             Some("sentinel-771-conv"),
+            None,
             ID7,
             1_000,
             None,
@@ -1065,6 +1238,7 @@ mod tests {
         let sealed = seal(
             vec![launch(&[(key::LIFETIME_MAX, "10m")])],
             None,
+            None,
             ID7,
             0,
             None,
@@ -1088,13 +1262,23 @@ mod tests {
             vec![at(format!("{}ms", span + 1))],
             None,
             None,
+            None,
             5,
             None,
             &signer,
         );
         assert_eq!(got.err(), Some(SealRefusal::OverSpan));
         assert!(signer.0.lock().unwrap().is_empty());
-        let sealed = seal(vec![at(format!("{span}ms"))], None, None, 5, None, &signer).unwrap();
+        let sealed = seal(
+            vec![at(format!("{span}ms"))],
+            None,
+            None,
+            None,
+            5,
+            None,
+            &signer,
+        )
+        .unwrap();
         let p = &sealed.obligation.params;
         assert_eq!(p.get(key::ISSUED), Some(&WireAttr::Int(5)));
         assert_eq!(p.get(key::DEADLINE), Some(&WireAttr::Int(5 + span as i64)));
@@ -1108,7 +1292,7 @@ mod tests {
     fn seal_refuses_a_mounting_entry_with_no_workspace_identity() {
         let signer = Recording::default();
         let ob = launch(&[(key::TIMEOUT, "5m"), (key::WORKSPACE_ROOT, "/w")]);
-        let got = seal(vec![ob], None, None, 0, None, &signer);
+        let got = seal(vec![ob], None, None, None, 0, None, &signer);
         assert_eq!(got.err(), Some(SealRefusal::NoWorkspace));
         assert!(signer.0.lock().unwrap().is_empty());
     }
@@ -1127,7 +1311,7 @@ mod tests {
             },
         ] {
             let ob = launch(&[(key::TIMEOUT, "5m"), (key::WORKSPACE_ROOT, "/w")]);
-            let got = seal(vec![ob], None, Some(dir), 0, None, &signer);
+            let got = seal(vec![ob], None, None, Some(dir), 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::NoWorkspace), "{dir:?}");
         }
         assert!(signer.0.lock().unwrap().is_empty());
@@ -1139,6 +1323,7 @@ mod tests {
         let one = || {
             seal(
                 vec![launch(&[(key::TIMEOUT, "5m")])],
+                None,
                 None,
                 None,
                 0,
@@ -1155,6 +1340,7 @@ mod tests {
     fn an_unsigned_seal_is_refused() {
         let got = seal(
             vec![launch(&[(key::TIMEOUT, "5m")])],
+            None,
             None,
             None,
             0,
@@ -1325,7 +1511,7 @@ mod tests {
             audit,
             cited,
             posture,
-        } = sealed_or_refused(None, Some(0), None, None, None, &Defaulted)
+        } = sealed_or_refused(None, Some(0), None, None, None, None, &Defaulted)
         else {
             panic!("sealed");
         };
@@ -1454,7 +1640,7 @@ mod tests {
             mount_cited: None,
             audited: Default::default(),
         };
-        sealed_or_refused(Some(decision), Some(1_000), None, None, at, signer)
+        sealed_or_refused(Some(decision), Some(1_000), None, None, None, at, signer)
     }
 
     #[test]
@@ -1466,6 +1652,7 @@ mod tests {
                 "[2001:db8::1]:443",
                 "a.example:8080",
             ])],
+            None,
             None,
             None,
             1_000,
@@ -1482,6 +1669,7 @@ mod tests {
             vec![launch(&[(key::TIMEOUT, "5m"), (key::NETWORK_VIA, "none")])],
             None,
             None,
+            None,
             1_000,
             None,
             &signer,
@@ -1490,6 +1678,7 @@ mod tests {
         assert!(none.reach.is_none());
         let unspoken = seal(
             vec![launch(&[(key::TIMEOUT, "5m")])],
+            None,
             None,
             None,
             1_000,
@@ -1528,7 +1717,7 @@ mod tests {
             unset,
             unnamed,
         ] {
-            let got = seal(vec![ob], None, None, 0, None, &signer);
+            let got = seal(vec![ob], None, None, None, 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::Malformed));
         }
         assert!(signer.0.lock().unwrap().is_empty());
@@ -1799,11 +1988,12 @@ mod tests {
                 key::IMAGE_REF,
                 AttrValue::Str(format!("{name}@sha256:{}", "0".repeat(64))),
             );
-            let got = seal(vec![ob], None, None, 0, Some(&local(&site)), &signer);
+            let got = seal(vec![ob], None, None, None, 0, Some(&local(&site)), &signer);
             assert_eq!(got.err(), Some(SealRefusal::Registries), "{name}");
         }
         let unimaged = seal(
             vec![launch(&[(key::TIMEOUT, "5m")])],
+            None,
             None,
             None,
             0,
@@ -1822,6 +2012,7 @@ mod tests {
             vec![imaged(launch(&[(key::TIMEOUT, "5m")]))],
             None,
             None,
+            None,
             0,
             Some(&local(&site)),
             &signer,
@@ -1834,6 +2025,7 @@ mod tests {
         );
         let unsealed = seal(
             vec![imaged(launch(&[(key::TIMEOUT, "5m")]))],
+            None,
             None,
             None,
             0,
@@ -1854,6 +2046,7 @@ mod tests {
         };
         let got = seal(
             vec![imaged(launch(&[(key::TIMEOUT, "5m")]))],
+            None,
             None,
             None,
             0,

@@ -24,6 +24,25 @@ pub struct VaultToken {
     pub lease_duration: u64,
 }
 
+/// Why an AppRole login issued no token the caller holds: Vault denied the credentials
+/// (400 or 403), Vault answered with another 4xx, or the outcome is unknown (a 5xx,
+/// which a proxy or a Vault failing after the token was made can return, transport,
+/// timeout, an unreadable answer), so Vault may have issued one.
+#[derive(Debug)]
+pub(crate) enum LoginRefusal {
+    Denied(VaultError),
+    Refused(VaultError),
+    Unknown(VaultError),
+}
+
+impl LoginRefusal {
+    pub(crate) fn into_error(self) -> VaultError {
+        match self {
+            LoginRefusal::Denied(e) | LoginRefusal::Refused(e) | LoginRefusal::Unknown(e) => e,
+        }
+    }
+}
+
 /// AppRole auth over a standing raw SecretID (ADR-0018).
 pub struct AppRoleAuth {
     pub role_id: String,
@@ -40,6 +59,10 @@ impl AppRoleAuth {
 
     /// Direct AppRole login with the standing SecretID — no unwrap step.
     pub async fn authenticate(&self, client: &VaultClient) -> Result<VaultToken, VaultError> {
+        self.log_in(client).await.map_err(LoginRefusal::into_error)
+    }
+
+    pub(crate) async fn log_in(&self, client: &VaultClient) -> Result<VaultToken, LoginRefusal> {
         let auth = vaultrs::auth::approle::login(
             client,
             &self.approle_mount,
@@ -47,9 +70,20 @@ impl AppRoleAuth {
             self.secret_id.expose(),
         )
         .await
-        .map_err(|e| VaultError::Auth(crate::vault_error_text(&e)))?;
+        .map_err(|e| {
+            let answer = match e {
+                vaultrs::error::ClientError::APIError {
+                    code: 400 | 403, ..
+                } => LoginRefusal::Denied,
+                vaultrs::error::ClientError::APIError { code, .. } if code < 500 => {
+                    LoginRefusal::Refused
+                }
+                _ => LoginRefusal::Unknown,
+            };
+            answer(VaultError::Auth(crate::vault_error_text(&e)))
+        })?;
         let client_token = MaknaeSecret::new(Zeroizing::new(auth.client_token))
-            .map_err(|e| secret_error("client token", e))?;
+            .map_err(|e| LoginRefusal::Unknown(secret_error("client token", e)))?;
         Ok(VaultToken {
             client_token,
             renewable: auth.renewable,

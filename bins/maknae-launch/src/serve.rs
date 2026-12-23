@@ -31,7 +31,6 @@ pub const MAX_LAUNCHERS: usize = 4096;
 pub const LAUNCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IDLE_EXIT: Duration = Duration::from_secs(300);
 const TICK: Duration = Duration::from_secs(1);
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 pub type PeerUid = Arc<dyn Fn(&UnixStream) -> io::Result<u32> + Send + Sync>;
 
@@ -50,45 +49,6 @@ impl std::fmt::Display for ServeError {
 
 pub fn peer_uid() -> PeerUid {
     Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum AcceptStep {
-    Retry,
-    BackOff,
-    Fatal,
-}
-
-pub fn accept_step(e: &io::Error) -> AcceptStep {
-    let raw = e.raw_os_error();
-    if raw == Some(rustix::io::Errno::MFILE.raw_os_error())
-        || raw == Some(rustix::io::Errno::NFILE.raw_os_error())
-    {
-        return AcceptStep::BackOff;
-    }
-    match e.kind() {
-        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => AcceptStep::Retry,
-        _ => AcceptStep::Fatal,
-    }
-}
-
-pub fn refusal_code(why: Refusal) -> LaunchRefusalCode {
-    match why {
-        Refusal::BadSignature(_) => LaunchRefusalCode::BadSignature,
-        Refusal::Replayed => LaunchRefusalCode::Replayed,
-        Refusal::Expired => LaunchRefusalCode::Expired,
-        Refusal::Issued => LaunchRefusalCode::Issued,
-        Refusal::Seen => LaunchRefusalCode::Seen,
-        Refusal::Stops => LaunchRefusalCode::Stops,
-        Refusal::Frame => LaunchRefusalCode::Frame,
-        Refusal::Credentials => LaunchRefusalCode::Credentials,
-        Refusal::NotMine => LaunchRefusalCode::NotMine,
-        Refusal::WorkspaceMismatch => LaunchRefusalCode::WorkspaceMismatch,
-        Refusal::Inputs => LaunchRefusalCode::Inputs,
-        Refusal::UnknownLauncher => LaunchRefusalCode::UnknownLauncher,
-        Refusal::Clock => LaunchRefusalCode::Clock,
-        Refusal::Full => LaunchRefusalCode::Full,
-    }
 }
 
 pub async fn serve(
@@ -189,7 +149,6 @@ enum First {
 /// A launch the gate admitted and `Accepted` was said for; its exit goes back on `stream`.
 pub struct Accepted {
     pub stream: std::os::unix::net::UnixStream,
-    pub open: LaunchOpen,
     pub admitted: Admitted,
     pub signed: WireObligation,
     pub credentials: LockedCredentials,
@@ -226,11 +185,11 @@ async fn accept_until_idle(
                     let open = Active::new(&shared.active);
                     tokio::spawn(connection(Arc::clone(&shared), stream, open));
                 }
-                Err(e) => match accept_step(&e) {
-                    AcceptStep::Retry => {}
-                    AcceptStep::BackOff => tokio::time::sleep(ACCEPT_BACKOFF).await,
-                    AcceptStep::Fatal => return Err(ServeError::Accept(e)),
-                },
+                Err(e) => {
+                    if let Err(e) = maknae_launch_gate::accept::accepted::<()>(Err(e)).await {
+                        return Err(ServeError::Accept(e));
+                    }
+                }
             },
             _ = ticks.tick() => shared.gate.tick(),
             _ = active.changed() => {}
@@ -407,7 +366,7 @@ impl Shared {
     async fn control(&self, mut stream: UnixStream, first: ControlUp) {
         let launcher = match first {
             ControlUp::Hello { launcher } if self.hello(launcher) => launcher,
-            ControlUp::Hello { .. } | ControlUp::StopTask { .. } | ControlUp::StopAll { .. } => {
+            ControlUp::Hello { .. } | ControlUp::StopAll { .. } => {
                 let _ = write_async(&mut stream, &ControlDown::Refused).await;
                 return;
             }
@@ -419,20 +378,6 @@ impl Shared {
                 .and_then(|frame| decode_frame::<ControlUp>(&frame).map_err(io::Error::other));
             let gate = Arc::clone(&self.gate);
             let answer = match up {
-                Ok(ControlUp::StopTask { task, through }) => {
-                    match tokio::task::spawn_blocking(move || {
-                        gate.stop_task(launcher, task, through)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => Some(ControlDown::Done),
-                        Ok(Err(_)) => {
-                            let _ = write_async(&mut stream, &ControlDown::Refused).await;
-                            None
-                        }
-                        Err(_) => None,
-                    }
-                }
                 Ok(ControlUp::StopAll { through }) => {
                     tokio::task::spawn_blocking(move || gate.stop_all(launcher, through))
                         .await
@@ -506,7 +451,7 @@ impl Shared {
         let reg = match self.gate.register(open.launcher, open.seq) {
             Ok(reg) => reg,
             Err(why) => {
-                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                let _ = reply(&mut stream, &refused(why.code()));
                 return None;
             }
         };
@@ -514,7 +459,7 @@ impl Shared {
             Ok(frames) => frames,
             Err(why) => {
                 self.gate.refuse(reg, why);
-                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                let _ = reply(&mut stream, &refused(why.code()));
                 return None;
             }
         };
@@ -532,14 +477,13 @@ impl Shared {
         ) {
             Ok(admitted) => admitted,
             Err(why) => {
-                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                let _ = reply(&mut stream, &refused(why.code()));
                 return None;
             }
         };
         let _ = reply(&mut stream, &LaunchDown::Accepted);
         Some(Accepted {
             stream,
-            open,
             admitted,
             signed,
             credentials,
@@ -588,7 +532,6 @@ pub async fn run(
 ) {
     let Accepted {
         mut stream,
-        open,
         admitted,
         signed,
         credentials,
@@ -602,8 +545,6 @@ pub async fn run(
         None => {
             let started = target
                 .start(LaunchRequest {
-                    launcher: open.launcher,
-                    seq: open.seq,
                     admitted: &admitted,
                     signed: &signed,
                     credentials: &credentials,
@@ -831,26 +772,6 @@ mod switches {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_vault::launch_sig::LaunchSignatureError;
-
-    #[test]
-    fn an_accept_error_retries_backs_off_or_ends_by_its_cause() {
-        let raw = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
-        let cases = [
-            (raw(rustix::io::Errno::CONNABORTED), AcceptStep::Retry),
-            (raw(rustix::io::Errno::INTR), AcceptStep::Retry),
-            (io::ErrorKind::Interrupted.into(), AcceptStep::Retry),
-            (io::ErrorKind::ConnectionAborted.into(), AcceptStep::Retry),
-            (raw(rustix::io::Errno::MFILE), AcceptStep::BackOff),
-            (raw(rustix::io::Errno::NFILE), AcceptStep::BackOff),
-            (raw(rustix::io::Errno::BADF), AcceptStep::Fatal),
-            (raw(rustix::io::Errno::INVAL), AcceptStep::Fatal),
-            (io::Error::other("sentinel-806"), AcceptStep::Fatal),
-        ];
-        for (i, (e, want)) in cases.into_iter().enumerate() {
-            assert_eq!(accept_step(&e), want, "case {i}");
-        }
-    }
 
     fn numbered(n: u16) -> LauncherId {
         let mut id = [0xa0; 16];
@@ -891,34 +812,5 @@ mod tests {
                 code: LaunchRefusalCode::Image
             }
         );
-    }
-
-    #[test]
-    fn each_refusal_travels_as_its_own_code() {
-        let pairs = [
-            (
-                Refusal::BadSignature(LaunchSignatureError::Unsigned),
-                LaunchRefusalCode::BadSignature,
-            ),
-            (Refusal::Replayed, LaunchRefusalCode::Replayed),
-            (Refusal::Expired, LaunchRefusalCode::Expired),
-            (Refusal::Issued, LaunchRefusalCode::Issued),
-            (Refusal::Seen, LaunchRefusalCode::Seen),
-            (Refusal::Stops, LaunchRefusalCode::Stops),
-            (Refusal::Frame, LaunchRefusalCode::Frame),
-            (Refusal::Credentials, LaunchRefusalCode::Credentials),
-            (Refusal::NotMine, LaunchRefusalCode::NotMine),
-            (
-                Refusal::WorkspaceMismatch,
-                LaunchRefusalCode::WorkspaceMismatch,
-            ),
-            (Refusal::Inputs, LaunchRefusalCode::Inputs),
-            (Refusal::UnknownLauncher, LaunchRefusalCode::UnknownLauncher),
-            (Refusal::Clock, LaunchRefusalCode::Clock),
-            (Refusal::Full, LaunchRefusalCode::Full),
-        ];
-        for (why, code) in pairs {
-            assert_eq!(refusal_code(why), code, "{why:?}");
-        }
     }
 }

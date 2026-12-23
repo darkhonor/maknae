@@ -587,6 +587,23 @@ impl Fixture {
     pub fn launches(&self) -> Arc<maknae_kernel::launch_ledger::LaunchLedger> {
         Arc::clone(&self.daemon.launches)
     }
+    pub fn with_launching(mut self, launching: maknae_kernel::launch_order::Launching) -> Self {
+        self.daemon.launching = launching;
+        self
+    }
+    /// The same daemon after a restart: its launch ledger is empty.
+    pub fn restarted(mut self) -> Self {
+        self.daemon.launches = Arc::default();
+        self
+    }
+    pub fn with_runtime_mode(self, mode: maknae_config::RuntimeMode) -> Self {
+        let file = maknae_config::LaunchFile {
+            mode,
+            ..maknae_config::LaunchFile::default()
+        };
+        *self.daemon.pulls.launch.write().unwrap() = Arc::new(file);
+        self
+    }
     pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
         self.signer = Some(signer);
         self
@@ -854,7 +871,7 @@ impl Fixture {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    fn start_in<P>(
+    pub fn start_in<P>(
         &self,
         session: Arc<maknae_kernel::SessionRecord>,
         authz: Arc<P>,
@@ -926,6 +943,25 @@ impl Fixture {
             self.take_turns,
         )
     }
+    /// [`Self::connect_egress`] under `live`.
+    pub fn connect_live(
+        &self,
+        fds: maknae_io::DelegatedFds,
+        records: Arc<impl AuditEmit + Send + Sync + 'static>,
+        live: Arc<maknae_kernel::LiveConfig>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        self.serve(
+            Arc::new(self.session()),
+            self.authorizer(),
+            live,
+            fds,
+            records,
+            maknae_config::transport_from_section(None).unwrap(),
+            maknae_kernel::unavailable_egress(),
+            maknae_kernel::AttemptCaps::default(),
+            self.take_turns,
+        )
+    }
     fn admission(&self) -> maknae_kernel::AgentAdmission {
         let mut admission = self.daemon.clone();
         if let Some(signer) = &self.signer {
@@ -985,6 +1021,40 @@ impl Fixture {
             served.await
         });
         (client, task)
+    }
+    /// One request served as `start` serves it, under a kernel whose stop is `stop`.
+    pub fn start_until_stopped(
+        &self,
+        verb: Verb,
+        records: Arc<impl AuditEmit + Send + Sync + 'static>,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+        Vec<u8>,
+    ) {
+        let (client, server) = tokio::io::duplex(65536);
+        let served = maknae_kernel::handle_until_stopped(
+            server,
+            Arc::new(self.session()),
+            maknae_kernel::FactsGate::allow_as(self.peer_user.clone(), self.requester_home.clone()),
+            records,
+            maknae_config::transport_from_section(None).unwrap(),
+            self.authorizer(),
+            Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+            maknae_io::DelegatedFds::new(4),
+            no_baseline(),
+            Arc::clone(&self.conversations),
+            self.admission(),
+            stop,
+        );
+        let body = maknae_proto::encode_request(&maknae_proto::Request {
+            task: None,
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            verb,
+        })
+        .unwrap();
+        (client, tokio::spawn(served), body)
     }
     pub async fn open_conversation(&self) -> String {
         let cwd = self.root.join("work");
@@ -1379,6 +1449,20 @@ pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     maknae_proto::write_frame(w, class, body).await
 }
 
+/// The next frame, past a `ToolRun`'s ask for its credentials.
+pub async fn read_answer<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> Result<Vec<u8>, maknae_proto::ProtoFrameError> {
+    let frame = read_frame(r, max).await?;
+    match maknae_proto::decode_response(&frame).map(|r| r.result) {
+        Ok(maknae_proto::RespResult::Ok(maknae_proto::Payload::RunCredentials { .. })) => {
+            read_frame(r, max).await
+        }
+        _ => Ok(frame),
+    }
+}
+
 pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
     max: usize,
@@ -1387,6 +1471,7 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         control: max,
         attempt: max,
         prompt: max,
+        launch_input: 0,
     };
     let (_, mut body) = maknae_proto::read_frame_zeroizing(r, &caps).await?;
     Ok(std::mem::take(&mut *body))

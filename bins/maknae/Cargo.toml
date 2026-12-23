@@ -93,3 +93,6 @@ maknae-crypto = { path = "../../crates/maknae-crypto" }
 # maknae-loop, which `cli.rs` and `agent.rs` now reach them through; `maknae-io` stays a
 # direct dependency for `enroll/`, `reseed`, `policy_sync` and `audit_readers`. #421's
 # real-buffer test and its dev-dependencies moved to maknae-loop with the code it tests.)
+
+[dev-dependencies]
+maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }

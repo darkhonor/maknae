@@ -280,15 +280,6 @@ impl CredentialSlot {
 /// let _ = format!("{lc:?}");
 /// ```
 ///
-/// ```compile_fail,E0624
-/// use maknae_io::credential::{CredentialSlot, LaunchCredentials};
-/// use maknae_io::{MaknaeSecretBytes, Zeroizing};
-/// let mut lc = LaunchCredentials::new([0; 16]);
-/// let c = MaknaeSecretBytes::new(Zeroizing::new(b"t".to_vec())).unwrap().into_delivered();
-/// c.deliver_to(&mut lc, CredentialSlot::Netrc).unwrap();
-/// let _ = lc.encode();
-/// ```
-///
 /// ```compile_fail,E0277
 /// use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 /// use maknae_io::{MaknaeSecretBytes, Zeroizing};
@@ -345,7 +336,7 @@ pub enum DecodeError {
 /// One frame: the 4-byte tag, the invocation, the count, at most `MAX_CREDENTIALS` entries of a
 /// tag, a name, a length and the value, and at most one nameless entry each for the proxy
 /// identity and the pull identity.
-pub(crate) const MAX_FRAME: usize = 4
+pub const MAX_FRAME: usize = 4
     + 16
     + 1
     + MAX_CREDENTIALS * (2 + MAX_NAME + 4 + MAX_SECRET_BYTES)
@@ -422,6 +413,11 @@ impl LaunchCredentials {
 
     pub fn carries_pull_identity(&self) -> bool {
         self.pull_identity.is_some()
+    }
+
+    /// A proxy or pull bearer travels in the frame.
+    pub fn carries_identity(&self) -> bool {
+        self.carries_proxy_identity() || self.carries_pull_identity()
     }
 
     /// False when no pull identity travels.
@@ -508,7 +504,7 @@ impl LaunchCredentials {
         builder.build()
     }
 
-    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         let len = FRAME_TAG.len()
             + self.invocation.len()
             + 1
@@ -549,7 +545,7 @@ impl LaunchCredentials {
         out
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader(bytes);
         if r.take(FRAME_TAG.len())? != FRAME_TAG {
             return Err(DecodeError::BadTag);
@@ -679,6 +675,12 @@ impl LaunchCredentials {
 impl LockedCredentials {
     pub fn credentials(&self) -> &LaunchCredentials {
         &self.credentials
+    }
+
+    /// Names the launch the credentials are for; the invocation is not secret, so no locked value
+    /// moves.
+    pub fn bind_to(&mut self, invocation: [u8; 16]) {
+        self.credentials.invocation = invocation;
     }
 }
 
@@ -928,6 +930,20 @@ mod tests {
         b.extend_from_slice(&(value.len() as u32).to_be_bytes());
         b.extend_from_slice(value);
         b
+    }
+
+    #[test]
+    fn a_frame_carries_an_identity_when_either_bearer_travels() {
+        assert!(!sample().carries_identity());
+        assert!(with_identity(sample()).carries_identity());
+        let mut pulled = sample();
+        secret(PULL).deliver_as_pull_identity(&mut pulled);
+        assert!(pulled.carries_identity());
+        let mut image = sample();
+        secret(b"registry-secret")
+            .deliver_to(&mut image, CredentialSlot::ImagePull)
+            .unwrap();
+        assert!(!image.carries_identity());
     }
 
     #[test]
@@ -1495,6 +1511,30 @@ mod tests {
     }
 
     #[test]
+    fn the_largest_bundle_carries_every_kind_of_entry_at_its_longest() {
+        let LaunchCredentials {
+            invocation: _,
+            entries,
+            proxy_identity,
+            pull_identity,
+        } = largest();
+        assert!(proxy_identity.is_some() && pull_identity.is_some());
+        let longest = |slot: &CredentialSlot| match slot {
+            CredentialSlot::EnvVar(_) | CredentialSlot::File(_) => MAX_NAME,
+            CredentialSlot::GitCredentialHelper
+            | CredentialSlot::CargoCredentialProvider
+            | CredentialSlot::Netrc
+            | CredentialSlot::ImagePull => 0,
+        };
+        assert_eq!(entries.len(), MAX_CREDENTIALS);
+        for (slot, cred) in &entries {
+            assert_eq!(slot.name().len(), longest(slot));
+            assert_eq!(slot.name().len(), MAX_NAME);
+            assert_eq!(cred.expose().len(), MAX_SECRET_BYTES);
+        }
+    }
+
+    #[test]
     fn every_nameless_slot_round_trips() {
         let mut lc = LaunchCredentials::new([2; 16]);
         for slot in [
@@ -1604,6 +1644,25 @@ mod tests {
             .iter()
             .all(|e| !matches!(e, LockEvent::Unlock(_))
                 || t.iter().position(|x| x == e).unwrap() > wipe));
+    }
+
+    #[test]
+    fn binding_locked_credentials_names_the_launch_and_moves_no_value() {
+        use crate::host_memory::LockEvent;
+        let (locks, trace) = RamLocks::traced(None);
+        let mut locked = two().lock_in_ram(&locks).unwrap();
+        let before = trace.lock().unwrap().clone();
+        let value = locked.credentials().proxy_identity().unwrap().as_ptr();
+        locked.bind_to([0x87; 16]);
+        assert_eq!(locked.credentials().invocation(), [0x87; 16]);
+        assert_eq!(&locked.credentials().encode()[4..20], &[0x87; 16]);
+        assert_eq!(
+            locked.credentials().proxy_identity().unwrap().as_ptr(),
+            value
+        );
+        assert_eq!(locked.credentials().slots().count(), 2);
+        assert_eq!(*trace.lock().unwrap(), before);
+        assert!(!before.contains(&LockEvent::Wipe));
     }
 
     #[test]

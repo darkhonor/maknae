@@ -145,6 +145,7 @@ fn request_caps(
         control: CONTROL_REQUEST_MAX,
         attempt: ATTEMPT_REQUEST_MAX,
         prompt,
+        launch_input: 0,
     }
 }
 
@@ -153,7 +154,7 @@ pub(crate) fn class_wait(
     transport: &maknae_config::TransportConfig,
 ) -> std::time::Duration {
     match class {
-        maknae_proto::FrameClass::Prompt => {
+        maknae_proto::FrameClass::Prompt | maknae_proto::FrameClass::LaunchInput => {
             std::time::Duration::from_millis(
                 maknae_config::EGRESS_DEADLINE_MS_MAX + maknae_config::TRANSPORT_TIMEOUT_MS_MAX,
             ) + PROMPT_REPLY_MARGIN
@@ -191,9 +192,9 @@ fn request_write_bound(
         maknae_proto::FrameClass::Control => {
             std::time::Duration::from_millis(transport.read_timeout_ms)
         }
-        maknae_proto::FrameClass::Attempt | maknae_proto::FrameClass::Prompt => {
-            maknae_config::content_write_bound(transport)
-        }
+        maknae_proto::FrameClass::Attempt
+        | maknae_proto::FrameClass::Prompt
+        | maknae_proto::FrameClass::LaunchInput => maknae_config::content_write_bound(transport),
     }
 }
 
@@ -211,7 +212,9 @@ async fn send_request_frame<S: tokio::io::AsyncWrite + Unpin>(
                     "request write to the daemon stalled for {}ms (daemon not reading?)",
                     bound.as_millis()
                 ),
-                maknae_proto::FrameClass::Attempt | maknae_proto::FrameClass::Prompt => format!(
+                maknae_proto::FrameClass::Attempt
+                | maknae_proto::FrameClass::Prompt
+                | maknae_proto::FrameClass::LaunchInput => format!(
                     "request write to the daemon stalled for {}ms (read_timeout_ms {}ms + group lookup {}ms + admission audit {}ms); daemon not reading?",
                     bound.as_millis(),
                     transport.read_timeout_ms,
@@ -237,7 +240,9 @@ async fn await_reply<S: tokio::io::AsyncRead + Unpin>(
                 "no response from daemon within {}ms; it may be slow admitting the connection or re-checking the session (the session-fact lookups at connect and at the request, or the admission audit)",
                 wait.as_millis()
             ),
-            maknae_proto::FrameClass::Attempt | maknae_proto::FrameClass::Prompt => format!(
+            maknae_proto::FrameClass::Attempt
+            | maknae_proto::FrameClass::Prompt
+            | maknae_proto::FrameClass::LaunchInput => format!(
                 "no response from daemon within {}ms (stalled?)",
                 wait.as_millis()
             ),
@@ -564,6 +569,122 @@ pub(crate) async fn send_configured<S: Wire>(
         .map_err(failure(true, false))?;
     let response = decode_response(&reply).map_err(|e| failure(true, true)(e.to_string()))?;
     configured_reply(response).map_err(failure(true, true))
+}
+
+/// What a `ToolRun` or `ToolReattach` was answered: a `ToolRun`'s ask for its credentials,
+/// `RunStarted`, each with the stream still open both ways, or the kernel's refusal.
+pub(crate) enum RunOpened<S> {
+    Asked(Asking<S>),
+    Started(
+        S,
+        maknae_proto::InvocationId,
+        maknae_proto::run_order::Release,
+    ),
+    Refused,
+}
+
+/// A `ToolRun` the kernel asked for its credentials.
+pub(crate) struct Asking<S> {
+    stream: S,
+    reply: RunReply,
+    pub(crate) own_forge: Option<maknae_proto::run_order::OwnForge>,
+}
+
+struct RunReply {
+    class: maknae_proto::FrameClass,
+    wait: std::time::Duration,
+    caps: FrameCaps,
+}
+
+/// Sends `verb`, a `ToolRun` or a `ToolReattach`, with `workspace` delegated, and reads its
+/// first answer.
+pub(crate) async fn open_run<S: Wire>(
+    connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
+    task: Option<maknae_proto::TaskId>,
+    verb: maknae_proto::Verb,
+    workspace: Option<std::os::fd::OwnedFd>,
+    transport: &maknae_config::TransportConfig,
+) -> Result<RunOpened<S>, String> {
+    let mut stream = connected(connect, transport).await?;
+    if let Some(fd) = workspace {
+        if !stream.arm(fd) {
+            return Err("the workspace descriptor could not be delegated".into());
+        }
+    }
+    let class = class_of(&verb);
+    let cap = request_caps(&verb, transport).cap(class);
+    let reply = RunReply {
+        class,
+        wait: reply_wait(&verb, transport),
+        caps: reply_caps(&verb, transport),
+    };
+    let request = Request {
+        task,
+        protocol_version: PROTOCOL_VERSION,
+        verb,
+    };
+    let body = encode_request_zeroizing(&request, cap).map_err(|e| e.to_string())?;
+    drop(request);
+    let _written = send_request_frame(&mut stream, class, &body, transport).await?;
+    run_answer(stream, reply).await
+}
+
+/// A `ToolRun`'s credential frame and inputs, sent once the kernel asked, and its answer.
+pub(crate) async fn send_run_inputs<S: Wire>(
+    asking: Asking<S>,
+    credentials: &maknae_io::credential::LaunchCredentials,
+    inputs: &maknae_proto::launch_wire::LaunchInputsWire,
+    transport: &maknae_config::TransportConfig,
+) -> Result<RunOpened<S>, String> {
+    let Asking {
+        mut stream, reply, ..
+    } = asking;
+    let bound = request_write_bound(maknae_proto::FrameClass::LaunchInput, transport);
+    let frame = maknae_proto::launch_wire::encode_frame(inputs).map_err(|e| e.to_string())?;
+    let written = tokio::time::timeout(bound, async {
+        maknae_launch_gate::credential_frame::write_credentials(&mut stream, credentials)
+            .await
+            .map_err(|e| e.to_string())?;
+        write_frame(
+            &mut stream,
+            maknae_proto::FrameClass::LaunchInput,
+            &frame[4..],
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => return Err(why),
+        Err(_) => {
+            return Err(format!(
+                "the launch inputs did not reach the daemon within {}ms",
+                bound.as_millis()
+            ))
+        }
+    }
+    run_answer(stream, reply).await
+}
+
+async fn run_answer<S: Wire>(mut stream: S, reply: RunReply) -> Result<RunOpened<S>, String> {
+    let frame = await_reply(&mut stream, reply.class, reply.wait, &reply.caps).await?;
+    let response = decode_response(&frame).map_err(|e| e.to_string())?;
+    match response.result {
+        RespResult::Ok(Payload::RunCredentials { own_forge }) => Ok(RunOpened::Asked(Asking {
+            stream,
+            reply,
+            own_forge,
+        })),
+        RespResult::Ok(Payload::RunStarted {
+            invocation,
+            release,
+        }) => Ok(RunOpened::Started(stream, invocation, release)),
+        RespResult::Ok(payload) => Err(format!(
+            "protocol error: unexpected reply to a tool run: {payload:?}"
+        )),
+        RespResult::Err(_) => Ok(RunOpened::Refused),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,6 +1035,7 @@ mod tests {
                 control: 1 << 26,
                 attempt: 1 << 26,
                 prompt: 1 << 26,
+                launch_input: 0,
             };
             let (class, request) = maknae_proto::read_frame_zeroizing(&mut daemon, &wide)
                 .await

@@ -303,6 +303,7 @@ const DISCLOSABLE: &[&str] = &[
     "vault.addr",
     "vault.approle_mount",
     "vault.pki_int_mount",
+    "vault.runner_approle_path",
     "vault.deployment_id",
     "vault.user_auth",
     "vault.user_auth.type",
@@ -363,6 +364,8 @@ const DISCLOSABLE: &[&str] = &[
     "transport.prompt_max_bytes",
     "transport.handshake_timeout_ms",
     "transport.read_timeout_ms",
+    "transport.relay_max_launches",
+    "transport.relay_max_per_uid",
     "deployment.mode",
     "deployment.account_source",
     "board.enabled",
@@ -760,6 +763,7 @@ pub struct ResolvedSettings<'a> {
     /// mount in active use, which is the MASK/NOT_SET conflation inverted.
     pub vault_approle_mount: Option<String>,
     pub vault_pki_int_mount: Option<String>,
+    pub vault_runner_approle_path: Option<String>,
     pub vault_user_auth_type: Option<String>,
     pub vault_user_auth_mount: Option<String>,
     pub vault_plane_key: Option<String>,
@@ -801,6 +805,7 @@ pub fn effective_view(
         &[
             ("approle_mount", r.vault_approle_mount.clone()),
             ("pki_int_mount", r.vault_pki_int_mount.clone()),
+            ("runner_approle_path", r.vault_runner_approle_path.clone()),
             ("user_auth.type", r.vault_user_auth_type.clone()),
             ("user_auth.mount", r.vault_user_auth_mount.clone()),
             ("plane_key", r.vault_plane_key.clone()),
@@ -833,6 +838,14 @@ pub fn effective_view(
             (
                 "read_timeout_ms",
                 Some(r.transport.read_timeout_ms.to_string()),
+            ),
+            (
+                "relay_max_launches",
+                Some(r.transport.relay_max_launches.to_string()),
+            ),
+            (
+                "relay_max_per_uid",
+                Some(r.transport.relay_max_per_uid.to_string()),
             ),
         ],
     );
@@ -1211,6 +1224,7 @@ mod tests {
                 audit: &audit,
                 vault_approle_mount: None,
                 vault_pki_int_mount: None,
+                vault_runner_approle_path: None,
                 vault_user_auth_type: None,
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
@@ -1236,6 +1250,7 @@ mod tests {
                 audit: &audit_set,
                 vault_approle_mount: None,
                 vault_pki_int_mount: None,
+                vault_runner_approle_path: None,
                 vault_user_auth_type: None,
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
@@ -1266,6 +1281,7 @@ mod tests {
                 audit: &audit,
                 vault_approle_mount: Some("maknae-approle".into()),
                 vault_pki_int_mount: Some("maknae-pki-int".into()),
+                vault_runner_approle_path: Some("maknae-runner-approle".into()),
                 vault_user_auth_type: Some("userpass".into()),
                 vault_user_auth_mount: Some("maknae-userpass".into()),
                 vault_plane_key: Some("ml-dsa-87".into()),
@@ -1277,6 +1293,7 @@ mod tests {
         assert_eq!(v["audit"]["jsonl_path"], "/var/log/maknae/audit.jsonl");
         assert_eq!(v["vault"]["approle_mount"], "maknae-approle");
         assert_eq!(v["vault"]["pki_int_mount"], "maknae-pki-int");
+        assert_eq!(v["vault"]["runner_approle_path"], "maknae-runner-approle");
         assert_eq!(v["vault"]["plane_key"], "ml-dsa-87");
         assert_eq!(v["vault"]["user_auth.type"], "userpass");
         assert_eq!(v["vault"]["user_auth.mount"], "maknae-userpass");
@@ -1331,6 +1348,7 @@ mod tests {
                 audit: &audit,
                 vault_approle_mount: None,
                 vault_pki_int_mount: None,
+                vault_runner_approle_path: None,
                 vault_user_auth_type: None,
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
@@ -1358,6 +1376,7 @@ mod tests {
                 audit: &audit,
                 vault_approle_mount: None,
                 vault_pki_int_mount: None,
+                vault_runner_approle_path: None,
                 vault_user_auth_type: None,
                 vault_user_auth_mount: None,
                 vault_plane_key: None,

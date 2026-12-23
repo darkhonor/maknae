@@ -18,6 +18,7 @@ maknae-proto = { path = "../../crates/maknae-proto" }
 maknae-seal = { path = "../../crates/maknae-seal" }
 maknae-crypto = { path = "../../crates/maknae-crypto" }
 maknae-vault = { path = "../../crates/maknae-vault" }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
 maknae-io = { path = "../../crates/maknae-io" }
 # #240a D4-A, maintainer ruling 2026-09-12 (option b). Adopting an inherited
 # listening fd requires `UnixListener::from_raw_fd`, which is `unsafe`, and
@@ -32,10 +33,13 @@ listenfd = "=1.0.2"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # The provider call and the Vault read are futures; one multi-thread runtime is
 # driven by each connection's thread (#321).
-tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "net"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "net", "io-util", "sync", "macros", "signal"] }
 
 nix = { version = "0.32", default-features = false, features = ["user", "poll"] }
 
 [dev-dependencies]
+nix = { version = "0.32", default-features = false, features = ["user", "poll", "signal"] }
 maknae-deputy = { path = "../../crates/maknae-deputy", features = ["test-support"] }
+maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
 tempfile = "3"

@@ -9,9 +9,8 @@ resource "vault_mount" "transit" {
 }
 
 resource "vault_auth_backend" "egress_approle" {
-  count = local.minting ? 1 : 0
-  type  = "approle"
-  path  = var.egress_approle_path
+  type = "approle"
+  path = var.egress_approle_path
 }
 
 resource "vault_policy" "egress_minting" {
@@ -24,10 +23,9 @@ resource "vault_policy" "egress_minting" {
 }
 
 resource "vault_approle_auth_backend_role" "egress" {
-  count                   = local.minting ? 1 : 0
-  backend                 = vault_auth_backend.egress_approle[0].path
+  backend                 = vault_auth_backend.egress_approle.path
   role_name               = "maknae-egress"
-  token_policies          = [vault_policy.egress_minting[0].name]
+  token_policies          = local.minting ? [vault_policy.member["maknae-egress"].name, vault_policy.egress_minting[0].name] : [vault_policy.member["maknae-egress"].name]
   token_ttl               = var.egress_token_ttl
   token_max_ttl           = var.egress_token_max_ttl
   token_explicit_max_ttl  = var.egress_token_max_ttl

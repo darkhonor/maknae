@@ -179,6 +179,7 @@ mod tests {
                 deadline: at(1_000),
                 stamp: GrantStamp::Client,
                 lane: Lane::Local,
+                binding: None,
             },
             at(10),
         );

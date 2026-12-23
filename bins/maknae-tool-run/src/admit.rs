@@ -1,29 +1,21 @@
-//! Who the runner serves: the peer's uid, its live group and class, the bounds on connections and
+//! Whom the runner launches for: the signed subject's uid, its live group and class, the bound on
 //! lookups, and the per-uid gate every launch is admitted through.
 use crate::Audience;
 use maknae_crypto::CryptoError;
-use maknae_io::credential::LaunchCredentials;
 use maknae_io::placement::PlacementError;
 use maknae_io::{AnchorRequired, StrategyPref};
-use maknae_launch_gate::{
-    Admitted, Clock, Gate, GateError, LaunchInputs, Refusal, Registration, MAX_CONCURRENT_LAUNCHES,
-};
-use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
+use maknae_launch_gate::{Clock, Gate, GateError};
 use maknae_vault::TrustBundle;
 use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const LOOKUP_BOUND: Duration = Duration::from_secs(5);
 pub const LOOKUPS_IN_FLIGHT: usize = 8;
 pub const LOOKUPS_IN_FLIGHT_PER_UID: usize = LOOKUPS_IN_FLIGHT / 2;
-pub const PER_UID: usize = MAX_CONCURRENT_LAUNCHES;
-pub const PER_SOCKET: usize = 4 * MAX_CONCURRENT_LAUNCHES;
-pub const AWAITING_PER_UID: usize = MAX_CONCURRENT_LAUNCHES;
 pub const GATE_DIR: &str = "gate";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,29 +23,9 @@ pub enum RunnerRefusal {
     Root,
     NotInGroup(&'static str),
     WrongClass,
+    Service,
     Lookup,
     Busy,
-    Gate(Refusal),
-}
-
-/// The cgroup of the helper that calls on `audience`'s socket for `uid`: an agent's system unit,
-/// or a person's user unit in their own manager.
-pub fn helper_unit(audience: Audience, uid: u32) -> String {
-    match audience {
-        Audience::Agents => {
-            format!("/system.slice/system-maknae\\x2dlaunch.slice/maknae-launch@{uid}.service")
-        }
-        Audience::People => format!(
-            "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/maknae-launch.service"
-        ),
-    }
-}
-
-/// Whether `cgroup` is that helper's unit or beneath it.
-pub fn in_helper_unit(cgroup: &str, audience: Audience, uid: u32) -> bool {
-    cgroup
-        .strip_prefix(helper_unit(audience, uid).as_str())
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub trait Identity: Send + Sync {
@@ -229,173 +201,37 @@ fn looked_up(e: &io::Error) -> RunnerRefusal {
     }
 }
 
-/// The peer's primary gid, when its uid may use this audience's socket now: the people's socket
-/// takes a `maknae` member that is not an agent, the agents' socket a `maknae-agents` member
-/// with an entry in the agent map.
-pub fn admit_peer(
-    audience: Audience,
-    peer_uid: u32,
-    id: &dyn Identity,
-) -> Result<u32, RunnerRefusal> {
-    if peer_uid == 0 {
+/// The primary gid of `uid`, when it belongs to this audience now: the people's audience is a
+/// `maknae` member that is not an agent, the agents' a `maknae-agents` member with an entry in
+/// the agent map.
+pub fn audience_gid(audience: Audience, uid: u32, id: &dyn Identity) -> Result<u32, RunnerRefusal> {
+    if uid == 0 {
         return Err(RunnerRefusal::Root);
     }
     let group = audience.group();
-    if !id.in_group(peer_uid, group).map_err(|e| looked_up(&e))? {
+    if !id.in_group(uid, group).map_err(|e| looked_up(&e))? {
         return Err(RunnerRefusal::NotInGroup(group));
     }
-    let agent = id.is_agent(peer_uid).map_err(|e| looked_up(&e))?;
+    let agent = id.is_agent(uid).map_err(|e| looked_up(&e))?;
     if agent != (audience == Audience::Agents) {
         return Err(RunnerRefusal::WrongClass);
     }
-    id.primary_gid(peer_uid).map_err(|e| looked_up(&e))
+    id.primary_gid(uid).map_err(|e| looked_up(&e))
 }
 
-#[derive(Default)]
-struct Counts {
-    total: usize,
-    per_uid: BTreeMap<u32, usize>,
-}
-
-/// The connections one socket serves at once: [`PER_UID`] for one uid, [`PER_SOCKET`] in all.
-#[derive(Default)]
-pub struct Bounds {
-    counts: Arc<Mutex<Counts>>,
-}
-
-pub struct BoundGuard {
-    counts: Arc<Mutex<Counts>>,
-    uid: u32,
-}
-
-fn counted(counts: &Mutex<Counts>) -> MutexGuard<'_, Counts> {
-    counts.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Bounds {
-    pub fn enter(&self, uid: u32) -> Option<BoundGuard> {
-        let mut counts = counted(&self.counts);
-        let mine = counts.per_uid.get(&uid).copied().unwrap_or(0);
-        if counts.total >= PER_SOCKET || mine >= PER_UID {
-            return None;
-        }
-        counts.total += 1;
-        counts.per_uid.insert(uid, mine + 1);
-        Some(BoundGuard {
-            counts: Arc::clone(&self.counts),
-            uid,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn uids(&self) -> usize {
-        counted(&self.counts).per_uid.len()
-    }
-}
-
-impl Drop for BoundGuard {
-    fn drop(&mut self) {
-        let mut counts = counted(&self.counts);
-        counts.total -= 1;
-        if let Some(n) = counts.per_uid.get_mut(&self.uid) {
-            *n -= 1;
-            if *n == 0 {
-                counts.per_uid.remove(&self.uid);
-            }
-        }
-    }
-}
-
-/// The connections each uid has awaiting admission on one socket, at most [`AWAITING_PER_UID`].
-#[derive(Default)]
-pub struct Awaiting {
-    counts: Arc<Mutex<BTreeMap<u32, usize>>>,
-}
-
-pub struct AwaitingGuard {
-    counts: Arc<Mutex<BTreeMap<u32, usize>>>,
-    uid: u32,
-}
-
-impl Awaiting {
-    pub fn enter(&self, uid: u32) -> Option<AwaitingGuard> {
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let mine = counts.entry(uid).or_default();
-        if *mine >= AWAITING_PER_UID {
-            return None;
-        }
-        *mine += 1;
-        Some(AwaitingGuard {
-            counts: Arc::clone(&self.counts),
-            uid,
-        })
-    }
-
-    #[cfg(test)]
-    fn uids(&self) -> usize {
-        self.counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
-    }
-}
-
-impl Drop for AwaitingGuard {
-    fn drop(&mut self) {
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = counts.get_mut(&self.uid) {
-            *n -= 1;
-            if *n == 0 {
-                counts.remove(&self.uid);
-            }
-        }
-    }
-}
-
-/// A connection the runner will read frames from: its peer, within the bounds.
-pub struct Peer {
-    uid: u32,
-    gid: u32,
-    _bound: BoundGuard,
-}
-
-impl Peer {
-    pub fn uid(&self) -> u32 {
-        self.uid
-    }
-
-    pub fn gid(&self) -> u32 {
-        self.gid
-    }
-}
-
-/// Decides a connection from its `SO_PEERCRED` uid, before any byte of it is read.
-pub fn admit_connection<Fd: AsFd>(
-    audience: Audience,
-    stream: &Fd,
-    bounds: &Bounds,
-    id: &dyn Identity,
-) -> Result<Peer, RunnerRefusal> {
-    let uid = maknae_io::peercred::capture(stream)
-        .map_err(|_| RunnerRefusal::Lookup)?
-        .uid;
-    admit_uid(audience, uid, bounds, id)
-}
-
-/// [`admit_connection`] for a uid already read from the connection.
-pub fn admit_uid(
+/// [`audience_gid`] for an order's signed subject, which is never a Maknae service account.
+pub fn admit_subject(
     audience: Audience,
     uid: u32,
-    bounds: &Bounds,
     id: &dyn Identity,
-) -> Result<Peer, RunnerRefusal> {
-    let bound = bounds.enter(uid).ok_or(RunnerRefusal::Busy)?;
-    let gid = admit_peer(audience, uid, id)?;
-    Ok(Peer {
-        uid,
-        gid,
-        _bound: bound,
-    })
+) -> Result<u32, RunnerRefusal> {
+    let gid = audience_gid(audience, uid, id)?;
+    for service in maknae_io::MAKNAE_DAEMON_ACCOUNTS {
+        if id.in_group(uid, service).map_err(|e| looked_up(&e))? {
+            return Err(RunnerRefusal::Service);
+        }
+    }
+    Ok(gid)
 }
 
 #[derive(Debug)]
@@ -427,7 +263,7 @@ impl Gates {
 
     /// Every directory on the gate's path is the runner's own; the uid's is traversable, as the
     /// rootful layout leaves it, and the gate's is closed to every other uid.
-    pub(crate) fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, OpenError> {
+    pub fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, OpenError> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gate) = open.get(&uid) {
             return Ok(Arc::clone(gate));
@@ -451,7 +287,6 @@ impl Gates {
                 Arc::clone(&self.trust),
                 &self.trust_domain,
                 uid,
-                BTreeMap::new(),
                 Arc::clone(&self.clock),
             )
             .map_err(OpenError::Gate)?,
@@ -475,126 +310,18 @@ impl Gates {
     }
 }
 
-/// One runner connection's launcher in its peer's gate: a fresh random id, dropped and pruned
-/// when the connection ends, which is also when the peer's place in the bounds is freed.
-pub struct Connection {
-    gate: Arc<Gate>,
-    launcher: LauncherId,
-    peer: Peer,
-}
-
-impl Connection {
-    pub fn open(gates: &Gates, peer: Peer) -> Result<Connection, OpenError> {
-        let gate = gates.for_uid(peer.uid)?;
-        let mut id = [0u8; 16];
-        maknae_crypto::random::fill(&mut id).map_err(OpenError::Random)?;
-        Ok(Connection {
-            gate,
-            launcher: LauncherId(id),
-            peer,
-        })
-    }
-
-    pub fn gate(&self) -> &Arc<Gate> {
-        &self.gate
-    }
-
-    pub fn peer(&self) -> &Peer {
-        &self.peer
-    }
-
-    pub fn launcher(&self) -> LauncherId {
-        self.launcher
-    }
-
-    /// Counts a launch under this connection's launcher, keeping the helper's `seq`.
-    pub fn register(&self, seq: LaunchSeq) -> Result<Registration, RunnerRefusal> {
-        self.gate
-            .register(self.launcher, seq)
-            .map_err(RunnerRefusal::Gate)
-    }
-
-    pub fn admit(
-        &self,
-        reg: &Registration,
-        signed: &WireObligation,
-        credentials: &LaunchCredentials,
-        inputs: &LaunchInputs,
-        workspace: Option<&OwnedFd>,
-    ) -> Result<Admitted, RunnerRefusal> {
-        self.gate
-            .admit(reg, signed, credentials, inputs, workspace)
-            .map_err(RunnerRefusal::Gate)
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.gate.drop_launcher(self.launcher);
-        self.gate.prune_dropped();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::fixture::{runner, sign, Fake, Runner, ANN, BOB, DOMAIN, KEY};
     use maknae_io::IoError;
     use maknae_launch_gate::suite::{self, MINUTE};
-    use maknae_proto::InvocationId;
+    use maknae_launch_gate::{Admitted, LaunchInputs, Refusal};
+    use maknae_proto::{InvocationId, WireObligation};
     use maknae_vault::launch_sig::LaunchSignatureError;
     use maknae_vault::test_pki::TestCa;
     use maknae_vault::Plane;
-    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn only_the_callers_own_helper_unit_or_beneath_it_is_its_helper() {
-        let agent = r"/system.slice/system-maknae\x2dlaunch.slice/maknae-launch@990.service";
-        let person =
-            "/user.slice/user-1001.slice/user@1001.service/app.slice/maknae-launch.service";
-        assert_eq!(helper_unit(Audience::Agents, 990), agent);
-        assert_eq!(helper_unit(Audience::People, 1001), person);
-        for (cgroup, audience, uid) in [
-            (agent.to_owned(), Audience::Agents, 990),
-            (format!("{agent}/helper"), Audience::Agents, 990),
-            (person.to_owned(), Audience::People, 1001),
-            (format!("{person}/a/b"), Audience::People, 1001),
-        ] {
-            assert!(in_helper_unit(&cgroup, audience, uid), "{cgroup}");
-        }
-        for (cgroup, audience, uid) in [
-            (agent.to_owned(), Audience::Agents, 99),
-            (agent.to_owned(), Audience::People, 990),
-            (format!("{agent}x"), Audience::Agents, 990),
-            (format!("{agent}.d/x"), Audience::Agents, 990),
-            (
-                "/system.slice/system-maknae\\x2dagent.slice/maknae-agent@hobi.service".to_owned(),
-                Audience::Agents,
-                990,
-            ),
-            (
-                "/system.slice/run-u12.service".to_owned(),
-                Audience::Agents,
-                990,
-            ),
-            (
-                "/user.slice/user-1001.slice/session-3.scope".to_owned(),
-                Audience::People,
-                1001,
-            ),
-            (
-                "/user.slice/user-1001.slice/user@1001.service/app.slice/run-x.scope".to_owned(),
-                Audience::People,
-                1001,
-            ),
-            (person.to_owned(), Audience::People, 100),
-            ("/".to_owned(), Audience::People, 1001),
-            (String::new(), Audience::Agents, 990),
-        ] {
-            assert!(!in_helper_unit(&cgroup, audience, uid), "{cgroup}");
-        }
-    }
 
     #[test]
     fn uid_zero_is_refused() {
@@ -602,11 +329,11 @@ mod tests {
         every.groups.insert((0, maknae_io::MAKNAE_AGENTS_GROUP));
         every.agents.insert(0);
         assert_eq!(
-            admit_peer(Audience::People, 0, &every),
+            audience_gid(Audience::People, 0, &every),
             Err(RunnerRefusal::Root)
         );
         assert_eq!(
-            admit_peer(Audience::Agents, 0, &every),
+            audience_gid(Audience::Agents, 0, &every),
             Err(RunnerRefusal::Root)
         );
     }
@@ -614,42 +341,13 @@ mod tests {
     #[test]
     fn a_member_of_the_right_class_is_admitted_with_its_primary_gid() {
         assert_eq!(
-            admit_peer(Audience::People, ANN, &Fake::person(ANN)),
+            audience_gid(Audience::People, ANN, &Fake::person(ANN)),
             Ok(ANN + 7)
         );
         assert_eq!(
-            admit_peer(Audience::Agents, BOB, &Fake::agent(BOB)),
+            audience_gid(Audience::Agents, BOB, &Fake::agent(BOB)),
             Ok(BOB + 7)
         );
-    }
-
-    #[test]
-    fn a_uid_not_in_the_group_is_refused_before_any_byte() {
-        let (server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
-        std::io::Write::write_all(&mut client, b"sentinel-845-frame").unwrap();
-        let me = maknae_io::effective_uid();
-        let bounds = Bounds::default();
-        let refused = admit_connection(Audience::People, &server, &bounds, &Fake::agent(me));
-        assert_eq!(
-            refused.err(),
-            Some(RunnerRefusal::NotInGroup(maknae_io::MAKNAE_GROUP))
-        );
-        let refused = admit_connection(Audience::Agents, &server, &bounds, &Fake::person(me));
-        assert_eq!(
-            refused.err(),
-            Some(RunnerRefusal::NotInGroup(maknae_io::MAKNAE_AGENTS_GROUP))
-        );
-        assert_eq!(bounds.uids(), 0);
-        server.set_nonblocking(true).unwrap();
-        let mut unread = Vec::new();
-        let _ = (&server).read_to_end(&mut unread);
-        assert_eq!(unread, b"sentinel-845-frame");
-
-        let admitted = admit_connection(Audience::People, &server, &bounds, &Fake::person(me))
-            .ok()
-            .unwrap();
-        assert_eq!((admitted.uid(), admitted.gid()), (me, me + 7));
-        assert_eq!(bounds.uids(), 1);
     }
 
     #[test]
@@ -659,7 +357,7 @@ mod tests {
             ..Fake::person(ANN)
         };
         assert_eq!(
-            admit_peer(Audience::People, ANN, &failing),
+            audience_gid(Audience::People, ANN, &failing),
             Err(RunnerRefusal::Lookup)
         );
         let mut in_group_only = Fake::person(ANN);
@@ -689,11 +387,11 @@ mod tests {
             }
         }
         assert_eq!(
-            admit_peer(Audience::People, ANN, &NoGid(in_group_only)),
+            audience_gid(Audience::People, ANN, &NoGid(in_group_only)),
             Err(RunnerRefusal::Lookup)
         );
         assert_eq!(
-            admit_peer(Audience::People, ANN, &NoMap(Fake::person(ANN))),
+            audience_gid(Audience::People, ANN, &NoMap(Fake::person(ANN))),
             Err(RunnerRefusal::Lookup)
         );
     }
@@ -707,7 +405,7 @@ mod tests {
         };
         let bounded = Bounded::within(Arc::new(hung), Duration::from_millis(50));
         assert_eq!(
-            admit_peer(Audience::People, ANN, &bounded),
+            audience_gid(Audience::People, ANN, &bounded),
             Err(RunnerRefusal::Lookup)
         );
         drop(release);
@@ -724,13 +422,13 @@ mod tests {
         for uid in [BOB, BOB + 1] {
             for _ in 0..LOOKUPS_IN_FLIGHT_PER_UID {
                 assert_eq!(
-                    admit_peer(Audience::People, uid, &bounded),
+                    audience_gid(Audience::People, uid, &bounded),
                     Err(RunnerRefusal::Lookup)
                 );
             }
         }
         assert_eq!(
-            admit_peer(Audience::People, ANN, &bounded),
+            audience_gid(Audience::People, ANN, &bounded),
             Err(RunnerRefusal::Busy)
         );
         drop(release);
@@ -742,7 +440,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(admit_peer(Audience::People, ANN, &bounded), Ok(ANN + 7));
+        assert_eq!(audience_gid(Audience::People, ANN, &bounded), Ok(ANN + 7));
     }
 
     #[test]
@@ -794,7 +492,7 @@ mod tests {
         );
         for _ in 0..LOOKUPS_IN_FLIGHT {
             assert_eq!(
-                admit_peer(Audience::People, ANN, &bounded),
+                audience_gid(Audience::People, ANN, &bounded),
                 Err(RunnerRefusal::Lookup),
                 "a uid at its own cap waits for its own slot and is not refused Busy"
             );
@@ -803,33 +501,14 @@ mod tests {
             bounded.in_flight.load(Ordering::SeqCst),
             LOOKUPS_IN_FLIGHT_PER_UID
         );
-        assert_eq!(admit_peer(Audience::People, BOB, &bounded), Ok(BOB + 7));
+        assert_eq!(audience_gid(Audience::People, BOB, &bounded), Ok(BOB + 7));
         drop(release);
-    }
-
-    #[test]
-    fn each_uid_has_its_own_few_connections_awaiting_admission() {
-        let awaiting = Awaiting::default();
-        let mut mine: Vec<AwaitingGuard> = (0..AWAITING_PER_UID)
-            .map(|_| awaiting.enter(ANN).unwrap())
-            .collect();
-        assert!(awaiting.enter(ANN).is_none());
-        let other = awaiting.enter(BOB).unwrap();
-        assert_eq!(awaiting.uids(), 2);
-        mine.pop();
-        let again = awaiting.enter(ANN).unwrap();
-        assert!(awaiting.enter(ANN).is_none());
-        drop((mine, again, other));
-        assert_eq!(awaiting.uids(), 0);
     }
 
     #[test]
     fn the_bounds_are_the_rulings_numbers() {
         assert_eq!(LOOKUP_BOUND, Duration::from_secs(5));
         assert_eq!(LOOKUPS_IN_FLIGHT, 8);
-        assert_eq!(PER_UID, 16);
-        assert_eq!(PER_SOCKET, 64);
-        assert_eq!(AWAITING_PER_UID, 16);
         assert_eq!(
             io::Error::other(Saturated).to_string(),
             "8 lookups are already in flight"
@@ -840,13 +519,13 @@ mod tests {
     fn the_host_bound_answers_within_its_bound() {
         let bounded = Bounded::new(Arc::new(Fake::agent(BOB)));
         assert_eq!(bounded.wait, LOOKUP_BOUND);
-        assert_eq!(admit_peer(Audience::Agents, BOB, &bounded), Ok(BOB + 7));
+        assert_eq!(audience_gid(Audience::Agents, BOB, &bounded), Ok(BOB + 7));
         assert_eq!(
-            admit_peer(Audience::People, BOB, &bounded),
+            audience_gid(Audience::People, BOB, &bounded),
             Err(RunnerRefusal::NotInGroup(maknae_io::MAKNAE_GROUP))
         );
         let person = Bounded::new(Arc::new(Fake::person(ANN)));
-        assert_eq!(admit_peer(Audience::People, ANN, &person), Ok(ANN + 7));
+        assert_eq!(audience_gid(Audience::People, ANN, &person), Ok(ANN + 7));
     }
 
     #[test]
@@ -854,7 +533,7 @@ mod tests {
         let mut both = Fake::agent(BOB);
         both.groups.insert((BOB, maknae_io::MAKNAE_GROUP));
         assert_eq!(
-            admit_peer(Audience::People, BOB, &both),
+            audience_gid(Audience::People, BOB, &both),
             Err(RunnerRefusal::WrongClass)
         );
     }
@@ -864,48 +543,9 @@ mod tests {
         let mut grouped = Fake::person(ANN);
         grouped.groups.insert((ANN, maknae_io::MAKNAE_AGENTS_GROUP));
         assert_eq!(
-            admit_peer(Audience::Agents, ANN, &grouped),
+            audience_gid(Audience::Agents, ANN, &grouped),
             Err(RunnerRefusal::WrongClass)
         );
-    }
-
-    #[test]
-    fn the_per_uid_bound_refuses_the_next_connection_as_busy() {
-        let bounds = Bounds::default();
-        let mut held: Vec<BoundGuard> = (0..PER_UID).map(|_| bounds.enter(ANN).unwrap()).collect();
-        assert!(bounds.enter(ANN).is_none());
-        held.pop();
-        held.push(
-            bounds
-                .enter(ANN)
-                .expect("a closed connection frees its place"),
-        );
-        assert!(bounds.enter(ANN).is_none());
-        let other = bounds.enter(BOB).expect("another uid has its own bound");
-
-        let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
-        let me = maknae_io::effective_uid();
-        let mine: Vec<BoundGuard> = (0..PER_UID).map(|_| bounds.enter(me).unwrap()).collect();
-        let refused = admit_connection(Audience::People, &server, &bounds, &Fake::person(me));
-        assert_eq!(refused.err(), Some(RunnerRefusal::Busy));
-        drop(mine);
-        assert!(admit_connection(Audience::People, &server, &bounds, &Fake::person(me)).is_ok());
-
-        drop(held);
-        drop(other);
-        assert_eq!(bounds.uids(), 0);
-        assert!(bounds.enter(ANN).is_some());
-    }
-
-    #[test]
-    fn the_socket_bound_refuses_a_uid_under_its_own_bound() {
-        let bounds = Bounds::default();
-        let held: Vec<BoundGuard> = (0..PER_SOCKET as u32)
-            .map(|n| bounds.enter(ANN + n % 4).unwrap())
-            .collect();
-        assert!(bounds.enter(BOB + 10).is_none());
-        drop(held);
-        assert!(bounds.enter(BOB + 10).is_some());
     }
 
     #[test]
@@ -954,24 +594,9 @@ mod tests {
     }
 
     impl Runner {
-        fn open(&self, uid: u32) -> Connection {
-            let peer = Peer {
-                uid,
-                gid: uid + 7,
-                _bound: self.bounds.enter(uid).unwrap(),
-            };
-            Connection::open(&self.gates, peer).unwrap()
-        }
-
-        fn admit(
-            &self,
-            conn: &mut Connection,
-            ob: &WireObligation,
-        ) -> Result<Admitted, RunnerRefusal> {
+        fn admit(&self, uid: u32, ob: &WireObligation) -> Result<Admitted, Refusal> {
             let id = maknae_launch_gate::invocation_of(ob).unwrap();
-            let reg = conn.register(LaunchSeq(u64::from(id.0[0])))?;
-            conn.admit(
-                &reg,
+            self.gates.for_uid(uid).unwrap().admit_ordered(
                 ob,
                 &suite::credentials(id.0),
                 &LaunchInputs::default(),
@@ -981,45 +606,65 @@ mod tests {
     }
 
     #[test]
+    fn a_subject_that_is_root_or_a_service_account_is_refused() {
+        let mut every = Fake::person(0);
+        every.groups.insert((0, maknae_io::MAKNAE_AGENTS_GROUP));
+        every.agents.insert(0);
+        for audience in [Audience::People, Audience::Agents] {
+            assert_eq!(admit_subject(audience, 0, &every), Err(RunnerRefusal::Root));
+        }
+        for service in maknae_io::MAKNAE_DAEMON_ACCOUNTS {
+            let mut daemon = Fake::person(ANN);
+            daemon.groups.insert((ANN, service));
+            assert_eq!(
+                admit_subject(Audience::People, ANN, &daemon),
+                Err(RunnerRefusal::Service),
+                "{service}"
+            );
+            let mut agent = Fake::agent(BOB);
+            agent.groups.insert((BOB, service));
+            assert_eq!(
+                admit_subject(Audience::Agents, BOB, &agent),
+                Err(RunnerRefusal::Service),
+                "{service}"
+            );
+        }
+        assert_eq!(
+            admit_subject(Audience::People, ANN, &Fake::person(ANN)),
+            Ok(ANN + 7)
+        );
+        assert_eq!(
+            admit_subject(Audience::Agents, BOB, &Fake::agent(BOB)),
+            Ok(BOB + 7)
+        );
+        assert_eq!(
+            admit_subject(Audience::People, BOB, &Fake::agent(BOB)),
+            Err(RunnerRefusal::NotInGroup(maknae_io::MAKNAE_GROUP))
+        );
+        let failing = Fake {
+            failing: true,
+            ..Fake::person(ANN)
+        };
+        assert_eq!(
+            admit_subject(Audience::People, ANN, &failing),
+            Err(RunnerRefusal::Lookup)
+        );
+    }
+
+    #[test]
     fn a_signed_obligation_for_the_peer_is_admitted() {
         let r = runner();
-        let mut conn = r.open(ANN);
-        let admitted = r.admit(&mut conn, &r.signed(1, ANN)).unwrap();
+        let admitted = r.admit(ANN, &r.signed(1, ANN)).unwrap();
         assert_eq!(admitted.invocation, InvocationId([1; 16]));
         assert!(admitted.cut.now().is_none());
     }
 
     #[test]
-    fn a_connection_is_admitted_through_its_peers_gate_and_no_other() {
-        let r = runner();
-        let me = maknae_io::effective_uid();
-        let other = if me == ANN { BOB } else { ANN };
-        let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
-        let admitted = |bounds: &Bounds| {
-            admit_connection(Audience::People, &server, bounds, &Fake::person(me))
-                .ok()
-                .unwrap()
-        };
-        let mut conn = Connection::open(&r.gates, admitted(&r.bounds)).unwrap();
-        assert_eq!(conn.peer().uid(), me);
-        assert_eq!(
-            r.admit(&mut conn, &r.signed(1, other)).err(),
-            Some(RunnerRefusal::Gate(Refusal::NotMine))
-        );
-        assert!(r.admit(&mut conn, &r.signed(2, me)).is_ok());
-        assert_eq!(r.gates.for_uid(me).unwrap().observe().launches.len(), 1);
-        assert_eq!(r.bounds.uids(), 1);
-        drop(conn);
-        assert_eq!(r.bounds.uids(), 0);
-    }
-
-    #[test]
     fn an_obligation_for_another_uid_is_refused() {
         let r = runner();
-        let mut conn = r.open(ANN);
         assert_eq!(
-            r.admit(&mut conn, &r.signed(1, BOB)).err(),
-            Some(RunnerRefusal::Gate(Refusal::NotMine))
+            r.admit(ANN, &r.signed(1, BOB)).err(),
+            Some(Refusal::NotMine)
         );
     }
 
@@ -1027,29 +672,16 @@ mod tests {
     fn a_replayed_obligation_is_refused() {
         let r = runner();
         let ob = r.signed(1, ANN);
-        let mut conn = r.open(ANN);
-        assert!(r.admit(&mut conn, &ob).is_ok());
-        assert_eq!(
-            r.admit(&mut conn, &ob).err(),
-            Some(RunnerRefusal::Gate(Refusal::Replayed))
-        );
-        drop(conn);
-        let mut again = r.open(ANN);
-        assert_eq!(
-            r.admit(&mut again, &ob).err(),
-            Some(RunnerRefusal::Gate(Refusal::Replayed))
-        );
+        assert!(r.admit(ANN, &ob).is_ok());
+        assert_eq!(r.admit(ANN, &ob).err(), Some(Refusal::Replayed));
     }
 
     #[test]
     fn an_unsigned_obligation_is_refused() {
         let r = runner();
-        let mut conn = r.open(ANN);
         assert_eq!(
-            r.admit(&mut conn, &r.unsigned(1, ANN)).err(),
-            Some(RunnerRefusal::Gate(Refusal::BadSignature(
-                LaunchSignatureError::Unsigned
-            )))
+            r.admit(ANN, &r.unsigned(1, ANN)).err(),
+            Some(Refusal::BadSignature(LaunchSignatureError::Unsigned))
         );
     }
 
@@ -1057,12 +689,11 @@ mod tests {
     fn an_obligation_signed_by_another_key_is_refused() {
         let r = runner();
         let stranger = TestCa::new(KEY).leaf(&Plane::Kernel.uri_san(DOMAIN), KEY, None);
-        let mut conn = r.open(ANN);
         assert!(matches!(
-            r.admit(&mut conn, &sign(&stranger, r.unsigned(1, ANN))),
-            Err(RunnerRefusal::Gate(Refusal::BadSignature(_)))
+            r.admit(ANN, &sign(&stranger, r.unsigned(1, ANN))),
+            Err(Refusal::BadSignature(_))
         ));
-        assert!(r.admit(&mut conn, &r.signed(1, ANN)).is_ok());
+        assert!(r.admit(ANN, &r.signed(1, ANN)).is_ok());
     }
 
     #[test]
@@ -1070,11 +701,7 @@ mod tests {
         let r = runner();
         let ob = r.signed(1, ANN);
         r.rig.advance(MINUTE);
-        let mut conn = r.open(ANN);
-        assert_eq!(
-            r.admit(&mut conn, &ob).err(),
-            Some(RunnerRefusal::Gate(Refusal::Expired))
-        );
+        assert_eq!(r.admit(ANN, &ob).err(), Some(Refusal::Expired));
     }
 
     #[test]
@@ -1082,13 +709,9 @@ mod tests {
         let r = runner();
         let elsewhere =
             r.ca.leaf(&Plane::Kernel.uri_san("sentinel-845-elsewhere"), KEY, None);
-        let mut conn = r.open(ANN);
         assert_eq!(
-            r.admit(&mut conn, &sign(&elsewhere, r.unsigned(1, ANN)))
-                .err(),
-            Some(RunnerRefusal::Gate(Refusal::BadSignature(
-                LaunchSignatureError::NotKernel
-            )))
+            r.admit(ANN, &sign(&elsewhere, r.unsigned(1, ANN))).err(),
+            Some(Refusal::BadSignature(LaunchSignatureError::NotKernel))
         );
     }
 
@@ -1100,10 +723,8 @@ mod tests {
         let bob = r.gates.for_uid(BOB).unwrap();
         assert!(!Arc::ptr_eq(&ann, &bob));
 
-        let mut for_ann = r.open(ANN);
-        let mut for_bob = r.open(BOB);
-        assert!(r.admit(&mut for_ann, &r.signed(1, ANN)).is_ok());
-        assert!(r.admit(&mut for_bob, &r.signed(1, BOB)).is_ok());
+        assert!(r.admit(ANN, &r.signed(1, ANN)).is_ok());
+        assert!(r.admit(BOB, &r.signed(1, BOB)).is_ok());
         assert_eq!(ann.observe().launches.len(), 1);
         assert_eq!(bob.observe().launches.len(), 1);
 
@@ -1114,6 +735,23 @@ mod tests {
             assert_eq!(mode(&mine), 0o711, "{mine:?}");
             assert_eq!(mode(&mine.join(GATE_DIR)), 0o700, "{mine:?}");
         }
+    }
+
+    #[test]
+    fn a_uid_past_its_launches_at_once_is_busy_and_another_uid_is_still_admitted() {
+        let r = runner();
+        let cap = maknae_launch_gate::MAX_CONCURRENT_LAUNCHES as u8;
+        let running: Vec<Admitted> = (1..=cap)
+            .map(|id| r.admit(ANN, &r.signed(id, ANN)).unwrap())
+            .collect();
+        assert_eq!(
+            r.admit(ANN, &r.signed(cap + 1, ANN)).err(),
+            Some(Refusal::Busy)
+        );
+        let bob = r.admit(BOB, &r.signed(1, BOB)).unwrap();
+        assert!(bob.cut.now().is_none());
+        drop(running);
+        assert!(r.admit(ANN, &r.signed(cap + 1, ANN)).is_ok());
     }
 
     #[test]
@@ -1140,33 +778,12 @@ mod tests {
     #[test]
     fn the_open_gates_are_ticked_past_their_deadlines() {
         let r = runner();
-        let mut conn = r.open(ANN);
-        let running = r.admit(&mut conn, &r.signed(1, ANN)).unwrap();
+        let running = r.admit(ANN, &r.signed(1, ANN)).unwrap();
         r.gates.tick();
         assert!(running.cut.now().is_none());
         r.rig.advance(MINUTE);
         r.gates.tick();
         assert_eq!(running.cut.now(), Some(maknae_launch_gate::Cut::Deadline));
-    }
-
-    #[test]
-    fn a_closed_connection_leaves_no_launcher_and_cuts_what_it_ran() {
-        let r = runner();
-        let gate = r.gates.for_uid(ANN).unwrap();
-        let mut first = r.open(ANN);
-        let mut second = r.open(ANN);
-        assert_ne!(first.launcher, second.launcher);
-        assert!(Arc::ptr_eq(first.gate(), &gate));
-        let running = r.admit(&mut first, &r.signed(1, ANN)).unwrap();
-        let other = r.admit(&mut second, &r.signed(2, ANN)).unwrap();
-        assert_eq!(gate.observe().launchers, 2);
-        drop(first);
-        assert!(running.cut.now().is_some());
-        assert!(other.cut.now().is_none());
-        assert_eq!(gate.observe().launchers, 1);
-        assert!(r.admit(&mut second, &r.signed(3, ANN)).is_ok());
-        drop(second);
-        assert_eq!(gate.observe().launchers, 0);
     }
 
     #[test]

@@ -106,6 +106,8 @@ install -D -m 0644 "$COMMON/maknae-egress.service" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-egress.service"
 install -D -m 0644 "$COMMON/maknae-egress.socket" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-egress.socket"
+install -D -m 0644 "$COMMON/maknae-egress-control.socket" \
+    "$PKG_ROOT/usr/lib/systemd/system/maknae-egress-control.socket"
 install -D -m 0644 "$COMMON/maknae-proxy.service" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-proxy.service"
 install -D -m 0644 "$COMMON/maknae-policy-sync.path" \
@@ -254,6 +256,9 @@ for b in $LAUNCH_BINS; do
 done
 install -D -m 0644 "$LAUNCH/maknae-launch@.service" \
     "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch@.service"
+for u in maknae-launch-order@ maknae-launch-relay@; do
+    install -D -m 0644 "$LAUNCH/$u.socket" "$LAUNCH_ROOT/usr/lib/systemd/system/$u.socket"
+done
 install -D -m 0644 "$LAUNCH/deb/maknae-launch-runtime@.service" \
     "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch-runtime@.service"
 install -D -m 0644 "$LAUNCH/deb/maknae-launch-runtime.conf" \
@@ -264,6 +269,7 @@ install -D -m 0644 "$LAUNCH/user-delegate.conf" \
     "$LAUNCH_ROOT/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf"
 for u in maknae-tool-run maknae-tool-run-agent; do
     install -D -m 0644 "$LAUNCH/$u.socket" "$LAUNCH_ROOT/usr/lib/systemd/system/$u.socket"
+    install -D -m 0644 "$LAUNCH/$u-relay.socket" "$LAUNCH_ROOT/usr/lib/systemd/system/$u-relay.socket"
     install -D -m 0644 "$LAUNCH/$u.service" "$LAUNCH_ROOT/usr/lib/systemd/system/$u.service"
 done
 install -D -m 0644 "$LAUNCH/deb/apparmor/usr.libexec.maknae.maknae-tool-run" \

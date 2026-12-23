@@ -2,7 +2,8 @@
 
 Terraform that provisions a **self-contained Maknae PKI and user identity in HashiCorp
 Vault** for development: a dedicated Maknae **Root CA**, one **Intermediate CA** it signs,
-two SAN-locked plane **roles** (`maknae-kernel`, `maknae-cli`), the **`maknaed` AppRole**
+the SAN-locked plane **roles** (`maknae-kernel`, `maknae-cli`, the control-plane members' and the per-agent
+ones), the **`maknaed` AppRole**
 and its policy, a **userpass** auth mount for local users with one **templated user
 policy**, the **KV v2** mount holding each user's provider API keys, the
 `maknae-enroll` and `maknae-enroll-agent` policies, and, per Agent Daemon, a read-only credential policy and an
@@ -60,12 +61,30 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
   `spiffe://<deployment_id>/plane/agent/<id>` (TTL `agent_leaf_ttl_seconds`, default 1h, at
   most `leaf_ttl_seconds`), and an identity entity `maknae-agent-<id>` whose alias is the
   role's RoleID on the agent mount.
+- **Control-plane member roles** (#874) — `maknae-tool-run-people`, `maknae-tool-run-agents`
+  and `maknae-egress` on the intermediate mount: client and server, unstored, admitting only
+  `spiffe://<deployment_id>/plane/{runner/people,runner/agents,egress}` (TTL `leaf_ttl_seconds`).
+  Each has a policy of its own name that signs that role, reads the issuer bundle and manages its own
+  token, and nothing else.
+- **Runner AppRole mount** (`runner_approle_path`, default `maknae-runner-approle`) — the roles
+  `maknae-tool-run-people` and `maknae-tool-run-agents` log in through it, under the member policy
+  of the same name (agent token TTLs apply). `runner_bind_cidrs` is required and binds both the SecretID and the token, as `egress_bind_cidrs` does for egress. The value must equal `vault.runner_approle_path` in
+  `maknae.yaml`; `maknae enroll --runner-approle-mount` writes it.
+- **`maknae-egress` AppRole** — always provisioned, on its own mount (`egress_approle_path`), under the
+  `maknae-egress` member policy. With `github_apps` set, its token also carries
+  `maknae-egress-minting` (sign with each App's Transit key); with none it has no Transit path.
+- **`maknae-helper-<id>` PKI role** (#874) — per agent: a client and server, unstored leaf role
+  admitting only `spiffe://<deployment_id>/plane/helper/<id>` (TTL `agent_leaf_ttl_seconds`). The
+  launch helper signs it with its agent's own token, so `maknae-agent-<id>` also signs this role.
 - **`maknae-admin-agent-credentials` policy** — what an administrator attaches to their own
   token to write agent credentials; it reaches nothing outside `<agent_prefix>`.
 - **`maknae-enroll-agent` policy** — what an operator attaches to their own token to run
   `maknae enroll agent` and `maknae enroll remove-agent`: read a role's RoleID, mint, list
   and destroy its SecretIDs, on the agent mount only, and read and set only the `disabled`
   field of a `maknae-agent-*` entity.
+- **`maknae-enroll` policy** — what `maknae enroll` runs under: besides `maknaed`'s role it reads the
+  role id of, and mints, lists and destroys SecretIDs for, the `maknae-egress` and the two
+  `maknae-tool-run-*` roles, and seals them on the host.
 
 ## Requirements
 
@@ -285,17 +304,10 @@ work for a policy-scoped token (see "Loading a user's provider key").
 
 ## GitHub App minting (#168)
 
-`github_apps = { acme = { transit_key = "gh-acme" } }` lets `maknae-egress` sign GitHub App
-JWTs. With the map empty (the default) nothing below is created. Otherwise Terraform creates:
+`github_apps = { acme = { transit_key = "gh-acme" } }` lets `maknae-egress` sign GitHub App JWTs. Whatever the map holds, Terraform creates an AppRole mount at `egress_approle_path` (default `maknae-egress-approle`, which must differ from `approle_path`, `agent_approle_path` and `runner_approle_path`) with the role `maknae-egress`, whose SecretID and token are bound to `egress_bind_cidrs` (required, CIDRs) and whose token lives `egress_token_ttl` (default 900 s) up to `egress_token_max_ttl` (default 3600 s). The Egress Daemon logs in with it at every start, for its control-plane leaf, under the `maknae-egress` member policy. With the map empty (the default) that is all. Otherwise Terraform also creates:
 
 - a Transit mount at `transit_mount_path` (default `maknae-transit`);
-- an AppRole mount at `egress_approle_path` (default `maknae-egress-approle`, which must differ
-  from `approle_path` and `agent_approle_path`) with the role `maknae-egress`, whose SecretID
-  and token are bound to `egress_bind_cidrs` (required, CIDRs) and whose token lives
-  `egress_token_ttl` (default 900 s) up to `egress_token_max_ttl` (default 3600 s);
-- the policy `maknae-egress-minting`, one `update` grant on
-  `<transit_mount_path>/sign/<transit_key>/sha2-256` per App, ordered by App name, and nothing
-  else.
+- the policy `maknae-egress-minting`, one `update` grant on `<transit_mount_path>/sign/<transit_key>/sha2-256` per App, ordered by App name, and nothing else, which the `maknae-egress` role's token carries beside its member policy.
 
 The App's private key is never in Terraform, so it never reaches state. The operator converts
 it to base64 PKCS #8 DER and imports it into Transit by CLI, non-exportable, then checks and

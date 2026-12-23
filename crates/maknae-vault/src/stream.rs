@@ -47,6 +47,10 @@ pub enum RejectReason {
     SenderMismatch,
     /// A certificate in the peer's verified chain is outside the listener's profile.
     PeerCertificate,
+    /// A member admits only the kernel: the leaf, the uid or the SELinux domain was not its.
+    NotTheKernel,
+    /// The kernel admits a member's server end only by role, uid and root-owned socket path.
+    NotTheMember,
 }
 
 /// A refused `accept()` — carries whatever `PeerCreds` were captured before the failure
@@ -159,13 +163,32 @@ enum TlsStream {
 /// acceptance and starve the loop (anti-DoS, spec §6a/§10). Opaque on purpose: the raw
 /// `tokio::net::UnixStream` never crosses into the kernel crate (which does not link
 /// tokio's `net` feature); the kernel only names this wrapper.
-pub struct RawPlaneConn(tokio::net::UnixStream);
+pub struct RawPlaneConn(tokio::net::UnixStream, Option<String>);
+
+impl RawPlaneConn {
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn stream(&self) -> &tokio::net::UnixStream {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_context_for_test(mut self, context: Option<String>) -> Self {
+        self.1 = context;
+        self
+    }
+}
 
 /// A connected plane channel, authenticated as its channel class requires.
 pub struct AuthenticatedStream {
     inner: TlsStream,
     peer: ChannelPeer,
     peer_creds: PeerCreds,
+    peer_context: Option<String>,
     delegated: maknae_io::DelegatedFds,
     sender_verdict: maknae_plane::SenderVerdict,
     /// Present only on a CLIENT stream: the handle for arming the descriptor the next
@@ -180,6 +203,11 @@ impl AuthenticatedStream {
     /// Kernel-captured peer credentials — the daemon polices `uid`.
     pub fn peer_creds(&self) -> &PeerCreds {
         &self.peer_creds
+    }
+
+    /// The peer's SELinux context; `None` where SELinux is absent.
+    pub fn peer_context(&self) -> Option<&str> {
+        self.peer_context.as_deref()
     }
 
     /// Descriptors this peer delegated over `SCM_RIGHTS`, collected BENEATH the TLS
@@ -247,6 +275,34 @@ pub struct ServerIdentity {
     _sink_guard: crate::client::CertSinkGuard,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl ServerIdentity {
+    pub(crate) fn over_resolver_for_test(resolver: Arc<PlaneCertResolver>) -> Arc<Self> {
+        let sink_guard = crate::client::CertSinkGuard::detached(resolver.slot());
+        Arc::new(Self {
+            resolver,
+            _sink_guard: sink_guard,
+        })
+    }
+
+    /// A server identity over a test leaf, `TestCa::leaf_der`'s chain and PKCS#8 key.
+    pub fn from_leaf_for_test(
+        chain: Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        key: Vec<u8>,
+    ) -> Arc<Self> {
+        let key = maknae_crypto::tls::load_private_key(
+            &maknae_crypto::policy().expect("the crypto policy").tls,
+            maknae_crypto::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+        )
+        .expect("a test key");
+        let resolver = Arc::new(PlaneCertResolver::new_empty());
+        resolver.slot().store(Some(Arc::new(
+            maknae_crypto::rustls::sign::CertifiedKey::new(chain, key),
+        )));
+        Self::over_resolver_for_test(resolver)
+    }
+}
+
 impl ServerIdentity {
     /// Attach this client's live leaf as the server certificate. A `PlaneClient` backs at
     /// most one `ServerIdentity`; a second attach returns `VaultError::SocketBind`.
@@ -288,8 +344,8 @@ pub struct PlaneListener {
     listener: tokio::net::UnixListener,
     anchor: Anchor,
     auth: PeerAuth,
-    /// The bound pathname socket — unlinked on drop (tokio/std `UnixListener` leaves it).
-    path: std::path::PathBuf,
+    /// The bound pathname socket, unlinked on drop; `None` for a socket the init system owns.
+    path: Option<std::path::PathBuf>,
     identity: Arc<ServerIdentity>,
 }
 
@@ -297,7 +353,9 @@ impl Drop for PlaneListener {
     fn drop(&mut self) {
         // Remove the pathname socket so a retired listener leaves no stale endpoint behind
         // (best-effort — bind_listener's stale-socket detection would also reclaim it).
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -344,6 +402,52 @@ impl PlaneListener {
         )
     }
 
+    /// The control plane's listener over a socket the init system created and passed (`LISTEN_FDS`):
+    /// the pathname stays systemd's, so dropping this unlinks nothing. Refuses a descriptor that is
+    /// not a listening Unix stream socket. Must be called from within a Tokio runtime.
+    pub fn control_from_inherited(
+        fd: std::os::fd::OwnedFd,
+        identity: Arc<ServerIdentity>,
+        trust: Arc<ControlTrust>,
+        accept: SanRule,
+    ) -> Result<Self, VaultError> {
+        let refuse = |why: String| VaultError::SocketBind(format!("inherited socket: {why}"));
+        let std_listener = std::os::unix::net::UnixListener::from(fd);
+        std_listener
+            .local_addr()
+            .map_err(|_| refuse("not a Unix socket".into()))?;
+        if !maknae_io::peer_identity::socket_is_stream(&std_listener)
+            .map_err(|e| refuse(e.to_string()))?
+        {
+            return Err(refuse("not a stream socket".into()));
+        }
+        if !maknae_io::peer_identity::socket_listening(&std_listener)
+            .map_err(|e| refuse(e.to_string()))?
+        {
+            return Err(refuse("not listening".into()));
+        }
+        #[cfg(target_os = "linux")]
+        nix::sys::socket::setsockopt(&std_listener, nix::sys::socket::sockopt::PassCred, &true)
+            .map_err(|e| refuse(format!("SO_PASSCRED: {e}")))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| refuse(e.to_string()))?;
+        let listener =
+            tokio::net::UnixListener::from_std(std_listener).map_err(|e| refuse(e.to_string()))?;
+        let auth = PeerAuth::PlaneLeaf {
+            accept: accept.clone(),
+        };
+        let anchor = Anchor::Control { trust, accept };
+        identity.acceptor(&anchor, &auth)?;
+        Ok(Self {
+            listener,
+            anchor,
+            auth,
+            path: None,
+            identity,
+        })
+    }
+
     fn bind_over(
         path: &Path,
         identity: Arc<ServerIdentity>,
@@ -357,7 +461,7 @@ impl PlaneListener {
             listener,
             anchor,
             auth,
-            path: path.to_path_buf(),
+            path: Some(path.to_path_buf()),
             identity,
         })
     }
@@ -410,12 +514,23 @@ impl PlaneListener {
 pub(crate) async fn accept_raw_on(
     listener: &tokio::net::UnixListener,
 ) -> Result<(RawPlaneConn, PeerCreds), RawAcceptError> {
+    accept_raw_with(listener, |raw| {
+        maknae_io::peer_identity::peer_security_context(raw)
+    })
+    .await
+}
+
+pub(crate) async fn accept_raw_with(
+    listener: &tokio::net::UnixListener,
+    read_context: impl FnOnce(&tokio::net::UnixStream) -> std::io::Result<Option<String>>,
+) -> Result<(RawPlaneConn, PeerCreds), RawAcceptError> {
     let (raw, _addr) = listener.accept().await.map_err(RawAcceptError::Accept)?;
     // Capture peer-creds BEFORE the handshake — so they're available to report even on a
     // handshake/SAN failure (the whole point of `AcceptRejection`).
     let peer_creds =
         peercred::capture(&raw).map_err(|e| RawAcceptError::PeerCreds(e.to_string()))?;
-    Ok((RawPlaneConn(raw), peer_creds))
+    let context = read_context(&raw).map_err(|e| RawAcceptError::PeerContext(e.to_string()))?;
+    Ok((RawPlaneConn(raw, context), peer_creds))
 }
 
 /// Why a raw accept produced no connection: the syscall itself, or a peer
@@ -424,6 +539,7 @@ pub(crate) async fn accept_raw_on(
 pub enum RawAcceptError {
     Accept(std::io::Error),
     PeerCreds(String),
+    PeerContext(String),
 }
 
 impl std::fmt::Display for RawAcceptError {
@@ -431,6 +547,7 @@ impl std::fmt::Display for RawAcceptError {
         match self {
             RawAcceptError::Accept(e) => write!(f, "accept: {e}"),
             RawAcceptError::PeerCreds(e) => write!(f, "peer credentials: {e}"),
+            RawAcceptError::PeerContext(e) => write!(f, "peer security context: {e}"),
         }
     }
 }
@@ -458,8 +575,9 @@ pub(crate) async fn finish_handshake_on(
     };
     // Interposed BEFORE the acceptor: rustls reads through this, and tokio's own
     // `read(2)` path would destroy every attached descriptor with no error at all.
+    let RawPlaneConn(raw, peer_context) = raw;
     let collector =
-        maknae_plane::FdCollector::new(raw.0, maknae_io::DELEGATED_FDS_PER_CONNECTION, expected);
+        maknae_plane::FdCollector::new(raw, maknae_io::DELEGATED_FDS_PER_CONNECTION, expected);
     let delegated = collector.delegated();
     let sender_verdict = collector.sender_verdict();
     let failed = |reason| {
@@ -480,6 +598,7 @@ pub(crate) async fn finish_handshake_on(
                 inner: TlsStream::Server(tls),
                 peer,
                 peer_creds,
+                peer_context,
                 delegated,
                 sender_verdict,
                 // Server-side: nothing to arm. The daemon never delegates outward.
@@ -522,37 +641,53 @@ impl PlaneConnector {
     ) -> Result<AuthenticatedStream, VaultError> {
         let accept = SanRule::for_plane(Plane::Kernel, client.deployment_id());
         let cfg = tls::client_config(client, trust, accept.clone())?;
-        Self::connect_over(path, cfg, accept).await
+        Self::connect_over(path, cfg, accept, |_| Ok(None)).await
     }
 
-    /// Connect to the control plane's listener (#772): `cnsa2` with the chain rule, the
-    /// kernel's leaf verified against `trust`'s intermediate alone.
+    /// Connect to a control-plane listener (#772): `cnsa2` with the chain rule, the server's leaf
+    /// verified against `trust`'s intermediate alone and its plane SAN against `expect`.
     pub async fn connect_control(
         path: &Path,
         client: &PlaneClient,
         trust: &Arc<ControlTrust>,
+        expect: SanRule,
     ) -> Result<AuthenticatedStream, VaultError> {
-        let accept = SanRule::for_plane(Plane::Kernel, client.deployment_id());
-        let cfg = tls::control_client_config(client, trust, accept.clone())?;
-        Self::connect_over(path, cfg, accept).await
+        let cfg = tls::control_client_config(client, trust, expect.clone())?;
+        Self::connect_over(path, cfg, expect, read_peer_context).await
     }
 
-    async fn connect_over(
+    /// [`Self::connect_control`] presenting a test leaf, `TestCa::leaf_der`'s chain and key.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn connect_control_as_for_test(
+        path: &Path,
+        chain: Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        key: Vec<u8>,
+        trust: &Arc<ControlTrust>,
+        expect: SanRule,
+    ) -> Result<AuthenticatedStream, VaultError> {
+        let key = maknae_crypto::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into());
+        let cfg = tls::control_client_config_with(trust, expect.clone(), chain, key)?;
+        Self::connect_over(path, cfg, expect, read_peer_context).await
+    }
+
+    pub(crate) async fn connect_over(
         path: &Path,
         cfg: Arc<maknae_crypto::rustls::ClientConfig>,
         accept: SanRule,
+        read_context: impl FnOnce(&tokio::net::UnixStream) -> std::io::Result<Option<String>>,
     ) -> Result<AuthenticatedStream, VaultError> {
-        let kernel = PeerAuth::PlaneLeaf { accept };
+        let server = PeerAuth::PlaneLeaf { accept };
         let raw = socket::connect(path).await?;
         let peer_creds =
             peercred::capture(&raw).map_err(|e| VaultError::PeerCred(e.to_string()))?;
+        let peer_context = read_context(&raw).map_err(|e| VaultError::PeerCred(e.to_string()))?;
         // Interposed BEFORE the connector, for the same reason the collector sits
         // beneath the acceptor: SCM_RIGHTS is ancillary data on the raw socket and
         // rustls can neither carry it nor see it.
         let sender = maknae_plane::FdSender::new(raw);
         let armer = sender.armer();
         let tls = connect_tls(cfg, sender).await?;
-        let peer = decide(&kernel, tls.get_ref().1.peer_certificates()).map_err(|r| match r {
+        let peer = decide(&server, tls.get_ref().1.peer_certificates()).map_err(|r| match r {
             PeerAuthRefusal::San(e) => VaultError::PeerIdentity(e),
             PeerAuthRefusal::NoClientCert | PeerAuthRefusal::UnexpectedClientCert => {
                 VaultError::Handshake("daemon presented no plane leaf".into())
@@ -562,6 +697,7 @@ impl PlaneConnector {
             inner: TlsStream::Client(tls),
             peer,
             peer_creds,
+            peer_context,
             // Cap 0, not merely empty: delegation is one-directional (subject to
             // daemon), so a CLIENT-side stream can never legitimately receive a
             // descriptor. A queue that cannot hold one says so structurally.
@@ -570,6 +706,10 @@ impl PlaneConnector {
             armer: Some(armer),
         })
     }
+}
+
+pub(crate) fn read_peer_context(raw: &tokio::net::UnixStream) -> std::io::Result<Option<String>> {
+    maknae_io::peer_identity::peer_security_context(raw)
 }
 
 /// Compose the two halves into a single accept — used by the in-crate transport test (and

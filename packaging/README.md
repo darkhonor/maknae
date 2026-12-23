@@ -4,12 +4,12 @@ This directory builds Linux packages (checksummed; optionally GPG-signed — the
 default build is UNSIGNED, see [Verifying artifacts](#verifying-artifacts)) that install the `maknaed` trust-plane
 daemon, the `maknae` operator CLI, the `maknae-egress` egress deputy and the `maknae-agentd`
 Agent Daemon, their hardened systemd units (`maknaed.service`, `maknae-egress.service`,
-`maknae-egress.socket`, and the template `maknae-agent@.service`, of which the package enables
+`maknae-egress.socket` with the kernel-only `maknae-egress-control.socket` it starts, and the template `maknae-agent@.service`, of which the package enables
 no instance: `maknae enroll agent` starts one per enrolled agent), the opt-in
 sync-back units (`maknae-policy-sync.path`, `maknae-policy-sync.service`, shipped
 disabled, see [Sync back](#sync-back-opt-in)), the MAC policies
 (SELinux on RHEL/Rocky, AppArmor on Debian), the fapolicyd trust fragment, and the
-shipped `/etc/maknae` config defaults. A second package, `maknae-launch`, carries the per-uid launch helper that starts tool containers: its binary, the unit template `maknae-launch@.service` for agents, the user unit `maknae-launch.service` for people with a `user@.service` drop-in delegating `cpu`, `memory` and `pids`, its own SELinux module and fapolicyd trust on RHEL/Rocky, and the site launch settings in `/etc/maknae-launch` (see [The launch helper package](#the-launch-helper-package)). `packaging/macos/` builds the Apple Silicon `.pkg` under its own
+shipped `/etc/maknae` config defaults. A second package, `maknae-launch`, carries the per-uid launch helper that starts tool containers: its binary, the unit template `maknae-launch@.service` for agents with its order and relay socket templates (`maknae-launch-order@.socket`, `maknae-launch-relay@.socket`), the root tool runners and their order and relay sockets, the user unit `maknae-launch.service` for people with a `user@.service` drop-in delegating `cpu`, `memory` and `pids`, its own SELinux module and fapolicyd trust on RHEL/Rocky, and the site launch settings in `/etc/maknae-launch` (see [The launch helper package](#the-launch-helper-package)). `packaging/macos/` builds the Apple Silicon `.pkg` under its own
 lifecycle; see [packaging/macos/README.md](macos/README.md) for the macOS lifecycle: config
 defaults first-install-only, both jobs ship `launchctl disable`d, and the operator runs
 `sudo maknae enroll` (which writes `/etc/maknae/egress-bounds.yaml`), then starts both jobs.
@@ -274,11 +274,7 @@ enroll → serve → AppArmor-enforce-clean cycle is **not yet validated — def
   profile with a live credential, so serve-time `apparmor="DENIED"` cleanliness is
   **unproven** (the profile may need iteration exactly as the SELinux `.te` did).
   Deferred to #94.
-- **SELinux credential-read breadth** — because refpolicy exposes no
-  `systemd_read_credentials` interface, `maknaed_t` is granted read over the broad
-  `var_run_t` / `init_var_run_t` runtime labels to reach its systemd-decrypted
-  credential (not just its own file). Empirically required; narrowing via a private
-  credential type + explicit transition is future hardening.
+- **SELinux credential reads** — systemd labels each unit's `/run/credentials/<unit>/` from the file contexts, so each Maknae service's decrypted credentials carry a type of their own (`maknaed_cred_t`, `maknae_egress_cred_t`, `maknae_agentd_cred_t`, `maknae_tool_run_people_cred_t`, `maknae_tool_run_agents_cred_t`, `maknae_launch_cred_t`), and a domain may search and read only its own: a `neverallow` bars each Maknae domain from every credential type but its own, and `maknae_proxy_t`, the tool domain `maknae_tool_t` and the relay domain `maknae_tool_relay_t` from all six (isolation contract, row "Trust-plane credentials"). The two runners run as root in separate domains, `maknae_tool_run_people_t` and `maknae_tool_run_agents_t`, which their units name with `SELinuxContext=`, so under enforcing SELinux neither reads the other's credentials. SELinux separates the two runners for their credentials, their sockets, their processes against tracing, signals and `/proc`, and the other audience's on-disk roots reached by path, and for nothing else: through the shared tool and relay domains each can still read and write what the other audience's running launches see, and through the shared cgroup tree each can kill, freeze, re-limit or migrate the other runner and its tools (isolation contract, row "Rootful tool runner confinement"). Where SELinux is permissive or disabled, and on Debian, where the runner's AppArmor profile is unconfined, nothing separates the two root runners (isolation contract, row "Rootful tool runner confinement"). Every agent's `maknae-agent@` instance shares `maknae_agentd_cred_t` and every agent's `maknae-launch@` instance shares `maknae_launch_cred_t`; those instances run at their own agent's uid (`User=%i` for the helper, the enrolled drop-in's `User=` for the agent), and DAC keeps each out of another's. On RHEL / Rocky 9 systemd 252 labels only the directory, so the files stay `tmpfs_t`, which the runners and an agent's helper may read only under the boolean `maknae_tool_run_tmpfs_credentials` that the el9 RPM turns on; the directory's type still keeps each domain out of another unit's credentials.
 - **Daemon TCP `bind`** — the `.te` grants `maknaed_t` `self:tcp_socket bind` +
   generic-node bind (needed by the Vault client connect as proven on Rocky 10);
   tightening this egress-only daemon to drop listen-capability is future hardening.

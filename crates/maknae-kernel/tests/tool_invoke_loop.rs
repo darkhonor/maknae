@@ -76,7 +76,7 @@ async fn first_answer(
     let records = Records::new(0);
     let (mut client, task, _) = fx.start(verb, fd, Arc::clone(&records));
     common::write_frame(&mut client, &body(sent)).await.unwrap();
-    let first = common::read_frame(&mut client, 1 << 20)
+    let first = common::read_answer(&mut client, 1 << 20)
         .await
         .ok()
         .map(|b| maknae_proto::decode_response(&b).unwrap());
@@ -171,6 +171,7 @@ async fn relay(
         control: 1 << 20,
         attempt: 1 << 20,
         prompt: 1 << 20,
+        launch_input: 0,
     };
     let Ok((class, request)) = maknae_proto::read_frame_zeroizing(&mut near, &caps).await else {
         return;
@@ -186,7 +187,7 @@ async fn relay(
         None => assert!(
             matches!(
                 decoded.verb,
-                Verb::ToolInvoke { .. } | Verb::ToolCatalog { .. }
+                Verb::ToolInvoke { .. } | Verb::ToolCatalog { .. } | Verb::ToolRun { .. }
             ),
             "{:?}",
             decoded.verb
@@ -196,6 +197,10 @@ async fn relay(
     maknae_proto::write_frame(&mut kernel, class, &request)
         .await
         .unwrap();
+    if matches!(decoded.verb, Verb::ToolRun { .. }) {
+        let _ = tokio::io::copy_bidirectional(&mut near, &mut kernel).await;
+        return;
+    }
     let Ok((class, answer)) = maknae_proto::read_frame_zeroizing(&mut kernel, &caps).await else {
         return;
     };
@@ -755,7 +760,7 @@ async fn raw_answer(fx: &Fixture, verb: Verb) -> (Vec<u8>, Vec<AuditRecord>) {
 
 async fn decoded(bytes: &[u8]) -> Response {
     let mut cursor = bytes;
-    let frame = common::read_frame(&mut cursor, 1 << 22)
+    let frame = common::read_answer(&mut cursor, 1 << 22)
         .await
         .expect("one frame");
     maknae_proto::decode_response(&frame).unwrap()
@@ -1157,6 +1162,7 @@ type Pdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
 struct StallsThePin(Arc<Pdp>, Duration, Arc<std::sync::atomic::AtomicI64>);
 
 const PIN_STALL: Duration = Duration::from_millis(2500);
+
 /// The connection bound for a test whose decision stalls, generous for a loaded host.
 const STALLED_EXCHANGE: Duration = Duration::from_secs(30);
 
@@ -1221,14 +1227,19 @@ async fn a_configured_decision_past_its_bound_is_refused_uniformly() {
     let fx = tools_fixture("ti771-stall", true);
     let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
     let records = Records::new(0);
-    let (client, task, raw) = fx.start_with_authorizer(
+    let own =
+        maknae_kernel::SessionRecord::for_test(fx.peer_uid ^ 0x0077_0000, fx.peer_user.clone())
+            .with_session_id(771);
+    let (client, task, raw) = fx.start_in(
+        Arc::new(own),
         Arc::new(StallsThePin(fx.authorizer(), PIN_STALL, Arc::default())),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
         argv_call("sentinel-771-open", &["build"]),
         None,
         Arc::clone(&records),
         maknae_config::transport_from_section(None).unwrap(),
-        None,
         maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
     );
     let bytes = Fixture::exchange_raw_within(client, task, &raw, STALLED_EXCHANGE).await;
     assert_eq!(bytes, unknown);
@@ -1454,7 +1465,7 @@ async fn a_configured_call_at_the_grammar_maxima_is_decided() {
     let (client, task, raw) = fx.start_with_config(maxima_call(), None, Arc::clone(&records), cfg);
     let bytes = Fixture::exchange_raw(client, task, &raw).await;
     let mut cursor = &bytes[..];
-    let frame = common::read_frame(&mut cursor, maknae_proto::prompt_response_cap(1 << 20))
+    let frame = common::read_answer(&mut cursor, maknae_proto::prompt_response_cap(1 << 20))
         .await
         .expect("a reply within the client's cap");
     let answer = maknae_proto::decode_response(&frame).unwrap();
@@ -1535,7 +1546,6 @@ fn stand_in_for(fx: &Fixture, ca: &TestCa, behaviour: Behaviour) -> StandIn {
         ca.trust(),
         TRUST_DOMAIN,
         fx.peer_uid,
-        BTreeMap::new(),
         behaviour,
         Arc::new(|| Some(unix_now().as_millis() as u64)),
     )
@@ -1725,6 +1735,15 @@ async fn a_persons_refused_calls_all_read_not_available_and_launch_nothing() {
 const FORGE_768: &str = "sentinel-768.forge";
 const BASE_768: &str = "alice/sentinel-768";
 const TOOLS_768: &str = concat!(
+    "  sentinel-874-reattach-pos:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      git: { subcommands: [\"fetch *\"], timeout: 1m }\n",
     "  sentinel-768-pos:\n",
     "    executes_workspace: false\n",
     "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
@@ -1749,6 +1768,16 @@ const TOOLS_768: &str = concat!(
     "    network: { via: maknae-proxy, sites: [api.github.com, sentinel-768.forge] }\n",
     "    workspace: none\n",
     "    credential: github-read\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      gh: { grammar: gh, shapes: [issue.view], timeout: 2m }\n",
+    "  sentinel-874-gh-env:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: { via: maknae-proxy, sites: [sentinel-768.forge] }\n",
+    "    workspace: none\n",
+    "    credential: github-env\n",
     "    output_to_model: redacted\n",
     "    binds: { git: { resolver: git } }\n",
     "    commands:\n",
@@ -1786,6 +1815,9 @@ const CLASSES_768: &str = concat!(
     "  github-read:\n",
     "    kind: github-machine-user\n",
     "    delivery: [env:GH_TOKEN, git-credential-file]\n",
+    "  github-env:\n",
+    "    kind: github-machine-user\n",
+    "    delivery: [env:GH_TOKEN]\n",
     "  github-silent:\n",
     "    kind: github-machine-user\n",
     "  vault-read:\n",
@@ -1797,7 +1829,7 @@ const GITEA_768: &str = "sentinel-768-gitea.forge";
 
 fn bound_fixture(tag: &str) -> Fixture {
     let grants = format!(
-        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\", \"Tool(sentinel-768-gh gh:issue.view)\", \"Tool(sentinel-768-silent gh:issue.view)\", \"Tool(sentinel-768-nobind gh api *)\", \"Tool(sentinel-768-vault vault read *)\""
+        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\", \"Tool(sentinel-768-gh gh:issue.view)\", \"Tool(sentinel-874-gh-env gh:issue.view)\", \"Tool(sentinel-768-silent gh:issue.view)\", \"Tool(sentinel-768-nobind gh api *)\", \"Tool(sentinel-768-vault vault read *)\", \"Tool(sentinel-874-reattach-pos git fetch *)\""
     );
     Fixture::with_rules(
         tag,
@@ -2029,6 +2061,12 @@ async fn two_remotes_need_a_selection() {
                 .into()
         ))
     );
+    let invocation = maknae_proto::InvocationId::parse_hex(param_str(&ob, "invocation.id"));
+    let held = fx
+        .launches()
+        .lookup(&invocation.unwrap(), std::time::SystemTime::now())
+        .expect("the launch is in the ledger");
+    assert_eq!(held.binding, Some(1), "a reattach selects the same binding");
 }
 
 #[tokio::test]
@@ -2463,4 +2501,2284 @@ async fn every_local_permit_carries_a_pull_identity_for_its_image() {
     );
     let spread = format!("{ob:?} {recs:?}");
     assert!(!spread.contains(pull_identity(&answer).unwrap().as_str()));
+}
+
+// #874: the kernel orders a ToolRun from the rootful runner and relays its I/O.
+
+mod runner;
+use maknae_io::credential::LaunchCredentials;
+use maknae_kernel::launch_order::{Launching, RunnerTarget};
+use maknae_proto::launch_wire::{LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit};
+use maknae_proto::run_order::{RunDown, RunOutput};
+use runner::{Runner, Script, Settled, Up};
+
+const GRANTS_874: &str = "roles:\n  user:\n    allow: [\"tool.invoke\"]\n    permissions:\n      allow: [\"Tool(sentinel-771-open cargo build *)\"]\n";
+
+/// The rootful fixture whose launches the kernel signs with `ca`'s kernel leaf.
+fn run_fixture(tag: &str) -> (Fixture, TestCa) {
+    let (ca, signer) = ca_signer();
+    let fx = Fixture::with_rules(tag, &["Read", "Write"], &[], GRANTS_874)
+        .with_tools(common::TOOLS_771)
+        .with_signer(signer)
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    (fx, ca)
+}
+
+fn launching(runner: &Runner, ca: &TestCa, budget: (u32, u32)) -> Launching {
+    let trust = ca.trust();
+    Launching {
+        people: Some(Arc::new(RunnerTarget::new(
+            maknae_vault::Audience::People,
+            runner.dial(),
+        ))),
+        agents: None,
+        budget: maknae_kernel::relay::RelayBudget::new(budget.0, budget.1),
+        verify: Some(Arc::new(move |ob: &WireObligation| {
+            maknae_vault::launch_sig::verify_launch(&trust, TRUST_DOMAIN, ob, unix_now()).is_ok()
+        })),
+        ..Launching::default()
+    }
+}
+
+fn run(entry: &str, argv: &[&str]) -> Verb {
+    let Verb::ToolInvoke { call, conversation } = argv_call(entry, argv) else {
+        unreachable!("a ToolInvoke")
+    };
+    Verb::ToolRun { call, conversation }
+}
+
+fn front_credentials() -> LaunchCredentials {
+    let mut credentials = LaunchCredentials::new([0; 16]);
+    maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(b"sentinel-874-token".to_vec()))
+        .unwrap()
+        .into_delivered()
+        .deliver_to(
+            &mut credentials,
+            maknae_io::credential::CredentialSlot::env_var("SENTINEL_874").unwrap(),
+        )
+        .unwrap();
+    credentials
+}
+
+/// A `ToolRun`'s request, unless `body` is empty, then its credential frame and its inputs.
+async fn send_run(
+    client: &mut tokio::io::DuplexStream,
+    body: &[u8],
+    credentials: &LaunchCredentials,
+    stdin: &[u8],
+) {
+    if !body.is_empty() {
+        common::write_frame(client, body).await.unwrap();
+    }
+    maknae_launch_gate::credential_frame::write_credentials(client, credentials)
+        .await
+        .unwrap();
+    let inputs = LaunchInputsWire {
+        stdin: Some(maknae_proto::Bytes::new(maknae_io::Zeroizing::new(
+            stdin.to_vec(),
+        ))),
+        files: Vec::new(),
+    };
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&inputs, &mut cbor).unwrap();
+    maknae_proto::write_frame(client, maknae_proto::FrameClass::LaunchInput, &cbor)
+        .await
+        .unwrap();
+}
+
+struct Ran {
+    asked: bool,
+    answer: Response,
+    output: Vec<RunOutput>,
+    exit: Option<RunDown>,
+    /// What the kernel wrote after its ask for the credentials, if it asked.
+    bytes: Vec<u8>,
+}
+
+fn started(answer: &Response) -> maknae_proto::InvocationId {
+    match &answer.result {
+        RespResult::Ok(Payload::RunStarted { invocation, .. }) => *invocation,
+        other => panic!("not started: {other:?}"),
+    }
+}
+
+/// Everything the kernel writes the front end, read until it closes.
+async fn read_run(client: &mut tokio::io::DuplexStream) -> Ran {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut bytes))
+        .await
+        .expect("the kernel closes within the bound")
+        .unwrap();
+    let mut cursor = &bytes[..];
+    let mut frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let asked = matches!(
+        maknae_proto::decode_response(&frame).unwrap().result,
+        RespResult::Ok(Payload::RunCredentials { .. })
+    );
+    let after = cursor;
+    if asked {
+        frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    }
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    let mut output = Vec::new();
+    let mut exit = None;
+    if matches!(answer.result, RespResult::Ok(Payload::RunStarted { .. })) {
+        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut cursor).await {
+            let end = matches!(frame, RunOutput::End { .. });
+            output.push(frame);
+            if end {
+                exit = runner::read_framed::<RunDown, _>(&mut cursor).await.ok();
+                break;
+            }
+        }
+    }
+    Ran {
+        asked,
+        answer,
+        output,
+        exit,
+        bytes: if asked { after.to_vec() } else { bytes },
+    }
+}
+
+/// The decision records, without the launch outcomes.
+fn decisions(recs: Vec<AuditRecord>) -> Vec<AuditRecord> {
+    recs.into_iter()
+        .filter(|r| r.action != "launch.outcome")
+        .collect()
+}
+
+/// One `ToolRun` in `session` under `live`, read to the kernel's close.
+async fn tool_run_live(
+    fx: &Fixture,
+    session: maknae_kernel::SessionRecord,
+    live: Arc<maknae_kernel::LiveConfig>,
+    verb: Verb,
+    fd: Option<OwnedFd>,
+    credentials: &LaunchCredentials,
+) -> (Ran, Vec<AuditRecord>) {
+    let (ran, recs) =
+        tool_run_recorded(fx, session, live, verb, fd, credentials, Records::new(0)).await;
+    (ran, decisions(recs))
+}
+
+/// [`tool_run_live`] into `records`, every request record returned.
+async fn tool_run_recorded(
+    fx: &Fixture,
+    session: maknae_kernel::SessionRecord,
+    live: Arc<maknae_kernel::LiveConfig>,
+    verb: Verb,
+    fd: Option<OwnedFd>,
+    credentials: &LaunchCredentials,
+    records: Arc<Records>,
+) -> (Ran, Vec<AuditRecord>) {
+    let (mut client, task, body) = fx.start_in(
+        Arc::new(session),
+        fx.authorizer(),
+        live,
+        verb,
+        fd,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    send_run(&mut client, &body, credentials, b"sentinel-874-stdin").await;
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    (ran, request_records(&records))
+}
+
+async fn tool_run_in(
+    fx: &Fixture,
+    session: maknae_kernel::SessionRecord,
+    verb: Verb,
+    fd: Option<OwnedFd>,
+    credentials: &LaunchCredentials,
+) -> (Ran, Vec<AuditRecord>) {
+    let live = Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None));
+    tool_run_live(fx, session, live, verb, fd, credentials).await
+}
+
+async fn tool_run(
+    fx: &Fixture,
+    verb: Verb,
+    credentials: &LaunchCredentials,
+) -> (Ran, Vec<AuditRecord>) {
+    tool_run_in(fx, fx.session(), verb, None, credentials).await
+}
+
+fn out(text: &[u8]) -> RunOutput {
+    RunOutput::Chunk {
+        stream: OutputStream::Stdout,
+        bytes: maknae_proto::Bytes::new(maknae_io::Zeroizing::new(text.to_vec())),
+    }
+}
+
+fn script(exit: i32) -> Script {
+    Script {
+        output: vec![out(b"sentinel-874-out")],
+        exit: WireExit::Code(exit),
+        ..Script::default()
+    }
+}
+
+/// The person's plane in `mode`, over a kernel whose people runner is `runner`, launching
+/// through a stand-in helper when it launches for itself.
+async fn person_in(
+    tag: &str,
+    mode: maknae_config::RuntimeMode,
+) -> (ConfiguredOutcome, Runner, StandIn, Vec<AuditRecord>) {
+    let (fx, ca) = run_fixture(tag);
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx
+        .with_launching(launching(&runner, &ca, (4, 4)))
+        .with_runtime_mode(mode);
+    let stand_in = stand_in_for(&fx, &ca, Behaviour::Exit(0));
+    let records = Records::new(0);
+    let mut plane = person_plane(&fx, &records, &stand_in).launching_in(mode);
+    let got = run_configured(
+        &mut plane,
+        argv_configured("sentinel-771-open", &["build", "x"]),
+    )
+    .await;
+    (got, runner, stand_in, tool_records(&records))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_in_rootful_mode_runs_through_the_kernel() {
+    let (got, runner, stand_in, recs) =
+        person_in("ti874-person-rootful", maknae_config::RuntimeMode::Rootful).await;
+    let orders = runner.seen(|s| s.orders.clone());
+    assert_eq!(orders.len(), 1, "{got:?} {recs:?}");
+    let ConfiguredOutcome::Exited { code: 0, meta, .. } = &got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(meta.invocation, orders[0].invocation);
+    assert_eq!(
+        orders[0].obligation.params.get("argv"),
+        Some(&WireAttr::List(vec!["build".into(), "x".into()]))
+    );
+    assert_eq!(
+        orders[0].obligation.params.get("subject.uid"),
+        Some(&WireAttr::Int(i64::from(nix::unistd::geteuid().as_raw())))
+    );
+    assert!(stand_in.launches().is_empty());
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.result, "permit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_in_rootless_mode_keeps_the_helper_path() {
+    let (got, runner, stand_in, recs) = person_in(
+        "ti874-person-rootless",
+        maknae_config::RuntimeMode::Rootless,
+    )
+    .await;
+    assert!(
+        matches!(got, ConfiguredOutcome::Exited { code: 0, .. }),
+        "{got:?} {recs:?}"
+    );
+    assert_eq!(stand_in.launches().len(), 1, "{:?}", stand_in.refusals());
+    assert!(runner.seen(|s| s.orders.is_empty()));
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.result, "permit");
+}
+
+fn not_authorized(answer: &Response) -> bool {
+    matches!(&answer.result, RespResult::Err(e)
+        if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized")
+}
+
+#[tokio::test]
+async fn a_granted_tool_run_is_ordered_and_its_output_relayed() {
+    let (fx, ca) = run_fixture("ti874-granted");
+    let runner = Runner::start(&ca, script(3));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build", "--x"]),
+        &front_credentials(),
+    )
+    .await;
+    let invocation = started(&ran.answer);
+    assert_eq!(ran.answer.obligations, None);
+    assert_eq!(
+        ran.output,
+        vec![out(b"sentinel-874-out"), RunOutput::End { cut: false }]
+    );
+    assert_eq!(ran.exit, Some(RunDown::Exit(WireExit::Code(3))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
+    let (order, credentials, stdin) = runner.seen(|s| {
+        (
+            s.orders.clone(),
+            s.credentials
+                .iter()
+                .map(|c| (c.invocation(), c.slots().count()))
+                .collect::<Vec<_>>(),
+            s.stdin.clone(),
+        )
+    });
+    let [order] = order.try_into().unwrap();
+    assert_eq!(order.invocation, invocation);
+    assert_eq!(
+        maknae_vault::launch_sig::verify_launch(
+            &ca.trust(),
+            TRUST_DOMAIN,
+            &order.obligation,
+            unix_now()
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        param_str(&order.obligation, "invocation.id"),
+        invocation.to_hex()
+    );
+    assert_eq!(
+        order.obligation.params.get("subject.uid"),
+        Some(&WireAttr::Int(i64::from(fx.peer_uid)))
+    );
+    assert_eq!(credentials, vec![(invocation.0, 1)]);
+    assert_eq!(stdin, vec![Some(b"sentinel-874-stdin".to_vec())]);
+    assert_eq!(one_reason(&recs), ("tool.invoke", "permit", "authorized"));
+    assert_eq!(
+        recs[0].object.as_deref(),
+        Some(invocation.to_hex().as_str())
+    );
+    assert_eq!(recs[0].entry.as_deref(), Some("sentinel-771-open"));
+    assert!(fx
+        .launches()
+        .lookup(&invocation, std::time::SystemTime::now())
+        .is_some());
+}
+
+fn as_run(verb: Verb) -> Verb {
+    let Verb::ToolInvoke { call, conversation } = verb else {
+        unreachable!("a ToolInvoke")
+    };
+    Verb::ToolRun { call, conversation }
+}
+
+#[tokio::test]
+async fn the_order_carries_the_identities_and_no_front_end_frame_does() {
+    let (ca, signer) = ca_signer();
+    let fx = bound_fixture("ti874-identities")
+        .with_signer(signer)
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let verb = || as_run(citing(view_768("sentinel-768-gh"), &conv));
+    let context = "system_u:system_r:sentinel_874_t:s0";
+    let session = fx.session().with_context(context);
+    let (ran, recs) =
+        tool_run_live(&fx, session, live_768(), verb(), None, &front_credentials()).await;
+    assert_eq!(one_reason(&recs).1, "permit", "{recs:?}");
+    started(&ran.answer);
+    let (order, front_held_identity) = runner.seen(|s| {
+        (
+            s.orders[0].clone(),
+            s.credentials.iter().any(|c| c.carries_identity()),
+        )
+    });
+    let pull = order
+        .pull
+        .clone()
+        .expect("the order carries the pull identity");
+    let proxy = order
+        .proxy
+        .clone()
+        .expect("the order carries the tool's proxy identity");
+    assert_ne!(pull.as_str(), proxy.as_str());
+    let now = std::time::SystemTime::now();
+    assert!(fx.proxies().resolve(&proxy, now).is_some());
+    assert!(fx.proxies().resolve(&pull, now).is_some());
+    assert!(!front_held_identity);
+    let wire = String::from_utf8_lossy(&ran.bytes);
+    assert!(!wire.contains(pull.as_str()) && !wire.contains(proxy.as_str()));
+    assert_eq!(
+        order.obligation.params.get("subject.context"),
+        Some(&WireAttr::Str(context.into()))
+    );
+    let (ran, _) = tool_run_live(
+        &fx,
+        fx.session(),
+        live_768(),
+        verb(),
+        None,
+        &front_credentials(),
+    )
+    .await;
+    started(&ran.answer);
+    let unstamped = runner.seen(|s| s.orders[1].clone());
+    assert_eq!(unstamped.obligation.params.get("subject.context"), None);
+}
+
+#[tokio::test]
+async fn front_end_credentials_carrying_an_identity_are_refused() {
+    let (fx, ca) = run_fixture("ti874-carried");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let identity = || {
+        maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(
+            b"0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd08740009".to_vec(),
+        ))
+        .unwrap()
+        .into_delivered()
+    };
+    let mut pulled = front_credentials();
+    identity().deliver_as_pull_identity(&mut pulled);
+    let mut proxied = front_credentials();
+    identity().deliver_as_proxy_identity(&mut proxied);
+    for credentials in [pulled, proxied] {
+        let (ran, recs) = tool_run(&fx, run("sentinel-771-open", &["build"]), &credentials).await;
+        assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+        assert_eq!(
+            one_reason(&recs),
+            (
+                "tool.invoke",
+                "deny",
+                "tool.invoke: the front end's credentials carry an identity"
+            )
+        );
+    }
+    assert!(runner.seen(|s| s.orders.is_empty()));
+}
+
+#[tokio::test]
+async fn the_workspace_descriptor_reaches_the_runner() {
+    let (ca, signer) = ca_signer();
+    let fx = rw_fixture("ti874-workspace")
+        .with_signer(signer)
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let dir = fx.root.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let meta = std::fs::metadata(&dir).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let (ran, recs) = tool_run_in(
+        &fx,
+        fx.session(),
+        run("sentinel-771-rw", &["build"]),
+        Some(held(&dir)),
+        &front_credentials(),
+    )
+    .await;
+    started(&ran.answer);
+    assert_eq!(one_reason(&recs).1, "permit", "{recs:?}");
+    let (workspaces, order) = runner.seen(|s| (s.workspaces.clone(), s.orders[0].clone()));
+    assert_eq!(workspaces, vec![Some((meta.dev(), meta.ino()))]);
+    assert_eq!(
+        order.obligation.params.get("workspace.ino"),
+        Some(&WireAttr::Int(meta.ino() as i64))
+    );
+}
+
+#[tokio::test]
+async fn a_person_tool_run_in_rootless_mode_is_refused() {
+    let (fx, ca) = run_fixture("ti874-rootless");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx
+        .with_launching(launching(&runner, &ca, (4, 4)))
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootless);
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: no runner takes this launch in this runtime mode"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unauthorized");
+    assert!(runner.seen(|s| s.orders.is_empty()));
+    let rootful = fx
+        .with_launching(Launching::default())
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let (ran, recs) = tool_run(
+        &rootful,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        (one_reason(&recs).2, recs[0].outcome.posture.as_str()),
+        (
+            "tool.invoke: no runner takes this launch in this runtime mode",
+            "unavailable"
+        ),
+        "a rootful kernel without its runner is unavailable"
+    );
+    let unknown = maknae_proto::InvocationId([0x76; 16]);
+    let (ran, recs) = reattach_as(&rootful, rootful.session(), unknown).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(recs[0].outcome.posture, "unavailable", "{recs:?}");
+}
+
+type Started = (
+    tokio::io::DuplexStream,
+    tokio::task::JoinHandle<()>,
+    maknae_proto::InvocationId,
+);
+
+/// A launch that runs until `release` reads `true`, started and left running.
+async fn running_launch(fx: &Fixture) -> Started {
+    running_launch_of(fx, run("sentinel-771-open", &["build"])).await
+}
+
+async fn running_launch_of(fx: &Fixture, verb: Verb) -> Started {
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start(verb, None, Arc::clone(&records));
+    send_run(&mut client, &body, &front_credentials(), b"").await;
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_answer(&mut client, 1 << 20),
+    )
+    .await
+    .expect("the run is answered")
+    .unwrap();
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    assert_eq!(
+        one_reason(&request_records(&records)).1,
+        "permit",
+        "{:?}",
+        request_records(&records)
+    );
+    let invocation = started(&answer);
+    (client, task, invocation)
+}
+
+#[tokio::test]
+async fn with_the_relay_budget_exhausted_decisions_and_rings_are_still_answered() {
+    let (fx, ca) = run_fixture("ti874-budget");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(0)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (1, 1)));
+    let (_client, running, _) = running_launch(&fx).await;
+    let within = Duration::from_secs(1);
+    let fx = fx.with_runtime_mode(maknae_config::RuntimeMode::Rootless);
+    let decided = tokio::time::timeout(
+        within,
+        raw_answer(&fx, argv_call("sentinel-771-open", &["build"])),
+    )
+    .await
+    .expect("a decision from the uid filling its cap is answered within 1 s");
+    assert_eq!(
+        one_reason(&decided.1),
+        ("tool.invoke", "permit", "authorized")
+    );
+    let fx = fx.with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let ring = Verb::TaskStop {
+        task: maknae_proto::TaskRef::from_id(&maknae_proto::TaskId([0x87; 16])),
+    };
+    let (rang, _) = tokio::time::timeout(within, raw_answer(&fx, ring))
+        .await
+        .expect("a Stop ring is answered within 1 s");
+    assert!(!rang.is_empty());
+    let (polled, _) = tokio::time::timeout(within, raw_answer(&fx, Verb::Ping))
+        .await
+        .expect("a control poll is answered within 1 s");
+    assert!(matches!(decoded(&polled).await.result, RespResult::Ok(_)));
+    let (ran, recs) = tokio::time::timeout(
+        within,
+        tool_run(
+            &fx,
+            run("sentinel-771-open", &["build"]),
+            &front_credentials(),
+        ),
+    )
+    .await
+    .expect("a ToolRun past the budget is answered within 1 s");
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: the relay budget is spent: relay_max_per_uid"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
+    let (unknown, _) = tool_run(
+        &fx,
+        run("sentinel-771-nope", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(ran.bytes, unknown.bytes);
+    assert_eq!(runner.seen(|s| s.orders.len()), 1);
+    release.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn one_uid_cannot_take_the_whole_relay_budget() {
+    let (fx, ca) = run_fixture("ti874-per-uid");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(0)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (3, 2)));
+    let first = running_launch(&fx).await;
+    let second = running_launch(&fx).await;
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: the relay budget is spent: relay_max_per_uid"
+    );
+    assert_eq!(runner.seen(|s| s.orders.len()), 2);
+    release.send_replace(true);
+    for (_client, task, _) in [first, second] {
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The person's forge login for [`FORGE_768`].
+struct OwnLogin;
+
+impl maknae_loop::keys::KeySupply for OwnLogin {
+    async fn choice(&mut self, _: &str, _: u64) -> Result<maknae_proto::ProviderChoice, String> {
+        Err("no provider key in a tool run".into())
+    }
+}
+
+impl maknae_loop::own_credentials::OwnCredentials for OwnLogin {
+    async fn forge_token(
+        &mut self,
+        server: &str,
+    ) -> Result<maknae_io::MaknaeSecret, maknae_loop::own_credentials::OwnCredentialError> {
+        assert_eq!(server, FORGE_768);
+        Ok(maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new(OWN_TOKEN.to_owned())).unwrap())
+    }
+}
+
+const OWN_TOKEN: &str = "sentinel-874-own-token";
+
+/// The person's client over the real kernel under [`live_768`].
+struct LiveDial<'a> {
+    fx: &'a Fixture,
+    records: Arc<Records>,
+    served: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl maknae_loop::plane::Dial for LiveDial<'_> {
+    type Stream = Conn;
+    fn dial(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Conn, maknae_vault::VaultError>> + Send {
+        let delegated = maknae_io::DelegatedFds::new(4);
+        let (stream, served) =
+            self.fx
+                .connect_live(delegated.clone(), Arc::clone(&self.records), live_768());
+        self.served.lock().unwrap().push(served);
+        std::future::ready(Ok(Conn { stream, delegated }))
+    }
+}
+
+/// A rootful person's front end over the real kernel, running `entry`'s `issue.view` once on a
+/// runner that prints `printed`.
+async fn own_forge_run(
+    tag: &str,
+    entry: &str,
+    printed: &[u8],
+) -> (ConfiguredOutcome, Vec<AuditRecord>, Runner) {
+    let (ca, signer) = ca_signer();
+    let runner = Runner::start(
+        &ca,
+        Script {
+            output: vec![out(printed)],
+            ..script(0)
+        },
+    );
+    let fx = bound_fixture(tag)
+        .with_signer(signer)
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful)
+        .with_launching(launching(&runner, &ca, (4, 4)));
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let records = Records::new(0);
+    let mut plane = LoopPlane::with_dial(
+        LiveDial {
+            fx: &fx,
+            records: Arc::clone(&records),
+            served: Arc::default(),
+        },
+        maknae_config::transport_from_section(None).unwrap(),
+        None,
+        maknae_proto::MAX_TOOL_CALL_ARGS_BYTES,
+        OwnLogin,
+    )
+    .launching_in(maknae_config::RuntimeMode::Rootful);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let got = tokio::time::timeout(
+        Duration::from_secs(20),
+        maknae_agent::plane::Plane::configured(
+            &mut plane,
+            &conv,
+            None,
+            &stop,
+            shape_configured(entry, "gh", "issue.view", &[("number", "7")]),
+        ),
+    )
+    .await
+    .expect("the configured call answers");
+    (got, tool_records(&records), runner)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rootful_persons_own_forge_tool_gets_their_token_and_the_model_never_reads_it() {
+    let (got, recs, runner) =
+        own_forge_run("ti874-own-forge", "sentinel-768-gh", OWN_TOKEN.as_bytes()).await;
+    let ConfiguredOutcome::Exited {
+        code: 0,
+        released,
+        meta,
+    } = &got
+    else {
+        panic!("{got:?} {recs:?}");
+    };
+    assert_eq!(released, &None);
+    assert!(
+        matches!(&meta.withheld, maknae_proto::Withheld::Credential(slots) if !slots.is_empty()),
+        "{meta:?}"
+    );
+    let placed = runner.seen(|s| {
+        s.credentials
+            .iter()
+            .map(|c| {
+                let mut probe = maknae_io::Zeroizing::new(OWN_TOKEN.as_bytes().to_vec());
+                c.value_filter().unwrap().mask_in_place(&mut probe);
+                (c.slots().count(), &probe[..] != OWN_TOKEN.as_bytes())
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(placed, [(2, true)], "both slots, holding the token");
+    let order = runner.seen(|s| s.orders[0].obligation.clone());
+    assert_eq!(
+        order.params.get(maknae_proto::launch::CREDENTIAL_SERVER),
+        Some(&WireAttr::Str(FORGE_768.into()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_env_only_own_forge_token_in_the_relayed_output_is_withheld_from_the_model() {
+    let printed = format!("sentinel-874-before {OWN_TOKEN} sentinel-874-after");
+    let (got, recs, runner) =
+        own_forge_run("ti874-env-only", "sentinel-874-gh-env", printed.as_bytes()).await;
+    let ConfiguredOutcome::Exited {
+        code: 0,
+        released,
+        meta,
+    } = &got
+    else {
+        panic!("{got:?} {recs:?}");
+    };
+    assert_eq!(
+        meta.captured as usize,
+        printed.len(),
+        "the kernel relayed the output"
+    );
+    assert_eq!(released, &None);
+    assert_eq!(
+        meta.withheld,
+        maknae_proto::Withheld::Credential(vec!["env".into()])
+    );
+    let slots = runner.seen(|s| s.credentials[0].slots().count());
+    assert_eq!(slots, 1, "the env slot alone");
+
+    let (got, recs, _) = own_forge_run(
+        "ti874-env-plain",
+        "sentinel-874-gh-env",
+        b"sentinel-874-plain",
+    )
+    .await;
+    let ConfiguredOutcome::Exited {
+        code: 0,
+        released: Some(text),
+        meta,
+    } = &got
+    else {
+        panic!("{got:?} {recs:?}");
+    };
+    assert!(text.contains("sentinel-874-plain"), "{}", text.as_str());
+    assert_eq!(meta.withheld, maknae_proto::Withheld::None);
+}
+
+#[tokio::test]
+async fn every_refused_tool_run_answers_the_same_bytes() {
+    let (fx, ca) = run_fixture("ti874-same");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (unknown, recs) = tool_run(
+        &fx,
+        run("sentinel-771-nope", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(one_reason(&recs).2, "tool: unknown or disabled entry");
+    assert!(not_authorized(&unknown.answer));
+    assert!(!unknown.asked);
+    let mut carried = front_credentials();
+    maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(vec![b'a'; 64]))
+        .unwrap()
+        .into_delivered()
+        .deliver_as_pull_identity(&mut carried);
+    let (ran, _) = tool_run(&fx, run("sentinel-771-open", &["build"]), &carried).await;
+    assert_eq!(ran.bytes, unknown.bytes, "identity");
+    assert!(
+        ran.asked,
+        "a permit asks for the credentials before it reads them"
+    );
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["test"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(ran.bytes, unknown.bytes, "{recs:?}");
+    runner.script(|s| s.refuse = Some(LaunchRefusalCode::Unhardened));
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(ran.bytes, unknown.bytes);
+    assert_eq!(
+        recs.iter()
+            .map(|r| r.outcome.reason.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "authorized",
+            "tool.invoke: the runner refused the launch: unhardened"
+        ]
+    );
+    let rootless = fx.with_runtime_mode(maknae_config::RuntimeMode::Rootless);
+    let (ran, _) = tool_run(
+        &rootless,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(ran.bytes, unknown.bytes, "rootless");
+}
+
+/// A launch started, its kernel then gone with the launch still running, and the launch
+/// ended after: the runner holds its outcome.
+async fn held_after_restart(tag: &str) -> (Fixture, TestCa, Runner, maknae_proto::InvocationId) {
+    let (fx, ca) = run_fixture(tag);
+    held_after_restart_of(fx, ca, run("sentinel-771-open", &["build"])).await
+}
+
+async fn held_after_restart_of(
+    fx: Fixture,
+    ca: TestCa,
+    verb: Verb,
+) -> (Fixture, TestCa, Runner, maknae_proto::InvocationId) {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(7)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (client, task, invocation) = running_launch_of(&fx, verb).await;
+    task.abort();
+    let _ = task.await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    release.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !runner.held().contains(&invocation) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the runner holds the outcome");
+    assert!(
+        !runner.seen(|s| s.ups.contains(&Up::Stop(invocation))),
+        "a gone kernel sends no Stop"
+    );
+    (fx, ca, runner, invocation)
+}
+
+async fn reattach_as(
+    fx: &Fixture,
+    session: maknae_kernel::SessionRecord,
+    invocation: maknae_proto::InvocationId,
+) -> (Ran, Vec<AuditRecord>) {
+    let (ran, recs) = reattach_recorded(fx, session, invocation).await;
+    (ran, decisions(recs))
+}
+
+async fn reattach_recorded(
+    fx: &Fixture,
+    session: maknae_kernel::SessionRecord,
+    invocation: maknae_proto::InvocationId,
+) -> (Ran, Vec<AuditRecord>) {
+    let records = Records::new(0);
+    let verb = Verb::ToolReattach { invocation };
+    let (mut client, task, body) =
+        fx.start_in_session(Arc::new(session), verb, None, Arc::clone(&records));
+    common::write_frame(&mut client, &body).await.unwrap();
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    (ran, request_records(&records))
+}
+
+#[tokio::test]
+async fn after_a_kernel_restart_the_subject_reattaches_to_its_held_output() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach").await;
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert_eq!(started(&ran.answer), invocation);
+    assert_eq!(
+        ran.output,
+        vec![out(b"sentinel-874-out"), RunOutput::End { cut: false }]
+    );
+    assert_eq!(ran.exit, Some(RunDown::Exit(WireExit::Code(7))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
+    assert!(!runner.held().contains(&invocation));
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "permit", "authorized: reattach")
+    );
+    assert_eq!(
+        recs[0].object.as_deref(),
+        Some(invocation.to_hex().as_str())
+    );
+    assert_eq!(recs[0].entry.as_deref(), Some("sentinel-771-open"));
+}
+
+#[tokio::test]
+async fn after_a_kernel_restart_a_bound_launch_is_reattached_on_its_conversations_binding() {
+    let (ca, signer) = ca_signer();
+    let fx = bound_fixture("ti874-reattach-bound")
+        .with_signer(signer)
+        .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let fetch = configured(
+        "sentinel-874-reattach-pos",
+        Some("git"),
+        maknae_proto::tool::ARGV_SHAPE,
+        vec![(
+            maknae_proto::tool::ARGV_SLOT,
+            SlotValue::Args(vec![SecretText::new("fetch"), SecretText::new("origin")].into()),
+        )],
+    );
+    let Verb::ToolInvoke { call, .. } = citing(fetch, &conv) else {
+        unreachable!("a ToolInvoke")
+    };
+    let verb = Verb::ToolRun {
+        call,
+        conversation: Some(conv),
+    };
+    let (fx, _ca, runner, invocation) = held_after_restart_of(fx, ca, verb).await;
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "permit", "authorized: reattach"),
+        "{recs:?}"
+    );
+    assert_eq!(recs[0].entry.as_deref(), Some("sentinel-874-reattach-pos"));
+    assert_eq!(started(&ran.answer), invocation);
+    assert_eq!(ran.exit, Some(RunDown::Exit(WireExit::Code(7))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
+}
+
+#[tokio::test]
+async fn another_subject_cannot_reattach() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-other").await;
+    let (uid, user) = (fx.peer_uid + 1, fx.peer_user.clone());
+    let other = || maknae_kernel::SessionRecord::for_test(uid, user.clone()).with_session_id(874);
+    let (ran, recs) = reattach_as(&fx, other(), invocation).await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: reattach: the caller is not the launch's subject"
+    );
+    assert!(
+        runner.seen(|s| s.reattaches.is_empty()),
+        "the ledger refuses before the runner is asked"
+    );
+    let fx = fx.restarted();
+    let (ran, recs) = reattach_as(&fx, other(), invocation).await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(runner.seen(|s| s.reattaches.len()), 1);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: reattach: the caller is not the launch's subject"
+        )
+    );
+    assert_eq!(
+        recs[0].object.as_deref(),
+        Some(invocation.to_hex().as_str())
+    );
+    assert!(runner.held().contains(&invocation));
+    let unknown = maknae_proto::InvocationId([0x75; 16]);
+    let (unknown, _) = reattach_as(&fx, fx.session(), unknown).await;
+    assert_eq!(ran.bytes, unknown.bytes);
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert_eq!(started(&ran.answer), invocation, "{recs:?}");
+}
+
+#[tokio::test]
+async fn a_reattach_with_a_forged_obligation_is_refused() {
+    let (fx, ca) = run_fixture("ti874-forged");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (ran, _) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    let genuine = started(&ran.answer);
+    let mut forged = runner.seen(|s| s.orders[0].obligation.clone());
+    let id = maknae_proto::InvocationId([0x74; 16]);
+    forged
+        .params
+        .insert("invocation.id".into(), WireAttr::Str(id.to_hex()));
+    runner.hold(id, forged, WireExit::Code(0));
+    let (ran, recs) = reattach_as(&fx, fx.session(), id).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: reattach: the launch's signature does not verify"
+    );
+    let replayed = runner.seen(|s| s.orders[0].obligation.clone());
+    runner.hold(id, replayed, WireExit::Code(0));
+    let (ran, recs) = reattach_as(&fx, fx.session(), id).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: reattach: the launch's signature does not verify",
+        "a genuine launch under another invocation id: {genuine:?}"
+    );
+    let (ran, recs) = reattach_as(&fx, fx.session(), maknae_proto::InvocationId([0x75; 16])).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: reattach: the runner holds no such launch"
+    );
+}
+
+#[tokio::test]
+async fn a_closed_front_end_stops_the_ordered_launch() {
+    let (fx, ca) = run_fixture("ti874-closed");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(0)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (1, 1)));
+    let (client, task, invocation) = running_launch(&fx).await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Stop(invocation)))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!runner.seen(|s| s.ups.contains(&Up::Delivered(invocation))));
+    release.send_replace(true);
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(
+        one_reason(&recs).1,
+        "permit",
+        "the budget place is given back: {recs:?}"
+    );
+    assert_eq!(
+        started(&ran.answer),
+        runner.seen(|s| s.orders[1].invocation)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_or_over_budget_tool_run_locks_no_credential_memory() {
+    let (fx, ca) = run_fixture("ti874-unlocked");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(0)
+        },
+    );
+    let (locks, trace) = maknae_io::RamLocks::traced(None);
+    let fx = fx.with_launching(Launching {
+        locks,
+        ..launching(&runner, &ca, (1, 1))
+    });
+    let locked = || {
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, maknae_io::LockEvent::Lock(_)))
+            .count()
+    };
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["test"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(one_reason(&recs).1, "deny");
+    assert_eq!(locked(), 0, "a denied run locks nothing");
+    let (_client, running, _) = running_launch(&fx).await;
+    let granted = locked();
+    assert!(granted > 0, "a granted run locks its credentials");
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: the relay budget is spent: relay_max_per_uid"
+    );
+    assert_eq!(locked(), granted, "an over-budget run locks nothing");
+    release.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn run_in_conversation(verb: Verb) -> Verb {
+    let Verb::ToolRun { call, .. } = verb else {
+        unreachable!("a ToolRun")
+    };
+    Verb::ToolRun {
+        call,
+        conversation: Some(common::CONV.into()),
+    }
+}
+
+/// The output and exit the kernel relays a front end that is still reading.
+async fn relayed(client: &mut tokio::io::DuplexStream) -> (Vec<RunOutput>, Option<RunDown>) {
+    let mut output = Vec::new();
+    let read = async {
+        while let Ok(frame) = runner::read_framed::<RunOutput, _>(client).await {
+            let end = matches!(frame, RunOutput::End { .. });
+            output.push(frame);
+            if end {
+                return runner::read_framed::<RunDown, _>(client).await.ok();
+            }
+        }
+        None
+    };
+    let exit = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the relay ends within the bound");
+    (output, exit)
+}
+
+#[tokio::test]
+async fn a_refused_reattach_leaves_the_running_relay_delivering() {
+    let (fx, ca) = run_fixture("ti874-survives");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(5)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (2, 2)));
+    let verb = run_in_conversation(run("sentinel-771-open", &["build"]));
+    let (mut client, task, invocation) = running_launch_of(&fx, verb).await;
+
+    let other = maknae_kernel::SessionRecord::for_test(fx.peer_uid + 1, fx.peer_user.clone())
+        .with_session_id(874);
+    let (ran, recs) = reattach_as(&fx, other, invocation).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: reattach: the caller is not the launch's subject"
+    );
+    assert!(runner.seen(|s| s.reattaches.is_empty()));
+
+    let id = maknae_proto::ConversationId::parse(common::CONV).unwrap();
+    let fence = fx.conversations.get(&id).unwrap().fence;
+    fx.conversations.remove(&id, fence).unwrap();
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "deny", "conversation not active"),
+        "a reattach is decided on its conversation as it is now"
+    );
+    assert_eq!(runner.seen(|s| s.reattaches.len()), 1);
+
+    release.send_replace(true);
+    let (output, exit) = relayed(&mut client).await;
+    assert_eq!(
+        output,
+        vec![out(b"sentinel-874-out"), RunOutput::End { cut: false }]
+    );
+    assert_eq!(exit, Some(RunDown::Exit(WireExit::Code(5))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
+    assert!(!runner.seen(|s| s.ups.contains(&Up::Stop(invocation))));
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_subject_reattaches_to_its_running_launch_after_a_restart() {
+    let (fx, ca) = run_fixture("ti874-running");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(6)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (client, task, invocation) = running_launch(&fx).await;
+    task.abort();
+    let _ = task.await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    let fx = fx.restarted();
+    let records = Records::new(0);
+    let verb = Verb::ToolReattach { invocation };
+    let (mut client, task, body) =
+        fx.start_in_session(Arc::new(fx.session()), verb, None, Arc::clone(&records));
+    common::write_frame(&mut client, &body).await.unwrap();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_answer(&mut client, 1 << 20),
+    )
+    .await
+    .expect("the reattach is answered")
+    .unwrap();
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    assert_eq!(
+        started(&answer),
+        invocation,
+        "{:?}",
+        request_records(&records)
+    );
+    assert_eq!(
+        fx.launches()
+            .lookup(&invocation, std::time::SystemTime::now())
+            .map(|e| e.uid),
+        Some(fx.peer_uid),
+        "a reattached launch is in the ledger"
+    );
+    release.send_replace(true);
+    let (output, exit) = relayed(&mut client).await;
+    assert_eq!(
+        output,
+        vec![out(b"sentinel-874-out"), RunOutput::End { cut: false }]
+    );
+    assert_eq!(exit, Some(RunDown::Exit(WireExit::Code(6))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_stopping_kernel_leaves_the_launch_running_for_a_reattach() {
+    let (fx, ca) = run_fixture("ti874-drain");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(4)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (1, 1)));
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_until_stopped(
+        run("sentinel-771-open", &["build"]),
+        Arc::clone(&records),
+        stopping,
+    );
+    send_run(&mut client, &body, &front_credentials(), b"").await;
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_answer(&mut client, 1 << 20),
+    )
+    .await
+    .expect("the run is answered")
+    .unwrap();
+    let invocation = started(&maknae_proto::decode_response(&frame).unwrap());
+    stop.send_replace(true);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler ends with the kernel")
+        .unwrap();
+    assert!(
+        !runner.seen(|s| s.ups.contains(&Up::Stop(invocation))),
+        "a stopping kernel leaves the launch to its runner"
+    );
+    release.send_replace(true);
+    runner.until(|_| runner.held().contains(&invocation)).await;
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(
+        one_reason(&recs).1,
+        "permit",
+        "its budget place is given back"
+    );
+    assert_eq!(
+        started(&ran.answer),
+        runner.seen(|s| s.orders[1].invocation)
+    );
+}
+
+/// A `ToolRun` whose request is followed by `after` instead of its launch frames.
+async fn tool_run_then(fx: &Fixture, after: Vec<u8>) -> (Ran, Vec<AuditRecord>) {
+    use tokio::io::AsyncWriteExt;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in(
+        Arc::new(fx.session()),
+        fx.authorizer(),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+        run("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    client.write_all(&after).await.unwrap();
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    (ran, request_records(&records))
+}
+
+#[tokio::test]
+async fn a_tool_run_whose_launch_frames_cannot_be_read_is_refused() {
+    let (fx, ca) = run_fixture("ti874-unreadable");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let credentials = {
+        let mut frame = Vec::new();
+        maknae_launch_gate::credential_frame::write_credentials(&mut frame, &front_credentials())
+            .await
+            .unwrap();
+        frame
+    };
+    let framed = |class, body: &[u8]| {
+        let mut frame = credentials.clone();
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.push(class as u8);
+        frame.extend_from_slice(body);
+        frame
+    };
+    let cases = [
+        (
+            [3u32.to_be_bytes().as_slice(), b"MKL"].concat(),
+            "tool.invoke: the credential frame could not be read",
+        ),
+        (
+            framed(maknae_proto::FrameClass::Control, b"\xa0"),
+            "tool.invoke: the inputs frame could not be read",
+        ),
+        (
+            framed(maknae_proto::FrameClass::LaunchInput, b"\xff"),
+            "tool.invoke: the inputs frame could not be read",
+        ),
+    ];
+    for (after, reason) in cases {
+        let (ran, recs) = tool_run_then(&fx, after).await;
+        assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+        assert_eq!(one_reason(&recs), ("tool.invoke", "deny", reason));
+        assert_eq!(recs[0].outcome.posture, "unauthorized");
+    }
+    assert!(runner.seen(|s| s.orders.is_empty()));
+}
+
+/// A runner that is down: every dial fails.
+struct Down;
+
+impl maknae_kernel::launch_order::MemberDial for Down {
+    fn order(
+        &self,
+    ) -> maknae_kernel::launch_order::BoxFuture<
+        '_,
+        Result<maknae_vault::AuthenticatedStream, maknae_kernel::launch_order::LaunchError>,
+    > {
+        Box::pin(async {
+            Err(maknae_kernel::launch_order::LaunchError::Dial(
+                "sentinel-874-down".into(),
+            ))
+        })
+    }
+
+    fn relay(
+        &self,
+    ) -> maknae_kernel::launch_order::BoxFuture<
+        '_,
+        Result<tokio::net::UnixStream, maknae_kernel::launch_order::LaunchError>,
+    > {
+        Box::pin(async {
+            Err(maknae_kernel::launch_order::LaunchError::Dial(
+                "sentinel-874-down".into(),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_tool_run_whose_runner_cannot_be_reached_is_unavailable() {
+    let (fx, _ca) = run_fixture("ti874-down");
+    let fx = fx.with_launching(Launching {
+        people: Some(Arc::new(RunnerTarget::new(
+            maknae_vault::Audience::People,
+            Arc::new(Down),
+        ))),
+        budget: maknae_kernel::relay::RelayBudget::new(4, 4),
+        ..Launching::default()
+    });
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    let [permit, refused] = &recs[..] else {
+        panic!("{recs:?}")
+    };
+    assert_eq!(
+        (permit.outcome.result.as_str(), permit.object.is_some()),
+        ("permit", true),
+        "the permit is recorded before the order"
+    );
+    assert_eq!(
+        one_reason(std::slice::from_ref(refused)),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: the runner could not be reached: sentinel-874-down"
+        )
+    );
+    assert_eq!(refused.outcome.posture, "unavailable");
+}
+
+fn outcomes(records: &Records) -> Vec<(String, String)> {
+    request_records(records)
+        .into_iter()
+        .map(|r| (r.outcome.reason, r.outcome.posture))
+        .collect()
+}
+
+fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+const UNDELIVERED_START: [(&str, &str); 2] = [
+    ("authorized", "authorized"),
+    ("delivery failed: response not written", "undelivered"),
+];
+const STOPPED_GONE: (&str, &str) = ("launch.outcome: stopped", "recorded");
+
+/// A runner whose launches run until stopped and answer a `Stop` only once `answer` is sent.
+fn answering_stops(ca: &TestCa) -> (Runner, tokio::sync::watch::Sender<bool>) {
+    let (answer, answered) = tokio::sync::watch::channel(false);
+    let (_, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        ca,
+        Script {
+            release: Some(held),
+            stop_answer: Some(answered),
+            ..script(0)
+        },
+    );
+    (runner, answer)
+}
+
+/// The launch is stopped still holding its relay; once the runner answers, the handler ends, the
+/// hold is released and the kernel closes the connection without `Delivered`.
+async fn stopped_and_released_once_answered(
+    fx: &Fixture,
+    budget: &Arc<maknae_kernel::relay::RelayBudget>,
+    runner: &Runner,
+    answer: &tokio::sync::watch::Sender<bool>,
+    invocation: maknae_proto::InvocationId,
+    task: tokio::task::JoinHandle<()>,
+) {
+    runner
+        .until(|s| s.ups.contains(&Up::Stop(invocation)))
+        .await;
+    assert_eq!(
+        budget.take(fx.peer_uid).err(),
+        Some(maknae_kernel::relay::Bound::PerUid),
+        "the hold outlives the Stop"
+    );
+    answer.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes once the stop is answered")
+        .unwrap();
+    assert!(
+        budget.take(fx.peer_uid).is_ok(),
+        "the answered stop released the hold"
+    );
+    assert_eq!(runner.settled(invocation).await, Settled::KernelClosed);
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))));
+}
+
+#[tokio::test]
+async fn a_front_end_gone_before_its_credentials_are_asked_for_orders_nothing() {
+    let (fx, ca) = run_fixture("ti874-unasked");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start(
+        run("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert_eq!(
+        outcomes(&records),
+        owned(&[("delivery failed: response not written", "undelivered")])
+    );
+    assert!(runner.seen(|s| s.orders.is_empty()));
+}
+
+#[tokio::test]
+async fn a_launch_whose_front_end_left_before_its_start_is_stopped() {
+    let (fx, ca) = run_fixture("ti874-front-gone");
+    let (runner, answer) = answering_stops(&ca);
+    let launching = launching(&runner, &ca, (4, 1));
+    let budget = Arc::clone(&launching.budget);
+    let fx = fx.with_launching(launching);
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start(
+        run("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    let asked = common::read_frame(&mut client, 1 << 20).await.unwrap();
+    assert!(matches!(
+        maknae_proto::decode_response(&asked).unwrap().result,
+        RespResult::Ok(Payload::RunCredentials { own_forge: None })
+    ));
+    send_run(&mut client, &[], &front_credentials(), b"").await;
+    drop(client);
+    runner.until(|s| !s.orders.is_empty()).await;
+    let invocation = runner.seen(|s| s.orders[0].invocation);
+    stopped_and_released_once_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+    let mut recorded = UNDELIVERED_START.to_vec();
+    recorded.push(STOPPED_GONE);
+    assert_eq!(outcomes(&records), owned(&recorded));
+}
+
+#[tokio::test]
+async fn a_launch_whose_front_end_left_while_it_ran_holds_its_relay_until_the_stop_is_answered() {
+    let (fx, ca) = run_fixture("ti874-front-gone-running");
+    let (runner, answer) = answering_stops(&ca);
+    let launching = launching(&runner, &ca, (4, 1));
+    let budget = Arc::clone(&launching.budget);
+    let fx = fx.with_launching(launching);
+    let (client, task, invocation) = running_launch(&fx).await;
+    drop(client);
+    stopped_and_released_once_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+}
+
+#[tokio::test]
+async fn a_reattach_to_a_running_launch_whose_front_end_left_before_its_start_stops_it() {
+    let (fx, ca) = run_fixture("ti874-reattach-running-gone");
+    let (runner, answer) = answering_stops(&ca);
+    let launching = launching(&runner, &ca, (4, 1));
+    let budget = Arc::clone(&launching.budget);
+    let fx = fx.with_launching(launching);
+    let (client, task, invocation) = running_launch(&fx).await;
+    task.abort();
+    let _ = task.await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in_session(
+        Arc::new(fx.session()),
+        Verb::ToolReattach { invocation },
+        None,
+        Arc::clone(&records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    drop(client);
+    stopped_and_released_once_answered(&fx, &budget, &runner, &answer, invocation, task).await;
+    assert_eq!(
+        outcomes(&records),
+        owned(&[
+            ("authorized: reattach", "authorized"),
+            UNDELIVERED_START[1],
+            STOPPED_GONE
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_reattach_to_held_output_whose_front_end_left_before_its_start_sends_no_stop() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-gone").await;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in_session(
+        Arc::new(fx.session()),
+        Verb::ToolReattach { invocation },
+        None,
+        Arc::clone(&records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert_eq!(
+        outcomes(&records),
+        owned(&[
+            ("authorized: reattach", "authorized"),
+            UNDELIVERED_START[1],
+            ("launch.outcome: exit", "recorded")
+        ])
+    );
+    assert_eq!(
+        runner.settled(invocation).await,
+        Settled::KernelClosed,
+        "the kernel left before the runner's Delivered bound"
+    );
+    assert!(runner.held().contains(&invocation));
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
+}
+
+#[tokio::test]
+async fn a_reattach_to_held_output_whose_front_end_left_while_relaying_sends_no_stop() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-gone-relaying").await;
+    let (relay_held, held_relay) = tokio::sync::watch::channel(false);
+    runner.script(|s| s.held_relay = Some(held_relay));
+    let (mut client, task, body) = fx.start_in_session(
+        Arc::new(fx.session()),
+        Verb::ToolReattach { invocation },
+        None,
+        Records::new(0),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_answer(&mut client, 1 << 20),
+    )
+    .await
+    .expect("the reattach is answered")
+    .unwrap();
+    assert_eq!(
+        started(&maknae_proto::decode_response(&frame).unwrap()),
+        invocation
+    );
+    drop(client);
+    relay_held.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert_eq!(
+        runner.settled(invocation).await,
+        Settled::KernelClosed,
+        "the kernel left before the runner's Delivered bound"
+    );
+    assert!(runner.held().contains(&invocation));
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
+}
+
+#[tokio::test]
+async fn a_reattach_the_runner_answers_with_no_launch_is_refused() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-answer").await;
+    runner.script(|s| s.reattach_answer = Some(RunDown::Accepted));
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: reattach: the runner's answer is not a launch"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unauthorized");
+}
+
+/// The fixture's PDP, except that a cited decision panics.
+struct PanicsDeciding(Arc<Pdp>);
+
+impl maknae_security::Authorizer for PanicsDeciding {
+    fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
+        self.0.decide(req)
+    }
+    fn decide_reporting_role(
+        &self,
+        req: &maknae_security::Request,
+    ) -> (maknae_security::Verdict, Option<&'static str>) {
+        self.0.decide_reporting_role(req)
+    }
+    fn decide_cited(&self, _: &maknae_security::Request) -> maknae_security::Decided {
+        panic!("sentinel-874-panics")
+    }
+    fn decide_cited_all(&self, reqs: &[maknae_security::Request]) -> Vec<maknae_security::Decided> {
+        self.0.decide_cited_all(reqs)
+    }
+}
+
+impl maknae_kernel::SensitiveNow for PanicsDeciding {
+    fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
+        self.0.sensitive_now()
+    }
+}
+
+impl maknae_kernel::CatalogNow for PanicsDeciding {
+    fn catalog_now(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Result<
+        Arc<maknae_authz_basic::catalog::SubjectCatalog>,
+        maknae_authz_basic::catalog::CatalogError,
+    > {
+        self.0.catalog_now(uid, forges)
+    }
+    fn catalog_stamp(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Option<maknae_proto::CatalogDigest> {
+        self.0.catalog_stamp(uid, forges)
+    }
+    fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
+        self.0.forge_credentials(agent_uid)
+    }
+    fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&maknae_kernel::PinnedTools<'_>>)) {
+        self.0.with_pinned_tools(f)
+    }
+}
+
+#[tokio::test]
+async fn a_reattach_whose_decision_cannot_be_evaluated_is_unavailable() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-panics").await;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in(
+        Arc::new(fx.session()),
+        Arc::new(PanicsDeciding(fx.authorizer())),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+        Verb::ToolReattach { invocation },
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    let recs = request_records(&records);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: the decision could not be evaluated"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
+    assert!(runner.held().contains(&invocation), "nothing was relayed");
+}
+
+/// The launch outcome records in `recs`, as (cause, code, step, peer).
+fn launch_outcomes(recs: &[AuditRecord]) -> Vec<(String, String, Option<String>, String)> {
+    recs.iter()
+        .filter(|r| r.action == "launch.outcome")
+        .map(|r| {
+            let l = r
+                .launch
+                .as_ref()
+                .expect("an outcome carries its launch block");
+            (
+                l.cause.clone(),
+                l.code.clone(),
+                l.step.clone(),
+                l.peer.clone(),
+            )
+        })
+        .collect()
+}
+
+fn exited(code: &str) -> (String, String, Option<String>, String) {
+    ("exit".into(), code.into(), None, "runner".into())
+}
+
+#[tokio::test]
+async fn a_tool_runs_exit_is_recorded_after_its_permit() {
+    let (fx, ca) = run_fixture("ti874-outcome");
+    let runner = Runner::start(&ca, script(3));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let live = Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None));
+    let records = Records::new(0);
+    let verb = run("sentinel-771-open", &["build"]);
+    let (ran, recs) = tool_run_recorded(
+        &fx,
+        fx.session(),
+        live,
+        verb,
+        None,
+        &front_credentials(),
+        Arc::clone(&records),
+    )
+    .await;
+    let invocation = started(&ran.answer);
+    let [permit, outcome] = &recs[..] else {
+        panic!("{recs:?}")
+    };
+    assert_eq!(permit.outcome.result, "permit");
+    assert_eq!(launch_outcomes(&recs), [exited("3")]);
+    assert_eq!(
+        (
+            outcome.object.as_deref(),
+            outcome.entry.as_deref(),
+            outcome.outcome.reason.as_str(),
+            outcome.launch.as_ref().unwrap().launch_uid,
+        ),
+        (
+            Some(invocation.to_hex().as_str()),
+            Some("sentinel-771-open"),
+            "launch.outcome: exit",
+            Some(fx.peer_uid),
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_reattached_launchs_exit_is_recorded_after_the_reattach() {
+    let (fx, _ca, _runner, invocation) = held_after_restart("ti874-reattach-outcome").await;
+    let (ran, recs) = reattach_recorded(&fx, fx.session(), invocation).await;
+    assert_eq!(started(&ran.answer), invocation);
+    assert_eq!(recs[0].outcome.reason, "authorized: reattach");
+    assert_eq!(launch_outcomes(&recs[1..]), [exited("7")]);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+}
+
+#[tokio::test]
+async fn a_tool_run_whose_permit_cannot_be_recorded_orders_nothing() {
+    let (fx, ca) = run_fixture("ti874-unrecorded");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let probe = Records::new(0);
+    let live = || Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None));
+    let verb = || run("sentinel-771-open", &["build"]);
+    let creds = front_credentials();
+    tool_run_recorded(
+        &fx,
+        fx.session(),
+        live(),
+        verb(),
+        None,
+        &creds,
+        Arc::clone(&probe),
+    )
+    .await;
+    let permit = probe
+        .snapshot()
+        .iter()
+        .position(|r| r.action == "tool.invoke" && r.outcome.result == "permit")
+        .expect("a permit");
+    assert_eq!(runner.seen(|s| s.orders.len()), 1);
+    let refusing = Records::new(permit + 1);
+    let (mut client, task, body) = fx.start_in(
+        Arc::new(fx.session()),
+        fx.authorizer(),
+        live(),
+        verb(),
+        None,
+        Arc::clone(&refusing),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    send_run(&mut client, &body, &creds, b"").await;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut bytes),
+    )
+    .await
+    .expect("the kernel closes")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert_eq!(
+        runner.seen(|s| s.orders.len()),
+        1,
+        "a failed append orders nothing"
+    );
+    let unrecorded = refusing.snapshot()[permit]
+        .object
+        .as_deref()
+        .and_then(maknae_proto::InvocationId::parse_hex)
+        .expect("the unrecorded permit names its invocation");
+    assert!(
+        fx.launches()
+            .lookup(&unrecorded, std::time::SystemTime::now())
+            .is_none(),
+        "a launch whose permit was not recorded is not in the ledger"
+    );
+    let mut cursor = &bytes[..];
+    let asked = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    assert!(matches!(
+        maknae_proto::decode_response(&asked).unwrap().result,
+        RespResult::Ok(Payload::RunCredentials { .. })
+    ));
+    assert!(cursor.is_empty(), "nothing follows the ask");
+}
+
+#[tokio::test]
+async fn a_reattach_whose_permit_cannot_be_recorded_attaches_nothing() {
+    let (fx, ca) = run_fixture("ti874-reattach-unrecorded");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(6)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (client, task, invocation) = running_launch(&fx).await;
+    task.abort();
+    let _ = task.await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    let fx = fx.restarted();
+    let refusing = Records::new(2);
+    let verb = Verb::ToolReattach { invocation };
+    let (mut client, task, body) =
+        fx.start_in_session(Arc::new(fx.session()), verb, None, Arc::clone(&refusing));
+    common::write_frame(&mut client, &body).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut bytes),
+    )
+    .await
+    .expect("the kernel closes")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert!(bytes.is_empty(), "nothing answers an unrecorded permit");
+    let recs = request_records(&refusing);
+    assert_eq!(
+        recs.iter()
+            .map(|r| (r.action.as_str(), r.outcome.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [("tool.invoke", "authorized: reattach")],
+        "{recs:?}"
+    );
+    assert!(
+        fx.launches()
+            .lookup(&invocation, std::time::SystemTime::now())
+            .is_none(),
+        "an unrecorded reattach is not in the ledger"
+    );
+    assert!(
+        !runner.seen(|s| s.ups.contains(&Up::Stop(invocation))),
+        "an unrecorded reattach stops nothing"
+    );
+    release.send_replace(true);
+}
+
+/// The fixture's PDP, except that a cited decision permits with an obligation no PEP honors.
+struct ObligesOnReattach(Arc<Pdp>);
+
+impl maknae_security::Authorizer for ObligesOnReattach {
+    fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
+        self.0.decide(req)
+    }
+    fn decide_reporting_role(
+        &self,
+        req: &maknae_security::Request,
+    ) -> (maknae_security::Verdict, Option<&'static str>) {
+        self.0.decide_reporting_role(req)
+    }
+    fn decide_cited(&self, req: &maknae_security::Request) -> maknae_security::Decided {
+        maknae_security::Decided {
+            verdict: common::HostileObligation.decide(req),
+            role: Some("user"),
+            rule: None,
+        }
+    }
+    fn decide_cited_all(&self, reqs: &[maknae_security::Request]) -> Vec<maknae_security::Decided> {
+        self.0.decide_cited_all(reqs)
+    }
+}
+
+impl maknae_kernel::SensitiveNow for ObligesOnReattach {
+    fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
+        self.0.sensitive_now()
+    }
+}
+
+impl maknae_kernel::CatalogNow for ObligesOnReattach {
+    fn catalog_now(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Result<
+        Arc<maknae_authz_basic::catalog::SubjectCatalog>,
+        maknae_authz_basic::catalog::CatalogError,
+    > {
+        self.0.catalog_now(uid, forges)
+    }
+    fn catalog_stamp(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Option<maknae_proto::CatalogDigest> {
+        self.0.catalog_stamp(uid, forges)
+    }
+    fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
+        self.0.forge_credentials(agent_uid)
+    }
+    fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&maknae_kernel::PinnedTools<'_>>)) {
+        self.0.with_pinned_tools(f)
+    }
+}
+
+#[tokio::test]
+async fn a_reattach_permit_with_an_obligation_the_kernel_cannot_honor_is_refused() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-obliged").await;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in(
+        Arc::new(fx.session()),
+        Arc::new(ObligesOnReattach(fx.authorizer())),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+        Verb::ToolReattach { invocation },
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(
+        one_reason(&request_records(&records)),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: an obligation the call cannot honor: exfil"
+        )
+    );
+    assert!(runner.held().contains(&invocation), "nothing was relayed");
+}
+
+#[tokio::test]
+async fn a_persons_configured_call_on_a_rootful_host_is_refused_and_mints_nothing() {
+    let (fx, _ca) = run_fixture("ti874-rootful-invoke");
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build"])).await;
+    let answer = decoded(&bytes).await;
+    assert!(not_authorized(&answer), "{answer:?}");
+    assert_eq!(answer.obligations, None);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: a configured call on a rootful host is a tool run"
+        )
+    );
+    let rootless = fx.with_runtime_mode(maknae_config::RuntimeMode::Rootless);
+    let (_, recs) = raw_answer(&rootless, argv_call("sentinel-771-open", &["build"])).await;
+    assert_eq!(one_reason(&recs).1, "permit", "{recs:?}");
+}
+
+#[tokio::test]
+async fn a_launch_whose_acceptance_cannot_be_read_is_stopped_and_recorded() {
+    let (fx, ca) = run_fixture("ti874-accept-garbled");
+    let (_release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            accept_frame: Some(vec![0xff; 4]),
+            release: Some(held),
+            ..script(0)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let live = Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None));
+    let (ran, recs) = tool_run_recorded(
+        &fx,
+        fx.session(),
+        live,
+        run("sentinel-771-open", &["build"]),
+        None,
+        &front_credentials(),
+        Records::new(0),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    let invocation = runner.seen(|s| s.orders[0].invocation);
+    runner
+        .until(|s| s.ups.contains(&Up::Stop(invocation)))
+        .await;
+    assert_eq!(
+        launch_outcomes(&recs),
+        [(
+            "stopped".to_owned(),
+            "stopped".to_owned(),
+            Some("order-failed".to_owned()),
+            "runner".to_owned()
+        )]
+    );
+    assert_eq!(
+        decisions(recs).last().map(|r| r.outcome.result.clone()),
+        Some("deny".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_reattach_past_the_relay_budget_is_refused_before_the_runner_is_asked() {
+    let (fx, ca, runner, invocation) = held_after_restart("ti874-reattach-budget").await;
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 0)));
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: the relay budget is spent: relay_max_per_uid"
+    );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
+    assert!(runner.seen(|s| s.reattaches.is_empty()));
+}
+
+#[tokio::test]
+async fn a_reattach_whose_runner_cannot_be_reached_is_unavailable() {
+    let (fx, _ca) = run_fixture("ti874-reattach-down");
+    let fx = fx.with_launching(Launching {
+        people: Some(Arc::new(RunnerTarget::new(
+            maknae_vault::Audience::People,
+            Arc::new(Down),
+        ))),
+        budget: maknae_kernel::relay::RelayBudget::new(4, 4),
+        ..Launching::default()
+    });
+    let (ran, recs) = reattach_as(&fx, fx.session(), maknae_proto::InvocationId([0x77; 16])).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        (one_reason(&recs).2, recs[0].outcome.posture.as_str()),
+        (
+            "tool.invoke: the runner could not be reached: sentinel-874-down",
+            "unavailable"
+        )
+    );
 }

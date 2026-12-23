@@ -741,6 +741,8 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::BoardSeen => "board seen",
         Payload::ToolPermitted { .. } => "tool permitted",
         Payload::ToolPermittedProxy { .. } => "tool permitted",
+        Payload::RunCredentials { .. } => "run credentials",
+        Payload::RunStarted { .. } => "run started",
         Payload::WebPermitted { .. } => "web permitted",
     }
 }
@@ -1793,7 +1795,9 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
             v,
             p @ (Payload::ToolPermitted { .. }
             | Payload::ToolPermittedProxy { .. }
-            | Payload::WebPermitted { .. }),
+            | Payload::WebPermitted { .. }
+            | Payload::RunCredentials { .. }
+            | Payload::RunStarted { .. }),
         ) => Err(format!(
             "protocol error: daemon returned a {} payload for a {} request",
             payload_kind(&p),

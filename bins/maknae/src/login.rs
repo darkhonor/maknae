@@ -377,6 +377,33 @@ pub(crate) fn host_run_start() -> Option<HelperUnit> {
     )
 }
 
+/// Rootful, a person's tools run on the host's people runner, so no helper is started.
+pub(crate) fn started_in<T>(mode: maknae_config::RuntimeMode, start: Option<T>) -> Option<T> {
+    match mode {
+        maknae_config::RuntimeMode::Rootful => None,
+        maknae_config::RuntimeMode::Rootless => start,
+    }
+}
+
+pub(crate) fn launch_path() -> PathBuf {
+    Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE)
+}
+
+/// The host's `runtime.mode` from `launch.yaml`; a host without the file is rootless.
+pub(crate) fn host_runtime_mode() -> Result<maknae_config::RuntimeMode, String> {
+    runtime_mode_at(&launch_path())
+}
+
+pub(crate) fn runtime_mode_at(path: &Path) -> Result<maknae_config::RuntimeMode, String> {
+    maknae_config::load_launch_file_if_present(path)
+        .map(|site| runtime_mode(site.as_ref()))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(crate) fn runtime_mode(site: Option<&maknae_config::LaunchFile>) -> maknae_config::RuntimeMode {
+    site.map_or_else(Default::default, |s| s.mode)
+}
+
 /// A run connects at its first tool launch, so a run that launches nothing never starts or
 /// waits for its helper.
 pub(crate) fn run_launcher<S: StartHelper>(uid: u32, start: S) -> ReconnectingLauncher<S> {
@@ -421,8 +448,15 @@ pub(crate) async fn run_login() -> ExitCode {
     match login().await {
         Ok(line) => {
             println!("{line}");
+            let start = match host_runtime_mode() {
+                Ok(mode) => started_in(mode, helper_start()),
+                Err(why) => {
+                    errln!("maknae login: {why}");
+                    None
+                }
+            };
             let installed = maknae_io::presence(Path::new(PERSON_UNIT));
-            if let Some(note) = start_helper(helper_start(), installed, session_manager()).await {
+            if let Some(note) = start_helper(start, installed, session_manager()).await {
                 errln!("{note}");
             }
             ExitCode::SUCCESS
@@ -684,7 +718,18 @@ pub(crate) async fn run_logout() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_loop::reconnect::NoStart;
+
+    #[test]
+    fn a_rootful_host_starts_no_person_helper_and_a_rootless_one_keeps_it() {
+        assert_eq!(
+            started_in(maknae_config::RuntimeMode::Rootful, Some(person_start())),
+            None
+        );
+        assert_eq!(
+            started_in(maknae_config::RuntimeMode::Rootless, Some(person_start())),
+            Some(person_start())
+        );
+    }
 
     #[test]
     fn a_refused_helper_start_does_not_fail_the_login() {
@@ -842,7 +887,7 @@ mod tests {
     #[test]
     fn a_run_connects_to_the_persons_helper_socket() {
         assert_eq!(
-            run_launcher(1001, NoStart).socket(),
+            run_launcher(1001, None::<CommandStart>).socket(),
             Path::new("/run/user/1001/maknae-launch/launch.sock")
         );
     }

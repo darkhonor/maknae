@@ -902,6 +902,24 @@ pub enum Verb {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
+    /// A configured call the kernel orders and relays (#874), decided as `tool.invoke`. A permit
+    /// is answered [`Payload::RunCredentials`]; the front end then sends one credential frame
+    /// holding exactly what it names and one `LaunchInputsWire` frame of class
+    /// [`FrameClass::LaunchInput`], and is answered [`Payload::RunStarted`], then the relay's
+    /// `RunOutput` frames through `End`, then one `RunDown` exit, each a launch-wire frame.
+    /// The front end keeps its write side open until the exit: the kernel reads end of stream
+    /// as the front end gone, and stops the launch.
+    ToolRun {
+        call: crate::ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+    },
+    /// Re-asks for a launch the kernel ordered before the connection dropped (#874); a permit
+    /// is answered as [`Verb::ToolRun`]'s is, and its write side is kept open the same way.
+    /// On the agent channel it cites a working task.
+    ToolReattach {
+        invocation: crate::InvocationId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -989,6 +1007,19 @@ pub enum Payload {
     ToolPermittedProxy {
         identity: crate::ProxyIdentityHex,
         pull: crate::ProxyIdentityHex,
+    },
+    /// A permitted `ToolRun`'s ask for the front end's credential frame: `own_forge` is the
+    /// front end's own forge credential the signed launch delivers, `None` an empty frame.
+    RunCredentials {
+        #[serde(default)]
+        own_forge: Option<crate::run_order::OwnForge>,
+    },
+    /// A `ToolRun` or `ToolReattach` the kernel ordered; the launch's output follows, as
+    /// `release` allows.
+    RunStarted {
+        invocation: crate::InvocationId,
+        #[serde(default)]
+        release: crate::run_order::Release,
     },
     /// A permitted `web.fetch` or `web.search`; for a search, `url` is the backend request
     /// `maknaed` built.
@@ -1570,7 +1601,9 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::BoardList { .. }
         | Verb::WebFetch { .. }
         | Verb::WebSearch { .. }
-        | Verb::ToolForms { .. } => false,
+        | Verb::ToolForms { .. }
+        | Verb::ToolRun { .. }
+        | Verb::ToolReattach { .. } => false,
     }
 }
 
@@ -1600,7 +1633,8 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskCollect { .. }
         | Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
-        | Verb::BoardList { .. } => FrameClass::Prompt,
+        | Verb::BoardList { .. }
+        | Verb::ToolRun { .. } => FrameClass::Prompt,
         Verb::SessionNew { .. }
         | Verb::WebFetch { .. }
         | Verb::WebSearch { .. }
@@ -1669,7 +1703,8 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
         | Verb::AgentList { .. }
-        | Verb::BoardManage { .. } => FrameClass::Control,
+        | Verb::BoardManage { .. }
+        | Verb::ToolReattach { .. } => FrameClass::Control,
     }
 }
 
@@ -4674,6 +4709,24 @@ mod tests {
                     FrameClass::Attempt,
                 ),
                 (
+                    Verb::ToolRun {
+                        call: crate::ToolCall {
+                            entry: "sentinel-874-run".into(),
+                            program: Some("gh".into()),
+                            shape: crate::tool::ARGV_SHAPE.into(),
+                            slots: std::collections::BTreeMap::new(),
+                        },
+                        conversation: Some("c".repeat(MAX_CONVERSATION_ID_BYTES)),
+                    },
+                    FrameClass::Prompt,
+                ),
+                (
+                    Verb::ToolReattach {
+                        invocation: crate::InvocationId([0xff; 16]),
+                    },
+                    FrameClass::Control,
+                ),
+                (
                     Verb::ToolForms {
                         entry: Some("e".repeat(crate::forms::ENTRY_NAME_MAX)),
                         conversation: Some("c".repeat(crate::MAX_CONVERSATION_ID_BYTES)),
@@ -4757,7 +4810,7 @@ mod tests {
         #[test]
         fn class_of_pins_every_verb() {
             let all = every_verb();
-            assert_eq!(all.len(), 72);
+            assert_eq!(all.len(), 74);
             let configured = Verb::ToolInvoke {
                 call: crate::ToolCall {
                     entry: "sentinel-771-tool".into(),
@@ -4883,7 +4936,12 @@ mod tests {
         #[test]
         fn admits_only_the_verbs_own_class() {
             for (verb, class) in every_verb() {
-                for declared in [FrameClass::Control, FrameClass::Attempt, FrameClass::Prompt] {
+                for declared in [
+                    FrameClass::Control,
+                    FrameClass::Attempt,
+                    FrameClass::Prompt,
+                    FrameClass::LaunchInput,
+                ] {
                     assert_eq!(
                         admits(declared, &verb),
                         declared == class,
@@ -5704,6 +5762,95 @@ mod tests {
         assert!(identity.as_str().ends_with("0001") && pull.as_str().ends_with("9002"));
         assert_ne!(proxied, unproxied);
         assert_ne!(unproxied, Payload::ToolPermitted { pull: None });
+    }
+
+    #[test]
+    fn a_run_started_that_names_no_release_releases_the_exit_only() {
+        fn without_release(v: &mut ciborium::Value) {
+            match v {
+                ciborium::Value::Map(entries) => {
+                    entries.retain(|(k, _)| k.as_text() != Some("release"));
+                    entries.iter_mut().for_each(|(_, v)| without_release(v));
+                }
+                ciborium::Value::Array(items) => items.iter_mut().for_each(without_release),
+                _ => {}
+            }
+        }
+        let response = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunStarted {
+                invocation: crate::InvocationId([0x88; 16]),
+                release: crate::run_order::Release::Output,
+            }),
+            None,
+        );
+        let bytes = encode_response(&response).unwrap();
+        let mut value: ciborium::Value = ciborium::from_reader(&bytes[..]).unwrap();
+        without_release(&mut value);
+        let mut stripped = Vec::new();
+        ciborium::into_writer(&value, &mut stripped).unwrap();
+        assert_ne!(stripped, bytes);
+        assert_eq!(
+            decode_response(&stripped).unwrap().result,
+            RespResult::Ok(Payload::RunStarted {
+                invocation: crate::InvocationId([0x88; 16]),
+                release: crate::run_order::Release::StatusOnly,
+            })
+        );
+    }
+
+    #[test]
+    fn run_credentials_round_trips_and_an_absent_forge_asks_for_none() {
+        let asked = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunCredentials {
+                own_forge: Some(crate::run_order::OwnForge {
+                    server: "sentinel-874.forge".into(),
+                    delivery: ["env:GH_TOKEN".to_owned(), "git-credential-file".to_owned()].into(),
+                }),
+            }),
+            None,
+        );
+        let bytes = encode_response(&asked).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), asked);
+        assert!(bytes.len() <= crate::frame::CONTROL_RESPONSE_MAX);
+        let none = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunCredentials { own_forge: None }),
+            None,
+        );
+        let mut value: ciborium::Value =
+            ciborium::from_reader(&encode_response(&none).unwrap()[..]).unwrap();
+        fn without_forge(v: &mut ciborium::Value) {
+            match v {
+                ciborium::Value::Map(entries) => {
+                    entries.retain(|(k, _)| k.as_text() != Some("own_forge"));
+                    entries.iter_mut().for_each(|(_, v)| without_forge(v));
+                }
+                ciborium::Value::Array(items) => items.iter_mut().for_each(without_forge),
+                _ => {}
+            }
+        }
+        without_forge(&mut value);
+        let mut stripped = Vec::new();
+        ciborium::into_writer(&value, &mut stripped).unwrap();
+        assert_eq!(decode_response(&stripped).unwrap(), none);
+    }
+
+    #[test]
+    fn run_started_names_the_invocation_and_carries_no_obligation() {
+        let response = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::RunStarted {
+                invocation: crate::InvocationId([0x87; 16]),
+                release: crate::run_order::Release::Output,
+            }),
+            None,
+        );
+        let bytes = encode_response(&response).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), response);
+        assert!(bytes.len() <= crate::frame::CONTROL_RESPONSE_MAX);
+        assert_eq!(response.obligations, None);
     }
 
     #[test]

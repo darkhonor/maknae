@@ -1,5 +1,5 @@
 use crate::agent_enroll::AgentId;
-use crate::plane::Plane;
+use crate::plane::{Audience, Plane};
 use crate::verify::{leaf_not_after, verify_san, verify_uri_san, VerifiedSan, VerifyError};
 use maknae_crypto::rustls::pki_types::CertificateDer;
 use maknae_crypto::tls::{PeerIdentity, PeerLeaf};
@@ -65,6 +65,51 @@ pub enum ChannelPeer {
         agent: AgentId,
         not_after: SystemTime,
     },
+}
+
+/// What a plane leaf's SAN says its holder is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    Kernel,
+    Cli,
+    Agent(AgentId),
+    Helper(AgentId),
+    Runner(Audience),
+    Egress,
+}
+
+impl Role {
+    pub fn of(peer: &ChannelPeer) -> Option<Role> {
+        match peer {
+            ChannelPeer::Certless => None,
+            ChannelPeer::Agent { agent, .. } => Some(Role::Agent(agent.clone())),
+            ChannelPeer::Certified(san) => Role::from_san(san),
+        }
+    }
+
+    fn from_san(san: &str) -> Option<Role> {
+        let rest = san.strip_prefix("spiffe://")?;
+        let (trust_domain, segment) = rest.split_once("/plane/")?;
+        if trust_domain.is_empty() || trust_domain.contains('/') {
+            return None;
+        }
+        match segment {
+            "kernel" => Some(Role::Kernel),
+            "cli" => Some(Role::Cli),
+            "egress" => Some(Role::Egress),
+            "runner/people" => Some(Role::Runner(Audience::People)),
+            "runner/agents" => Some(Role::Runner(Audience::Agents)),
+            other => {
+                let (kind, id) = other.split_once('/')?;
+                let agent = AgentId::parse(id).ok()?;
+                match kind {
+                    "agent" => Some(Role::Agent(agent)),
+                    "helper" => Some(Role::Helper(agent)),
+                    _ => None,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -242,5 +287,95 @@ mod tests {
             SanRule::for_plane(Plane::Kernel, "example.org"),
             SanRule::Exact("spiffe://example.org/plane/kernel".to_string())
         );
+    }
+
+    fn agent_rule() -> PeerAuth {
+        PeerAuth::PlaneLeaf {
+            accept: SanRule::Agent {
+                trust_domain: "d".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_agent_san_is_never_a_helper() {
+        let agent = leaf(vec![uri("spiffe://d/plane/agent/hobi")]);
+        let helper = leaf(vec![uri("spiffe://d/plane/helper/hobi")]);
+        assert!(matches!(
+            decide(&agent_rule(), Some(&[helper])),
+            Err(PeerAuthRefusal::San(VerifyError::WrongSan { .. }))
+        ));
+        assert!(matches!(
+            decide(&agent_rule(), Some(&[agent])),
+            Ok(ChannelPeer::Agent { .. })
+        ));
+    }
+
+    #[test]
+    fn a_runner_san_for_people_never_matches_agents() {
+        let people = Plane::Runner(crate::Audience::People);
+        let agents = Plane::Runner(crate::Audience::Agents);
+        let rule = |p| PeerAuth::PlaneLeaf {
+            accept: SanRule::for_plane(p, "d"),
+        };
+        let people_leaf = leaf(vec![uri("spiffe://d/plane/runner/people")]);
+        let agents_leaf = leaf(vec![uri("spiffe://d/plane/runner/agents")]);
+        assert_eq!(
+            decide(&rule(people), Some(std::slice::from_ref(&people_leaf))),
+            Ok(ChannelPeer::Certified(
+                "spiffe://d/plane/runner/people".to_string()
+            ))
+        );
+        assert!(decide(&rule(people), Some(std::slice::from_ref(&agents_leaf))).is_err());
+        assert!(decide(&rule(agents), Some(std::slice::from_ref(&people_leaf))).is_err());
+        assert!(decide(&rule(Plane::Egress), Some(&[people_leaf])).is_err());
+    }
+
+    #[test]
+    fn role_of_maps_every_channel_peer() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        let at = SystemTime::UNIX_EPOCH;
+        let certified = |s: &str| ChannelPeer::Certified(s.to_string());
+        for (peer, want) in [
+            (ChannelPeer::Certless, None),
+            (certified("spiffe://d/plane/kernel"), Some(Role::Kernel)),
+            (certified("spiffe://d/plane/cli"), Some(Role::Cli)),
+            (certified("spiffe://d/plane/egress"), Some(Role::Egress)),
+            (
+                certified("spiffe://d/plane/runner/people"),
+                Some(Role::Runner(crate::Audience::People)),
+            ),
+            (
+                certified("spiffe://d/plane/runner/agents"),
+                Some(Role::Runner(crate::Audience::Agents)),
+            ),
+            (
+                certified("spiffe://d/plane/agent/hobi"),
+                Some(Role::Agent(hobi.clone())),
+            ),
+            (
+                certified("spiffe://d/plane/helper/hobi"),
+                Some(Role::Helper(hobi.clone())),
+            ),
+            (certified("spiffe://d/plane/agent/Bad"), None),
+            (certified("spiffe://d/plane/other/hobi"), None),
+            (certified("spiffe://d/plane/runner"), None),
+            (certified("spiffe://d/plane/runner/other"), None),
+            (certified("spiffe://d/plane/kernel/x"), None),
+            (certified("spiffe://d/plane/"), None),
+            (certified("spiffe:///plane/kernel"), None),
+            (certified("https://d/plane/kernel"), None),
+            (certified("spiffe://d/other/kernel"), None),
+            (
+                ChannelPeer::Agent {
+                    san: "spiffe://d/plane/agent/hobi".into(),
+                    agent: hobi.clone(),
+                    not_after: at,
+                },
+                Some(Role::Agent(hobi.clone())),
+            ),
+        ] {
+            assert_eq!(Role::of(&peer), want, "{peer:?}");
+        }
     }
 }

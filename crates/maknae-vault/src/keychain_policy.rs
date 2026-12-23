@@ -29,6 +29,7 @@ pub enum KeychainDelete {
 pub enum KeychainPlane {
     Daemon,
     Egress,
+    EgressSecretId,
     Graph,
 }
 
@@ -37,6 +38,7 @@ impl KeychainPlane {
         match self {
             KeychainPlane::Daemon => "io.maknae.maknaed",
             KeychainPlane::Egress => "io.maknae.maknae-egress",
+            KeychainPlane::EgressSecretId => "io.maknae.maknae-egress.secret-id",
             KeychainPlane::Graph => "io.maknae.maknaed.graph",
         }
     }
@@ -44,7 +46,7 @@ impl KeychainPlane {
     pub const fn account_name(self) -> &'static str {
         match self {
             KeychainPlane::Daemon | KeychainPlane::Graph => "_maknae",
-            KeychainPlane::Egress => "_maknae-egress",
+            KeychainPlane::Egress | KeychainPlane::EgressSecretId => "_maknae-egress",
         }
     }
 
@@ -52,6 +54,7 @@ impl KeychainPlane {
         match self {
             KeychainPlane::Daemon => "maknaed-secret-id.keychain",
             KeychainPlane::Egress => "maknae-egress-secret-id.keychain",
+            KeychainPlane::EgressSecretId => "maknae-egress-approle-secret-id.keychain",
             KeychainPlane::Graph => "maknaed-graph-key.keychain",
         }
     }
@@ -222,6 +225,18 @@ mod tests {
             KeychainPlane::Egress.pointer_file(),
             "maknae-egress-secret-id.keychain"
         );
+        assert_eq!(
+            KeychainPlane::EgressSecretId.service(),
+            "io.maknae.maknae-egress.secret-id"
+        );
+        assert_eq!(
+            KeychainPlane::EgressSecretId.account_name(),
+            "_maknae-egress"
+        );
+        assert_eq!(
+            KeychainPlane::EgressSecretId.pointer_file(),
+            "maknae-egress-approle-secret-id.keychain"
+        );
         assert_eq!(CLI_TOKEN_KEYCHAIN_ITEM.service, "maknae-cli");
         assert_eq!(CLI_TOKEN_KEYCHAIN_ITEM.account, "maknae-vault-token");
         assert_eq!(ITEM_NOT_FOUND, -25300);
@@ -236,6 +251,7 @@ mod tests {
         for plane in [
             KeychainPlane::Daemon,
             KeychainPlane::Egress,
+            KeychainPlane::EgressSecretId,
             KeychainPlane::Graph,
         ] {
             assert_eq!(

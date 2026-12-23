@@ -1,10 +1,11 @@
-//! The rootful tool runner (#845): a root service behind two group-gated sockets that starts each
-//! admitted tool container as its caller's uid. Linux only: on macOS the binary refuses to start.
+//! The rootful tool runner (#845): a root service that takes the kernel's orders (#874) and starts
+//! each admitted tool container as its signed subject's uid. Linux only: on macOS the binary
+//! refuses to start.
 pub mod admit;
 #[cfg(target_os = "linux")]
-pub mod run;
+pub mod order;
 #[cfg(target_os = "linux")]
-pub mod serve;
+pub mod run;
 pub mod trust;
 
 use std::path::{Path, PathBuf};
@@ -40,18 +41,10 @@ impl Audience {
         }
     }
 
-    pub fn socket(self) -> &'static str {
+    pub fn member(self) -> maknae_vault::Audience {
         match self {
-            Audience::People => maknae_proto::launch::RUNNER_SOCKET,
-            Audience::Agents => maknae_proto::launch::RUNNER_AGENT_SOCKET,
-        }
-    }
-
-    /// The component socket `maknaed` hears this runner's reports on (#772).
-    pub fn component_socket(self) -> &'static str {
-        match self {
-            Audience::People => maknae_proto::component::COMPONENT_SOCKET,
-            Audience::Agents => maknae_proto::component::COMPONENT_AGENT_SOCKET,
+            Audience::People => maknae_vault::Audience::People,
+            Audience::Agents => maknae_vault::Audience::Agents,
         }
     }
 
@@ -135,19 +128,11 @@ mod tests {
     }
 
     #[test]
-    fn each_audience_has_its_own_group_socket_and_tree() {
+    fn each_audience_has_its_own_group_and_tree() {
         assert_eq!(Audience::People.group(), "maknae");
         assert_eq!(Audience::Agents.group(), "maknae-agents");
-        assert_eq!(Audience::People.socket(), "/run/maknae-tool/run.sock");
-        assert_eq!(Audience::Agents.socket(), "/run/maknae-tool/agent.sock");
-        assert_eq!(
-            Audience::People.component_socket(),
-            "/run/maknae/component.sock"
-        );
-        assert_eq!(
-            Audience::Agents.component_socket(),
-            "/run/maknae-agent/component.sock"
-        );
+        assert_eq!(Audience::People.member(), maknae_vault::Audience::People);
+        assert_eq!(Audience::Agents.member(), maknae_vault::Audience::Agents);
         assert_eq!(
             Audience::People.state_root(),
             Path::new("/var/lib/maknae-tool-run/people")

@@ -235,7 +235,6 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
         pause: &maknae_launch::podman::runtime::CATATONIT.map(std::path::PathBuf::from),
         euid: maknae_io::effective_uid(),
         user_namespaces: Path::new(maknae_launch::podman::runtime::USER_NAMESPACES),
-        runner_socket: maknae_launch::boot::runner_socket(false),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");

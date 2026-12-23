@@ -1,19 +1,21 @@
 mock_provider "vault" {}
 
 variables {
-  deployment_id = "test"
+  deployment_id     = "test"
+  egress_bind_cidrs = ["10.0.0.5/32"]
+  runner_bind_cidrs = ["10.0.0.6/32"]
 }
 
 run "no_apps_plans_no_minting" {
   command = plan
 
   assert {
-    condition     = length(vault_mount.transit) == 0 && length(vault_policy.egress_minting) == 0 && length(vault_approle_auth_backend_role.egress) == 0 && length(vault_auth_backend.egress_approle) == 0
-    error_message = "with no github_apps there is no Transit mount, egress mount, role or policy"
+    condition     = length(vault_mount.transit) == 0 && length(vault_policy.egress_minting) == 0
+    error_message = "with no github_apps there is no Transit mount or minting policy"
   }
   assert {
-    condition     = output.egress_role_name == null && output.egress_minting_policy_name == null
-    error_message = "the egress outputs are null with no github_apps"
+    condition     = output.egress_minting_policy_name == null && output.transit_mount_path == null && output.egress_role_name == "maknae-egress"
+    error_message = "the minting outputs are null with no github_apps; the egress role exists"
   }
 }
 
@@ -35,23 +37,23 @@ run "one_app" {
     error_message = "the Transit mount is created at transit_mount_path"
   }
   assert {
-    condition     = vault_auth_backend.egress_approle[0].path == "maknae-egress-approle" && vault_auth_backend.egress_approle[0].type == "approle"
+    condition     = vault_auth_backend.egress_approle.path == "maknae-egress-approle" && vault_auth_backend.egress_approle.type == "approle"
     error_message = "egress logs in through its own AppRole mount"
   }
   assert {
-    condition     = vault_approle_auth_backend_role.egress[0].role_name == "maknae-egress" && vault_approle_auth_backend_role.egress[0].backend == "maknae-egress-approle" && vault_approle_auth_backend_role.egress[0].token_policies == toset(["maknae-egress-minting"])
-    error_message = "role maknae-egress carries exactly the minting policy"
+    condition     = vault_approle_auth_backend_role.egress.role_name == "maknae-egress" && vault_approle_auth_backend_role.egress.backend == "maknae-egress-approle" && vault_approle_auth_backend_role.egress.token_policies == toset(["maknae-egress", "maknae-egress-minting"])
+    error_message = "role maknae-egress carries its plane policy and the minting policy"
   }
   assert {
-    condition     = vault_approle_auth_backend_role.egress[0].bind_secret_id == true && vault_approle_auth_backend_role.egress[0].token_type == "service" && vault_approle_auth_backend_role.egress[0].token_no_default_policy == true
+    condition     = vault_approle_auth_backend_role.egress.bind_secret_id == true && vault_approle_auth_backend_role.egress.token_type == "service" && vault_approle_auth_backend_role.egress.token_no_default_policy == true
     error_message = "a SecretID is required, the token is a service token and the default policy is never attached"
   }
   assert {
-    condition     = vault_approle_auth_backend_role.egress[0].secret_id_bound_cidrs == toset(["10.0.0.5/32"]) && vault_approle_auth_backend_role.egress[0].token_bound_cidrs == toset(["10.0.0.5/32"])
+    condition     = vault_approle_auth_backend_role.egress.secret_id_bound_cidrs == toset(["10.0.0.5/32"]) && vault_approle_auth_backend_role.egress.token_bound_cidrs == toset(["10.0.0.5/32"])
     error_message = "SecretID and token are bound to egress_bind_cidrs"
   }
   assert {
-    condition     = vault_approle_auth_backend_role.egress[0].token_ttl == 900 && vault_approle_auth_backend_role.egress[0].token_max_ttl == 3600 && vault_approle_auth_backend_role.egress[0].token_explicit_max_ttl == 3600 && coalesce(vault_approle_auth_backend_role.egress[0].token_period, 0) == 0
+    condition     = vault_approle_auth_backend_role.egress.token_ttl == 900 && vault_approle_auth_backend_role.egress.token_max_ttl == 3600 && vault_approle_auth_backend_role.egress.token_explicit_max_ttl == 3600 && coalesce(vault_approle_auth_backend_role.egress.token_period, 0) == 0
     error_message = "token ttl 900, max ttl 3600, never periodic"
   }
   assert {
@@ -104,7 +106,7 @@ run "policy_grants_nothing_else" {
   }
 }
 
-run "enroll_policy_gains_the_egress_paths" {
+run "enroll_policy_gains_the_egress_and_runner_paths" {
   command = plan
 
   assert {
@@ -116,8 +118,14 @@ run "enroll_policy_gains_the_egress_paths" {
       path "auth/maknae-egress-approle/role/maknae-egress/role-id"                    { capabilities = ["read"] }
       path "auth/maknae-egress-approle/role/maknae-egress/secret-id"                  { capabilities = ["create", "update", "list"] }
       path "auth/maknae-egress-approle/role/maknae-egress/secret-id-accessor/destroy" { capabilities = ["update"] }
+      path "auth/maknae-runner-approle/role/maknae-tool-run-people/role-id"                    { capabilities = ["read"] }
+      path "auth/maknae-runner-approle/role/maknae-tool-run-people/secret-id"                  { capabilities = ["create", "update", "list"] }
+      path "auth/maknae-runner-approle/role/maknae-tool-run-people/secret-id-accessor/destroy" { capabilities = ["update"] }
+      path "auth/maknae-runner-approle/role/maknae-tool-run-agents/role-id"                    { capabilities = ["read"] }
+      path "auth/maknae-runner-approle/role/maknae-tool-run-agents/secret-id"                  { capabilities = ["create", "update", "list"] }
+      path "auth/maknae-runner-approle/role/maknae-tool-run-agents/secret-id-accessor/destroy" { capabilities = ["update"] }
     EOT
-    error_message = "maknae-enroll names the egress role-id and SecretID paths"
+    error_message = "maknae-enroll names the egress and runner role-id and SecretID paths"
   }
 }
 
@@ -167,7 +175,8 @@ run "app_name_with_a_glob_refused" {
 run "apps_without_bind_cidrs_refused" {
   command = plan
   variables {
-    github_apps = { acme = { transit_key = "gh-acme" } }
+    github_apps       = { acme = { transit_key = "gh-acme" } }
+    egress_bind_cidrs = []
   }
   expect_failures = [var.egress_bind_cidrs]
 }

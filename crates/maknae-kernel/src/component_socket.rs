@@ -1,4 +1,4 @@
-//! The component socket (#772): a launch helper or the root runner reports why a launch it
+//! The component socket (#772): a person's rootless launch helper reports why a launch it
 //! accepted did not start. Each report is bound to a launch the kernel signed, decided as the
 //! channel action `launch.report` on that launch's own subject, recorded, and acknowledged. A
 //! report informs the audit and nothing acts on it.
@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditError, LaunchReportAudit, SessionIds};
+use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::component::{
     ComponentEvent, ComponentReply, ComponentReport, NotStartedCause, Resource,
 };
@@ -27,51 +28,28 @@ use crate::proxy_identity::GrantStamp;
 use crate::workspace::DecidesPinned;
 
 pub(crate) const ACTION: &str = CHANNEL_ACTIONS[1];
-pub(crate) const RUNNER_DOMAIN: &str = "maknae_tool_run_t";
-pub(crate) const HELPER_DOMAINS: [&str; 2] = ["maknae_launch_t", "maknae_launch_user_t"];
+pub(crate) const HELPER_DOMAIN: &str = "maknae_launch_user_t";
 /// The (invocation, cause) pairs remembered for de-duplication.
 pub(crate) const SEEN_MAX: usize = 16_384;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 /// How long a reporter's connection may sit with no report before it is closed.
 pub(crate) const IDLE: Duration = Duration::from_secs(60);
 
-/// Who reported: the root runner, or a helper running as its uid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Peer {
-    Runner,
-    Helper(u32),
-}
+/// The one kind of peer that reports: a person's rootless helper.
+const PEER: &str = "helper";
 
-impl Peer {
-    fn as_str(self) -> &'static str {
-        match self {
-            Peer::Runner => "runner",
-            Peer::Helper(_) => "helper",
-        }
-    }
-}
-
-/// `context` is the peer's SELinux context, `None` where SELinux is off. A uid-0 peer is the
-/// runner; with SELinux on, the runner must be in its domain and a helper in one of theirs.
-pub(crate) fn admit(uid: u32, context: std::io::Result<Option<String>>) -> Result<Peer, String> {
+/// `context` is the peer's SELinux context, `None` where SELinux is off. Only a non-root peer
+/// reports, and with SELinux on only one in a person's helper domain. The peer is its uid.
+pub(crate) fn admit(uid: u32, context: std::io::Result<Option<String>>) -> Result<u32, String> {
     let context = context.map_err(|e| format!("its SELinux context cannot be read: {e}"))?;
-    let peer = match uid {
-        0 => Peer::Runner,
-        uid => Peer::Helper(uid),
-    };
-    let Some(context) = context else {
-        return Ok(peer);
-    };
-    let domain = context.split(':').nth(2).unwrap_or_default();
-    let admitted = match peer {
-        Peer::Runner => domain == RUNNER_DOMAIN,
-        Peer::Helper(_) => HELPER_DOMAINS.contains(&domain),
-    };
-    match admitted {
-        true => Ok(peer),
-        false => Err(format!(
-            "uid {uid} in {context:?} is not a launch helper or the runner"
-        )),
+    let refused = || format!("uid {uid} in {context:?} is not a person's launch helper");
+    if uid == 0 {
+        return Err(refused());
+    }
+    match &context {
+        None => Ok(uid),
+        Some(c) if c.split(':').nth(2) == Some(HELPER_DOMAIN) => Ok(uid),
+        Some(_) => Err(refused()),
     }
 }
 
@@ -82,13 +60,12 @@ pub(crate) enum Binding {
     Foreign(u32),
 }
 
-/// The runner may report any held launch; a helper only its own uid's.
-pub(crate) fn bind(peer: Peer, held: Option<Entry>) -> Binding {
-    match (peer, held) {
-        (_, None) => Binding::Unbound,
-        (Peer::Runner, Some(entry)) => Binding::Bound(entry),
-        (Peer::Helper(uid), Some(entry)) if entry.uid == uid => Binding::Bound(entry),
-        (Peer::Helper(_), Some(entry)) => Binding::Foreign(entry.uid),
+/// A helper may report only its own uid's launches.
+pub(crate) fn bind(peer: u32, held: Option<Entry>) -> Binding {
+    match held {
+        None => Binding::Unbound,
+        Some(entry) if entry.uid == peer => Binding::Bound(entry),
+        Some(entry) => Binding::Foreign(entry.uid),
     }
 }
 
@@ -148,11 +125,10 @@ fn outcome_of(decision: Decision) -> (&'static str, String, &'static str) {
     }
 }
 
-/// A report's dedup key: its invocation, cause kind and peer kind, so one peer's report never
-/// suppresses another's.
-type SeenKey = (InvocationId, &'static str, &'static str);
+/// A report's dedup key: its invocation and cause kind.
+type SeenKey = (InvocationId, &'static str);
 
-fn audit_of(peer: Peer, report: &ComponentReport) -> (SeenKey, LaunchReportAudit) {
+fn audit_of(report: &ComponentReport) -> (SeenKey, LaunchReportAudit) {
     let Resource::Launch(invocation) = report.resource;
     let ComponentEvent::LaunchNotStarted { code, cause } = &report.body;
     let (step, text) = match cause {
@@ -164,7 +140,7 @@ fn audit_of(peer: Peer, report: &ComponentReport) -> (SeenKey, LaunchReportAudit
     let audit = LaunchReportAudit {
         invocation: invocation.to_hex(),
         seq: report.seq,
-        peer: peer.as_str().into(),
+        peer: PEER.into(),
         code: code.as_str().into(),
         cause: cause.kind().into(),
         step,
@@ -172,8 +148,9 @@ fn audit_of(peer: Peer, report: &ComponentReport) -> (SeenKey, LaunchReportAudit
         bound: false,
         decided: false,
         launch_uid: None,
+        cut: false,
     };
-    ((invocation, cause.kind(), peer.as_str()), audit)
+    ((invocation, cause.kind()), audit)
 }
 
 #[derive(Default)]
@@ -202,7 +179,8 @@ pub(crate) struct ComponentChannel<P> {
     ledger: Arc<LaunchLedger>,
     seen: Mutex<Seen>,
     repeats: AtomicU64,
-    refused: AtomicU64,
+    repeat_lines: PerUid,
+    refused: PerUid,
     decide_timeout: Duration,
     deciding: Arc<tokio::sync::Mutex<BlockingBreaker>>,
 }
@@ -218,7 +196,8 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
             ledger,
             seen: Mutex::default(),
             repeats: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
+            repeat_lines: PerUid::default(),
+            refused: PerUid::default(),
             decide_timeout,
             deciding: Arc::default(),
         }
@@ -228,18 +207,19 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts a repeat and returns its journal line at each power of two.
-    fn count_repeat(&self) -> Option<String> {
-        let n = self.repeats.fetch_add(1, Ordering::Relaxed) + 1;
-        n.is_power_of_two()
-            .then(|| format!("maknaed: component: {n} repeated reports dropped"))
+    /// Counts `uid`'s repeat and returns its journal line at each power of `uid`'s count.
+    fn count_repeat(&self, uid: u32) -> Option<String> {
+        self.repeats.fetch_add(1, Ordering::Relaxed);
+        let tally = self.repeat_lines.count(Some(uid))?;
+        let line = throttle::line(tally, "repeated reports dropped", Some(uid));
+        Some(format!("maknaed: component: {line}"))
     }
 
-    /// Counts a refused peer and returns its journal line at each power of two.
-    pub(crate) fn count_refused(&self, why: &str) -> Option<String> {
-        let n = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
-        n.is_power_of_two()
-            .then(|| format!("maknaed: component: {n} peers refused; the latest: {why}"))
+    /// Counts `uid`'s refusal and returns its journal line at each power of `uid`'s count.
+    pub(crate) fn count_refused(&self, uid: u32, why: &str) -> Option<String> {
+        let tally = self.refused.count(Some(uid))?;
+        let line = throttle::line(tally, "peers refused", Some(uid));
+        Some(format!("maknaed: component: {line}; the latest: {why}"))
     }
 
     #[cfg(test)]
@@ -249,11 +229,11 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
 
     pub(crate) async fn answer(
         &self,
-        peer: Peer,
+        peer: u32,
         report: &ComponentReport,
         now: SystemTime,
     ) -> Answer {
-        let (key, mut audit) = audit_of(peer, report);
+        let (key, mut audit) = audit_of(report);
         let invocation = key.0;
         let entry = match bind(peer, self.ledger.lookup(&invocation, now)) {
             Binding::Foreign(owner) => {
@@ -331,7 +311,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
     ) -> Result<(), AuditError> {
         let recorded = match answer {
             Answer::Repeat => {
-                if let Some(line) = self.count_repeat() {
+                if let Some(line) = self.count_repeat(peer_uid) {
                     eprintln!("{line}");
                 }
                 return Ok(());
@@ -445,7 +425,7 @@ pub(crate) async fn serve_connection<P, E>(
     let peer = match admit(uid, context) {
         Ok(peer) => peer,
         Err(why) => {
-            if let Some(line) = channel.count_refused(&why) {
+            if let Some(line) = channel.count_refused(uid, &why) {
                 eprintln!("{line}");
             }
             return;
@@ -547,6 +527,7 @@ mod tests {
             deadline: at(2_000),
             stamp,
             lane: Lane::Local,
+            binding: None,
         }
     }
 
@@ -638,32 +619,29 @@ mod tests {
         }
     }
 
-    async fn answered(f: &Fixture, peer: Peer, report: &ComponentReport) -> Recorded {
+    async fn answered(f: &Fixture, peer: u32, report: &ComponentReport) -> Recorded {
         recorded(f.channel.answer(peer, report, at(1_000)).await)
     }
 
     #[test]
-    fn admission_takes_the_runner_at_uid_0_and_a_helper_at_its_own_uid() {
-        assert_eq!(admit(0, Ok(None)), Ok(Peer::Runner));
-        assert_eq!(admit(1001, Ok(None)), Ok(Peer::Helper(1001)));
+    fn admission_takes_only_a_persons_helper_at_its_own_uid() {
+        assert_eq!(admit(1001, Ok(None)), Ok(1001));
         let ctx = |t: &str| Ok(Some(format!("system_u:system_r:{t}:s0")));
-        assert_eq!(admit(0, ctx("maknae_tool_run_t")), Ok(Peer::Runner));
-        assert_eq!(admit(1001, ctx("maknae_launch_t")), Ok(Peer::Helper(1001)));
-        assert_eq!(
-            admit(1001, ctx("maknae_launch_user_t")),
-            Ok(Peer::Helper(1001))
-        );
-        assert_eq!(RUNNER_DOMAIN, "maknae_tool_run_t");
-        assert_eq!(HELPER_DOMAINS, ["maknae_launch_t", "maknae_launch_user_t"]);
+        assert_eq!(admit(1001, ctx("maknae_launch_user_t")), Ok(1001));
+        assert_eq!(HELPER_DOMAIN, "maknae_launch_user_t");
+        let why = admit(0, Ok(None)).unwrap_err();
+        assert!(why.contains("uid 0"), "{why}");
     }
 
     #[test]
     fn a_peer_in_the_wrong_selinux_domain_is_refused() {
         let ctx = |t: &str| Ok(Some(format!("system_u:system_r:{t}:s0")));
         for (uid, t) in [
-            (0, "maknae_launch_t"),
+            (0, "maknae_tool_run_people_t"),
+            (0, "maknae_launch_user_t"),
             (0, "unconfined_t"),
-            (1001, "maknae_tool_run_t"),
+            (1001, "maknae_launch_t"),
+            (1001, "maknae_tool_run_agents_t"),
             (1001, "maknae_tool_t"),
             (1001, "unconfined_t"),
         ] {
@@ -695,17 +673,9 @@ mod tests {
     #[test]
     fn binding_follows_the_ledger_and_the_peer() {
         let e = entry(1001, GrantStamp::Client);
-        assert_eq!(bind(Peer::Runner, None), Binding::Unbound);
-        assert_eq!(bind(Peer::Helper(1001), None), Binding::Unbound);
-        assert_eq!(
-            bind(Peer::Runner, Some(e.clone())),
-            Binding::Bound(e.clone())
-        );
-        assert_eq!(
-            bind(Peer::Helper(1001), Some(e.clone())),
-            Binding::Bound(e.clone())
-        );
-        assert_eq!(bind(Peer::Helper(1002), Some(e)), Binding::Foreign(1001));
+        assert_eq!(bind(1001, None), Binding::Unbound);
+        assert_eq!(bind(1001, Some(e.clone())), Binding::Bound(e.clone()));
+        assert_eq!(bind(1002, Some(e)), Binding::Foreign(1001));
     }
 
     #[test]
@@ -747,7 +717,7 @@ mod tests {
             .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
         f.ledger
             .insert(inv(2), entry(4242, GrantStamp::Client), at(1_000));
-        let permitted = answered(&f, Peer::Helper(nobody()), &confine(1, inv(1))).await;
+        let permitted = answered(&f, nobody(), &confine(1, inv(1))).await;
         assert_eq!(
             (permitted.result, permitted.posture),
             ("permit", "authorized")
@@ -759,7 +729,7 @@ mod tests {
             permitted.conversation.as_deref(),
             Some("sentinel-848-conversation")
         );
-        let denied = answered(&f, Peer::Runner, &confine(2, inv(2))).await;
+        let denied = answered(&f, 4242, &confine(2, inv(2))).await;
         assert_eq!((denied.result, denied.posture), ("deny", "unauthorized"));
         assert!(denied.audit.bound && denied.audit.decided);
         assert_eq!(
@@ -782,7 +752,7 @@ mod tests {
                 .begin_attempt_at(std::time::Instant::now());
         }
         for seq in [1, 2] {
-            let r = answered(&f, Peer::Helper(nobody()), &confine(seq, inv(5))).await;
+            let r = answered(&f, nobody(), &confine(seq, inv(5))).await;
             assert_eq!(
                 (r.result, r.reason.as_str(), r.posture),
                 ("deny", UNDECIDABLE, "unavailable"),
@@ -816,12 +786,12 @@ mod tests {
             entry(HOBI_UID, GrantStamp::Agent { agent, task: None }),
             at(1_000),
         );
-        let r = answered(&f, Peer::Helper(HOBI_UID), &runtime(1, inv(3))).await;
+        let r = answered(&f, HOBI_UID, &runtime(1, inv(3))).await;
         assert_eq!((r.result, r.posture), ("permit", "authorized"), "{r:?}");
         assert_eq!(r.role, Some("user"));
         f.ledger
             .insert(inv(4), entry(HOBI_UID, GrantStamp::Client), at(1_000));
-        let off = answered(&f, Peer::Helper(HOBI_UID), &runtime(1, inv(4))).await;
+        let off = answered(&f, HOBI_UID, &runtime(1, inv(4))).await;
         assert_eq!(off.result, "deny", "{off:?}");
     }
 
@@ -831,10 +801,7 @@ mod tests {
         f.ledger
             .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
         let t = trail(Recorder::default());
-        let forged = f
-            .channel
-            .answer(Peer::Helper(4242), &confine(1, inv(1)), at(1_000))
-            .await;
+        let forged = f.channel.answer(4242, &confine(1, inv(1)), at(1_000)).await;
         let r = match &forged {
             Answer::Record(r) => r.clone(),
             Answer::Repeat => panic!("a repeat"),
@@ -845,7 +812,7 @@ mod tests {
         f.channel.settle(forged, &t, 4242).await.unwrap();
         let real = f
             .channel
-            .answer(Peer::Helper(nobody()), &confine(2, inv(1)), at(1_000))
+            .answer(nobody(), &confine(2, inv(1)), at(1_000))
             .await;
         assert!(
             matches!(&real, Answer::Record(r) if r.result == "permit"),
@@ -864,7 +831,7 @@ mod tests {
         let t = trail(Recorder::default());
         let a = f
             .channel
-            .answer(Peer::Helper(nobody()), &runtime(9, inv(7)), at(1_000))
+            .answer(nobody(), &runtime(9, inv(7)), at(1_000))
             .await;
         f.channel.settle(a, &t, nobody()).await.unwrap();
         let rec = &records(&t)[0];
@@ -889,10 +856,10 @@ mod tests {
         before
             .ledger
             .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
-        let r = answered(&before, Peer::Runner, &confine(1, inv(1))).await;
+        let r = answered(&before, nobody(), &confine(1, inv(1))).await;
         assert!(r.audit.bound);
         let after = fixture();
-        let r = answered(&after, Peer::Runner, &confine(1, inv(1))).await;
+        let r = answered(&after, nobody(), &confine(1, inv(1))).await;
         assert_eq!((r.result, r.reason.as_str()), ("recorded", UNBOUND));
         assert!(!r.audit.bound && !r.audit.decided);
         let expired = fixture();
@@ -902,7 +869,7 @@ mod tests {
         let r = recorded(
             expired
                 .channel
-                .answer(Peer::Runner, &confine(1, inv(1)), at(2_600))
+                .answer(nobody(), &confine(1, inv(1)), at(2_600))
                 .await,
         );
         assert!(!r.audit.bound);
@@ -915,39 +882,16 @@ mod tests {
             .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
         let t = trail(Recorder::default());
         for (peer, report) in [
-            (Peer::Helper(nobody()), confine(1, inv(1))),
-            (Peer::Helper(nobody()), confine(2, inv(1))),
-            (Peer::Helper(nobody()), runtime(3, inv(1))),
-            (Peer::Runner, runtime(1, inv(2))),
-            (Peer::Runner, runtime(2, inv(2))),
+            (nobody(), confine(1, inv(1))),
+            (nobody(), confine(2, inv(1))),
+            (nobody(), runtime(3, inv(1))),
+            (nobody(), runtime(1, inv(2))),
+            (nobody(), runtime(2, inv(2))),
         ] {
             let a = f.channel.answer(peer, &report, at(1_000)).await;
             f.channel.settle(a, &t, 0).await.unwrap();
         }
         assert_eq!(records(&t).len(), 3);
-        assert_eq!(f.channel.repeats(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_helpers_report_never_suppresses_the_runners() {
-        let f = fixture();
-        f.ledger
-            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
-        let t = trail(Recorder::default());
-        for (peer, report) in [
-            (Peer::Helper(nobody()), runtime(1, inv(1))),
-            (Peer::Runner, runtime(1, inv(1))),
-            (Peer::Runner, runtime(2, inv(1))),
-            (Peer::Helper(nobody()), runtime(2, inv(1))),
-        ] {
-            let a = f.channel.answer(peer, &report, at(1_000)).await;
-            f.channel.settle(a, &t, 0).await.unwrap();
-        }
-        let peers: Vec<String> = records(&t)
-            .into_iter()
-            .map(|r| r.launch.unwrap().peer)
-            .collect();
-        assert_eq!(peers, ["helper", "runner"]);
         assert_eq!(f.channel.repeats(), 2);
     }
 
@@ -958,8 +902,8 @@ mod tests {
             .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
         let t = trail(Recorder::default());
         for (peer, report) in [
-            (Peer::Helper(HOBI_UID), runtime(1, inv(1))),
-            (Peer::Helper(nobody()), runtime(1, inv(1))),
+            (HOBI_UID, runtime(1, inv(1))),
+            (nobody(), runtime(1, inv(1))),
         ] {
             let a = f.channel.answer(peer, &report, at(1_000)).await;
             f.channel.settle(a, &t, 0).await.unwrap();
@@ -1004,12 +948,12 @@ mod tests {
         let f = fixture();
         let a = f
             .channel
-            .answer(Peer::Runner, &confine(1, inv(1)), at(1_000))
+            .answer(nobody(), &confine(1, inv(1)), at(1_000))
             .await;
         assert!(f.channel.settle(a, &trail(Refuses), 0).await.is_err());
         let again = f
             .channel
-            .answer(Peer::Runner, &confine(1, inv(1)), at(1_000))
+            .answer(nobody(), &confine(1, inv(1)), at(1_000))
             .await;
         assert!(matches!(again, Answer::Record(_)));
     }
@@ -1022,43 +966,41 @@ mod tests {
         for i in 0..=n {
             let mut raw = [0; 16];
             raw[..4].copy_from_slice(&i.to_be_bytes());
-            seen.mark((InvocationId(raw), "confine", "helper"));
+            seen.mark((InvocationId(raw), "confine"));
         }
-        seen.mark((InvocationId([0xff; 16]), "confine", "helper"));
-        seen.mark((InvocationId([0xff; 16]), "confine", "helper"));
+        seen.mark((InvocationId([0xff; 16]), "confine"));
+        seen.mark((InvocationId([0xff; 16]), "confine"));
         assert_eq!(seen.order.len(), SEEN_MAX);
         assert_eq!(seen.keys.len(), SEEN_MAX);
-        assert!(!seen
-            .keys
-            .contains(&(InvocationId([0; 16]), "confine", "helper")));
+        assert!(!seen.keys.contains(&(InvocationId([0; 16]), "confine")));
         let mut one = [0; 16];
         one[..4].copy_from_slice(&1u32.to_be_bytes());
-        assert!(!seen
-            .keys
-            .contains(&(InvocationId(one), "confine", "helper")));
+        assert!(!seen.keys.contains(&(InvocationId(one), "confine")));
         let mut two = [0; 16];
         two[..4].copy_from_slice(&2u32.to_be_bytes());
-        assert!(seen
-            .keys
-            .contains(&(InvocationId(two), "confine", "helper")));
+        assert!(seen.keys.contains(&(InvocationId(two), "confine")));
     }
 
     #[test]
-    fn a_refused_peer_is_journalled_at_each_power_of_two() {
+    fn a_refused_peer_is_journalled_at_each_power_of_its_uids_count() {
         let f = fixture();
-        let lines: Vec<Option<String>> = (0..4).map(|_| f.channel.count_refused("why")).collect();
+        let lines: Vec<Option<String>> =
+            (0..4).map(|_| f.channel.count_refused(7, "why")).collect();
+        let line = |n: u64| {
+            Some(format!(
+                "maknaed: component: {n} peers refused from uid 7; the latest: why"
+            ))
+        };
+        assert_eq!(lines, [line(1), line(2), None, line(4)]);
         assert_eq!(
-            lines,
-            [
-                Some("maknaed: component: 1 peers refused; the latest: why".into()),
-                Some("maknaed: component: 2 peers refused; the latest: why".into()),
-                None,
-                Some("maknaed: component: 4 peers refused; the latest: why".into()),
-            ]
+            f.channel.count_refused(8, "other").as_deref(),
+            Some("maknaed: component: 1 peers refused from uid 8; the latest: other")
         );
+        let repeats: Vec<Option<String>> = (0..3).map(|_| f.channel.count_repeat(7)).collect();
+        assert_eq!(repeats[2], None);
         assert_eq!(
-            f.channel.count_repeat().as_deref(),
-            Some("maknaed: component: 1 repeated reports dropped")
+            f.channel.count_repeat(8).as_deref(),
+            Some("maknaed: component: 1 repeated reports dropped from uid 8")
         );
     }
 
@@ -1138,6 +1080,7 @@ mod tests {
                 bound: true,
                 decided: true,
                 launch_uid: Some(nobody()),
+                cut: false,
             }))
         );
     }

@@ -7,7 +7,7 @@
 //! Keeping it in the T1 file would have bought an untestable region against a
 //! 95% floor and taught nothing.
 
-use crate::{bounds_from_document, ConfigError, EgressBounds};
+use crate::{bounds_from_document, plane_from_document, ConfigError, EgressBounds, EgressPlane};
 
 /// Read and parse the bounds file through `maknae-io`: anchored fd,
 /// fail-closed on ownership and permissions, exactly as every other
@@ -19,4 +19,12 @@ use crate::{bounds_from_document, ConfigError, EgressBounds};
 /// neither.
 pub fn load_egress_bounds(path: &std::path::Path) -> Result<EgressBounds, ConfigError> {
     bounds_from_document(&crate::load_root_file(path)?)
+}
+
+/// The bounds and the Egress Daemon's plane facts, from one read of the file.
+pub fn load_egress_deputy(
+    path: &std::path::Path,
+) -> Result<(EgressBounds, EgressPlane), ConfigError> {
+    let v = crate::load_root_file(path)?;
+    Ok((bounds_from_document(&v)?, plane_from_document(&v)?))
 }

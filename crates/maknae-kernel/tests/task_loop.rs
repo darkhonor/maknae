@@ -1,6 +1,7 @@
 //! #628: submitting, the tasker verbs, and the agent's claim and report, driven through
 //! the real `handle()`, the real composed PDP, and a store with a manual clock.
 mod common;
+mod runner;
 use common::Records;
 use maknae_io::Zeroizing;
 use maknae_kernel::{
@@ -274,6 +275,7 @@ fn world_under(
         web: None,
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
+        launching: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -419,7 +421,7 @@ impl World {
             )
             .await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.ok()?;
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.ok()?;
         Some(maknae_proto::decode_response(&frame).unwrap().result)
     }
 
@@ -493,7 +495,7 @@ impl World {
     ) -> Option<RespResult> {
         let raw = self.agent_raw(agent, verb, task, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.ok()?;
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.ok()?;
         Some(maknae_proto::decode_response(&frame).unwrap().result)
     }
 
@@ -586,6 +588,7 @@ impl World {
                 web: None,
                 pulls: maknae_kernel::AgentAdmission::none().pulls,
                 launches: std::sync::Arc::default(),
+                launching: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -695,6 +698,11 @@ impl World {
         );
         let serving = tokio::spawn(served);
         common::write_frame(&mut client, &body).await.unwrap();
+        let request = maknae_proto::decode_request(&body).ok();
+        if matches!(request.map(|r| r.verb), Some(Verb::ToolRun { .. })) {
+            use tokio::io::AsyncWriteExt;
+            client.write_all(&run_trailer().await).await.unwrap();
+        }
         let mut received = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut received))
             .await
@@ -710,7 +718,7 @@ impl World {
     async fn ask_with(&self, verb: Verb, records: &Arc<Records>) -> RespResult {
         let raw = self.raw(verb, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         let resp: Response = maknae_proto::decode_response(&frame).unwrap();
@@ -724,7 +732,7 @@ impl World {
     async fn response_with(&self, verb: Verb, records: &Arc<Records>) -> Response {
         let raw = self.raw(verb, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap()
@@ -1512,7 +1520,7 @@ async fn a_submission_whose_audit_fails_leaves_no_task() {
     assert!(
         got.is_empty() || {
             let mut c = &got[..];
-            let f = common::read_frame(&mut c, 1 << 20).await.unwrap();
+            let f = common::read_answer(&mut c, 1 << 20).await.unwrap();
             unauthorized(&maknae_proto::decode_response(&f).unwrap().result)
         }
     );
@@ -1649,7 +1657,7 @@ async fn a_store_that_does_not_answer_in_time_is_refused_as_unavailable() {
         )
         .await;
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let got = maknae_proto::decode_response(&frame).unwrap().result;
     assert!(unauthorized(&got), "{got:?}");
     let last = task_records(&records).pop().unwrap();
@@ -1713,7 +1721,7 @@ async fn an_agent_fetches_the_catalog_its_claim_stamped() {
     let records = Records::new(0);
     let reply = |raw: Vec<u8>| async move {
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap()
@@ -2175,8 +2183,65 @@ fn tool(verb: Verb) -> Verb {
     maknae_proto::tool::wrap(verb).unwrap_or_else(|v| panic!("no kernel tool sends {v:?}"))
 }
 
+/// What a `ToolRun` sends after its request: no credentials, and no stdin or files.
+async fn run_trailer() -> Vec<u8> {
+    let mut out = Vec::new();
+    maknae_launch_gate::credential_frame::write_credentials(
+        &mut out,
+        &maknae_io::credential::LaunchCredentials::new([0; 16]),
+    )
+    .await
+    .unwrap();
+    let inputs = maknae_proto::launch_wire::LaunchInputsWire {
+        stdin: None,
+        files: Vec::new(),
+    };
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&inputs, &mut cbor).unwrap();
+    maknae_proto::write_frame(&mut out, maknae_proto::FrameClass::LaunchInput, &cbor)
+        .await
+        .unwrap();
+    out
+}
+
+/// `w` launches through a rootful agents runner that runs `script`, and signs with a fresh CA.
+fn ordered(
+    w: &mut World,
+    script: runner::Script,
+) -> (maknae_vault::test_pki::TestCa, runner::Runner) {
+    let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let runner = runner::Runner::start(&ca, script);
+    rootful(w, &ca, &runner);
+    (ca, runner)
+}
+
+fn rootful(w: &mut World, ca: &maknae_vault::test_pki::TestCa, runner: &runner::Runner) {
+    let trust = ca.trust();
+    w.agents.signer = Arc::new(CaSigner(
+        ca.kernel(maknae_crypto::plane_key::PlaneKey::MlDsa87, None),
+    ));
+    w.agents.launching = maknae_kernel::launch_order::Launching {
+        agents: Some(Arc::new(maknae_kernel::launch_order::RunnerTarget::new(
+            maknae_vault::Audience::Agents,
+            runner.dial(),
+        ))),
+        verify: Some(Arc::new(move |ob: &maknae_proto::WireObligation| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            maknae_vault::launch_sig::verify_launch(&trust, runner::TD, ob, now).is_ok()
+        })),
+        ..maknae_kernel::launch_order::Launching::default()
+    };
+    let file = maknae_config::LaunchFile {
+        mode: maknae_config::RuntimeMode::Rootful,
+        ..maknae_config::LaunchFile::default()
+    };
+    *w.agents.pulls.launch.write().unwrap() = Arc::new(file);
+}
+
 fn configured_tool() -> Verb {
-    Verb::ToolInvoke {
+    Verb::ToolRun {
         call: maknae_proto::ToolCall {
             entry: "sentinel-770-configured".into(),
             program: Some("sentinel-770-program".into()),
@@ -2300,18 +2365,34 @@ async fn a_cited_tool_invoke_counts_and_renews_as_its_verb_does() {
 }
 
 #[tokio::test]
-async fn a_cited_configured_tool_entry_is_refused_with_the_task_stamp() {
-    let w = world("tool-configured", "user", true);
+async fn an_agents_configured_tool_invoke_is_refused_and_its_kernel_entries_still_work() {
+    let mut w = tool_world("tool-configured");
+    let (_ca, runner) = ordered(&mut w, runner::Script::default());
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
+    let Verb::ToolRun { call, conversation } = cargo_argv("sentinel-771-open", &["build"]) else {
+        unreachable!("a ToolRun")
+    };
     let records = Records::new(0);
-    let got = w
-        .agent_with("hobi", configured_tool(), Some(id), &records)
+    let raw = w
+        .agent_raw(
+            "hobi",
+            Verb::ToolInvoke { call, conversation },
+            Some(id),
+            &records,
+        )
         .await;
+    let mut cursor = &raw[..];
+    let answer =
+        maknae_proto::decode_response(&common::read_frame(&mut cursor, 1 << 20).await.unwrap())
+            .unwrap();
+    assert!(cursor.is_empty(), "one answer and nothing after it");
     assert!(
-        matches!(&got, Some(RespResult::Err(e)) if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
-        "{got:?}"
+        matches!(&answer.result, RespResult::Err(e) if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
+        "{answer:?}"
     );
+    assert_eq!(answer.obligations, None);
+    assert!(runner.seen(|s| s.orders.is_empty()));
     let recs: Vec<_> = records
         .snapshot()
         .into_iter()
@@ -2328,12 +2409,41 @@ async fn a_cited_configured_tool_entry_is_refused_with_the_task_stamp() {
         ),
         (
             "tool.invoke",
-            "tool: unknown or disabled entry",
+            "tool.invoke: an agent's configured call is a tool run",
             Some("hobi"),
             Some(id.to_string()),
             Some(format!("uid:{}", w.me)),
         )
     );
+    let path = w.root.join("absent.txt").to_str().unwrap().to_owned();
+    let web = Verb::WebFetch {
+        url: maknae_proto::SecretText::new("https://sentinel-770.example/"),
+        conversation: None,
+    };
+    for (verb, action) in [
+        (tool(read_page(&path)), "fs.read"),
+        (tool(web), "web.fetch"),
+        (tool(submit("suga", "sentinel-770-sub")), "session.task"),
+    ] {
+        let records = Records::new(0);
+        w.agent_with("hobi", verb, Some(id), &records).await;
+        let decided: Vec<_> = records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .map(|r| (r.action, r.outcome.reason))
+            .collect();
+        assert!(
+            decided
+                .iter()
+                .any(|(a, r)| a == action && !r.contains("configured call")),
+            "{action}: {decided:?}"
+        );
+        assert!(
+            decided.iter().all(|(a, _)| a != "tool.invoke"),
+            "{action}: {decided:?}"
+        );
+    }
     let sugas = w.submit("suga", "theirs").await;
     assert_eq!(w.claimed("suga").await, sugas);
     let records = Records::new(0);
@@ -2393,7 +2503,7 @@ fn configured_call(
     shape: &str,
     slots: Vec<(&str, maknae_proto::SlotValue)>,
 ) -> Verb {
-    Verb::ToolInvoke {
+    Verb::ToolRun {
         call: maknae_proto::ToolCall {
             entry: entry.into(),
             program: Some(program.into()),
@@ -2429,7 +2539,8 @@ fn tool_records(records: &Records) -> Vec<maknae_audit_append::AuditRecord> {
 
 #[tokio::test]
 async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() {
-    let w = tool_world("tool771-same");
+    let mut w = tool_world("tool771-same");
+    let (_ca, runner) = ordered(&mut w, runner::Script::default());
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
     let records = Records::new(0);
@@ -2446,7 +2557,7 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
     assert_eq!(recs[0].outcome.reason, "tool: unknown or disabled entry");
     assert_eq!(recs[0].subject.task_id, Some(id.to_string()));
     let mut cursor = &unknown[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     assert!(unauthorized(&answer.result), "{answer:?}");
     let cases: Vec<(Verb, Option<maknae_proto::TaskId>, &str)> = vec![
@@ -2514,15 +2625,14 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
         ),
         ("deny", "role user: no capability entry for tool.invoke")
     );
+    assert!(runner.seen(|s| s.orders.is_empty()));
 }
 
 /// The same call, granted and cited, is permitted: only the missing citation refuses it.
 #[tokio::test]
 async fn an_agents_configured_call_that_cites_no_task_is_refused() {
-    use maknae_crypto::plane_key::PlaneKey;
     let mut w = tool_world("tool771-uncited");
-    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
-    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    let (_ca, runner) = ordered(&mut w, runner::Script::default());
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
     let records = Records::new(0);
@@ -2561,15 +2671,17 @@ async fn an_agents_configured_call_that_cites_no_task_is_refused() {
         .await;
     assert!(
         got.as_ref()
-            .is_some_and(|r| matches!(r, RespResult::Ok(Payload::ToolPermitted { pull: Some(_) }))),
+            .is_some_and(|r| matches!(r, RespResult::Ok(Payload::RunStarted { .. }))),
         "{got:?} {:?}",
         reasons(&records)
     );
+    assert_eq!(runner.seen(|s| s.orders.len()), 1);
 }
 
 #[tokio::test]
 async fn an_agents_mount_outside_its_partition_is_refused() {
-    let w = tool_world_under(&common::mountable_base(), "tool771-partition");
+    let mut w = tool_world_under(&common::mountable_base(), "tool771-partition");
+    let (_ca, runner) = ordered(&mut w, runner::Script::default());
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
     let unknown = w
@@ -2606,9 +2718,10 @@ async fn an_agents_mount_outside_its_partition_is_refused() {
         reason,
         "partition: the mount lies outside the task's partition"
     );
+    assert!(runner.seen(|s| s.orders.is_empty()));
     let (_, reason) = mount(w.root.join(format!("tasks/users/{euid}"))).await;
-    // The world's signer signs no launch: the call passed every operand and the mount.
-    assert_eq!(reason, "tool.invoke: the obligation could not be signed");
+    assert_eq!(reason, "authorized");
+    assert_eq!(runner.seen(|s| s.workspaces.len()), 1);
 }
 
 #[tokio::test]
@@ -2644,10 +2757,8 @@ async fn a_forged_or_foreign_citation_on_a_configured_call_ends_the_session() {
 
 #[tokio::test]
 async fn a_cited_configured_call_carries_the_task_into_its_obligation() {
-    use maknae_crypto::plane_key::PlaneKey;
     let mut w = tool_world("tool771-task");
-    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
-    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    let (ca, runner) = ordered(&mut w, runner::Script::default());
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
     let records = Records::new(0);
@@ -2660,17 +2771,16 @@ async fn a_cited_configured_call_carries_the_task_into_its_obligation() {
         )
         .await;
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     assert!(
-        matches!(
-            answer.result,
-            RespResult::Ok(Payload::ToolPermitted { pull: Some(_) })
-        ),
+        matches!(answer.result, RespResult::Ok(Payload::RunStarted { .. })),
         "{answer:?} {:?}",
         reasons(&records)
     );
-    let [ob] = answer.obligations.expect("obligations").try_into().unwrap();
+    assert_eq!(answer.obligations, None);
+    let [order] = runner.seen(|s| s.orders.clone()).try_into().unwrap();
+    let ob = order.obligation;
     assert_eq!(
         ob.params.get("task"),
         Some(&maknae_proto::WireAttr::Str(id.to_string()))
@@ -2786,10 +2896,8 @@ impl maknae_kernel::CatalogNow for HoldsTheFirstPin {
 /// before the second is decided, so only the first, decided before the stop, is sealed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
-    use maknae_crypto::plane_key::PlaneKey;
     let mut w = tool_world("tool771-stopped-waiting");
-    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
-    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    let (_ca, runner) = ordered(&mut w, runner::Script::default());
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
     let (entered_tx, entered) = std::sync::mpsc::channel();
@@ -2832,13 +2940,11 @@ async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
     release.send(()).unwrap();
     let first = first.await.unwrap();
     assert!(
-        matches!(
-            first,
-            Some(RespResult::Ok(Payload::ToolPermitted { pull: Some(_) }))
-        ),
+        matches!(first, Some(RespResult::Ok(Payload::RunStarted { .. }))),
         "{first:?} {:?}",
         reasons(&first_records)
     );
+    assert_eq!(runner.seen(|s| s.orders.len()), 1);
     let second = second.await.unwrap();
     assert!(second.as_ref().is_some_and(unauthorized), "{second:?}");
     let recs = tool_records(&second_records);
@@ -2865,11 +2971,14 @@ const HOST_771: &str = "git.sentinel-771.example";
 async fn bound_tool_task(
     tag: &str,
     repos: &[&str],
-) -> (World, maknae_vault::test_pki::TestCa, TaskId) {
-    use maknae_crypto::plane_key::PlaneKey;
+) -> (
+    World,
+    maknae_vault::test_pki::TestCa,
+    runner::Runner,
+    TaskId,
+) {
     let mut w = tool_world(tag);
-    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
-    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    let (ca, runner) = ordered(&mut w, runner::Script::default());
     w.forges = maknae_config::forges_from_section(Some(
         &maknae_config::load_str(&format!(
             "- {{ name: sentinel-771-forge, kind: git, host: {HOST_771}, provider: gitlab }}\n"
@@ -2906,7 +3015,7 @@ async fn bound_tool_task(
     };
     let id = view.task.to_id();
     assert_eq!(w.claimed("hobi").await, id);
-    (w, ca, id)
+    (w, ca, runner, id)
 }
 
 fn view_issue(slots: Vec<(&str, maknae_proto::SlotValue)>) -> Verb {
@@ -2920,7 +3029,7 @@ fn number(n: &str) -> (&'static str, maknae_proto::SlotValue) {
 #[tokio::test]
 async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
     const REPO: &str = "sentinel-771/alpha";
-    let (w, ca, id) = bound_tool_task("tool771-shape", &[REPO]).await;
+    let (w, ca, runner, id) = bound_tool_task("tool771-shape", &[REPO]).await;
     for (case, slots) in [
         (
             "selected",
@@ -2939,13 +3048,20 @@ async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
             .agent_raw("hobi", view_issue(slots), Some(id), &records)
             .await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
         let answer = maknae_proto::decode_response(&frame).unwrap();
-        let RespResult::Ok(Payload::ToolPermittedProxy { identity, .. }) = &answer.result else {
+        let RespResult::Ok(Payload::RunStarted {
+            invocation: started,
+            ..
+        }) = &answer.result
+        else {
             panic!("{case}: {answer:?} {:?}", tool_records(&records));
         };
-        let identity = identity.clone();
-        let [ob] = answer.obligations.expect("obligations").try_into().unwrap();
+        assert_eq!(answer.obligations, None, "{case}");
+        let order = runner.seen(|s| s.orders.last().cloned()).expect("ordered");
+        assert_eq!(order.invocation, *started, "{case}");
+        let identity = order.proxy.expect("a proxy identity");
+        let ob = order.obligation;
         assert_eq!(
             ob.params.get("argv"),
             Some(&maknae_proto::WireAttr::List(
@@ -3016,14 +3132,14 @@ async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
             "{case}: {:?}",
             grant.stamp
         );
-        let spread = format!("{ob:?} {recs:?}");
+        let spread = format!("{ob:?} {recs:?} {raw:?}");
         assert!(!spread.contains(identity.as_str()), "{case}");
     }
 }
 
 #[tokio::test]
 async fn a_shape_call_on_two_bindings_must_select_one() {
-    let (w, _ca, id) =
+    let (w, _ca, runner, id) =
         bound_tool_task("tool771-two", &["sentinel-771/alpha", "sentinel-771/beta"]).await;
     let unknown = w
         .agent_raw(
@@ -3062,14 +3178,15 @@ async fn a_shape_call_on_two_bindings_must_select_one() {
         .agent_raw("hobi", view_issue(selected), Some(id), &records)
         .await;
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     let shown = format!("{answer:?} {:?}", tool_records(&records));
-    let [ob] = answer
-        .obligations
-        .unwrap_or_else(|| panic!("{shown}"))
-        .try_into()
-        .unwrap();
+    assert!(
+        matches!(answer.result, RespResult::Ok(Payload::RunStarted { .. })),
+        "{shown}"
+    );
+    let [order] = runner.seen(|s| s.orders.clone()).try_into().unwrap();
+    let ob = order.obligation;
     assert_eq!(
         ob.params.get("argv"),
         Some(&maknae_proto::WireAttr::List(
@@ -3688,7 +3805,7 @@ async fn a_full_size_task_round_trips_within_the_frame_caps() {
         raw.len()
     );
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let RespResult::Ok(Payload::TaskDelivered(d)) =
         maknae_proto::decode_response(&frame).unwrap().result
     else {
@@ -4535,7 +4652,7 @@ async fn a_submission_held_at_its_confirm_is_recorded_and_answered_as_held() {
             .await
     };
     let mut cursor = &raw[..];
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
     let view = match maknae_proto::decode_response(&frame).unwrap().result {
         RespResult::Ok(Payload::TaskAccepted(v)) => v,
         other => panic!("{other:?}"),
@@ -4708,7 +4825,7 @@ impl World {
 
 async fn first(raw: &[u8]) -> Option<RespResult> {
     let mut cursor = raw;
-    let frame = common::read_frame(&mut cursor, 1 << 20).await.ok()?;
+    let frame = common::read_answer(&mut cursor, 1 << 20).await.ok()?;
     Some(maknae_proto::decode_response(&frame).unwrap().result)
 }
 
@@ -5490,7 +5607,7 @@ impl World {
     ) -> Response {
         let raw = self.agent_raw(agent, verb, None, records).await;
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap()
@@ -5871,7 +5988,7 @@ mod board {
 
     async fn answer_of(raw: &[u8]) -> RespResult {
         let mut cursor = raw;
-        let frame = common::read_frame(&mut cursor, 1 << 20)
+        let frame = common::read_answer(&mut cursor, 1 << 20)
             .await
             .expect("one frame");
         maknae_proto::decode_response(&frame).unwrap().result
@@ -6829,7 +6946,7 @@ mod board {
                 .await
             };
             let mut cursor = &raw[..];
-            let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+            let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
             let answer = maknae_proto::decode_response(&frame).unwrap().result;
             let records = records
                 .snapshot()
@@ -7293,7 +7410,7 @@ mod board {
         w.board_blobs.slow(None);
         w.board_blobs.fail(None);
         let mut cursor = &raw[..];
-        let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+        let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
         maknae_proto::decode_response(&frame).unwrap().result
     }
 
@@ -7411,7 +7528,7 @@ mod board {
             .unwrap();
             let started = std::time::Instant::now();
             common::write_frame(&mut client, &body).await.unwrap();
-            let frame = common::read_frame(&mut client, 1 << 20).await.unwrap();
+            let frame = common::read_answer(&mut client, 1 << 20).await.unwrap();
             let took = started.elapsed();
             tokio::time::timeout(Duration::from_secs(10), serving)
                 .await
@@ -8746,7 +8863,7 @@ mod board {
                 return None;
             }
             let mut cursor = raw;
-            let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+            let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
             Some(maknae_proto::decode_response(&frame).unwrap().result)
         }
 
@@ -10396,7 +10513,7 @@ mod board {
                         .await
                     };
                     let mut cursor = &raw[..];
-                    let frame = common::read_frame(&mut cursor, 1 << 20)
+                    let frame = common::read_answer(&mut cursor, 1 << 20)
                         .await
                         .expect("one frame");
                     maknae_proto::decode_response(&frame).unwrap()
@@ -10712,7 +10829,7 @@ mod board {
                     )
                     .await;
                 let mut cursor = &raw[..];
-                let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+                let frame = common::read_answer(&mut cursor, 1 << 20).await.unwrap();
                 let resp = maknae_proto::decode_response(&frame).unwrap();
                 assert!(
                     matches!(resp.result, RespResult::Ok(Payload::TaskState(_))),
@@ -10870,6 +10987,7 @@ mod control_plane {
             control: maknae_proto::control_reply_cap::<AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let mut cursor = raw;
         let (class, body) = maknae_proto::read_frame_zeroizing(&mut cursor, &caps)
@@ -11773,4 +11891,462 @@ async fn an_agent_session_new_with_no_scope_opens_as_before() {
         "{got:?}: {:?}",
         records.snapshot()
     );
+}
+
+/// #874: an agent's reattach cites a working task, and its relay watches that task.
+mod reattach_874 {
+    use super::*;
+    use crate::runner::{Runner, Script, Up};
+    use maknae_proto::launch_wire::{LaunchInputsWire, OutputStream, WireExit};
+    use maknae_proto::run_order::{RunDown, RunOutput};
+
+    impl World {
+        /// One request on the agent channel as `agent`, its connection left open.
+        fn agent_open(
+            &self,
+            agent: &str,
+            verb: Verb,
+            task: Option<TaskId>,
+            records: &Arc<Records>,
+        ) -> (
+            tokio::io::DuplexStream,
+            tokio::task::JoinHandle<()>,
+            Vec<u8>,
+        ) {
+            let (session, gate) = self.agent_session(agent);
+            let wiring = self.wiring();
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let served = maknae_kernel::handle_with_attempt_caps(
+                server,
+                Some("spiffe://d/plane/cli".into()),
+                Arc::new(session),
+                gate,
+                Arc::clone(records),
+                self.cfg.clone(),
+                serde_json::json!({}),
+                Arc::clone(&self.pdp),
+                wiring.live,
+                Arc::new("basic+ceiling".into()),
+                Arc::new("US".into()),
+                Arc::new("ml-dsa-87".to_string()),
+                Arc::new(None),
+                wiring.egress,
+                Duration::from_secs(2),
+                maknae_io::DelegatedFds::new(4),
+                common::no_baseline(),
+                maknae_kernel::AttemptCaps::default(),
+                wiring.conversations,
+                self.agents.clone(),
+            );
+            (client, tokio::spawn(served), request_body(verb, task))
+        }
+    }
+
+    fn tool_run() -> Verb {
+        cargo_argv("sentinel-771-open", &["build"])
+    }
+
+    async fn answer(client: &mut tokio::io::DuplexStream) -> Response {
+        let frame = tokio::time::timeout(
+            Duration::from_secs(10),
+            common::read_answer(client, 1 << 20),
+        )
+        .await
+        .expect("answered within the bound")
+        .unwrap();
+        maknae_proto::decode_response(&frame).unwrap()
+    }
+
+    fn started(answer: &Response) -> maknae_proto::InvocationId {
+        match &answer.result {
+            RespResult::Ok(Payload::RunStarted { invocation, .. }) => *invocation,
+            other => panic!("not started: {other:?}"),
+        }
+    }
+
+    type Live = (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+        maknae_proto::InvocationId,
+    );
+
+    /// An agent's launch citing `task`, sent whole with nothing read back.
+    async fn sent(
+        w: &World,
+        task: TaskId,
+        records: &Arc<Records>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        maknae_launch_gate::credential_frame::write_credentials(
+            &mut client,
+            &maknae_io::credential::LaunchCredentials::new([0; 16]),
+        )
+        .await
+        .unwrap();
+        let inputs = LaunchInputsWire {
+            stdin: None,
+            files: Vec::new(),
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&inputs, &mut cbor).unwrap();
+        maknae_proto::write_frame(&mut client, maknae_proto::FrameClass::LaunchInput, &cbor)
+            .await
+            .unwrap();
+        (client, serving)
+    }
+
+    /// An agent's launch citing `task`, started, its front end still reading.
+    async fn launched(w: &World, task: TaskId) -> Live {
+        let records = Records::new(0);
+        let (mut client, serving) = sent(w, task, &records).await;
+        let answer = answer(&mut client).await;
+        let invocation = match &answer.result {
+            RespResult::Ok(Payload::RunStarted { invocation, .. }) => *invocation,
+            other => panic!("not started: {other:?} {:?}", tool_records(&records)),
+        };
+        (client, serving, invocation)
+    }
+
+    /// An agent's launch citing `task`, started; then its kernel gone with it still running.
+    async fn orphaned(w: &World, runner: &Runner, task: TaskId) -> maknae_proto::InvocationId {
+        let (client, serving, invocation) = launched(w, task).await;
+        serving.abort();
+        let _ = serving.await;
+        drop(client);
+        runner
+            .until(|s| s.ups.contains(&Up::Closed(invocation)))
+            .await;
+        invocation
+    }
+
+    /// The forms an identity could take on the wire: its hex either case, its bytes, and
+    /// their standard and URL-safe base64.
+    fn encodings(hex: &str) -> Vec<Vec<u8>> {
+        let raw: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let base64 = |alphabet: &[u8]| -> Vec<u8> {
+            raw.chunks(3)
+                .flat_map(|c| {
+                    let n =
+                        c.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - c.len()));
+                    (0..=c.len()).map(move |i| alphabet[(n >> (18 - 6 * i) & 63) as usize])
+                })
+                .collect()
+        };
+        let std = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let url = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        vec![
+            hex.as_bytes().to_vec(),
+            hex.to_ascii_uppercase().into_bytes(),
+            base64(std),
+            base64(url),
+            raw,
+        ]
+    }
+
+    #[test]
+    fn the_identity_forms_are_its_hex_bytes_and_base64() {
+        let forms = encodings("4d616e");
+        assert_eq!(
+            forms,
+            [
+                b"4d616e".to_vec(),
+                b"4D616E".to_vec(),
+                b"TWFu".to_vec(),
+                b"TWFu".to_vec(),
+                b"Man".to_vec()
+            ]
+        );
+        assert_eq!(encodings("ffff")[2], b"//8");
+        assert_eq!(encodings("ffff")[3], b"__8");
+    }
+
+    fn held_script() -> (tokio::sync::watch::Sender<bool>, Script) {
+        let (release, held) = tokio::sync::watch::channel(false);
+        let script = Script {
+            release: Some(held),
+            output: vec![RunOutput::Chunk {
+                stream: OutputStream::Stdout,
+                bytes: maknae_proto::Bytes::new(Zeroizing::new(b"sentinel-874-out".to_vec())),
+            }],
+            exit: WireExit::Code(0),
+            ..Script::default()
+        };
+        (release, script)
+    }
+
+    #[tokio::test]
+    async fn a_task_stop_stops_a_reattached_launch() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-reattach-stop");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let reattached = answer(&mut client).await;
+        assert_eq!(
+            started(&reattached),
+            invocation,
+            "{:?}",
+            tool_records(&records)
+        );
+        let stopped = w
+            .raw_alone(Verb::TaskStop { task: r(&id) }, &Records::new(0))
+            .await;
+        assert!(!stopped.is_empty());
+        runner
+            .until(|s| s.ups.contains(&Up::Stop(invocation)))
+            .await;
+        let mut output = Vec::new();
+        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
+            let end = matches!(frame, RunOutput::End { .. });
+            output.push(frame);
+            if end {
+                break;
+            }
+        }
+        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
+        assert_eq!(exit, Some(RunDown::Exit(WireExit::Stopped)));
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agents_reattach_that_cites_no_working_task_never_reaches_the_runner() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-reattach-untasked");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb.clone(), None, &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        let recs = tool_records(&records);
+        assert_eq!(
+            (recs.len(), recs[0].outcome.reason.as_str()),
+            (1, "tool: the agent's request cites no task"),
+            "{recs:?}"
+        );
+        serving.await.unwrap();
+
+        w.raw_alone(Verb::TaskStop { task: r(&id) }, &Records::new(0))
+            .await;
+        let records = Records::new(0);
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        serving.await.unwrap();
+        assert!(runner.seen(|s| s.reattaches.is_empty()));
+        release.send_replace(true);
+    }
+
+    async fn refused_reattach(
+        w: &World,
+        invocation: maknae_proto::InvocationId,
+        task: TaskId,
+    ) -> Vec<maknae_audit_append::AuditRecord> {
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(task), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        tool_records(&records)
+    }
+
+    #[tokio::test]
+    async fn an_agents_reattach_citing_another_working_task_is_refused() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-reattach-task");
+        rootful(&mut w, &ca, &runner);
+        let mine = w.mine("hobi");
+        assert_eq!(w.claimed("hobi").await, mine);
+        let _shared = STORE.read().await;
+        let (mut client, serving, invocation) = launched(&w, mine).await;
+        let theirs = w.anothers("hobi");
+        w.working(&theirs);
+        let not_its_task = "tool.invoke: reattach: the cited task is not the launch's task";
+
+        let recs = refused_reattach(&w, invocation, theirs).await;
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].outcome.reason, not_its_task);
+        assert!(
+            runner.seen(|s| s.reattaches.is_empty()),
+            "the ledger refuses before the runner is asked"
+        );
+
+        w.agents.launches = Arc::default();
+        let recs = refused_reattach(&w, invocation, theirs).await;
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].outcome.reason, not_its_task);
+        assert_eq!(
+            runner.seen(|s| s.reattaches.len()),
+            1,
+            "a restarted kernel asks"
+        );
+
+        w.raw_alone(Verb::TaskStop { task: r(&mine) }, &Records::new(0))
+            .await;
+        runner
+            .until(|s| s.ups.contains(&Up::Stop(invocation)))
+            .await;
+        let mut output = Vec::new();
+        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
+            let end = matches!(frame, RunOutput::End { .. });
+            output.push(frame);
+            if end {
+                break;
+            }
+        }
+        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
+        assert_eq!(
+            exit,
+            Some(RunDown::Exit(WireExit::Stopped)),
+            "the output went to the launch's own front end, which its task's stop ended"
+        );
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        release.send_replace(true);
+    }
+
+    type Asked = Arc<std::sync::Mutex<Vec<(maknae_config::AgentId, u32)>>>;
+
+    /// A rootless kernel whose agents' helpers all answer on `runner`'s sockets.
+    fn rootless(w: &mut World, ca: &maknae_vault::test_pki::TestCa, runner: &Runner) -> Asked {
+        rootful(w, ca, runner);
+        let asked: Asked = Arc::default();
+        let (seen, dial) = (Arc::clone(&asked), runner.dial());
+        w.agents.launching.agents = None;
+        w.agents.launching.helpers =
+            Some(Arc::new(move |agent: &maknae_config::AgentId, uid: u32| {
+                seen.lock().unwrap().push((agent.clone(), uid));
+                Some(Arc::new(maknae_kernel::launch_order::HelperTarget::new(
+                    agent.clone(),
+                    uid,
+                    Arc::clone(&dial),
+                ))
+                    as Arc<dyn maknae_kernel::launch_order::LaunchTarget>)
+            }));
+        let file = maknae_config::LaunchFile {
+            mode: maknae_config::RuntimeMode::Rootless,
+            ..maknae_config::LaunchFile::default()
+        };
+        *w.agents.pulls.launch.write().unwrap() = Arc::new(file);
+        asked
+    }
+
+    fn hobi() -> Vec<(maknae_config::AgentId, u32)> {
+        vec![(maknae_config::AgentId::parse("hobi").unwrap(), HOBI_UID)]
+    }
+
+    #[tokio::test]
+    async fn the_kernel_orders_a_rootless_agents_helper() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-helper-order");
+        let asked = rootless(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            hobi(),
+            "hobi's own helper, at its uid"
+        );
+        assert_eq!(runner.seen(|s| s.orders[0].invocation), invocation);
+
+        w.agents.launches = Arc::default();
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let reattached = answer(&mut client).await;
+        assert_eq!(
+            started(&reattached),
+            invocation,
+            "{:?}",
+            tool_records(&records)
+        );
+        assert_eq!(runner.seen(|s| s.reattaches.clone()), vec![invocation]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [hobi(), hobi()].concat(),
+            "a restarted kernel finds the helper from the mode and the caller's uid"
+        );
+        release.send_replace(true);
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(10), serving).await;
+    }
+
+    #[tokio::test]
+    async fn no_frame_to_agentd_carries_the_pull_identity() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-helper-pull");
+        rootless(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let (mut client, serving) = sent(&w, id, &Records::new(0)).await;
+        runner.until(|s| !s.orders.is_empty()).await;
+        let pull = runner
+            .seen(|s| s.orders[0].pull.clone())
+            .expect("the helper's order carries the pull identity");
+        release.send_replace(true);
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await;
+        let first = common::read_answer(&mut seen.as_slice(), 1 << 20)
+            .await
+            .unwrap();
+        let started = maknae_proto::decode_response(&first).unwrap();
+        assert!(
+            matches!(started.result, RespResult::Ok(Payload::RunStarted { .. })),
+            "{started:?}"
+        );
+        for form in encodings(pull.as_str()) {
+            assert!(
+                !seen.windows(form.len()).any(|w| w == form.as_slice()),
+                "{form:?} reached the front end"
+            );
+        }
+        assert!(runner.seen(|s| !s.credentials.iter().any(|c| c.carries_identity())));
+        let _ = tokio::time::timeout(Duration::from_secs(10), serving).await;
+    }
 }

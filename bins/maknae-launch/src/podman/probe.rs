@@ -158,6 +158,7 @@ async fn probe_with(
         euid: maknae_io::effective_uid(),
         cgroup_v2: info.cgroup_v2,
         subordinate_ids: info.subordinate_ids,
+        confinement: info.confinement,
         cosign,
         registry_drop_in: registry_drop_in(drop_ins),
     })
@@ -223,6 +224,7 @@ mod tests {
                 euid: maknae_io::effective_uid(),
                 cgroup_v2: true,
                 subordinate_ids: true,
+                confinement: Default::default(),
                 cosign: CosignFound::Version((3, 1, 6)),
                 registry_drop_in: None,
             }

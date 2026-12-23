@@ -1,5 +1,5 @@
 #![cfg(test)]
-use crate::admit::{Bounds, Gates, Identity};
+use crate::admit::{Gates, Identity};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_launch_gate::suite::{self, Rig};
 use maknae_proto::{WireAttr, WireObligation};
@@ -71,7 +71,6 @@ pub(crate) struct Runner {
     pub(crate) kernel: PlaneIdentity,
     pub(crate) root: tempfile::TempDir,
     pub(crate) gates: Gates,
-    pub(crate) bounds: Bounds,
 }
 
 pub(crate) fn runner() -> Runner {
@@ -94,7 +93,6 @@ pub(crate) fn runner() -> Runner {
         kernel,
         root,
         gates,
-        bounds: Bounds::default(),
     }
 }
 

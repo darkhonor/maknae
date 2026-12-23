@@ -1,10 +1,11 @@
 [Unit]
 Description=Maknae rootful tool runner for agents
-Requires=maknae-tool-run-agent.socket
-After=maknae-tool-run-agent.socket
+Requires=maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket
+After=maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket
 
 [Service]
 Type=notify
+Sockets=maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket
 ExecStart=/usr/libexec/maknae/maknae-tool-run --audience agents
 StateDirectory=maknae-tool-run/agents
 StateDirectoryMode=0711
@@ -19,6 +20,9 @@ MemorySwapMax=0
 ProtectSystem=full
 PrivateTmp=yes
 NoNewPrivileges=yes
+SELinuxContext=system_u:system_r:maknae_tool_run_agents_t:s0
 LimitCORE=0
 Restart=always
-TimeoutStopSec=30
+TimeoutStopSec=75
+LoadCredential=maknae-tool-run-agents-approle-id:/etc/maknae/private/maknae-tool-run-agents-approle-id
+LoadCredentialEncrypted=maknae-tool-run-agents-secret-id:/etc/maknae/private/maknae-tool-run-agents-secret-id.cred

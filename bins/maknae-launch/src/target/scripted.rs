@@ -36,12 +36,12 @@ pub(super) fn refusal(code: LaunchRefusalCode) -> TargetError {
         LaunchRefusalCode::Confine => TargetError::Confine {
             reason: ReportText::default(),
         },
+        LaunchRefusalCode::Unhardened => TargetError::Refused(code),
         LaunchRefusalCode::BadSignature
         | LaunchRefusalCode::Replayed
         | LaunchRefusalCode::Expired
         | LaunchRefusalCode::Issued
         | LaunchRefusalCode::Seen
-        | LaunchRefusalCode::Stops
         | LaunchRefusalCode::Frame
         | LaunchRefusalCode::Credentials
         | LaunchRefusalCode::NotMine

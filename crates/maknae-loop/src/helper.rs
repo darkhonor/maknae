@@ -9,7 +9,7 @@ use maknae_proto::launch_wire::{
     LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE, OUTPUT_CHUNK_MAX,
     WORKSPACE_ATTACHED,
 };
-use maknae_proto::{Bytes, LaunchSeq, LauncherId, TaskId, WireObligation};
+use maknae_proto::{Bytes, LaunchSeq, LauncherId, WireObligation};
 use nix::errno::Errno;
 use nix::sys::socket::{recv, MsgFlags};
 use std::future::Future;
@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 pub const LAUNCH_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a launch's frames may take to write: the helper's own read window.
 pub const LAUNCH_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long `connect`, `stop_task` or `stop_all` waits for the helper's answer.
+/// How long `connect` or `stop_all` waits for the helper's answer.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
@@ -207,11 +207,6 @@ impl Launcher for HelperLauncher {
                 | Err(_) => Err(LaunchError::Lost),
             }
         }
-    }
-
-    async fn stop_task(&mut self, task: TaskId) {
-        let through = self.last_assigned();
-        self.stop(ControlUp::StopTask { task, through }).await;
     }
 
     async fn stop_all(&mut self) {
@@ -587,7 +582,6 @@ mod tests {
             launch(&mut l, unnamed).await.unwrap_err(),
             LaunchError::Refused
         );
-        l.stop_task(TaskId([9; 16])).await;
         l.stop_all().await;
         let id = l.id;
         f.seen(|s| {
@@ -600,15 +594,9 @@ mod tests {
             );
             assert_eq!(
                 s.ups,
-                [
-                    ControlUp::StopTask {
-                        task: TaskId([9; 16]),
-                        through: LaunchSeq(4)
-                    },
-                    ControlUp::StopAll {
-                        through: LaunchSeq(4)
-                    },
-                ]
+                [ControlUp::StopAll {
+                    through: LaunchSeq(4)
+                }]
             );
         });
         assert!(l.live());
@@ -645,7 +633,7 @@ mod tests {
     async fn a_stop_the_helper_does_not_confirm_closes_the_control_connection() {
         let f = fake(Some(ControlDown::Ready), Some(ControlDown::Refused), vec![]);
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
-        l.stop_task(TaskId([1; 16])).await;
+        l.stop_all().await;
         until("the control connection closes", || {
             f.seen(|s| s.controls_closed == 1)
         })
@@ -881,22 +869,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_stop_closes_the_control_connection() {
-        let f = fake(Some(ControlDown::Ready), Some(ControlDown::Refused), vec![]);
-        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
-        l.stop_task(maknae_proto::TaskId([1; 16])).await;
-        until("the control connection closes", || {
-            f.seen(|s| s.controls_closed == 1)
-        })
-        .await;
-        assert_eq!(
-            launch(&mut l, signed(1)).await.unwrap_err(),
-            LaunchError::Lost
-        );
-        f.seen(|s| assert!(s.opens.is_empty()));
-    }
-
-    #[tokio::test]
     async fn a_stop_met_with_silence_times_out_and_closes_the_control_connection() {
         let f = fake(Some(ControlDown::Ready), None, vec![]);
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
@@ -1024,7 +996,7 @@ mod tests {
         let f = fake(Some(ControlDown::Ready), Some(ControlDown::Done), vec![]);
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
         let at = std::time::Instant::now();
-        l.stop_task(TaskId([2; 16])).await;
+        l.stop_all().await;
         l.stop_all().await;
         assert!(at.elapsed() < CONTROL_TIMEOUT / 4, "{:?}", at.elapsed());
         assert!(!l.control_lost());

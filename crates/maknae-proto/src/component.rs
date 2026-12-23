@@ -6,10 +6,8 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const REPORT_TEXT_MAX: usize = 512;
 pub const COMPONENT_FRAME_MAX: usize = 1024;
-/// People's helpers and the root runner report here.
+/// A person's rootless helper reports here.
 pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
-/// Agents' helpers and the root runner report here.
-pub const COMPONENT_AGENT_SOCKET: &str = "/run/maknae-agent/component.sock";
 
 /// At most [`REPORT_TEXT_MAX`] bytes with no control character; it renders `{:?}`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]

@@ -1,17 +1,21 @@
-pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+use maknae_launch_gate::exit::End;
+
+pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), End> {
     match args.nth(1).as_deref() {
-        Some(crate::relay::SUBCOMMAND) => crate::relay::start(args, maknae_io::cgroup::join),
+        Some(crate::relay::SUBCOMMAND) => {
+            crate::relay::start(args, maknae_io::cgroup::join).map_err(End::Refused)
+        }
         _ => run(),
     }
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run() -> Result<(), End> {
     maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
     let dirs = crate::boot::parse_args(std::env::args().skip(1))?;
     start(dirs)
 }
 
-fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
+fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     use crate::boot::{self, GateInputs};
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
@@ -40,13 +44,15 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             return Err(format!(
                 "the account {} does not exist; every launch pulls through maknae-proxy",
                 maknae_io::MAKNAE_PROXY_ACCOUNT
-            ))
+            )
+            .into())
         }
         Err(e) => {
             return Err(format!(
                 "the account {} could not be looked up: {e}",
                 maknae_io::MAKNAE_PROXY_ACCOUNT
-            ))
+            )
+            .into())
         }
     };
     let account = maknae_io::host_account(uid)
@@ -69,23 +75,25 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
     let label = boot::container_label(selinux, Path::new(OWN_CONTEXT), is_agent)?;
     let swaps = maknae_io::active_swaps().map_err(|e| e.to_string())?;
-    let booted = boot::boot(
+    let gate_inputs = GateInputs {
+        trust,
+        trust_domain: inputs.trust_domain.clone(),
+        uid,
+        is_agent,
+        agents,
+        clock: boot::system_clock(),
+    };
+    let (gated, listener) = boot::boot_as(
         &dirs.runtime,
         &dirs.socket,
         &dirs.state,
         &site,
         &swaps,
         tmpfs,
-        GateInputs {
-            trust,
-            trust_domain: inputs.trust_domain,
-            uid,
-            is_agent,
-            agents,
-            clock: boot::system_clock(),
-        },
+        gate_inputs,
     )
     .map_err(|e| e.to_string())?;
+    let (gate, warnings) = (gated.gate, gated.warnings);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -95,7 +103,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             eprintln!("maknae-launch: warning: {warning}");
         }
     };
-    warn(&booted.warnings);
+    warn(&warnings);
     let own = Arc::new(
         maknae_io::cgroup::Cgroupfs::own().map_err(|e| boot::BootError::Cgroup(e).to_string())?,
     );
@@ -112,56 +120,70 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         pause: &CATATONIT.map(PathBuf::from),
         euid: uid,
         user_namespaces: Path::new(USER_NAMESPACES),
-        runner_socket: boot::runner_socket(is_agent),
     };
     warn(
         &runtime
             .block_on(boot::prepare(&site, &dirs.runtime, &runtime_dir, host))
             .map_err(|e| e.to_string())?,
     );
-    let target = crate::podman::target::for_mode(
-        site.mode,
-        || Podman {
-            exec: Arc::new(HostExec),
-            proc: Arc::new(HostProc),
-            cgroup: own,
-            layout: RootlessLayout {
-                places,
-                baseline: Baseline::for_helper(uid, account.primary_gid, label),
-            },
-            runtime: site.runtime.clone(),
-            site: Site::file(site_file, existed),
-            cosign: Default::default(),
-            drop_ins: REGISTRY_DROP_INS.into(),
-            root_owner: 0,
-            keys_from: SITE_KEYS_FROM.into(),
-            proxy_uid,
-            listener_owner: maknae_io::tcp_owner::listener_owner_uid,
-            say: |line| eprintln!("{line}"),
-            confine: CONFINE_BINARY.into(),
-            landlock_abi: maknae_io::landlock_abi,
-            #[cfg(feature = "test-support")]
-            switches: Default::default(),
+    let target: Arc<dyn crate::target::Target> = Arc::new(Podman {
+        exec: Arc::new(HostExec),
+        proc: Arc::new(HostProc),
+        cgroup: own,
+        layout: RootlessLayout {
+            places,
+            baseline: Baseline::for_helper(uid, account.primary_gid, label),
         },
-        || {
-            crate::forward::Forwarding::to_runner(boot::runner_socket(is_agent).into(), |line| {
-                eprintln!("{line}")
-            })
-        },
-    );
+        runtime: site.runtime.clone(),
+        site: Site::file(site_file, existed),
+        cosign: Default::default(),
+        drop_ins: REGISTRY_DROP_INS.into(),
+        root_owner: 0,
+        keys_from: SITE_KEYS_FROM.into(),
+        proxy_uid,
+        listener_owner: maknae_io::tcp_owner::listener_owner_uid,
+        say: |line| eprintln!("{line}"),
+        confine: CONFINE_BINARY.into(),
+        landlock_abi: maknae_io::landlock_abi,
+        #[cfg(feature = "test-support")]
+        switches: Default::default(),
+    });
+    let Some(listener) = listener else {
+        use crate::ordered::{self, HelperOrders, Member, OnTarget};
+        let client = inputs
+            .agent
+            .as_ref()
+            .ok_or("an agent's helper read no client file")?;
+        let login = maknae_vault::AgentLogin::from_client(&inputs.ca_dir, client)?;
+        let say: maknae_launch_gate::ordered::Say =
+            Arc::new(|line: &str| eprintln!("maknae-launch: {line}"));
+        let held = ordered::held_store(&state_dir, &dirs.state, &say)?;
+        let orders = HelperOrders {
+            uid,
+            gate: Arc::clone(&gate),
+            launch: Arc::new(OnTarget(target)),
+        };
+        let member = Member {
+            orders: Arc::new(orders),
+            held,
+            say,
+            ca_dir: &inputs.ca_dir,
+            trust_domain: &login.trust_domain,
+            tick: Arc::new(move || gate.tick()),
+        };
+        return ordered::serve_from_systemd(&runtime, member, || {
+            maknae_vault::PlaneClient::for_helper(&login).map_err(|e| e.to_string())
+        });
+    };
     let idle = dirs.idle;
     let served = runtime.block_on(async move {
         use crate::serve;
 
-        booted
-            .listener
-            .set_nonblocking(true)
-            .map_err(|e| e.to_string())?;
-        let listener =
-            tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
         let locks = Arc::new(maknae_io::RamLocks::process().clone());
         let reporter = Arc::new(maknae_launch_gate::report::Reporter::connect(
-            boot::component_socket(is_agent).into(),
+            maknae_proto::component::COMPONENT_SOCKET.into(),
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
         ));
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
@@ -169,7 +191,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         Ok::<_, String>(
             serve::serve(
                 listener,
-                booted.gate,
+                gate,
                 target,
                 locks,
                 serve::peer_uid(),
@@ -179,7 +201,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             .await,
         )
     })?;
-    served.map_err(|e| e.to_string())
+    served.map_err(|e| End::Ended(e.to_string()))
 }
 
 const OWN_CONTEXT: &str = "/proc/self/attr/current";

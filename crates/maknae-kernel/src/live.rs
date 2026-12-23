@@ -130,6 +130,7 @@ pub fn config_view_of(v: &Validated) -> ConfigView {
             audit: &v.audit,
             vault_approle_mount: vc.as_ref().map(|c| c.approle_mount.clone()),
             vault_pki_int_mount: vc.as_ref().map(|c| c.pki_int_mount.clone()),
+            vault_runner_approle_path: vc.as_ref().map(|c| c.runner_approle_path.clone()),
             vault_user_auth_type: vc.as_ref().map(|c| c.user_auth.r#type.clone()),
             vault_user_auth_mount: vc.as_ref().map(|c| c.user_auth.mount.clone()),
             vault_plane_key: vc.as_ref().map(|c| c.plane_key.as_str().to_string()),

@@ -91,6 +91,8 @@ fn sealed(
         call,
         workspace_root: WS,
         subject_uid: 2001,
+        context: matches!(work, WorkForTest::Operator { .. })
+            .then_some("system_u:system_r:sentinel_874_t:s0"),
         work,
         mask,
     })

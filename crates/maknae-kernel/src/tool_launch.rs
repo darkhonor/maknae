@@ -705,6 +705,7 @@ mod tests {
         let sealed = crate::tool_invoke::seal(
             vec![ob],
             None,
+            None,
             Some(identity),
             1_000,
             None,
@@ -735,6 +736,7 @@ mod tests {
         timed.params.insert(key::TIMEOUT, str_("5m"));
         let sealed = crate::tool_invoke::seal(
             vec![timed],
+            None,
             None,
             None,
             0,

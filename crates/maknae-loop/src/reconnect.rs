@@ -5,7 +5,7 @@ use crate::launch::{LaunchError, LaunchInputs, Launched, Launcher};
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::program::Program;
 use maknae_io::{IoError, IoKind};
-use maknae_proto::{TaskId, WireObligation};
+use maknae_proto::WireObligation;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-pub use maknae_launch_gate::{agent_helper_socket, person_helper_socket};
+pub use maknae_launch_gate::person_helper_socket;
 
 /// How long a reconnect waits for a helper it has just started to listen.
 pub const HELPER_START_WAIT: Duration = Duration::from_secs(10);
@@ -35,16 +35,6 @@ pub trait StartHelper: Send + Sync + 'static {
 
     /// A start was queued and no helper answered within [`HELPER_START_WAIT`].
     fn unanswered(&self) {}
-}
-
-/// A front end that never starts its helper.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoStart;
-
-impl StartHelper for NoStart {
-    fn start(&self) -> bool {
-        false
-    }
 }
 
 impl<S: StartHelper> StartHelper for Option<S> {
@@ -110,8 +100,12 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
 
     /// A socket that is gone is no helper; one in a directory another uid may write is refused.
     async fn connect(&self) -> Result<HelperLauncher, LaunchError> {
-        match maknae_io::owned_socket_from(&self.from, &self.socket, maknae_io::effective_uid()) {
-            Ok(()) => HelperLauncher::connect(&self.socket).await,
+        match maknae_io::owned_socket_target_from(
+            &self.from,
+            &self.socket,
+            maknae_io::effective_uid(),
+        ) {
+            Ok(judged) => HelperLauncher::connect(&judged).await,
             Err(IoError::Io {
                 kind: IoKind::NotFound,
                 ..
@@ -120,9 +114,9 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
         }
     }
 
-    /// A helper that does not listen is started at most once per [`START_BACKOFF`], and only
-    /// when `may_start`; one that answers, even with a refusal, is running.
-    async fn reconnect(&mut self, may_start: bool) -> Result<(), LaunchError> {
+    /// A helper that does not listen is started at most once per [`START_BACKOFF`]; one that
+    /// answers, even with a refusal, is running.
+    async fn reconnect(&mut self) -> Result<(), LaunchError> {
         self.held = None;
         let first = match self.connect().await {
             Ok(held) => {
@@ -134,7 +128,7 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
         let backing_off = self
             .backoff_from
             .is_some_and(|at| at.elapsed() < START_BACKOFF);
-        if !may_start || first != LaunchError::NoHelper || backing_off {
+        if first != LaunchError::NoHelper || backing_off {
             return Err(first);
         }
         let start = Arc::clone(&self.start);
@@ -195,21 +189,12 @@ impl<S: StartHelper> Launcher for ReconnectingLauncher<S> {
         workspace: Option<OwnedFd>,
     ) -> Result<Launched, LaunchError> {
         if self.lost() {
-            self.reconnect(true).await?;
+            self.reconnect().await?;
         }
         let Some(held) = self.held.as_mut() else {
             return Err(LaunchError::NoHelper);
         };
         held.launch(signed, credentials, inputs, workspace).await
-    }
-
-    async fn stop_task(&mut self, task: TaskId) {
-        if self.lost() {
-            let _ = self.reconnect(false).await;
-        }
-        if let Some(held) = self.held.as_mut() {
-            held.stop_task(task).await;
-        }
     }
 
     async fn stop_all(&mut self) {
@@ -227,7 +212,7 @@ mod tests {
     use maknae_proto::launch_wire::{
         decode_frame, frame_len, ControlDown, ControlUp, LaunchDown, LaunchOpen,
     };
-    use maknae_proto::{InvocationId, LauncherId, TaskId, WireAttr, WireObligation};
+    use maknae_proto::{InvocationId, LauncherId, WireAttr, WireObligation};
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -334,7 +319,7 @@ mod tests {
 
     async fn open<S: StartHelper>(socket: PathBuf, start: S) -> ReconnectingLauncher<S> {
         let mut l = unconnected(socket, start);
-        let _ = tokio::time::timeout(HELPER_START_WAIT * 4, l.reconnect(true))
+        let _ = tokio::time::timeout(HELPER_START_WAIT * 4, l.reconnect())
             .await
             .expect("the wait ends");
         l
@@ -499,7 +484,7 @@ mod tests {
         let (_dir, socket) = place();
         let starts = Starts::binding_as(&socket, Duration::ZERO, Mode::Refuse);
         let mut l = unconnected(socket, starts.clone());
-        let got = tokio::time::timeout(HELPER_START_WAIT * 2, l.reconnect(true))
+        let got = tokio::time::timeout(HELPER_START_WAIT * 2, l.reconnect())
             .await
             .expect("the wait ends");
         assert_eq!(got.unwrap_err(), LaunchError::Refused);
@@ -522,7 +507,7 @@ mod tests {
     async fn a_restarted_helper_is_reconnected_before_the_next_launch() {
         let (_dir, socket) = place();
         let a = scripted(&socket, Mode::Close);
-        let mut l = open(socket.clone(), NoStart).await;
+        let mut l = open(socket.clone(), None::<CommandStart>).await;
         until("helper A's control stream reads as lost", || {
             l.held.as_ref().is_some_and(HelperLauncher::control_lost)
         })
@@ -564,7 +549,10 @@ mod tests {
 
     #[test]
     fn a_front_end_trusts_its_helper_socket_from_the_root_down() {
-        let l = ReconnectingLauncher::unconnected(PathBuf::from("/run/x/launch.sock"), NoStart);
+        let l = ReconnectingLauncher::unconnected(
+            PathBuf::from("/run/x/launch.sock"),
+            None::<CommandStart>,
+        );
         assert_eq!(l.from, Path::new("/"));
         assert_eq!(l.socket(), Path::new("/run/x/launch.sock"));
     }
@@ -573,7 +561,7 @@ mod tests {
     async fn a_live_helper_is_not_reconnected() {
         let (_dir, socket) = place();
         let h = scripted(&socket, Mode::Serve);
-        let mut l = open(socket, NoStart).await;
+        let mut l = open(socket, None::<CommandStart>).await;
         assert!(launch(&mut l, 1).await.is_ok());
         assert!(launch(&mut l, 2).await.is_ok());
         h.seen(|s| {
@@ -583,16 +571,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_reach_the_held_launcher() {
+    async fn a_stop_reaches_the_held_launcher() {
         let (_dir, socket) = place();
         let h = scripted(&socket, Mode::Serve);
-        let mut l = open(socket, NoStart).await;
-        l.stop_task(TaskId([1; 16])).await;
+        let mut l = open(socket, None::<CommandStart>).await;
         l.stop_all().await;
-        h.seen(|s| assert_eq!(s.ups, 2));
+        h.seen(|s| assert_eq!(s.ups, 1));
         let (_dir, nowhere) = place();
-        let mut unconnected = bounded(open(nowhere, NoStart)).await;
-        unconnected.stop_task(TaskId([1; 16])).await;
+        let mut unconnected = bounded(open(nowhere, None::<CommandStart>)).await;
         unconnected.stop_all().await;
     }
 
@@ -697,33 +683,6 @@ mod tests {
         h.seen(|s| assert_eq!(s.hellos.len(), 2));
     }
 
-    #[tokio::test]
-    async fn a_stop_for_a_task_reaches_a_restarted_helper_without_starting_one() {
-        let (_dir, socket) = place();
-        let a = scripted(&socket, Mode::Close);
-        let starts = Starts::answering(true);
-        let mut l = open(socket.clone(), starts.clone()).await;
-        until("helper A's control stream reads as lost", || {
-            l.held.as_ref().is_some_and(HelperLauncher::control_lost)
-        })
-        .await;
-        drop(a);
-        std::fs::remove_file(&socket).unwrap();
-        let b = scripted(&socket, Mode::Serve);
-        bounded(l.stop_task(TaskId([4; 16]))).await;
-        b.seen(|s| {
-            assert_eq!(s.hellos.len(), 1);
-            assert_eq!(s.ups, 1);
-        });
-        drop(b);
-        std::fs::remove_file(&socket).unwrap();
-        let (_dir, nowhere) = place();
-        let mut unconnected = unconnected(nowhere, starts.clone());
-        bounded(unconnected.stop_task(TaskId([4; 16]))).await;
-        bounded(unconnected.stop_all()).await;
-        assert_eq!(starts.calls(), 0);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_refused_start_is_not_tried_again_inside_start_backoff() {
         let (_dir, socket) = place();
@@ -742,7 +701,7 @@ mod tests {
     async fn an_unconnected_launcher_connects_at_its_first_launch() {
         let (_dir, socket) = place();
         let h = scripted(&socket, Mode::Serve);
-        let mut l = unconnected(socket, NoStart);
+        let mut l = unconnected(socket, None::<CommandStart>);
         assert!(l.held.is_none());
         h.seen(|s| assert!(s.hellos.is_empty()));
         assert!(launch(&mut l, 1).await.is_ok());
@@ -750,14 +709,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agent_never_starts_its_helper() {
+    async fn a_launcher_with_no_start_never_starts_its_helper() {
         let (_dir, socket) = place();
-        let mut l = bounded(open(socket, NoStart)).await;
+        let mut l = bounded(open(socket, None::<CommandStart>)).await;
         assert_eq!(
             bounded(launch(&mut l, 1)).await.unwrap_err(),
             LaunchError::NoHelper
         );
-        assert!(!NoStart.start());
+        assert!(!None::<Starts>.start());
     }
 
     #[test]
@@ -783,7 +742,7 @@ mod tests {
         Some(present.clone()).unanswered();
         assert_eq!(present.unanswered(), 1);
         assert!(!Some(Starts::answering(false)).start());
-        assert!(!NoStart.failed());
-        NoStart.unanswered();
+        assert!(!None::<Starts>.failed());
+        None::<Starts>.unanswered();
     }
 }

@@ -70,6 +70,7 @@ pub(crate) enum ToolCallDecision {
 }
 
 pub(crate) const UNEVALUATED: &str = "tool: the decision could not be evaluated";
+const UNSTAMPED: &str = "tool: the call's bindings could not be stamped";
 
 fn malformed(why: &str) -> ToolCallDecision {
     denied(
@@ -284,15 +285,48 @@ fn stamp_shape(resource: &mut Attributes, name: &str, shape: &Shape, rendered: &
     resource.insert(RESOURCE_TOOL_FORGE_HEAD, ops(shape.forge.head));
 }
 
-/// Open and positional calls carry every binding, and reach only when a task has exactly one.
 fn stamp_argv(resource: &mut Attributes, mode: &str, argv: &[String], bound: &WorkBound<'_>) {
     resource.insert(RESOURCE_TOOL_MODE, AttrValue::Str(mode.into()));
     resource.insert(RESOURCE_TOOL_ARGV, AttrValue::List(argv.to_vec()));
-    resource.insert(RESOURCE_BINDING_KINDS, AttrValue::Set(BTreeSet::new()));
+    stamp_every_binding(resource, bound);
+}
+
+/// Open and positional calls carry every binding, and reach only when a task has exactly one.
+fn stamp_every_binding(resource: &mut Attributes, bound: &WorkBound<'_>) {
     stamp_work_bindings(resource, bound);
     if let ([_], Some(reach)) = (bound.bindings.as_slice(), &bound.reach) {
         stamp_reach(resource, reach.first().copied());
     }
+}
+
+/// The binding facts a call of `mode` on `work` is decided on, stamped as a fresh call stamps
+/// them, a shape call's from the binding it selected; the audit reason when they cannot be.
+pub(crate) fn stamp_bindings(
+    resource: &mut Attributes,
+    stamp: &Stamp<'_>,
+    work: Work<'_>,
+    mode: &str,
+    binding: Option<usize>,
+) -> Result<(), String> {
+    let refused = |decision: ToolCallDecision| match decision {
+        ToolCallDecision::Refused { audit, .. } => audit,
+        ToolCallDecision::Permitted { .. } => UNSTAMPED.to_owned(),
+    };
+    if !task_agrees(stamp, work) {
+        return Err(refused(malformed(
+            "the cited task is not the subject's task",
+        )));
+    }
+    let bound = work.bound();
+    match mode {
+        TOOL_MODE_SHAPE => {
+            let selected = select(&bound, binding).map_err(refused)?;
+            stamp_selected(resource, &bound, selected.as_ref()).map_err(refused)?;
+        }
+        TOOL_MODE_OPEN | TOOL_MODE_POSITIONAL => stamp_every_binding(resource, &bound),
+        _ => return Err(refused(malformed("tool mode"))),
+    }
+    Ok(())
 }
 
 fn only_server<'a>(bound: &WorkBound<'a>) -> Option<&'a str> {
@@ -930,6 +964,69 @@ mod tests {
             l.get("subject.uid"),
             Some(&AttrValue::Int(i64::from(AGENT_UID)))
         );
+    }
+
+    #[test]
+    fn a_reattach_is_decided_on_the_binding_its_shape_call_selected() {
+        use maknae_security::Authorizer;
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let task = cited_task(vec![
+            git("o/sentinel-874-first", None),
+            git("o/sentinel-874-second", None),
+        ]);
+        let obs = obligations(decide(
+            &c,
+            Some(&task),
+            shape("issue.list", &[("state", "open")], Some(1)),
+            AGENT_ROOT,
+        ));
+        let signed = obs.iter().find(|o| o.id == "tool.launch").unwrap();
+        let ob = crate::tool_launch::wire_obligation(signed);
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let stamped = TaskStamp::of(&task);
+        let stamp = Stamp::Agent {
+            agent: &hobi,
+            task: Some(&stamped),
+        };
+        let reattach = |work, binding| {
+            crate::launch_order::reattach_request(
+                &ob,
+                AGENT_UID,
+                Some(Path::new(AGENT_HOME)),
+                &stamp,
+                Lane::Local,
+                None,
+                (work, binding),
+            )
+        };
+        let decided = |binding| {
+            let request = reattach(Work::Task(&task), binding).unwrap();
+            finalize(combine(vec![c.decide_cited(&request).verdict]))
+        };
+        assert!(matches!(decided(Some(1)), Decision::Permit { .. }));
+        assert!(
+            matches!(&decided(Some(0)), Decision::Deny { reason } if reason.contains("template")),
+            "{:?}",
+            decided(Some(0))
+        );
+        let unselected = reattach(Work::Task(&task), None).unwrap_err();
+        assert!(unselected.contains("must select one"), "{unselected}");
+        let other = cited_task(vec![git("o/sentinel-874-first", None)]);
+        let foreign = reattach(Work::Task(&other), Some(0)).unwrap_err();
+        assert!(foreign.contains("not the subject's task"), "{foreign}");
+        let mut modeless = ob.clone();
+        modeless.params.remove("mode");
+        let refused = crate::launch_order::reattach_request(
+            &modeless,
+            AGENT_UID,
+            None,
+            &stamp,
+            Lane::Local,
+            None,
+            (Work::Task(&task), Some(1)),
+        )
+        .unwrap_err();
+        assert!(refused.contains("tool mode"), "{refused}");
     }
 
     #[test]

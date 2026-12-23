@@ -1,33 +1,53 @@
-//! The launch helper's gate (#806): the checks a kernel-signed `tool.launch` passes before it
-//! runs, the seen ids and stop records that persist across restarts, and every way a launch is
-//! cut. The front end's side of the launch interface lives here too, so the helper and the front
+//! The launch gate (#806): the checks a kernel-signed `tool.launch` passes before it runs, the
+//! seen ids that persist across restarts, the bound on launches running at once, and every way a
+//! launch is cut. The front end's side of the launch interface lives here too, so the helper and the front
 //! end share one definition of it.
+pub mod accept;
+pub mod credential_frame;
+pub mod exit;
 mod gate;
+pub mod held;
+pub mod ordered;
 mod records;
 pub mod report;
 pub mod shape;
 #[cfg(any(test, feature = "test-support"))]
 pub mod suite;
+pub mod throttle;
 
 pub use gate::{
-    invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, NotDurable, Refusal,
-    Registration, StopRequest, MAX_TASK_CUTOFFS, MAX_TASK_STOPS_PER_LAUNCHER,
+    invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, Refusal, Registration,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gate::{Observations, Pause};
-pub use records::STOP_RECORDS_MAX;
 
-/// The launches a helper runs at once, and the connections a rootful runner serves for one uid.
+/// The launches one uid's gate runs at once, counted from admission until the launch ends.
 pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
 
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_proto::launch_wire::{LaunchRefusalCode, OutputStream};
-use maknae_proto::{InvocationId, TaskId, WireObligation};
+use maknae_proto::{InvocationId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
+
+/// A spawned task aborted when its guard drops, so a caller that is cancelled leaves nothing
+/// running.
+pub struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    pub fn spawn(task: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// The call's stdin and file slot contents, which the helper checks against the signed hashes.
 #[derive(Default)]
@@ -158,10 +178,8 @@ impl Launched {
 /// Dropping the launcher closes its connection, and the helper then stops everything it started.
 ///
 /// A launch is registered with the helper before its first await, so dropping its future at any
-/// await leaves a launch `stop_all` reaches. `stop_task(t)` is helper-wide:
-/// it stops `t`'s launches from every launcher, and refuses every obligation for `t` whose signed
-/// `issued` is at or before the stop, across a helper restart. `stop_all` stops what this
-/// launcher registered at or before it.
+/// await leaves a launch `stop_all` reaches. `stop_all` stops what this launcher registered at or
+/// before it.
 ///
 /// The helper checks `inputs` against the signed `stdin.sha256`, and each file against the
 /// `files.sha256` entry beside its own `files.path`, in any order.
@@ -175,18 +193,22 @@ pub trait Launcher: Send {
         inputs: LaunchInputs,
         workspace: Option<OwnedFd>,
     ) -> impl Future<Output = Result<Launched, LaunchError>> + Send;
-    fn stop_task(&mut self, task: TaskId) -> impl Future<Output = ()> + Send;
     fn stop_all(&mut self) -> impl Future<Output = ()> + Send;
-}
-
-/// The socket of an agent's helper, a system unit.
-pub fn agent_helper_socket(uid: u32) -> PathBuf {
-    PathBuf::from(format!("/run/maknae-launch/{uid}/launch.sock"))
 }
 
 /// The socket of a person's helper, a unit of their own user manager.
 pub fn person_helper_socket(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}/maknae-launch/launch.sock"))
+}
+
+/// The order socket systemd creates for a rootless agent's helper (#874).
+pub fn agent_order_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/maknae-launch-order/{uid}.sock"))
+}
+
+/// The relay socket beside [`agent_order_socket`].
+pub fn agent_relay_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/maknae-launch-order/{uid}-relay.sock"))
 }
 
 /// The slot a signed `credential.delivery` entry names: `env:<NAME>` or `git-credential-file`.
@@ -253,14 +275,22 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_helper_socket_is_under_run_and_a_persons_under_their_runtime_dir() {
-        assert_eq!(
-            agent_helper_socket(990),
-            std::path::Path::new("/run/maknae-launch/990/launch.sock")
-        );
+    fn a_persons_helper_socket_is_under_their_runtime_dir() {
         assert_eq!(
             person_helper_socket(1001),
             std::path::Path::new("/run/user/1001/maknae-launch/launch.sock")
+        );
+    }
+
+    #[test]
+    fn an_agents_order_and_relay_sockets_are_its_uids_in_the_order_directory() {
+        assert_eq!(
+            agent_order_socket(990),
+            std::path::Path::new("/run/maknae-launch-order/990.sock")
+        );
+        assert_eq!(
+            agent_relay_socket(990),
+            std::path::Path::new("/run/maknae-launch-order/990-relay.sock")
         );
     }
 

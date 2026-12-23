@@ -778,6 +778,8 @@ fn reject_reason_str(reason: &RejectReason) -> &'static str {
         RejectReason::Io => "socket accept io error",
         RejectReason::SenderMismatch => "sender-mismatch",
         RejectReason::PeerCertificate => "peer certificate outside the profile",
+        RejectReason::NotTheKernel => "not the kernel",
+        RejectReason::NotTheMember => "not the member",
     }
 }
 
@@ -902,6 +904,55 @@ where
         conversations,
         agents,
         crate::control::Lifeline::detached(),
+    ))
+}
+
+/// One connection as [`handle_with_attempt_caps`] serves it, under a kernel whose stop is `stop`.
+#[cfg(feature = "test-support")]
+#[allow(clippy::too_many_arguments)]
+pub fn handle_until_stopped<S, E, P>(
+    stream: S,
+    session: Arc<SessionRecord>,
+    gate: Arc<FactsGate>,
+    emit: Arc<E>,
+    cfg: TransportConfig,
+    authorizer: Arc<P>,
+    live: Arc<crate::live::LiveConfig>,
+    delegated: maknae_io::DelegatedFds,
+    ops: Arc<dyn AdminOps>,
+    conversations: Arc<dyn ConversationStore>,
+    agents: AgentAdmission,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> std::pin::Pin<Box<impl Future<Output = ()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync + 'static,
+    P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
+{
+    let backend_name = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
+    let detached = crate::control::Lifeline::detached();
+    Box::pin(serve_connection(
+        stream,
+        Some("spiffe://d/plane/cli".into()),
+        session,
+        gate,
+        emit,
+        cfg,
+        serde_json::json!({}),
+        authorizer,
+        live,
+        backend_name,
+        Arc::new("US".into()),
+        Arc::new("ml-dsa-87".into()),
+        Arc::new(None),
+        crate::egress::unavailable_egress(),
+        AUTHZ_DECIDE_TIMEOUT,
+        delegated,
+        ops,
+        crate::mutation::AttemptCaps::default(),
+        conversations,
+        agents,
+        crate::control::Lifeline { stop, ..detached },
     ))
 }
 
@@ -1481,6 +1532,88 @@ async fn serve_connection<S, E, P>(
         }
     }
 
+    if dispatch_verb(&request.verb) == Dispatch::ToolRunRequested {
+        let trail = Trail {
+            emit: &emit,
+            cfg: &cfg,
+            class,
+            host: &host,
+            socket: &socket,
+            uid: peer_uid,
+            peer_uri: peer_uri.as_deref(),
+            peer_user: peer_user.as_deref(),
+            session_id,
+            seq,
+            au3_1: &au3_1,
+            unseen: std::sync::Mutex::new(None),
+        };
+        let home = crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await;
+        let stamped = session.agent().map(|agent| (agent.clone(), task.clone()));
+        match crate::handler::ordered(request.verb) {
+            Some(crate::handler::Ordered::Run { call, conversation }) => {
+                let deciding = crate::tool_invoke::Deciding {
+                    authorizer: Arc::clone(&authorizer),
+                    conversations: Arc::clone(&conversations),
+                    signer: Arc::clone(&agents.signer),
+                    lane,
+                    home,
+                    cited,
+                    tasks: Arc::clone(&agents.tasks),
+                    stamped,
+                    timeout: authz_decide_timeout,
+                    forges: Arc::clone(live.forges()),
+                    proxies: Arc::clone(&agents.proxies),
+                    pulls: agents.pulls.clone(),
+                    launches: Arc::clone(&agents.launches),
+                };
+                let running = crate::launch_order::Running {
+                    launching: agents.launching.clone(),
+                    context: session.context.clone(),
+                    kernel: lifeline.stop.clone(),
+                    read_timeout: Duration::from_millis(cfg.read_timeout_ms),
+                };
+                crate::launch_order::serve_tool_run(
+                    &mut stream,
+                    &trail,
+                    call,
+                    conversation,
+                    delegated.take(),
+                    deciding,
+                    running,
+                )
+                .await;
+            }
+            Some(crate::handler::Ordered::Reattach { invocation }) => {
+                let reattaching = crate::launch_order::Reattaching {
+                    authorizer: Arc::clone(&authorizer),
+                    lane,
+                    home: home.ok(),
+                    stamped,
+                    view: Arc::clone(&agents.view),
+                    timeout: authz_decide_timeout,
+                    read_timeout: Duration::from_millis(cfg.read_timeout_ms),
+                    mode: agents.pulls.launch_file().mode,
+                    launching: agents.launching.clone(),
+                    kernel: lifeline.stop.clone(),
+                    conversations: Arc::clone(&conversations),
+                    launches: Arc::clone(&agents.launches),
+                    cited,
+                    tasks: Arc::clone(&agents.tasks),
+                };
+                crate::launch_order::serve_tool_reattach(
+                    &mut stream,
+                    &trail,
+                    invocation,
+                    reattaching,
+                )
+                .await;
+            }
+            None => {}
+        }
+        close_bounded(&mut stream).await;
+        return;
+    }
+
     if matches!(
         dispatch_verb(&request.verb),
         Dispatch::ConversationNewRequested
@@ -1968,7 +2101,8 @@ async fn serve_connection<S, E, P>(
         | Dispatch::TaskRequested
         | Dispatch::BoardRequested
         | Dispatch::WebRequested
-        | Dispatch::ToolInvokeRequested => {
+        | Dispatch::ToolInvokeRequested
+        | Dispatch::ToolRunRequested => {
             let appended = emit_request_outcome(
                 &emit,
                 &host,
@@ -2843,6 +2977,7 @@ async fn serve_connection<S, E, P>(
                 }
                 Dispatch::NoBehaviour
                 | Dispatch::ToolInvokeRequested
+                | Dispatch::ToolRunRequested
                 | Dispatch::ToolCatalogRequested
                 | Dispatch::ToolFormsRequested
                 | Dispatch::BoardRequested
@@ -3795,7 +3930,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         rec
     }
 
-    async fn record_bounded(&self, rec: &AuditRecord) -> bool {
+    pub(crate) async fn record_bounded(&self, rec: &AuditRecord) -> bool {
         emit_or_report(
             self.emit,
             rec,
@@ -3866,12 +4001,41 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
             .await
     }
 
-    /// [`Self::deliver`] carrying a permitted tool call's signed launch.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn deliver_launch<S>(
+    /// An interim reply within a request that is still being decided; its outcome is recorded
+    /// with the reply that ends the request.
+    pub(crate) async fn ask<S>(&self, stream: &mut S, payload: Payload, action: &str) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let response = Response::new(PROTOCOL_VERSION, RespResult::Ok(payload), None);
+        let Ok(bytes) = encode_reply(&response) else {
+            return false;
+        };
+        write_frame_bounded(
+            stream,
+            self.cfg,
+            self.class,
+            &bytes,
+            self.emit,
+            self.host,
+            self.socket,
+            self.uid,
+            self.peer_uri,
+            self.peer_user,
+            None,
+            None,
+            self.session_id,
+            self.seq,
+            action,
+            self.au3_1,
+        )
+        .await
+    }
+
+    /// [`Self::reply_recorded`] carrying a permitted tool call's signed launch.
+    pub(crate) async fn reply_launch<S>(
         &self,
         stream: &mut S,
-        outcome: &AuditRecord,
         payload: Payload,
         role: Option<&'static str>,
         rule: Option<&RuleCitation>,
@@ -3881,17 +4045,8 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.respond(
-            stream,
-            outcome,
-            payload,
-            role,
-            rule,
-            action,
-            None,
-            Some(obligations),
-        )
-        .await
+        self.reply(stream, payload, role, rule, action, None, Some(obligations))
+            .await
     }
 
     /// [`Self::deliver`] with the subject's catalog digest on the reply.
@@ -3941,6 +4096,48 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         if !may_respond(self.record_bounded(outcome).await) {
             return false;
         }
+        self.reply(
+            stream,
+            payload,
+            role,
+            rule,
+            action,
+            catalog_digest,
+            obligations,
+        )
+        .await
+    }
+
+    /// The reply to a request whose outcome record is already appended.
+    pub(crate) async fn reply_recorded<S>(
+        &self,
+        stream: &mut S,
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.reply(stream, payload, role, rule, action, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reply<S>(
+        &self,
+        stream: &mut S,
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+        catalog_digest: Option<CatalogDigest>,
+        obligations: Option<Vec<maknae_proto::WireObligation>>,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let mut response = Response::new(PROTOCOL_VERSION, RespResult::Ok(payload), catalog_digest);
         response.obligations = obligations;
         let pending = self.unseen.lock().ok().and_then(|mut p| p.take());
@@ -6525,6 +6722,7 @@ fn request_caps(cfg: &TransportConfig, attempt_caps: crate::mutation::AttemptCap
         control: CONTROL_REQUEST_MAX,
         attempt: attempt_caps.request,
         prompt: maknae_proto::task_request_cap(cfg.prompt_max_bytes),
+        launch_input: 0,
     }
 }
 
@@ -6872,6 +7070,7 @@ pub struct AgentAdmission {
     pub web: Option<Arc<maknae_config::WebConfig>>,
     pub pulls: Pulls,
     pub launches: Arc<crate::launch_ledger::LaunchLedger>,
+    pub launching: crate::launch_order::Launching,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6918,6 +7117,7 @@ impl AgentAdmission {
                 proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 3128))),
             },
             launches: Arc::default(),
+            launching: Default::default(),
         }
     }
 }
@@ -6965,6 +7165,8 @@ pub struct Conn<S> {
     /// above — and like them, established by the door rather than read off the wire.
     pub delegated: maknae_io::DelegatedFds,
     pub sender: maknae_vault::SenderVerdict,
+    /// The peer's SELinux context, read from its socket at accept.
+    pub context: Option<String>,
 }
 /// The accept surface the run-loop consumes, split into a prompt raw-accept and a bounded
 /// handshake so a stalled TLS handshake cannot serialize acceptance (anti-DoS, spec §6a).
@@ -7023,12 +7225,14 @@ impl PlaneAccept for PlaneListener {
         let peer_uid = stream.peer_creds().uid;
         let delegated = stream.delegated();
         let sender = stream.sender_verdict();
+        let context = stream.peer_context().map(str::to_owned);
         Ok(Conn {
             stream,
             peer,
             peer_uid,
             delegated,
             sender,
+            context,
         })
     }
 }
@@ -7270,6 +7474,14 @@ where
                         );
                         offload_refusal(&atcap_audit_tx, rec, &atcap_audit_dropped);
                     }
+                    Err(maknae_vault::RawAcceptError::PeerContext(detail)) => {
+                        let rec = make_record(
+                            "connection", &wctx.host, &wctx.socket, maknae_audit_append::NO_PEER_UID,
+                            None, None, None, session_ids.next_session(), 1, "connect", None, "deny",
+                            &format!("peer security context not captured: {detail}"), "unauthorized", &wctx.au3_1,
+                        );
+                        offload_refusal(&atcap_audit_tx, rec, &atcap_audit_dropped);
+                    }
                     Err(maknae_vault::RawAcceptError::Accept(e)) => {
                         eprintln!("maknaed: raw accept failed (continuing): {e}");
                     }
@@ -7345,6 +7557,7 @@ where
                                                 peer_uid: uid,
                                                 delegated,
                                                 sender,
+                                                context,
                                             } = conn;
                                             let peer_uri = peer_san(&peer).map(str::to_string);
                                             let admitted = admit(
@@ -7411,6 +7624,7 @@ where
                                                         platform: crate::deployment::Platform::of_build(),
                                                         ending: std::sync::OnceLock::new(),
                                                         task: std::sync::OnceLock::new(),
+                                                        context,
                                                     });
                                                     // The one production binding of the
                                                     // T1-pinned decide-timeout const —
@@ -8877,6 +9091,7 @@ where
                 proxy: proxy.address,
             },
             launches: Arc::default(),
+            launching: Default::default(),
         }
     }
 
@@ -12971,11 +13186,25 @@ where
         bound: Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS),
     });
     let lifetime = handler_drain_bound(&transport, egress.deadline(), live.reach().deadline_ms());
-    let agents = reloader.agent_admission(
+    let mut agents = reloader.agent_admission(
         Arc::new(crate::task::PlaneSigner(Arc::clone(client))),
         reach,
         &proxy_cfg,
     );
+    agents.launching = crate::launch_order::Launching::at_boot(
+        crate::launch_order::Launching::member_runner(client, ca),
+        crate::launch_order::Launching::member_helper(client, ca)?,
+        trust,
+        trust_domain,
+        &transport,
+    )?;
+    let launches = transport.relay_max_launches;
+    let needed = agents.launching.locks.pinned_bound(launches);
+    if let Some(warning) =
+        crate::launch_order::memlock_warning(maknae_io::memlock_limit(), needed, launches)
+    {
+        eprintln!("maknaed: {warning}");
+    }
     let proxy = serve_proxy_socket(
         &proxy_cfg,
         &authorizer,
@@ -12985,33 +13214,16 @@ where
         &session_ids,
         &transport,
     );
-    let components: Vec<tokio::task::JoinHandle<()>> = [
-        Some((
-            std::path::PathBuf::from(maknae_proto::component::COMPONENT_SOCKET),
-            gid,
-        )),
-        agents_gid.map(|g| {
-            (
-                std::path::PathBuf::from(maknae_proto::component::COMPONENT_AGENT_SOCKET),
-                g,
-            )
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|(path, gid)| {
-        serve_component_socket(
-            &path,
-            gid,
-            &authorizer,
-            &agents,
-            sink,
-            &wctx,
-            &session_ids,
-            &transport,
-        )
-    })
-    .collect();
+    let component = serve_component_socket(
+        std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET),
+        gid,
+        &authorizer,
+        &agents,
+        sink,
+        &wctx,
+        &session_ids,
+        &transport,
+    );
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
     let mut sweeper = tokio::spawn(sweep_tasks(
         agents.clone(),
@@ -13092,7 +13304,7 @@ where
     if let Some(proxy) = proxy {
         proxy.stop().await;
     }
-    for component in components {
+    if let Some(component) = component {
         component.abort();
     }
     let stop_seq = Seq::new();
@@ -13113,8 +13325,8 @@ where
     Ok(crate::handler::after_drain(outcome, drained))
 }
 
-/// A component socket's serve task (#772), or `None` with the reason journaled when it is
-/// not bound. Only Linux has launch helpers to report.
+/// The component socket's serve task (#772), or `None` with the reason journaled when it is
+/// not bound. Only a person's rootless helper on Linux reports.
 #[allow(clippy::too_many_arguments)]
 fn serve_component_socket<B: maknae_authz_basic::Baseline>(
     path: &Path,
@@ -16041,6 +16253,8 @@ mod tests {
             RejectReason::Io,
             RejectReason::SenderMismatch,
             RejectReason::PeerCertificate,
+            RejectReason::NotTheKernel,
+            RejectReason::NotTheMember,
         ];
         let labels: Vec<&str> = all.iter().map(reject_reason_str).collect();
         for l in &labels {
@@ -21447,6 +21661,7 @@ mod home_resolution_tests {
             control: 1 << 20,
             attempt: 1 << 20,
             prompt: 1 << 20,
+            launch_input: 0,
         };
         let (_, reply) = tokio::time::timeout(
             Duration::from_secs(10),
@@ -30796,6 +31011,7 @@ mod unencodable_tests {
             control: 1 << 20,
             attempt: 1 << 20,
             prompt: 1 << 20,
+            launch_input: 0,
         };
         let (_, reply) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -31055,6 +31271,7 @@ mod agent_listener_tests {
             control: 1 << 20,
             attempt: 1 << 20,
             prompt: 1 << 20,
+            launch_input: 0,
         };
         let (_, reply) = tokio::time::timeout(
             Duration::from_secs(10),
@@ -31744,6 +31961,7 @@ mod agent_listener_tests {
                     peer_uid: self.creds.uid,
                     delegated: maknae_io::DelegatedFds::new(1),
                     sender: Default::default(),
+                    context: None,
                 }),
                 None => Err(AcceptRejection {
                     peer_creds: Some(peer_creds),
@@ -31796,6 +32014,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let mut cursor = raw;
         let (class, body) = maknae_proto::read_frame_zeroizing(&mut cursor, &caps)
@@ -32169,6 +32388,7 @@ mod agent_listener_tests {
                 peer_uid: peer_creds.uid,
                 delegated: maknae_io::DelegatedFds::new(1),
                 sender: Default::default(),
+                context: None,
             })
         }
     }
@@ -32263,6 +32483,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let next = tokio::time::timeout(
             Duration::from_secs(10),
@@ -32941,6 +33162,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let closed = tokio::time::timeout(
             floor + Duration::from_secs(5),
@@ -32993,6 +33215,7 @@ mod agent_listener_tests {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
             attempt: 0,
             prompt: 0,
+            launch_input: 0,
         };
         let closed = tokio::time::timeout(
             maknae_proto::CONTROL_POLL_EVERY * 3 + Duration::from_secs(10),

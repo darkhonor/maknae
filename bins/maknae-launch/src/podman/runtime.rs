@@ -40,6 +40,7 @@ pub struct RuntimeFacts {
     pub euid: u32,
     pub cgroup_v2: bool,
     pub subordinate_ids: bool,
+    pub confinement: Confinement,
     pub cosign: CosignFound,
     pub registry_drop_in: Option<(PathBuf, String)>,
 }
@@ -51,11 +52,21 @@ pub enum CosignFound {
     Version(Version),
 }
 
+/// What `podman info` says confines a container: an absent field reads as off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Confinement {
+    /// Seccomp is enabled and its profile is not `unconfined`.
+    pub seccomp: bool,
+    pub selinux: bool,
+    pub apparmor: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PodmanInfo {
     pub rootless: bool,
     pub cgroup_v2: bool,
     pub subordinate_ids: bool,
+    pub confinement: Confinement,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +77,6 @@ pub struct DropIns<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Warning {
-    Rootful,
     CheckOff(&'static str),
     SwapOverride,
     InsecureRegistry(String),
@@ -79,8 +89,10 @@ pub enum RuntimeRefusal {
     RuntimeTooOld(Version, bool),
     HelperIsRoot,
     RunnerNotRoot,
+    Unconfined,
+    NoMac,
     NoUserNamespaces,
-    RunnerSocket(PathBuf, String),
+    Rootful,
     NoSubordinateIds,
     NoCatatonit,
     CgroupV1,
@@ -106,10 +118,6 @@ fn named(v: Version, prerelease: bool) -> String {
 impl std::fmt::Display for Warning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Warning::Rootful => write!(
-                f,
-                "runtime.mode is rootful: tool containers are started by maknae-tool-run as root, each as the caller's uid"
-            ),
             Warning::CheckOff(check) => write!(
                 f,
                 "the image {check} check is off in {SITE_FILE} images.{check}; images run unchecked"
@@ -157,10 +165,9 @@ impl std::fmt::Display for RuntimeRefusal {
                 f,
                 "user.max_user_namespaces is 0 on this host, so rootless Podman cannot run; set runtime.mode: rootful in {SITE_FILE}"
             ),
-            RuntimeRefusal::RunnerSocket(path, why) => write!(
+            RuntimeRefusal::Rootful => write!(
                 f,
-                "runtime.mode is rootful in {SITE_FILE}, but the runner socket {} cannot be used ({why}); enable maknae-tool-run.socket for people and maknae-tool-run-agent.socket for agents",
-                path.display()
+                "runtime.mode is rootful in {SITE_FILE}; maknae-tool-run starts every launch there, so no launch helper runs"
             ),
             RuntimeRefusal::NoSubordinateIds => write!(
                 f,
@@ -169,6 +176,14 @@ impl std::fmt::Display for RuntimeRefusal {
             RuntimeRefusal::NoCatatonit => write!(
                 f,
                 "rootless Podman's pause process needs catatonit at /usr/libexec/podman/catatonit or /usr/bin/catatonit, and without it a launch's pause process cannot be ended; install catatonit"
+            ),
+            RuntimeRefusal::Unconfined => write!(
+                f,
+                "Podman runs containers without seccomp, or with its profile unconfined; enable seccomp and remove seccomp_profile=\"unconfined\" from containers.conf"
+            ),
+            RuntimeRefusal::NoMac => write!(
+                f,
+                "Podman reports neither SELinux nor AppArmor enabled; the rootful runner launches tools only under one of them"
             ),
             RuntimeRefusal::CgroupV1 => write!(
                 f,
@@ -291,27 +306,6 @@ pub fn user_namespaces(path: &Path) -> Result<(), RuntimeRefusal> {
     }
 }
 
-/// The entry itself must be a socket, in a directory `owner` owns and no group or other user
-/// can write; a symlink to one is refused.
-pub fn runner_socket(path: &Path, owner: u32) -> Result<(), RuntimeRefusal> {
-    let refused = |why: String| RuntimeRefusal::RunnerSocket(path.to_path_buf(), why);
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(refused("it is not a file path".into()));
-    };
-    let owned = AnchorRequired {
-        owner: Some(owner),
-        mode_mask: Some(0o022),
-    };
-    let anchor = maknae_io::open_anchor(dir, owned, StrategyPref::Auto)
-        .map_err(|e| refused(e.to_string()))?;
-    match anchor.entry_identity(name) {
-        Ok(Some(entry)) if entry.socket => Ok(()),
-        Ok(Some(_)) => Err(refused("it is not a socket".into())),
-        Ok(None) => Err(refused("it does not exist".into())),
-        Err(e) => Err(refused(e.to_string())),
-    }
-}
-
 fn version_floor(facts: &RuntimeFacts) -> Result<(), RuntimeRefusal> {
     if facts.version < TESTED_FROM || (facts.prerelease && facts.version == TESTED_FROM) {
         return Err(RuntimeRefusal::RuntimeTooOld(
@@ -341,6 +335,12 @@ pub fn check_rootful(
     version_floor(facts)?;
     if facts.rootless || facts.euid != 0 {
         return Err(RuntimeRefusal::RunnerNotRoot);
+    }
+    if !facts.confinement.seccomp {
+        return Err(RuntimeRefusal::Unconfined);
+    }
+    if !(facts.confinement.selinux || facts.confinement.apparmor) {
+        return Err(RuntimeRefusal::NoMac);
     }
     host_checks(facts, site)
 }
@@ -454,8 +454,16 @@ pub fn podman_info(stdout: &[u8]) -> Option<PodmanInfo> {
     let doc = json(stdout)?;
     let host = doc.get("host")?;
     let mappings = host.get("idMappings");
+    let security = host.get("security")?;
+    let on = |key: &str| security.get(key).and_then(|v| v.as_bool()) == Some(true);
+    let profile = security.get("seccompProfilePath").and_then(|v| v.as_str());
     Some(PodmanInfo {
-        rootless: host.get("security")?.get("rootless")?.as_bool()?,
+        rootless: security.get("rootless")?.as_bool()?,
+        confinement: Confinement {
+            seccomp: on("seccompEnabled") && profile != Some("unconfined"),
+            selinux: on("selinuxEnabled"),
+            apparmor: on("apparmorEnabled"),
+        },
         cgroup_v2: host.get("cgroupVersion")?.as_str()? == "v2",
         subordinate_ids: ["uidmap", "gidmap"]
             .iter()
@@ -903,6 +911,7 @@ mod tests {
             euid: 1001,
             cgroup_v2: true,
             subordinate_ids: true,
+            confinement: Confinement::default(),
             cosign: CosignFound::Version((3, 1, 6)),
             registry_drop_in: None,
         }
@@ -984,8 +993,8 @@ mod tests {
             "the helper runs as root or its Podman reports rootful; run the helper as its own uid, and to run tools under rootful Podman set runtime.mode: rootful in /etc/maknae-launch/launch.yaml"
         );
         assert_eq!(
-            Warning::Rootful.to_string(),
-            "runtime.mode is rootful: tool containers are started by maknae-tool-run as root, each as the caller's uid"
+            RuntimeRefusal::Rootful.to_string(),
+            "runtime.mode is rootful in /etc/maknae-launch/launch.yaml; maknae-tool-run starts every launch there, so no launch helper runs"
         );
     }
 
@@ -995,6 +1004,11 @@ mod tests {
             f.rootless = false;
             f.euid = 0;
             f.subordinate_ids = false;
+            f.confinement = Confinement {
+                seccomp: true,
+                selinux: true,
+                apparmor: false,
+            };
         };
         assert_eq!(check_rootful(&with(root), &site()), Ok(vec![]));
         for not_root in [with(|f| f.euid = 0), with(|f| f.rootless = false), facts()] {
@@ -1020,6 +1034,139 @@ mod tests {
             RuntimeRefusal::RunnerNotRoot.to_string(),
             "maknae-tool-run runs as root with rootful Podman; start it as maknae-tool-run.service or maknae-tool-run-agent.service"
         );
+    }
+
+    #[test]
+    fn a_host_with_seccomp_unconfined_refuses_every_order() {
+        let unconfined = |selinux, apparmor| {
+            with(|f| {
+                f.rootless = false;
+                f.euid = 0;
+                f.confinement = Confinement {
+                    seccomp: false,
+                    selinux,
+                    apparmor,
+                };
+            })
+        };
+        for (selinux, apparmor) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                check_rootful(&unconfined(selinux, apparmor), &site()),
+                Err(RuntimeRefusal::Unconfined)
+            );
+        }
+        let info = |security: &str| {
+            podman_info(
+                format!(r#"{{"host":{{"cgroupVersion":"v2","security":{{"rootless":false{security}}}}}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap()
+            .confinement
+            .seccomp
+        };
+        assert!(info(
+            r#","seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json""#
+        ));
+        assert!(info(r#","seccompEnabled":true"#));
+        assert!(!info(
+            r#","seccompEnabled":true,"seccompProfilePath":"unconfined""#
+        ));
+        assert!(!info(
+            r#","seccompEnabled":false,"seccompProfilePath":"/usr/share/containers/seccomp.json""#
+        ));
+        assert!(!info(r#","seccompEnabled":"true""#));
+        assert!(!info(""));
+        assert!(RuntimeRefusal::Unconfined.to_string().contains("seccomp"));
+        assert_eq!(facts().confinement, Confinement::default());
+        assert_eq!(
+            check(&facts(), &site()),
+            Ok(vec![]),
+            "people's path unchanged"
+        );
+    }
+
+    /// `host.security` of `podman info --format json` (Podman 6.1.4, Rocky 9), without and with a
+    /// containers.conf drop-in setting `seccomp_profile="unconfined"`.
+    const SECURITY_DEFAULT: &str = r#"{"apparmorEnabled":false,"capabilities":"CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT","rootless":true,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json","selinuxEnabled":true}"#;
+    const SECURITY_UNCONFINED: &str = r#"{"apparmorEnabled":false,"capabilities":"CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT","rootless":true,"seccompEnabled":true,"seccompProfilePath":"unconfined","selinuxEnabled":true}"#;
+
+    #[test]
+    fn a_seccomp_profile_podman_reports_as_unconfined_is_no_seccomp() {
+        let read = |security: &str| {
+            podman_info(
+                format!(r#"{{"host":{{"cgroupVersion":"v2","security":{security}}}}}"#).as_bytes(),
+            )
+            .unwrap()
+            .confinement
+        };
+        assert_eq!(
+            read(SECURITY_DEFAULT),
+            Confinement {
+                seccomp: true,
+                selinux: true,
+                apparmor: false
+            }
+        );
+        assert_eq!(
+            read(SECURITY_UNCONFINED),
+            Confinement {
+                seccomp: false,
+                selinux: true,
+                apparmor: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_host_with_no_mac_refuses_every_order() {
+        let bare = with(|f| {
+            f.rootless = false;
+            f.euid = 0;
+            f.confinement = Confinement {
+                seccomp: true,
+                selinux: false,
+                apparmor: false,
+            };
+        });
+        assert_eq!(check_rootful(&bare, &site()), Err(RuntimeRefusal::NoMac));
+        let armored = with(|f| {
+            f.rootless = false;
+            f.euid = 0;
+            f.confinement = Confinement {
+                seccomp: true,
+                selinux: false,
+                apparmor: true,
+            };
+        });
+        assert_eq!(check_rootful(&armored, &site()), Ok(vec![]));
+        let read = |security: &str| {
+            podman_info(
+                format!(r#"{{"host":{{"cgroupVersion":"v2","security":{{"rootless":false{security}}}}}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap()
+            .confinement
+        };
+        assert_eq!(
+            read(r#","selinuxEnabled":true,"apparmorEnabled":false"#),
+            Confinement {
+                seccomp: false,
+                selinux: true,
+                apparmor: false
+            }
+        );
+        assert_eq!(
+            read(r#","selinuxEnabled":false,"apparmorEnabled":true"#),
+            Confinement {
+                seccomp: false,
+                selinux: false,
+                apparmor: true
+            }
+        );
+        assert_eq!(read(""), Confinement::default());
+        assert!(RuntimeRefusal::NoMac
+            .to_string()
+            .contains("SELinux nor AppArmor"));
     }
 
     fn userns_file(dir: &Path, body: &str) -> PathBuf {
@@ -1075,44 +1222,6 @@ mod tests {
                 Err(RuntimeRefusal::Probe(_))
             ),
             "{USER_NAMESPACES}"
-        );
-    }
-
-    fn refused_by(got: Result<(), RuntimeRefusal>, at: &Path) -> bool {
-        matches!(got, Err(RuntimeRefusal::RunnerSocket(path, why)) if path == at && why != "it does not exist")
-    }
-
-    #[test]
-    fn the_runner_socket_must_exist_and_be_a_socket() {
-        let t = tempfile::tempdir().unwrap();
-        let dir = t.path().canonicalize().unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let sock = dir.join("run.sock");
-        let me = maknae_io::effective_uid();
-        let refused = |path: &Path| match runner_socket(path, me) {
-            Err(RuntimeRefusal::RunnerSocket(at, why)) => {
-                assert_eq!(at, path);
-                why
-            }
-            other => panic!("{}: {other:?}", path.display()),
-        };
-        assert_eq!(refused(&sock), "it does not exist");
-        assert!(!refused(&dir.join("sentinel-845-gone/run.sock")).is_empty());
-        std::fs::write(&sock, b"sentinel-845-file").unwrap();
-        assert_eq!(refused(&sock), "it is not a socket");
-        std::fs::remove_file(&sock).unwrap();
-        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert_eq!(runner_socket(&sock, me), Ok(()));
-        assert!(refused_by(runner_socket(&sock, me.wrapping_add(1)), &sock));
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(refused_by(runner_socket(&sock, me), &sock));
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let link = dir.join("link.sock");
-        std::os::unix::fs::symlink(&sock, &link).unwrap();
-        assert_eq!(refused(&link), "it is not a socket");
-        assert_eq!(
-            RuntimeRefusal::RunnerSocket("/run/maknae-tool/run.sock".into(), "it does not exist".into()).to_string(),
-            "runtime.mode is rootful in /etc/maknae-launch/launch.yaml, but the runner socket /run/maknae-tool/run.sock cannot be used (it does not exist); enable maknae-tool-run.socket for people and maknae-tool-run-agent.socket for agents"
         );
     }
 
@@ -1399,7 +1508,7 @@ mod tests {
             RuntimeRefusal::RuntimeTooOld((5, 0, 0), false),
             RuntimeRefusal::HelperIsRoot,
             RuntimeRefusal::NoUserNamespaces,
-            RuntimeRefusal::RunnerSocket("/x".into(), "y".into()),
+            RuntimeRefusal::Rootful,
             RuntimeRefusal::NoSubordinateIds,
             RuntimeRefusal::NoCatatonit,
             RuntimeRefusal::CgroupV1,
@@ -1413,7 +1522,6 @@ mod tests {
         ]
         .map(|r| r.to_string());
         let warnings = [
-            Warning::Rootful,
             Warning::CheckOff("sbom"),
             Warning::SwapOverride,
             Warning::InsecureRegistry("r".into()),
@@ -1727,6 +1835,7 @@ mod tests {
                 rootless,
                 cgroup_v2,
                 subordinate_ids,
+                confinement: Confinement::default(),
             })
         };
         assert_eq!(

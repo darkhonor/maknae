@@ -34,7 +34,7 @@ fn item_shape_error(e: maknae_vault::VaultError, shape: EnrollError) -> EnrollEr
 
 pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(), EnrollError> {
     match plane {
-        KeychainPlane::Daemon => validate_secret_id(s),
+        KeychainPlane::Daemon | KeychainPlane::EgressSecretId => validate_secret_id(s),
         KeychainPlane::Egress => maknae_vault::seal_key_from_hex(s)
             .map(drop)
             .map_err(|e| item_shape_error(e, EnrollError::SealKeyShape)),
@@ -45,10 +45,12 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
 }
 
 /// The plane whose signing identifier `verify_release` pins for an item's
-/// trusted binary: the graph item is trusted to `maknaed`, `io.maknae.maknaed`.
+/// trusted binary: the graph item is trusted to `maknaed`, `io.maknae.maknaed`, and the
+/// egress login item to `maknae-egress`.
 pub(crate) const fn verification_plane(item: KeychainPlane) -> KeychainPlane {
     match item {
         KeychainPlane::Graph => KeychainPlane::Daemon,
+        KeychainPlane::EgressSecretId => KeychainPlane::Egress,
         other => other,
     }
 }

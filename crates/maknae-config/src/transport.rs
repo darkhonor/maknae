@@ -9,16 +9,20 @@ use std::path::PathBuf;
 pub const TRANSPORT_SECTION: &str = "transport";
 
 /// #210: the keys this section's parser reads — the closed vocabulary.
-pub(crate) const TRANSPORT_KEYS: [&str; 6] = [
+pub(crate) const TRANSPORT_KEYS: [&str; 8] = [
     "socket_path",
     "agent_socket_path",
     "max_connections",
     "prompt_max_bytes",
     "handshake_timeout_ms",
     "read_timeout_ms",
+    "relay_max_launches",
+    "relay_max_per_uid",
 ];
 
 const DEFAULT_MAX_CONNECTIONS: u32 = 64;
+const DEFAULT_RELAY_MAX_LAUNCHES: u32 = 32;
+const DEFAULT_RELAY_MAX_PER_UID: u32 = 4;
 const DEFAULT_PROMPT_MAX_BYTES: usize = 1_048_576;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 5000;
 const DEFAULT_READ_TIMEOUT_MS: u64 = 5000;
@@ -47,6 +51,13 @@ pub(crate) fn names_the_control_socket(agent_socket: &std::path::Path) -> bool {
 }
 
 const MAX_CONNECTIONS_RANGE: std::ops::RangeInclusive<i64> = 1..=4096;
+const RELAY_PER_UID_RANGE: std::ops::RangeInclusive<i64> = 1..=4096;
+
+/// The most launches the kernel relays at once for `max_connections`: half the connections, so
+/// relays never hold the connections decisions, stops and control polls need.
+pub fn relay_launches_ceiling(max_connections: u32) -> u32 {
+    (max_connections / 2).max(1)
+}
 /// The smallest `prompt_max_bytes` an operator can set. Exported because the
 /// tool-call argument bound is derived from it (`maknae-kernel` pins the fit).
 pub const PROMPT_MAX_BYTES_FLOOR: usize = 65_536;
@@ -102,6 +113,8 @@ pub struct TransportConfig {
     pub prompt_max_bytes: usize,
     pub handshake_timeout_ms: u64,
     pub read_timeout_ms: u64,
+    pub relay_max_launches: u32,
+    pub relay_max_per_uid: u32,
 }
 
 impl Default for TransportConfig {
@@ -113,6 +126,9 @@ impl Default for TransportConfig {
             prompt_max_bytes: DEFAULT_PROMPT_MAX_BYTES,
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             read_timeout_ms: DEFAULT_READ_TIMEOUT_MS,
+            relay_max_launches: DEFAULT_RELAY_MAX_LAUNCHES
+                .min(relay_launches_ceiling(DEFAULT_MAX_CONNECTIONS)),
+            relay_max_per_uid: DEFAULT_RELAY_MAX_PER_UID,
         }
     }
 }
@@ -263,13 +279,7 @@ pub fn transport_from_section(v: Option<&Value>) -> Result<TransportConfig, Conf
         ("socket_path", &socket_path),
         ("agent_socket_path", &agent_socket_path),
     ] {
-        if [
-            maknae_proto::component::COMPONENT_SOCKET,
-            maknae_proto::component::COMPONENT_AGENT_SOCKET,
-        ]
-        .iter()
-        .any(|c| path.as_path() == std::path::Path::new(c))
-        {
+        if path.as_path() == std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET) {
             return Err(err(
                 field,
                 format!("{} is a component socket's path", path.display()),
@@ -320,6 +330,20 @@ pub fn transport_from_section(v: Option<&Value>) -> Result<TransportConfig, Conf
         DEFAULT_READ_TIMEOUT_MS,
     )?;
 
+    let ceiling = relay_launches_ceiling(max_connections);
+    let relay_max_launches = bounded_u32(
+        section,
+        "relay_max_launches",
+        1..=i64::from(ceiling),
+        DEFAULT_RELAY_MAX_LAUNCHES.min(ceiling),
+    )?;
+    let relay_max_per_uid = bounded_u32(
+        section,
+        "relay_max_per_uid",
+        RELAY_PER_UID_RANGE,
+        DEFAULT_RELAY_MAX_PER_UID,
+    )?;
+
     Ok(TransportConfig {
         socket_path,
         agent_socket_path,
@@ -327,6 +351,8 @@ pub fn transport_from_section(v: Option<&Value>) -> Result<TransportConfig, Conf
         prompt_max_bytes,
         handshake_timeout_ms,
         read_timeout_ms,
+        relay_max_launches,
+        relay_max_per_uid,
     })
 }
 
@@ -614,6 +640,8 @@ mod tests {
             ("prompt_max_bytes".into(), Value::Null),
             ("handshake_timeout_ms".into(), Value::Null),
             ("read_timeout_ms".into(), Value::Null),
+            ("relay_max_launches".into(), Value::Null),
+            ("relay_max_per_uid".into(), Value::Null),
         ]);
         let e = transport_from_section(Some(&v));
         assert!(
@@ -746,16 +774,8 @@ mod tests {
         for (field, path) in [
             ("socket_path", maknae_proto::component::COMPONENT_SOCKET),
             (
-                "socket_path",
-                maknae_proto::component::COMPONENT_AGENT_SOCKET,
-            ),
-            (
                 "agent_socket_path",
                 maknae_proto::component::COMPONENT_SOCKET,
-            ),
-            (
-                "agent_socket_path",
-                maknae_proto::component::COMPONENT_AGENT_SOCKET,
             ),
         ] {
             let v = Value::Map(vec![(field.to_string(), Value::Str(path.into()))]);
@@ -805,5 +825,62 @@ mod tests {
             content_write_bound(&t),
             std::time::Duration::from_millis(17_000)
         );
+    }
+
+    fn relay_section(entries: &[(&str, i64)]) -> crate::Value {
+        crate::Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), crate::Value::Int(*v)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_default_relay_max_follows_a_small_max_connections() {
+        let of = |max: i64| {
+            let c =
+                transport_from_section(Some(&relay_section(&[("max_connections", max)]))).unwrap();
+            (c.relay_max_launches, c.relay_max_per_uid)
+        };
+        assert_eq!(of(32), (16, 4));
+        assert_eq!(of(1), (1, 4));
+        assert_eq!(of(2), (1, 4));
+        assert_eq!(of(3), (1, 4));
+        assert_eq!(of(64), (32, 4));
+        assert_eq!(of(4096), (32, 4));
+        let absent = transport_from_section(None).unwrap();
+        assert_eq!(
+            (absent.relay_max_launches, absent.relay_max_per_uid),
+            (32, 4)
+        );
+        assert_eq!(relay_launches_ceiling(0), 1);
+        assert_eq!(relay_launches_ceiling(65), 32);
+    }
+
+    #[test]
+    fn an_explicit_relay_max_above_half_max_connections_refuses_to_load() {
+        let at = |max: i64, relay: i64| {
+            transport_from_section(Some(&relay_section(&[
+                ("max_connections", max),
+                ("relay_max_launches", relay),
+            ])))
+        };
+        assert_eq!(at(64, 32).unwrap().relay_max_launches, 32);
+        assert_eq!(at(4096, 2048).unwrap().relay_max_launches, 2048);
+        assert_eq!(at(1, 1).unwrap().relay_max_launches, 1);
+        for (max, relay) in [(64, 33), (4096, 2049), (1, 2), (3, 2), (64, 0)] {
+            let refused = at(max, relay).unwrap_err().to_string();
+            assert!(
+                refused.contains("transport.relay_max_launches"),
+                "{refused}"
+            );
+        }
+        let per_uid =
+            |n: i64| transport_from_section(Some(&relay_section(&[("relay_max_per_uid", n)])));
+        assert_eq!(per_uid(1).unwrap().relay_max_per_uid, 1);
+        assert_eq!(per_uid(4096).unwrap().relay_max_per_uid, 4096);
+        assert!(per_uid(0).is_err());
+        assert!(per_uid(4097).is_err());
     }
 }

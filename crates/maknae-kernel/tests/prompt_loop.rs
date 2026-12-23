@@ -2013,6 +2013,7 @@ fn hold(fx: &Fixture, n: u8, uid: u32, conversation: Option<&str>) {
             deadline: std::time::SystemTime::now() + Duration::from_secs(60),
             stamp: maknae_kernel::GrantStamp::Client,
             lane: maknae_security::Lane::Local,
+            binding: None,
         },
         std::time::SystemTime::now(),
     );

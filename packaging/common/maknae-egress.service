@@ -1,19 +1,22 @@
 [Unit]
 Description=maknae egress deputy (maknae-egress)
 Documentation=https://github.com/darkhonor/maknae
-Requires=maknae-egress.socket
-After=maknae-egress.socket network-online.target
+Requires=maknae-egress.socket maknae-egress-control.socket
+After=maknae-egress.socket maknae-egress-control.socket network-online.target
 Wants=network-online.target
 
 [Service]
 Type=exec
+Sockets=maknae-egress.socket maknae-egress-control.socket
 User=_maknae-egress
-# Socket-activated: the listening fd arrives via LISTEN_FDS. NO bind path is
+# Socket-activated: the listening fds arrive via LISTEN_FDS. NO bind path is
 # passed — --bind is also the macOS launchd job's path.
 ExecStart=/usr/bin/maknae-egress
+TimeoutStopSec=75
 # systemd (root) TPM-decrypts the sealed seal key into $CREDENTIALS_DIRECTORY
 # (0400, _maknae-egress-only, memory-backed).
 LoadCredentialEncrypted=maknae-egress-seal-key:/etc/maknae/private/maknae-egress-seal-key.cred
+LoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred
 # #240b: DefaultEnvironment= (system.conf) and `systemctl set-environment` reach
 # every unit, and a proxied estate sets HTTPS_PROXY that way as routine practice.
 # reqwest honours the proxy variables by default and vaultrs fills VAULT_* from

@@ -212,6 +212,7 @@ pub(crate) fn control_request_caps() -> FrameCaps {
         control: CONTROL_REQUEST_MAX,
         attempt: 0,
         prompt: 0,
+        launch_input: 0,
     }
 }
 

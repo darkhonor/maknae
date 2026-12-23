@@ -151,12 +151,11 @@ The deltas that follow from that, stated rather than left implicit:
 - **(e)** The deputy binds its own socket. launchd socket activation would need
   `launch_activate_socket`, a C API the Rust TCB does not call (ADR-0023). No date.
 - **(f)** No shutdown ordering. `launchd.plist(5)` has no ordering key like systemd's
-  `After=`/`Before=` (**Apple-documented**). The deputy's plist sets no `ExitTimeOut`
-  (`io.maknae.maknae-egress.plist:1-33`), and `bins/maknae-egress/src` installs no SIGTERM
-  handler (grep, none). So a provider call in flight at shutdown is cut off (**inferred**). The
-  kernel records that turn `OutcomeUnknown`, "the provider may have received the prompt"
-  (`crates/maknae-kernel/src/egress.rs:89-96,580-585`), not "nothing left". Recorded only; #76
-  owes no change.
+  `After=`/`Before=` (**Apple-documented**). On SIGTERM the deputy retires its plane leaf,
+  revokes its Vault tokens within `PLANE_SHUTDOWN_BOUND` and exits; its plist's `ExitTimeOut`
+  (75 s) covers that bound. It does not drain provider calls, so a call in flight at shutdown is
+  cut off (**inferred**). The kernel records that turn `OutcomeUnknown`, "the provider may have
+  received the prompt" (`crates/maknae-kernel/src/egress.rs:89-96,580-585`), not "nothing left".
 - **(g)** `kickstart -k` restarts the definition launchd already holds (**Apple-documented**,
   `launchctl(1)`). An upgrade that changes a plist needs `bootout` plus `bootstrap`;
   `scripts/postinstall` uses `kickstart -k` (`:144-157`), so a future package that changes a plist

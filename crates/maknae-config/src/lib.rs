@@ -128,11 +128,11 @@ pub use baseline_doc::{document_sections, value_from_canonical_json, BaselineSec
 pub use board::{board_from_section, BoardSite, BOARD_SECTION};
 pub use bounds::{
     bounds_from_document, key_prefix_is_acceptable, kv_fragment_is_acceptable,
-    mount_path_is_acceptable, path_is_within_prefix, prefixes_overlap, vault_path_is_safe,
-    EgressBounds, DEFAULT_CALL_TIMEOUT_MS, EGRESS_BOUNDS_FILE, MAX_KEY_PREFIX_BYTES,
-    PROVIDER_BODY_MAX_BYTES,
+    mount_path_is_acceptable, path_is_within_prefix, plane_from_document, prefixes_overlap,
+    vault_path_is_safe, EgressBounds, EgressPlane, DEFAULT_CALL_TIMEOUT_MS, EGRESS_BOUNDS_FILE,
+    MAX_KEY_PREFIX_BYTES, PROVIDER_BODY_MAX_BYTES,
 };
-pub use bounds_io::load_egress_bounds;
+pub use bounds_io::{load_egress_bounds, load_egress_deputy};
 pub use ceiling::{ceiling_from_core, policy_name_from_core, Ceiling, IngestPosture};
 pub use deployment::{
     deployment_from_section, AccountSource, Deployment, DeploymentMode, DEPLOYMENT_SECTION,
@@ -143,7 +143,8 @@ pub use document::{
 };
 pub use egress_cfg::{
     egress_from_section, task_reach_reply_ms, EgressConfig, CALL_TIMEOUT_MS_MAX,
-    DEADLINE_MARGIN_MS, EGRESS_DEADLINE_MS_MAX, EGRESS_SECTION, FORGE_CALL_TIMEOUT_MS,
+    DEADLINE_MARGIN_MS, EGRESS_CONTROL_SOCKET, EGRESS_CONTROL_SOCKET_PATH, EGRESS_DEADLINE_MS_MAX,
+    EGRESS_SECTION, FORGE_CALL_TIMEOUT_MS, MACOS_EGRESS_CONTROL_SOCKET_PATH,
     MACOS_EGRESS_SOCKET_PATH, REACH_CONCURRENCY_MAX, REACH_DEADLINE_MS_MAX,
     TASK_REACH_REPLY_STAGES, VAULT_CALLS_MS,
 };

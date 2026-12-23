@@ -10,6 +10,26 @@ pub enum Plane {
     Kernel,
     /// The untrusted operator CLI (`maknae`).
     Cli,
+    /// The tool runner serving one audience (#874).
+    Runner(Audience),
+    /// The Egress Daemon's control endpoint (#874).
+    Egress,
+}
+
+/// Whose tools a runner launches: a person's, or an agent's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    People,
+    Agents,
+}
+
+impl Audience {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Audience::People => "people",
+            Audience::Agents => "agents",
+        }
+    }
 }
 
 impl Plane {
@@ -18,13 +38,16 @@ impl Plane {
         match self {
             Plane::Kernel => "maknae-kernel",
             Plane::Cli => "maknae-cli",
+            Plane::Runner(Audience::People) => "maknae-tool-run-people",
+            Plane::Runner(Audience::Agents) => "maknae-tool-run-agents",
+            Plane::Egress => "maknae-egress",
         }
     }
 
     pub fn config_prefix(&self) -> Option<&'static str> {
         match self {
             Plane::Kernel => Some("maknaed"),
-            Plane::Cli => None,
+            Plane::Cli | Plane::Runner(_) | Plane::Egress => None,
         }
     }
 
@@ -33,6 +56,9 @@ impl Plane {
         let plane = match self {
             Plane::Kernel => "kernel",
             Plane::Cli => "cli",
+            Plane::Runner(Audience::People) => "runner/people",
+            Plane::Runner(Audience::Agents) => "runner/agents",
+            Plane::Egress => "egress",
         };
         format!("spiffe://{trust_domain}/plane/{plane}")
     }
@@ -42,10 +68,17 @@ pub fn agent_uri_san(trust_domain: &str, agent: &AgentId) -> String {
     format!("spiffe://{trust_domain}/plane/agent/{}", agent.as_str())
 }
 
+pub const HELPER_ROLE_PREFIX: &str = "maknae-helper-";
+
+pub fn helper_uri_san(trust_domain: &str, agent: &AgentId) -> String {
+    format!("spiffe://{trust_domain}/plane/helper/{}", agent.as_str())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaneSubject {
     Fixed(Plane),
     Agent(AgentId),
+    Helper(AgentId),
 }
 
 impl PlaneSubject {
@@ -53,6 +86,7 @@ impl PlaneSubject {
         match self {
             PlaneSubject::Fixed(plane) => Cow::Borrowed(plane.pki_sign_role()),
             PlaneSubject::Agent(id) => Cow::Owned(format!("{AGENT_ROLE_PREFIX}{}", id.as_str())),
+            PlaneSubject::Helper(id) => Cow::Owned(format!("{HELPER_ROLE_PREFIX}{}", id.as_str())),
         }
     }
 
@@ -60,6 +94,7 @@ impl PlaneSubject {
         match self {
             PlaneSubject::Fixed(plane) => plane.uri_san(trust_domain),
             PlaneSubject::Agent(id) => agent_uri_san(trust_domain, id),
+            PlaneSubject::Helper(id) => helper_uri_san(trust_domain, id),
         }
     }
 }
@@ -150,6 +185,47 @@ mod tests {
             let (_, csr) = crate::generate_plane_csr(&subject, "dev-01", k).unwrap();
             assert!(crate::csr::csr_matches_plane_shape(&csr, san, k));
         }
+    }
+
+    #[test]
+    fn each_member_role_has_its_pki_role_and_san() {
+        for (subject, role, san) in [
+            (
+                PlaneSubject::Fixed(Plane::Runner(Audience::People)),
+                "maknae-tool-run-people",
+                "spiffe://dev-01/plane/runner/people",
+            ),
+            (
+                PlaneSubject::Fixed(Plane::Runner(Audience::Agents)),
+                "maknae-tool-run-agents",
+                "spiffe://dev-01/plane/runner/agents",
+            ),
+            (
+                PlaneSubject::Fixed(Plane::Egress),
+                "maknae-egress",
+                "spiffe://dev-01/plane/egress",
+            ),
+            (
+                PlaneSubject::Helper(hobi()),
+                "maknae-helper-hobi",
+                "spiffe://dev-01/plane/helper/hobi",
+            ),
+        ] {
+            assert_eq!(subject.pki_sign_role(), role);
+            assert_eq!(subject.san("dev-01"), san);
+            assert_eq!(
+                crate::SanRule::for_subject(&subject, "dev-01"),
+                crate::SanRule::Exact(san.into())
+            );
+            for k in maknae_crypto::plane_key::PlaneKey::ALL {
+                let (_, csr) = crate::generate_plane_csr(&subject, "dev-01", k).unwrap();
+                assert!(crate::csr::csr_matches_plane_shape(&csr, san, k));
+            }
+        }
+        assert_eq!(Audience::People.as_str(), "people");
+        assert_eq!(Audience::Agents.as_str(), "agents");
+        assert_eq!(Plane::Runner(Audience::People).config_prefix(), None);
+        assert_eq!(Plane::Egress.config_prefix(), None);
     }
 
     #[test]

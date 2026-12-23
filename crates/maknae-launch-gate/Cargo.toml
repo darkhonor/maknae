@@ -1,7 +1,7 @@
 [package]
 name = "maknae-launch-gate"
 publish.workspace = true
-description = "The launch helper's gate (#806): the checks a signed tool launch passes, the seen ids and stop records it persists, and every way a launch is cut; and the front end's launcher interface."
+description = "The launch gate (#806) that the runner and each launch helper admit a launch through: the checks a signed tool launch passes, the seen ids it persists, the bound on launches running at once, and every way a launch is cut; and the front end's launcher interface."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,9 +20,11 @@ maknae-config = { path = "../maknae-config" }
 maknae-io = { path = "../maknae-io" }
 maknae-vault = { path = "../maknae-vault" }
 maknae-crypto = { path = "../maknae-crypto" }
-tokio = { workspace = true, features = ["sync", "rt", "net", "time", "io-util"] }
+tokio = { workspace = true, features = ["sync", "rt", "net", "time", "io-util", "macros"] }
 ciborium = { workspace = true }
+serde = { workspace = true }
 zeroize = "1"
+rustix = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]

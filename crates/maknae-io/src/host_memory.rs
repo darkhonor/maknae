@@ -100,6 +100,11 @@ pub fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+/// The bytes this process may pin in RAM, `None` when unlimited.
+pub fn memlock_limit() -> Option<u64> {
+    rustix::process::getrlimit(rustix::process::Resource::Memlock).current
+}
+
 trait Backend: Send + Sync {
     fn lock(&self, bytes: &[u8]) -> io::Result<()>;
     fn unlock(&self, addr: usize, len: usize);
@@ -185,6 +190,15 @@ impl RamLocks {
 
     pub(crate) fn wiped(&self) {
         self.0.backend.wiped();
+    }
+
+    /// The most bytes `launches` launches pin at once: each holds every credential value at its
+    /// largest, and a value spans one page more than its length rounds up to.
+    pub fn pinned_bound(&self, launches: u32) -> u64 {
+        let page = self.0.page as u64;
+        let value = (crate::MAX_SECRET_BYTES as u64).div_ceil(page) * page + page;
+        let values = crate::credential::MAX_CREDENTIALS as u64 + 2;
+        u64::from(launches) * values * value
     }
 }
 
@@ -276,6 +290,26 @@ pub use fake::Trace;
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn the_pinned_bound_holds_every_value_of_every_launch_page_aligned() {
+        let (locks, _) = RamLocks::traced(None);
+        let page = locks.page_size() as u64;
+        let value = 65_536u64.div_ceil(page) * page + page;
+        assert_eq!(locks.pinned_bound(0), 0);
+        assert_eq!(locks.pinned_bound(1), 18 * value);
+        assert_eq!(locks.pinned_bound(32), 32 * 18 * value);
+        assert!(
+            locks.pinned_bound(32) <= 80 << 20,
+            "maknaed.service's LimitMEMLOCK"
+        );
+    }
+
+    #[test]
+    fn the_memlock_limit_is_the_processs_soft_limit() {
+        let soft = rustix::process::getrlimit(rustix::process::Resource::Memlock).current;
+        assert_eq!(memlock_limit(), soft);
+    }
 
     #[derive(Default)]
     struct Dm {

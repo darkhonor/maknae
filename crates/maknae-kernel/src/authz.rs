@@ -1128,6 +1128,7 @@ mod tests {
         for peer in [
             ChannelPeer::Certless,
             ChannelPeer::Certified("spiffe://d/plane/cli".into()),
+            ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into()),
         ] {
             assert_eq!(
                 admit(
@@ -1531,6 +1532,12 @@ mod tests {
             SessionChannel::of(Admission::MaknaeGroupMember, &hobi_leaf()),
             Err(Ending::Denied(DenyCause::NotEnrolled)),
             "an agent leaf never opens a client channel"
+        );
+        let helper = ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into());
+        assert_eq!(
+            SessionChannel::of(Admission::EnrolledAgent, &helper),
+            Err(Ending::Denied(DenyCause::NotEnrolled)),
+            "a helper leaf opens no agent channel"
         );
     }
 

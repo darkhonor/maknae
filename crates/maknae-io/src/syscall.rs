@@ -364,6 +364,10 @@ pub(crate) fn portable_peer_context(_fd: std::os::fd::BorrowedFd<'_>) -> std::io
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+pub(crate) fn socket_is_stream(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<bool> {
+    Ok(rustix::net::sockopt::socket_type(fd)? == rustix::net::SocketType::STREAM)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_socket_listening(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<bool> {
     Ok(rustix::net::sockopt::socket_acceptconn(fd)?)

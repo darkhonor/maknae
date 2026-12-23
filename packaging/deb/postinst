@@ -245,7 +245,7 @@ case "$1" in
             # existing directory alone. The service then restarts onto the
             # re-created listener.
             [ -d /run/maknae-egress ] && chmod 0751 /run/maknae-egress 2>/dev/null || :
-            systemctl try-restart maknae-egress.socket 2>/dev/null || :
+            systemctl try-restart maknae-egress.socket maknae-egress-control.socket 2>/dev/null || :
             systemctl try-restart maknae-egress.service 2>/dev/null || :
             systemctl try-restart maknae-proxy.service 2>/dev/null || :
             hold_unfenced_agents || exit 1

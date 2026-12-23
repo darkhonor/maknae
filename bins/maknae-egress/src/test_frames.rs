@@ -198,3 +198,174 @@ fn repo_ask(base: &str) -> maknae_proto::RepoAsk {
         head: None,
     }
 }
+
+use crate::control::{serve, Control};
+use maknae_crypto::plane_key::PlaneKey;
+use maknae_crypto::rcgen::PKCS_ML_DSA_87;
+use maknae_crypto::rustls::pki_types::CertificateDer;
+use maknae_proto::launch_wire::{decode_frame, encode_frame};
+use maknae_proto::{EgressOrder, EgressOrderReply, RevokeRequest};
+use maknae_vault::test_pki::TestCa;
+use maknae_vault::{
+    ControlTrust, KernelOnly, PlaneConnector, PlaneListener, SanRule, ServerIdentity,
+};
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub(crate) const DOMAIN: &str = "sentinel-874-egress";
+
+pub(crate) type Dialer = (Vec<CertificateDer<'static>>, Vec<u8>);
+
+pub(crate) struct Rig {
+    pub(crate) root: TestCa,
+    pub(crate) int: TestCa,
+    pub(crate) kernel_uid: u32,
+    pub(crate) selinux: bool,
+    pub(crate) within: Duration,
+}
+
+impl Rig {
+    pub(crate) fn new() -> Self {
+        maknae_crypto::init().unwrap();
+        let root = TestCa::new(PlaneKey::MlDsa87);
+        let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+        Self {
+            root,
+            int,
+            kernel_uid: maknae_io::effective_uid(),
+            selinux: false,
+            within: Duration::from_millis(500),
+        }
+    }
+
+    pub(crate) fn as_plane(&self, plane: maknae_vault::Plane) -> Dialer {
+        self.int.leaf_der(&plane.uri_san(DOMAIN), &PKCS_ML_DSA_87)
+    }
+
+    pub(crate) fn kernel(&self) -> Dialer {
+        self.as_plane(maknae_vault::Plane::Kernel)
+    }
+
+    /// Serves the endpoint, sends each order from its dialer on its own connection and
+    /// returns each reply and what the endpoint journalled.
+    pub(crate) fn ordered(
+        &self,
+        mint: Option<Arc<dyn MintFrames>>,
+        orders: Vec<(Dialer, EgressOrder)>,
+    ) -> (Vec<Option<EgressOrderReply>>, Vec<String>) {
+        let sends = orders
+            .into_iter()
+            .map(|(d, o)| (d, encode_frame(&o).unwrap().to_vec()))
+            .collect();
+        self.exchanged(mint, 0, sends)
+    }
+
+    /// As `ordered`, with `held` kernel connections opened first and left silent, and each send
+    /// the raw bytes written.
+    pub(crate) fn exchanged(
+        &self,
+        mint: Option<Arc<dyn MintFrames>>,
+        held: usize,
+        sends: Vec<(Dialer, Vec<u8>)>,
+    ) -> (Vec<Option<EgressOrderReply>>, Vec<String>) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("control.sock");
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let journal = Arc::clone(&said);
+        let control = Arc::new(Control::new(
+            KernelOnly::new(self.kernel_uid, self.selinux),
+            mint,
+            Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
+            self.within,
+        ));
+        let trust = ControlTrust::from_pin(&self.root.pin_over(&self.int)).unwrap();
+        let (chain, key) = self.as_plane(maknae_vault::Plane::Egress);
+        let outcomes = rt.block_on(async {
+            let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let listener = PlaneListener::control_from_inherited(
+                fd,
+                ServerIdentity::from_leaf_for_test(chain, key),
+                Arc::clone(&trust),
+                SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
+            )
+            .unwrap();
+            let serving = tokio::spawn(serve(listener, control));
+            let mut silent = Vec::new();
+            for _ in 0..held {
+                let (chain, key) = self.kernel();
+                silent.push(connect(&path, chain, key, &trust).await.unwrap());
+            }
+            let mut outcomes = Vec::new();
+            for ((chain, key), bytes) in sends {
+                outcomes.push(
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        dial(&path, chain, key, &trust, &bytes),
+                    )
+                    .await
+                    .expect("an order connection ends"),
+                );
+            }
+            drop(silent);
+            serving.abort();
+            let _ = serving.await;
+            outcomes
+        });
+        drop(rt);
+        let said = said.lock().unwrap().clone();
+        (outcomes, said)
+    }
+}
+
+async fn connect(
+    path: &std::path::Path,
+    chain: Vec<CertificateDer<'static>>,
+    key: Vec<u8>,
+    trust: &Arc<ControlTrust>,
+) -> Result<maknae_vault::AuthenticatedStream, maknae_vault::VaultError> {
+    PlaneConnector::connect_control_as_for_test(
+        path,
+        chain,
+        key,
+        trust,
+        SanRule::for_plane(maknae_vault::Plane::Egress, DOMAIN),
+    )
+    .await
+}
+
+async fn dial(
+    path: &std::path::Path,
+    chain: Vec<CertificateDer<'static>>,
+    key: Vec<u8>,
+    trust: &Arc<ControlTrust>,
+    bytes: &[u8],
+) -> Option<EgressOrderReply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = connect(path, chain, key, trust).await.ok()?;
+    stream.write_all(bytes).await.ok()?;
+    stream.flush().await.ok()?;
+    let mut back = Vec::new();
+    stream.read_to_end(&mut back).await.ok();
+    decode_frame(&back).ok()
+}
+
+pub(crate) fn order() -> EgressOrder {
+    EgressOrder::Revoke(RevokeRequest {
+        task: "task-1".into(),
+        agent: "coder".into(),
+        class: "git-write".into(),
+        kind: "github-app-installation".into(),
+        app: "deploy".into(),
+        set: 0,
+        for_revocation: maknae_proto::SealedCredentialBytes::new(vec![
+            5;
+            maknae_proto::SEALED_KEY_MIN_BYTES
+        ])
+        .unwrap(),
+    })
+}

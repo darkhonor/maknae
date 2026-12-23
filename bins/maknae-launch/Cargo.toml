@@ -37,11 +37,18 @@ url = "2.5.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 maknae-confine = { path = "../maknae-confine", default-features = false }
+# The version maknae-egress pins: it hands back the socket systemd passes as an owned listener.
+listenfd = "=1.0.2"
 
 [dev-dependencies]
+maknae-agent = { path = "../../crates/maknae-agent" }
+maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
+maknae-deputy = { path = "../../crates/maknae-deputy", features = ["test-support"] }
+maknae-forge = { path = "../../crates/maknae-forge" }
 maknae-launch = { path = ".", features = ["test-support"] }
 maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }
 maknae-loop = { path = "../../crates/maknae-loop" }
+maknae-seal = { path = "../../crates/maknae-seal" }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 rustix = { version = "1", default-features = false, features = ["std", "stdio", "process"] }
 tempfile = "3"

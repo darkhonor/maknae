@@ -63,16 +63,12 @@ pub(crate) fn verify_san(peer_cert_der: &[u8], rule: &SanRule) -> Result<Verifie
     }
     // Exactly one SAN — it must be the expected plane URI.
     match (rule, uris.pop()) {
-        (SanRule::Exact(want), Some(got)) if uris.is_empty() && got == *want => {
-            Ok(VerifiedSan::Plane(got))
-        }
+        (SanRule::Exact(want), Some(got)) if got == *want => Ok(VerifiedSan::Plane(got)),
         (SanRule::Exact(_), _) => Err(VerifyError::WrongSan { found: all_sans }),
-        (SanRule::Agent { trust_domain }, Some(got)) if uris.is_empty() => {
-            match agent_from_san(trust_domain, &got) {
-                Some(agent) => Ok(VerifiedSan::Agent { san: got, agent }),
-                None => Err(VerifyError::WrongSan { found: all_sans }),
-            }
-        }
+        (SanRule::Agent { trust_domain }, Some(got)) => match agent_from_san(trust_domain, &got) {
+            Some(agent) => Ok(VerifiedSan::Agent { san: got, agent }),
+            None => Err(VerifyError::WrongSan { found: all_sans }),
+        },
         (SanRule::Agent { .. }, _) => Err(VerifyError::WrongSan { found: all_sans }),
     }
 }

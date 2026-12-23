@@ -113,7 +113,6 @@ pub(crate) fn state_file(agent: &AgentId) -> String {
     format!("agent-{}-enroll-state.yaml", agent.as_str())
 }
 
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn cred_path(agent: &AgentId) -> PathBuf {
     Path::new(PRIVATE_DIR).join(format!("agent-{}-secret-id.cred", agent.as_str()))
 }
@@ -1333,9 +1332,12 @@ fn start_instance(
         UnitHost {
             units: &open_dir(agent_unit::UNIT_DIR, 0o022)?,
             units_owner: 0,
-            launch_installed: agent_unit::launch_installed(maknae_io::presence(Path::new(
-                agent_unit::LAUNCH_TEMPLATE,
-            ))),
+            helper: agent_unit::helper_unit(
+                agent_unit::launch_installed(maknae_io::presence(Path::new(
+                    agent_unit::LAUNCH_TEMPLATE,
+                ))),
+                super::read_runtime_mode(&crate::login::launch_path())?,
+            ),
             tunables: tunables.as_ref(),
             write: &mut |dir, file, text| {
                 write_unit_drop_in(Path::new(agent_unit::UNIT_DIR), dir, file, text)
@@ -1348,7 +1350,7 @@ fn start_instance(
 pub(crate) struct UnitHost<'a> {
     pub units: &'a maknae_io::Anchor,
     pub units_owner: u32,
-    pub launch_installed: bool,
+    pub helper: agent_unit::HelperUnit,
     pub tunables: Option<&'a maknae_io::Anchor>,
     pub write: &'a mut dyn FnMut(&str, &str, &str) -> Result<(), EnrollError>,
 }
@@ -1364,12 +1366,12 @@ fn start_instance_in(
     let UnitHost {
         units,
         units_owner,
-        launch_installed,
+        helper,
         tunables,
         write,
     } = host;
-    let helper = launch_installed.then_some(account.uid);
-    agent_unit::start(r, agent, fence, helper, || {
+    let started = (helper == agent_unit::HelperUnit::Rootless).then_some(account.uid);
+    agent_unit::start(r, agent, fence, started, || {
         write(
             &agent_fence::drop_in_dir(agent),
             agent_fence::RULES_FILE,
@@ -1389,7 +1391,7 @@ fn start_instance_in(
         let stale = agent_unit::place_launch_drop_ins(
             units,
             units_owner,
-            launch_installed,
+            helper,
             agent,
             account.uid,
             &account.home,
@@ -3749,6 +3751,7 @@ pub(crate) mod tests {
             "dev-01",
             "https://v.example:8200",
             "maknae-approle",
+            "maknae-runner-approle",
             "pki_int",
             "userpass",
             None,
@@ -4587,7 +4590,11 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn started_in(tag: &str, installed: bool, seed: impl FnOnce(&Path)) -> (Scratch, Vec<String>) {
+    fn started_in(
+        tag: &str,
+        helper: agent_unit::HelperUnit,
+        seed: impl FnOnce(&Path),
+    ) -> (Scratch, Vec<String>) {
         use super::super::agent_fence::tests::{inputs, listing, Nft};
         let (dir, units) = scratch_anchor(tag);
         seed(&dir);
@@ -4607,7 +4614,7 @@ pub(crate) mod tests {
             UnitHost {
                 units: &units,
                 units_owner: nix::unistd::geteuid().as_raw(),
-                launch_installed: installed,
+                helper,
                 tunables: None,
                 write: &mut |d, f, t| {
                     r.log.borrow_mut().push(format!("write {d}/{f}"));
@@ -4626,7 +4633,7 @@ pub(crate) mod tests {
     #[test]
     fn starting_an_instance_writes_every_drop_in_before_daemon_reload() {
         let stale = agent_fence::user_drop_in_dir(610);
-        let (dir, log) = started_in("start-launch", true, |d| {
+        let (dir, log) = started_in("start-launch", agent_unit::HelperUnit::Rootless, |d| {
             std::fs::create_dir(d.join(&stale)).unwrap();
             std::fs::write(
                 d.join(&stale)
@@ -4700,7 +4707,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         };
-        let (dir, log) = started_in("start-stale", true, seed);
+        let (dir, log) = started_in("start-stale", agent_unit::HelperUnit::Rootless, seed);
         assert!(!dir.join(agent_unit::launch_drop_in_dir(980)).exists());
         let stops: Vec<&String> = log.iter().filter(|l| l.contains(" stop ")).collect();
         assert_eq!(stops, ["/usr/bin/systemctl stop maknae-launch@980.service"]);
@@ -4726,7 +4733,7 @@ pub(crate) mod tests {
                 std::fs::write(d.join(&dir).join(file), text).unwrap();
             }
         };
-        let (dir, log) = started_in("start-nolaunch", false, seed);
+        let (dir, log) = started_in("start-nolaunch", agent_unit::HelperUnit::Absent, seed);
         let agent_dir = dir.join(agent_unit::drop_in_dir(&hobi_id()));
         assert!(!agent_dir.join(agent_unit::LAUNCH_DROP_IN_FILE).exists());
         assert!(agent_dir.join(agent_unit::DROP_IN_FILE).exists());
@@ -4735,6 +4742,43 @@ pub(crate) mod tests {
             log.contains(&"/usr/bin/systemctl reset-failed maknae-agent@hobi.service".to_string())
         );
         assert!(!log.iter().any(|l| l.contains("maknae-launch@")), "{log:?}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn starting_an_instance_on_a_rootful_host_starts_no_helper_and_stops_the_bound_one() {
+        let seed = |d: &Path| {
+            for (dir, file, text) in [
+                (
+                    agent_unit::drop_in_dir(&hobi_id()),
+                    agent_unit::LAUNCH_DROP_IN_FILE,
+                    agent_unit::agent_wants_launch(990),
+                ),
+                (
+                    agent_unit::launch_drop_in_dir(990),
+                    agent_unit::HELPER_DROP_IN_FILE,
+                    agent_unit::launch_binds_agent(&hobi_id(), "/home/hobi"),
+                ),
+            ] {
+                std::fs::create_dir_all(d.join(&dir)).unwrap();
+                std::fs::write(d.join(&dir).join(file), text).unwrap();
+            }
+        };
+        let (dir, log) = started_in("start-rootful", agent_unit::HelperUnit::Rootful, seed);
+        let agent_dir = dir.join(agent_unit::drop_in_dir(&hobi_id()));
+        assert!(!agent_dir.join(agent_unit::LAUNCH_DROP_IN_FILE).exists());
+        assert!(agent_dir.join(agent_unit::DROP_IN_FILE).exists());
+        assert!(!dir.join(agent_unit::launch_drop_in_dir(990)).exists());
+        assert!(
+            !log.iter().any(|l| l.contains("write maknae-launch@")),
+            "{log:?}"
+        );
+        let stops: Vec<&String> = log.iter().filter(|l| l.contains(" stop ")).collect();
+        assert_eq!(stops, ["/usr/bin/systemctl stop maknae-launch@990.service"]);
+        assert!(
+            log.contains(&"/usr/bin/systemctl reset-failed maknae-agent@hobi.service".to_string()),
+            "{log:?}"
+        );
     }
 
     #[cfg(not(target_os = "macos"))]

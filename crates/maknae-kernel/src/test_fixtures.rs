@@ -708,3 +708,69 @@ impl<P: DecidesPinned> PinnedPolicy for Unpinned<'_, P> {
         subject.mount(self.0, root, mode)
     }
 }
+
+/// A kernel plane client built offline over `ca`, as the daemon builds one before its first mint.
+pub(crate) fn offline_client(
+    ca: &maknae_vault::test_pki::TestCa,
+) -> (tempfile::TempDir, std::sync::Arc<maknae_vault::PlaneClient>) {
+    use maknae_crypto::rcgen;
+    use std::os::unix::fs::PermissionsExt;
+    maknae_crypto::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::create_dir_all(p.join("tls")).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let yaml = "core:\n  deployment_id: dev-01\nvault:\n  addr: https://127.0.0.1:1\n";
+    std::fs::write(p.join("maknae.yaml"), yaml).unwrap();
+    std::fs::set_permissions(
+        p.join("maknae.yaml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(p.join("tls/maknae-root-ca.crt"), ca.pem()).unwrap();
+    let int = ca.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
+    std::fs::write(p.join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
+    let params = rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let vault_ca = params.self_signed(&key).unwrap().pem();
+    std::fs::write(p.join("tls/vault-ca.crt"), vault_ca).unwrap();
+    let doc = maknae_config::load_config(
+        p,
+        &[maknae_config::SectionSpec {
+            name: "vault".to_string(),
+            required: true,
+        }],
+    )
+    .unwrap();
+    let token =
+        maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new("hvs.sentinel-874".into()))
+            .unwrap();
+    let client = maknae_vault::PlaneClient::for_user(&doc, p, token).unwrap();
+    (dir, std::sync::Arc::new(client))
+}
+
+/// Serves one control handshake on `path` under `served`'s leaf, to the kernel's leaf alone.
+pub(crate) fn serve_once(
+    int: &maknae_vault::test_pki::TestCa,
+    trust: &std::sync::Arc<maknae_vault::ControlTrust>,
+    path: &std::path::Path,
+    served: &str,
+) -> tokio::task::JoinHandle<()> {
+    use maknae_crypto::rcgen::PKCS_ML_DSA_87;
+    let (chain, key) = int.leaf_der(served, &PKCS_ML_DSA_87);
+    let fd = std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(path).unwrap());
+    let listener = maknae_vault::PlaneListener::control_from_inherited(
+        fd,
+        maknae_vault::ServerIdentity::from_leaf_for_test(chain, key),
+        std::sync::Arc::clone(trust),
+        maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, "dev-01"),
+    )
+    .unwrap();
+    tokio::spawn(async move {
+        if let Ok((raw, creds)) = listener.accept_raw().await {
+            let _ = listener
+                .finish_handshake(raw, creds, std::time::Duration::from_secs(5))
+                .await;
+        }
+    })
+}

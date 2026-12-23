@@ -12,15 +12,21 @@ case "$1" in
         fi
         if rootful; then
             if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
-                if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then
+                if systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket; then
                     mkdir -p /var/lib/maknae-tool-run && : >/var/lib/maknae-tool-run/sockets-enabled
                 else
-                    echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+                    echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
                 fi
+            else
+                for r in maknae-tool-run maknae-tool-run-agent; do
+                    if systemctl is-enabled --quiet "$r.socket" && ! systemctl is-enabled --quiet "$r-relay.socket"; then
+                        systemctl enable --now "$r-relay.socket" || echo "maknae-launch: $r.socket is enabled but $r-relay.socket is not: run systemctl enable --now $r-relay.socket" >&2
+                    fi
+                done
             fi
         else
             why="runtime.mode is $mode"; [ -n "$mode" ] || why="maknae-tool-run --mode gave no answer"
-            systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+            systemctl disable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-relay.socket maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket" >&2
             rm -f /var/lib/maknae-tool-run/sockets-enabled
         fi
         if [ -n "${2:-}" ]; then
