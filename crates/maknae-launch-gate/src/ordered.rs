@@ -16,7 +16,7 @@ use maknae_proto::component::{NotStartedCause, ReportText};
 use maknae_proto::desired::{ApplyFailure, Resource, State, WorkScope, APPLY_WITHIN};
 use maknae_proto::launch::{SUBJECT_UID, TASK, WORKSPACE_ROOT};
 use maknae_proto::launch_wire::{
-    LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX,
+    Framed, LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX,
 };
 use maknae_proto::run_order::{
     NotStartedStep, RelayAttach, RelayTicket, RunDown, RunOrder, RunOutput, RunUp,
@@ -174,9 +174,18 @@ impl Live {
 struct Registry {
     live: BTreeMap<InvocationId, Arc<Live>>,
     stops: StopSet,
+    /// Whether any stop is in force, which refuses held output that names no scope.
+    any_in_force: bool,
 }
 
 impl Registry {
+    fn withholding(&self, scope: Option<&WorkScope>) -> bool {
+        match scope {
+            Some(scope) => self.stops.refusing(scope).is_some(),
+            None => self.any_in_force,
+        }
+    }
+
     fn cutting(&self) -> impl Iterator<Item = &Arc<Live>> {
         self.live
             .values()
@@ -269,6 +278,13 @@ fn frames_of(outcome: &HeldLaunch) -> Vec<RunOutput> {
 }
 
 /// Whether every frame was written within `within`.
+async fn down<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T, within: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(within, write_framed(w, v)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn send_output(relay: &mut UnixStream, frames: &[RunOutput], within: Duration) -> bool {
     let sent = async {
         for frame in frames {
@@ -492,10 +508,14 @@ impl OrderServer {
                 self.control(stream).await;
                 return;
             }
-            RunUp::Delivered | RunUp::Stop => {
+            RunUp::Delivered | RunUp::Stop | RunUp::Cut => {
                 drop(workspace);
-                let _ =
-                    write_framed(&mut stream, &RunDown::Refused(LaunchRefusalCode::Frame)).await;
+                let _ = down(
+                    &mut stream,
+                    &RunDown::Refused(LaunchRefusalCode::Frame),
+                    self.within,
+                )
+                .await;
                 return;
             }
         };
@@ -511,7 +531,7 @@ impl OrderServer {
                 drop(workspace);
                 self.reattach(stream, invocation, ticket).await;
             }
-            RunUp::Delivered | RunUp::Stop | RunUp::Control => {}
+            RunUp::Delivered | RunUp::Stop | RunUp::Control | RunUp::Cut => {}
         }
     }
 
@@ -527,14 +547,15 @@ impl OrderServer {
     }
 
     /// Swaps the stops with `swap` and cuts the launches they then cover.
-    fn cut(&self, swap: impl FnOnce(&mut StopSet)) -> Vec<Arc<Live>> {
+    fn cut(&self, swap: impl FnOnce(&mut StopSet), any_in_force: bool) -> Vec<Arc<Live>> {
         let covered: Vec<Arc<Live>> = {
             let mut registry = self.running();
             swap(&mut registry.stops);
+            registry.any_in_force = any_in_force;
             registry.cutting().cloned().collect()
         };
         for live in &covered {
-            live.gate.stop_launch(live.invocation);
+            live.gate.isolate(live.invocation);
         }
         covered
     }
@@ -550,7 +571,7 @@ impl OrderServer {
             invocation.to_hex(),
             code.as_str()
         ));
-        let _ = write_framed(stream, &RunDown::Refused(code)).await;
+        down(stream, &RunDown::Refused(code), self.within).await;
     }
 
     async fn fresh(
@@ -590,14 +611,14 @@ impl OrderServer {
             stopped
         };
         if stopped.is_some() {
-            subject.gate.stop_launch(invocation);
+            subject.gate.isolate(invocation);
             drop((admitted, credentials, inputs, workspace, live));
             return self
                 .refuse(&mut stream, invocation, LaunchRefusalCode::Stopped)
                 .await;
         }
         self.at("fresh.registered").await;
-        if write_framed(&mut stream, &RunDown::Accepted).await.is_err() {
+        if !down(&mut stream, &RunDown::Accepted, self.within).await {
             (self.say)(&format!(
                 "launch {} accepted with its kernel gone",
                 invocation.to_hex()
@@ -783,6 +804,7 @@ impl OrderServer {
             diagnostic: cause.as_ref().map(|c| diagnostic(&filter, c)),
             obligation: live.obligation.clone(),
             output: screened(&filter, output),
+            scope: Some(live.scope.clone()),
         };
         let frames = frames_of(&outcome);
         let mut outcome = Some(outcome);
@@ -916,10 +938,11 @@ impl OrderServer {
                     live.delivery().stopped = true;
                     live.gate.stop_launch(live.invocation);
                 }
+                Some(RunUp::Cut) => live.gate.isolate(live.invocation),
                 Some(RunUp::Delivered) => {}
                 Some(RunUp::Order(_) | RunUp::Reattach { .. } | RunUp::Control) => {
                     let refused = RunDown::Refused(LaunchRefusalCode::Frame);
-                    let _ = write_framed(&mut writer, &refused).await;
+                    down(&mut writer, &refused, self.within).await;
                     break None;
                 }
                 None => break None,
@@ -927,7 +950,7 @@ impl OrderServer {
         };
         let delivered = match answered {
             Some(end) => {
-                write_framed(&mut writer, &reply_of(&end)).await.is_ok()
+                down(&mut writer, &reply_of(&end), self.within).await
                     && self.await_delivered(&mut up, &mut writer).await
             }
             None => false,
@@ -947,10 +970,14 @@ impl OrderServer {
             loop {
                 match up.recv().await {
                     Some(RunUp::Delivered) => return true,
-                    Some(RunUp::Stop) => {}
+                    Some(RunUp::Stop | RunUp::Cut) => {}
                     Some(RunUp::Order(_) | RunUp::Reattach { .. } | RunUp::Control) => {
-                        let _ =
-                            write_framed(writer, &RunDown::Refused(LaunchRefusalCode::Frame)).await;
+                        down(
+                            writer,
+                            &RunDown::Refused(LaunchRefusalCode::Frame),
+                            self.within,
+                        )
+                        .await;
                         return false;
                     }
                     None => return false,
@@ -1025,10 +1052,15 @@ impl OrderServer {
         let held = Arc::clone(&self.held);
         let found = tokio::task::spawn_blocking(move || held.get(invocation)).await;
         let Ok(Some(held)) = found else {
-            let _ = write_framed(&mut stream, &RunDown::Unknown).await;
+            down(&mut stream, &RunDown::Unknown, self.within).await;
             return;
         };
-        if write_framed(&mut stream, &held_reply(&held)).await.is_err() {
+        if self.running().withholding(held.scope.as_ref()) {
+            return self
+                .refuse(&mut stream, invocation, LaunchRefusalCode::Stopped)
+                .await;
+        }
+        if !down(&mut stream, &held_reply(&held), self.within).await {
             return;
         }
         if let Some(mut relay) = self.relay_for(invocation, ticket).await {
@@ -1068,7 +1100,7 @@ impl OrderServer {
         let running = RunDown::Running {
             obligation: live.obligation.clone(),
         };
-        if write_framed(&mut stream, &running).await.is_err() {
+        if !down(&mut stream, &running, self.within).await {
             self.forget(live.invocation, serial);
             return self.detach(&live, false).await;
         }
@@ -1084,7 +1116,7 @@ impl OrderServer {
         reply: RunDown,
         frames: Vec<RunOutput>,
     ) {
-        if write_framed(&mut stream, &reply).await.is_err() {
+        if !down(&mut stream, &reply, self.within).await {
             return self.detach(&live, false).await;
         }
         let sent = match self.relay_for(live.invocation, ticket).await {
@@ -1206,7 +1238,8 @@ async fn ended(covered: Vec<Arc<Live>>) -> Result<(), ApplyFailure> {
 
 impl Apply for OrderServer {
     fn apply(&self, state: State<Resource>) -> BoxFuture<'_, Result<(), ApplyFailure>> {
-        let covered = self.cut(|stops| stops.replace(state.stopped));
+        let any_in_force = !state.stopped.is_empty();
+        let covered = self.cut(|stops| stops.replace(state.stopped), any_in_force);
         Box::pin(ended(covered))
     }
 
@@ -1217,7 +1250,7 @@ impl Apply for OrderServer {
     }
 
     fn stop_everything(&self) -> BoxFuture<'_, ()> {
-        let covered = self.cut(StopSet::stop_everything);
+        let covered = self.cut(StopSet::stop_everything, true);
         Box::pin(async move {
             let _ = ended(covered).await;
         })

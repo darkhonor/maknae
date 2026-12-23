@@ -50,12 +50,15 @@ struct Script {
     release: Mutex<Option<oneshot::Receiver<()>>>,
     started: AtomicUsize,
     killed: AtomicBool,
+    /// The launch's cut as its kill began.
+    killed_by: Mutex<Option<crate::Cut>>,
     stdin: Mutex<Option<Vec<u8>>>,
 }
 
 struct Run {
     script: Arc<Script>,
     release: Option<oneshot::Receiver<()>>,
+    cut: crate::CutHandle,
 }
 
 impl Started for Run {
@@ -83,6 +86,7 @@ impl Started for Run {
     }
 
     fn kill(&mut self) -> BoxFuture<'_, ()> {
+        *self.script.killed_by.lock().unwrap() = self.cut.now();
         self.script.killed.store(true, Ordering::SeqCst);
         Box::pin(async {})
     }
@@ -99,10 +103,12 @@ impl Launch for ScriptLaunch {
         *self.0.stdin.lock().unwrap() = request.inputs.stdin.as_ref().map(|b| b.to_vec());
         self.0.started.fetch_add(1, Ordering::SeqCst);
         let release = self.0.release.lock().unwrap().take();
+        let cut = request.admitted.cut.clone();
         Box::pin(async move {
             Ok(Box::new(Run {
                 script: Arc::clone(&self.0),
                 release,
+                cut,
             }) as Box<dyn Started>)
         })
     }
@@ -1124,6 +1130,40 @@ async fn a_stopped_launch_is_not_held() {
 }
 
 #[tokio::test]
+async fn the_kernels_cut_ends_the_launch_at_once_and_keeps_its_output() {
+    let h = harness(Options::default()).await;
+    let _release = h.released();
+    let ob = h.rig.signed(23, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    h.until(|h| h.server.running_ids().contains(&inv)).await;
+    write_framed(&mut l.order, &RunUp::Cut).await.unwrap();
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+    assert_eq!(
+        *h.fake.script.killed_by.lock().unwrap(),
+        Some(crate::Cut::Isolated)
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_stop_ends_the_launch_with_its_grace() {
+    let h = harness(Options::default()).await;
+    let _release = h.released();
+    let ob = h.rig.signed(24, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    h.until(|h| h.server.running_ids().contains(&inv)).await;
+    write_framed(&mut l.order, &RunUp::Stop).await.unwrap();
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+    assert_eq!(
+        *h.fake.script.killed_by.lock().unwrap(),
+        Some(crate::Cut::Stopped)
+    );
+}
+
+#[tokio::test]
 async fn a_bare_close_leaves_the_launch_running_and_stop_stops_it() {
     let h = harness(Options::default()).await;
     let _release = h.released();
@@ -1284,7 +1324,7 @@ async fn reattach_answers_running_held_or_unknown_with_the_signed_obligation() {
 #[tokio::test]
 async fn a_first_frame_that_is_not_an_order_or_reattach_is_refused() {
     let h = harness(Options::default()).await;
-    for up in [RunUp::Stop, RunUp::Delivered] {
+    for up in [RunUp::Stop, RunUp::Delivered, RunUp::Cut] {
         let mut k = h.kernel().await;
         write_framed(&mut k, &up).await.unwrap();
         assert_eq!(
@@ -2134,6 +2174,11 @@ async fn applied_is_answered_only_after_the_launch_has_ended() {
     assert_eq!((first.received, first.applied), (1, Applied::Nothing));
     reached(at).await;
     assert!(h.fake.script.killed.load(Ordering::SeqCst));
+    assert_eq!(
+        *h.fake.script.killed_by.lock().unwrap(),
+        Some(crate::Cut::Isolated),
+        "a state's cut allows no grace"
+    );
     assert!(
         no_frame(&mut control, Duration::from_millis(300)).await,
         "no applied while the launch has not ended"
@@ -2377,6 +2422,70 @@ async fn a_launch_that_outlived_the_kernel_is_stopped_by_the_state_sent_on_recon
     ));
 }
 
+async fn held_on_disk(h: &H, id: u8) -> (WireObligation, InvocationId) {
+    let ob = h.rig.signed(id, None);
+    let inv = invocation_of(&ob).unwrap();
+    drop(h.launch(&ob).await);
+    h.until(|h| h.held.held().contains(&inv)).await;
+    h.until(|h| h.server.running_ids().is_empty()).await;
+    (ob, inv)
+}
+
+fn held_as(ob: &WireObligation) -> RunDown {
+    RunDown::Held {
+        exit: WireExit::Code(3),
+        step: NotStartedStep::Other,
+        obligation: ob.clone(),
+    }
+}
+
+#[tokio::test]
+async fn held_output_is_withheld_while_its_scope_is_stopped_and_read_again_after_a_release() {
+    let h = harness(Options::default()).await;
+    let (ob, inv) = held_on_disk(&h, 25).await;
+    assert_eq!(
+        h.held.get(inv).unwrap().scope,
+        Some(scope(me(), None, None))
+    );
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![Resource::User(other())]).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(9)).await).await,
+        held_as(&ob)
+    );
+    h.stop(&mut control, 2, vec![Resource::User(me())]).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(10)).await).await,
+        RunDown::Refused(LaunchRefusalCode::Stopped)
+    );
+    assert!(h.held.held().contains(&inv), "the output is kept");
+    h.stop(&mut control, 3, Vec::new()).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(11)).await).await,
+        held_as(&ob)
+    );
+}
+
+#[tokio::test]
+async fn held_output_with_no_scope_is_withheld_while_any_stop_is_in_force() {
+    let h = harness(Options::default()).await;
+    let (ob, inv) = held_on_disk(&h, 26).await;
+    let mut earlier = h.held.get(inv).unwrap();
+    earlier.scope = None;
+    h.held.hold(inv, &earlier).unwrap();
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![Resource::User(other())]).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(9)).await).await,
+        RunDown::Refused(LaunchRefusalCode::Stopped)
+    );
+    h.stop(&mut control, 2, Vec::new()).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(10)).await).await,
+        held_as(&ob)
+    );
+}
+
 #[tokio::test]
 async fn a_reattach_to_a_covered_launch_is_refused_stopped() {
     let h = harness(holding()).await;
@@ -2432,4 +2541,16 @@ async fn an_undecodable_frame_stops_every_launch_until_the_next_state() {
     let ob = h.rig.signed(3, None);
     let l = h.launch_scoped(&ob, scope(me(), Some("jin"), None)).await;
     assert_eq!(l.reply, RunDown::Accepted, "the next state lifts it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_the_kernel_never_reads_is_given_up_within_the_bound() {
+    let (mut unread, _kept) = tokio::io::duplex(1);
+    let before = tokio::time::Instant::now();
+    assert!(!down(&mut unread, &RunDown::Accepted, WITHIN).await);
+    assert_eq!(before.elapsed(), WITHIN);
+    let (mut read, mut kernel) = tokio::io::duplex(1);
+    let reading = tokio::spawn(async move { read_framed::<RunDown, _>(&mut kernel).await });
+    assert!(down(&mut read, &RunDown::Accepted, WITHIN).await);
+    assert_eq!(reading.await.unwrap().unwrap(), RunDown::Accepted);
 }

@@ -594,6 +594,7 @@ fn shared() -> &'static Shared {
 
 struct Live {
     rig: Rig,
+    gate: Arc<maknae_launch_gate::Gate>,
     _kernel: FakeKernel,
     socket: PathBuf,
     switches: Switches,
@@ -900,6 +901,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     booted.listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(booted.listener).unwrap();
     let kernel = FakeKernel::nothing_stopped(booted.stops);
+    let gate = Arc::clone(&booted.gate);
     let served = tokio::spawn(serve(
         listener,
         booted.gate,
@@ -912,6 +914,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     Live {
         socket: runtime.path().join(SOCKET),
         rig,
+        gate,
         _kernel: kernel,
         switches,
         served,
@@ -1633,6 +1636,35 @@ async fn a_stop_terms_the_whole_subtree_then_kills_it() {
         began.elapsed()
     );
     h.assert_clean(3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_state_cut_kills_the_whole_subtree_at_once() {
+    let h = live();
+    let script = "trap 'echo term > termed' TERM; \
+        sh -c 'trap \"\" TERM; touch child; sleep 600' & \
+        touch running; while :; do sleep 1; done";
+    let (_l, launched) = h.started(h.launch(13, script, &[])).await;
+    h.wait_for("running").await;
+    h.wait_for("child").await;
+    let began = Instant::now();
+    let euid = maknae_io::effective_uid();
+    h.gate
+        .replace_stops(vec![maknae_proto::desired::Resource::User(euid)]);
+    assert_eq!(
+        maknae_launch_gate::suite::exit_only(launched, WAIT)
+            .await
+            .unwrap(),
+        LaunchExit::Stopped
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the cut waited out a grace: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(h.out("termed"), "", "a cut sends no TERM");
+    h.assert_clean(13);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -85,6 +85,9 @@ const ORDERED: LauncherId = LauncherId([0; 16]);
 pub enum Cut {
     Stopped,
     Deadline,
+    /// The kernel's stop state or its `RunUp::Cut`: killed at once, with no grace, and it
+    /// overrides an ordinary cut already ending the launch.
+    Isolated,
 }
 
 /// Resolves once the launch is cut; a launch cut at admission is cut already.
@@ -107,6 +110,20 @@ impl CutHandle {
 
     pub fn now(&self) -> Option<Cut> {
         *self.rx.borrow()
+    }
+
+    /// Resolves once the launch is [`Cut::Isolated`]; never for one the gate no longer tracks.
+    pub fn isolated(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut rx = self.rx.clone();
+        async move {
+            if rx
+                .wait_for(|cut| *cut == Some(Cut::Isolated))
+                .await
+                .is_err()
+            {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 }
 
@@ -180,20 +197,24 @@ impl Journal {
     }
 }
 
+/// The stop state and the launches' cuts; the seen ids are under their own lock, so a stop never
+/// waits behind a launch's fsync.
 struct State {
-    seen: FileState,
     running: BTreeMap<InvocationId, Running>,
+    /// Launches already cut and not yet finished, which a [`Cut::Isolated`] still reaches.
+    stopping: BTreeMap<InvocationId, watch::Sender<Option<Cut>>>,
     launchers: BTreeMap<LauncherId, LauncherState>,
     stops: StopSet,
     journal: Journal,
 }
 
 impl State {
-    fn stop_where(&mut self, why: Cut, stop: impl Fn(&Running) -> bool) {
+    fn stop_where(&mut self, why: Cut, stop: impl Fn(&InvocationId, &Running) -> bool) {
+        self.stopping.retain(|_, cut| !cut.is_closed());
         let ids: Vec<InvocationId> = self
             .running
             .iter()
-            .filter(|(_, r)| stop(r))
+            .filter(|(id, r)| stop(id, r))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -201,7 +222,21 @@ impl State {
                 self.journal
                     .note(|o| o.exits.push((id, LaunchExit::Stopped)));
                 r.cut.send_replace(Some(why));
+                self.stopping.insert(id, r.cut);
             }
+        }
+    }
+
+    /// Cuts each running launch `isolate` names as [`Cut::Isolated`], and moves each one already
+    /// ending under an ordinary cut to it.
+    fn isolate_where(&mut self, isolate: impl Fn(&InvocationId) -> bool) {
+        self.stop_where(Cut::Isolated, |id, _| isolate(id));
+        for (_, cut) in self.stopping.iter().filter(|(id, _)| isolate(id)) {
+            cut.send_if_modified(|cut| {
+                let ordinary = *cut != Some(Cut::Isolated);
+                *cut = Some(Cut::Isolated);
+                ordinary
+            });
         }
     }
 
@@ -242,6 +277,7 @@ pub struct Gate {
     clock: Clock,
     places: Arc<watch::Sender<usize>>,
     applied: watch::Sender<bool>,
+    seen: Mutex<FileState>,
     state: Mutex<State>,
     #[cfg(any(test, feature = "test-support"))]
     hooks: Hooks,
@@ -314,9 +350,10 @@ impl Gate {
             clock,
             places: Arc::new(watch::Sender::new(0)),
             applied: watch::Sender::new(applied),
+            seen: Mutex::new(seen),
             state: Mutex::new(State {
-                seen,
                 running: BTreeMap::new(),
+                stopping: BTreeMap::new(),
                 launchers: BTreeMap::new(),
                 stops: StopSet::new(),
                 journal: Journal::default(),
@@ -328,6 +365,10 @@ impl Gate {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn seen_lock(&self) -> MutexGuard<'_, FileState> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Counts the launch before any frame of it is read, so a `seq` a stop of its launcher
@@ -362,12 +403,13 @@ impl Gate {
 
     /// Cuts the one launch the kernel's `Stop` names.
     pub fn stop_launch(&self, invocation: InvocationId) {
-        let mut st = self.lock();
-        if let Some(r) = st.running.remove(&invocation) {
-            st.journal
-                .note(|o| o.exits.push((invocation, LaunchExit::Stopped)));
-            r.cut.send_replace(Some(Cut::Stopped));
-        }
+        self.lock()
+            .stop_where(Cut::Stopped, |id, _| *id == invocation);
+    }
+
+    /// Cuts the one launch the kernel's stop state covers, or its `RunUp::Cut` names, at once.
+    pub fn isolate(&self, invocation: InvocationId) {
+        self.lock().isolate_where(|id| *id == invocation);
     }
 
     /// A registration whose frames could not be read: recorded, and nothing launches.
@@ -428,9 +470,9 @@ impl Gate {
                     .is_some_and(|span| span <= records::span_ms())
             })
             .ok_or(Refusal::Issued)?;
-        let mut st = self.lock();
+        let mut seen_file = self.seen_lock();
         let locked = (self.clock)().ok_or(Refusal::Clock)?;
-        let mut seen = self.seen(&mut st, locked)?;
+        let mut seen = self.seen(&mut seen_file, locked)?;
         if seen.contains_key(&invocation.0) {
             return Err(Refusal::Replayed);
         }
@@ -444,15 +486,22 @@ impl Gate {
         if !inputs_match(signed, inputs) {
             return Err(Refusal::Inputs);
         }
-        if !*self.applied.borrow() || st.stops.refusing(&self.scope()).is_some() {
-            return Err(Refusal::Stopped);
-        }
-        let cut = st.cut(reg);
-        if !cut && *self.places.borrow() >= MAX_CONCURRENT_LAUNCHES {
-            return Err(Refusal::Busy);
-        }
+        let place = {
+            let st = self.lock();
+            self.not_stopped(&st)?;
+            match st.cut(reg) {
+                true => None,
+                false if *self.places.borrow() >= MAX_CONCURRENT_LAUNCHES => {
+                    return Err(Refusal::Busy);
+                }
+                false => {
+                    self.places.send_modify(|n| *n += 1);
+                    Some(Place(Arc::clone(&self.places)))
+                }
+            }
+        };
         seen.insert(invocation.0, deadline);
-        match self.dir.publish(&mut st.seen, &seen) {
+        match self.dir.publish(&mut seen_file, &seen) {
             Ok(()) => {}
             Err(Unpublished::TooLarge) => return Err(Refusal::Full),
             Err(Unpublished::Failed) => return Err(Refusal::Seen),
@@ -467,7 +516,9 @@ impl Gate {
         {
             then();
         }
-        if cut {
+        drop(seen_file);
+        let mut st = self.lock();
+        let Some(place) = place.filter(|_| !st.cut(reg)) else {
             st.journal
                 .note(|o| o.exits.push((invocation, LaunchExit::Stopped)));
             let (_, rx) = watch::channel(Some(Cut::Stopped));
@@ -477,15 +528,14 @@ impl Gate {
                 cut: CutHandle { rx },
                 _place: None,
             });
-        }
+        };
+        self.not_stopped(&st)?;
         match (self.clock)() {
             Some(now) if deadline > now => {}
             Some(_) => return Err(Refusal::Expired),
             None => return Err(Refusal::Clock),
         }
         st.journal.note(|o| o.launches.push(signed.clone()));
-        self.places.send_modify(|n| *n += 1);
-        let place = Place(Arc::clone(&self.places));
         let (tx, rx) = watch::channel(None);
         st.running.insert(
             invocation,
@@ -509,10 +559,19 @@ impl Gate {
         })
     }
 
+    /// Refuses while no first stop state has been applied, or while one covers this gate's uid;
+    /// checked before the seen id is published and again after.
+    fn not_stopped(&self, st: &State) -> Result<(), Refusal> {
+        match !*self.applied.borrow() || st.stops.refusing(&self.scope()).is_some() {
+            true => Err(Refusal::Stopped),
+            false => Ok(()),
+        }
+    }
+
     /// The seen ids still inside their deadline. A file gone after start, or one that cannot be
     /// read, refuses this launch and every later one.
-    fn seen(&self, st: &mut State, now: u64) -> Result<Seen, Refusal> {
-        let mut seen: Seen = self.dir.held(&mut st.seen).ok_or(Refusal::Seen)?;
+    fn seen(&self, file: &mut FileState, now: u64) -> Result<Seen, Refusal> {
+        let mut seen: Seen = self.dir.held(file).ok_or(Refusal::Seen)?;
         seen.retain(|_, deadline| *deadline > now);
         Ok(seen)
     }
@@ -524,7 +583,7 @@ impl Gate {
         st.journal.note(|o| o.stop_calls += 1);
         let l = st.launchers.entry(launcher).or_default();
         l.cutoff_all = l.cutoff_all.max(through.0);
-        st.stop_where(Cut::Stopped, |r| {
+        st.stop_where(Cut::Stopped, |_, r| {
             r.launcher == launcher && r.seq <= through.0
         });
     }
@@ -536,7 +595,7 @@ impl Gate {
         let l = st.launchers.entry(launcher).or_default();
         l.dropped = true;
         l.cutoff_all = u64::MAX;
-        st.stop_where(Cut::Stopped, |r| r.launcher == launcher);
+        st.stop_where(Cut::Stopped, |_, r| r.launcher == launcher);
         st.journal.note(|o| o.dropped_launchers += 1);
     }
 
@@ -550,6 +609,7 @@ impl Gate {
     /// The launch ended on its own; a launch already cut is left as it was.
     pub fn finished(&self, invocation: InvocationId, exit: LaunchExit) {
         let mut st = self.lock();
+        st.stopping.remove(&invocation);
         if st.running.remove(&invocation).is_some() {
             st.journal.note(|o| o.exits.push((invocation, exit)));
         }
@@ -586,7 +646,7 @@ impl Gate {
             return 0;
         }
         let cut = st.running.len();
-        st.stop_where(Cut::Stopped, |_| true);
+        st.isolate_where(|_| true);
         cut
     }
 
@@ -623,7 +683,9 @@ impl Gate {
     pub fn tick(&self) {
         let mut st = self.lock();
         let now = (self.clock)();
-        st.stop_where(Cut::Deadline, |r| now.is_none_or(|now| r.deadline <= now));
+        st.stop_where(Cut::Deadline, |_, r| {
+            now.is_none_or(|now| r.deadline <= now)
+        });
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1148,8 +1210,8 @@ mod tests {
             let two = go(&g, 1, 2, &two, &bare(&two)).unwrap();
             assert_eq!(g.covered_running(), 0, "{stop:?}");
             assert_eq!(g.replace_stops(vec![stop.clone()]), 2, "{stop:?}");
-            assert_eq!(one.cut.now(), Some(Cut::Stopped), "{stop:?}");
-            assert_eq!(two.cut.now(), Some(Cut::Stopped), "{stop:?}");
+            assert_eq!(one.cut.now(), Some(Cut::Isolated), "{stop:?}");
+            assert_eq!(two.cut.now(), Some(Cut::Isolated), "{stop:?}");
             assert_eq!(g.covered_running(), 2, "a cut launch runs until it ends");
             let next = r.signed(3, None);
             assert_eq!(
@@ -1200,6 +1262,78 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_never_waits_behind_a_publish_and_the_launch_published_never_runs() {
+        let r = rig();
+        let g = Arc::new(r.open_gate().unwrap());
+        let first = r.signed(1, None);
+        let running = go(&g, 1, 1, &first, &bare(&first)).unwrap();
+        let (held, publish_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        g.after_next_persist(Box::new(move || {
+            held.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        }));
+        let second = r.signed(2, None);
+        let publishing = {
+            let g = Arc::clone(&g);
+            let credentials = bare(&second);
+            std::thread::spawn(move || go(&g, 1, 2, &second, &credentials))
+        };
+        publish_held
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second launch is publishing");
+        let (done, stopped) = std::sync::mpsc::channel();
+        let stopping = {
+            let g = Arc::clone(&g);
+            let euid = r.euid();
+            std::thread::spawn(move || {
+                g.replace_stops(vec![Resource::User(euid)]);
+                g.stop_launch(InvocationId([7; 16]));
+                done.send(()).unwrap();
+            })
+        };
+        let landed = stopped.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.send(()).unwrap();
+        assert!(landed, "the stop waited behind the publish");
+        stopping.join().unwrap();
+        assert_eq!(running.cut.now(), Some(Cut::Isolated));
+        assert_eq!(publishing.join().unwrap().unwrap_err(), Refusal::Stopped);
+        assert_eq!(g.observe().launches.len(), 1, "only the first ran");
+        assert_eq!(g.covered_running(), 1);
+        drop(running);
+        assert_eq!(g.covered_running(), 0, "the refused launch holds no place");
+    }
+
+    #[test]
+    fn an_isolation_reaches_a_launch_already_ending_under_an_ordinary_cut() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let stopped = go(&g, 1, 1, &ob, &bare(&ob)).unwrap();
+        let late = r.signed(2, None);
+        let lapsed = go(&g, 2, 1, &late, &bare(&late)).unwrap();
+        g.stop_all(launcher(1), LaunchSeq(1));
+        g.drop_launcher(launcher(2));
+        assert_eq!(stopped.cut.now(), Some(Cut::Stopped));
+        g.isolate(stopped.invocation);
+        assert_eq!(stopped.cut.now(), Some(Cut::Isolated));
+        assert_eq!(lapsed.cut.now(), Some(Cut::Stopped), "only the one named");
+        g.stop_all(launcher(1), LaunchSeq(1));
+        assert_eq!(
+            stopped.cut.now(),
+            Some(Cut::Isolated),
+            "never back to ordinary"
+        );
+        g.finished(lapsed.invocation, LaunchExit::Stopped);
+        g.replace_stops(vec![Resource::Site]);
+        assert_eq!(
+            lapsed.cut.now(),
+            Some(Cut::Stopped),
+            "a finished launch is forgotten"
+        );
+    }
+
+    #[test]
     fn a_stop_for_another_uid_cuts_nothing() {
         let r = rig();
         let g = r.open_gate().unwrap();
@@ -1221,7 +1355,7 @@ mod tests {
         let mut applying = feed.apply(stop_state(1, vec![Resource::User(r.euid())]));
         assert_eq!(
             running.cut.now(),
-            Some(Cut::Stopped),
+            Some(Cut::Isolated),
             "cut before any await"
         );
         assert!(!feed.settled());
@@ -1258,7 +1392,7 @@ mod tests {
         let stopping = feed.stop_everything();
         assert_eq!(
             running.cut.now(),
-            Some(Cut::Stopped),
+            Some(Cut::Isolated),
             "cut before any await"
         );
         let next = r.signed(2, None);
