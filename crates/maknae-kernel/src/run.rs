@@ -602,6 +602,9 @@ const DRAIN_ABORT_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Bound on shutdown's wait for a reload's turn. A reload committing past it may still
 /// publish and append its records after the stop record.
 const RELOAD_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a reload that removes an agent waits for the components told of it to apply its
+/// stop; below `BLOCKING_OPERATION_TIMEOUT`, so an edit waiting for the turn still lands.
+const REMOVAL_APPLIED_WITHIN: Duration = Duration::from_secs(2);
 
 /// Close `stream` (TLS close_notify + FIN) within [`STREAM_CLOSE_TIMEOUT`], abandoning
 /// the close on elapse (the stream is dropped regardless, which closes the fd). Every
@@ -9100,6 +9103,7 @@ where
                 replaced: std::sync::Mutex::default(),
                 newly_pending: std::sync::Mutex::default(),
                 newly_lost: std::sync::Mutex::default(),
+                removing: std::sync::Mutex::default(),
             };
             let mut stopping = self.stopping.subscribe();
             let stopped = async move {
@@ -10699,6 +10703,7 @@ struct ReloadIo<'a, B: maknae_authz_basic::Baseline, E> {
     /// The pending set an install published with a new hash, to be recorded.
     newly_pending: std::sync::Mutex<Option<crate::baseline::PendingSet>>,
     newly_lost: std::sync::Mutex<Option<String>>,
+    removing: std::sync::Mutex<Option<crate::desired::Removing>>,
 }
 
 /// The files read and validated as a start reads them: the sections, or why they
@@ -10947,6 +10952,32 @@ where
 {
     type Candidate = ReloadCandidate;
 
+    /// An agent the candidate no longer enrolls at its uid is stopped whole, and the
+    /// components told of it given `REMOVAL_APPLIED_WITHIN` to apply that, before it goes.
+    async fn before_install(&self, candidate: &ReloadCandidate) {
+        let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&self.reloader.authorizer));
+        let next: std::collections::BTreeSet<(u32, String)> =
+            candidate.snapshot.agents().into_iter().collect();
+        let removed: std::collections::BTreeSet<maknae_config::AgentId> =
+            crate::enrollment::EnrollmentView::agents(&view)
+                .into_iter()
+                .filter(|(id, uid)| !next.contains(&(*uid, id.as_str().to_owned())))
+                .map(|(id, _)| id)
+                .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let removing = self
+            .reloader
+            .desired
+            .stop_before_removal(&self.reloader.tasks, &view, removed, REMOVAL_APPLIED_WITHIN)
+            .await;
+        *self
+            .removing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(removing);
+    }
+
     /// The published set follows the snapshot, not atomically with it: for that
     /// instant `admin.status` and the subject list's unbound and unresolved rows
     /// report the previous load.
@@ -10958,6 +10989,12 @@ where
         );
         self.reloader
             .install_and_reconcile(Some(candidate.snapshot));
+        drop(
+            self.removing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
         *self
             .reloader
             .banner
@@ -34459,6 +34496,280 @@ mod agent_listener_tests {
     }
 
     /// The agent's session carrying its desired state (#875).
+    mod removal {
+        use super::*;
+        use crate::desired::Component;
+        use maknae_proto::desired::{Ack, Applied, Resource, StandingDown, StandingUp};
+        use maknae_vault::framed::{read_framed, write_framed};
+        use maknae_vault::Audience;
+
+        #[derive(Clone, Copy)]
+        enum Answer {
+            Applies,
+            Mute,
+        }
+
+        /// The uid hobi was enrolled at when the member was told to stop him, once per stop.
+        type Told = Arc<std::sync::Mutex<Vec<Option<u32>>>>;
+
+        /// Hobi's enrolled uid in the installed snapshot.
+        type Enrolled = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
+
+        struct Member(tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+        impl crate::desired::link::StandingDial for Member {
+            fn open(
+                &self,
+            ) -> crate::launch_order::BoxFuture<'_, Result<crate::desired::link::StandingIo, String>>
+            {
+                let (ours, theirs) = tokio::io::duplex(1 << 16);
+                let _ = self.0.send(theirs);
+                Box::pin(async move { Ok(Box::new(ours) as crate::desired::link::StandingIo) })
+            }
+        }
+
+        /// A member standing in for the work it holds: a launch at the agents' runner, a model
+        /// turn at egress, a tunnel at the proxy. It answers hobi's stop after `APPLY_TAKES`,
+        /// or never.
+        fn member(
+            c: &Component,
+            answer: Answer,
+            enrolled: Enrolled,
+        ) -> (Arc<dyn crate::desired::link::StandingDial>, Told) {
+            let (tx, mut sessions) = tokio::sync::mpsc::unbounded_channel();
+            let told: Told = Arc::default();
+            let record = Arc::clone(&told);
+            let c = c.clone();
+            tokio::spawn(async move {
+                while let Some(mut io) = sessions.recv().await {
+                    let opened = match &c {
+                        Component::Egress => read_framed::<maknae_proto::EgressOrder, _>(&mut io)
+                            .await
+                            .map(drop),
+                        Component::Runner(_) => {
+                            read_framed::<maknae_proto::run_order::RunUp, _>(&mut io)
+                                .await
+                                .map(drop)
+                        }
+                        _ => Ok(()),
+                    };
+                    if opened.is_err() {
+                        continue;
+                    }
+                    while let Ok(down) = read_framed::<StandingDown, _>(&mut io).await {
+                        let StandingDown::State(state) = down else {
+                            continue;
+                        };
+                        if !state.stopped.contains(&Resource::Agent("hobi".into())) {
+                            continue;
+                        }
+                        record.lock().unwrap().push(enrolled());
+                        if matches!(answer, Answer::Mute) {
+                            continue;
+                        }
+                        tokio::time::sleep(APPLY_TAKES).await;
+                        let ack = Ack {
+                            epoch: state.epoch,
+                            received: state.generation,
+                            applied: Applied::Through(state.generation),
+                        };
+                        let _ = write_framed(&mut io, &StandingUp::Ack(ack)).await;
+                    }
+                }
+            });
+            (Arc::new(Member(tx)), told)
+        }
+
+        const APPLY_TAKES: Duration = Duration::from_millis(300);
+
+        struct Members {
+            fx: Fx,
+            told: Vec<(Component, Told)>,
+        }
+
+        /// Hobi enrolled with a working task, and each member linked and sent its first state.
+        async fn hobi_with(
+            tag: &str,
+            answers: &[(Component, Answer)],
+        ) -> (Members, maknae_proto::TaskId) {
+            let slot: Arc<std::sync::OnceLock<Enrolled>> = Arc::default();
+            let lookup = Arc::clone(&slot);
+            let enrolled: Enrolled = Arc::new(move || lookup.get().and_then(|f| f()));
+            let mut dials = std::collections::BTreeMap::new();
+            let mut told = Vec::new();
+            for (c, answer) in answers {
+                let (dial, t) = member(c, *answer, Arc::clone(&enrolled));
+                dials.insert(c.clone(), dial);
+                told.push((c.clone(), t));
+            }
+            let fx = fixture_with(
+                tag,
+                Opts {
+                    dials,
+                    ..Opts::default()
+                },
+            )
+            .await;
+            fx.baseline().set_hosts(crate::test_fixtures::BTS_HOSTS);
+            let authorizer = Arc::clone(&fx.reloader.authorizer);
+            let _ = slot.set(Arc::new(move || {
+                authorizer.baseline().snapshot().agent_uid("hobi")
+            }));
+            fx.write_agent("hobi", "hobi-svc", HOBI_UID, "user");
+            reload(&fx).await;
+            let task = crate::test_fixtures::cited_task_in(
+                &fx.reloader.tasks,
+                "hobi",
+                HOBI_UID,
+                Vec::new(),
+            )
+            .signed
+            .task
+            .task_id;
+            fx.reloader.desired.refresh(
+                &fx.reloader.tasks,
+                &crate::enrollment::SnapshotEnrollment(Arc::clone(&fx.reloader.authorizer)),
+            );
+            let links = Arc::clone(&fx.reloader.links);
+            let all: Vec<Component> = answers.iter().map(|(c, _)| c.clone()).collect();
+            until("every member is linked", || {
+                all.iter().all(|c| links.desired().is_open(c))
+            })
+            .await;
+            (Members { fx, told }, task)
+        }
+
+        fn told(m: &[(Component, Told)], c: &Component) -> Vec<Option<u32>> {
+            m.iter()
+                .find(|(t, _)| t == c)
+                .map(|(_, t)| t.lock().unwrap().clone())
+                .unwrap_or_default()
+        }
+
+        fn nothing_held_for_hobi(fx: &Fx) {
+            let held = fx.reloader.desired.held();
+            assert!(
+                !held.iter().any(|c| matches!(c,
+                    Component::Agent { agent, .. } | Component::Helper { agent, .. }
+                        if agent.as_str() == "hobi")),
+                "{held:?}"
+            );
+        }
+
+        fn three() -> [Component; 3] {
+            [
+                Component::Runner(Audience::Agents),
+                Component::Egress,
+                Component::Proxy,
+            ]
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_that_removes_an_agent_installs_only_once_each_member_has_applied_its_stop(
+        ) {
+            let answers = three().map(|c| (c, Answer::Applies));
+            let (m, _task) = hobi_with("removal-applied", &answers).await;
+            m.fx.remove_enrollment("hobi");
+            let began = std::time::Instant::now();
+            reload(&m.fx).await;
+            let took = began.elapsed();
+            assert!(
+                took >= APPLY_TAKES && took < REMOVAL_APPLIED_WITHIN,
+                "it installs once every member has applied: {took:?}"
+            );
+            for c in three() {
+                assert_eq!(
+                    told(&m.told, &c).first(),
+                    Some(&Some(HOBI_UID)),
+                    "{c:?} was told to stop hobi while he was still enrolled"
+                );
+            }
+            assert_eq!(
+                m.fx.reloader
+                    .authorizer
+                    .baseline()
+                    .snapshot()
+                    .agent_uid("hobi"),
+                None
+            );
+            nothing_held_for_hobi(&m.fx);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_mute_member_holds_the_removal_no_longer_than_the_bound_and_is_still_owed_the_cut(
+        ) {
+            let answers = [
+                (Component::Egress, Answer::Mute),
+                (Component::Proxy, Answer::Applies),
+            ];
+            let (Members { fx, told: members }, task) = hobi_with("removal-mute", &answers).await;
+            fx.remove_enrollment("hobi");
+            let fx = Arc::new(fx);
+            let reloading = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move {
+                    let began = std::time::Instant::now();
+                    reload(&fx).await;
+                    (began.elapsed(), std::time::Instant::now())
+                })
+            };
+            tokio::time::sleep(APPLY_TAKES).await;
+            let contained = fx
+                .live(
+                    crate::containment::LiveOp::Edit(maknae_config::LiveEdit::Contain(
+                        maknae_config::BindingEntry::Uid(4242),
+                    )),
+                    crate::containment::LiveCheck::None,
+                )
+                .await;
+            let landed = std::time::Instant::now();
+            assert!(
+                matches!(contained, Ok(LiveApplied::Committed { .. })),
+                "{contained:?}"
+            );
+            let (took, installed) = reloading.await.unwrap();
+            assert!(took >= REMOVAL_APPLIED_WITHIN, "{took:?}");
+            assert!(
+                took < REMOVAL_APPLIED_WITHIN + Duration::from_secs(2),
+                "{took:?}"
+            );
+            assert!(landed >= installed, "the containment waited for the turn");
+            assert_eq!(
+                told(&members, &Component::Egress).first(),
+                Some(&Some(HOBI_UID))
+            );
+            assert!(
+                fx.reloader
+                    .desired
+                    .owed_of(&task)
+                    .unwrap_or_default()
+                    .contains(&Component::Egress),
+                "the mute member still owes the task's cut"
+            );
+            nothing_held_for_hobi(&fx);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_move_to_another_uid_stops_the_agent_at_its_old_uid_before_it_installs() {
+            let answers = three().map(|c| (c, Answer::Applies));
+            let (m, _task) = hobi_with("removal-moved", &answers).await;
+            m.fx.write_agent("hobi", "jin-svc", 2002, "user");
+            reload(&m.fx).await;
+            for c in three() {
+                assert_eq!(told(&m.told, &c).first(), Some(&Some(HOBI_UID)), "{c:?}");
+            }
+            let held = m.fx.reloader.desired.held();
+            assert!(held.contains(&Component::Agent {
+                agent: hobi(),
+                uid: 2002
+            }));
+            assert!(!held.contains(&Component::Agent {
+                agent: hobi(),
+                uid: HOBI_UID
+            }));
+        }
+    }
+
     mod state {
         use super::*;
         use maknae_proto::desired::{Ack, AgentResource, Applied, State};

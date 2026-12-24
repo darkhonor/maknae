@@ -132,7 +132,6 @@ impl Status {
         self.woken.notified().await;
     }
 
-    #[cfg(test)]
     pub(crate) fn lost(&self, c: &Component) -> Option<bool> {
         self.lock().entries.get(c).map(|e| e.lost)
     }

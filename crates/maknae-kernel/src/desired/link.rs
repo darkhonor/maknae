@@ -426,6 +426,22 @@ fn whole(state: &State<Resource>) -> StandingDown {
 
 /// One session on an open connection: the opening frame, the whole state, then each change,
 /// and a beat or the state again each `CONTROL_POLL_EVERY`.
+/// Marks `c`'s link session open for as long as it lives.
+struct Open<'a>(&'a Desired, &'a Component);
+
+impl<'a> Open<'a> {
+    fn new(desired: &'a Desired, c: &'a Component) -> Self {
+        desired.opened(c, true);
+        Open(desired, c)
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.opened(self.1, false);
+    }
+}
+
 async fn session(
     c: &Component,
     io: StandingIo,
@@ -443,6 +459,7 @@ async fn session(
     if !send(&mut w, &whole(&state)).await {
         return Ended::Silent;
     }
+    let _open = Open::new(desired, c);
     let mut heard = false;
     let mut resend = false;
     let mut reading = Box::pin(read_one(r));

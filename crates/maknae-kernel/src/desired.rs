@@ -2,6 +2,7 @@
 //! published to a watch per component; the cuts and generations are kept in the control store.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use maknae_config::AgentId;
 use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
@@ -159,6 +160,10 @@ struct Published {
     spent: bool,
     member: watch::Sender<Arc<State<Resource>>>,
     agent: Arc<State<AgentResource>>,
+    /// A link session to the member is open.
+    open: bool,
+    /// The highest generation the member has said it applied this run.
+    applied: u64,
 }
 
 impl Published {
@@ -182,6 +187,8 @@ impl Published {
                 generation,
                 stopped: Vec::new(),
             }),
+            open: false,
+            applied: 0,
         };
         p.send(epoch, c);
         p
@@ -320,6 +327,8 @@ struct Inner {
     acked: BTreeMap<AgentId, AckedStops>,
     /// Each component published since the recorder last read, with what it held before.
     unrecorded: BTreeMap<Component, (u64, Vec<Resource>)>,
+    /// Agents a reload is removing, stopped whole until it installs.
+    removing: BTreeSet<AgentId>,
 }
 
 impl Inner {
@@ -478,6 +487,7 @@ pub struct Desired {
     wake: tokio::sync::Notify,
     unsaved: tokio::sync::Notify,
     changed: tokio::sync::Notify,
+    applied: tokio::sync::Notify,
     status: Arc<Status>,
     site: std::sync::atomic::AtomicBool,
 }
@@ -512,9 +522,73 @@ impl Desired {
             wake: tokio::sync::Notify::new(),
             unsaved: tokio::sync::Notify::new(),
             changed: tokio::sync::Notify::new(),
+            applied: tokio::sync::Notify::new(),
             status: Arc::default(),
             site: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_open(&self, c: &Component) -> bool {
+        self.lock().published.get(c).is_some_and(|p| p.open)
+    }
+
+    /// Whether a link session to `c` is open.
+    pub(crate) fn opened(&self, c: &Component, open: bool) {
+        if let Some(p) = self.lock().published.get_mut(c) {
+            p.open = open;
+        }
+    }
+
+    /// Stops `agents` whole on every component and waits, at most `within`, until each
+    /// component with an open link that is told of them, and not lost, has applied that
+    /// state. They stay stopped until the returned guard is dropped.
+    pub(crate) async fn stop_before_removal(
+        self: &Arc<Self>,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        agents: BTreeSet<AgentId>,
+        within: Duration,
+    ) -> Removing {
+        let guard = Removing(Arc::clone(self));
+        self.lock().removing.extend(agents.iter().cloned());
+        self.refresh(tasks, view);
+        let due: BTreeMap<Component, u64> = {
+            let inner = self.lock();
+            inner
+                .held
+                .iter()
+                .filter(|c| agents.iter().any(|a| project::routes_agent(c, a)))
+                .filter_map(|c| {
+                    let p = inner.published.get(c)?;
+                    p.open.then(|| (c.clone(), p.generation))
+                })
+                .collect()
+        };
+        let settled = || {
+            let inner = self.lock();
+            due.iter().all(|(c, g)| {
+                inner
+                    .published
+                    .get(c)
+                    .is_none_or(|p| !p.open || p.applied >= *g)
+                    || self.status.lost(c) != Some(false)
+            })
+        };
+        let _ = tokio::time::timeout(within, async {
+            loop {
+                let applied = self.applied.notified();
+                if settled() {
+                    return;
+                }
+                tokio::select! {
+                    () = applied => {}
+                    () = tokio::time::sleep(maknae_proto::CONTROL_POLL_EVERY) => {}
+                }
+            }
+        })
+        .await;
+        guard
     }
 
     /// One per kernel run: never stored, never 0.
@@ -666,6 +740,7 @@ impl Desired {
                 break;
             }
         }
+        facts.agents.extend(self.lock().removing.iter().cloned());
         let changes = self.pass(&facts, cuts, read_after);
         ring(tasks, &changes);
         changes
@@ -721,6 +796,8 @@ impl Desired {
                 inner.dirty.insert(c.clone());
                 Acked::Passed { to }
             } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
+                p.applied = generation;
+                self.applied.notify_waiters();
                 let content = p.content.clone();
                 if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &content) {
                     if inner.held.contains(c) {
@@ -1006,5 +1083,14 @@ impl CutLog for Desired {
             }
         }
         self.save_cuts()
+    }
+}
+
+/// Keeps a reload's removed agents stopped whole; dropped once it has installed.
+pub(crate) struct Removing(Arc<Desired>);
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        self.0.lock().removing.clear();
     }
 }
