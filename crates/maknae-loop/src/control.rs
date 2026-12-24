@@ -38,7 +38,8 @@ impl<S> Drop for Session<S> {
 }
 
 /// Forwards each frame the kernel sends, and one that cannot be read as a control frame as
-/// `Undecodable`, after which it stops; the channel closes at the stream's end.
+/// `Undecodable`; the channel closes at the stream's end. The session is dropped on
+/// `Undecodable`, which ends this task.
 async fn read_downs<S: AsyncRead>(mut reader: ReadHalf<S>, downs: mpsc::Sender<Down>) {
     let caps = FrameCaps {
         control: control_state_cap(),
@@ -62,8 +63,7 @@ async fn read_downs<S: AsyncRead>(mut reader: ReadHalf<S>, downs: mpsc::Sender<D
                 | ProtoFrameError::UnexpectedClass { .. },
             ) => Down::Undecodable,
         };
-        let last = matches!(down, Down::Undecodable);
-        if downs.send(down).await.is_err() || last {
+        if downs.send(down).await.is_err() {
             return;
         }
     }
@@ -649,10 +649,16 @@ mod tests {
         ControlLink::new(k, TransportConfig::default())
     }
 
+    /// Far more dials or polls than any test makes, so a link that never waits ends.
+    const DIALS_MAX: usize = 20_000;
+
     impl Dial for Kernel {
         type Stream = tokio::io::DuplexStream;
         fn dial(&self) -> impl Future<Output = Result<Self::Stream, VaultError>> + Send {
-            self.dials.lock().unwrap().push(tokio::time::Instant::now());
+            let mut dials = self.dials.lock().unwrap();
+            assert!(dials.len() < DIALS_MAX, "the link dialled without waiting");
+            dials.push(tokio::time::Instant::now());
+            drop(dials);
             let accept = self.outcomes.lock().unwrap().pop_front().unwrap_or(false);
             let dialled = if accept {
                 let (client, server) = tokio::io::duplex(1 << 16);
@@ -961,12 +967,15 @@ mod tests {
     }
 
     /// One seat for the agent: a newer connection closes the one before it.
+    /// It answers at most `DIALS_MAX` polls in all, so a link that never waits is cut off.
     fn one_seat(mut conns: Conns) -> AbortOnDrop {
         AbortOnDrop(tokio::spawn(async move {
+            let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut seated: Option<AbortOnDrop> = None;
             while let Some(mut k) = conns.recv().await {
+                let served = Arc::clone(&served);
                 seated = Some(AbortOnDrop(tokio::spawn(async move {
-                    loop {
+                    while served.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < DIALS_MAX {
                         next_poll(&mut k).await;
                         reply(&mut k, nothing(1)).await;
                     }
