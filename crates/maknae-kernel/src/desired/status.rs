@@ -95,6 +95,13 @@ impl Status {
     }
 
     /// An answer from `c`: an ack on its link, or an agent's poll.
+    /// `c` is reached somewhere new: absent until its first answer there.
+    pub(crate) fn reset(&self, c: &Component) {
+        if let Some(entry) = self.lock().entries.get_mut(c) {
+            *entry = Entry::default();
+        }
+    }
+
     pub fn exchanged(&self, c: &Component) {
         let mut inner = self.lock();
         let kernel_lost = inner.kernel_lost;

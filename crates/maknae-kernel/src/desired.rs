@@ -278,6 +278,7 @@ struct Inner {
     cuts_saved: u64,
     dirty: BTreeSet<Component>,
     acked: BTreeMap<AgentId, AckedStops>,
+    endpoints: BTreeMap<Component, u32>,
     /// Each component published since the recorder last read, with what it held before.
     unrecorded: BTreeMap<Component, (u64, Vec<Resource>)>,
 }
@@ -498,18 +499,41 @@ impl Desired {
     /// The components the kernel links. One dropped owes nothing any more and keeps its
     /// generation; one added owes every stored cut routed to it.
     pub fn reconcile(&self, held: BTreeSet<Component>) -> Vec<Change> {
-        self.reconcile_with(|_| held)
+        let endpoints = self.lock().endpoints.clone();
+        self.reconcile_at(held, endpoints)
+    }
+
+    /// As `reconcile`, with the uid each component is now reached at. A component held before
+    /// at another uid is a new endpoint: it owes every stored cut routed to it, an agent's
+    /// acknowledgements are forgotten, and an answer from the old uid is not taken.
+    pub(crate) fn reconcile_at(
+        &self,
+        held: BTreeSet<Component>,
+        endpoints: BTreeMap<Component, u32>,
+    ) -> Vec<Change> {
+        self.reconcile_with(|_| held, endpoints)
     }
 
     fn reconcile_with(
         &self,
         next: impl FnOnce(&BTreeSet<Component>) -> BTreeSet<Component>,
+        endpoints: BTreeMap<Component, u32>,
     ) -> Vec<Change> {
         let changes = {
             let mut inner = self.lock();
             let held = next(&inner.held);
             let dropped: Vec<Component> = inner.held.difference(&held).cloned().collect();
-            let added: Vec<Component> = held.difference(&inner.held).cloned().collect();
+            let moved: Vec<Component> = held
+                .intersection(&inner.held)
+                .filter(|c| {
+                    matches!(
+                        (inner.endpoints.get(*c), endpoints.get(*c)),
+                        (Some(was), Some(now)) if was != now
+                    )
+                })
+                .cloned()
+                .collect();
+            let mut added: Vec<Component> = held.difference(&inner.held).cloned().collect();
             for c in &dropped {
                 for cut in inner.cuts.values_mut() {
                     cut.owed.remove(c);
@@ -519,6 +543,16 @@ impl Desired {
                     inner.acked.remove(a);
                 }
             }
+            for c in &moved {
+                if let Component::Agent(a) = c {
+                    inner.acked.remove(a);
+                }
+            }
+            added.extend(moved);
+            inner.endpoints = endpoints
+                .into_iter()
+                .filter(|(c, _)| held.contains(c))
+                .collect();
             for c in &added {
                 for cut in inner.cuts.values_mut() {
                     if project::routes_agent(c, &cut.agent) {
@@ -629,10 +663,23 @@ impl Desired {
         Arc::clone(&self.lock().published(self.epoch, &c).agent)
     }
 
-    /// On `Retired` the component's next projection is already published.
+    /// As `acknowledged_from`, from wherever `c` is reached now.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn acknowledged(&self, c: &Component, ack: &Ack) -> Acked {
+        let from = self.lock().endpoints.get(c).copied();
+        self.acknowledged_from(c, from, ack)
+    }
+
+    /// An answer from `c` reached at uid `from`. One from any other uid than the component's
+    /// is not taken and counts as no exchange. On `Retired` the component's next projection is
+    /// already published.
+    pub fn acknowledged_from(&self, c: &Component, from: Option<u32>, ack: &Ack) -> Acked {
         let acked = {
             let mut inner = self.lock();
+            if inner.endpoints.get(c).copied() != from {
+                return Acked::Kept;
+            }
+            self.status.exchanged(c);
             let epoch = self.epoch;
             let p = inner.published(epoch, c);
             let generation = p.generation;

@@ -351,12 +351,10 @@ pub(crate) fn poll_record(
 /// state it is answered with, and a report too far ahead is refused.
 fn acknowledged_state(
     desired: &crate::desired::Desired,
-    agent: &AgentId,
+    (agent, uid): (&AgentId, u32),
     ack: &Ack,
 ) -> Result<(Arc<State<AgentResource>>, bool), String> {
-    let c = Component::Agent(agent.clone());
-    desired.status().exchanged(&c);
-    match desired.acknowledged(&c, ack) {
+    match desired.acknowledged_from(&Component::Agent(agent.clone()), Some(uid), ack) {
         Acked::Refused => Err(format!(
             "state poll refused: generation {} is beyond the kernel's {} by more than {}",
             ack.received,
@@ -649,7 +647,7 @@ where
             (rec, Payload::Notices(notices), "permit")
         }
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
-            let (state, stale) = match acknowledged_state(&agents.desired, agent, &ack) {
+            let (state, stale) = match acknowledged_state(&agents.desired, (agent, uid), &ack) {
                 Ok(taken) => taken,
                 Err(refused) => {
                     let control =
