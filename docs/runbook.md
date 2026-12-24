@@ -1929,7 +1929,7 @@ sudo jq -c 'select(.event=="control") | {ts, action, reason: .outcome.reason, co
 
 | Record | Reason | What to do |
 |---|---|---|
-| `control.state` | `<component> generation <n>`: what the component must hold stopped changed; `control.added` and `control.removed` name it. | Nothing. |
+| `control.state` | `<component> generation <n>`: what the component must hold stopped changed; `control.added` and `control.removed` name it. An entry in both came and went, or went and came back, since the last record. | Nothing. |
 | `control.channel` | `lost` | Check that member's unit and its journal. |
 | `control.channel` | `recovered` | Nothing. |
 | `control.apply` | `failed: still-running` | Work was still running 30 seconds after the stop. Check the member's journal; restart its unit if the work does not end. |

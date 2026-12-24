@@ -412,7 +412,7 @@ The other reasons stand: `disconnect` (`permit`), which also ends a session the 
 Dated as-built amendment; rides [#875](https://github.com/darkhonor/maknae/issues/875) ([ADR-0041](ADR-0041-control-plane-transport-and-identity.md), amendment 2026-12-24). Four statements.
 
 **1. The kernel's own control records.** Each has `event: control`, the kernel's uid as `source.uid`, no peer, result and posture `recorded` (none is a decision) and a `control` block. There are three actions.
-- `control.state`: what a component must hold stopped has changed. `reason` is `<component> generation <n>`; `control.added` and `control.removed` name the entries gained and lost as `task <id> run <n>`, `agent <id>`, `user <uid>` or `site`.
+- `control.state`: what a component must hold stopped has changed. `reason` is `<component> generation <n>`; `control.added` and `control.removed` name the entries gained and lost since the component's last record as `task <id> run <n>`, `agent <id>`, `user <uid>` or `site`. An entry in both lists changed more than once in between, and the record does not say which came last.
 - `control.apply`: a component's answer needs a record. `reason` is `failed: undecodable`, `failed: still-running`, `late: applied <n>s after received` (30 s or more), or `failed: generation`, with `control.code: generation`, for a report further ahead than the kernel can pass. Each is written once per generation, rising.
 - `control.channel`: `reason` is `lost` or `recovered`; `control.component` is the component, or `kernel` when every component is lost or the first one returns; `control.generation` is 0. The same line goes to the journal as `maknaed: control: <name> lost` or `recovered`.
 
