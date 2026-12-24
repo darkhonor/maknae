@@ -426,7 +426,7 @@ impl std::fmt::Display for EnrollError {
             ),
             EnrollError::MintingFailed(e) => write!(
                 f,
-                "maknaed is enrolled; enrolling the Egress Daemon and the tool runners failed: {e}"
+                "maknaed is enrolled; enrolling the Egress Daemon, the proxy and the tool runners failed: {e}"
             ),
             EnrollError::RotateDestroyFailed { mount, detail } => write!(
                 f,
@@ -770,6 +770,9 @@ pub struct EnrollArgs {
     /// The AppRole auth mount the tool runners log in through (persisted into the daemon config).
     #[arg(long, default_value_t = maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT.to_string())]
     pub runner_approle_mount: String,
+    /// The AppRole auth mount the proxy logs in through (persisted into `proxy/plane.yaml`).
+    #[arg(long, default_value_t = egress_minting::DEFAULT_PROXY_MOUNT.to_string())]
+    pub proxy_approle_mount: String,
     /// The intermediate PKI mount (always persisted).
     #[arg(long, default_value_t = maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string())]
     pub pki_int_mount: String,
@@ -1129,7 +1132,8 @@ fn user_auth_yaml(mount: &str) -> Yaml {
     ])
 }
 
-/// The Egress Daemon's plane facts, copied from the root `maknae.yaml` it may not read.
+/// A member's plane facts (the Egress Daemon's, the proxy's), copied from the root `maknae.yaml`
+/// it may not read.
 struct EgressPlaneFacts<'a> {
     trust_domain: &'a str,
     pki_int_mount: &'a str,
@@ -1144,25 +1148,62 @@ fn build_egress_bounds_yaml(
     user_prefix: &str,
 ) -> String {
     artifact_write::emit_yaml(artifact_write::yaml_map(vec![
-        (
-            "vault",
-            artifact_write::yaml_map(vec![
-                ("addr", Yaml::String(vault_addr.to_string())),
-                ("trust_domain", Yaml::String(plane.trust_domain.to_string())),
-                (
-                    "pki_int_mount",
-                    Yaml::String(plane.pki_int_mount.to_string()),
-                ),
-                ("plane_key", Yaml::String(plane.plane_key.to_string())),
-                (
-                    "approle_mount",
-                    Yaml::String(plane.approle_mount.to_string()),
-                ),
-            ]),
-        ),
+        ("vault", plane_vault_section(vault_addr, plane)),
         ("kv_mount", Yaml::String(kv_mount.to_string())),
         ("user_prefix", Yaml::String(user_prefix.to_string())),
     ]))
+}
+
+fn plane_vault_section(vault_addr: &str, plane: &EgressPlaneFacts<'_>) -> Yaml {
+    artifact_write::yaml_map(vec![
+        ("addr", Yaml::String(vault_addr.to_string())),
+        ("trust_domain", Yaml::String(plane.trust_domain.to_string())),
+        (
+            "pki_int_mount",
+            Yaml::String(plane.pki_int_mount.to_string()),
+        ),
+        ("plane_key", Yaml::String(plane.plane_key.to_string())),
+        (
+            "approle_mount",
+            Yaml::String(plane.approle_mount.to_string()),
+        ),
+    ])
+}
+
+fn build_proxy_plane_yaml(vault_addr: &str, plane: &EgressPlaneFacts<'_>) -> String {
+    artifact_write::emit_yaml(artifact_write::yaml_map(vec![(
+        "vault",
+        plane_vault_section(vault_addr, plane),
+    )]))
+}
+
+/// The proxy's directory and the files enroll writes into it, with their bytes; its role id and
+/// SecretID are written once the proxy is enrolled as a member.
+fn proxy_files(
+    vault_addr: &str,
+    plane: &EgressPlaneFacts<'_>,
+    vault_ca_pem: &[u8],
+    root_ca_pem: &str,
+    int_ca_pem: &str,
+) -> (Vec<artifact_table::Artifact>, BTreeMap<PathBuf, Vec<u8>>) {
+    use artifact_table::ContentKind;
+    let mut rows = Vec::new();
+    let mut contents = BTreeMap::new();
+    for row in artifact_table::proxy_rows() {
+        let bytes = match row.content {
+            ContentKind::Dir => None,
+            ContentKind::ProxyPlane => Some(build_proxy_plane_yaml(vault_addr, plane).into_bytes()),
+            ContentKind::ProxyVaultCaCopy => Some(vault_ca_pem.to_vec()),
+            ContentKind::ProxyRootCaCopy => Some(root_ca_pem.as_bytes().to_vec()),
+            ContentKind::ProxyIntCaCopy => Some(int_ca_pem.as_bytes().to_vec()),
+            _ => continue,
+        };
+        if let Some(bytes) = bytes {
+            contents.insert(row.path.clone(), bytes);
+        }
+        rows.push(row);
+    }
+    (rows, contents)
 }
 
 fn build_enroll_state_yaml(now: u64, mount: &str, records: &[(String, String)]) -> String {
@@ -2781,7 +2822,12 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     check_vault_reachable(vault_addr)?;
     let seal_home = seal_pub_home(macos, read_os_release)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
-    let (minting, runners) = member_plan(args, macos)
+    let member_files = egress_minting::MintingFiles::host(&artifact_write::RealOwnerResolver {
+        operator_uid: operator.uid,
+        operator_gid: operator.gid,
+    })
+    .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
+    let (minting, runners) = member_plan(args, macos, &member_files)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
     // Daemon-surface gate, pre-mint: Linux's TPM2 round-trip; macOS's release checks.
@@ -2801,18 +2847,9 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 })?;
                 keychain_write::check_install_path(&me)?;
                 let team = keychain_write::own_team().await?;
-                for (bin, plane) in [
-                    (
-                        keychain_write::DAEMON_BINARY,
-                        maknae_vault::KeychainPlane::Daemon,
-                    ),
-                    (
-                        keychain_write::EGRESS_BINARY,
-                        maknae_vault::KeychainPlane::Egress,
-                    ),
-                ] {
+                for (bin, identifier) in egress_minting::release_binaries(&runners) {
                     keychain_write::check_install_path(Path::new(bin))?;
-                    keychain_write::verify_release(bin, plane.service(), &team).await?;
+                    keychain_write::verify_release(bin, identifier, &team).await?;
                 }
                 Ok::<String, EnrollError>(team)
             }
@@ -2935,15 +2972,9 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     .await
     {
         Ok(summary) => {
-            let resolver = artifact_write::RealOwnerResolver {
-                operator_uid: operator.uid,
-                operator_gid: operator.gid,
-            };
-            let files = egress_minting::MintingFiles::host(&resolver)
-                .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
             place_members(
                 locale,
-                &files,
+                &member_files,
                 &agent_access::Host,
                 |member| egress_minting::RealMintingOps {
                     client: &client,
@@ -2953,6 +2984,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                     release_team: &release_team,
                 },
                 &minting,
+                &args.proxy_approle_mount,
                 &runners,
                 &args.runner_approle_mount,
                 summary,
@@ -2993,6 +3025,7 @@ fn check_member_mounts(
         &[
             ("maknaed", &args.approle_mount),
             ("the tool runner", &args.runner_approle_mount),
+            ("the proxy", &args.proxy_approle_mount),
         ],
         agent_mounts,
     )?;
@@ -3002,6 +3035,17 @@ fn check_member_mounts(
         &[
             ("maknaed", &args.approle_mount),
             ("the Egress Daemon", egress_mount),
+            ("the proxy", &args.proxy_approle_mount),
+        ],
+        agent_mounts,
+    )?;
+    egress_minting::check_mount(
+        "--proxy-approle-mount",
+        &args.proxy_approle_mount,
+        &[
+            ("maknaed", &args.approle_mount),
+            ("the Egress Daemon", egress_mount),
+            ("the tool runner", &args.runner_approle_mount),
         ],
         agent_mounts,
     )
@@ -3010,6 +3054,7 @@ fn check_member_mounts(
 fn member_plan(
     args: &EnrollArgs,
     macos: bool,
+    files: &egress_minting::MintingFiles,
 ) -> Result<(egress_minting::MintingYaml, Vec<maknae_vault::Audience>), EnrollError> {
     let yaml = egress_minting::load(&egress_minting::minting_path())?;
     #[cfg(target_os = "macos")]
@@ -3019,6 +3064,13 @@ fn member_plan(
     let agent_mounts = agent::recorded_agent_mounts()?;
     check_member_mounts(yaml.mount(), args, &agent_mounts)?;
     let runners = runner_audiences(macos, read_runtime_mode(&crate::login::launch_path())?);
+    egress_minting::check_planned_mounts(
+        files,
+        yaml.mount(),
+        &args.proxy_approle_mount,
+        &runners,
+        &args.runner_approle_mount,
+    )?;
     Ok((yaml, runners))
 }
 
@@ -3030,14 +3082,17 @@ async fn place_members<O: egress_minting::MintingOps>(
     run: &dyn agent_access::Run,
     ops: impl Fn(egress_minting::Member) -> O,
     yaml: &egress_minting::MintingYaml,
+    proxy_mount: &str,
     runners: &[maknae_vault::Audience],
     runner_mount: &str,
     summary: String,
 ) -> Result<String, EnrollError> {
-    let done = egress_minting::enroll_all(ops, files, run, yaml, runners, runner_mount)
-        .await
-        .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
-    let lines: Vec<String> = done
+    let done =
+        egress_minting::enroll_all(ops, files, run, yaml, proxy_mount, runners, runner_mount)
+            .await
+            .map_err(|e| EnrollError::MintingFailed(Box::new(e)))?;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut lines: Vec<String> = done
         .iter()
         .map(|e| {
             msg(locale, MsgId::EnrollMintingEnrolled)
@@ -3046,7 +3101,24 @@ async fn place_members<O: egress_minting::MintingOps>(
                 .replace("{count}", &e.retired.to_string())
         })
         .collect();
+    #[cfg(target_os = "macos")]
+    lines.extend(restart_lines(
+        locale,
+        egress_minting::loaded_jobs(run, &done),
+    ));
     Ok(format!("{}\n{summary}", lines.join("\n")))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn restart_lines(
+    locale: Locale,
+    jobs: Vec<(egress_minting::Member, String)>,
+) -> impl Iterator<Item = String> {
+    jobs.into_iter().map(move |(member, restart)| {
+        msg(locale, MsgId::EnrollMemberRestartMacos)
+            .replace("{member}", &member.label())
+            .replace("{restart}", &restart)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3138,6 +3210,17 @@ async fn finish_enrollment(
         build_egress_bounds_yaml(vault_addr, &plane, &args.kv_mount, &args.user_prefix)
             .into_bytes(),
     );
+    let (proxy_rows, proxy_contents) = proxy_files(
+        vault_addr,
+        &EgressPlaneFacts {
+            approle_mount: &args.proxy_approle_mount,
+            ..plane
+        },
+        vault_ca_pem,
+        root_ca_pem,
+        int_ca_pem,
+    );
+    contents.extend(proxy_contents);
     contents.insert(
         etc.join("egress").join(maknae_vault::ROOT_CA_FILE),
         root_ca_pem.as_bytes().to_vec(),
@@ -3180,6 +3263,7 @@ async fn finish_enrollment(
                 && !a.path.starts_with(cli_dir)
         })
         .cloned()
+        .chain(proxy_rows)
         .collect();
     artifact_write::write_artifacts(&daemon_rows, &contents, &resolver)?;
 
@@ -3583,6 +3667,7 @@ mod tests {
             cli.args.runner_approle_mount,
             maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT
         );
+        assert_eq!(cli.args.proxy_approle_mount, "maknae-proxy-approle");
     }
 
     #[test]
@@ -3614,6 +3699,56 @@ mod tests {
         )
         .is_err());
         assert!(check_member_mounts("maknae-egress-approle", &args("auth/runner"), &[]).is_err());
+        let with_proxy = |proxy: &str| EnrollArgs {
+            proxy_approle_mount: proxy.to_string(),
+            ..default_args()
+        };
+        for (egress, proxy, clash) in [
+            ("maknae-egress-approle", "maknae-approle", "maknaed's"),
+            (
+                "maknae-egress-approle",
+                "maknae-runner-approle",
+                "the proxy's",
+            ),
+            (
+                "maknae-egress-approle",
+                "maknae-egress-approle",
+                "the proxy's",
+            ),
+            (
+                "maknae-egress-approle",
+                "/maknae-egress-approle/",
+                "the proxy's",
+            ),
+        ] {
+            let e = check_member_mounts(egress, &with_proxy(proxy), &[]).unwrap_err();
+            assert!(
+                matches!(&e, EnrollError::InvalidVaultMount(m) if m.contains(&format!("also {clash} AppRole mount"))),
+                "{egress} {proxy}: {e:?}"
+            );
+        }
+        let e = check_member_mounts(
+            "maknae-egress-approle",
+            &EnrollArgs {
+                runner_approle_mount: "maknae-proxy-approle".to_string(),
+                ..default_args()
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::InvalidVaultMount(m) if m.starts_with("--runner-approle-mount") && m.contains("also the proxy's AppRole mount")),
+            "{e:?}"
+        );
+        let agents = vec!["maknae-proxy-approle".to_string()];
+        let e = check_member_mounts("maknae-egress-approle", &default_args(), &agents).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::InvalidVaultMount(m) if m.starts_with("--proxy-approle-mount") && m.contains("also an agent's AppRole mount")),
+            "{e:?}"
+        );
+        assert!(
+            check_member_mounts("maknae-egress-approle", &with_proxy("auth/proxy"), &[]).is_err()
+        );
     }
 
     #[test]
@@ -3621,7 +3756,7 @@ mod tests {
         let e = EnrollError::MintingFailed(Box::new(EnrollError::State("boom".into())));
         assert_eq!(
             e.to_string(),
-            "maknaed is enrolled; enrolling the Egress Daemon and the tool runners failed: boom"
+            "maknaed is enrolled; enrolling the Egress Daemon, the proxy and the tool runners failed: boom"
         );
     }
 
@@ -3690,6 +3825,18 @@ mod tests {
                     )
                 ),
             ]
+        );
+        assert_eq!(
+            loaded(include_str!(
+                "../../../../packaging/common/maknae-proxy.service"
+            )),
+            vec![(
+                maknae_vault::PROXY_SECRET_ID_CRED_NAME.to_string(),
+                path(
+                    artifact_table::proxy_rows(),
+                    artifact_table::ContentKind::SealedProxySecretId
+                )
+            )]
         );
         for (audience, unit) in [
             (
@@ -4172,6 +4319,7 @@ mod tests {
             deployment_id: Some("dev-01".to_string()),
             approle_mount: maknae_vault::DEFAULT_APPROLE_MOUNT.to_string(),
             runner_approle_mount: maknae_vault::DEFAULT_RUNNER_APPROLE_MOUNT.to_string(),
+            proxy_approle_mount: "maknae-proxy-approle".to_string(),
             pki_int_mount: maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string(),
             userpass_mount: "maknae-userpass".to_string(),
             kv_mount: "maknae-kv".to_string(),
@@ -4274,6 +4422,108 @@ mod tests {
                 vault_addr: "https://v.example:8200".to_string(),
             }
         );
+    }
+
+    fn proxy_plane() -> EgressPlaneFacts<'static> {
+        EgressPlaneFacts {
+            trust_domain: "td-sentinel",
+            pki_int_mount: "pki-sentinel",
+            plane_key: "ml-dsa-87",
+            approle_mount: "proxy-approle-sentinel",
+        }
+    }
+
+    #[test]
+    fn the_proxy_plane_file_round_trips_through_its_parser() {
+        let text = build_proxy_plane_yaml("https://v.example:8200", &proxy_plane());
+        let doc = maknae_config::load_str(&text).unwrap();
+        assert_eq!(
+            maknae_config::proxy_plane_from_document(&doc).unwrap(),
+            maknae_config::ProxyPlane {
+                vault_addr: "https://v.example:8200".into(),
+                plane: maknae_config::EgressPlane {
+                    trust_domain: "td-sentinel".into(),
+                    pki_int_mount: "pki-sentinel".into(),
+                    plane_key: "ml-dsa-87".into(),
+                    approle_mount: "proxy-approle-sentinel".into(),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn enroll_writes_the_proxys_rows_on_linux_and_macos() {
+        let (rows, contents) = proxy_files(
+            "https://v.example:8200",
+            &proxy_plane(),
+            b"VAULT-CA-SENTINEL",
+            "ROOT-CA-SENTINEL",
+            "INT-CA-SENTINEL",
+        );
+        let names: Vec<_> = rows.iter().map(|a| a.path.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                "/etc/maknae/proxy",
+                "/etc/maknae/proxy/plane.yaml",
+                "/etc/maknae/proxy/vault-ca.crt",
+                "/etc/maknae/proxy/maknae-root-ca.crt",
+                "/etc/maknae/proxy/maknae-int-ca.crt",
+            ]
+            .map(PathBuf::from)
+        );
+        let mut files = names[1..].to_vec();
+        files.sort();
+        assert_eq!(contents.keys().cloned().collect::<Vec<_>>(), files);
+        let (scratch, _) = agent::tests::scratch_anchor("proxy-files");
+        let rebase = |p: &Path| scratch.join(p.strip_prefix("/etc/maknae").unwrap());
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|a| artifact_table::Artifact {
+                path: rebase(&a.path),
+                ..a
+            })
+            .collect();
+        let contents: BTreeMap<_, _> = contents.into_iter().map(|(p, b)| (rebase(&p), b)).collect();
+        struct Mine;
+        impl artifact_write::OwnerResolver for Mine {
+            fn resolve(
+                &self,
+                _: artifact_table::Owner,
+            ) -> Result<(Option<nix::unistd::Uid>, Option<nix::unistd::Gid>), EnrollError>
+            {
+                Ok((None, None))
+            }
+        }
+        artifact_write::write_artifacts(&rows, &contents, &Mine).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let dir = scratch.join("proxy");
+        assert_eq!(mode(&dir), 0o750);
+        for (name, want) in [
+            ("vault-ca.crt", "VAULT-CA-SENTINEL"),
+            ("maknae-root-ca.crt", "ROOT-CA-SENTINEL"),
+            ("maknae-int-ca.crt", "INT-CA-SENTINEL"),
+        ] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), want);
+            assert_eq!(mode(&dir.join(name)), 0o640, "{name}");
+        }
+        let plane_file = dir.join(maknae_config::PROXY_PLANE_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&plane_file).unwrap(),
+            build_proxy_plane_yaml("https://v.example:8200", &proxy_plane())
+        );
+        assert_eq!(mode(&plane_file), 0o640);
+        assert!(!dir.join("role-id").exists());
+        for macos in [false, true] {
+            let table = artifact_table::artifact_table(Path::new("/home/op/.maknae"), macos, false);
+            assert!(
+                !table
+                    .iter()
+                    .any(|a| a.path.starts_with("/etc/maknae/proxy")),
+                "macos={macos}: the proxy's rows are its own, written beside the table"
+            );
+        }
     }
 
     #[test]
@@ -4810,6 +5060,61 @@ mod tests {
         assert!(!maknae_policy_enforced(Ok(true), Ok(false)));
         assert!(!maknae_policy_enforced(Ok(false), Ok(true)));
         assert!(maknae_policy_enforced(err(), err()));
+    }
+
+    #[test]
+    fn the_recorded_member_mounts_are_checked_before_any_vault_step_on_the_files_enrolled() {
+        let src = include_str!("mod.rs");
+        let plan = &src[src.find("fn member_plan(").unwrap()..];
+        let plan = &plan[..plan.find("\n}\n").unwrap()];
+        assert!(plan.contains(
+            "check_planned_mounts(\n        files,\n        yaml.mount(),\n        &args.proxy_approle_mount,\n        &runners,\n        &args.runner_approle_mount,"
+        ));
+        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let plan_at = body
+            .find("member_plan(args, macos, &member_files)")
+            .unwrap();
+        assert!(plan_at < body.find("OperatorClient::new(").unwrap());
+        assert!(body[plan_at..].contains("&member_files,\n                &agent_access::Host,"));
+        assert_eq!(body.matches("MintingFiles::host(").count(), 1);
+    }
+
+    #[test]
+    fn the_macos_preflight_release_checks_every_planned_binary_after_the_plan() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let check = body
+            .find("egress_minting::release_binaries(&runners)")
+            .unwrap();
+        assert!(
+            body.find("member_plan(args, macos, &member_files)")
+                .unwrap()
+                < check
+        );
+        assert!(check < body.find("intake_token(").unwrap());
+        assert_eq!(body.matches("verify_release(").count(), 1);
+        assert!(body.contains("verify_release(bin, identifier, &team)"));
+    }
+
+    #[test]
+    fn a_loaded_member_job_gets_a_line_naming_it_and_its_restart() {
+        let jobs = vec![(
+            egress_minting::Member::Proxy,
+            "launchctl kickstart -k system/io.maknae.maknae-proxy".to_string(),
+        )];
+        for locale in [Locale::EnUs, Locale::KoKr] {
+            let lines: Vec<String> = restart_lines(locale, jobs.clone()).collect();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("the proxy"), "{}", lines[0]);
+            assert!(
+                lines[0].contains("`sudo launchctl kickstart -k system/io.maknae.maknae-proxy`"),
+                "{}",
+                lines[0]
+            );
+        }
+        assert_eq!(restart_lines(Locale::EnUs, Vec::new()).count(), 0);
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollMintingEnrolled => {
             "{member}의 SecretID를 AppRole 마운트 {mount}에 대해 봉인했어요. 이전 SecretID {count}개를 폐기했어요"
         }
+        MsgId::EnrollMemberRestartMacos => {
+            "{member}이(가) launchd에 로드되어 있고 시작할 때 읽은 SecretID를 그대로 갖고 있어요. enroll이 그 SecretID를 교체했으므로 다음 Vault 로그인이 실패해요. `sudo {restart}`로 다시 시작하세요"
+        }
         MsgId::EnrollAgentRetired => "이 에이전트의 이전 SecretID {count}개를 폐기했어요",
         MsgId::EnrollAgentReload => {
             "maknaed가 실행 중이라면 다시 불러와서 이 등록을 반영하세요: {command}"

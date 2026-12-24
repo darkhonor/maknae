@@ -1,0 +1,13 @@
+[Unit]
+Description=maknae forward proxy control socket
+Documentation=https://github.com/darkhonor/maknae
+
+[Socket]
+ListenStream=/run/maknae-proxy/control.sock
+FileDescriptorName=control
+Service=maknae-proxy.service
+SocketUser=root
+SocketGroup=_maknae
+SocketMode=0660
+DirectoryMode=0751
+RemoveOnStop=yes

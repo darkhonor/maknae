@@ -42,7 +42,7 @@ macOS on Apple Silicon, installed from the `.pkg` (`packaging/macos/README.md`).
 
 ### Every Linux host
 
-- **A TPM 2.0, or a vTPM on a VM.** `maknae enroll` seals the daemon's Vault SecretID, the kernel graph key and the Egress Daemon's sealing key to it with `systemd-creds --with-key=tpm2`, and refuses, with nothing written, when a round-trip through the TPM fails. A host with no TPM, such as a Raspberry Pi, is not a host-package target. macOS uses the System keychain instead.
+- **A TPM 2.0, or a vTPM on a VM.** `maknae enroll` seals the daemon's Vault SecretID, the kernel graph key, the Egress Daemon's sealing key and the proxy's Vault SecretID to it with `systemd-creds --with-key=tpm2`, and refuses, with nothing written, when a round-trip through the TPM fails. A host with no TPM, such as a Raspberry Pi, is not a host-package target. macOS uses the System keychain instead.
 
 ### Tool launches (Linux)
 
@@ -102,6 +102,7 @@ Linux only. Each row says which mode needs it; "both" means rootless and rootful
 - **Vault** ([runbook chapter 4](runbook.md#chapter-4--it-acts-packaged-agent-conversation-242)), holding:
   - the PKI mounts and the `maknae-kernel` role;
   - the AppRole mount `maknae-approle`, with the one AppRole `maknaed` and its policy;
+  - the AppRole mount `maknae-proxy-approle`, with the one AppRole `maknae-proxy` and the proxy's member policy;
   - the KV v2 mount `maknae-kv`, under which each user's keys live at `maknae-kv/data/<user_prefix>/<user>/…` (default `user_prefix` `maknae/users`), readable and writable only by that user's login;
   - the userpass mount `maknae-userpass`, one userpass user per local user, an identity entity `maknae-<user>` for each, and the group `maknae-users` that grants them the `maknae-user` policy;
   - the Vault CA, as a PEM file on the host.
@@ -117,7 +118,7 @@ Linux only. Each row says which mode needs it; "both" means rootless and rootful
 
 | Port | Protocol | Listener | Who connects | SELinux label (EL) | Notes |
 |---|---|---|---|---|---|
-| the Vault port in `vault.addr` (for example 8200) | TCP | Vault | `maknaed`, the Egress Daemon, each `maknae-agentd` | `maknae_vault_port_t` | the package labels it at every install and upgrade, and `maknae enroll` before it contacts Vault. **Vault cannot listen on 443**, which base policy labels `http_port_t` and the ports helper never relabels |
+| the Vault port in `vault.addr` (for example 8200) | TCP | Vault | `maknaed`, the Egress Daemon, `maknae-proxy`, each `maknae-agentd` | `maknae_vault_port_t` | the package labels it at every install and upgrade, and `maknae enroll` before it contacts Vault. **Vault cannot listen on 443**, which base policy labels `http_port_t` and the ports helper never relabels |
 | 443 | TCP | the model provider | the Egress Daemon | `http_port_t` | outbound only; which endpoint is reached is decided by the kernel over root-owned configuration |
 | 9797 on `127.0.0.1` and `[::1]` (`proxy.yaml` `listen`) | TCP | `maknae-proxy` | tool pulls, proxied tools through their relay, the web tools, agents | `maknae_proxy_port_t` | loopback only; the RPM labels 9797; a changed `listen` needs its own label and, for each agent, `maknae enroll agent <id> --refresh-access` |
 | 9798 | TCP | a rootless launch's relay, on the launch's own Podman network gateway | the tool | `maknae_relay_port_t` | the RPM labels it. Rootful launches have `--network=none` and reach the proxy through a Unix socket instead |

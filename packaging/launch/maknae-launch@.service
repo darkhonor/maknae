@@ -25,3 +25,4 @@ LimitCORE=0
 ProtectSystem=strict
 PrivateTmp=yes
 Restart=on-failure
+RestartSec=5s
