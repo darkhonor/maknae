@@ -17,6 +17,7 @@ maintainer scripts (`postinst`/`prerm`/`postrm`).
 | `/usr/bin/maknaed`, `/usr/bin/maknae`, `/usr/bin/maknae-egress`, `/usr/bin/maknae-agentd` | built binaries | `0755 root:root` |
 | `/usr/lib/systemd/system/maknaed.service` | `common/maknaed.service` | `0644` |
 | `/usr/lib/systemd/system/maknae-agent@.service` | `common/maknae-agent@.service` | `0644`; no instance enabled |
+| `/usr/lib/systemd/system/maknae-proxy.service`, `/usr/lib/systemd/system/maknae-proxy-control.socket` | `common/` | `0644`; neither enabled nor started; `postinst` restarts them on upgrade only if they are running |
 | `/usr/lib/systemd/system/maknae-policy-sync.path`, `/usr/lib/systemd/system/maknae-policy-sync.service` | `common/` | `0644`, never enabled |
 | `/usr/lib/systemd/system-preset/80-maknae.preset` | `common/80-maknae.preset` | `0644` |
 | `/usr/lib/sysusers.d/maknae.conf` | `common/maknae.sysusers` | `0644` |
@@ -47,7 +48,8 @@ in the deb — both are SELinux-N/A here. The path-attached profile
 (`apparmor/usr.bin.maknaed`) mirrors the `.te`: read-only `/etc/maknae/**`,
 `rwk` on every `/var/log/maknae/*.jsonl` trail, `rw` on the
 `/run/maknae` and `/run/maknae-agent` UDS directories and on the deputy's
-`/run/maknae-egress/egress.sock`, read of the systemd-decrypted credential under
+`/run/maknae-egress/egress.sock` and the members' control sockets `/run/maknae-egress/control.sock`
+and `/run/maknae-proxy/control.sock`, read of the systemd-decrypted credential under
 `/run/credentials/maknaed.service/`, TCP for Vault egress, and the account facts
 read per request (`/etc/passwd` and the `systemd-userdbd` Multiplexer socket). A
 discrete

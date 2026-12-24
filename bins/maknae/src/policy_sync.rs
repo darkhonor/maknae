@@ -1841,7 +1841,7 @@ mod tests {
             !post.contains("maknae-policy-sync"),
             "%post never touches the sync units"
         );
-        assert!(spec.contains("%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service"));
+        assert!(spec.contains("%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-proxy-control.socket maknae-policy-sync.path maknae-policy-sync.service"));
         for f in [
             "deb/postinst",
             "rpm/maknae.spec",

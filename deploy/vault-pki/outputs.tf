@@ -156,11 +156,26 @@ output "runner_role_ids" {
 }
 
 output "member_pki_role_names" {
-  description = "PKI role name per control-plane member (the two runners and the Egress Daemon), on the intermediate mount."
+  description = "PKI role name per control-plane member (the two runners, the Egress Daemon and the proxy), on the intermediate mount."
   value       = { for k, r in vault_pki_secret_backend_role.member : k => r.name }
 }
 
 output "helper_pki_role_names" {
   description = "PKI role name per agent id for its launch helper, on the intermediate mount."
   value       = { for id, r in vault_pki_secret_backend_role.helper : id => r.name }
+}
+
+output "proxy_approle_mount_path" {
+  description = "AppRole auth mount maknae-proxy logs in through."
+  value       = vault_auth_backend.proxy_approle.path
+}
+
+output "proxy_role_name" {
+  description = "AppRole role name for maknae-proxy."
+  value       = vault_approle_auth_backend_role.proxy.role_name
+}
+
+output "proxy_role_id" {
+  description = "AppRole RoleID for maknae-proxy. Non-secret; pair with a SecretID to log in."
+  value       = vault_approle_auth_backend_role.proxy.role_id
 }

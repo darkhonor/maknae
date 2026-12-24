@@ -54,7 +54,10 @@ found="$(ours <<<"$clean")"
 found="$(base maknae_egress_control_sock_t <<<"$clean")"
 [ -z "$found" ] && ok "maknae.te's neverallows on the egress control socket hold over the whole policy" \
   || bad "maknae.te's egress control socket neverallows fail: $found"
-base_creds='(maknaed_cred_t|maknae_egress_cred_t|maknae_agentd_cred_t)'
+found="$(base maknae_proxy_control_sock_t <<<"$clean")"
+[ -z "$found" ] && ok "maknae.te's neverallows on the proxy control socket hold over the whole policy" \
+  || bad "maknae.te's proxy control socket neverallows fail: $found"
+base_creds='(maknaed_cred_t|maknae_egress_cred_t|maknae_agentd_cred_t|maknae_proxy_cred_t)'
 found="$(base "$base_creds" <<<"$clean")"
 [ -z "$found" ] && ok "maknae.te's credential neverallows hold over the whole policy" \
   || bad "maknae.te's credential neverallows fail: $found"
@@ -84,7 +87,7 @@ quiet() {
   [ -n "$r" ] && ok "dontaudit $1 $2:$3 $4" || bad "no dontaudit $1 $2:$3 $4"
 }
 
-for H in maknaed_t maknae_agentd_t maknae_egress_t; do
+for H in maknaed_t maknae_agentd_t maknae_egress_t maknae_proxy_t; do
   has "$H" sysfs_t dir search
   has "$H" security_t dir search
   has "$H" security_t file getattr
@@ -398,6 +401,14 @@ done <<'PATHS'
 /run/maknae-launch-order/990-relay.sock maknae_launch_order_sock_t
 /run/maknae-egress/control.sock maknae_egress_control_sock_t
 /run/maknae-egress/egress.sock maknae_runtime_t
+/run/maknae-proxy/control.sock maknae_proxy_control_sock_t
+/var/run/maknae-proxy/control.sock maknae_proxy_control_sock_t
+/run/maknae-proxy maknae_runtime_t
+/etc/maknae/proxy maknae_proxy_etc_t
+/etc/maknae/proxy/plane.yaml maknae_proxy_etc_t
+/etc/maknae/proxy/role-id maknae_proxy_etc_t
+/etc/maknae/proxy.yaml maknae_proxy_config_t
+/etc/maknae/private/maknae-proxy-secret-id.cred maknae_secret_t
 /etc/maknae/private/maknae-tool-run-people-approle-id maknae_secret_t
 /etc/maknae/private/maknae-tool-run-agents-approle-id maknae_secret_t
 /etc/maknae/private/maknaed-approle-id maknae_private_t
@@ -455,7 +466,10 @@ done <<'PATHS'
 /var/run/credentials/maknae-tool-run-agent.service maknae_tool_run_agents_cred_t
 /run/credentials/maknae-tool-run-agentx.service var_run_t
 /run/credentials/maknae-launch@1001.service/maknae-agent-secret-id maknae_launch_cred_t
-/run/credentials/maknae-proxy.service var_run_t
+/run/credentials/maknae-proxy.service maknae_proxy_cred_t
+/run/credentials/maknae-proxy.service/maknae-proxy-secret-id maknae_proxy_cred_t
+/var/run/credentials/maknae-proxy.service maknae_proxy_cred_t
+/run/credentials/maknae-proxyx.service var_run_t
 /run/credentials/maknae-launch-runtime@1001.service var_run_t
 PATHS
 hd="$fc.homedirs"
@@ -550,13 +564,13 @@ for R in $runners maknae_launch_t; do
 done
 b="$(seinfo "$pol" -b maknae_tool_run_tmpfs_credentials -x 2>&1)"
 grep -qiw false <<<"$b" && ok "maknae_tool_run_tmpfs_credentials is off by default" || bad "maknae_tool_run_tmpfs_credentials default: $b"
-creds='maknaed_cred_t maknae_egress_cred_t maknae_agentd_cred_t maknae_tool_run_people_cred_t maknae_tool_run_agents_cred_t maknae_launch_cred_t'
+creds='maknaed_cred_t maknae_egress_cred_t maknae_agentd_cred_t maknae_proxy_cred_t maknae_tool_run_people_cred_t maknae_tool_run_agents_cred_t maknae_launch_cred_t'
 for c in $creds; do
   for p in add_name remove_name rmdir relabelto; do has init_t "$c" dir "$p"; done
   for p in create setattr open write rename; do has init_t "$c" file "$p"; done
 done
 for pair in maknae_tool_run_people_t:maknae_tool_run_people_cred_t maknae_tool_run_agents_t:maknae_tool_run_agents_cred_t maknae_launch_t:maknae_launch_cred_t \
-    maknaed_t:maknaed_cred_t maknae_egress_t:maknae_egress_cred_t maknae_agentd_t:maknae_agentd_cred_t; do
+    maknaed_t:maknaed_cred_t maknae_egress_t:maknae_egress_cred_t maknae_agentd_t:maknae_agentd_cred_t maknae_proxy_t:maknae_proxy_cred_t; do
   H="${pair%%:*}" own="${pair#*:}"
   has "$H" "$own" dir search
   has "$H" "$own" file read
@@ -566,9 +580,16 @@ for pair in maknae_tool_run_people_t:maknae_tool_run_people_cred_t maknae_tool_r
     never "$H" "$c" file read
   done
 done
-for H in maknae_proxy_t maknae_tool_t maknae_tool_relay_t; do
+for H in maknae_tool_t maknae_tool_relay_t; do
   for c in $creds; do never "$H" "$c" dir search; never "$H" "$c" file read; done
 done
+for p in search read; do has maknae_proxy_t maknae_proxy_etc_t dir "$p"; done
+has maknae_proxy_t maknae_proxy_etc_t file read
+has maknae_proxy_t maknae_vault_port_t tcp_socket name_connect
+for p in accept read write; do has maknae_proxy_t init_t unix_stream_socket "$p"; done
+has maknaed_t maknae_proxy_t unix_stream_socket connectto
+has maknaed_t maknae_proxy_etc_t dir search
+never maknaed_t maknae_proxy_etc_t file read
 for top in maknae_tool_run_state_top_t maknae_tool_run_run_top_t; do
   for R in $runners init_t; do has "$R" "$top" dir search; done
   for R in $runners; do for p in write add_name remove_name rename reparent rmdir create setattr; do never "$R" "$top" dir "$p"; done; done
@@ -612,7 +633,7 @@ for pair in maknae_tool_run_people_t:maknae_tool_run_agents_t maknae_tool_run_ag
   unconditional "$R" "$O" unix_stream_socket connectto && bad "$R $O:unix_stream_socket connectto is allowed unconditionally" \
     || ok "no unconditional allow $R $O:unix_stream_socket connectto"
 done
-for s in maknae_tool_run_people_sock_t maknae_tool_run_agents_sock_t maknae_launch_order_sock_t maknae_egress_control_sock_t; do
+for s in maknae_tool_run_people_sock_t maknae_tool_run_agents_sock_t maknae_launch_order_sock_t maknae_egress_control_sock_t maknae_proxy_control_sock_t; do
   for p in getattr write; do has maknaed_t "$s" sock_file "$p"; done
   for p in create unlink; do has init_t "$s" sock_file "$p"; done
   never init_t "$s" sock_file write
@@ -621,7 +642,7 @@ for s in maknae_tool_run_people_sock_t maknae_tool_run_agents_sock_t maknae_laun
     for p in write append relabelfrom relabelto unlink rename setattr link; do never "$d" "$s" sock_file "$p"; done
   done
 done
-for s in maknae_tool_run_people_sock_t maknae_tool_run_agents_sock_t maknae_launch_order_sock_t maknae_egress_control_sock_t; do
+for s in maknae_tool_run_people_sock_t maknae_tool_run_agents_sock_t maknae_launch_order_sock_t maknae_egress_control_sock_t maknae_proxy_control_sock_t; do
   for R in $runners; do
     for p in write append relabelfrom relabelto unlink rename setattr link; do never "$R" "$s" sock_file "$p"; done
   done
@@ -748,7 +769,7 @@ violation() { # $1=name $2=rule $3=source $4=class $5=store root, default $root
   for m in maknae maknae_launch; do /usr/libexec/selinux/hll/pp "$d/$m.pp" "$d/$m.cil" >/dev/null 2>&1 || :; done
   t="$(grep -Eo 'allow [a-z0-9_]+ [a-z0-9_]+:' <<<"$2" | tail -1 | awk '{print $3}' | tr -d :)"
   out="$(install "$d" 1 "${5:-}" || :)"
-  out="$(ours <<<"$out"; base maknae_egress_control_sock_t <<<"$out"; base "$base_creds" <<<"$out")"
+  out="$(ours <<<"$out"; base maknae_egress_control_sock_t <<<"$out"; base maknae_proxy_control_sock_t <<<"$out"; base "$base_creds" <<<"$out")"
   while read -r line; do
     covers "$(awk '{print $3}' <<<"$line")" "$t" "$d" && { hit="$line"; break; }
   done < <(grep -Eo "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" | sed 's/^ *//')
@@ -836,6 +857,14 @@ violation tool-runner-sock-relabel 'allow maknae_tool_t maknae_tool_run_people_s
 violation staff-order-sock-unlink 'allow staff_t maknae_launch_order_sock_t:sock_file unlink;' staff_t sock_file
 violation helper-egress-control-relabel 'allow maknae_launch_t maknae_egress_control_sock_t:sock_file relabelto;' maknae_launch_domain sock_file
 violation agentd-egress-control-unlink 'allow maknae_agentd_t maknae_egress_control_sock_t:sock_file unlink;' maknae_agentd_t sock_file
+violation agentd-proxy-control 'allow maknae_agentd_t maknae_proxy_control_sock_t:sock_file write;' maknae_agentd_t sock_file
+violation egress-proxy-control 'allow maknae_egress_t maknae_proxy_control_sock_t:sock_file write;' maknae_egress_t sock_file
+violation runner-proxy-control 'allow maknae_tool_run_people_t maknae_proxy_control_sock_t:sock_file write;' maknae_tool_run_domain sock_file
+violation helper-proxy-control 'allow maknae_launch_t maknae_proxy_control_sock_t:sock_file relabelto;' maknae_launch_domain sock_file
+violation tool-proxy-control 'allow maknae_tool_t maknae_proxy_control_sock_t:sock_file write;' maknae_tool_t sock_file
+violation kernel-proxy-cred 'allow maknaed_t maknae_proxy_cred_t:file read;' maknaed_t file
+violation agentd-proxy-cred 'allow maknae_agentd_t maknae_proxy_cred_t:dir search;' maknae_agentd_t dir
+violation proxy-egress-cred 'gen_require(` type maknae_egress_cred_t; '"'"') allow maknae_proxy_t maknae_egress_cred_t:file read;' maknae_proxy_t file
 violation runner-kernel-cred 'gen_require(` type maknaed_cred_t; '"'"') allow maknae_tool_run_people_t maknaed_cred_t:file read;' maknae_tool_run_people_t file
 violation runner-egress-cred 'gen_require(` type maknae_egress_cred_t; '"'"') allow maknae_tool_run_agents_t maknae_egress_cred_t:dir search;' maknae_tool_run_agents_t dir
 violation runner-agent-cred 'gen_require(` type maknae_agentd_cred_t; '"'"') allow maknae_tool_run_people_t maknae_agentd_cred_t:file read;' maknae_tool_run_people_t file

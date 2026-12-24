@@ -228,9 +228,16 @@ fn launchctl(r: &dyn Run, args: &[&str]) -> Result<(), EnrollError> {
 }
 
 fn loaded(r: &dyn Run, agent: &AgentId) -> Result<bool, EnrollError> {
-    let target = target(agent);
+    job_loaded(r, &target(agent))
+}
+
+/// Whether launchd holds the job `target` (`system/<label>`).
+pub(crate) fn job_loaded(r: &dyn Run, target: &str) -> Result<bool, EnrollError> {
     let program = format!("{} print {target}", Program::Launchctl);
-    match r.run(Program::Launchctl, &["print".to_string(), target]) {
+    match r.run(
+        Program::Launchctl,
+        &["print".to_string(), target.to_string()],
+    ) {
         Ok(out) if out.ok => Ok(true),
         Ok(out) if out.code == Some(NO_SUCH_SERVICE) => Ok(false),
         Ok(out) => Err(EnrollError::Command {

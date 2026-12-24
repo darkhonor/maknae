@@ -903,6 +903,7 @@ mod tests {
                 "/run/maknae-launch-order/1001-relay.sock",
                 "/run/maknae-egress/control.sock",
                 "/run/maknae-egress/egress.sock",
+                "/run/maknae-proxy/control.sock",
                 "/run/maknae-tool-run/people/1000/l1/status",
                 "/var/lib/maknae-tool-run/people/1000/images/overlay",
             ] {
@@ -927,6 +928,7 @@ mod tests {
             "/Users/u/Library/Keychains/login.keychain-db",
             "/usr/local/var/run/maknae-egress/control.sock",
             "/usr/local/var/run/maknae-egress/egress.sock",
+            "/usr/local/var/run/maknae-proxy-control/control.sock",
         ] {
             assert!(
                 matches!(at(&l, path, Some("/Users/u"), Fold::Case), Ok(Some(_))),

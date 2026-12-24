@@ -247,7 +247,7 @@ case "$1" in
             [ -d /run/maknae-egress ] && chmod 0751 /run/maknae-egress 2>/dev/null || :
             systemctl try-restart maknae-egress.socket maknae-egress-control.socket 2>/dev/null || :
             systemctl try-restart maknae-egress.service 2>/dev/null || :
-            systemctl try-restart maknae-proxy.service 2>/dev/null || :
+            systemctl try-restart maknae-proxy-control.socket maknae-proxy.service 2>/dev/null || :
             hold_unfenced_agents || exit 1
             restart_agent_instances || exit 1
         fi

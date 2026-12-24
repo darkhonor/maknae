@@ -637,6 +637,12 @@ files = [
   "bins/maknae-proxy/src/policy.rs",
   "bins/maknae-proxy/src/screen.rs",
   "bins/maknae-proxy/src/tickets.rs",
+  # #875: the deputy's stop state. A wrong arm starts a turn, mint or reach the kernel holds
+  # stopped, leaves a covered one running, or reports a stop applied while it still runs.
+  "bins/maknae-egress/src/turns.rs",
+  # #874, #875: the deputy's control endpoint. A wrong arm serves a stranger's state, lets the
+  # kernel's orders starve its standing session, or applies a state without the seat.
+  "bins/maknae-egress/src/control.rs",
   # #806: the launch helper. A defect serves another uid, admits a launch for a launcher with
   # no open control connection, misses a stop, or holds a credential where it can reach disk.
   "bins/maknae-launch/src/boot.rs",
@@ -764,10 +770,6 @@ files = [
   # — socket I/O, with the DECISION in handle.rs (T1) and the peer-identity
   # check in maknae-io's peer_identity.rs (T1).
   "bins/maknae-egress/src/serve.rs",
-  # #874: the deputy's control-plane endpoint, plane leaf and retirement. T2: socket I/O and
-  # start-up; the admission is maknae-vault's admit.rs (T1), the accept classification
-  # maknae-launch-gate's accept.rs and the revoke's maknae-deputy's mint/admit.rs.
-  "bins/maknae-egress/src/control.rs",
   # #874: the one frame read and write every plane order and relay rides. T2: framing I/O; the
   # frame caps are maknae-proto's launch_wire.rs (T1).
   "crates/maknae-vault/src/framed.rs",
@@ -975,7 +977,7 @@ why = "#875: control.rs's test suite, a file of its own so control.rs stays read
 
 [[t3]]
 path = "bins/maknae-egress/src/test_frames.rs"
-why = "#168: test-only frame fixtures shared by serve.rs's and minting.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
+why = "#168: test-only frame fixtures shared by the crate's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in lib.rs, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-launch/src/ordered/tests.rs"
@@ -1711,6 +1713,14 @@ why = "test-only helper shared between module test suites (it exists because the
 [[t3]]
 path = "crates/maknae-io/src/lib.rs"
 why = "crate rustdoc and re-exports only; no executable production regions, so a [t1] classification hard-fails coverage_check.py's absent-from-coverage check"
+
+[[t3]]
+path = "bins/maknae-egress/src/test_support.rs"
+why = "#875: the deputy over a test's own sockets, compiled only under the test-support feature; wiring over serve.rs (T2) and control.rs (T1) with no production regions"
+
+[[t3]]
+path = "bins/maknae-egress/src/lib.rs"
+why = "#875: crate rustdoc and module declarations only; no executable production regions — same treatment as bins/maknae-launch/src/lib.rs"
 
 [[t3]]
 path = "bins/maknae-launch/src/lib.rs"

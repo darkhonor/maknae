@@ -377,6 +377,9 @@ impl Egress for SocketEgress {
             EgressSocketReply::RefusedBeforeSend | EgressSocketReply::Stopped => {
                 Err(EgressFailure::RefusedBeforeSend)
             }
+            EgressSocketReply::StoppedInFlight => {
+                Err(EgressFailure::AfterSend("stopped in flight".into()))
+            }
             EgressSocketReply::AtCapacity => Err(EgressFailure::DeputyAtCapacity),
             EgressSocketReply::Mint(_) | EgressSocketReply::Reach(_) => Err(Self::after_send(
                 Self::transport(maknae_proto::ProtoCodecError::Decode(
@@ -464,6 +467,7 @@ impl ReachEgress for SocketEgress {
                 EgressSocketReply::Prompt(_)
                 | EgressSocketReply::RefusedBeforeSend
                 | EgressSocketReply::Stopped
+                | EgressSocketReply::StoppedInFlight
                 | EgressSocketReply::Mint(_),
             ) => ReachOutcome::Unanswered(Unanswered::Unknown(
                 "a non-reach reply to a reach frame".into(),
@@ -1063,6 +1067,20 @@ mod tests {
         assert_eq!(
             e.send(&intent, req()).unwrap_err(),
             EgressFailure::RefusedBeforeSend
+        );
+        assert!(seen.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_prompt_stopped_in_flight_is_a_failure_after_send_not_refused_before_send() {
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::StoppedInFlight));
+        let me = nix::unistd::getuid().as_raw();
+        let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
+        let intent = crate::egress::DurableEgressIntent::canned_for_test();
+        assert_eq!(
+            e.send(&intent, req()).unwrap_err(),
+            EgressFailure::AfterSend("stopped in flight".into())
         );
         assert!(seen.load(Ordering::SeqCst) > 0);
     }
@@ -1763,6 +1781,7 @@ mod tests {
         for reply in [
             EgressSocketReply::RefusedBeforeSend,
             EgressSocketReply::Stopped,
+            EgressSocketReply::StoppedInFlight,
             EgressSocketReply::Mint(maknae_proto::MintReply::Refused(
                 maknae_proto::MintRefusal::Request,
             )),

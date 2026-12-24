@@ -2,7 +2,8 @@
 
 Native `rpmbuild` package (`maknae.spec` + `build-rpm.sh`) for RHEL / Rocky. It
 installs the `maknaed` daemon, the `maknae` CLI, the `maknae-egress` deputy and the
-`maknae-agentd` Agent Daemon, the hardened `maknaed.service` system unit, the template
+`maknae-agentd` Agent Daemon, the hardened `maknaed.service` system unit, `maknae-proxy.service` with the kernel-only
+`maknae-proxy-control.socket` it requires (neither enabled nor started by `%post`), the template
 `maknae-agent@.service` (no instance enabled; `%preun` stops every running instance on erase, aborting the erase when one does not stop, then disables each and removes its drop-in directory and `multi-user.target.wants` link
 and `%postun` restarts each running one on upgrade, warning of each that does not restart), `/var/lib/maknae-agents` (`root:root 0755`,
 labelled `maknae_agent_homes_root_t`; each home in it is `maknae_agent_home_t`, the only type in which the `maknae_agentd_t` domain may write files), the sysusers.d definition (`_maknae` service account + `maknae`
