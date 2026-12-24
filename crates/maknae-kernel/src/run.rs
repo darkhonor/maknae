@@ -34443,6 +34443,15 @@ mod agent_listener_tests {
                     Applied::Through(g) => Some(g),
                     Applied::Nothing | Applied::Failed { .. } => None,
                 },
+                failed: match ack.applied {
+                    Applied::Failed { generation, .. } => Some(generation),
+                    Applied::Nothing | Applied::Through(_) => None,
+                },
+                failure: match ack.applied {
+                    Applied::Failed { code, .. } => Some(code.as_str().into()),
+                    Applied::Nothing | Applied::Through(_) => None,
+                },
+                stale: false,
                 added: Vec::new(),
                 removed: Vec::new(),
                 code: None,
@@ -34961,6 +34970,77 @@ mod agent_listener_tests {
             ));
             no_violation(&data);
             stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_acknowledgement_from_another_epoch_is_recorded_as_not_taken() {
+            let fx = enrolled_hobi("state-stale").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            let old = Ack {
+                epoch: told.epoch + 1,
+                ..applying(&told)
+            };
+            let still = state_on(&mut p.hobi, old).await.unwrap();
+            assert_eq!(tasks_of(&still), [id]);
+            stop_listening(p.run).await;
+            let (.., control) = state_polls(&p.emit).pop().unwrap();
+            let control = control.unwrap();
+            assert_eq!(
+                (control.applied, control.stale),
+                (Some(told.generation), true)
+            );
+            assert_eq!(
+                control,
+                maknae_audit_append::ControlAudit {
+                    stale: true,
+                    ..delivered(still.generation, old).unwrap()
+                }
+            );
+            assert!(
+                state_polls(&p.emit)
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .all(|(.., c)| c.as_ref().is_some_and(|c| !c.stale)),
+                "a claim of nothing, or one taken, is not stale"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_failed_application_is_recorded_with_its_generation_and_failure() {
+            let fx = enrolled_hobi("state-failed").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            let failed = Ack {
+                applied: Applied::Failed {
+                    generation: told.generation,
+                    code: maknae_proto::desired::ApplyFailure::StillRunning,
+                },
+                ..seen(&told)
+            };
+            let still = state_on(&mut p.hobi, failed).await.unwrap();
+            assert_eq!(tasks_of(&still), [id], "a failure retires nothing");
+            stop_listening(p.run).await;
+            let (result, .., control) = state_polls(&p.emit).pop().unwrap();
+            let control = control.unwrap();
+            assert_eq!(result, "permit");
+            assert_eq!(
+                (
+                    control.applied,
+                    control.failed,
+                    control.failure.as_deref(),
+                    control.code.as_deref(),
+                    control.stale
+                ),
+                (
+                    None,
+                    Some(told.generation),
+                    Some("still-running"),
+                    None,
+                    false
+                )
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1060,3 +1060,30 @@ fn an_acknowledgement_retires_exactly_its_own_backlog_entries() {
         )
     );
 }
+
+#[test]
+fn the_facts_pass_through_unchanged_unless_a_site_is_injected() {
+    let (_blobs, d) = fresh();
+    let facts = StopFacts {
+        held: [(
+            task(2),
+            crate::task::HeldRun {
+                agent: id("jin"),
+                run: 3,
+            },
+        )]
+        .into(),
+        working: [run(1, 1)].into(),
+        agents: [id("hobi")].into(),
+        people: [1002].into(),
+        site: false,
+    };
+    assert_eq!(d.injected(&facts), facts);
+    let site = StopFacts {
+        site: true,
+        ..facts.clone()
+    };
+    assert_eq!(d.injected(&site), site);
+    d.inject_site(true);
+    assert_eq!(d.injected(&facts), site);
+}

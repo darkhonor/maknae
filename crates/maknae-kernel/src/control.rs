@@ -346,13 +346,14 @@ pub(crate) fn poll_record(
     rec
 }
 
-/// The agent's state once its acknowledgement is taken: a retirement or a pass has already
-/// published the state it is answered with, and a report too far ahead is refused.
+/// The agent's state once its acknowledgement is taken, and whether a claim of what it
+/// applied was left untaken as stale: a retirement or a pass has already published the
+/// state it is answered with, and a report too far ahead is refused.
 fn acknowledged_state(
     desired: &crate::desired::Desired,
     agent: &AgentId,
     ack: &Ack,
-) -> Result<Arc<State<AgentResource>>, String> {
+) -> Result<(Arc<State<AgentResource>>, bool), String> {
     match desired.acknowledged(&Component::Agent(agent.clone()), ack) {
         Acked::Refused => Err(format!(
             "state poll refused: generation {} is beyond the kernel's {} by more than {}",
@@ -360,9 +361,8 @@ fn acknowledged_state(
             desired.agent(agent).generation,
             crate::desired::RECEIVED_AHEAD_MAX
         )),
-        Acked::Retired(_) | Acked::Passed { .. } | Acked::Resend | Acked::Kept => {
-            Ok(desired.agent(agent))
-        }
+        Acked::Resend => Ok((desired.agent(agent), ack.applied != Applied::Nothing)),
+        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => Ok((desired.agent(agent), false)),
     }
 }
 
@@ -378,16 +378,27 @@ fn state_outcome(reply: ControlReply) -> (&'static str, &'static str) {
 }
 
 /// The control block of a state poll's record: the state's generation, with no failure, or
-/// the generation the agent reported with the code that refused it; and what `ack` claimed.
-fn state_audit(agent: &AgentId, generation: u64, ack: &Ack, code: Option<&str>) -> ControlAudit {
+/// the generation the agent reported with the code that refused it; and what `ack` claimed,
+/// `stale` when that claim was not taken.
+fn state_audit(
+    agent: &AgentId,
+    generation: u64,
+    (ack, stale): (&Ack, bool),
+    code: Option<&str>,
+) -> ControlAudit {
+    let (applied, failed) = match ack.applied {
+        Applied::Nothing => (None, None),
+        Applied::Through(g) => (Some(g), None),
+        Applied::Failed { generation, code } => (None, Some((generation, code.as_str()))),
+    };
     ControlAudit {
         component: Component::Agent(agent.clone()).name(),
         generation,
         received: Some(ack.received),
-        applied: match ack.applied {
-            Applied::Through(g) => Some(g),
-            Applied::Nothing | Applied::Failed { .. } => None,
-        },
+        applied,
+        failed: failed.map(|(g, _)| g),
+        failure: failed.map(|(_, c)| c.to_owned()),
+        stale,
         added: Vec::new(),
         removed: Vec::new(),
         code: code.map(str::to_owned),
@@ -647,17 +658,18 @@ where
             (rec, Payload::Notices(notices), "permit")
         }
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
-            let state = match acknowledged_state(&agents.desired, agent, &ack) {
-                Ok(state) => state,
+            let (state, stale) = match acknowledged_state(&agents.desired, agent, &ack) {
+                Ok(taken) => taken,
                 Err(refused) => {
-                    let control = state_audit(agent, ack.received, &ack, Some("generation"));
+                    let control =
+                        state_audit(agent, ack.received, (&ack, false), Some("generation"));
                     let rec = record(("deny", &refused, "unauthorized"), &[], Some(control));
                     emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
                     return Flow::End;
                 }
             };
             let (result, posture) = state_outcome(reply);
-            let control = state_audit(agent, state.generation, &ack, None);
+            let control = state_audit(agent, state.generation, (&ack, stale), None);
             let rec = record((result, &reason, posture), &[], Some(control));
             (rec, Payload::State(state), result)
         }

@@ -396,7 +396,6 @@ pub struct Desired {
     kernel: watch::Sender<Arc<Vec<Resource>>>,
     wake: tokio::sync::Notify,
     unsaved: tokio::sync::Notify,
-    #[cfg(any(test, feature = "test-support"))]
     site: std::sync::atomic::AtomicBool,
 }
 
@@ -428,7 +427,6 @@ impl Desired {
             kernel,
             wake: tokio::sync::Notify::new(),
             unsaved: tokio::sync::Notify::new(),
-            #[cfg(any(test, feature = "test-support"))]
             site: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -720,18 +718,13 @@ impl Desired {
         self.kernel.subscribe()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// `facts`, with the site stopped too while a test has injected it.
     fn injected(&self, facts: &StopFacts) -> StopFacts {
         let site = self.site.load(std::sync::atomic::Ordering::SeqCst);
         StopFacts {
             site: facts.site || site,
             ..facts.clone()
         }
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    fn injected(&self, facts: &StopFacts) -> StopFacts {
-        facts.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
