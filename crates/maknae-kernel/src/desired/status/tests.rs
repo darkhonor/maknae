@@ -122,6 +122,20 @@ fn a_member_lost_before_the_rest_is_named_once_and_the_last_with_the_kernel() {
 }
 
 #[test]
+fn the_kernels_channel_is_lost_when_the_last_answering_member_leaves_and_the_rest_are_lost() {
+    let s = both_answered();
+    let mut got = Vec::new();
+    for _ in 0..CONTROL_MISSED_MAX {
+        s.exchanged(&Component::Egress);
+        got.extend(s.tick());
+    }
+    assert_eq!(got, [Transition::Lost(Component::Proxy)]);
+    s.track(&set(&[Component::Proxy]));
+    assert_eq!(s.tick(), [Transition::KernelLost]);
+    assert!(s.tick().is_empty());
+}
+
+#[test]
 fn the_kernels_channel_is_not_lost_while_nothing_is_tracked() {
     let s = both_answered();
     ticks(&s, CONTROL_MISSED_MAX);

@@ -551,9 +551,13 @@ impl Links {
         &self.desired
     }
 
-    /// Reconciles against what the live facts want now.
+    /// Reconciles against what the live facts want now, read under the lock so an earlier
+    /// reading never installs over a later one.
     pub(crate) fn follow(&self) {
-        self.reconcile(self.wanting.wanted(&*self.view));
+        self.desired.refresh(&self.tasks, &*self.view);
+        let mut held = self.lock();
+        let wanted = self.wanting.wanted(&*self.view);
+        self.hold(&mut held, wanted);
     }
 
     /// Gives the links their dials; a held component is dialled from the next `follow`.
@@ -561,20 +565,25 @@ impl Links {
         self.lock().dialing = Some(dialing);
     }
 
-    /// Publishes inline what the stores say, then holds `wanted`: once the links have their
-    /// dials, starts a link for each new member, keeps an unchanged one, ends one no longer
-    /// wanted, and passes the held set, with each seated person's helper, to
-    /// `Desired::reconcile`.
+    #[cfg(test)]
     pub(crate) fn reconcile(&self, wanted: BTreeSet<Component>) {
         self.desired.refresh(&self.tasks, &*self.view);
         let mut held = self.lock();
+        self.hold(&mut held, wanted);
+    }
+
+    /// Holds `wanted`: ends each link no longer wanted and passes the held set, with each
+    /// seated person's helper, to `Desired::reconcile`; then, once the links have their dials,
+    /// starts a link for each new member and keeps an unchanged one.
+    fn hold(&self, held: &mut Held, wanted: BTreeSet<Component>) {
         held.wanted = wanted;
+        self.settle(held);
         let Held {
             dialing,
             running,
             wanted,
             ..
-        } = &mut *held;
+        } = held;
         if let Some(dialing) = dialing {
             for c in wanted.iter() {
                 if running.contains_key(c) {
@@ -591,7 +600,6 @@ impl Links {
                 }
             }
         }
-        self.settle(&mut held);
     }
 
     /// Ends every link for a component no longer wanted, and passes the held set.

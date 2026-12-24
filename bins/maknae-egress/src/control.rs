@@ -661,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_ack_on_the_control_session_is_answered_again_on_the_next_beat() {
+    fn a_lost_ack_is_answered_again_once_the_next_session_applies_its_state() {
         let rig = Rig::new();
         let turns = Turns::default();
         let endpoint = rig.serve(None, turns.clone());
@@ -672,14 +672,8 @@ mod tests {
             let _lost = ack(&mut first).await;
             drop(first);
             let mut second = endpoint.standing(rig.kernel()).await;
-            send(
-                &mut second,
-                &StandingDown::Beat {
-                    epoch: 5,
-                    generation: 3,
-                },
-            )
-            .await;
+            send(&mut second, &state(5, 3, vec![Resource::User(1000)])).await;
+            assert_eq!(ack(&mut second).await, acked(5, 3, Applied::Nothing));
             assert_eq!(ack(&mut second).await, acked(5, 3, Applied::Through(3)));
         });
         assert_eq!(turns.begin(person(1000)).err(), Some(ResourceKind::User));

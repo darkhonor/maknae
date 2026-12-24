@@ -111,7 +111,7 @@ impl Status {
         }
         let all_lost = !inner.entries.is_empty() && inner.entries.values().all(|e| e.lost);
         let mut transitions = std::mem::take(&mut inner.pending);
-        let kernel = all_lost && !inner.kernel_lost && !lost.is_empty();
+        let kernel = all_lost && !inner.kernel_lost;
         transitions.extend(lost.into_iter().map(Transition::Lost));
         if kernel {
             inner.kernel_lost = true;
