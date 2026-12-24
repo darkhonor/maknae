@@ -337,7 +337,10 @@ async fn a_removal_that_finishes_between_the_guards_reads_still_trips_it() {
     let mut g = guards.guard(HOBI, Some(&hobi()), None);
     assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
     assert!(view.gone.load(std::sync::atomic::Ordering::SeqCst));
-    assert!(desired.kernel().borrow().is_empty(), "the kernel's entry went");
+    assert!(
+        desired.kernel().borrow().is_empty(),
+        "the kernel's entry went"
+    );
 }
 
 #[tokio::test(start_paused = true)]
