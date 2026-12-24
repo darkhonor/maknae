@@ -492,22 +492,22 @@ async fn serve_seated<P, E>(
         if let Some(s) = pending.take() {
             let reply = ComponentReply::State((*s).clone());
             if write_reply(&mut w, &reply, bounds.io).await.is_none() {
-                return;
+                break;
             }
         }
         if let Some(through) = received.take() {
             let reply = ComponentReply::Received { through };
             if write_reply(&mut w, &reply, bounds.io).await.is_none() {
-                return;
+                break;
             }
         }
         tokio::select! {
             biased;
-            () = seat.displaced.notified() => return,
+            () = seat.displaced.notified() => break,
             (r, up) = async { reading.as_mut().expect("guarded").await }, if reading.is_some() => {
                 reading = None;
                 match up {
-                    None => return,
+                    None => break,
                     Some(ComponentUp::Report(report)) => {
                         settling = Some(Box::pin(async move {
                             let answer = channel.answer(peer, &report, SystemTime::now()).await;
@@ -517,7 +517,7 @@ async fn serve_seated<P, E>(
                     Some(ComponentUp::Ack(ack)) => {
                         match exchange.ack(desired, &ack) {
                             Acked::Resend => resend = true,
-                            Acked::Refused => return,
+                            Acked::Refused => break,
                             Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
                         }
                         reading = Some(Box::pin(read_one(r, bounds)));
@@ -533,14 +533,14 @@ async fn serve_seated<P, E>(
                     }
                     Err(e) => {
                         eprintln!("maknaed: AUDIT WRITE FAILED on a component report: {e}");
-                        return;
+                        break;
                     }
                 }
                 reading = Some(Box::pin(read_one(r, bounds)));
             }
             changed = states.changed() => {
                 if changed.is_err() {
-                    return;
+                    break;
                 }
                 state = Arc::clone(&states.borrow_and_update());
                 pending = Some(Arc::clone(&state));
@@ -552,10 +552,15 @@ async fn serve_seated<P, E>(
                 } else {
                     let reply = ComponentReply::Beat { epoch: state.epoch, generation: state.generation };
                     if write_reply(&mut w, &reply, bounds.io).await.is_none() {
-                        return;
+                        break;
                     }
                 }
             }
+        }
+    }
+    if let Some(settling) = settling {
+        if let (_, Err(e)) = settling.await {
+            eprintln!("maknaed: AUDIT WRITE FAILED on a component report: {e}");
         }
     }
 }
@@ -1319,6 +1324,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_displaced_while_its_report_is_appended_finishes_the_append() {
+        let f = fixture();
+        let mut live = entry(nobody(), GrantStamp::Client);
+        live.deadline = SystemTime::now() + Duration::from_secs(3_600);
+        f.ledger.insert(inv(1), live, SystemTime::now());
+        let (release, held) = tokio::sync::oneshot::channel();
+        let t = trail(HeldAppend {
+            records: Mutex::default(),
+            held: Mutex::new(Some(held)),
+            appended: AtomicU64::new(0),
+        });
+        let helper = as_helper(nobody());
+        let (mut a, theirs_a) = UnixStream::pair().unwrap();
+        let (mut b, theirs_b) = UnixStream::pair().unwrap();
+        let first = serve_connection(theirs_a, &f.channel, &t, &helper, bounds(), &f.links, None);
+        let rest = async {
+            assert_eq!(state_of(&mut a).await.generation, 0);
+            up(&mut a, &ComponentUp::Report(confine(1, inv(1)))).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while t.emit.records.lock().unwrap().is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the report is never appended"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let serving =
+                serve_connection(theirs_b, &f.channel, &t, &helper, bounds(), &f.links, None);
+            let client = async {
+                assert_eq!(state_of(&mut b).await.generation, 0);
+                let _ = release.send(());
+                b.shutdown().await.unwrap();
+            };
+            tokio::join!(serving, client);
+        };
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(first, rest) })
+            .await
+            .expect("both sessions end");
+        assert_eq!(
+            t.emit.appended.load(Ordering::SeqCst),
+            1,
+            "the append finished"
+        );
+        assert!(f.channel.seen().keys.contains(&(inv(1), "confine")));
+    }
+
+    #[tokio::test]
     async fn a_report_whose_record_fails_ends_the_session_it_came_on() {
         let f = fixture();
         let t = trail(Refuses);
@@ -1488,10 +1540,12 @@ mod tests {
         tokio::join!(serving, client);
     }
 
-    /// Keeps each record, its append held until `release` is sent.
+    /// Keeps each record, the first append held until `release` is sent, and counts the
+    /// appends that finished.
     struct HeldAppend {
         records: Mutex<Vec<AuditRecord>>,
         held: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        appended: AtomicU64,
     }
 
     impl AuditEmit for HeldAppend {
@@ -1505,6 +1559,7 @@ mod tests {
                 if let Some(held) = held {
                     let _ = held.await;
                 }
+                self.appended.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
         }
@@ -1520,6 +1575,7 @@ mod tests {
         let t = trail(HeldAppend {
             records: Mutex::default(),
             held: Mutex::new(Some(held)),
+            appended: AtomicU64::new(0),
         });
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         let helper = as_helper(nobody());
