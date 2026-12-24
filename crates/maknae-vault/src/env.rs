@@ -2,13 +2,13 @@
 //! process environment, and what it must never stop inheriting (#318).
 //!
 //! The deputy closed this class for itself in #240b, in
-//! `bins/maknae-egress/src/env.rs`. #318 is the same class for the other two —
-//! and the asymmetry WAS the bug: the least-trusted of the three processes was
+//! `bins/maknae-egress/src/env.rs`. #318 is the same class for the other
+//! binaries — and the asymmetry WAS the bug: the least-trusted process was
 //! the best protected, while `systemctl set-environment` and
 //! `DefaultEnvironment=` (system.conf) reach every unit, and `sudo -E maknae
 //! enroll` carries the operator's whole shell. The list lives here, in the
-//! crate that builds every Vault client all three send through, so there is
-//! one list rather than three copies — the `maknae-io` lesson applied to the
+//! crate that builds every Vault client they send through, so there is
+//! one list rather than a copy per binary — the `maknae-io` lesson applied to the
 //! environment instead of to `open`.
 //!
 //! **Two lists, and the second one is the load-bearing half.** A scrub list on
@@ -52,7 +52,7 @@
 //!   no-echo prompt. So there is no workflow to preserve. Each constructor
 //!   states its token rather than inheriting one: the two machine planes state
 //!   `.token("")` (login supplies it), and enroll's states the operator's own
-//!   token explicitly; all three state `.identity(None)`.
+//!   token explicitly; every constructor states `.identity(None)`.
 //! * **`SSL_CERT_FILE`/`SSL_CERT_DIR`** feed `rustls-native-certs`, which
 //!   REPLACES (never extends) the root store it builds. **These two ARE read
 //!   by `maknaed` and `maknae` on Linux, and an earlier version of this
@@ -115,7 +115,7 @@ pub const SCRUBBED_ENV: &[&str] = &[
     // so a future version that starts reading it cannot do so silently.
     "VAULT_NAMESPACE",
     // rustls-native-certs: either of these REPLACES the system trust store for
-    // the platform verifier. READ by all three on Linux at client
+    // the platform verifier. READ by every Vault client's binary on Linux at client
     // construction, and neutralised on the Vault leg only because `harden()`
     // replaces that client before it sends — see the module docs, which
     // correct an earlier claim that they were not read at all. Live and
@@ -253,7 +253,7 @@ mod tests {
     /// the disjointness assertion below has something to protect. Each entry's
     /// reader is named in the const's own comments.
     #[test]
-    fn the_never_scrub_list_names_every_environment_input_the_three_binaries_read() {
+    fn the_never_scrub_list_names_every_environment_input_the_binaries_read() {
         for must in [
             "CREDENTIALS_DIRECTORY",
             "LISTEN_FDS",

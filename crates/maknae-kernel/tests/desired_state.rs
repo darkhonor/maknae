@@ -1,0 +1,1831 @@
+//! The control plane end to end (#875): the real kernel handler and its links, the real order
+//! servers, the real Egress Daemon and the real proxy, over in-process sockets.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::Records;
+use maknae_config::AgentId;
+use maknae_crypto::plane_key::PlaneKey;
+use maknae_crypto::rcgen;
+use maknae_kernel::desired::{Component, ControlForTest, Desired, StandingDial, StandingIo};
+use maknae_kernel::launch_order::{BoxFuture, LaunchError, Launching, MemberDial, RunnerTarget};
+use maknae_kernel::{AgentAdmission, ManualClock, MemTaskBlobs, TaskStore};
+use maknae_launch_gate::ordered::{
+    Launch, LaunchFailure, OrderServer, OrderedRequest, Orders, Serves, Started, Subject,
+};
+use maknae_launch_gate::{AbortOnDrop, Gate, ToolOutput};
+use maknae_proto::desired::{AgentResource, Applied, Resource, TaskRun};
+use maknae_proto::launch_wire::{LaunchRefusalCode, WireExit};
+use maknae_proto::run_order::{RunDown, RunOutput};
+use maknae_proto::{
+    FrameClass, Payload, RespResult, SecretText, TaskId, TaskSubmission, Verb, WireAttr,
+    WireObligation,
+};
+use maknae_vault::test_pki::TestCa;
+use maknae_vault::{
+    Audience, AuthenticatedStream, ControlTrust, KernelOnly, MemberEnd, Plane, PlaneClient,
+    PlaneListener, Role, SanRule, ServerIdentity,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const TD: &str = maknae_vault::test_pki::TRUST_DOMAIN;
+const HOBI_UID: u32 = 12_101;
+const SUGA_UID: u32 = 12_102;
+const JIN_UID: u32 = 12_103;
+const WITHIN: Duration = Duration::from_secs(15);
+const AFTER_STOP: &[u8] = b"sentinel-875-after-stop";
+const ENTRY: &str = "sentinel-875-net";
+
+fn me() -> u32 {
+    maknae_io::effective_uid()
+}
+
+fn agent(id: &str) -> AgentId {
+    AgentId::parse(id).unwrap()
+}
+
+fn uid_of(id: &str) -> u32 {
+    match id {
+        "hobi" => HOBI_UID,
+        "suga" => SUGA_UID,
+        _ => JIN_UID,
+    }
+}
+
+fn secret(s: &str) -> SecretText {
+    SecretText::from(maknae_io::Zeroizing::new(s.into()))
+}
+
+fn now_secs() -> i64 {
+    maknae_io::now_since_epoch().unwrap().as_secs() as i64
+}
+
+/// Waits, at most [`WITHIN`], until `holds`.
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let by = Instant::now() + WITHIN;
+    while !holds() {
+        assert!(Instant::now() < by, "not within {WITHIN:?}: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The enrolled agents and the contained uids, as the installed policy names them.
+#[derive(Default)]
+struct View {
+    agents: Mutex<BTreeMap<AgentId, u32>>,
+    contained: Mutex<BTreeSet<u32>>,
+}
+
+impl maknae_kernel::EnrollmentView for View {
+    fn agent_uid(&self, id: &AgentId) -> Option<u32> {
+        self.agents.lock().unwrap().get(id).copied()
+    }
+    fn agents(&self) -> Vec<(AgentId, u32)> {
+        self.agents
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(a, u)| (a.clone(), *u))
+            .collect()
+    }
+    fn is_enrolled(&self, uid: u32) -> bool {
+        self.agents.lock().unwrap().values().any(|u| *u == uid)
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.contained.lock().unwrap().contains(&uid)
+    }
+    fn contained_uids(&self) -> BTreeSet<u32> {
+        self.contained.lock().unwrap().clone()
+    }
+    fn unresolved(&self, _: u32) -> bool {
+        false
+    }
+    fn board(&self, _: &AgentId) -> bool {
+        false
+    }
+}
+
+/// The control plane's CA, its intermediate, and the kernel's own client.
+struct Pki {
+    root: TestCa,
+    int: TestCa,
+    trust: Arc<ControlTrust>,
+    _client_dir: tempfile::TempDir,
+    client: Arc<PlaneClient>,
+}
+
+impl Pki {
+    fn new() -> Pki {
+        maknae_crypto::init().unwrap();
+        let root = TestCa::new(PlaneKey::MlDsa87);
+        let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
+        let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+        let (client_dir, client) = kernel_client(&root, &int);
+        client.install_identity_for_test(int.leaf(
+            &Plane::Kernel.uri_san(TD),
+            PlaneKey::MlDsa87,
+            None,
+        ));
+        Pki {
+            root,
+            int,
+            trust,
+            _client_dir: client_dir,
+            client,
+        }
+    }
+
+    fn leaf(
+        &self,
+        san: &str,
+    ) -> (
+        Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        Vec<u8>,
+    ) {
+        self.int.leaf_der(san, &rcgen::PKCS_ML_DSA_87)
+    }
+
+    /// A control listener at `path` under `served`'s leaf, admitting the kernel alone.
+    fn listener(&self, path: &Path, served: Plane) -> PlaneListener {
+        let _ = std::fs::remove_file(path);
+        let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(path).unwrap());
+        let (chain, key) = self.leaf(&served.uri_san(TD));
+        PlaneListener::control_from_inherited(
+            fd,
+            ServerIdentity::from_leaf_for_test(chain, key),
+            Arc::clone(&self.trust),
+            SanRule::for_plane(Plane::Kernel, TD),
+        )
+        .unwrap()
+    }
+
+    /// The kernel's dial to the member `role` at `path`, under `dir`.
+    fn end(&self, role: Role, dir: &Path) -> MemberEnd {
+        MemberEnd::new(role, me())
+            .unwrap()
+            .with_walk_for_test(dir, me())
+    }
+}
+
+/// A plane client as `maknaed` builds it, from a config naming the test domain.
+fn kernel_client(root: &TestCa, int: &TestCa) -> (tempfile::TempDir, Arc<PlaneClient>) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::create_dir_all(p.join("tls")).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let yaml = format!("core:\n  deployment_id: {TD}\nvault:\n  addr: https://127.0.0.1:1\n");
+    std::fs::write(p.join("maknae.yaml"), yaml).unwrap();
+    std::fs::set_permissions(
+        p.join("maknae.yaml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(p.join("tls/maknae-root-ca.crt"), root.pem()).unwrap();
+    std::fs::write(p.join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
+    let params = rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    std::fs::write(
+        p.join("tls/vault-ca.crt"),
+        params.self_signed(&key).unwrap().pem(),
+    )
+    .unwrap();
+    let doc = maknae_config::load_config(
+        p,
+        &[maknae_config::SectionSpec {
+            name: "vault".to_string(),
+            required: true,
+        }],
+    )
+    .unwrap();
+    let token =
+        maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new("hvs.sentinel-875".into()))
+            .unwrap();
+    let client = PlaneClient::for_user(&doc, p, token).unwrap();
+    (dir, Arc::new(client))
+}
+
+/// A member whose link the test can sever: while down, the kernel cannot reach it and the
+/// session it had is cut, as a partition would; the member itself keeps running.
+struct Severable {
+    inner: Arc<dyn StandingDial>,
+    down: tokio::sync::watch::Sender<bool>,
+}
+
+impl Severable {
+    fn new(inner: Arc<dyn StandingDial>) -> Arc<Severable> {
+        Arc::new(Severable {
+            inner,
+            down: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.send_replace(down);
+    }
+}
+
+impl StandingDial for Severable {
+    fn open(&self) -> BoxFuture<'_, Result<StandingIo, String>> {
+        Box::pin(async move {
+            if *self.down.borrow() {
+                return Err("severed".into());
+            }
+            let mut far = self.inner.open().await?;
+            let (near, mut bridge) = tokio::io::duplex(1 << 20);
+            let mut down = self.down.subscribe();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut far, &mut bridge) => {}
+                    _ = down.wait_for(|d| *d) => {}
+                }
+            });
+            Ok(Box::new(near) as StandingIo)
+        })
+    }
+}
+
+/// The kernel's order dial to a runner's sockets under a test directory.
+struct RunnerSockets {
+    end: MemberEnd,
+    order: PathBuf,
+    relay: PathBuf,
+    client: Arc<PlaneClient>,
+    trust: Arc<ControlTrust>,
+}
+
+impl MemberDial for RunnerSockets {
+    fn order(&self) -> BoxFuture<'_, Result<AuthenticatedStream, LaunchError>> {
+        Box::pin(async move {
+            self.end
+                .connect(&self.order, &self.client, &self.trust)
+                .await
+                .map_err(|e| LaunchError::Dial(format!("{e:?}")))
+        })
+    }
+
+    fn relay(&self) -> BoxFuture<'_, Result<tokio::net::UnixStream, LaunchError>> {
+        Box::pin(async move {
+            self.end
+                .connect_relay(&self.relay)
+                .await
+                .map_err(|e| LaunchError::Dial(format!("{e:?}")))
+        })
+    }
+}
+
+/// What a runner's launches did. A launch runs until it is killed, or until `exit` is sent,
+/// when it exits 0 having written [`AFTER_STOP`].
+#[derive(Default)]
+struct Launches {
+    started: AtomicUsize,
+    killed: AtomicUsize,
+    exit: tokio::sync::Notify,
+    exits: AtomicBool,
+    proxy_identities: Mutex<Vec<String>>,
+}
+
+impl Launches {
+    fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn killed(&self) -> usize {
+        self.killed.load(Ordering::SeqCst)
+    }
+
+    /// Every running launch exits with its output, as a tool that finishes would.
+    fn finish(&self) {
+        self.exits.store(true, Ordering::SeqCst);
+        self.exit.notify_waiters();
+    }
+
+    fn identity(&self, n: usize) -> String {
+        self.proxy_identities.lock().unwrap()[n].clone()
+    }
+}
+
+struct Run(Arc<Launches>);
+
+impl Started for Run {
+    fn wait(&mut self) -> maknae_launch_gate::ordered::BoxFuture<'_, Result<i32, LaunchFailure>> {
+        Box::pin(async move {
+            while !self.0.exits.load(Ordering::SeqCst) {
+                let notified = self.0.exit.notified();
+                if self.0.exits.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            Ok(0)
+        })
+    }
+
+    fn output(&mut self) -> ToolOutput {
+        ToolOutput {
+            stdout: maknae_io::Zeroizing::new(AFTER_STOP.to_vec()),
+            stderr: maknae_io::Zeroizing::new(Vec::new()),
+            cut: false,
+        }
+    }
+
+    fn kill(&mut self) -> maknae_launch_gate::ordered::BoxFuture<'_, ()> {
+        self.0.killed.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+struct Script(Arc<Launches>);
+
+impl Launch for Script {
+    fn start<'a>(
+        &'a self,
+        request: OrderedRequest<'a>,
+    ) -> maknae_launch_gate::ordered::BoxFuture<'a, Result<Box<dyn Started>, LaunchFailure>> {
+        if let Some(id) = request.credentials.credentials().proxy_identity() {
+            self.0
+                .proxy_identities
+                .lock()
+                .unwrap()
+                .push(String::from_utf8(id.to_vec()).unwrap());
+        }
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        let run = Run(Arc::clone(&self.0));
+        Box::pin(async move { Ok(Box::new(run) as Box<dyn Started>) })
+    }
+}
+
+/// The member's subjects: one real gate per uid, each over its own state directory.
+struct Subjects {
+    dir: PathBuf,
+    trust: Arc<maknae_vault::TrustBundle>,
+    gates: Mutex<BTreeMap<u32, Arc<Gate>>>,
+    launches: Arc<Launches>,
+    serves: Serves,
+}
+
+fn wall_ms() -> maknae_launch_gate::Clock {
+    Arc::new(|| Some(maknae_io::now_since_epoch().ok()?.as_millis() as u64))
+}
+
+impl Orders for Subjects {
+    fn subject(&self, signed: &WireObligation) -> Result<Subject, LaunchRefusalCode> {
+        let Some(WireAttr::Int(uid)) = signed.params.get(maknae_proto::launch::SUBJECT_UID) else {
+            return Err(LaunchRefusalCode::NotMine);
+        };
+        let uid = u32::try_from(*uid).map_err(|_| LaunchRefusalCode::NotMine)?;
+        let gate = Arc::clone(self.gates.lock().unwrap().entry(uid).or_insert_with(|| {
+            let state = self.dir.join(format!("gate-{uid}"));
+            std::fs::create_dir(&state).unwrap();
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Arc::new(Gate::open(&state, Arc::clone(&self.trust), TD, uid, wall_ms()).unwrap())
+        }));
+        Ok(Subject {
+            uid,
+            gate,
+            launch: Arc::new(Script(Arc::clone(&self.launches))),
+        })
+    }
+
+    fn serves(&self) -> Serves {
+        self.serves.clone()
+    }
+}
+
+/// A rootful runner: the real order server over the real gate, serving its order and relay
+/// sockets until it is stopped.
+struct Runner {
+    audience: Audience,
+    server: Arc<OrderServer>,
+    launches: Arc<Launches>,
+    order: PathBuf,
+    relay: PathBuf,
+    dial: Arc<Severable>,
+    serving: Mutex<Vec<AbortOnDrop>>,
+}
+
+impl Runner {
+    fn start(pki: &Pki, dir: &Path, audience: Audience) -> Runner {
+        let name = audience.as_str();
+        let state = dir.join(format!("runner-{name}"));
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let held_dir = state.join("held");
+        std::fs::create_dir(&held_dir).unwrap();
+        std::fs::set_permissions(&held_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let anchor = maknae_io::open_anchor(
+            &held_dir,
+            maknae_io::AnchorRequired {
+                owner: Some(me()),
+                mode_mask: Some(0o077),
+            },
+            maknae_io::StrategyPref::Auto,
+        )
+        .unwrap();
+        let held = Arc::new(
+            maknae_launch_gate::held::HeldStore::open(anchor, wall_ms(), Arc::new(|_: &str| {}))
+                .unwrap(),
+        );
+        let launches = Arc::new(Launches::default());
+        let subjects = Arc::new(Subjects {
+            dir: state.clone(),
+            trust: pki.root.trust(),
+            gates: Mutex::default(),
+            launches: Arc::clone(&launches),
+            serves: match audience {
+                Audience::People => Serves::People,
+                Audience::Agents => Serves::Agents,
+            },
+        });
+        let server = OrderServer::new(
+            subjects,
+            KernelOnly::new(me(), false),
+            held,
+            Arc::new(maknae_io::RamLocks::process().clone()),
+            Arc::new(|line: &str| eprintln!("runner: {line}")),
+            maknae_launch_gate::ordered::relay_peer(),
+            Duration::from_secs(10),
+        );
+        let order = dir.join(format!("{name}.sock"));
+        let relay = dir.join(format!("{name}-relay.sock"));
+        let sockets = Arc::new(RunnerSockets {
+            end: pki.end(Role::Runner(audience), dir),
+            order: order.clone(),
+            relay: relay.clone(),
+            client: Arc::clone(&pki.client),
+            trust: Arc::clone(&pki.trust),
+        });
+        let dial = Severable::new(maknae_kernel::desired::order_endpoint(
+            sockets as Arc<dyn MemberDial>,
+        ));
+        let runner = Runner {
+            audience,
+            server,
+            launches,
+            order,
+            relay,
+            dial,
+            serving: Mutex::default(),
+        };
+        runner.serve(pki);
+        runner
+    }
+
+    fn serve(&self, pki: &Pki) {
+        let listener = pki.listener(&self.order, Plane::Runner(self.audience));
+        let _ = std::fs::remove_file(&self.relay);
+        let relays = tokio::net::UnixListener::bind(&self.relay).unwrap();
+        *self.serving.lock().unwrap() = vec![
+            AbortOnDrop::spawn({
+                let server = Arc::clone(&self.server);
+                async move {
+                    server.serve_orders(listener).await;
+                }
+            }),
+            AbortOnDrop::spawn({
+                let server = Arc::clone(&self.server);
+                async move {
+                    server.serve_relays(relays).await;
+                }
+            }),
+        ];
+    }
+
+    fn target(&self, pki: &Pki, dir: &Path) -> Arc<RunnerTarget> {
+        Arc::new(RunnerTarget::new(
+            self.audience,
+            Arc::new(RunnerSockets {
+                end: pki.end(Role::Runner(self.audience), dir),
+                order: self.order.clone(),
+                relay: self.relay.clone(),
+                client: Arc::clone(&pki.client),
+                trust: Arc::clone(&pki.trust),
+            }),
+        ))
+    }
+
+    fn running(&self) -> usize {
+        self.server.running_ids().len()
+    }
+}
+
+/// Opens any sealed key as a fixed provider key.
+struct Key;
+
+impl maknae_deputy::unseal::KeyOpener for Key {
+    async fn open(
+        &self,
+        _: &[u8],
+        _: &maknae_deputy::unseal::OpenRequest<'_>,
+    ) -> Result<maknae_io::MaknaeSecret, maknae_deputy::unseal::OpenFailure> {
+        Ok(
+            maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("sk-test-not-real".into()))
+                .unwrap(),
+        )
+    }
+}
+
+/// A provider that reads each request and never answers; it counts the requests it saw and
+/// the connections the Egress Daemon closed.
+struct Provider {
+    endpoint: String,
+    seen: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+}
+
+impl Provider {
+    fn start() -> Provider {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", l.local_addr().unwrap());
+        let (seen, closed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (s, c) = (Arc::clone(&seen), Arc::clone(&closed));
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (s, c) = (Arc::clone(&s), Arc::clone(&c));
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = [0u8; 8192];
+                    let mut told = false;
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            Ok(_) if !told => {
+                                told = true;
+                                s.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+        Provider {
+            endpoint,
+            seen,
+            closed,
+        }
+    }
+}
+
+/// The real Egress Daemon on its frame and control sockets.
+struct Egress {
+    frames: PathBuf,
+    control: PathBuf,
+    served: Mutex<Option<maknae_egress::test_support::Served>>,
+    dial: Arc<Severable>,
+}
+
+impl Egress {
+    fn start(pki: &Pki, dir: &Path) -> Egress {
+        let frames = dir.join("egress.sock");
+        let control = dir.join("egress-control.sock");
+        let end = pki.end(Role::Egress, dir);
+        let dial = Severable::new(maknae_kernel::desired::plane_endpoint(
+            end,
+            control.clone(),
+            Arc::clone(&pki.client),
+            Arc::clone(&pki.trust),
+        ));
+        let egress = Egress {
+            frames,
+            control,
+            served: Mutex::default(),
+            dial,
+        };
+        egress.serve(pki, None);
+        egress
+    }
+
+    fn serve(&self, pki: &Pki, minter: Option<Arc<dyn maknae_egress::serve::MintFrames>>) {
+        for path in [&self.frames, &self.control] {
+            let _ = std::fs::remove_file(path);
+        }
+        let (chain, key) = pki.leaf(&Plane::Egress.uri_san(TD));
+        let served = maknae_egress::test_support::serve(
+            std::os::unix::net::UnixListener::bind(&self.frames).unwrap(),
+            std::os::unix::net::UnixListener::bind(&self.control).unwrap(),
+            maknae_egress::test_support::ControlPlane {
+                chain,
+                key,
+                trust: Arc::clone(&pki.trust),
+                kernel: SanRule::for_plane(Plane::Kernel, TD),
+            },
+            maknae_config::EgressBounds {
+                call_timeout_ms: 30_000,
+                kv_mount: "maknae-kv".into(),
+                user_prefix: common::TEST_USER_PREFIX.into(),
+                agent_prefix: Some("maknae/agents".into()),
+                vault_addr: "https://vault.example:8200".into(),
+            },
+            Key,
+            minter,
+        )
+        .unwrap();
+        *self.served.lock().unwrap() = Some(served);
+    }
+
+    fn stop(&self) {
+        self.served.lock().unwrap().take();
+    }
+
+    fn client(&self) -> Arc<dyn maknae_kernel::Egress> {
+        Arc::new(maknae_kernel::SocketEgress::new(
+            self.frames.clone(),
+            me(),
+            Duration::from_secs(200),
+            maknae_kernel::EGRESS_MAX_REPLY_FRAME_BYTES,
+        ))
+    }
+}
+
+/// A prompt frame for `scope`, written straight to the Egress Daemon, and its reply.
+fn egress_frame(
+    frames: &Path,
+    scope: maknae_proto::desired::WorkScope,
+    endpoint: &str,
+) -> maknae_proto::EgressSocketReply {
+    use std::io::{Read, Write};
+    let request = maknae_proto::EgressFrameRequest {
+        deadline_ms: None,
+        destination: "provider:openai".into(),
+        endpoint: endpoint.into(),
+        model: common::TEST_MODEL.into(),
+        key_vault_path: format!(
+            "{}/{}/openai",
+            common::TEST_USER_PREFIX,
+            common::euid_name()
+        ),
+        key_field: "api_key".into(),
+        reasoning_effort: None,
+        conversation: "conv1".into(),
+        scope,
+        turns: vec![maknae_proto::Turn::User {
+            content: vec![maknae_proto::ContentBlock::Text {
+                text: secret("sentinel-875-direct"),
+            }],
+        }],
+        output_tokens: None,
+        output_tokens_field: None,
+        web_tools: maknae_proto::WebTools::default(),
+        menu: maknae_proto::forms::MenuFrame::default(),
+        sealed_key: maknae_proto::SealedKey::new(vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES])
+            .unwrap(),
+    };
+    let body = maknae_proto::encode_egress_frame(
+        &maknae_proto::EgressFrame::Prompt(request),
+        maknae_proto::EGRESS_REQUEST_FRAME_ENCODE_BYTES,
+    )
+    .unwrap();
+    let mut s = std::os::unix::net::UnixStream::connect(frames).unwrap();
+    s.set_read_timeout(Some(WITHIN)).unwrap();
+    s.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+    s.write_all(&body).unwrap();
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len).unwrap();
+    let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
+    s.read_exact(&mut reply).unwrap();
+    maknae_proto::decode_egress_socket_reply(&reply).unwrap()
+}
+
+fn persons_scope(uid: u32) -> maknae_proto::desired::WorkScope {
+    maknae_proto::desired::WorkScope {
+        uid,
+        agent: None,
+        task: None,
+    }
+}
+
+/// A server that echoes what each tunnel sends.
+async fn echo() -> SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
+}
+
+/// The real proxy: its engine on a loopback port, asking the kernel's proxy socket, and its
+/// control endpoint. Each connection is owned by `owner`.
+struct Proxy {
+    addr: SocketAddr,
+    control: PathBuf,
+    owner: Arc<AtomicU32>,
+    served: Mutex<Option<maknae_proxy::test_support::Served>>,
+    dial: Arc<Severable>,
+}
+
+impl Proxy {
+    async fn bind(pki: &Pki, dir: &Path) -> Proxy {
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listen.local_addr().unwrap();
+        drop(listen);
+        let control = dir.join("proxy-control.sock");
+        let dial = Severable::new(maknae_kernel::desired::plane_endpoint(
+            pki.end(Role::Proxy, dir),
+            control.clone(),
+            Arc::clone(&pki.client),
+            Arc::clone(&pki.trust),
+        ));
+        Proxy {
+            addr,
+            control,
+            owner: Arc::new(AtomicU32::new(me())),
+            served: Mutex::default(),
+            dial,
+        }
+    }
+
+    async fn serve(&self, pki: &Pki, kernel: &Path) {
+        let listen = tokio::net::TcpListener::bind(self.addr).await.unwrap();
+        let owner = Arc::clone(&self.owner);
+        let served = maknae_proxy::test_support::serve(
+            listen,
+            kernel.to_path_buf(),
+            pki.listener(&self.control, Plane::Proxy),
+            me(),
+            Arc::new(move |_, _, _| Ok(owner.load(Ordering::SeqCst))),
+        )
+        .unwrap();
+        *self.served.lock().unwrap() = Some(served);
+    }
+
+    /// A CONNECT to `target` under `identity`: the open tunnel, or the proxy's answer.
+    async fn tunnel(
+        &self,
+        target: SocketAddr,
+        identity: &str,
+    ) -> Result<tokio::net::TcpStream, String> {
+        let mut s = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let auth = base64(format!("maknae:{identity}").as_bytes());
+        let ask = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        );
+        s.write_all(ask.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match tokio::time::timeout(WITHIN, s.read(&mut b)).await {
+                Ok(Ok(1)) => head.push(b[0]),
+                _ => break,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        if !head.starts_with("HTTP/1.1 200") {
+            return Err(head);
+        }
+        s.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+        Ok(s)
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            match i <= chunk.len() {
+                true => out.push(char::from(ABC[(n >> (18 - 6 * i) & 63) as usize])),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
+/// Whether the peer closed `s` within [`WITHIN`].
+async fn closed(s: &mut tokio::net::TcpStream) -> bool {
+    let mut b = [0u8; 64];
+    matches!(
+        tokio::time::timeout(WITHIN, s.read(&mut b)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// Signs with the launch CA's kernel leaf, so the runners' gates verify what it orders.
+struct CaSigner(maknae_vault::PlaneIdentity);
+
+impl maknae_kernel::TaskSigner for CaSigner {
+    fn sign(
+        &self,
+        task: maknae_proto::TaskObject,
+    ) -> Result<maknae_proto::SignedTask, maknae_kernel::TaskRefusal> {
+        maknae_vault::task_sig::sign_task(&self.0, task)
+            .map_err(|_| maknae_kernel::TaskRefusal::Unsigned)
+    }
+    fn sign_addendum(
+        &self,
+        addendum: maknae_proto::TaskAddendum,
+    ) -> Result<maknae_proto::SignedAddendum, maknae_kernel::TaskRefusal> {
+        maknae_vault::task_sig::sign_addendum(&self.0, addendum)
+            .map_err(|_| maknae_kernel::TaskRefusal::Unsigned)
+    }
+    fn current_leaf(&self) -> Option<[u8; 32]> {
+        maknae_vault::task_sig::identity_fingerprint(&self.0).ok()
+    }
+    fn sign_launch(
+        &self,
+        ob: WireObligation,
+    ) -> Result<WireObligation, maknae_kernel::TaskRefusal> {
+        maknae_vault::launch_sig::sign_launch(&self.0, ob)
+            .map_err(|_| maknae_kernel::TaskRefusal::Unsigned)
+    }
+}
+
+struct AgentFacts {
+    user: String,
+    dir: PathBuf,
+}
+
+impl maknae_kernel::SessionFacts for AgentFacts {
+    fn membership(
+        &self,
+        _: maknae_kernel::Admission,
+        _: u32,
+    ) -> Result<maknae_kernel::Membership, maknae_kernel::AuthzError> {
+        Ok(maknae_kernel::Membership {
+            in_group: false,
+            user: self.user.clone(),
+            dir: self.dir.clone(),
+        })
+    }
+
+    fn account(&self, _: u32) -> maknae_kernel::session_facts::AccountFact {
+        maknae_kernel::session_facts::AccountFact::NotChecked(
+            maknae_kernel::session_facts::NotCheckedWhy::Platform,
+        )
+    }
+}
+
+type Pdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
+
+fn agent_policy() -> String {
+    format!(
+        "schema_version: 1\nactions:\n  allow: [\"session.task\", \"tool.invoke\", \"session.prompt\", \"net.connect\"]\npermissions:\n  allow: [\"Tool({ENTRY} sentinel:run)\"]\ntaskers: [\"uid:{}\", \"agent:hobi\", \"agent:suga\"]\n",
+        me()
+    )
+}
+
+const GRAMMAR: &str = "schema_version: 1\nprogram: sentinel\ntested: { version: \"1\", date: 2026-12-24 }\nshapes:\n  run:\n    description: \"Run.\"\n    class: read\n    argv: [run]\n";
+
+fn tools(target: SocketAddr) -> String {
+    format!(
+        concat!(
+            "schema_version: 1\n",
+            "tools:\n",
+            "  {entry}:\n",
+            "    executes_workspace: false\n",
+            "    image: {{ ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }}\n",
+            "    network: {{ via: maknae-proxy, sites: [\"{target}\"] }}\n",
+            "    workspace: none\n",
+            "    output_to_model: redacted\n",
+            "    commands:\n",
+            "      sentinel: {{ grammar: sentinel, shapes: [run], timeout: 1m }}\n",
+        ),
+        entry = ENTRY,
+        target = target,
+    )
+}
+
+/// The policy files and the composed PDP over them: the test's euid and `nobody` are people
+/// holding `user`, and each of `agents` is enrolled at its uid.
+fn pdp(root: &Path, agents: &[&str], target: SocketAddr) -> Arc<Pdp> {
+    let paths = maknae_authz_basic::PolicyPaths::in_dir(root);
+    common::write_0640(
+        &paths.authz,
+        &format!(
+            "schema_version: 1\npermissions:\n  allow: []\n  deny: []\nroles:\n  user:\n    allow: [\"session.task\", \"tool.invoke\", \"session.prompt\", \"session.new\"]\n    permissions:\n      allow: [\"Tool({ENTRY} sentinel:run)\"]\ndestinations:\n  user:\n    allow: [\"provider:openai\"]\n"
+        ),
+    );
+    common::write_0640(&paths.sensitive, common::EMPTY_SENSITIVE);
+    let user = common::euid_name();
+    common::write_0640(
+        &paths.bindings,
+        &format!("schema_version: 1\nbindings:\n  user: [\"{user}\", \"nobody\"]\n"),
+    );
+    let grammars = root.join(maknae_config::GRAMMARS_DIR);
+    std::fs::create_dir(&grammars).unwrap();
+    std::fs::set_permissions(&grammars, std::fs::Permissions::from_mode(0o750)).unwrap();
+    common::write_0640(&grammars.join("sentinel.yaml"), GRAMMAR);
+    common::write_0640(&root.join(maknae_config::TOOLS_FILE), &tools(target));
+    let agents_dir = root.join(maknae_config::AGENTS_DIR);
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::set_permissions(&agents_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    for id in agents {
+        enroll_files(root, id);
+    }
+    let basic = maknae_authz_basic::HermeticAuthorizer::new(
+        paths,
+        maknae_config::Principal {
+            name: "operator".into(),
+            uid: me() + 1,
+        },
+        maknae_config::TargetRequired {
+            owner: None,
+            mode_mask: Some(0o022),
+            nlink_exactly_one: false,
+            regular_file: true,
+            max_bytes: None,
+        },
+        maknae_crypto::sha256,
+    )
+    .unwrap();
+    basic.set_hosts(maknae_authz_basic::HostLookups {
+        account: |uid| {
+            let name = match uid {
+                HOBI_UID => "hobi-svc",
+                SUGA_UID => "suga-svc",
+                JIN_UID => "jin-svc",
+                _ => return Ok(None),
+            };
+            Ok(Some(maknae_io::HostAccount {
+                uid,
+                name: name.into(),
+                primary_gid: uid,
+                shell: "/usr/sbin/nologin".into(),
+                dir: "/var/empty".into(),
+                named_groups: Vec::new(),
+            }))
+        },
+        daemons: || {
+            Ok(maknae_io::DaemonFacts {
+                uids: Vec::new(),
+                gids: Vec::new(),
+            })
+        },
+        group: |_| Ok(None),
+    });
+    basic.reload_from_file().unwrap();
+    let us = &maknae_config::BasicPolicy;
+    Arc::new(maknae_kernel::Composition::new(
+        basic,
+        maknae_kernel::CeilingAuthorizer::new(maknae_config::Ceiling::baseline_for(us), us),
+    ))
+}
+
+fn enroll_files(root: &Path, id: &str) {
+    let d = root.join(maknae_config::AGENTS_DIR).join(id);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o750)).unwrap();
+    common::write_0640(
+        &d.join(maknae_config::ENROLLMENT_FILE),
+        &format!(
+            "agent_id: {id}\naccount: {id}-svc\nuid: {}\nrole: user\n",
+            uid_of(id)
+        ),
+    );
+    common::write_0640(&d.join(maknae_config::POLICY_FILE), &agent_policy());
+}
+
+/// Every member, the kernel's world and its control plane.
+struct Host {
+    dir: tempfile::TempDir,
+    pki: Pki,
+    view: Arc<View>,
+    pdp: Arc<Pdp>,
+    clock: Arc<ManualClock>,
+    blobs: MemTaskBlobs,
+    control_blobs: MemTaskBlobs,
+    admission: AgentAdmission,
+    people: Runner,
+    agents: Runner,
+    egress: Egress,
+    proxy: Proxy,
+    provider: Provider,
+    target: SocketAddr,
+    control: Option<ControlForTest>,
+    _sockets: Vec<AbortOnDrop>,
+    epoch: u64,
+}
+
+impl Host {
+    async fn start(agents: &[&str]) -> Host {
+        Self::start_with(agents, |_| {}).await
+    }
+
+    async fn start_with(agents: &[&str], before: impl FnOnce(&mut Host)) -> Host {
+        let dir = tempfile::Builder::new()
+            .prefix("ds")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let pki = Pki::new();
+        let target = echo().await;
+        let root = dir.path().join("cfg");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pdp = pdp(&root, agents, target);
+        let view = Arc::new(View::default());
+        for id in agents {
+            view.agents.lock().unwrap().insert(agent(id), uid_of(id));
+        }
+        let people = Runner::start(&pki, dir.path(), Audience::People);
+        let agents_runner = Runner::start(&pki, dir.path(), Audience::Agents);
+        let egress = Egress::start(&pki, dir.path());
+        let proxy = Proxy::bind(&pki, dir.path()).await;
+        let clock = Arc::new(ManualClock::at(now_secs()));
+        let blobs = MemTaskBlobs::default();
+        let control_blobs = MemTaskBlobs::default();
+        let trust = pki.root.trust();
+        let launching = Launching {
+            people: Some(people.target(&pki, dir.path())),
+            agents: Some(agents_runner.target(&pki, dir.path())),
+            verify: Some(Arc::new(move |ob: &WireObligation| {
+                maknae_vault::launch_sig::verify_launch(
+                    &trust,
+                    TD,
+                    ob,
+                    maknae_io::now_since_epoch().unwrap(),
+                )
+                .is_ok()
+            })),
+            ..Launching::default()
+        };
+        let mut admission = AgentAdmission::none();
+        admission.view = Arc::clone(&view) as Arc<dyn maknae_kernel::EnrollmentView>;
+        admission.signer = Arc::new(CaSigner(pki.root.kernel(PlaneKey::MlDsa87, None)));
+        admission.launching = launching;
+        admission.pulls = maknae_kernel::Pulls {
+            launch: Arc::new(std::sync::RwLock::new(Arc::new(
+                maknae_config::LaunchFile {
+                    mode: maknae_config::RuntimeMode::Rootful,
+                    ..maknae_config::LaunchFile::default()
+                },
+            ))),
+            proxy: Some(proxy.addr),
+        };
+        let mut host = Host {
+            dir,
+            pki,
+            view,
+            pdp,
+            clock,
+            blobs,
+            control_blobs,
+            admission,
+            people,
+            agents: agents_runner,
+            egress,
+            proxy,
+            provider: Provider::start(),
+            target,
+            control: None,
+            _sockets: Vec::new(),
+            epoch: 0,
+        };
+        before(&mut host);
+        host.boot();
+        let kernel = host.dir.path().join("proxy-kernel.sock");
+        host.proxy.serve(&host.pki, &kernel).await;
+        host
+    }
+
+    /// The members the links dial, each the kernel's own dial behind its partition switch.
+    fn dials(&self) -> BTreeMap<Component, Arc<dyn StandingDial>> {
+        BTreeMap::from([
+            (
+                Component::Runner(Audience::People),
+                Arc::clone(&self.people.dial) as Arc<dyn StandingDial>,
+            ),
+            (
+                Component::Runner(Audience::Agents),
+                Arc::clone(&self.agents.dial) as Arc<dyn StandingDial>,
+            ),
+            (
+                Component::Egress,
+                Arc::clone(&self.egress.dial) as Arc<dyn StandingDial>,
+            ),
+            (
+                Component::Proxy,
+                Arc::clone(&self.proxy.dial) as Arc<dyn StandingDial>,
+            ),
+        ])
+    }
+
+    /// Opens the stores and starts the control plane, as boot does, at a fresh epoch.
+    fn boot(&mut self) {
+        self.control = None;
+        self._sockets.clear();
+        self.epoch += 1;
+        let desired = Arc::new(
+            Desired::open(Box::new(self.control_blobs.clone()), self.epoch)
+                .expect("the control store opens"),
+        );
+        let tasks = Arc::new(
+            TaskStore::open(Box::new(self.blobs.clone()), self.clock.clone())
+                .expect("the task store opens")
+                .with_cut_log(Arc::clone(&desired) as Arc<dyn maknae_kernel::CutLog>),
+        );
+        self.admission.desired = Arc::clone(&desired);
+        self.admission.tasks = Arc::clone(&tasks);
+        self.admission.proxies = Arc::new(maknae_kernel::ProxyIdentities::new(64, 64));
+        self.admission.launches = Arc::default();
+        let control = maknae_kernel::desired::control_for_test(
+            tasks,
+            Arc::clone(&self.view) as Arc<dyn maknae_kernel::EnrollmentView>,
+            desired,
+            self.dials(),
+        );
+        let kernel = self.dir.path().join("proxy-kernel.sock");
+        let _ = std::fs::remove_file(&kernel);
+        let proxy_socket = control.serve_proxy(
+            tokio::net::UnixListener::bind(&kernel).unwrap(),
+            Arc::clone(&self.pdp),
+            &self.admission,
+            me(),
+        );
+        let components = self.dir.path().join("component.sock");
+        let _ = std::fs::remove_file(&components);
+        let component_socket = control.serve_components(
+            tokio::net::UnixListener::bind(&components).unwrap(),
+            Arc::clone(&self.pdp),
+            Arc::clone(&self.admission.launches),
+        );
+        self._sockets = vec![proxy_socket, component_socket];
+        self.control = Some(control);
+    }
+
+    fn control(&self) -> &ControlForTest {
+        self.control.as_ref().expect("the kernel is up")
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().join("cfg")
+    }
+
+    /// Publishes the view's facts, as each reload does once it installs.
+    /// What a reload does after it installs: marks, follows, and performs the closes.
+    fn refresh(&self) {
+        self.admission.tasks.mark_unenrolled(&*self.view);
+        self.control().follow();
+        self.admission.tasks.close_all_due();
+    }
+
+    fn contain(&self, uid: u32) {
+        self.view.contained.lock().unwrap().insert(uid);
+        self.refresh();
+    }
+
+    fn release(&self, uid: u32) {
+        self.view.contained.lock().unwrap().remove(&uid);
+        self.refresh();
+    }
+
+    /// The generation published to `c` and whether its member has applied it.
+    fn applied(&self, c: &Component) -> Option<(u64, u64)> {
+        self.control().applied(c)
+    }
+
+    /// Waits until `c` has applied a generation above `above` that stops `stopped`.
+    /// Waits until `c`'s member has applied a state past `above` that stops `stopped`, and
+    /// returns its generation.
+    async fn applied_past(&self, c: &Component, above: u64, stopped: &Resource) -> u64 {
+        let mut state = self.admission.desired.member(c);
+        until(
+            &format!("{c:?} applies past {above} stopping {stopped:?}"),
+            || {
+                let s = state.borrow_and_update();
+                let covered = s.stopped.contains(stopped);
+                self.applied(c)
+                    .is_some_and(|(g, a)| covered && g > above && a == g)
+            },
+        )
+        .await;
+        self.generation(c)
+    }
+
+    fn generation(&self, c: &Component) -> u64 {
+        self.applied(c).map_or(0, |(g, _)| g)
+    }
+
+    /// The members a person's stop reaches.
+    fn persons_members(&self) -> [Component; 3] {
+        [
+            Component::Runner(Audience::People),
+            Component::Egress,
+            Component::Proxy,
+        ]
+    }
+
+    /// The members an agent's or a task's stop reaches.
+    fn agents_members(&self) -> [Component; 3] {
+        [
+            Component::Runner(Audience::Agents),
+            Component::Egress,
+            Component::Proxy,
+        ]
+    }
+
+    fn cfg(&self) -> maknae_config::TransportConfig {
+        let mut cfg = maknae_config::transport_from_section(None).unwrap();
+        cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
+        cfg
+    }
+
+    fn live(&self) -> Arc<maknae_kernel::LiveConfig> {
+        use maknae_config::Value;
+        let set = maknae_config::providers_from_section(Some(&Value::Seq(vec![Value::Map(vec![
+            ("name".into(), Value::Str("openai".into())),
+            (
+                "endpoint".into(),
+                Value::Str(self.provider.endpoint.clone()),
+            ),
+            (
+                "models".into(),
+                Value::Seq(vec![Value::Str(common::TEST_MODEL.into())]),
+            ),
+        ])])))
+        .unwrap();
+        Arc::new(maknae_kernel::LiveConfig::new(
+            Default::default(),
+            Some(maknae_kernel::ProviderAuthority {
+                set,
+                user_prefix: common::TEST_USER_PREFIX.into(),
+                agent_prefix: Some("maknae/agents".into()),
+            }),
+        ))
+    }
+
+    fn person_session(
+        &self,
+        uid: u32,
+    ) -> (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>) {
+        let user = common::euid_name();
+        let session =
+            maknae_kernel::SessionRecord::for_test(uid, Some(user.clone())).with_session_id(875);
+        let gate = maknae_kernel::FactsGate::allow_as(Some(user), Some(self.root()));
+        (session, gate)
+    }
+
+    fn agent_session(
+        &self,
+        id: &str,
+    ) -> (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>) {
+        let mut session =
+            maknae_kernel::SessionRecord::for_test(uid_of(id), Some(format!("{id}-svc")))
+                .with_session_id(876);
+        session.admission = maknae_kernel::Admission::EnrolledAgent;
+        session.channel = maknae_kernel::SessionChannel::Agent {
+            agent: agent(id),
+            leaf_expires: Instant::now() + Duration::from_secs(3600),
+        };
+        let gate = maknae_kernel::FactsGate::for_test(
+            Arc::new(AgentFacts {
+                user: format!("{id}-svc"),
+                dir: self.root(),
+            }),
+            Duration::from_secs(5),
+        );
+        (session, gate)
+    }
+
+    /// One connection served by the real kernel, with `body` written as its request.
+    async fn connect(
+        &self,
+        session: maknae_kernel::SessionRecord,
+        gate: Arc<maknae_kernel::FactsGate>,
+        first: Option<First>,
+        records: &Arc<Records>,
+    ) -> Front {
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let conversations = common::seeded(session.uid, self.root().to_str().unwrap());
+        let served = tokio::spawn(maknae_kernel::handle_with_attempt_caps(
+            server,
+            Some("spiffe://d/plane/cli".into()),
+            Arc::new(session),
+            gate,
+            Arc::clone(records),
+            self.cfg(),
+            serde_json::json!({}),
+            Arc::clone(&self.pdp),
+            self.live(),
+            Arc::new("basic+ceiling".into()),
+            Arc::new("US".into()),
+            Arc::new("ml-dsa-87".to_string()),
+            Arc::new(None),
+            self.egress.client(),
+            Duration::from_secs(2),
+            maknae_io::DelegatedFds::new(4),
+            common::no_baseline(),
+            maknae_kernel::AttemptCaps::default(),
+            conversations,
+            self.admission.clone(),
+        ));
+        match first {
+            Some(First::Request(body)) => common::write_frame(&mut client, &body).await.unwrap(),
+            Some(First::Control(body)) => {
+                maknae_proto::write_frame(&mut client, FrameClass::Control, &body)
+                    .await
+                    .unwrap()
+            }
+            None => {}
+        }
+        Front { client, served }
+    }
+
+    async fn request(
+        &self,
+        session: (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>),
+        verb: Verb,
+        task: Option<TaskId>,
+        records: &Arc<Records>,
+    ) -> Front {
+        let body = maknae_proto::encode_request(&maknae_proto::Request {
+            task,
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            verb,
+        })
+        .unwrap();
+        self.connect(session.0, session.1, Some(First::Request(body)), records)
+            .await
+    }
+
+    /// One request and its one answer.
+    async fn ask(
+        &self,
+        session: (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>),
+        verb: Verb,
+        task: Option<TaskId>,
+    ) -> RespResult {
+        let records = Records::new(0);
+        let mut front = self.request(session, verb, task, &records).await;
+        let answer = front.answer().await;
+        match answer {
+            Some(RespResult::Err(e)) => panic!("refused: {e:?} {:?}", reasons(&records)),
+            Some(answer) => answer,
+            None => panic!("no answer: {:?}", reasons(&records)),
+        }
+    }
+
+    async fn submit(&self, to: &str, prompt: &str) -> TaskId {
+        match self
+            .ask(self.person_session(me()), submit(to, prompt), None)
+            .await
+        {
+            RespResult::Ok(Payload::TaskAccepted(v)) => v.task.to_id(),
+            other => panic!("submit refused: {other:?}"),
+        }
+    }
+
+    /// `by` submits a sub-task to `to` under its claimed `parent`.
+    async fn sub_task(&self, by: &str, parent: TaskId, to: &str) -> TaskId {
+        match self
+            .ask(self.agent_session(by), submit(to, "sub"), Some(parent))
+            .await
+        {
+            RespResult::Ok(Payload::TaskAccepted(v)) => v.task.to_id(),
+            other => panic!("sub-task refused: {other:?}"),
+        }
+    }
+
+    async fn claim(&self, id: &str) -> Option<TaskId> {
+        let claim = Verb::TaskClaim {
+            seen_follow_ups: None,
+        };
+        match self.ask(self.agent_session(id), claim, None).await {
+            RespResult::Ok(Payload::TaskDelivered(d)) => {
+                let signed: maknae_proto::SignedTask =
+                    ciborium::from_reader(d.signed.0.as_slice()).expect("a signed task");
+                Some(signed.task.task_id)
+            }
+            RespResult::Ok(Payload::TaskIdle) => None,
+            other => panic!("claim: {other:?}"),
+        }
+    }
+
+    async fn claimed(&self, id: &str) -> TaskId {
+        self.claim(id).await.expect("a task")
+    }
+
+    async fn stop_task(&self, task: &TaskId) {
+        let stop = Verb::TaskStop {
+            task: maknae_proto::TaskRef::from_id(task),
+        };
+        match self.ask(self.person_session(me()), stop, None).await {
+            RespResult::Ok(Payload::TaskAcknowledged(_)) => {}
+            other => panic!("stop: {other:?}"),
+        }
+    }
+
+    /// A tool run, its launch started at the runner, and its tunnel open through the proxy.
+    async fn launch(
+        &self,
+        session: (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>),
+        task: Option<TaskId>,
+        runner: &Runner,
+    ) -> Launched {
+        let before = runner.launches.started();
+        let owner = session.0.uid;
+        let records = Records::new(0);
+        let mut front = self.request(session, tool_run(), task, &records).await;
+        match front.answer().await {
+            Some(RespResult::Ok(Payload::RunCredentials { .. })) => {}
+            other => panic!("no credentials asked: {other:?} {:?}", reasons(&records)),
+        }
+        front.client.write_all(&run_trailer().await).await.unwrap();
+        match front.answer().await {
+            Some(RespResult::Ok(Payload::RunStarted { .. })) => {}
+            other => panic!("not started: {other:?} {:?}", reasons(&records)),
+        }
+        until("the launch starts at the runner", || {
+            runner.launches.started() > before
+        })
+        .await;
+        self.proxy.owner.store(owner, Ordering::SeqCst);
+        let identity = runner.launches.identity(before);
+        let tunnel = self
+            .proxy
+            .tunnel(self.target, &identity)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the tunnel opens: {e} {:?}",
+                    self.control().records.records()
+                )
+            });
+        Launched {
+            front,
+            tunnel,
+            identity,
+            records,
+        }
+    }
+
+    /// A prompt on `session`, read by the provider and not answered.
+    async fn prompt(
+        &self,
+        session: (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>),
+        task: Option<TaskId>,
+    ) -> Front {
+        let before = self.provider.seen.load(Ordering::SeqCst);
+        let records = Records::new(0);
+        let front = self.request(session, prompt(), task, &records).await;
+        until("the provider reads the prompt", || {
+            self.provider.seen.load(Ordering::SeqCst) > before
+        })
+        .await;
+        front
+    }
+
+    /// A state poll from `id`'s own session, answering `applied` at `received`.
+    async fn poll(&self, id: &str, received: u64, applied: Applied) -> maknae_proto::StateResponse {
+        let (mut session, gate) = self.agent_session(id);
+        session.plane = maknae_kernel::ChannelPlane::Control;
+        let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: self.admission.desired.epoch(),
+                received,
+                applied,
+            },
+        })
+        .unwrap();
+        let records = Records::new(0);
+        let mut front = self
+            .connect(session, gate, Some(First::Control(body)), &records)
+            .await;
+        let _ = front.client.shutdown().await;
+        let caps = maknae_proto::FrameCaps {
+            control: maknae_proto::control_state_cap(),
+            attempt: 0,
+            prompt: 0,
+            launch_input: 0,
+        };
+        let (class, body) = tokio::time::timeout(
+            WITHIN,
+            maknae_proto::read_frame_zeroizing(&mut front.client, &caps),
+        )
+        .await
+        .expect("the poll is answered")
+        .unwrap_or_else(|e| panic!("{e:?} {:?}", reasons(&records)));
+        assert_eq!(class, FrameClass::Control);
+        match maknae_proto::decode_control_down(&body).unwrap() {
+            maknae_proto::ControlDown::State(reply) => reply,
+            maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+        }
+    }
+
+    /// `id` reads its state and applies it: what it was told to stop.
+    async fn agent_applies(&self, id: &str) -> Vec<AgentResource> {
+        let first = self.poll(id, 0, Applied::Nothing).await;
+        let state = first.result.expect("a state");
+        let applied = self
+            .poll(id, state.generation, Applied::Through(state.generation))
+            .await;
+        assert!(applied.result.is_ok(), "{applied:?}");
+        state.stopped
+    }
+}
+
+/// The first frame a connection writes.
+enum First {
+    Request(Vec<u8>),
+    Control(Vec<u8>),
+}
+
+/// One connection to the kernel, as its front end holds it.
+struct Front {
+    client: tokio::io::DuplexStream,
+    served: tokio::task::JoinHandle<()>,
+}
+
+impl Front {
+    async fn answer(&mut self) -> Option<RespResult> {
+        let frame = tokio::time::timeout(WITHIN, common::read_frame(&mut self.client, 1 << 20))
+            .await
+            .expect("an answer within the bound")
+            .ok()?;
+        Some(maknae_proto::decode_response(&frame).unwrap().result)
+    }
+
+    /// What the kernel relays from here until it closes: each output frame, then the exit.
+    async fn rest(&mut self) -> (Vec<RunOutput>, Option<RunDown>) {
+        let mut output = Vec::new();
+        loop {
+            match tokio::time::timeout(
+                WITHIN,
+                maknae_vault::framed::read_framed::<RunOutput, _>(&mut self.client),
+            )
+            .await
+            {
+                Ok(Ok(RunOutput::End { .. })) => {
+                    let exit = tokio::time::timeout(
+                        WITHIN,
+                        maknae_vault::framed::read_framed::<RunDown, _>(&mut self.client),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    return (output, exit);
+                }
+                Ok(Ok(frame)) => output.push(frame),
+                Ok(Err(_)) => return (output, None),
+                Err(_) => panic!("the kernel neither relayed nor closed within {WITHIN:?}"),
+            }
+        }
+    }
+
+    /// Whether the kernel ended the connection within the bound.
+    async fn ended(&mut self) -> bool {
+        let mut rest = Vec::new();
+        tokio::time::timeout(WITHIN, self.client.read_to_end(&mut rest))
+            .await
+            .is_ok()
+    }
+}
+
+/// A tool run in flight: its front end, its tunnel and its proxy identity.
+struct Launched {
+    front: Front,
+    tunnel: tokio::net::TcpStream,
+    identity: String,
+    records: Arc<Records>,
+}
+
+impl Launched {
+    /// Once a stop has cut it, and the runner has written its output and exited
+    /// ([`Launches::finish`], right after the stop): the front end sees none of that output and
+    /// no exit, the tunnel is closed, and the runner holds the launch no more.
+    async fn cut(mut self, runner: &Runner) {
+        let (output, exit) = self.front.rest().await;
+        let leaked = output.iter().any(|f| match f {
+            RunOutput::Chunk { bytes, .. } => {
+                bytes.0.windows(AFTER_STOP.len()).any(|w| w == AFTER_STOP)
+            }
+            RunOutput::End { .. } | RunOutput::Diagnostic(_) => true,
+        });
+        assert!(
+            !leaked,
+            "the runner's output after the stop reached the front end: {output:?}"
+        );
+        assert!(
+            !matches!(exit, Some(RunDown::Exit(WireExit::Code(_)))),
+            "the runner's exit after the stop reached the front end: {exit:?}"
+        );
+        assert!(closed(&mut self.tunnel).await, "the tunnel is closed");
+        until("the runner holds the launch no more", || {
+            runner.running() == 0
+        })
+        .await;
+    }
+}
+
+fn reasons(records: &Records) -> Vec<(String, String, String)> {
+    records
+        .snapshot()
+        .into_iter()
+        .map(|r| (r.action, r.outcome.result, r.outcome.reason))
+        .collect()
+}
+
+fn submit(to: &str, prompt: &str) -> Verb {
+    Verb::TaskSubmit {
+        task: TaskSubmission {
+            schema: maknae_proto::TASK_SCHEMA.into(),
+            version: maknae_proto::TASK_VERSION,
+            agent: to.into(),
+            ask: maknae_proto::Ask::Prompt {
+                prompt: secret(prompt),
+            },
+            labels: maknae_proto::Labels {},
+            bindings: vec![],
+        },
+        forge_tokens: maknae_proto::ForgeTokens::default(),
+    }
+}
+
+fn tool_run() -> Verb {
+    Verb::ToolRun {
+        call: maknae_proto::ToolCall {
+            entry: ENTRY.into(),
+            program: Some("sentinel".into()),
+            shape: "run".into(),
+            slots: Default::default(),
+        },
+        conversation: None,
+    }
+}
+
+fn prompt() -> Verb {
+    Verb::SessionPrompt {
+        conversation: common::CONV.into(),
+        turns: vec![maknae_proto::Turn::User {
+            content: vec![maknae_proto::ContentBlock::Text {
+                text: secret("sentinel-875-prompt"),
+            }],
+        }],
+        output_tokens: None,
+        choice: Some(common::test_choice()),
+    }
+}
+
+/// What a tool run sends after its request: no credentials, and no stdin or files.
+async fn run_trailer() -> Vec<u8> {
+    let mut out = Vec::new();
+    maknae_launch_gate::credential_frame::write_credentials(
+        &mut out,
+        &maknae_io::credential::LaunchCredentials::new([0; 16]),
+    )
+    .await
+    .unwrap();
+    let inputs = maknae_proto::launch_wire::LaunchInputsWire {
+        stdin: None,
+        files: Vec::new(),
+    };
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&inputs, &mut cbor).unwrap();
+    maknae_proto::write_frame(&mut out, FrameClass::LaunchInput, &cbor)
+        .await
+        .unwrap();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn containing_a_person_cuts_their_prompt_session_launch_turn_and_tunnel_at_once() {
+    let host = Host::start(&[]).await;
+    let before: Vec<u64> = host
+        .persons_members()
+        .iter()
+        .map(|c| host.generation(c))
+        .collect();
+    let launched = host
+        .launch(host.person_session(me()), None, &host.people)
+        .await;
+    let mut prompt = host.prompt(host.person_session(me()), None).await;
+    let mut idle = host
+        .connect(
+            host.person_session(me()).0,
+            host.person_session(me()).1,
+            None,
+            &Records::new(0),
+        )
+        .await;
+
+    host.contain(me());
+    host.people.launches.finish();
+
+    for (c, above) in host.persons_members().iter().zip(before) {
+        host.applied_past(c, above, &Resource::User(me())).await;
+    }
+    assert!(prompt.ended().await, "the prompt ends");
+    assert!(idle.ended().await, "the idle session ends");
+    until("the provider's turn is closed", || {
+        host.provider.closed.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    launched.cut(&host.people).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_issued_while_a_member_is_down_is_applied_when_it_returns() {
+    let host = Host::start(&[]).await;
+    host.contain(JIN_UID);
+    let before = host
+        .applied_past(&Component::Egress, 0, &Resource::User(JIN_UID))
+        .await;
+    host.egress.stop();
+
+    host.contain(me());
+    host.egress.serve(&host.pki, None);
+
+    host.applied_past(&Component::Egress, before, &Resource::User(me()))
+        .await;
+    let seen = host.provider.seen.load(Ordering::SeqCst);
+    assert_eq!(
+        egress_frame(
+            &host.egress.frames,
+            persons_scope(me()),
+            &host.provider.endpoint
+        ),
+        maknae_proto::EgressSocketReply::Stopped,
+        "the returned member refuses the contained person's work"
+    );
+    assert_eq!(host.provider.seen.load(Ordering::SeqCst), seen);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unenrolling_an_agent_stops_its_launch_turn_and_tunnel_before_it_is_removed() {
+    let host = Host::start(&["hobi", "suga"]).await;
+    let task = host.submit("hobi", "a").await;
+    assert_eq!(host.claimed("hobi").await, task);
+    let before: Vec<u64> = host
+        .agents_members()
+        .iter()
+        .map(|c| host.generation(c))
+        .collect();
+    let launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    let mut turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
+    let hobi = agent("hobi");
+
+    let removed =
+        host.admission
+            .while_removing(BTreeSet::from([(hobi.clone(), HOBI_UID)]), async {
+                host.agents.launches.finish();
+                let applied: Vec<bool> = host
+                    .agents_members()
+                    .iter()
+                    .zip(&before)
+                    .map(|(c, above)| {
+                        let state = host.admission.desired.member(c);
+                        let stopped = state
+                            .borrow()
+                            .stopped
+                            .contains(&Resource::Agent("hobi".into()));
+                        host.applied(c)
+                            .is_some_and(|(g, a)| stopped && g > *above && a == g)
+                    })
+                    .collect();
+                host.view.agents.lock().unwrap().remove(&hobi);
+                host.refresh();
+                applied
+            });
+    let applied = tokio::time::timeout(WITHIN, removed)
+        .await
+        .expect("the removal ends");
+    assert_eq!(
+        applied, [true; 3],
+        "every member applied the stop before the removal"
+    );
+    assert!(turn.ended().await, "the turn ends");
+    until("the provider's turn is closed", || {
+        host.provider.closed.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    launched.cut(&host.agents).await;
+    until("nothing is held for the removed agent", || {
+        host.applied(&Component::Agent {
+            agent: hobi.clone(),
+            uid: HOBI_UID,
+        })
+        .is_none()
+            && host.admission.desired.stored_cuts().is_empty()
+            && host.admission.desired.kernel().borrow().is_empty()
+    })
+    .await;
+}

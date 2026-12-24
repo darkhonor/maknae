@@ -308,13 +308,15 @@ impl Drop for Served {
 }
 
 /// The real engine, policy and tickets on `listen`, asking the `maknaed` at `kernel`, and the
-/// real control endpoint on `control`, admitting the kernel at `kernel_uid`.
+/// real control endpoint on `control`, admitting the kernel at `kernel_uid`; `lookup` names
+/// each connection's owner.
 #[cfg(feature = "test-support")]
 pub fn serve_for_test(
     listen: TcpListener,
     kernel: std::path::PathBuf,
     control: maknae_vault::PlaneListener,
     kernel_uid: u32,
+    lookup: PeerLookup,
 ) -> Result<Served, String> {
     let file = ProxyFile {
         listen: Vec::new(),
@@ -347,7 +349,6 @@ pub fn serve_for_test(
         upstream: None,
     };
     let journal: Journal = Arc::new(|line| eprintln!("{line}"));
-    let lookup: PeerLookup = Arc::new(maknae_io::tcp_owner::tcp_owner_uid);
     let p = proxy(&file, kernel_uid, lookup, Arc::clone(&journal))?;
     let ctl = Arc::new(control::Control::new(
         maknae_vault::KernelOnly::new(kernel_uid, false),
@@ -1548,17 +1549,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_test_support_server_is_the_real_engine_and_control_endpoint_until_dropped() {
-        if !cfg!(target_os = "linux") {
-            return;
-        }
         let fake = admitting_tasks();
         let pki = capture::Pki::new();
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let path = dir.path().join("control.sock");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let served =
-            crate::test_support::serve(listener, fake.path(), pki.listener(&path), me()).unwrap();
+        let served = crate::test_support::serve(
+            listener,
+            fake.path(),
+            pki.listener(&path),
+            me(),
+            Arc::new(|_, _, _| Ok(me())),
+        )
+        .unwrap();
         let target = echo().await;
         let mut s = tunnel(addr, target, SENTINEL).await;
         assert!(matches!(

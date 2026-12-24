@@ -26,7 +26,9 @@ mod store;
 mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use for_test::{control_for_test, follow_once, ControlForTest, Kept};
+pub use for_test::{
+    control_for_test, follow_once, order_endpoint, plane_endpoint, ControlForTest, Kept,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use link::{StandingDial, StandingIo};
 pub use project::{project, Projection};
