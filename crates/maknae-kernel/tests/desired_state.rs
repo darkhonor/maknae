@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -214,10 +214,12 @@ fn kernel_client(root: &TestCa, int: &TestCa) -> (tempfile::TempDir, Arc<PlaneCl
 }
 
 /// A member whose link the test can sever: while down, the kernel cannot reach it and the
-/// session it had is cut, as a partition would; the member itself keeps running.
+/// session it had is cut, as a partition would; the member itself keeps running. It can also
+/// garble the next state the kernel sends, keeping the frame's length.
 struct Severable {
     inner: Arc<dyn StandingDial>,
     down: tokio::sync::watch::Sender<bool>,
+    garble: Arc<AtomicBool>,
 }
 
 impl Severable {
@@ -225,11 +227,40 @@ impl Severable {
         Arc::new(Severable {
             inner,
             down: tokio::sync::watch::channel(false).0,
+            garble: Arc::default(),
         })
     }
 
     fn set_down(&self, down: bool) {
         self.down.send_replace(down);
+    }
+
+    fn garble_next_state(&self) {
+        self.garble.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Carries the kernel's frames to the member, garbling the first state while `garble` is set.
+async fn downstream(
+    mut from: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    mut to: tokio::io::WriteHalf<StandingIo>,
+    garble: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    loop {
+        let mut head = [0u8; 4];
+        from.read_exact(&mut head).await?;
+        let mut body = vec![0u8; u32::from_be_bytes(head) as usize];
+        from.read_exact(&mut body).await?;
+        let state = matches!(
+            ciborium::from_reader::<maknae_proto::desired::StandingDown, _>(body.as_slice()),
+            Ok(maknae_proto::desired::StandingDown::State(_))
+        );
+        if state && garble.swap(false, Ordering::SeqCst) {
+            body.fill(0xff);
+        }
+        to.write_all(&head).await?;
+        to.write_all(&body).await?;
+        to.flush().await?;
     }
 }
 
@@ -239,12 +270,16 @@ impl StandingDial for Severable {
             if *self.down.borrow() {
                 return Err("severed".into());
             }
-            let mut far = self.inner.open().await?;
-            let (near, mut bridge) = tokio::io::duplex(1 << 20);
+            let far = self.inner.open().await?;
+            let (near, bridge) = tokio::io::duplex(1 << 20);
+            let (mut far_r, far_w) = tokio::io::split(far);
+            let (bridge_r, mut bridge_w) = tokio::io::split(bridge);
             let mut down = self.down.subscribe();
+            let garble = Arc::clone(&self.garble);
             tokio::spawn(async move {
                 tokio::select! {
-                    _ = tokio::io::copy_bidirectional(&mut far, &mut bridge) => {}
+                    _ = downstream(bridge_r, far_w, garble) => {}
+                    _ = tokio::io::copy(&mut far_r, &mut bridge_w) => {}
                     _ = down.wait_for(|d| *d) => {}
                 }
             });
@@ -260,6 +295,39 @@ struct RunnerSockets {
     relay: PathBuf,
     client: Arc<PlaneClient>,
     trust: Arc<ControlTrust>,
+    hold: Arc<RelayHold>,
+}
+
+/// Holds a runner's output on its way to the kernel while `held` is set.
+#[derive(Default)]
+struct RelayHold {
+    held: tokio::sync::watch::Sender<bool>,
+    waiting: AtomicUsize,
+}
+
+/// Carries a relay connection, holding what the runner sends while `hold` is held.
+async fn carry(far: tokio::net::UnixStream, near: tokio::net::UnixStream, hold: Arc<RelayHold>) {
+    let (mut far_r, mut far_w) = far.into_split();
+    let (mut near_r, mut near_w) = near.into_split();
+    let up = tokio::io::copy(&mut near_r, &mut far_w);
+    let down = async {
+        let mut held = hold.held.subscribe();
+        let mut counted = false;
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = far_r.read(&mut buf).await?;
+            if n == 0 {
+                return near_w.shutdown().await;
+            }
+            if *held.borrow() && !counted {
+                counted = true;
+                hold.waiting.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = held.wait_for(|h| !*h).await;
+            near_w.write_all(&buf[..n]).await?;
+        }
+    };
+    let _ = tokio::join!(up, down);
 }
 
 impl MemberDial for RunnerSockets {
@@ -274,10 +342,15 @@ impl MemberDial for RunnerSockets {
 
     fn relay(&self) -> BoxFuture<'_, Result<tokio::net::UnixStream, LaunchError>> {
         Box::pin(async move {
-            self.end
+            let far = self
+                .end
                 .connect_relay(&self.relay)
                 .await
-                .map_err(|e| LaunchError::Dial(format!("{e:?}")))
+                .map_err(|e| LaunchError::Dial(format!("{e:?}")))?;
+            let (near, bridge) =
+                tokio::net::UnixStream::pair().map_err(|e| LaunchError::Dial(e.to_string()))?;
+            tokio::spawn(carry(far, bridge, Arc::clone(&self.hold)));
+            Ok(near)
         })
     }
 }
@@ -410,6 +483,7 @@ struct Runner {
     order: PathBuf,
     relay: PathBuf,
     dial: Arc<Severable>,
+    hold: Arc<RelayHold>,
     serving: Mutex<Vec<AbortOnDrop>>,
 }
 
@@ -463,6 +537,7 @@ impl Runner {
             relay: relay.clone(),
             client: Arc::clone(&pki.client),
             trust: Arc::clone(&pki.trust),
+            hold: Arc::default(),
         });
         let dial = Severable::new(maknae_kernel::desired::order_endpoint(
             sockets as Arc<dyn MemberDial>,
@@ -474,6 +549,7 @@ impl Runner {
             order,
             relay,
             dial,
+            hold: Arc::default(),
             serving: Mutex::default(),
         };
         runner.serve(pki);
@@ -509,6 +585,7 @@ impl Runner {
                 relay: self.relay.clone(),
                 client: Arc::clone(&pki.client),
                 trust: Arc::clone(&pki.trust),
+                hold: Arc::clone(&self.hold),
             }),
         ))
     }
@@ -522,14 +599,21 @@ impl Runner {
         self.dial.set_down(true);
     }
 
-    /// Each launch exits with its output before the runner has heard the stop; then it hears.
-    async fn exit_unheard(&self, launched: &[&Launched]) {
+    /// Each of the `n` running launches exits with its output, which waits on its way to the
+    /// kernel until [`Runner::release_output`].
+    async fn exit_held(&self, n: usize) {
+        self.hold.held.send_replace(true);
+        let before = self.hold.waiting.load(Ordering::SeqCst);
         self.launches.finish();
-        until("the launches exit before the runner hears", || {
-            launched.iter().all(|l| !self.running(&l.invocation))
+        until("the launches' output waits on its way", || {
+            self.hold.waiting.load(Ordering::SeqCst) >= before + n
         })
         .await;
-        self.dial.set_down(false);
+    }
+
+    /// The held output reaches the kernel.
+    fn release_output(&self) {
+        self.hold.held.send_replace(false);
     }
 }
 
@@ -679,7 +763,8 @@ impl Egress {
     }
 }
 
-/// A prompt frame for `scope`, written straight to the Egress Daemon, and its reply.
+/// A prompt frame for `scope`, written straight to the Egress Daemon, and its reply. Its
+/// deadline is too short for any call, so one egress does not stop is refused before sending.
 fn egress_frame(
     frames: &Path,
     scope: maknae_proto::desired::WorkScope,
@@ -687,7 +772,7 @@ fn egress_frame(
 ) -> maknae_proto::EgressSocketReply {
     use std::io::{Read, Write};
     let request = maknae_proto::EgressFrameRequest {
-        deadline_ms: None,
+        deadline_ms: Some(1),
         destination: "provider:openai".into(),
         endpoint: endpoint.into(),
         model: common::TEST_MODEL.into(),
@@ -1197,7 +1282,33 @@ impl Host {
             Arc::clone(&self.admission.launches),
         );
         self._sockets = vec![proxy_socket, component_socket];
+        self.admission
+            .tasks
+            .mark_stored_cuts(&self.admission.desired.stored_cuts());
+        self.admission.tasks.close_all_due();
         self.control = Some(control);
+    }
+
+    fn severables(&self) -> [&Severable; 4] {
+        [
+            &self.people.dial,
+            &self.agents.dial,
+            &self.egress.dial,
+            &self.proxy.dial,
+        ]
+    }
+
+    /// No member hears the kernel until `hear_all`.
+    fn deafen_all(&self) {
+        for s in self.severables() {
+            s.set_down(true);
+        }
+    }
+
+    fn hear_all(&self) {
+        for s in self.severables() {
+            s.set_down(false);
+        }
     }
 
     fn control(&self) -> &ControlForTest {
@@ -1490,6 +1601,33 @@ impl Host {
         self.claim(id).await.expect("a task")
     }
 
+    /// The person collects `task`'s report and acknowledges it, so its record is removed.
+    async fn collect(&self, task: &TaskId) {
+        let collect = |after| Verb::TaskCollect {
+            agent: "hobi".into(),
+            after,
+            task: Some(maknae_proto::TaskRef::from_id(task)),
+        };
+        self.ask(self.person_session(me()), collect(None), None)
+            .await;
+        let upto = self.admission.tasks.record(task).and_then(|r| r.rseq);
+        let upto = upto.expect("the closed task holds a report");
+        let after = Some(maknae_proto::TaskCursor::from_seq(upto));
+        self.ask(self.person_session(me()), collect(after), None)
+            .await;
+    }
+
+    /// A stop whose answer may be a refusal: the task's close may fail after its cut.
+    async fn stop_task_answered(&self, task: &TaskId) -> RespResult {
+        let stop = Verb::TaskStop {
+            task: maknae_proto::TaskRef::from_id(task),
+        };
+        let mut front = self
+            .request(self.person_session(me()), stop, None, &self.trail)
+            .await;
+        front.answer().await.expect("an answer")
+    }
+
     async fn stop_task(&self, task: &TaskId) {
         let stop = Verb::TaskStop {
             task: maknae_proto::TaskRef::from_id(task),
@@ -1674,8 +1812,15 @@ struct Launched {
 }
 
 impl Launched {
+    /// The kernel's side of the launch ends without a word, as when the kernel process ends:
+    /// the runner keeps the launch, and only its state can stop it now.
+    fn orphan(self) -> InvocationId {
+        self.front.served.abort();
+        self.invocation
+    }
+
     /// Once a stop has cut it, and the runner has written its output and exited
-    /// ([`Runner::exit_unheard`]): the front end sees none of that output and no exit, the
+    /// ([`Runner::exit_held`]): the front end sees none of that output and no exit, the
     /// tunnel is closed, and the runner holds the launch no more.
     async fn cut(mut self, runner: &Runner) {
         let (output, exit) = self.front.rest().await;
@@ -1803,9 +1948,9 @@ async fn containing_a_person_cuts_their_prompt_session_launch_turn_and_tunnel_at
         )
         .await;
 
-    host.people.deafen();
+    host.people.exit_held(1).await;
     host.contain(me());
-    host.people.exit_unheard(&[&launched]).await;
+    host.people.release_output();
 
     for (c, above) in host.persons_members().iter().zip(before) {
         host.applied_past(c, above, &Resource::User(me())).await;
@@ -1926,9 +2071,9 @@ async fn containing_an_agent_stops_it_everywhere_and_its_tasks_as_tasker_are_hel
         .await;
     let mut turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
 
-    host.agents.deafen();
+    host.agents.exit_held(2).await;
     host.contain(HOBI_UID);
-    host.agents.exit_unheard(&[&hobis, &sugas]).await;
+    host.agents.release_output();
 
     for (c, above) in host.agents_members().iter().zip(before) {
         host.applied_where(c, above, "stopping hobi and suga's run", |set| {
@@ -1967,9 +2112,9 @@ async fn a_tasker_stop_reaches_the_agent_the_runner_egress_and_the_proxy() {
         .await;
     let mut turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
 
-    host.agents.deafen();
+    host.agents.exit_held(1).await;
     host.stop_task(&task).await;
-    host.agents.exit_unheard(&[&launched]).await;
+    host.agents.release_output();
 
     host.cut_applied(&run, &host.agents_members()).await;
     assert!(agent_stopped(&host.agent_applies("hobi").await, &run));
@@ -2039,9 +2184,9 @@ async fn an_agent_enrolled_after_boot_is_linked_and_stopped_like_the_rest() {
         .launch(host.agent_session("jin"), Some(task), &host.agents)
         .await;
 
-    host.agents.deafen();
+    host.agents.exit_held(1).await;
     host.contain(JIN_UID);
-    host.agents.exit_unheard(&[&launched]).await;
+    host.agents.release_output();
 
     for (c, above) in host.agents_members().iter().zip(before) {
         host.applied_past(c, above, &Resource::Agent("jin".into()))
@@ -2072,11 +2217,9 @@ async fn a_stop_cuts_the_launches_of_a_three_level_chain_and_none_of_them_is_cla
             .await,
     ];
 
-    host.agents.deafen();
+    host.agents.exit_held(3).await;
     host.stop_task(&top).await;
-    host.agents
-        .exit_unheard(&launches.iter().collect::<Vec<_>>())
-        .await;
+    host.agents.release_output();
 
     for run in [hobis, sugas, jins] {
         host.cut_applied(&run, &host.agents_members()).await;
@@ -2169,4 +2312,265 @@ async fn a_held_release_resumes_the_task_on_every_component() {
         .launch(host.agent_session("hobi"), Some(task), &host.agents)
         .await;
     launched.runs(&host.agents).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_restart_keeps_every_generation_and_a_running_launch_is_still_stopped() {
+    let mut host = Host::start(&["hobi"]).await;
+    let first = host.submit("hobi", "a").await;
+    let cut = host.claimed("hobi").await;
+    host.stop_task(&first).await;
+    host.cut_applied(&cut, &host.agents_members()).await;
+    host.contain(SUGA_UID);
+    host.applied_past(
+        &Component::Runner(Audience::People),
+        0,
+        &Resource::User(SUGA_UID),
+    )
+    .await;
+    let all = [
+        Component::Runner(Audience::People),
+        Component::Runner(Audience::Agents),
+        Component::Egress,
+        Component::Proxy,
+    ];
+    let before = host.generations(&all);
+    let task = host.submit("hobi", "b").await;
+    assert_eq!(host.claimed("hobi").await.task, task);
+    let launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+
+    host.deafen_all();
+    let invocation = launched.orphan();
+    host.contain(HOBI_UID);
+    host.boot();
+    host.hear_all();
+
+    for (c, above) in host.agents_members().iter().zip(&before[1..]) {
+        host.applied_past(c, *above, &Resource::Agent("hobi".into()))
+            .await;
+    }
+    host.applied_where(&all[0], before[0] - 1, "keeping its generation", |set| {
+        set.contains(&Resource::User(SUGA_UID))
+    })
+    .await;
+    until("the restarted kernel's state stops the launch", || {
+        !host.agents.running(&invocation)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_acknowledged_by_its_tasker_while_a_member_is_down_still_cuts_the_run_when_it_returns(
+) {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    let launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+
+    host.agents.deafen();
+    let invocation = launched.orphan();
+    host.stop_task(&task).await;
+    host.admission.tasks.close_all_due();
+    host.collect(&task).await;
+    assert!(
+        host.admission.tasks.record(&task).is_none(),
+        "the record is gone"
+    );
+    assert!(host.agents.running(&invocation), "the runner has not heard");
+    host.agents.dial.set_down(false);
+
+    host.cut_applied(&run, &[Component::Runner(Audience::Agents)])
+        .await;
+    until("the runner's first state stops the launch", || {
+        !host.agents.running(&invocation)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_and_resume_while_a_member_is_down_cuts_the_old_run_and_admits_the_new_one() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let first = host.claimed("hobi").await;
+    let old = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+
+    host.agents.deafen();
+    let invocation = old.orphan();
+    host.contain(me());
+    host.release(me());
+    host.admission
+        .tasks
+        .release(&task, &*host.view)
+        .expect("the held task is released");
+    host.refresh();
+    let second = host.claimed("hobi").await;
+    assert!(second.run > first.run, "{second:?} after {first:?}");
+    assert!(host.agents.running(&invocation), "the runner has not heard");
+    host.agents.dial.set_down(false);
+
+    until("the old run's launch is stopped", || {
+        !host.agents.running(&invocation)
+    })
+    .await;
+    let mut new = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    new.runs(&host.agents).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_stopped_between_the_cut_and_the_close_still_closes_the_task_and_hands_it_to_no_one(
+) {
+    let mut host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    host.blobs.fail(Some(maknae_kernel::Fail::Unsynced));
+    host.stop_task_answered(&task).await;
+    assert!(host.control().owed(&task).is_some(), "the cut is stored");
+
+    host.blobs.crash(0);
+    host.blobs.fail(None);
+    host.boot();
+
+    let record = host.admission.tasks.record(&task).expect("the record");
+    assert_eq!(record.close, Some(maknae_proto::TaskClose::Stopped));
+    host.cut_applied(&run, &host.agents_members()).await;
+    assert_eq!(host.claim("hobi").await, None, "handed to no one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_whose_close_write_fails_is_still_applied_everywhere() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    let launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+
+    host.agents.exit_held(1).await;
+    host.blobs.fail(Some(maknae_kernel::Fail::Records));
+    host.stop_task_answered(&task).await;
+    let record = host.admission.tasks.record(&task).expect("the record");
+    assert_eq!(record.close, None, "the close was not written");
+    host.agents.release_output();
+
+    host.cut_applied(&run, &host.agents_members()).await;
+    assert!(agent_stopped(&host.agent_applies("hobi").await, &run));
+    launched.cut(&host.agents).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_a_lost_write_applies_the_new_content_on_the_same_generation() {
+    let mut host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    host.stop_task(&task).await;
+    host.cut_applied(&run, &host.agents_members()).await;
+    host.control_blobs.fail(Some(maknae_kernel::Fail::Unsynced));
+    host.contain(SUGA_UID);
+    for c in host.persons_members() {
+        host.applied_past(&c, 0, &Resource::User(SUGA_UID)).await;
+    }
+
+    host.deafen_all();
+    host.control_blobs.crash(0);
+    host.control_blobs.fail(None);
+    host.view.contained.lock().unwrap().remove(&SUGA_UID);
+    host.view.contained.lock().unwrap().insert(JIN_UID);
+    host.boot();
+    let second = host.submit("hobi", "b").await;
+    let next = host.claimed("hobi").await;
+    assert_eq!(next.task, second);
+    host.stop_task(&second).await;
+    let owed = host.control().owed(&second).expect("the new cut is stored");
+    for c in host.agents_members() {
+        assert!(owed.contains(&c), "{c:?} owes the new epoch's cut");
+    }
+
+    host.hear_all();
+    for c in host.persons_members() {
+        host.applied_where(&c, 0, "holding the restarted kernel's content", |set| {
+            set.contains(&Resource::User(JIN_UID)) && !set.contains(&Resource::User(SUGA_UID))
+        })
+        .await;
+    }
+    host.cut_applied(&next, &host.agents_members()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_undecodable_state_each_member_recovers_on_the_next_send() {
+    const ONE: u32 = 12_201;
+    const TWO: u32 = 12_202;
+    let host = Host::start(&["hobi", "suga"]).await;
+    let members = [
+        Component::Runner(Audience::People),
+        Component::Runner(Audience::Agents),
+        Component::Egress,
+        Component::Proxy,
+    ];
+    for s in host.severables() {
+        s.garble_next_state();
+    }
+    host.contain(ONE);
+    host.contain(HOBI_UID);
+    until("each member reports the state undecodable", || {
+        let records = host.control().records.records();
+        members.iter().all(|c| {
+            records.iter().any(|r| {
+                r.outcome.reason == "failed: undecodable"
+                    && r.control.as_ref().is_some_and(|k| k.component == c.name())
+            })
+        })
+    })
+    .await;
+    assert_eq!(
+        egress_frame(
+            &host.egress.frames,
+            persons_scope(me()),
+            &host.provider.endpoint
+        ),
+        maknae_proto::EgressSocketReply::Stopped,
+        "egress stopped everything"
+    );
+
+    let before = host.generations(&members);
+    host.contain(TWO);
+    host.contain(SUGA_UID);
+    let wanted = |c: &Component| -> Vec<Resource> {
+        match c {
+            Component::Runner(Audience::Agents) => vec![
+                Resource::Agent("hobi".into()),
+                Resource::Agent("suga".into()),
+            ],
+            Component::Runner(Audience::People) => vec![Resource::User(ONE), Resource::User(TWO)],
+            _ => vec![
+                Resource::User(ONE),
+                Resource::User(TWO),
+                Resource::Agent("hobi".into()),
+                Resource::Agent("suga".into()),
+            ],
+        }
+    };
+    for (c, above) in members.iter().zip(before) {
+        let wanted = wanted(c);
+        host.applied_where(c, above, "the whole state", |set| {
+            wanted.iter().all(|r| set.contains(r))
+        })
+        .await;
+    }
+    assert_eq!(
+        egress_frame(
+            &host.egress.frames,
+            persons_scope(me()),
+            &host.provider.endpoint
+        ),
+        maknae_proto::EgressSocketReply::RefusedBeforeSend,
+        "egress takes the uncontained person's work again"
+    );
 }
