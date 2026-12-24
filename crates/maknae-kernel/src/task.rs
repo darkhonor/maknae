@@ -3968,6 +3968,14 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
         maknae_security::Decision::Deny { reason } => return Err(TaskRefusal::Denied(reason)),
     };
     let agent_uid = enrolled.ok_or(TaskRefusal::AgentGone)?;
+    let submitter = match by {
+        Submitter::User { .. } => ctx.reach.guards.guard(attempt.uid, None, None),
+        Submitter::Agent { agent, uid, .. } => ctx.reach.guards.guard(
+            *uid,
+            Some(agent),
+            parent.as_ref().map(crate::handler::TaskStamp::of).as_ref(),
+        ),
+    };
     let asker = match by {
         Submitter::User { .. } => crate::reach::Asker::Person {
             username: ctx.user,
@@ -4001,6 +4009,7 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
             };
             (run, Some(p.start))
         }),
+        submitter,
         &mut bindings,
     )
     .await?;
@@ -4212,6 +4221,11 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
         }
         Tasker::Uid(_) | Tasker::Remote(_) => None,
     };
+    let on_behalf = ctx.reach.guards.guard(
+        uid,
+        submitter.as_ref(),
+        parent.as_ref().map(crate::handler::TaskStamp::of).as_ref(),
+    );
     let asker = match (&submitter, &parent) {
         (Some(_), Some(p)) => crate::reach::Asker::Parent(p.bound()),
         (Some(agent), None) => crate::reach::Asker::Agent { agent, uid },
@@ -4236,6 +4250,7 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
             },
             None,
         )),
+        on_behalf,
         &mut added,
     )
     .await?;
@@ -12296,6 +12311,40 @@ mod tests {
             assert_eq!(stub.frames(), 1, "only the tasker's frame was sent");
             let rec = store.record(&task).unwrap();
             assert!(rec.addendum.is_none() && rec.follow_ups.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_addendums_agent_frame_is_not_sent_once_its_tasker_is_contained() {
+            let (_g, pdp) = reach_pdp("addendum-tasker-contained");
+            let (stub, hook) = hooked(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let task = alpha_parent(&pdp, &store).task.task_id;
+            let held = Arc::new(Mutex::new(BTreeSet::new()));
+            let mut r = Reaching::new(&pdp, &stub);
+            r.view = Arc::new(Switching {
+                base: view(&[("hobi", HOBI), ("jin", JIN)]),
+                contained: Arc::clone(&held),
+            });
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                held.lock().unwrap().insert(me());
+            }));
+            let got = r
+                .add(
+                    &store,
+                    person(task),
+                    "also beta",
+                    (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                    &Recorder::new(),
+                )
+                .await;
+            let TaskRefusal::Unreached(why) = added_refusal(&got) else {
+                panic!("{got:?}");
+            };
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-user) (agent hobi "),
+                "{why}"
+            );
+            assert_eq!(stub.frames(), 1, "only the tasker's frame was sent");
         }
 
         #[tokio::test]

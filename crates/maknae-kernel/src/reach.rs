@@ -284,6 +284,8 @@ struct Run<'c, 'a, E> {
     task: Option<TaskRun>,
     /// That run's start, when the caller cites it.
     cited: Option<(maknae_proto::TaskId, u64)>,
+    /// The submitter every frame is made on behalf of.
+    submitter: crate::desired::guard::Guard,
     ctx: &'c ReachCtx<'a>,
     trail: &'c FrameTrail<'a, E>,
     end: tokio::time::Instant,
@@ -349,7 +351,7 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
             "authorized",
         )
         .await?;
-        let out = match guard.check() {
+        let out = match guard.check().or_else(|| self.submitter.check()) {
             Some(tripped) => ReachOutcome::Unanswered(Unanswered::Stopped(tripped.name())),
             None => {
                 let egress = Arc::clone(self.ctx.egress);
@@ -450,6 +452,7 @@ fn side_of(o: &maknae_proto::RepoObservation) -> Result<SideReach, TaskRefusal> 
 
 /// Observes reach for `bindings`, filling each change's `head` from the tasker side, and
 /// returns their reach index-aligned. `tokens` are consumed here and dropped once sent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn observe<E: AuditEmit>(
     ctx: &ReachCtx<'_>,
     trail: &FrameTrail<'_, E>,
@@ -457,6 +460,7 @@ pub(crate) async fn observe<E: AuditEmit>(
     tokens: ForgeTokens,
     target: Target<'_>,
     task: Option<(TaskRun, Option<u64>)>,
+    submitter: crate::desired::guard::Guard,
     bindings: &mut [Binding],
 ) -> Result<Vec<BindingReach>, TaskRefusal> {
     admit_tokens(&asker, &tokens, bindings)?;
@@ -467,6 +471,7 @@ pub(crate) async fn observe<E: AuditEmit>(
     let mut run = Run {
         task: task.map(|(run, _)| run),
         cited: task.and_then(|(run, start)| start.map(|start| (run.task, start))),
+        submitter,
         ctx,
         trail,
         end,
@@ -1090,7 +1095,15 @@ mod tests {
                 agent: &coder,
                 uid: TARGET,
             };
-            let out = observe(&ctx, &trail, asker, tokens, target, None, bindings).await;
+            let submitter = match &asker {
+                Asker::Person { uid, .. } => w.guards.guard(*uid, None, None),
+                Asker::Agent { agent, uid } => w.guards.guard(*uid, Some(agent), None),
+                Asker::Parent(_) => w.guards.guard(SUBMITTER, None, None),
+            };
+            let out = observe(
+                &ctx, &trail, asker, tokens, target, None, submitter, bindings,
+            )
+            .await;
             let asked = fake.asked.lock().unwrap().clone();
             let scopes = fake.scopes.lock().unwrap().clone();
             Seen {
@@ -1183,6 +1196,80 @@ mod tests {
             assert_eq!(
                 got.said.last().map(|(r, _, p)| (r.as_str(), p.as_str())),
                 Some(("deny", "unavailable"))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_person_contained_after_their_frame_has_no_frame_sent_to_the_agent_side() {
+            let view = Arc::new(crate::test_fixtures::Swap::over(
+                crate::enrollment::FixedEnrollment(Default::default()),
+            ));
+            let containing = Arc::clone(&view);
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(move |req| {
+                containing.set(crate::enrollment::Containing(
+                    crate::enrollment::FixedEnrollment(Default::default()),
+                    [SUBMITTER].into(),
+                ));
+                observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
+            }));
+            w.guards = Guards::new(
+                Arc::new(
+                    crate::desired::Desired::open(
+                        Box::new(crate::task_store::MemTaskBlobs::default()),
+                        1,
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(crate::task::TaskStore::new()),
+                view,
+            );
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            assert_eq!(
+                got.asked,
+                ["tasker"],
+                "no frame goes on the person's behalf"
+            );
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-user) (agent coder "),
+                "{why}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_agent_contained_after_its_frame_has_no_frame_sent_to_the_target_side() {
+            let hobi = AgentId::parse("hobi").unwrap();
+            let view = Arc::new(crate::test_fixtures::Swap::over(
+                crate::enrollment::FixedEnrollment(Default::default()),
+            ));
+            let containing = Arc::clone(&view);
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(move |req| {
+                containing.set(crate::enrollment::Containing(
+                    crate::enrollment::FixedEnrollment(Default::default()),
+                    [SUBMITTER].into(),
+                ));
+                observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
+            }));
+            w.submitter = vec![app("submitter")];
+            w.guards = Guards::new(
+                Arc::new(
+                    crate::desired::Desired::open(
+                        Box::new(crate::task_store::MemTaskBlobs::default()),
+                        1,
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(crate::task::TaskStore::new()),
+                view,
+            );
+            let got = run(w, agent_asker(&hobi), ForgeTokens::default(), &mut bindings).await;
+            assert_eq!(got.asked, ["hobi"], "no frame goes on the agent's behalf");
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-agent) (agent coder "),
+                "{why}"
             );
         }
 
