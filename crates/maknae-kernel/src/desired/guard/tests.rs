@@ -252,6 +252,21 @@ fn a_kernel_entry_alone_trips_a_guard_whose_view_and_run_say_nothing() {
     assert_eq!(person.check(), Some(Tripped::Stopped(ResourceKind::User)));
 }
 
+#[test]
+fn work_with_no_task_trips_once_its_agent_is_not_enrolled_at_its_uid() {
+    let f = fx();
+    let mut g = f.guards.guard(HOBI, Some(&hobi()), None);
+    let mut person = f.guards.guard(BOB, None, None);
+    assert_eq!(g.check(), None);
+    f.view.set(FixedEnrollment(Default::default()));
+    assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
+    assert_eq!(person.check(), None, "a person's work has no agent to lose");
+    f.view.set(FixedEnrollment([(hobi(), HOBI + 1)].into()));
+    assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
+    f.view.set(enrolled());
+    assert_eq!(g.check(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_agent_a_reload_is_removing_trips_its_guards_until_the_reload_installs() {
     let f = fx();

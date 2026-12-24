@@ -1,6 +1,6 @@
 //! The check every kernel start makes on an earlier decision (#875, D5): the cited run in the
-//! task store, the containment of the unit's uid, then the kernel's own stopped set, read in
-//! that order so the cause named never depends on which wake came first.
+//! task store, the containment of the unit's uid and its agent's enrollment, then the kernel's
+//! own stopped set, read in that order so the cause named never depends on which wake came first.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,12 +75,17 @@ impl Guards {
         self.scoped(scope, task.map(|t| (t.id, t.start)))
     }
 
-    /// Guards over an empty store, desired state and view, which nothing trips.
+    /// Guards over an empty store, desired state and view, which trip only for an agent.
     #[cfg(test)]
     pub(crate) fn unstopped() -> Self {
+        Self::unstopped_over(crate::enrollment::FixedEnrollment(Default::default()))
+    }
+
+    /// As `unstopped`, over `view`, so nothing trips for an agent it enrolls either.
+    #[cfg(test)]
+    pub(crate) fn unstopped_over(view: crate::enrollment::FixedEnrollment) -> Self {
         let desired = Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
             .expect("an empty control store opens");
-        let view = crate::enrollment::FixedEnrollment(Default::default());
         Self::new(
             Arc::new(desired),
             Arc::new(TaskStore::new()),
@@ -158,6 +163,14 @@ impl Guard {
                 Some(_) => ResourceKind::Agent,
                 None => ResourceKind::User,
             }));
+        }
+        if let Some(agent) = &self.scope.agent {
+            let enrolled_at = AgentId::parse(agent)
+                .ok()
+                .and_then(|a| self.view.agent_uid(&a));
+            if enrolled_at != Some(self.scope.uid) {
+                return Some(Tripped::Stopped(ResourceKind::Agent));
+            }
         }
         let set = Arc::clone(&self.kernel.borrow_and_update());
         let scope = &self.scope;
