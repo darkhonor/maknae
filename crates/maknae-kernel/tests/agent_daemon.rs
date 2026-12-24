@@ -279,8 +279,10 @@ struct Kernel {
     cut: bool,
     /// What each boot launches through, and in which mode.
     launch: Option<(Launching, maknae_config::RuntimeMode)>,
-    /// Every data connection the kernel serves, ended by `crash`.
+    /// Every connection the kernel serves, ended by `crash`.
     served: Vec<tokio::task::AbortHandle>,
+    /// Control connections are refused, as when the kernel is down.
+    control_down: bool,
 }
 
 impl Kernel {
@@ -455,7 +457,11 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
             ca.clone(),
             Arc::clone(&unsigned),
         );
-        Box::new(move || admission(&blobs, &clock, &pdp, &ca, &unsigned))
+        let boots = std::sync::atomic::AtomicU64::new(0);
+        Box::new(move || {
+            let epoch = boots.fetch_add(1, Ordering::SeqCst) + 1;
+            admission(&blobs, &clock, &pdp, &ca, &unsigned, epoch)
+        })
     };
     World {
         root,
@@ -479,6 +485,7 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
                 cut: false,
                 launch: None,
                 served: Vec::new(),
+                control_down: false,
             }
         })),
         conversations: common::conversations(),
@@ -492,16 +499,17 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
 type Booted = (AgentAdmission, maknae_launch_gate::AbortOnDrop);
 
 /// A kernel's task admission over `blobs` and its control store's refresher: opening them
-/// is what a kernel boot does.
+/// is what a kernel boot does. Each boot is its own epoch, and its control store starts empty.
 fn admission(
     blobs: &MemTaskBlobs,
     clock: &Arc<ManualClock>,
     pdp: &Arc<maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>>,
     ca: &TestCa,
     unsigned: &Arc<std::sync::atomic::AtomicU32>,
+    epoch: u64,
 ) -> Booted {
     let desired = Arc::new(
-        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), 1)
+        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), epoch)
             .expect("an empty control store"),
     );
     let tasks = Arc::new(
@@ -876,7 +884,12 @@ impl Dial for KernelDial {
             .filter(|_| self.plane == ChannelPlane::Data);
         let (agents, garble) = {
             let mut k = self.kernel.lock().unwrap();
-            if self.plane == ChannelPlane::Control {
+            if self.plane == ChannelPlane::Control && k.control_down {
+                return std::future::ready(Err(maknae_vault::VaultError::Io {
+                    path: "maknaed-control.sock".into(),
+                    source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+                }));
+            } else if self.plane == ChannelPlane::Control {
                 (k.agents.clone(), None)
             } else if !k.connects() {
                 return std::future::ready(Err(maknae_vault::VaultError::Io {
@@ -944,9 +957,7 @@ impl Dial for KernelDial {
             agents,
         );
         let served = tokio::spawn(served).abort_handle();
-        if self.plane == ChannelPlane::Data {
-            self.kernel.lock().unwrap().served.push(served);
-        }
+        self.kernel.lock().unwrap().served.push(served);
         if let Some((outer, inner, garble)) = relay {
             tokio::spawn(relay_one_exchange(outer, inner, garble));
         }
@@ -1098,6 +1109,7 @@ struct Daemon {
     running: tokio::task::JoinHandle<()>,
     /// The state poller `maknaed`'s agent daemon runs beside its driver.
     poller: Poller,
+    stops: StopsSender,
 }
 
 impl Daemon {
@@ -1270,7 +1282,8 @@ fn start_holding(
         },
     );
     let shutdown = driver.shutdown_handle();
-    let poller = start_poller(w, agent, model, driver.stops_handle());
+    let stops = driver.stops_handle();
+    let poller = start_poller(w, agent, model, stops.clone());
     let running = tokio::spawn(async move { driver.run().await });
     Daemon {
         shutdown,
@@ -1278,6 +1291,7 @@ fn start_holding(
         ticks,
         running,
         poller,
+        stops,
     }
 }
 
@@ -2589,6 +2603,150 @@ async fn a_contained_agent_receives_its_stop_and_halts_without_reconnecting() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(!reported(&w, &id));
+    assert_eq!(violations(&w), Vec::<String>::new());
+    drop(release);
+    d.stop().await;
+}
+
+/// A model whose every prompt is held until the returned sender sends once or is dropped.
+fn holding_each(replies: Vec<PromptReply>) -> (Arc<Model>, std::sync::mpsc::Sender<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let model = Model {
+        agent: "hobi",
+        replies: Mutex::new(replies.into_iter().map(Ok).collect()),
+        deadline: Some(HOLD),
+        ..Default::default()
+    };
+    *model.on_prompt.lock().unwrap() = Some(Box::new(move |_| {
+        let _ = held.recv_timeout(HOLD);
+    }));
+    (Arc::new(model), release)
+}
+
+async fn stop_task(w: &World, id: &TaskId) {
+    let stopped = w
+        .ask(Verb::TaskStop {
+            task: maknae_proto::TaskRef::from_id(id),
+        })
+        .await;
+    assert!(
+        matches!(stopped, RespResult::Ok(Payload::TaskAcknowledged(_))),
+        "{stopped:?}"
+    );
+}
+
+/// The kernel restarts and stays out of the agent's reach on both planes.
+fn crash_out_of_reach(w: &World) {
+    let mut k = w.kernel.lock().unwrap();
+    (k.control_down, k.up_for, k.down) = (true, 0, u32::MAX);
+    k.crash();
+}
+
+fn applied_generation(d: &Daemon) -> u64 {
+    match d.stops.ack().applied {
+        maknae_proto::desired::Applied::Through(g) => g,
+        other => panic!("applied {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_kernel_restarts_the_agent_reconnects_and_takes_its_state_whole() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-restart", HOBI_POLICY);
+    let first = w.submit("sentinel-875-first-prompt").await;
+    let (model, release) = holding_each(vec![
+        answer("sentinel-875-answer"),
+        answer("sentinel-875-answer"),
+    ]);
+    let d = working_and_polled(&w, &model).await;
+    stop_task(&w, &first).await;
+    d.until("the first stop ends its task", |d| d.ended(&first))
+        .await;
+    release.send(()).unwrap();
+    let second = w.submit("sentinel-875-second-prompt").await;
+    d.until("prompt 2 is held", |_| model.prompts().len() == 2)
+        .await;
+    let before = d.stops.ack();
+    assert_eq!(before.epoch, 1);
+    let taken = applied_generation(&d);
+    crash_out_of_reach(&w);
+    w.kernel.lock().unwrap().control_down = false;
+    d.poller.step();
+    d.until("the agent reads the restarted kernel's state", |d| {
+        d.stops.ack().epoch == 2
+    })
+    .await;
+    let after = d.stops.ack();
+    assert!(
+        applied_generation(&d) > taken,
+        "the restarted kernel moves past what the agent received: {before:?} {after:?}"
+    );
+    assert!(!d.ended(&second));
+    stop_task(&w, &second).await;
+    d.until("the restarted kernel's stop ends the second task", |d| {
+        d.ended(&second)
+    })
+    .await;
+    assert_eq!(
+        d.endings(),
+        [
+            (Some(first), Ending::Cut(ResourceKind::Task)),
+            (Some(second), Ending::Cut(ResourceKind::Task))
+        ]
+    );
+    assert_eq!(violations(&w), Vec::<String>::new());
+    w.kernel.lock().unwrap().down = 0;
+    drop(release);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_made_while_the_kernel_was_down_is_not_worked_on_after_the_restart() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-down-stop", HOBI_POLICY);
+    let id = w.submit("sentinel-875-down-prompt").await;
+    let (model, release) = holding_each(vec![
+        answer("sentinel-875-answer"),
+        answer("sentinel-875-answer"),
+    ]);
+    let d = working_and_polled(&w, &model).await;
+    crash_out_of_reach(&w);
+    let from = w.snapshot().len();
+    stop_task(&w, &id).await;
+    release.send(()).unwrap();
+    w.kernel.lock().unwrap().down = 0;
+    d.until("the stopped task ends", |d| d.ended(&id)).await;
+    assert!(
+        matches!(
+            d.endings()[..],
+            [(Some(t), Ending::Gone | Ending::Cut(ResourceKind::Task))] if t == id
+        ),
+        "{:?}",
+        d.endings()
+    );
+    w.kernel.lock().unwrap().control_down = false;
+    d.poller.step();
+    d.until("the agent reads the restarted kernel's state", |d| {
+        d.stops.ack().epoch == 2
+    })
+    .await;
+    let named = id.to_string();
+    let worked: Vec<_> = after(&w, from)
+        .into_iter()
+        .filter(|r| {
+            r.subject.agent.is_some()
+                && r.subject.task_id.as_deref() == Some(named.as_str())
+                && r.outcome.result == "permit"
+                && r.outcome.reason != "heartbeat: the task is closed"
+        })
+        .map(|r| (r.action, r.outcome.reason))
+        .collect();
+    assert!(worked.is_empty(), "worked on after its stop: {worked:?}");
+    assert_eq!(model.prompts().len(), 1, "no prompt after the restart");
+    assert_eq!(
+        w.collected().await,
+        [(id, Some(TaskClose::Stopped), String::new())]
+    );
     assert_eq!(violations(&w), Vec::<String>::new());
     drop(release);
     d.stop().await;
