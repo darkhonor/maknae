@@ -1,6 +1,7 @@
 [Unit]
 Description=maknae forward proxy control socket
 Documentation=https://github.com/darkhonor/maknae
+PartOf=maknae-proxy.service
 
 [Socket]
 ListenStream=/run/maknae-proxy/control.sock

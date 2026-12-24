@@ -252,6 +252,97 @@ fn a_kernel_entry_alone_trips_a_guard_whose_view_and_run_say_nothing() {
     assert_eq!(person.check(), Some(Tripped::Stopped(ResourceKind::User)));
 }
 
+#[test]
+fn work_with_no_task_trips_once_its_agent_is_not_enrolled_at_its_uid() {
+    let f = fx();
+    let mut g = f.guards.guard(HOBI, Some(&hobi()), None);
+    let mut person = f.guards.guard(BOB, None, None);
+    assert_eq!(g.check(), None);
+    f.view.set(FixedEnrollment(Default::default()));
+    assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
+    assert_eq!(person.check(), None, "a person's work has no agent to lose");
+    f.view.set(FixedEnrollment([(hobi(), HOBI + 1)].into()));
+    assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
+    f.view.set(enrolled());
+    assert_eq!(g.check(), None);
+}
+
+/// A view whose first read of hobi's enrollment answers as before and then finishes his
+/// removal: the reload installs without him and the kernel's entry goes.
+struct FinishesOnRead {
+    removing: std::sync::Mutex<Option<crate::desired::Removing>>,
+    desired: Arc<Desired>,
+    tasks: Arc<TaskStore>,
+    gone: std::sync::atomic::AtomicBool,
+}
+
+impl FinishesOnRead {
+    fn now(&self) -> FixedEnrollment {
+        match self.gone.load(std::sync::atomic::Ordering::SeqCst) {
+            true => FixedEnrollment(Default::default()),
+            false => enrolled(),
+        }
+    }
+}
+
+impl EnrollmentView for FinishesOnRead {
+    fn agent_uid(&self, id: &AgentId) -> Option<u32> {
+        let answer = self.now().agent_uid(id);
+        if let Some(removing) = self.removing.lock().unwrap().take() {
+            self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(removing);
+            self.desired.refresh(&self.tasks, &self.now());
+        }
+        answer
+    }
+    fn agents(&self) -> Vec<(AgentId, u32)> {
+        self.now().agents()
+    }
+    fn is_enrolled(&self, uid: u32) -> bool {
+        self.now().is_enrolled(uid)
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.now().contained(uid)
+    }
+    fn contained_uids(&self) -> BTreeSet<u32> {
+        self.now().contained_uids()
+    }
+    fn unresolved(&self, uid: u32) -> bool {
+        self.now().unresolved(uid)
+    }
+    fn board(&self, agent: &AgentId) -> bool {
+        self.now().board(agent)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_that_finishes_between_the_guards_reads_still_trips_it() {
+    let desired = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 1).unwrap());
+    let tasks = Arc::new(TaskStore::new().with_cut_log(desired.clone()));
+    let removing = desired
+        .stop_before_removal(
+            &tasks,
+            &enrolled(),
+            BTreeSet::from([(hobi(), HOBI)]),
+            Duration::ZERO,
+        )
+        .await;
+    let view = Arc::new(FinishesOnRead {
+        removing: std::sync::Mutex::new(Some(removing)),
+        desired: Arc::clone(&desired),
+        tasks: Arc::clone(&tasks),
+        gone: Default::default(),
+    });
+    let guards = Guards::new(Arc::clone(&desired), tasks, view.clone());
+    let mut g = guards.guard(HOBI, Some(&hobi()), None);
+    assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
+    assert!(view.gone.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        desired.kernel().borrow().is_empty(),
+        "the kernel's entry went"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_agent_a_reload_is_removing_trips_its_guards_until_the_reload_installs() {
     let f = fx();

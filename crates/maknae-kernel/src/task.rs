@@ -136,6 +136,9 @@ pub struct NewCut {
 /// Where cuts are stored; a record leaves `Working` on disk only once its cut is.
 pub trait CutLog: Send + Sync {
     fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError>;
+
+    /// `agent`'s report of `task` was taken.
+    fn reported(&self, agent: &AgentId, task: TaskId);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1064,8 +1067,8 @@ impl TaskStore {
         self.rings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Advanced for every stop queued for `agent` and every change to the state published
-    /// to it while `view` enrolls it at `uid`; closed when its enrollment ends or moves.
+    /// Advanced for every change to the state published to `agent` while `view` enrolls it at
+    /// `uid`; closed when its enrollment ends or moves.
     /// `None`, and nothing kept, when `view` does not enroll it there. A subscription at a
     /// new uid closes the old uid's.
     pub fn subscribe(
@@ -2428,6 +2431,9 @@ impl TaskStore {
                 ) => Err(TaskRefusal::NotWorking),
             }
         })?;
+        if let Some(log) = &self.cut_log {
+            log.reported(agent, *id);
+        }
         Ok(self.view_of(&self.held(), &next))
     }
 
@@ -2636,12 +2642,9 @@ impl TaskStore {
         })
     }
 
-    /// The run `id` works at now; `None` unless its record is `Working`.
-    pub(crate) fn working_run(&self, id: &TaskId) -> Option<u64> {
-        self.held()
-            .live(id)
-            .filter(|r| r.state == TaskState::Working)
-            .map(|r| r.starts)
+    /// The run `id`'s record is at now, in any state; `None` once the record is gone.
+    pub(crate) fn current_run(&self, id: &TaskId) -> Option<u64> {
+        self.held().live(id).map(|r| r.starts)
     }
 
     /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
