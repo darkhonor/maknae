@@ -7,11 +7,10 @@ use std::time::SystemTime;
 
 use maknae_config::{AgentId, Site};
 use maknae_io::Zeroizing;
-use maknae_proto::desired::WorkScope;
 use maknae_proto::{InvocationId, ProxyIdentityHex};
 use maknae_security::Lane;
 
-use crate::handler::{Stamp, TaskStamp};
+use crate::handler::TaskStamp;
 
 const RAW_LEN: usize = 32;
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
@@ -23,19 +22,6 @@ pub enum GrantStamp {
         agent: AgentId,
         task: Option<TaskStamp>,
     },
-}
-
-impl GrantStamp {
-    pub(crate) fn scope(&self, uid: u32) -> WorkScope {
-        match self {
-            GrantStamp::Client => Stamp::Client.scope(uid),
-            GrantStamp::Agent { agent, task } => Stamp::Agent {
-                agent,
-                task: task.as_ref(),
-            }
-            .scope(uid),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

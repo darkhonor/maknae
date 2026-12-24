@@ -390,6 +390,9 @@ impl Egress for SocketEgress {
     }
 }
 
+/// The cause a stop by the Egress Daemon itself is named by.
+pub(crate) const EGRESS_STOPPED: &str = "egress";
+
 /// What became of one reach frame: the deputy's reach reply, or no reach reply at all.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReachOutcome {
@@ -406,6 +409,9 @@ pub enum Unanswered {
     NotSent(String),
     /// The frame left and no reach reply came back.
     Unknown(String),
+    /// A stop covered the frame before it was sent: the kernel's guard, or the Egress Daemon's
+    /// `Stopped`, named by its cause.
+    Stopped(&'static str),
 }
 
 impl Unanswered {
@@ -418,6 +424,7 @@ impl Unanswered {
             Self::AtCapacity => "reach outcome unknown: at capacity".into(),
             Self::NotSent(why) => format!("reach not sent: {why}"),
             Self::Unknown(why) => format!("reach outcome unknown: {why}"),
+            Self::Stopped(by) => format!("reach not sent: stopped ({by})"),
         }
     }
 
@@ -463,10 +470,12 @@ impl ReachEgress for SocketEgress {
         match self.exchange(&EgressFrame::Reach(req), deadline_at) {
             Ok(EgressSocketReply::Reach(reply)) => ReachOutcome::Reply(reply),
             Ok(EgressSocketReply::AtCapacity) => ReachOutcome::Unanswered(Unanswered::AtCapacity),
+            Ok(EgressSocketReply::Stopped) => {
+                ReachOutcome::Unanswered(Unanswered::Stopped(EGRESS_STOPPED))
+            }
             Ok(
                 EgressSocketReply::Prompt(_)
                 | EgressSocketReply::RefusedBeforeSend
-                | EgressSocketReply::Stopped
                 | EgressSocketReply::StoppedInFlight
                 | EgressSocketReply::Mint(_),
             ) => ReachOutcome::Unanswered(Unanswered::Unknown(
@@ -1792,10 +1801,20 @@ mod tests {
     }
 
     #[test]
+    fn a_reach_the_egress_daemon_answers_stopped_is_unanswered_stopped_by_egress() {
+        let out = reach_through(EgressSocketReply::Stopped);
+        assert_eq!(out, ReachOutcome::Unanswered(Unanswered::Stopped("egress")));
+        let ReachOutcome::Unanswered(u) = out else {
+            unreachable!()
+        };
+        assert_eq!(u.trail(), "reach not sent: stopped (egress)");
+        assert_eq!(u.class(), maknae_proto::ReachRefusal::Unanswered);
+    }
+
+    #[test]
     fn a_non_reach_reply_to_a_reach_frame_is_outcome_unknown() {
         for reply in [
             EgressSocketReply::RefusedBeforeSend,
-            EgressSocketReply::Stopped,
             EgressSocketReply::StoppedInFlight,
             EgressSocketReply::Mint(maknae_proto::MintReply::Refused(
                 maknae_proto::MintRefusal::Request,

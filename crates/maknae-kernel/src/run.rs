@@ -1374,7 +1374,7 @@ async fn serve_connection<S, E, P>(
     if let Some(t) = &task {
         session.cite(t);
     }
-    let guard = agents
+    let mut guard = agents
         .guards()
         .guard(peer_uid, session.agent(), task.as_ref());
 
@@ -1788,8 +1788,7 @@ async fn serve_connection<S, E, P>(
             proxies: Arc::clone(&agents.proxies),
             lane,
             stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
-            cited,
-            tasks: Arc::clone(&agents.tasks),
+            guard,
             timeout: authz_decide_timeout,
         };
         crate::web_verb::serve_web_verb(&mut stream, &trail, request.verb, deciding).await;
@@ -1875,6 +1874,7 @@ async fn serve_connection<S, E, P>(
             authorizer.sensitive_now(),
             arrived,
             &agents.mutations,
+            &mut guard,
         )
         .await;
         close_bounded(&mut stream).await;
@@ -5388,6 +5388,7 @@ async fn serve_task_verb<S, E, P>(
                 settings: live.reach(),
                 permits: crate::reach::kernel_reach_permits(),
                 credentials: &|uid| authorizer.forge_credentials(uid),
+                guards: &tasks.agents.guards(),
             },
         };
         let submitted = crate::task::submit_task(
@@ -5604,6 +5605,7 @@ async fn serve_task_verb<S, E, P>(
                         settings: live.reach(),
                         permits: crate::reach::kernel_reach_permits(),
                         credentials: &|uid| authorizer.forge_credentials(uid),
+                        guards: &tasks.agents.guards(),
                     },
                 };
                 let added = crate::task::add_task_bindings(
@@ -13743,6 +13745,7 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
         Arc::clone(&agents.proxies),
         agents.web.clone(),
         crate::handler::AUTHZ_DECIDE_TIMEOUT,
+        agents.guards(),
     ));
     let trail = Arc::new(crate::proxy_socket::ProxyTrail {
         emit: Arc::clone(sink),

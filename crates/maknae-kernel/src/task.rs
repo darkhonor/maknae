@@ -3994,9 +3994,12 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
             agent: &target,
             uid: agent_uid,
         },
-        parent.as_ref().map(|p| TaskRun {
-            task: p.signed.task.task_id,
-            run: p.run,
+        parent.as_ref().map(|p| {
+            let run = TaskRun {
+                task: p.signed.task.task_id,
+                run: p.run,
+            };
+            (run, Some(p.start))
         }),
         &mut bindings,
     )
@@ -4226,10 +4229,13 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
             agent: &rec.agent,
             uid: rec.agent_uid,
         },
-        Some(TaskRun {
-            task: rec.signed.task.task_id,
-            run: rec.starts,
-        }),
+        Some((
+            TaskRun {
+                task: rec.signed.task.task_id,
+                run: rec.starts,
+            },
+            None,
+        )),
         &mut added,
     )
     .await?;
@@ -5748,11 +5754,14 @@ mod tests {
         static SETTINGS: std::sync::OnceLock<crate::reach::ReachSettings> =
             std::sync::OnceLock::new();
         static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        static GUARDS: std::sync::OnceLock<crate::desired::guard::Guards> =
+            std::sync::OnceLock::new();
         crate::reach::ReachCtx {
             egress: EGRESS.get_or_init(|| crate::egress_socket::no_reach("no socket in this test")),
             settings: SETTINGS.get_or_init(crate::reach::ReachSettings::default),
             permits: &PERMITS,
             credentials: &no_credentials,
+            guards: GUARDS.get_or_init(crate::desired::guard::Guards::unstopped),
         }
     }
 
@@ -11557,6 +11566,20 @@ mod tests {
         }
 
         impl<'a> Reaching<'a> {
+            /// Guards over `store` and the fixture's view, with no stop published.
+            fn guards(&self, store: &Arc<TaskStore>) -> crate::desired::guard::Guards {
+                let desired = crate::desired::Desired::open(
+                    Box::new(crate::task_store::MemTaskBlobs::default()),
+                    1,
+                )
+                .unwrap();
+                crate::desired::guard::Guards::new(
+                    Arc::new(desired),
+                    Arc::clone(store),
+                    Arc::clone(&self.view),
+                )
+            }
+
             fn new(pdp: &'a Pdp, stub: &'a Stub) -> Self {
                 Self {
                     pdp,
@@ -11600,6 +11623,7 @@ mod tests {
                         settings: &settings,
                         permits: &self.permits,
                         credentials: &credentials,
+                        guards: &self.guards(store),
                     },
                 };
                 let pdp = Decider {
@@ -11663,6 +11687,7 @@ mod tests {
                         settings: &settings,
                         permits: &self.permits,
                         credentials: &credentials,
+                        guards: &self.guards(store),
                     },
                 };
                 let record = |result: &str, reason: &str, posture: &str| {
@@ -12194,18 +12219,29 @@ mod tests {
         async fn an_addendum_is_refused_when_its_tasker_or_agent_is_contained_during_reach() {
             let (_g, pdp) = reach_pdp("addendum-contained");
             for contained in [me(), HOBI] {
-                let (stub, hook) = hooked(WRITE, READ);
+                let held = Arc::new(Mutex::new(BTreeSet::new()));
+                let during = Arc::clone(&held);
+                let stub = Stub::new(Box::new(move |req| {
+                    let base = match req.side() {
+                        ReachSide::Tasker { .. } => WRITE,
+                        ReachSide::Agent { .. } => {
+                            during.lock().unwrap().insert(contained);
+                            READ
+                        }
+                    };
+                    let list = req.asks().iter().map(|_| seen(base, None, true)).collect();
+                    (
+                        Duration::ZERO,
+                        Some(EgressSocketReply::Reach(observed(list))),
+                    )
+                }));
                 let store = Arc::new(TaskStore::new());
                 let task = alpha_parent(&pdp, &store).task.task_id;
-                let held = Arc::new(Mutex::new(BTreeSet::new()));
                 let mut r = Reaching::new(&pdp, &stub);
                 r.view = Arc::new(Switching {
                     base: view(&[("hobi", HOBI), ("jin", JIN)]),
                     contained: Arc::clone(&held),
                 });
-                *hook.lock().unwrap() = Some(Box::new(move || {
-                    held.lock().unwrap().insert(contained);
-                }));
                 let got = r
                     .add(
                         &store,
@@ -12220,10 +12256,46 @@ mod tests {
                     &TaskRefusal::Denied(CONTAINED.into()),
                     "{contained}"
                 );
-                assert!(stub.frames() > 0);
+                assert_eq!(stub.frames(), 2, "contained during the last frame");
                 let rec = store.record(&task).unwrap();
                 assert!(rec.addendum.is_none() && rec.follow_ups.is_empty());
             }
+        }
+
+        #[tokio::test]
+        async fn an_addendums_agent_frame_is_not_sent_once_its_agent_is_contained() {
+            let (_g, pdp) = reach_pdp("addendum-agent-contained");
+            let (stub, hook) = hooked(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let task = alpha_parent(&pdp, &store).task.task_id;
+            let held = Arc::new(Mutex::new(BTreeSet::new()));
+            let mut r = Reaching::new(&pdp, &stub);
+            r.view = Arc::new(Switching {
+                base: view(&[("hobi", HOBI), ("jin", JIN)]),
+                contained: Arc::clone(&held),
+            });
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                held.lock().unwrap().insert(HOBI);
+            }));
+            let got = r
+                .add(
+                    &store,
+                    person(task),
+                    "also beta",
+                    (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                    &Recorder::new(),
+                )
+                .await;
+            let TaskRefusal::Unreached(why) = added_refusal(&got) else {
+                panic!("{got:?}");
+            };
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-agent) (agent hobi "),
+                "{why}"
+            );
+            assert_eq!(stub.frames(), 1, "only the tasker's frame was sent");
+            let rec = store.record(&task).unwrap();
+            assert!(rec.addendum.is_none() && rec.follow_ups.is_empty());
         }
 
         #[tokio::test]

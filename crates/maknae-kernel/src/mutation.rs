@@ -924,6 +924,7 @@ pub(crate) async fn handle<S, E, P>(
     sensitive: Arc<SensitiveList>,
     arrived: tokio::time::Instant,
     mutations: &Mutations,
+    guard: &mut crate::desired::guard::Guard,
 ) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1104,6 +1105,12 @@ where
     {
         if let Some(why) = touch_failure {
             untouched(&*emit, seq, &intent.record, &why).await;
+        }
+        if let Some(tripped) = guard.check() {
+            let why = format!("stopped ({})", tripped.name());
+            incomplete(cfg, &*emit, &intent, seq, &why).await;
+            drop(prepared._evidence);
+            return true;
         }
         match (next, listing, directory) {
             (Next::Attempt(scope), _, _) => {
@@ -1404,6 +1411,10 @@ pub(crate) async fn incomplete<E: AuditEmit>(
 
 #[cfg(test)]
 mod tests {
+    fn unstopped() -> crate::desired::guard::Guard {
+        crate::desired::guard::Guards::unstopped().guard(0, None, None)
+    }
+
     fn test_mutations() -> &'static Mutations {
         static MUTATIONS: OnceLock<Mutations> = OnceLock::new();
         MUTATIONS.get_or_init(Mutations::default)
@@ -1889,6 +1900,116 @@ mod tests {
             .reason
             .clone()
     }
+    /// Records, running `then` as it appends the intent record.
+    struct DuringIntent {
+        recs: Recorder,
+        then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl AuditEmit for DuringIntent {
+        fn emit(
+            &self,
+            record: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
+        {
+            if record.outcome.reason.starts_with("authorized; intent") {
+                if let Some(then) = self.then.lock().unwrap().take() {
+                    then();
+                }
+            }
+            self.recs.emit(record)
+        }
+    }
+    #[tokio::test]
+    async fn a_file_grant_is_not_delivered_once_its_runs_cut_has_retired() {
+        let _turn = EUID_TURN.lock().await;
+        let fx = Fixture::new();
+        let cfg = maknae_config::transport_from_section(None).unwrap();
+        let seq = Seq::new();
+        let target = fx.root.join("stopped-sentinel");
+        std::fs::write(&target, b"untouched").unwrap();
+        let verb = Verb::FsWrite {
+            path: target.to_str().unwrap().into(),
+            content_length: 0,
+            mode: WriteMode::Existing,
+            conversation: None,
+        };
+        let fds = maknae_io::DelegatedFds::new(1);
+        fds.push(maknae_io::open_path_for_delegation(&target).unwrap());
+        let desired = Arc::new(
+            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+                .unwrap(),
+        );
+        let store = Arc::new(crate::task::TaskStore::new().with_cut_log(desired.clone()));
+        let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let view = Arc::new(crate::enrollment::FixedEnrollment(
+            [(hobi.clone(), 2001)].into(),
+        ));
+        let guards = crate::desired::guard::Guards::new(
+            Arc::clone(&desired),
+            Arc::clone(&store),
+            view.clone(),
+        );
+        let stamp = crate::handler::TaskStamp::of(&cited);
+        let mut guard = guards.guard(2001, Some(&hobi), Some(&stamp));
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let then = {
+            let (store, desired, retired) = (
+                Arc::clone(&store),
+                Arc::clone(&desired),
+                Arc::clone(&retired),
+            );
+            let id = cited.signed.task.task_id;
+            move || {
+                store.stop(&id, &maknae_proto::Tasker::Uid(1000)).unwrap();
+                desired.refresh(&store, &*view);
+                let empty = desired.kernel().borrow().is_empty();
+                retired.store(empty, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let emit = Arc::new(DuringIntent {
+            recs: Recorder::default(),
+            then: std::sync::Mutex::new(Some(Box::new(then))),
+        });
+        let (mut client, mut server) = tokio::io::duplex(65536);
+        let handled = handle(
+            &mut server,
+            &verb,
+            fx.principal.uid,
+            Lane::Local,
+            &fds,
+            Arc::new(fixture_pdp(&fx)),
+            emit.clone(),
+            Ok(fx.root.clone()),
+            &cfg,
+            &seq,
+            record(),
+            Duration::from_secs(10),
+            AttemptCaps::default(),
+            "US",
+            Arc::new(crate::conversation::mem_store::MemStore::default()),
+            &Stamp::Client,
+            Arc::new(SensitiveList::empty()),
+            tokio::time::Instant::now(),
+            test_mutations(),
+            &mut guard,
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(20), handled)
+            .await
+            .unwrap());
+        drop(server);
+        assert!(
+            retired.load(std::sync::atomic::Ordering::SeqCst),
+            "the stop's cut has retired before the grant"
+        );
+        let mut written = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut written)
+            .await
+            .unwrap();
+        assert!(written.is_empty(), "no grant reaches the requester");
+        assert_eq!(last_reason(&emit.recs), "stopped (task-closed)");
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
     #[tokio::test]
     async fn the_same_uid_starts_another_action_while_its_first_is_in_the_exchange() {
         let _turn = EUID_TURN.lock().await;
@@ -1906,6 +2027,7 @@ mod tests {
         let fds = maknae_io::DelegatedFds::new(1);
         fds.push(maknae_io::open_path_for_delegation(&target).unwrap());
         let (mut client, mut server) = tokio::io::duplex(65536);
+        let mut guard = unstopped();
         let first = handle(
             &mut server,
             &verb,
@@ -1926,6 +2048,7 @@ mod tests {
             Arc::new(SensitiveList::empty()),
             tokio::time::Instant::now(),
             test_mutations(),
+            &mut guard,
         );
         let second_emit = Arc::new(Recorder::default());
         let second = async {
@@ -1971,6 +2094,7 @@ mod tests {
                     Arc::new(SensitiveList::empty()),
                     tokio::time::Instant::now(),
                     test_mutations(),
+                    &mut unstopped(),
                 )
                 .await
             );
@@ -2034,6 +2158,7 @@ mod tests {
                     Arc::new(SensitiveList::empty()),
                     tokio::time::Instant::now(),
                     test_mutations(),
+                    &mut unstopped(),
                 )
                 .await
             );
@@ -2074,6 +2199,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await
         );
@@ -2114,6 +2240,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await
         );
@@ -2154,6 +2281,7 @@ mod tests {
             Arc::new(SensitiveList::empty()),
             tokio::time::Instant::now(),
             test_mutations(),
+            &mut unstopped(),
         )
         .await;
         assert!(emit
@@ -2193,6 +2321,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await
         );
@@ -2227,6 +2356,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await
         );
@@ -2842,6 +2972,7 @@ mod tests {
                 Arc::new(sensitive),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await
         );
@@ -3532,6 +3663,7 @@ mod tests {
                     Arc::new(sensitive),
                     tokio::time::Instant::now(),
                     test_mutations(),
+                    &mut unstopped(),
                 )
                 .await
             );
@@ -4216,6 +4348,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await;
             drop(server);
@@ -4327,6 +4460,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await;
             drop(server);
@@ -4426,6 +4560,7 @@ mod tests {
             Arc::new(SensitiveList::empty()),
             tokio::time::Instant::now(),
             test_mutations(),
+            &mut unstopped(),
         )
         .await;
         let trail = emit.0.lock().unwrap().clone();
@@ -4480,6 +4615,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await;
             drop(server);
@@ -4705,6 +4841,7 @@ mod tests {
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
                 test_mutations(),
+                &mut unstopped(),
             )
             .await;
             drop(server);

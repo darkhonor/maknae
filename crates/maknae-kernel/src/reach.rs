@@ -18,6 +18,7 @@ use maknae_proto::{
     SideReach, SignedAddendum, TaskAddendum, TaskObject, TaskerBasis, REACH_CREDENTIALS_MAX,
 };
 
+use crate::desired::guard::Guards;
 use crate::egress_socket::{ReachEgress, ReachOutcome, Unanswered};
 use crate::handler::Stamp;
 use crate::task::TaskRefusal;
@@ -167,6 +168,7 @@ pub(crate) struct ReachCtx<'a> {
     pub settings: &'a ReachSettings,
     pub permits: &'a tokio::sync::Semaphore,
     pub credentials: &'a (dyn Fn(u32) -> Vec<CredentialRef> + Send + Sync),
+    pub guards: &'a Guards,
 }
 
 /// Who the tasker side is.
@@ -280,6 +282,8 @@ enum Answer {
 struct Run<'c, 'a, E> {
     /// The run every frame is made for.
     task: Option<TaskRun>,
+    /// That run's start, when the caller cites it.
+    cited: Option<(maknae_proto::TaskId, u64)>,
     ctx: &'c ReachCtx<'a>,
     trail: &'c FrameTrail<'a, E>,
     end: tokio::time::Instant,
@@ -328,6 +332,7 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
             task: self.task,
             ..scope
         };
+        let mut guard = self.ctx.guards.scoped(scope.clone(), self.cited);
         let req = ReachRequest::new(
             server.to_owned(),
             provider.as_str().to_owned(),
@@ -344,14 +349,19 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
             "authorized",
         )
         .await?;
-        let egress = Arc::clone(self.ctx.egress);
-        let out = tokio::task::spawn_blocking(move || egress.reach(req))
-            .await
-            .unwrap_or_else(|e| {
-                ReachOutcome::Unanswered(Unanswered::Unknown(format!(
-                    "the exchange did not finish: {e}"
-                )))
-            });
+        let out = match guard.check() {
+            Some(tripped) => ReachOutcome::Unanswered(Unanswered::Stopped(tripped.name())),
+            None => {
+                let egress = Arc::clone(self.ctx.egress);
+                tokio::task::spawn_blocking(move || egress.reach(req))
+                    .await
+                    .unwrap_or_else(|e| {
+                        ReachOutcome::Unanswered(Unanswered::Unknown(format!(
+                            "the exchange did not finish: {e}"
+                        )))
+                    })
+            }
+        };
         let (said, answer) = match out {
             ReachOutcome::Reply(ReachReply::Observed(obs)) if obs.as_slice().len() == wanted => {
                 ("reach observed".to_owned(), Ok(Answer::Observed(obs)))
@@ -446,7 +456,7 @@ pub(crate) async fn observe<E: AuditEmit>(
     asker: Asker<'_>,
     tokens: ForgeTokens,
     target: Target<'_>,
-    task: Option<TaskRun>,
+    task: Option<(TaskRun, Option<u64>)>,
     bindings: &mut [Binding],
 ) -> Result<Vec<BindingReach>, TaskRefusal> {
     admit_tokens(&asker, &tokens, bindings)?;
@@ -455,7 +465,8 @@ pub(crate) async fn observe<E: AuditEmit>(
     }
     let end = tokio::time::Instant::now() + Duration::from_millis(ctx.settings.deadline_ms);
     let mut run = Run {
-        task,
+        task: task.map(|(run, _)| run),
+        cited: task.and_then(|(run, start)| start.map(|start| (run.task, start))),
         ctx,
         trail,
         end,
@@ -1008,6 +1019,7 @@ mod tests {
             submitter: Vec<CredentialRef>,
             target: Vec<CredentialRef>,
             ok_for: usize,
+            guards: Guards,
         }
 
         impl World {
@@ -1018,6 +1030,7 @@ mod tests {
                     submitter: Vec::new(),
                     target: vec![app("deploy")],
                     ok_for: usize::MAX,
+                    guards: Guards::unstopped(),
                 }
             }
         }
@@ -1053,6 +1066,7 @@ mod tests {
                 settings: &w.settings,
                 permits: &permits,
                 credentials: &credentials,
+                guards: &w.guards,
             };
             let said = Mutex::new(Vec::new());
             let rec = |result: &str, reason: &str, posture: &str| {
@@ -1141,6 +1155,64 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn a_reach_frame_for_a_contained_submitter_is_not_sent() {
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(each(|| seen(None, &[], false)));
+            let desired = crate::desired::Desired::open(
+                Box::new(crate::task_store::MemTaskBlobs::default()),
+                1,
+            )
+            .unwrap();
+            let view = crate::enrollment::Containing(
+                crate::enrollment::FixedEnrollment(Default::default()),
+                [SUBMITTER].into(),
+            );
+            w.guards = Guards::new(
+                Arc::new(desired),
+                Arc::new(crate::task::TaskStore::new()),
+                Arc::new(view),
+            );
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            assert!(got.asked.is_empty(), "{:?}", got.asked);
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-user) (tasker "),
+                "{why}"
+            );
+            assert_eq!(
+                got.said.last().map(|(r, _, p)| (r.as_str(), p.as_str())),
+                Some(("deny", "unavailable"))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reach_answered_stopped_is_recorded_unanswered_and_not_retried() {
+            let mut bindings = [git(GH, "o/r", None)];
+            let w = World::new(Box::new(|_| {
+                ReachOutcome::Unanswered(Unanswered::Stopped(crate::egress_socket::EGRESS_STOPPED))
+            }));
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            assert_eq!(got.asked, ["tasker"], "one frame, never sent again");
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (egress) (tasker "),
+                "{why}"
+            );
+            let said: Vec<_> = got
+                .said
+                .iter()
+                .map(|(r, why, p)| (r.as_str(), why.split(" (").next().unwrap(), p.as_str()))
+                .collect();
+            assert_eq!(
+                said,
+                [
+                    ("permit", "reach intent recorded", "authorized"),
+                    ("deny", "reach not sent: stopped", "unavailable"),
+                ]
+            );
+        }
+
         fn unreached_why(s: &Seen) -> &str {
             match &s.out {
                 Err(TaskRefusal::Unreached(why)) => why,
@@ -1174,6 +1246,7 @@ mod tests {
                     settings: s,
                     permits: &permits,
                     credentials: &none,
+                    guards: &Guards::unstopped(),
                 };
                 let t = token(GH).into_vec().pop().unwrap();
                 match tasker_side(&ctx, user, server, t) {
