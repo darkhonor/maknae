@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maknae_audit_append::{AuditEmit, ControlAudit, SessionIds};
-use maknae_proto::desired::CONTROL_MISSED_MAX;
+use maknae_proto::desired::{Ack, Applied, CONTROL_MISSED_MAX};
 use tokio::sync::{mpsc, Notify};
 
 use super::{Change, Component, Desired};
@@ -199,6 +199,7 @@ pub(crate) enum Note {
         generation: u64,
         reason: String,
         code: Option<String>,
+        claim: Option<(Ack, bool)>,
     },
     Channel(Transition),
 }
@@ -241,6 +242,33 @@ pub(crate) const STATE_ACTION: &str = "control.state";
 pub(crate) const APPLY_ACTION: &str = "control.apply";
 pub(crate) const CHANNEL_ACTION: &str = "control.channel";
 
+/// The control block for `c` at `generation`: what `claim`'s acknowledgement says it received,
+/// applied or failed to apply, and whether that claim was left untaken as stale.
+pub(crate) fn claimed(
+    c: &Component,
+    generation: u64,
+    claim: Option<(&Ack, bool)>,
+    code: Option<&str>,
+) -> ControlAudit {
+    let (applied, failed) = match claim.map(|(ack, _)| ack.applied) {
+        None | Some(Applied::Nothing) => (None, None),
+        Some(Applied::Through(g)) => (Some(g), None),
+        Some(Applied::Failed { generation, code }) => (None, Some((generation, code.as_str()))),
+    };
+    ControlAudit {
+        component: c.name(),
+        generation,
+        received: claim.map(|(ack, _)| ack.received),
+        applied,
+        failed: failed.map(|(g, _)| g),
+        failure: failed.map(|(_, c)| c.to_owned()),
+        stale: claim.is_some_and(|(_, stale)| stale),
+        added: Vec::new(),
+        removed: Vec::new(),
+        code: code.map(str::to_owned),
+    }
+}
+
 fn names(resources: &[maknae_proto::desired::Resource]) -> Vec<String> {
     resources.iter().map(super::resource_name).collect()
 }
@@ -272,14 +300,15 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
     }
 
     async fn state(&self, change: &Change) {
-        let name = change.component.name();
-        let reason = format!("{name} generation {}", change.generation);
+        let reason = format!(
+            "{} generation {}",
+            change.component.name(),
+            change.generation
+        );
         let control = ControlAudit {
-            component: name,
-            generation: change.generation,
             added: names(&change.added),
             removed: names(&change.removed),
-            code: None,
+            ..claimed(&change.component, change.generation, None, None)
         };
         self.write(STATE_ACTION, &reason, control).await;
     }
@@ -291,14 +320,10 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
                 generation,
                 reason,
                 code,
+                claim,
             } => {
-                let control = ControlAudit {
-                    component: component.name(),
-                    generation: *generation,
-                    added: Vec::new(),
-                    removed: Vec::new(),
-                    code: code.clone(),
-                };
+                let claim = claim.as_ref().map(|(ack, stale)| (ack, *stale));
+                let control = claimed(component, *generation, claim, code.as_deref());
                 self.write(APPLY_ACTION, reason, control).await;
             }
             Note::Channel(t) => {
@@ -307,6 +332,11 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
                 let control = ControlAudit {
                     component: name,
                     generation: 0,
+                    received: None,
+                    applied: None,
+                    failed: None,
+                    failure: None,
+                    stale: false,
                     added: Vec::new(),
                     removed: Vec::new(),
                     code: None,

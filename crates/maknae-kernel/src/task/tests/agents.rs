@@ -5,7 +5,7 @@ use super::*;
 use crate::desired::{Component, Desired, ACKED_RUNS_MAX};
 use crate::enrollment::Containing;
 use crate::task_store::{ManualClock, MemTaskBlobs};
-use maknae_proto::desired::{Ack, AgentResource, Applied, ResourceKind};
+use maknae_proto::desired::{Ack, AgentResource, Applied};
 
 fn agent(a: &str) -> Component {
     Component::Agent(id(a))
@@ -49,6 +49,10 @@ fn follow_with_egress(d: &Arc<Desired>, store: &Arc<TaskStore>, v: impl Enrollme
         crate::desired::status::Notes::channel().0,
     )
     .follow();
+}
+
+fn now() -> tokio::time::Instant {
+    tokio::time::Instant::now()
 }
 
 fn rung(rx: &mut tokio::sync::watch::Receiver<u64>) -> bool {
@@ -187,7 +191,7 @@ fn containing_an_agent_rings_it_once_its_state_holds_the_agent() {
 }
 
 #[test]
-fn a_lapsed_lease_the_sweep_closes_rings_the_agent_through_the_refresher() {
+fn a_lapsed_lease_the_sweep_closes_rings_the_agent_once_queued_and_again_for_its_state() {
     let blobs = MemTaskBlobs::default();
     let clock = Arc::new(ManualClock::at(1_000));
     let (_cuts, desired) = control();
@@ -201,9 +205,9 @@ fn a_lapsed_lease_the_sweep_closes_rings_the_agent_through_the_refresher() {
     let t = working_task(&store, Tasker::Uid(BOB));
     clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
     store.sweep();
-    assert!(!rung(&mut hobi), "the sweep itself rings no one");
+    assert!(rung(&mut hobi), "the stop the sweep queued");
     desired.refresh(&store, &three());
-    assert!(rung(&mut hobi));
+    assert!(rung(&mut hobi), "and the state it publishes");
     assert_eq!(
         agent_state(&desired, "hobi"),
         [AgentResource::Task(run(t, 1))].into()
@@ -264,7 +268,7 @@ fn an_acknowledged_task_run_is_acted_under_until_a_higher_run_of_it_works() {
     desired.refresh(&store, &three());
     let hobi = id("hobi");
     assert_eq!(
-        desired.acted_under(&hobi, Some(t), None),
+        desired.acted_under(&hobi, Some(t), None, now()),
         None,
         "not yet applied"
     );
@@ -273,18 +277,18 @@ fn an_acknowledged_task_run_is_acted_under_until_a_higher_run_of_it_works() {
     assert!(agent_state(&desired, "hobi").is_empty(), "the cut retired");
     for working in [None, Some(0), Some(1)] {
         assert_eq!(
-            desired.acted_under(&hobi, Some(t), working),
-            Some(ResourceKind::Task),
+            desired.acted_under(&hobi, Some(t), working, now()),
+            Some(AgentResource::Task(run(t, 1))),
             "{working:?}"
         );
     }
-    assert_eq!(desired.acted_under(&hobi, Some(t), Some(2)), None);
-    assert_eq!(desired.acted_under(&hobi, None, None), None);
+    assert_eq!(desired.acted_under(&hobi, Some(t), Some(2), now()), None);
+    assert_eq!(desired.acted_under(&hobi, None, None, now()), None);
     assert_eq!(
-        desired.acted_under(&hobi, Some(TaskId([9; 16])), None),
+        desired.acted_under(&hobi, Some(TaskId([9; 16])), None, now()),
         None
     );
-    assert_eq!(desired.acted_under(&id("jin"), Some(t), None), None);
+    assert_eq!(desired.acted_under(&id("jin"), Some(t), None, now()), None);
 }
 
 #[test]
@@ -304,7 +308,7 @@ fn an_acknowledgement_from_another_epoch_or_generation_remembers_nothing() {
     let mut none = ack(&desired, "hobi", 1);
     none.applied = Applied::Nothing;
     desired.acknowledged(&c, &none);
-    assert_eq!(desired.acted_under(&id("hobi"), Some(t), None), None);
+    assert_eq!(desired.acted_under(&id("hobi"), Some(t), None, now()), None);
     assert_eq!(desired.owed_of(&t), Some([c].into()));
 }
 
@@ -315,26 +319,26 @@ fn a_contained_agents_acknowledgement_holds_until_the_containment_is_lifted() {
     follow(&desired, &store, contained(&[HOBI]));
     let hobi = id("hobi");
     assert_eq!(
-        desired.acted_under(&hobi, None, None),
+        desired.acted_under(&hobi, None, None, now()),
         None,
         "not yet applied"
     );
     applied(&desired, "hobi", 1);
     assert_eq!(
-        desired.acted_under(&hobi, None, None),
-        Some(ResourceKind::Agent)
+        desired.acted_under(&hobi, None, None, now()),
+        Some(AgentResource::Agent)
     );
     desired.inject_site(true);
     desired.refresh(&store, &contained(&[HOBI]));
     applied(&desired, "hobi", 1);
     assert_eq!(
-        desired.acted_under(&hobi, None, None),
-        Some(ResourceKind::Site)
+        desired.acted_under(&hobi, None, None, now()),
+        Some(AgentResource::Site)
     );
     desired.inject_site(false);
     follow(&desired, &store, three());
     assert_eq!(
-        desired.acted_under(&hobi, None, None),
+        desired.acted_under(&hobi, None, None, now()),
         None,
         "cleared when the state without it is published, before any answer"
     );
@@ -356,11 +360,14 @@ fn past_its_bound_the_oldest_acknowledged_run_is_forgotten() {
         stopped.push(t);
     }
     let hobi = id("hobi");
-    assert_eq!(desired.acted_under(&hobi, Some(stopped[0]), None), None);
+    assert_eq!(
+        desired.acted_under(&hobi, Some(stopped[0]), None, now()),
+        None
+    );
     for t in &stopped[1..] {
         assert_eq!(
-            desired.acted_under(&hobi, Some(*t), None),
-            Some(ResourceKind::Task)
+            desired.acted_under(&hobi, Some(*t), None, now()),
+            Some(AgentResource::Task(run(*t, 1)))
         );
     }
 }
@@ -374,7 +381,7 @@ fn unenrolment_drops_what_the_agent_acknowledged() {
     follow(&desired, &store, Containing(without_hobi(), [HOBI].into()));
     follow(&desired, &store, contained(&[HOBI]));
     assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
-    assert_eq!(desired.acted_under(&id("hobi"), None, None), None);
+    assert_eq!(desired.acted_under(&id("hobi"), None, None, now()), None);
 }
 
 #[test]
@@ -549,4 +556,97 @@ async fn an_unenrolled_agents_silent_helper_is_retired_at_the_missed_bound() {
         .owed_of(&t)
         .unwrap_or_default()
         .contains(&helper("hobi")));
+}
+
+#[test]
+fn an_acknowledgement_once_the_agent_is_dropped_remembers_nothing() {
+    let (_cuts, desired) = control();
+    let store = Arc::new(TaskStore::new());
+    follow(&desired, &store, contained(&[HOBI]));
+    let late = ack(&desired, "hobi", 1);
+    follow(&desired, &store, Containing(without_hobi(), [HOBI].into()));
+    desired.acknowledged(&agent("hobi"), &late);
+    assert_eq!(desired.acted_under(&id("hobi"), None, None, now()), None);
+}
+
+/// The instant now, then the paused clock a millisecond on.
+async fn tick() -> tokio::time::Instant {
+    let at = now();
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    at
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_read_before_a_stop_was_acknowledged_acted_under_nothing() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = Arc::new(over_control(&tasks, &desired));
+    follow(&desired, &store, three());
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    let hobi = id("hobi");
+    let before = tick().await;
+    applied(&desired, "hobi", 1);
+    let at = tick().await;
+    assert_eq!(desired.acted_under(&hobi, Some(t), None, before), None);
+    assert_eq!(
+        desired.acted_under(&hobi, Some(t), None, at),
+        Some(AgentResource::Task(run(t, 1))),
+        "read as the acknowledgement was taken"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_acknowledged_stop_of_the_whole_agent_counts_from_its_first_acknowledgement() {
+    let (_cuts, desired) = control();
+    let store = Arc::new(TaskStore::new());
+    follow(&desired, &store, contained(&[HOBI]));
+    let hobi = id("hobi");
+    let before = tick().await;
+    applied(&desired, "hobi", 1);
+    let agent_acked = tick().await;
+    assert_eq!(desired.acted_under(&hobi, None, None, before), None);
+    assert_eq!(
+        desired.acted_under(&hobi, None, None, agent_acked),
+        Some(AgentResource::Agent)
+    );
+    desired.inject_site(true);
+    desired.refresh(&store, &contained(&[HOBI]));
+    applied(&desired, "hobi", 1);
+    assert_eq!(
+        desired.acted_under(&hobi, None, None, agent_acked),
+        Some(AgentResource::Agent),
+        "the site was acknowledged later; the agent's stop still counts from its first"
+    );
+    assert_eq!(
+        desired.acted_under(&hobi, None, None, now()),
+        Some(AgentResource::Site)
+    );
+    desired.inject_site(false);
+    desired.refresh(&store, &contained(&[HOBI]));
+    assert_eq!(
+        desired.acted_under(&hobi, None, None, now()),
+        Some(AgentResource::Agent),
+        "lifting the site leaves the agent's stop"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_site_stop_counts_from_its_first_acknowledgement_while_it_stays_in_force() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = Arc::new(over_control(&tasks, &desired));
+    desired.inject_site(true);
+    follow(&desired, &store, three());
+    applied(&desired, "hobi", 1);
+    let site_acked = tick().await;
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    applied(&desired, "hobi", 1);
+    assert_eq!(
+        desired.acted_under(&id("hobi"), None, None, site_acked),
+        Some(AgentResource::Site)
+    );
 }

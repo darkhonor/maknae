@@ -315,12 +315,19 @@ impl Exchange {
         }
     }
 
-    fn apply(&self, generation: u64, reason: String, code: Option<&str>) {
+    fn apply(
+        &self,
+        generation: u64,
+        reason: String,
+        code: Option<&str>,
+        claim: Option<(Ack, bool)>,
+    ) {
         self.notes.send(Note::Apply {
             component: self.c.clone(),
             generation,
             reason,
             code: code.map(str::to_owned),
+            claim,
         });
     }
 
@@ -329,6 +336,7 @@ impl Exchange {
         desired.status().exchanged(&self.c);
         let acked = desired.acknowledged(&self.c, ack);
         let ours = ack.epoch == desired.epoch();
+        let claim = Some((*ack, acked == Acked::Resend));
         if ours && self.first_received.is_none_or(|(g, _)| ack.received > g) {
             self.first_received = Some((ack.received, Instant::now()));
         }
@@ -339,7 +347,7 @@ impl Exchange {
             } => {
                 if !std::mem::replace(&mut self.undecodable, true) {
                     let code = ApplyFailure::Undecodable.as_str();
-                    self.apply(generation, format!("failed: {code}"), Some(code));
+                    self.apply(generation, format!("failed: {code}"), None, claim);
                 }
             }
             Applied::Failed {
@@ -349,7 +357,7 @@ impl Exchange {
                 if ours && self.still_running != Some(generation) {
                     self.still_running = Some(generation);
                     let code = ApplyFailure::StillRunning.as_str();
-                    self.apply(generation, format!("failed: {code}"), Some(code));
+                    self.apply(generation, format!("failed: {code}"), None, claim);
                 }
             }
             Applied::Through(generation) => {
@@ -362,7 +370,7 @@ impl Exchange {
                     if self.late != Some(generation) {
                         self.late = Some(generation);
                         let reason = format!("late: applied {}s after received", after.as_secs());
-                        self.apply(generation, reason, None);
+                        self.apply(generation, reason, None, claim);
                     }
                 }
             }
@@ -374,6 +382,7 @@ impl Exchange {
                 ack.received,
                 "failed: generation".into(),
                 Some("generation"),
+                claim,
             );
         }
         acked
@@ -382,7 +391,12 @@ impl Exchange {
     /// The component's generation cannot advance: noted once.
     pub(crate) fn spent(&mut self, generation: u64) {
         if !std::mem::replace(&mut self.spent, true) {
-            self.apply(generation, "failed: generation".into(), Some("generation"));
+            self.apply(
+                generation,
+                "failed: generation".into(),
+                Some("generation"),
+                None,
+            );
         }
     }
 }

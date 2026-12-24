@@ -925,17 +925,24 @@ fn a_higher_run_of_an_acknowledged_task_replaces_the_lower_in_the_agents_memory(
     }
     let hobi = id("hobi");
     assert_eq!(
-        d.acted_under(&hobi, Some(task(1)), Some(2)),
-        Some(ResourceKind::Task)
+        d.acted_under(&hobi, Some(task(1)), Some(2), Instant::now()),
+        Some(AgentResource::Task(run(1, 2)))
     );
-    assert_eq!(d.acted_under(&hobi, Some(task(1)), Some(3)), None);
+    assert_eq!(
+        d.acted_under(&hobi, Some(task(1)), Some(3), Instant::now()),
+        None
+    );
     assert_eq!(d.lock().acked[&hobi].runs.len(), 1);
     d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
     let own = Component::Agent(hobi.clone());
     assert_eq!(state(&d, &own).1, [Resource::Task(run(1, 1))].to_vec());
     d.acknowledged(&own, &through(&d, &own));
     assert_eq!(
-        d.lock().acked[&hobi].runs,
+        d.lock().acked[&hobi]
+            .runs
+            .iter()
+            .map(|(r, _)| *r)
+            .collect::<Vec<_>>(),
         [run(1, 2)],
         "a lower run is not kept"
     );
@@ -1052,4 +1059,31 @@ fn an_acknowledgement_retires_exactly_its_own_backlog_entries() {
             .into()
         )
     );
+}
+
+#[test]
+fn the_facts_pass_through_unchanged_unless_a_site_is_injected() {
+    let (_blobs, d) = fresh();
+    let facts = StopFacts {
+        held: [(
+            task(2),
+            crate::task::HeldRun {
+                agent: id("jin"),
+                run: 3,
+            },
+        )]
+        .into(),
+        working: [run(1, 1)].into(),
+        agents: [id("hobi")].into(),
+        people: [1002].into(),
+        site: false,
+    };
+    assert_eq!(d.injected(&facts), facts);
+    let site = StopFacts {
+        site: true,
+        ..facts.clone()
+    };
+    assert_eq!(d.injected(&site), site);
+    d.inject_site(true);
+    assert_eq!(d.injected(&facts), site);
 }

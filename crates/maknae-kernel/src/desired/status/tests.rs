@@ -4,7 +4,7 @@ use crate::desired::for_test::Kept;
 use crate::task::{CutCause, NewCut, StopFacts};
 use crate::task_store::MemTaskBlobs;
 use maknae_config::AgentId;
-use maknae_proto::desired::{Resource, TaskRun};
+use maknae_proto::desired::{ApplyFailure, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 
@@ -353,7 +353,18 @@ async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled(
         component: Component::Helper(id("hobi")),
         generation: 4,
         reason: "failed: still-running".into(),
-        code: Some("still-running".into()),
+        code: None,
+        claim: Some((
+            Ack {
+                epoch: 7,
+                received: 5,
+                applied: Applied::Failed {
+                    code: ApplyFailure::StillRunning,
+                    generation: 4,
+                },
+            },
+            true,
+        )),
     });
     for t in [
         Transition::Lost(Component::Proxy),
@@ -392,7 +403,7 @@ async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled(
     assert_eq!(
         components,
         [
-            ("helper-hobi".into(), 4, Some("still-running".into())),
+            ("helper-hobi".into(), 4, None),
             ("proxy".into(), 0, None),
             ("proxy".into(), 0, None),
             ("egress".into(), 0, None),
@@ -401,6 +412,52 @@ async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled(
         ]
     );
     assert!(recs.iter().all(|r| r.where_.host == "sentinel-875-host"));
+    let apply = recs[0].control.as_deref().unwrap();
+    assert_eq!(
+        (
+            apply.received,
+            apply.applied,
+            apply.failed,
+            apply.failure.as_deref(),
+            apply.stale
+        ),
+        (Some(5), None, Some(4), Some("still-running"), true)
+    );
+    assert!(recs[1..].iter().all(|r| {
+        let c = r.control.as_deref().unwrap();
+        c.received.is_none() && c.failed.is_none() && c.failure.is_none() && !c.stale
+    }));
+}
+
+#[test]
+fn a_claim_applied_through_a_generation_is_recorded_as_applied() {
+    let ack = Ack {
+        epoch: 7,
+        received: 9,
+        applied: Applied::Through(8),
+    };
+    let c = claimed(
+        &Component::Egress,
+        9,
+        Some((&ack, false)),
+        Some("generation"),
+    );
+    assert_eq!(
+        (
+            c.received,
+            c.applied,
+            c.failed,
+            c.failure,
+            c.stale,
+            c.code.as_deref()
+        ),
+        (Some(9), Some(8), None, None, false, Some("generation"))
+    );
+    let none = claimed(&Component::Egress, 9, None, None);
+    assert_eq!(
+        (none.received, none.applied, none.stale),
+        (None, None, false)
+    );
 }
 
 #[tokio::test]
@@ -425,6 +482,7 @@ fn a_full_note_queue_drops_the_note_and_never_waits() {
             generation: n,
             reason: "r".into(),
             code: None,
+            claim: None,
         });
     }
     let mut got = 0;

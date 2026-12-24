@@ -232,11 +232,23 @@ pub struct NoticeAudit {
 }
 
 /// The control block (#875): the component, the generation of the state it was given or
-/// reported, what that state gained and lost, and a failure code.
+/// reported, what the poll claimed (received, applied through, or failed to apply with a
+/// failure), whether that claim was left untaken as stale, what the state gained and lost,
+/// and the kernel's own failure code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlAudit {
     pub component: String,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -825,6 +837,11 @@ mod tests {
         rec.control = Some(Box::new(ControlAudit {
             component: "agent-hobi".into(),
             generation: 7,
+            received: None,
+            applied: None,
+            failed: None,
+            failure: None,
+            stale: false,
             added: Vec::new(),
             removed: Vec::new(),
             code: None,
@@ -837,6 +854,11 @@ mod tests {
         let full = ControlAudit {
             component: "egress".into(),
             generation: u64::MAX,
+            received: Some(5),
+            applied: Some(4),
+            failed: Some(3),
+            failure: Some("still-running".into()),
+            stale: true,
             added: vec!["task:ab".into()],
             removed: vec!["agent:hobi".into()],
             code: Some("generation".into()),
@@ -845,7 +867,7 @@ mod tests {
         let json = canonical_json(&rec).unwrap();
         assert!(
             json.contains(&format!(
-                r#""control":{{"added":["task:ab"],"code":"generation","component":"egress","generation":{},"removed":["agent:hobi"]}}"#,
+                r#""control":{{"added":["task:ab"],"applied":4,"code":"generation","component":"egress","failed":3,"failure":"still-running","generation":{},"received":5,"removed":["agent:hobi"],"stale":true}}"#,
                 u64::MAX
             )),
             "{json}"

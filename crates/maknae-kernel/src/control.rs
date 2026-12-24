@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use maknae_audit_append::{AuditEmit, AuditRecord, ControlAudit, NoticeAudit};
 use maknae_config::{AgentId, TransportConfig};
-use maknae_proto::desired::{AgentResource, State};
+use maknae_proto::desired::{Ack, AgentResource, Applied, State};
 use maknae_proto::{
     AgentNotice, ControlDown, ControlResponse, FrameCaps, FrameClass, Notice, NoticeBody,
     ProtoErrCode, ProtoError, ProtoFrameError, StateResponse, CONTROL_REQUEST_MAX,
@@ -346,13 +346,14 @@ pub(crate) fn poll_record(
     rec
 }
 
-/// The agent's state once its acknowledgement is taken: a retirement or a pass has already
-/// published the state it is answered with, and a report too far ahead is refused.
+/// The agent's state once its acknowledgement is taken, and whether a claim of what it
+/// applied was left untaken as stale: a retirement or a pass has already published the
+/// state it is answered with, and a report too far ahead is refused.
 fn acknowledged_state(
     desired: &crate::desired::Desired,
     agent: &AgentId,
-    ack: &maknae_proto::desired::Ack,
-) -> Result<Arc<State<AgentResource>>, String> {
+    ack: &Ack,
+) -> Result<(Arc<State<AgentResource>>, bool), String> {
     let c = Component::Agent(agent.clone());
     desired.status().exchanged(&c);
     match desired.acknowledged(&c, ack) {
@@ -362,9 +363,8 @@ fn acknowledged_state(
             desired.agent(agent).generation,
             crate::desired::RECEIVED_AHEAD_MAX
         )),
-        Acked::Retired(_) | Acked::Passed { .. } | Acked::Resend | Acked::Kept => {
-            Ok(desired.agent(agent))
-        }
+        Acked::Resend => Ok((desired.agent(agent), ack.applied != Applied::Nothing)),
+        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => Ok((desired.agent(agent), false)),
     }
 }
 
@@ -380,15 +380,20 @@ fn state_outcome(reply: ControlReply) -> (&'static str, &'static str) {
 }
 
 /// The control block of a state poll's record: the state's generation, with no failure, or
-/// the generation the agent reported with the code that refused it.
-fn state_audit(agent: &AgentId, generation: u64, code: Option<&str>) -> ControlAudit {
-    ControlAudit {
-        component: Component::Agent(agent.clone()).name(),
+/// the generation the agent reported with the code that refused it; and what `ack` claimed,
+/// `stale` when that claim was not taken.
+fn state_audit(
+    agent: &AgentId,
+    generation: u64,
+    (ack, stale): (&Ack, bool),
+    code: Option<&str>,
+) -> ControlAudit {
+    crate::desired::status::claimed(
+        &Component::Agent(agent.clone()),
         generation,
-        added: Vec::new(),
-        removed: Vec::new(),
-        code: code.map(str::to_owned),
-    }
+        Some((ack, stale)),
+        code,
+    )
 }
 
 /// The session checks the data plane makes before a decision, and the agent its leaf names.
@@ -644,17 +649,18 @@ where
             (rec, Payload::Notices(notices), "permit")
         }
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
-            let state = match acknowledged_state(&agents.desired, agent, &ack) {
-                Ok(state) => state,
+            let (state, stale) = match acknowledged_state(&agents.desired, agent, &ack) {
+                Ok(taken) => taken,
                 Err(refused) => {
-                    let control = state_audit(agent, ack.received, Some("generation"));
+                    let control =
+                        state_audit(agent, ack.received, (&ack, false), Some("generation"));
                     let rec = record(("deny", &refused, "unauthorized"), &[], Some(control));
                     emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
                     return Flow::End;
                 }
             };
             let (result, posture) = state_outcome(reply);
-            let control = state_audit(agent, state.generation, None);
+            let control = state_audit(agent, state.generation, (&ack, stale), None);
             let rec = record((result, &reason, posture), &[], Some(control));
             (rec, Payload::State(state), result)
         }

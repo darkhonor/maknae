@@ -947,3 +947,105 @@ fn a_working_sub_task_whose_parent_is_found_ended_with_no_mark_stores_its_cut_fi
     assert_eq!(log.stored(&t2), [Some(TaskState::Working)]);
     assert!(again.record(&t2).is_none() && on_disk(&f.blobs, &t2).is_none());
 }
+
+/// A working task given by a person, and a working task of jin's under it.
+fn parent_and_sub(store: &TaskStore) -> (TaskId, TaskId) {
+    let parent = working_task(store, Tasker::Uid(BOB));
+    let sub = sub_task(store, ("hobi", HOBI), parent, ("jin", JIN));
+    store.start_for_test(&sub);
+    (parent, sub)
+}
+
+fn closing_runs(store: &TaskStore, id: &TaskId) -> Vec<TaskRun> {
+    let mut cut: Vec<TaskRun> = store
+        .held()
+        .closing_cuts(id, stopped())
+        .into_iter()
+        .map(|c| c.run)
+        .collect();
+    cut.sort();
+    cut
+}
+
+fn sorted(mut runs: Vec<TaskRun>) -> Vec<TaskRun> {
+    runs.sort();
+    runs
+}
+
+#[test]
+fn a_close_cuts_a_working_task_under_its_run_and_not_one_given_under_no_parent() {
+    let store = TaskStore::new();
+    let (parent, sub) = parent_and_sub(&store);
+    let other = working_task(&store, Tasker::Uid(BOB));
+    assert_eq!(store.record(&other).unwrap().parent, None);
+    assert_eq!(
+        closing_runs(&store, &parent),
+        sorted(vec![run(parent, 1), run(sub, 1)])
+    );
+}
+
+#[test]
+fn a_close_reaches_no_further_through_a_task_under_it_that_is_no_longer_open() {
+    let store = TaskStore::new();
+    let (parent, sub) = parent_and_sub(&store);
+    let below = sub_task(&store, ("jin", JIN), sub, ("suga", SUGA));
+    store.start_for_test(&below);
+    store.held().tasks.get_mut(&sub).unwrap().state = TaskState::Reported;
+    assert_eq!(closing_runs(&store, &parent), [run(parent, 1)]);
+}
+
+#[test]
+fn a_close_does_not_cut_a_task_given_under_another_run_of_it() {
+    let store = TaskStore::new();
+    let (parent, sub) = parent_and_sub(&store);
+    let rec = store.held().tasks.get(&sub).unwrap().clone();
+    assert_eq!(rec.parent_start, Some(1));
+    store.held().tasks.get_mut(&sub).unwrap().parent_start = Some(7);
+    assert_eq!(closing_runs(&store, &parent), [run(parent, 1)]);
+}
+
+#[test]
+fn a_report_stores_the_cuts_of_the_tasks_it_ends_before_it_returns() {
+    let f = fx();
+    let (t1, t2, t3) = chain3(&f.store, true);
+    f.store
+        .report(&t1, &id("hobi"), HOBI, text("done"), None)
+        .unwrap();
+    assert_eq!(f.log.stored(&t2), [Some(TaskState::Working)]);
+    assert_eq!(f.log.stored(&t3), [Some(TaskState::Working)]);
+}
+
+#[test]
+fn releasing_a_held_parent_stores_its_sub_tasks_cuts_before_it_returns() {
+    let f = fx();
+    let (t1, t2, t3) = chain3(&f.store, true);
+    f.store
+        .mark_unenrolled(&crate::enrollment::Containing(three(), [HOBI].into()));
+    f.store.close_all_due();
+    assert_eq!(f.store.record(&t2).unwrap().state, TaskState::Held);
+    assert!(f.log.stored(&t3).is_empty());
+    let free = crate::enrollment::Containing(three(), BTreeSet::new());
+    f.store.release(&t1, &free).unwrap();
+    assert!(f.log.stored(&t3).is_empty(), "its parent is still held");
+    f.store.release(&t2, &free).unwrap();
+    assert_eq!(f.log.stored(&t3), [Some(TaskState::Working)]);
+}
+
+#[test]
+fn only_a_task_held_while_working_is_a_held_run() {
+    let f = fx();
+    let working = working_task(&f.store, Tasker::Uid(BOB));
+    let queued = held_by(&f.store, Tasker::Uid(BOB));
+    let reported = working_task(&f.store, Tasker::Uid(BOB));
+    f.store
+        .report(&reported, &id("hobi"), HOBI, text("done"), None)
+        .unwrap();
+    let bob = containing(&[BOB]);
+    f.store.mark_unenrolled(&bob);
+    f.store.close_all_due();
+    for t in [working, queued, reported] {
+        assert_eq!(f.store.record(&t).unwrap().state, TaskState::Held, "{t:?}");
+    }
+    let held: Vec<TaskId> = f.store.stop_facts(&bob).held.into_keys().collect();
+    assert_eq!(held, [working]);
+}

@@ -387,6 +387,40 @@ async fn an_apply_failure_is_recorded_and_retires_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_apply_note_carries_what_the_member_claimed_and_whether_it_was_taken() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    let stale = Ack {
+        epoch: EPOCH + 1,
+        received: g,
+        applied: failed(ApplyFailure::Undecodable, g),
+    };
+    m.ack_in(stale.epoch, stale.received, stale.applied).await;
+    assert_eq!(m.state().await.generation, g);
+    let taken = Ack {
+        epoch: EPOCH,
+        received: g,
+        applied: failed(ApplyFailure::StillRunning, g),
+    };
+    m.ack(taken.received, taken.applied).await;
+    m.beat().await;
+    let note = |reason: &str, claim| Note::Apply {
+        component: Component::Egress,
+        generation: g,
+        reason: reason.into(),
+        code: None,
+        claim: Some(claim),
+    };
+    assert_eq!(
+        k.notes(),
+        [
+            note("failed: undecodable", (stale, true)),
+            note("failed: still-running", (taken, false)),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_report_that_cannot_be_passed_closes_the_session_and_is_recorded_once() {
     let (dial, mut rx) = Dial::new();
     let mut k = kit(&[(Component::Egress, dial)]);
