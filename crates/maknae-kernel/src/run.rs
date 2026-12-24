@@ -1017,7 +1017,6 @@ async fn serve_connection<S, E, P>(
     E: AuditEmit + Send + Sync + 'static,
     P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
 {
-    let opened = tokio::time::Instant::now();
     let emit = Arc::new(SessionEmit {
         inner: emit,
         session: Arc::clone(&session),
@@ -1333,7 +1332,7 @@ async fn serve_connection<S, E, P>(
         .await;
         return;
     }
-    if let Some(stop) = acted_under(&session, request.task, &agents, opened) {
+    if let Some(stop) = acted_under(&session, request.task, &agents) {
         let ending = Ending::Denied(DenyCause::ActedUnder(stop));
         let mut rec = request_outcome_record(
             &host,
@@ -7124,10 +7123,10 @@ fn acted_under(
     session: &SessionRecord,
     cited: Option<maknae_proto::TaskId>,
     agents: &AgentAdmission,
-    opened: tokio::time::Instant,
 ) -> Option<maknae_proto::desired::AgentResource> {
     let agent = session.agent()?;
     let current = cited.and_then(|t| agents.tasks.current_run(&t));
+    let opened = tokio::time::Instant::from_std(session.opened_at);
     agents.desired.acted_under(agent, cited, current, opened)
 }
 
@@ -31890,8 +31889,6 @@ mod agent_listener_tests {
     struct Recorder {
         records: std::sync::Mutex<Vec<AuditRecord>>,
         next_poll_hold_ms: std::sync::atomic::AtomicU64,
-        /// The connection's admission append waits for this, once.
-        admission_held: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     impl Recorder {
@@ -31912,15 +31909,8 @@ mod agent_listener_tests {
             } else {
                 0
             };
-            let admission = match record.event == "connection" {
-                true => self.admission_held.lock().unwrap().take(),
-                false => None,
-            };
             async move {
                 tokio::time::sleep(Duration::from_millis(hold)).await;
-                if let Some(held) = admission {
-                    let _ = held.await;
-                }
                 Ok(())
             }
         }
@@ -31989,14 +31979,14 @@ mod agent_listener_tests {
         fx: &Fx,
         facts: Arc<dyn crate::session::SessionFacts>,
     ) -> Result<Session, crate::authz::DenyCause> {
-        connect_recorded(fx, facts, Arc::new(Recorder::default()))
+        connect_served_after(fx, facts, std::future::ready(()))
     }
 
-    /// [`connect_with`], its records kept by `emit`.
-    fn connect_recorded(
+    /// [`connect_with`], accepted now and served once `ready` resolves.
+    fn connect_served_after(
         fx: &Fx,
         facts: Arc<dyn crate::session::SessionFacts>,
-        emit: Arc<Recorder>,
+        ready: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<Session, crate::authz::DenyCause> {
         let agents = fx.reloader.agent_admission(
             Arc::new(crate::task::UnverifiedSigner),
@@ -32022,7 +32012,8 @@ mod agent_listener_tests {
         let (client, server) = tokio::io::duplex(256 * 1024);
         let authorizer = Arc::clone(&fx.reloader.authorizer);
         let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
-        let served = tokio::spawn(handle(
+        let emit = Arc::new(Recorder::default());
+        let serving = handle(
             server,
             peer_san(&peer).map(str::to_string),
             Arc::new(session),
@@ -32042,7 +32033,11 @@ mod agent_listener_tests {
             baseline_stub::no_baseline(),
             Arc::new(crate::conversation::mem_store::MemStore::default()),
             agents,
-        ));
+        );
+        let served = tokio::spawn(async move {
+            ready.await;
+            serving.await
+        });
         Ok(Session {
             client,
             emit,
@@ -35601,16 +35596,12 @@ mod agent_listener_tests {
             let fx = enrolled_hobi("state-opened-before").await;
             let mut p = polling(&fx).await;
             let (id, told) = stopped_and_told(&fx, &mut p).await;
-            let emit = Arc::new(Recorder::default());
-            let (release, held) = tokio::sync::oneshot::channel();
-            *emit.admission_held.lock().unwrap() = Some(held);
-            let mut data = connect_recorded(&fx, Arc::new(AgentAccount), Arc::clone(&emit))
-                .expect("hobi is admitted");
-            send_ping_citing(&mut data, Some(id)).await;
-            until("the admission append is held", || {
-                emit.records().iter().any(|r| r.event == "connection")
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let mut data = connect_served_after(&fx, Arc::new(AgentAccount), async {
+                let _ = held.await;
             })
-            .await;
+            .expect("hobi is admitted");
+            send_ping_citing(&mut data, Some(id)).await;
             state_on(&mut p.hobi, applying(&told)).await.unwrap();
             release.send(()).unwrap();
             assert!(matches!(
