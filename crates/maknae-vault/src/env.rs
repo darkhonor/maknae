@@ -1,5 +1,5 @@
-//! What the three binaries refuse to inherit from their process environment,
-//! and what they must never stop inheriting (#318).
+//! What each binary that calls [`scrub_with`] refuses to inherit from its
+//! process environment, and what it must never stop inheriting (#318).
 //!
 //! The deputy closed this class for itself in #240b, in
 //! `bins/maknae-egress/src/env.rs`. #318 is the same class for the other two —
@@ -249,7 +249,7 @@ mod tests {
         }
     }
 
-    /// The keep-list names every environment input the three binaries read, so
+    /// The keep-list names every environment input those binaries read, so
     /// the disjointness assertion below has something to protect. Each entry's
     /// reader is named in the const's own comments.
     #[test]

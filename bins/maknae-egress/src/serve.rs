@@ -419,9 +419,9 @@ fn serve_mint(
     };
     committed.store(true, Ordering::Release);
     let (minted, live) = m.mint(&admitted, &|| turn.stopped().is_some());
-    let answer = match (turn.stopped(), minted) {
-        (None, MintOutcome::Reply(reply)) => EgressSocketReply::Mint(reply),
-        (Some(_), _) | (None, MintOutcome::Stopped) => EgressSocketReply::StoppedInFlight,
+    let answer = match minted {
+        MintOutcome::Reply(reply) if turn.stopped().is_none() => EgressSocketReply::Mint(reply),
+        MintOutcome::Reply(_) | MintOutcome::Stopped => EgressSocketReply::StoppedInFlight,
     };
     let written = write_reply(stream, &answer, io_timeout, committed);
     let cut = written.is_ok() && turn.close().is_some();
