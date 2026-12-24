@@ -1897,11 +1897,15 @@ async fn a_restarted_agents_task_held_back_by_the_signers_backoff_is_still_never
     assert_eq!(w.state(&id), TaskState::Working);
     let idle_before = records(&w, "session.task", "idle").len();
 
-    w.kernel.lock().unwrap().unsigned.store(1, Ordering::SeqCst);
+    let unsigned = Arc::clone(&w.kernel.lock().unwrap().unsigned);
+    unsigned.store(1, Ordering::SeqCst);
     let ticks = Ticks::new();
     let clock = Arc::clone(&w.clock);
     let mut sleeps = 0;
     *ticks.on_sleep.lock().unwrap() = Some(Box::new(move |d| {
+        if unsigned.load(Ordering::SeqCst) > 0 {
+            return;
+        }
         sleeps += 1;
         if sleeps >= 2 {
             clock.set(maknae_kernel::Clock::now_secs(&*clock) + d.as_secs() as i64);

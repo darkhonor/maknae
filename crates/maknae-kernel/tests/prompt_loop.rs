@@ -2512,6 +2512,43 @@ async fn a_prompt_from_a_person_contained_before_its_send_is_not_sent() {
 }
 
 #[tokio::test]
+async fn a_person_contained_while_their_prompt_waits_for_the_breaker_is_not_sent() {
+    let (fx, contain) = containable("prompt-contained-at-breaker");
+    let held = maknae_kernel::hold_egress_breaker().await;
+    let records = Records::new(0);
+    let eg = During::new(|| {});
+    let prompting = {
+        let (records, eg) = (Arc::clone(&records), eg.clone());
+        tokio::spawn(async move {
+            fx.roundtrip(prompt("hello"), records, Some("openai"), eg)
+                .await
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !records
+        .snapshot()
+        .iter()
+        .any(|r| r.egress.as_ref().is_some_and(|e| e.is_intent()))
+    {
+        assert!(std::time::Instant::now() < deadline, "no intent record");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    contain();
+    drop(held);
+    let resp = tokio::time::timeout(Duration::from_secs(10), prompting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(refused(&resp), "{resp:?}");
+    assert_eq!(eg.sends(), 0);
+    assert_eq!(
+        stopped_outcome(&records),
+        row(EgressStatus::Failed, "deny", "control-stop-user")
+    );
+}
+
+#[tokio::test]
 async fn containing_a_person_ends_their_prompt_in_flight_and_releases_no_reply() {
     let (fx, contain) = containable("prompt-contained-in-flight");
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -2595,6 +2632,9 @@ async fn a_reply_that_landed_after_its_person_was_contained_is_neither_bound_nor
             eg.clone(),
         )
         .await;
+    let conversation = maknae_proto::ConversationId::parse(common::CONV).unwrap();
+    let bound = fx.conversations.get(&conversation).unwrap().last_reply;
+    assert_eq!(bound, None, "the reply is not bound");
     assert!(refused(&resp), "{resp:?}");
     assert_eq!(
         stopped_outcome(&records),

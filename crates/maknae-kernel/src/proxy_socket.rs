@@ -310,11 +310,11 @@ pub(crate) struct Recorded {
     pub(crate) cited: Cited,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Answered {
     pub(crate) reply: ProxyReply,
     pub(crate) record: Option<Recorded>,
-    admitted: Option<(String, Ticket)>,
+    admitted: Option<(String, Ticket, Guard)>,
     taken: Option<(String, Ticket)>,
     swept: Vec<(String, Ticket)>,
 }
@@ -591,7 +591,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             let why = "the grant names no role".to_owned();
             return refused(&grant, target, Stage::Grant, why, Cited::default());
         }
-        let mut guard = match &grant.stamp {
+        let guard = match &grant.stamp {
             GrantStamp::Client => self.guards.guard(grant.run_as_uid, None, None),
             GrantStamp::Agent { agent, task } => {
                 self.guards
@@ -631,7 +631,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             Decision::Deny { reason } => (Stage::denied_at(&reason), reason),
             Decision::Permit { obligations } => {
                 match crate::handler::discharge_plan(&obligations) {
-                    Ok(()) => return self.admit(&grant, &sites, target, cited, &mut guard),
+                    Ok(()) => return self.admit(&grant, &sites, target, cited, guard),
                     Err(u) => (Stage::Policy, format!("unhonorable obligation: {}", u.0)),
                 }
             }
@@ -645,7 +645,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         sites: &[Site],
         (host, port): (&str, u16),
         cited: Cited,
-        guard: &mut Guard,
+        mut guard: Guard,
     ) -> Answered {
         let screen = match (&grant.origin, self.web.as_deref()) {
             (GrantOrigin::Web(WebAction::Fetch), Some(web)) => {
@@ -695,7 +695,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                 scope: guard.scope().clone(),
             },
             record: Some(record),
-            admitted: Some((ticket, held)),
+            admitted: Some((ticket, held, guard)),
             taken: None,
             swept: Vec::new(),
         }
@@ -785,7 +785,19 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                 };
             }
         }
-        if let Some((ticket, held)) = admitted {
+        if let Some((ticket, held, mut guard)) = admitted {
+            if let Some(tripped) = guard.check() {
+                let recorded =
+                    held.closed(&ticket, format!("stopped ({})", tripped.name()), (0, 0, 0));
+                if let Err(e) = trail.record(recorded).await {
+                    self.dropped_at_stop.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
+                }
+                return ProxyReply::Refuse {
+                    status: FORBIDDEN,
+                    reason: Stage::Stopped.shown().into(),
+                };
+            }
             {
                 let mut tickets = self.tickets();
                 if !self.stopped.load(Ordering::Relaxed) {
@@ -2574,7 +2586,7 @@ mod tests {
             .channel
             .answer(connect(&identity, "example.com", 443), now())
             .await;
-        let (key, held) = a.admitted.unwrap();
+        let (key, held, _) = a.admitted.unwrap();
         assert_eq!(f.channel.hold_again(key.clone(), held.clone()), None);
         assert_eq!(f.channel.tickets_held(), 1);
         f.channel.stop(&trail(Recorder::default(), 0)).await;
@@ -3121,6 +3133,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_admission_whose_person_is_contained_before_its_ticket_is_held_is_refused() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let shared = Shared::default();
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+        f.view
+            .set(crate::enrollment::Containing(enrolled(), [nobody()].into()));
+        assert_eq!(
+            settled(&f.channel, a, &trail(shared.clone(), 0)).await,
+            ProxyReply::Refuse {
+                status: FORBIDDEN,
+                reason: "not permitted".into()
+            }
+        );
+        assert_eq!(f.channel.tickets_held(), 0);
+        let recorded: Vec<_> = shared
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let reason = r.connection.as_ref().and_then(|c| c.reason.clone());
+                (r.action.clone(), reason)
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("proxy.connection.admitted".to_owned(), None),
+                (
+                    "proxy.connection.closed".to_owned(),
+                    Some("stopped (control-stop-user)".to_owned())
+                )
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn an_unconfirmed_close_is_set_aside_and_its_late_record_is_the_only_one() {
         let f = fixture(USER_BINDINGS);
         let identity = f.identities.mint(grant(), now()).unwrap();
@@ -3264,7 +3318,7 @@ mod tests {
             .channel
             .answer(connect(&identity, "example.com", 443), now())
             .await;
-        let (key, held) = a.admitted.unwrap();
+        let (key, held, _) = a.admitted.unwrap();
         let drop_one = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             f.channel.hold_again_or_journal(key, held);
@@ -3314,6 +3368,27 @@ mod tests {
             }
         );
         assert_eq!(f.channel.stop(&rec).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_tripped_admit_whose_close_is_not_recorded_is_counted() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let tripped = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        f.view
+            .set(crate::enrollment::Containing(enrolled(), [nobody()].into()));
+        let refusing = trail(RefusesClosed(Recorder::default()), 0);
+        assert_eq!(
+            f.channel.settle(tripped, &refusing).await,
+            ProxyReply::Refuse {
+                status: FORBIDDEN,
+                reason: "not permitted".into()
+            }
+        );
+        assert_eq!(f.channel.stop(&trail(Recorder::default(), 0)).await, 1);
     }
 
     #[tokio::test]

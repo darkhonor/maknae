@@ -12050,7 +12050,7 @@ mod reattach_874 {
     use super::*;
     use crate::runner::{Runner, Script, Up};
     use maknae_proto::launch_wire::{LaunchInputsWire, OutputStream, WireExit};
-    use maknae_proto::run_order::{RunDown, RunOutput};
+    use maknae_proto::run_order::RunOutput;
 
     impl World {
         /// One request on the agent channel as `agent`, its connection left open.
@@ -12065,9 +12065,23 @@ mod reattach_874 {
             tokio::task::JoinHandle<()>,
             Vec<u8>,
         ) {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let serving = self.agent_serve(agent, server, records);
+            (client, serving, request_body(verb, task))
+        }
+
+        /// Serves one agent-channel connection as `agent` on `server`.
+        fn agent_serve<S>(
+            &self,
+            agent: &str,
+            server: S,
+            records: &Arc<Records>,
+        ) -> tokio::task::JoinHandle<()>
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        {
             let (session, gate) = self.agent_session(agent);
             let wiring = self.wiring();
-            let (client, server) = tokio::io::duplex(1 << 20);
             let served = maknae_kernel::handle_with_attempt_caps(
                 server,
                 Some("spiffe://d/plane/cli".into()),
@@ -12090,7 +12104,62 @@ mod reattach_874 {
                 wiring.conversations,
                 self.agents.clone(),
             );
-            (client, tokio::spawn(served), request_body(verb, task))
+            tokio::spawn(served)
+        }
+
+        /// One agent-channel connection as `agent` over plane TLS on a socket, the request
+        /// written and the connection left open.
+        async fn agent_open_tls(
+            &self,
+            ca: &maknae_vault::test_pki::TestCa,
+            agent: &str,
+            verb: Verb,
+            task: Option<TaskId>,
+            records: &Arc<Records>,
+        ) -> (
+            maknae_vault::AuthenticatedStream,
+            tokio::task::JoinHandle<()>,
+            tempfile::TempDir,
+        ) {
+            use maknae_crypto::rcgen;
+            use maknae_vault::{
+                Audience, ControlTrust, Plane, PlaneConnector, PlaneListener, SanRule,
+                ServerIdentity,
+            };
+            let td = maknae_vault::test_pki::TRUST_DOMAIN;
+            let int = ca.intermediate("maknae-int-front", &rcgen::PKCS_ML_DSA_87);
+            let trust = ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let path = dir.path().join("front.sock");
+            let (chain, key) = int.leaf_der(&Plane::Kernel.uri_san(td), &rcgen::PKCS_ML_DSA_87);
+            let front = Plane::Runner(Audience::People);
+            let bound = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let listener = PlaneListener::control_from_inherited(
+                std::os::fd::OwnedFd::from(bound),
+                ServerIdentity::from_leaf_for_test(chain, key),
+                Arc::clone(&trust),
+                SanRule::for_plane(front, td),
+            )
+            .unwrap();
+            let accepting = tokio::spawn(async move {
+                let (raw, creds) = listener.accept_raw().await.unwrap();
+                listener
+                    .finish_handshake(raw, creds, Duration::from_secs(5))
+                    .await
+                    .unwrap()
+            });
+            let (chain, key) = int.leaf_der(&front.uri_san(td), &rcgen::PKCS_ML_DSA_87);
+            let expect = SanRule::for_plane(Plane::Kernel, td);
+            let mut client =
+                PlaneConnector::connect_control_as_for_test(&path, chain, key, &trust, expect)
+                    .await
+                    .unwrap();
+            let server = accepting.await.unwrap();
+            let serving = self.agent_serve(agent, server, records);
+            common::write_frame(&mut client, &request_body(verb, task))
+                .await
+                .unwrap();
+            (client, serving, dir)
         }
     }
 
@@ -12098,7 +12167,7 @@ mod reattach_874 {
         cargo_argv("sentinel-771-open", &["build"])
     }
 
-    async fn answer(client: &mut tokio::io::DuplexStream) -> Response {
+    async fn answer<S: tokio::io::AsyncRead + Unpin>(client: &mut S) -> Response {
         let frame = tokio::time::timeout(
             Duration::from_secs(10),
             common::read_answer(client, 1 << 20),
@@ -12130,8 +12199,14 @@ mod reattach_874 {
     ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), records);
         common::write_frame(&mut client, &body).await.unwrap();
+        launch_inputs(&mut client).await;
+        (client, serving)
+    }
+
+    /// A launch's credentials and inputs, after its request.
+    async fn launch_inputs<S: tokio::io::AsyncWrite + Unpin>(client: &mut S) {
         maknae_launch_gate::credential_frame::write_credentials(
-            &mut client,
+            client,
             &maknae_io::credential::LaunchCredentials::new([0; 16]),
         )
         .await
@@ -12142,10 +12217,9 @@ mod reattach_874 {
         };
         let mut cbor = Vec::new();
         ciborium::into_writer(&inputs, &mut cbor).unwrap();
-        maknae_proto::write_frame(&mut client, maknae_proto::FrameClass::LaunchInput, &cbor)
+        maknae_proto::write_frame(client, maknae_proto::FrameClass::LaunchInput, &cbor)
             .await
             .unwrap();
-        (client, serving)
     }
 
     /// An agent's launch citing `task`, started, its front end still reading.
@@ -12258,16 +12332,19 @@ mod reattach_874 {
             .await;
         assert!(!stopped.is_empty());
         runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
-        let mut output = Vec::new();
-        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
-            let end = matches!(frame, RunOutput::End { .. });
-            output.push(frame);
-            if end {
-                break;
-            }
-        }
-        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
-        assert_eq!(exit, Some(RunDown::Exit(WireExit::Stopped)));
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !seen.windows(16).any(|w| w == b"sentinel-874-out"),
+            "output after the stop reached the agent"
+        );
+        assert!(seen.is_empty(), "nothing follows the stop: {seen:?}");
         tokio::time::timeout(Duration::from_secs(10), serving)
             .await
             .unwrap()
@@ -12366,25 +12443,175 @@ mod reattach_874 {
         w.raw_alone(Verb::TaskStop { task: r(&mine) }, &Records::new(0))
             .await;
         runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
-        let mut output = Vec::new();
-        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
-            let end = matches!(frame, RunOutput::End { .. });
-            output.push(frame);
-            if end {
-                break;
-            }
-        }
-        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
-        assert_eq!(
-            exit,
-            Some(RunDown::Exit(WireExit::Stopped)),
-            "the output went to the launch's own front end, which its task's stop ended"
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            seen.is_empty(),
+            "the launch's own front end, which its task's stop ended, gets nothing: {seen:?}"
         );
         tokio::time::timeout(Duration::from_secs(10), serving)
             .await
             .unwrap()
             .unwrap();
         release.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn a_reattach_citing_a_later_run_of_the_launchs_task_is_refused() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-reattach-run");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let (_client, _serving, invocation) = launched(&w, id).await;
+        w.store().mark_unenrolled(&containing(&w, &[w.me]));
+        w.store().sweep();
+        w.store().release(&id, &everyone()).unwrap();
+        match w.claim("hobi").await {
+            Some((task, _)) => assert_eq!(task.task.task_id, id),
+            None => panic!("not claimed again"),
+        }
+
+        let recs = refused_reattach(&w, invocation, id).await;
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(
+            recs[0].outcome.reason,
+            "tool.invoke: reattach: the cited task is not the launch's task"
+        );
+        assert!(
+            runner.seen(|s| s.reattaches.is_empty()),
+            "the ledger refuses before the runner is asked"
+        );
+        release.send_replace(true);
+    }
+
+    const BULK: usize = 24;
+
+    fn bulk() -> RunOutput {
+        RunOutput::Chunk {
+            stream: OutputStream::Stdout,
+            bytes: maknae_proto::Bytes::new(Zeroizing::new(vec![b'z'; 60 * 1024])),
+        }
+    }
+
+    /// A launch held running whose output, once released, is more than the sockets and the
+    /// TLS session between the kernel and its front end can hold.
+    fn bulk_script() -> (tokio::sync::watch::Sender<bool>, Script) {
+        let (release, held) = tokio::sync::watch::channel(false);
+        let script = Script {
+            release: Some(held),
+            output: vec![bulk(); BULK],
+            exit: WireExit::Code(0),
+            ..Script::default()
+        };
+        (release, script)
+    }
+
+    /// Releases the launch's output into a front end that reads none of it and stops the task;
+    /// once the outcome is recorded, within the kernel's close bound, reads what reaches the
+    /// front end: only whole chunks, then a partial one at most, and an end with no TLS close.
+    async fn stopped_while_backed_up(
+        w: &World,
+        task: TaskId,
+        release: &tokio::sync::watch::Sender<bool>,
+        mut client: maknae_vault::AuthenticatedStream,
+        records: &Arc<Records>,
+    ) {
+        release.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.raw_alone(Verb::TaskStop { task: r(&task) }, &Records::new(0))
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !records
+                .snapshot()
+                .iter()
+                .any(|r| r.action == "launch.outcome")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the launch's outcome is recorded");
+        let (seen, closed) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut seen = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut client, &mut buf).await {
+                    Ok(0) => return (seen, true),
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(_) => return (seen, false),
+                }
+            }
+        })
+        .await
+        .expect("the front end's connection ended");
+        let mut frame = Vec::new();
+        runner::write_framed(&mut frame, &bulk()).await.unwrap();
+        let whole = seen.len() / frame.len();
+        assert!(whole < BULK, "output pending at the stop arrived");
+        for at in 0..whole {
+            let got = &seen[at * frame.len()..(at + 1) * frame.len()];
+            assert!(got == frame.as_slice(), "frame {at} is not a chunk");
+        }
+        let tail = &seen[whole * frame.len()..];
+        assert!(
+            frame.starts_with(tail),
+            "a frame other than a chunk arrived"
+        );
+        assert!(
+            !closed,
+            "the connection was closed, so its TLS session was flushed"
+        );
+    }
+
+    #[tokio::test]
+    async fn output_pending_at_a_stop_never_reaches_a_slow_front_end_over_tls() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = bulk_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-tls-run");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, _serving, _dir) = w
+            .agent_open_tls(&ca, "hobi", tool_run(), Some(id), &records)
+            .await;
+        launch_inputs(&mut client).await;
+        let reply = answer(&mut client).await;
+        started(&reply);
+        stopped_while_backed_up(&w, id, &release, client, &records).await;
+    }
+
+    #[tokio::test]
+    async fn output_pending_at_a_stop_never_reaches_a_slow_reattached_front_end_over_tls() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = bulk_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-tls-reattach");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, _serving, _dir) = w
+            .agent_open_tls(&ca, "hobi", verb, Some(id), &records)
+            .await;
+        let reply = answer(&mut client).await;
+        assert_eq!(started(&reply), invocation);
+        stopped_while_backed_up(&w, id, &release, client, &records).await;
     }
 
     type Asked = Arc<std::sync::Mutex<Vec<(maknae_config::AgentId, u32)>>>;

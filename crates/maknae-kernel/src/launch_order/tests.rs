@@ -160,7 +160,10 @@ async fn an_ended_relay_and_a_received_exit_are_delivered() {
             relaying.await.unwrap().0,
             Ended {
                 finished: Finished::Delivered,
-                outcome: Outcome::Exit(3),
+                outcome: Outcome::Exit {
+                    code: 3,
+                    stop: None
+                },
                 cut: false,
             }
         );
@@ -184,7 +187,13 @@ async fn a_relay_that_ends_early_stops_the_launch_and_delivers_nothing() {
             .await
             .unwrap();
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
-        assert_eq!(relaying.await.unwrap(), undelivered(Outcome::Exit(0)));
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Exit {
+                code: 0,
+                stop: Some(StopCause::RunnerGone)
+            })
+        );
         assert_eq!(next_up(&mut far.order).await, None);
     })
     .await;
@@ -319,8 +328,8 @@ async fn a_task_stop_stops_the_ordered_launch() {
         let tasks = Arc::new(TaskStore::new());
         let cited = crate::test_fixtures::cited_task_in(&tasks, "hobi", 2001, Vec::new());
         let id = cited.signed.task.task_id;
-        let (mut session, mut far) = session();
-        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let (mut session, far) = session();
+        let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
         let watch = Watch {
             guard: on_task(&tasks, &cited),
             deadline: far_future(),
@@ -340,28 +349,9 @@ async fn a_task_stop_stops_the_ordered_launch() {
             Some(maknae_proto::TaskClose::Stopped),
         );
         assert!(closed.is_ok(), "{closed:?}");
-        let stopped = tokio::time::timeout(
-            Duration::from_millis(500),
-            read_framed::<RunUp, _>(&mut far.order),
-        )
-        .await;
-        assert!(matches!(stopped, Ok(Ok(RunUp::Cut))), "{stopped:?}");
-        write_framed(&mut far.relay, &RunOutput::End { cut: false })
-            .await
-            .unwrap();
-        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
-            .await
-            .unwrap();
-        let (_, exit) = front_frames(&mut front).await;
-        assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
-        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
         assert_eq!(
-            relaying.await.unwrap(),
-            Ended {
-                finished: Finished::Delivered,
-                outcome: Outcome::Stopped(Some(StopCause::TaskClosed)),
-                cut: false,
-            }
+            cut_within(Duration::from_millis(500), relaying, far, front).await,
+            cut_exit(StopCause::TaskClosed)
         );
     })
     .await;
@@ -414,8 +404,8 @@ async fn unenrolled_while_a_tool_runs(
     links.follow();
     let cited = crate::test_fixtures::cited_task_in(&tasks, "hobi", 2001, Vec::new());
     let id = cited.signed.task.task_id;
-    let (mut session, mut far) = session();
-    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let (mut session, far) = session();
+    let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
     let guards = Guards::new(
         Arc::clone(&desired),
         Arc::clone(&tasks),
@@ -432,21 +422,9 @@ async fn unenrolled_while_a_tool_runs(
     view.set(FixedEnrollment(BTreeMap::new()));
     tasks.mark_unenrolled(&*view);
     links.follow();
-    let stopped =
-        tokio::time::timeout(TASK_TICK * 2, read_framed::<RunUp, _>(&mut far.order)).await;
-    assert!(matches!(stopped, Ok(Ok(RunUp::Cut))), "{stopped:?}");
-    write_framed(&mut far.relay, &RunOutput::End { cut: false })
-        .await
-        .unwrap();
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
-        .await
-        .unwrap();
-    let (_, exit) = front_frames(&mut front).await;
-    assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
-    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
     assert_eq!(
-        relaying.await.unwrap().outcome,
-        Outcome::Stopped(Some(StopCause::TaskClosed))
+        cut_within(TASK_TICK * 2, relaying, far, front).await,
+        cut_exit(StopCause::TaskClosed)
     );
     (
         desired.owed_of(&id).unwrap_or_default(),
@@ -657,7 +635,8 @@ async fn a_launch_that_did_not_start_is_recorded_with_its_scrubbed_cause() {
             Outcome::NotStarted {
                 code,
                 step,
-                cause: Some(cause)
+                cause: Some(cause),
+                stop: None
             }
         );
     })
@@ -729,9 +708,90 @@ async fn a_stop_whose_answer_never_comes_ends_at_its_bound() {
     bounded(async move {
         let (mut session, mut far) = session();
         let by = tokio::time::Instant::now() + Duration::from_millis(200);
-        let answer = stop_answered(&mut session, Some(&RunUp::Stop), &mut quiet(), None, by).await;
-        assert_eq!(answer, None);
+        let cause = StopCause::Deadline;
+        let answer = stop_answered(&mut session, cause, false, &mut quiet(), None, None, by).await;
+        assert_eq!(answer, Outcome::Unanswered(cause));
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_that_cannot_be_sent_still_takes_the_answer_already_there() {
+    bounded(async move {
+        let (mut session, mut far) = session();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(5)))
+            .await
+            .unwrap();
+        drop(far);
+        let (cause, mut kernel) = (StopCause::FrontGone, quiet());
+        let answer = stop_answered(&mut session, cause, false, &mut kernel, None, None, grace());
+        assert_eq!(
+            answer.await,
+            Outcome::Exit {
+                code: 5,
+                stop: Some(cause)
+            }
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_guard_that_trips_while_a_stop_waits_for_its_answer_cuts_the_launch() {
+    bounded(async move {
+        let c = ctl();
+        let cited = c.working();
+        let (relaying, mut far, _front) = relaying_under(c.on(&cited), None);
+        drop(far.relay);
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        c.tasks.mark_unenrolled(&containing(&[BOB]));
+        let cut =
+            tokio::time::timeout(TASK_TICK / 4, read_framed::<RunUp, _>(&mut far.order)).await;
+        assert!(matches!(cut, Ok(Ok(RunUp::Cut))), "{cut:?}");
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(2)))
+            .await
+            .unwrap();
+        let ended = relaying.await.unwrap();
+        assert_eq!(
+            ended.outcome,
+            Outcome::Exit {
+                code: 2,
+                stop: Some(StopCause::Control(ResourceKind::Task))
+            }
+        );
+        assert!(ended.cut_by_kernel());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_guard_that_trips_while_the_exit_is_awaited_cuts_the_launch() {
+    bounded(async move {
+        let c = ctl();
+        let cited = c.working();
+        let (relaying, mut far, mut front) = relaying_under(c.on(&cited), None);
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        let end = read_framed::<RunOutput, _>(&mut front).await.unwrap();
+        assert_eq!(end, RunOutput::End { cut: false });
+        c.tasks.mark_unenrolled(&containing(&[BOB]));
+        let cut =
+            tokio::time::timeout(TASK_TICK / 4, read_framed::<RunUp, _>(&mut far.order)).await;
+        assert!(matches!(cut, Ok(Ok(RunUp::Cut))), "{cut:?}");
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(2)))
+            .await
+            .unwrap();
+        let ended = relaying.await.unwrap();
+        assert_eq!(
+            ended,
+            undelivered(Outcome::Exit {
+                code: 2,
+                stop: Some(StopCause::Control(ResourceKind::Task))
+            })
+        );
+        assert_eq!(nothing_reached(&mut front).await, Vec::<u8>::new());
     })
     .await;
 }
@@ -742,8 +802,9 @@ async fn a_late_accepted_is_not_taken_as_the_answer_to_a_stop() {
         let (mut session, mut far) = session();
         let by = tokio::time::Instant::now() + Duration::from_secs(5);
         let answering = tokio::spawn(async move {
+            let cause = StopCause::OrderFailed;
             let answer =
-                stop_answered(&mut session, Some(&RunUp::Stop), &mut quiet(), None, by).await;
+                stop_answered(&mut session, cause, false, &mut quiet(), None, None, by).await;
             (answer, session)
         });
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
@@ -754,11 +815,7 @@ async fn a_late_accepted_is_not_taken_as_the_answer_to_a_stop() {
             .await
             .unwrap();
         let (answer, _session) = answering.await.unwrap();
-        assert_eq!(answer, Some(RunDown::Exit(WireExit::Stopped)));
-        assert_eq!(
-            after_stop(answer, StopCause::OrderFailed),
-            Outcome::Stopped(Some(StopCause::OrderFailed))
-        );
+        assert_eq!(answer, Outcome::Stopped(Some(StopCause::OrderFailed)));
     })
     .await;
 }
@@ -785,7 +842,11 @@ async fn a_relay_the_member_cut_is_recorded_as_cut() {
             let (output, _) = front_frames(&mut front).await;
             assert_eq!(output, vec![RunOutput::End { cut: false }]);
             let ended = relaying.await.unwrap();
-            assert_eq!((ended.outcome, ended.cut), (Outcome::Exit(0), cut));
+            let exit = Outcome::Exit {
+                code: 0,
+                stop: None,
+            };
+            assert_eq!((ended.outcome, ended.cut), (exit, cut));
         }
     })
     .await;
@@ -794,7 +855,11 @@ async fn a_relay_the_member_cut_is_recorded_as_cut() {
 #[test]
 fn the_outcome_record_carries_whether_the_output_was_cut() {
     for cut in [true, false] {
-        let audit = Outcome::Exit(0).audit(ID, "runner", 2001, cut);
+        let exit = Outcome::Exit {
+            code: 0,
+            stop: None,
+        };
+        let audit = exit.audit(ID, "runner", 2001, cut);
         assert_eq!(audit.cut, cut);
     }
 }
@@ -817,6 +882,7 @@ fn each_outcome_is_recorded_in_the_launch_reports_shape() {
             code: LaunchRefusalCode::Image,
             step: NotStartedStep::Confine,
             cause: Some(ReportText::scrub(b"sentinel-874")),
+            stop: None,
         }),
         (
             own("not-started"),
@@ -826,8 +892,37 @@ fn each_outcome_is_recorded_in_the_launch_reports_shape() {
         )
     );
     assert_eq!(
-        audit(Outcome::Exit(3)),
+        audit(Outcome::Exit {
+            code: 3,
+            stop: None
+        }),
         (own("exit"), own("3"), None, own(""))
+    );
+    assert_eq!(
+        audit(Outcome::Exit {
+            code: 3,
+            stop: Some(StopCause::Control(ResourceKind::Task))
+        }),
+        (
+            own("exit"),
+            own("3"),
+            Some(own("control-stop-task")),
+            own("")
+        )
+    );
+    assert_eq!(
+        audit(Outcome::NotStarted {
+            code: LaunchRefusalCode::Image,
+            step: NotStartedStep::Confine,
+            cause: None,
+            stop: Some(StopCause::TaskClosed),
+        }),
+        (
+            own("not-started"),
+            own(LaunchRefusalCode::Image.as_str()),
+            Some(own("task-closed")),
+            own("")
+        )
     );
     for (by, step) in [
         (None, "member"),
@@ -865,18 +960,19 @@ fn an_exit_frame_names_the_outcome_and_a_stop_its_cause() {
     let code = LaunchRefusalCode::Image;
     assert_eq!(
         outcome_of(&RunDown::Exit(WireExit::Code(4)), stop, None),
-        Outcome::Exit(4)
+        Outcome::Exit { code: 4, stop }
     );
     assert_eq!(
         outcome_of(&RunDown::Exit(WireExit::Stopped), stop, None),
         Outcome::Stopped(stop)
     );
     assert_eq!(
-        outcome_of(&RunDown::Exit(WireExit::NotStarted { code }), None, None),
+        outcome_of(&RunDown::Exit(WireExit::NotStarted { code }), stop, None),
         Outcome::NotStarted {
             code,
             step: NotStartedStep::Other,
-            cause: None
+            cause: None,
+            stop
         }
     );
     assert_eq!(
@@ -886,14 +982,6 @@ fn an_exit_frame_names_the_outcome_and_a_stop_its_cause() {
     assert_eq!(
         outcome_of(&RunDown::Accepted, None, None),
         Outcome::RunnerGone
-    );
-    assert_eq!(
-        after_stop(None, StopCause::FrontGone),
-        Outcome::Unanswered(StopCause::FrontGone)
-    );
-    assert_eq!(
-        after_stop(Some(RunDown::Exit(WireExit::Stopped)), StopCause::FrontGone),
-        Outcome::Stopped(Some(StopCause::FrontGone))
     );
 }
 
@@ -1372,7 +1460,10 @@ fn a_reattach_is_bound_to_the_task_the_launch_was_signed_for() {
         agent: agent.clone(),
         task: Some(TaskStamp::of(&own)),
     };
-    assert_eq!(ledger_task(&entry(stamped)), Some(own.signed.task.task_id));
+    assert_eq!(
+        ledger_task(&entry(stamped)),
+        Some((own.signed.task.task_id, own.run))
+    );
     let untasked = crate::proxy_identity::GrantStamp::Agent { agent, task: None };
     assert_eq!(ledger_task(&entry(untasked)), None);
     assert_eq!(
@@ -1740,8 +1831,10 @@ async fn a_stop_keeps_its_relay_hold_until_the_runner_answers() {
         {
             let mut stopping = std::pin::pin!(stop_answered(
                 &mut session,
-                Some(&RunUp::Stop),
+                StopCause::Deadline,
+                false,
                 &mut kernel,
+                None,
                 Some(budget.take(5).unwrap()),
                 grace(),
             ));
@@ -1772,8 +1865,10 @@ async fn a_stop_already_sent_is_not_sent_again_and_its_answer_is_still_awaited()
         {
             let mut stopping = std::pin::pin!(stop_answered(
                 &mut session,
-                None,
+                StopCause::Deadline,
+                true,
                 &mut kernel,
+                None,
                 Some(budget.take(5).unwrap()),
                 grace(),
             ));
@@ -1844,7 +1939,11 @@ async fn held_output_to_a_front_end_that_stops_reading_ends_undelivered() {
         });
         let known = Some(RunDown::Exit(WireExit::Code(0)));
         let ended = relay_launch(&mut kernel_front, &mut session, known, stalled(), None).await;
-        assert_eq!(ended, undelivered(Outcome::Exit(0)), "sentinel-874-stalled");
+        let exit = Outcome::Exit {
+            code: 0,
+            stop: None,
+        };
+        assert_eq!(ended, undelivered(exit), "sentinel-874-stalled");
         drop(session);
         let mut far = sending.await.unwrap();
         assert_eq!(next_up(&mut far.order).await, None, "no stop, no delivered");
@@ -1862,7 +1961,11 @@ async fn held_output_a_member_trickles_ends_undelivered_at_its_delivery_bound() 
             .unwrap();
         let known = Some(RunDown::Exit(WireExit::Code(0)));
         let ended = relay_launch(&mut kernel_front, &mut session, known, stalled(), None).await;
-        assert_eq!(ended, undelivered(Outcome::Exit(0)));
+        let exit = Outcome::Exit {
+            code: 0,
+            stop: None,
+        };
+        assert_eq!(ended, undelivered(exit));
         assert_eq!(
             read_framed::<RunOutput, _>(&mut front).await.unwrap(),
             chunk(b"sentinel-874-trickle")
@@ -2069,19 +2172,29 @@ fn relaying_under(
     guard: Guard,
     known: Option<RunDown>,
 ) -> (tokio::task::JoinHandle<Ended>, Far, tokio::io::DuplexStream) {
-    let (mut session, far) = session();
-    let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
     let watch = Watch {
         guard,
         ..unwatched()
     };
+    relaying_with(watch, known, 1 << 20)
+}
+
+/// As `relaying_under`, under `watch`, with a front end that buffers `front` bytes.
+fn relaying_with(
+    watch: Watch,
+    known: Option<RunDown>,
+    front: usize,
+) -> (tokio::task::JoinHandle<Ended>, Far, tokio::io::DuplexStream) {
+    let (mut session, far) = session();
+    let (front, mut kernel_front) = tokio::io::duplex(front);
     let relaying = tokio::spawn(async move {
         relay_launch(&mut kernel_front, &mut session, known, watch, None).await
     });
     (relaying, far, front)
 }
 
-/// The runner reads `Cut` within `within`, answers it stopped, and is told it was delivered.
+/// The runner reads `Cut` within `within`, then sends more output and an ordinary exit: none
+/// of it reaches the front end, nothing is delivered, and the outcome is returned.
 async fn cut_within(
     within: Duration,
     relaying: tokio::task::JoinHandle<Ended>,
@@ -2090,18 +2203,33 @@ async fn cut_within(
 ) -> Outcome {
     let cut = tokio::time::timeout(within, read_framed::<RunUp, _>(&mut far.order)).await;
     assert!(matches!(cut, Ok(Ok(RunUp::Cut))), "{cut:?}");
-    write_framed(&mut far.relay, &RunOutput::End { cut: true })
+    let _ = write_framed(&mut far.relay, &chunk(b"sentinel-875-after-cut")).await;
+    let _ = write_framed(&mut far.relay, &RunOutput::End { cut: false }).await;
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
         .await
         .unwrap();
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
-        .await
-        .unwrap();
-    let (_, exit) = front_frames(&mut front).await;
-    assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
-    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
     let ended = relaying.await.unwrap();
-    assert_eq!(ended.finished, Finished::Delivered);
+    assert_eq!(ended.finished, Finished::Undelivered);
+    assert_eq!(nothing_reached(&mut front).await, Vec::<u8>::new());
+    assert_eq!(next_up(&mut far.order).await, None, "no Delivered");
     ended.outcome
+}
+
+/// What `cut_within` returns: the member's exit code beside the stop it answered.
+fn cut_exit(cause: StopCause) -> Outcome {
+    Outcome::Exit {
+        code: 0,
+        stop: Some(cause),
+    }
+}
+
+/// What the front end received, read once the kernel's end is gone.
+async fn nothing_reached(front: &mut tokio::io::DuplexStream) -> Vec<u8> {
+    let mut seen = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(front, &mut seen)
+        .await
+        .unwrap();
+    seen
 }
 
 #[tokio::test]
@@ -2113,10 +2241,7 @@ async fn holding_a_task_stops_its_launch_at_once_as_control_stop_task() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         c.tasks.mark_unenrolled(&containing(&[BOB]));
         let outcome = cut_within(TASK_TICK / 4, relaying, far, front).await;
-        assert_eq!(
-            outcome,
-            Outcome::Stopped(Some(StopCause::Control(ResourceKind::Task)))
-        );
+        assert_eq!(outcome, cut_exit(StopCause::Control(ResourceKind::Task)));
     })
     .await;
 }
@@ -2139,7 +2264,7 @@ async fn a_tasker_stop_still_stops_its_launch_as_task_closed() {
             "the cut is published"
         );
         let outcome = cut_within(TASK_TICK / 4, relaying, far, front).await;
-        assert_eq!(outcome, Outcome::Stopped(Some(StopCause::TaskClosed)));
+        assert_eq!(outcome, cut_exit(StopCause::TaskClosed));
     })
     .await;
 }
@@ -2152,10 +2277,7 @@ async fn containing_a_person_stops_their_launch_that_cites_no_task() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         c.view.set(containing(&[BOB]));
         let outcome = cut_within(TASK_TICK * 2, relaying, far, front).await;
-        assert_eq!(
-            outcome,
-            Outcome::Stopped(Some(StopCause::Control(ResourceKind::User)))
-        );
+        assert_eq!(outcome, cut_exit(StopCause::Control(ResourceKind::User)));
     })
     .await;
 }
@@ -2203,7 +2325,11 @@ async fn a_launch_of_the_resumed_run_is_not_stopped_by_the_cut_of_the_earlier_on
         let (_, exit) = front_frames(&mut front).await;
         assert_eq!(exit, RunDown::Exit(WireExit::Code(0)));
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
-        assert_eq!(relaying.await.unwrap().outcome, Outcome::Exit(0));
+        let exit = Outcome::Exit {
+            code: 0,
+            stop: None,
+        };
+        assert_eq!(relaying.await.unwrap().outcome, exit);
     })
     .await;
 }
@@ -2238,7 +2364,7 @@ async fn cuts_a_covered_launch(kind: ResourceKind) {
     }
     assert_eq!(
         cut_within(TASK_TICK / 4, relaying, far, front).await,
-        Outcome::Stopped(Some(StopCause::Control(kind)))
+        cut_exit(StopCause::Control(kind))
     );
 }
 
@@ -2279,10 +2405,7 @@ async fn a_launch_in_flight_when_a_reload_removes_its_agent_is_cut_before_the_in
             )
             .await;
         let outcome = cut_within(TASK_TICK / 4, relaying, far, front).await;
-        assert_eq!(
-            outcome,
-            Outcome::Stopped(Some(StopCause::Control(ResourceKind::Agent)))
-        );
+        assert_eq!(outcome, cut_exit(StopCause::Control(ResourceKind::Agent)));
         drop(removing);
     })
     .await;
@@ -2313,7 +2436,13 @@ async fn a_held_exit_is_not_relayed_once_its_guard_has_tripped() {
             };
             let ended =
                 relay_launch(&mut kernel_front, &mut session, Some(known), watch, None).await;
-            assert_eq!(ended, undelivered(Outcome::Exit(9)));
+            assert_eq!(
+                ended,
+                undelivered(Outcome::Exit {
+                    code: 9,
+                    stop: Some(StopCause::TaskClosed)
+                })
+            );
             drop((kernel_front, session));
             let mut seen = Vec::new();
             tokio::io::AsyncReadExt::read_to_end(&mut front, &mut seen)
@@ -2339,10 +2468,236 @@ async fn a_held_exit_whose_guard_trips_while_it_relays_is_not_delivered() {
         let first = read_framed::<RunOutput, _>(&mut front).await.unwrap();
         assert_eq!(first, chunk(b"sentinel-875-held"));
         c.tasks.mark_unenrolled(&containing(&[BOB]));
-        assert_eq!(relaying.await.unwrap(), undelivered(Outcome::Exit(9)));
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Exit {
+                code: 9,
+                stop: Some(StopCause::Control(ResourceKind::Task))
+            })
+        );
         assert_eq!(next_up(&mut far.order).await, None, "no Delivered, no Cut");
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_containment_after_the_deadline_still_cuts_the_launch_and_releases_nothing() {
+    bounded(async move {
+        let c = ctl();
+        let watch = Watch {
+            guard: c.guards.guard(BOB, None, None),
+            deadline: SystemTime::now(),
+            ..unwatched()
+        };
+        let (relaying, mut far, front) = relaying_with(watch, None, 1 << 20);
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        c.view.set(containing(&[BOB]));
+        assert_eq!(
+            cut_within(TASK_TICK * 2, relaying, far, front).await,
+            cut_exit(StopCause::Control(ResourceKind::User))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_containment_after_the_front_end_closed_still_cuts_the_launch() {
+    bounded(async move {
+        let c = ctl();
+        let (relaying, mut far, front) = relaying_under(c.guards.guard(BOB, None, None), None);
+        drop(front);
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        c.view.set(containing(&[BOB]));
+        let cut =
+            tokio::time::timeout(TASK_TICK * 2, read_framed::<RunUp, _>(&mut far.order)).await;
+        assert!(matches!(cut, Ok(Ok(RunUp::Cut))), "{cut:?}");
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+            .await
+            .unwrap();
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Exit {
+                code: 0,
+                stop: Some(StopCause::Control(ResourceKind::User))
+            })
+        );
+        assert_eq!(next_up(&mut far.order).await, None, "no Delivered");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_exit_that_lands_just_after_a_stop_is_not_written_to_the_front_end() {
+    bounded(async move {
+        let c = ctl();
+        let cited = c.working();
+        let (relaying, mut far, mut front) = relaying_under(c.on(&cited), None);
+        write_framed(&mut far.relay, &chunk(b"sentinel-875-before"))
+            .await
+            .unwrap();
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        let first = read_framed::<RunOutput, _>(&mut front).await.unwrap();
+        assert_eq!(first, chunk(b"sentinel-875-before"));
+        let end = read_framed::<RunOutput, _>(&mut front).await.unwrap();
+        assert_eq!(end, RunOutput::End { cut: false });
+        c.tasks.mark_unenrolled(&containing(&[BOB]));
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+            .await
+            .unwrap();
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Exit {
+                code: 0,
+                stop: Some(StopCause::Control(ResourceKind::Task))
+            })
+        );
+        assert_eq!(nothing_reached(&mut front).await, Vec::<u8>::new());
+        let mut ups = Vec::new();
+        while let Some(up) = next_up(&mut far.order).await {
+            ups.push(up);
+        }
+        assert!(
+            ups.is_empty() || ups == [RunUp::Cut],
+            "a Cut if the stop came before the exit, never Delivered: {ups:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_exit_the_front_end_is_slow_to_take_is_not_finished_once_the_guard_trips() {
+    bounded(async move {
+        let c = ctl();
+        let cited = c.working();
+        let before = chunk(b"sentinel-875-slow");
+        let end = RunOutput::End { cut: false };
+        let mut ahead = Vec::new();
+        write_framed(&mut ahead, &before).await.unwrap();
+        write_framed(&mut ahead, &end).await.unwrap();
+        let watch = Watch {
+            guard: c.on(&cited),
+            ..unwatched()
+        };
+        let (relaying, mut far, mut front) = relaying_with(watch, None, ahead.len() + 1);
+        write_framed(&mut far.relay, &before).await.unwrap();
+        write_framed(&mut far.relay, &end).await.unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.tasks.mark_unenrolled(&containing(&[BOB]));
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Exit {
+                code: 0,
+                stop: Some(StopCause::Control(ResourceKind::Task))
+            })
+        );
+        assert_eq!(next_up(&mut far.order).await, None, "no Cut, no Delivered");
+        let seen = nothing_reached(&mut front).await;
+        assert_eq!(seen.len(), ahead.len() + 1, "the exit was cut part-way");
+        let mut seen = seen.as_slice();
+        assert_eq!(
+            read_framed::<RunOutput, _>(&mut seen).await.unwrap(),
+            before
+        );
+        assert_eq!(read_framed::<RunOutput, _>(&mut seen).await.unwrap(), end);
+        assert!(read_framed::<RunDown, _>(&mut seen).await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_in_the_middle_of_a_frame_leaves_no_complete_frame_on_the_front_end() {
+    bounded(async move {
+        let c = ctl();
+        let cited = c.working();
+        let watch = Watch {
+            guard: c.on(&cited),
+            ..unwatched()
+        };
+        let (relaying, mut far, mut front) = relaying_with(watch, None, 64);
+        write_framed(&mut far.relay, &chunk(&[b'x'; 4096]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.tasks.mark_unenrolled(&containing(&[BOB]));
+        let cut =
+            tokio::time::timeout(TASK_TICK / 4, read_framed::<RunUp, _>(&mut far.order)).await;
+        assert!(matches!(cut, Ok(Ok(RunUp::Cut))), "{cut:?}");
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+            .await
+            .unwrap();
+        assert_eq!(
+            relaying.await.unwrap(),
+            undelivered(Outcome::Stopped(Some(StopCause::Control(
+                ResourceKind::Task
+            ))))
+        );
+        let seen = nothing_reached(&mut front).await;
+        assert_eq!(seen.len(), 64, "the frame was cut part-way");
+        assert!(read_framed::<RunOutput, _>(&mut seen.as_slice())
+            .await
+            .is_err());
+    })
+    .await;
+}
+
+#[test]
+fn a_stopped_launch_keeps_the_members_answer_and_only_a_stop_of_its_run_cuts_the_front_end() {
+    let causes = [
+        (StopCause::TaskClosed, true),
+        (StopCause::Control(ResourceKind::User), true),
+        (StopCause::Deadline, false),
+        (StopCause::FrontGone, false),
+        (StopCause::OrderFailed, false),
+        (StopCause::RunnerGone, false),
+    ];
+    for (cause, cuts) in causes {
+        let exit = outcome_of(&RunDown::Exit(WireExit::Code(3)), Some(cause), None);
+        assert_eq!(
+            exit,
+            Outcome::Exit {
+                code: 3,
+                stop: Some(cause)
+            }
+        );
+        let not_started = RunDown::NotStarted {
+            code: LaunchRefusalCode::Image,
+            step: NotStartedStep::Confine,
+        };
+        let not_started = outcome_of(&not_started, Some(cause), None);
+        assert_eq!(
+            not_started,
+            Outcome::NotStarted {
+                code: LaunchRefusalCode::Image,
+                step: NotStartedStep::Confine,
+                cause: None,
+                stop: Some(cause),
+            }
+        );
+        for outcome in [
+            exit,
+            not_started,
+            Outcome::Stopped(Some(cause)),
+            Outcome::Unanswered(cause),
+        ] {
+            assert_eq!(undelivered(outcome).cut_by_kernel(), cuts, "{cause:?}");
+        }
+    }
+    for outcome in [
+        Outcome::Exit {
+            code: 0,
+            stop: None,
+        },
+        Outcome::Stopped(None),
+        Outcome::RunnerGone,
+        Outcome::KernelStopping,
+    ] {
+        assert!(!undelivered(outcome).cut_by_kernel());
+    }
 }
 
 #[test]
