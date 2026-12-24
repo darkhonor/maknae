@@ -443,6 +443,7 @@ mod tests {
             ("deny /run/maknae-tool/**", "rwklx"),
             ("deny /run/maknae-launch-order/**", "rwklx"),
             ("deny /run/maknae-egress/**", "rwklx"),
+            ("deny /run/maknae-proxy/**", "rwklx"),
             ("deny /dev/log", "w"),
             ("deny /run/systemd/journal/socket", "w"),
             ("deny /run/systemd/journal/dev-log", "w"),

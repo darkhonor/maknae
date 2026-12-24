@@ -47,6 +47,9 @@ impl OwnerResolver for RealOwnerResolver {
             Owner::RootMaknaeEgressGroup => {
                 Ok((Some(Uid::from_raw(0)), Some(group_gid("_maknae-egress")?)))
             }
+            Owner::RootMaknaeProxyGroup => {
+                Ok((Some(Uid::from_raw(0)), Some(group_gid("_maknae-proxy")?)))
+            }
             Owner::MaknaeMaknae => {
                 let (uid, gid) = user_uid_gid("_maknae")?;
                 Ok((Some(uid), Some(gid)))
@@ -448,6 +451,9 @@ mod tests {
         assert!(SelfOwnerResolver.resolve(Owner::RootMaknaeGroup).is_err());
         assert!(SelfOwnerResolver
             .resolve(Owner::RootMaknaeEgressGroup)
+            .is_err());
+        assert!(SelfOwnerResolver
+            .resolve(Owner::RootMaknaeProxyGroup)
             .is_err());
         assert!(SelfOwnerResolver.resolve(Owner::MaknaeMaknae).is_err());
     }

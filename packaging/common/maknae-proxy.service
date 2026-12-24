@@ -1,13 +1,16 @@
 [Unit]
 Description=maknae forward proxy (maknae-proxy)
 Documentation=https://github.com/darkhonor/maknae
-After=maknaed.service network-online.target nss-user-lookup.target
+Requires=maknae-proxy-control.socket
+After=maknae-proxy-control.socket maknaed.service network-online.target nss-user-lookup.target
 Wants=network-online.target
 
 [Service]
 Type=exec
+Sockets=maknae-proxy-control.socket
 User=_maknae-proxy
 ExecStart=/usr/bin/maknae-proxy
+LoadCredentialEncrypted=maknae-proxy-secret-id:/etc/maknae/private/maknae-proxy-secret-id.cred
 LimitNOFILE=65536
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy HOSTALIASES RES_OPTIONS LOCALDOMAIN
 ProtectHome=yes

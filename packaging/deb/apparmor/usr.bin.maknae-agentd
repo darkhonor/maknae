@@ -69,4 +69,5 @@ profile maknae-agentd /usr/bin/maknae-agentd {
   deny /run/maknae-tool/**                     rwklx,
   deny /run/maknae-launch-order/**             rwklx,
   deny /run/maknae-egress/**                   rwklx,
+  deny /run/maknae-proxy/**                    rwklx,
 }

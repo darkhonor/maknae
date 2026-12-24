@@ -254,8 +254,16 @@ fn world_under(
     ));
     let clock = Arc::new(ManualClock::at(T0));
     let blobs = MemTaskBlobs::default();
-    let tasks =
-        Arc::new(TaskStore::open(Box::new(blobs.clone()), clock.clone()).expect("an empty store"));
+    let desired = Arc::new(
+        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), 1)
+            .expect("an empty control store"),
+    );
+    let tasks = Arc::new(
+        TaskStore::open(Box::new(blobs.clone()), clock.clone())
+            .expect("an empty store")
+            .with_cut_log(Arc::clone(&desired) as Arc<dyn maknae_kernel::CutLog>),
+    );
+    desired.follow_enrollment(&tasks, &maknae_kernel::SnapshotEnrollment(Arc::clone(&pdp)));
     let board_blobs = MemTaskBlobs::default();
     let board = maknae_kernel::BoardStore::open(Box::new(board_blobs.clone()), clock.clone())
         .expect("an empty board");
@@ -276,6 +284,7 @@ fn world_under(
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
         launching: Default::default(),
+        desired,
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -589,6 +598,7 @@ impl World {
                 pulls: maknae_kernel::AgentAdmission::none().pulls,
                 launches: std::sync::Arc::default(),
                 launching: Default::default(),
+                desired: maknae_kernel::AgentAdmission::none().desired,
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -11071,7 +11081,6 @@ mod control_plane {
         Indeterminate,
         Notify,
         Admin,
-        Permits,
     }
 
     struct OnControl {
@@ -11105,9 +11114,6 @@ mod control_plane {
                     }
                 }
                 Twist::Panics => panic!("sentinel-746-operand-panics"),
-                Twist::Permits => maknae_security::Verdict::Permit {
-                    obligations: Vec::new(),
-                },
                 Twist::Indeterminate => maknae_security::Verdict::Indeterminate,
                 Twist::Notify => maknae_security::Verdict::Permit {
                     obligations: vec![maknae_security::Obligation {
@@ -11860,49 +11866,138 @@ mod control_plane {
             .collect()
     }
 
-    fn refused_state_poll(why: &str) -> Vec<(String, String, String, Option<String>, usize)> {
+    fn state_poll_record(
+        result: &str,
+        why: &str,
+        posture: &str,
+    ) -> Vec<(String, String, String, Option<String>, usize)> {
         vec![(
-            "deny".into(),
+            result.into(),
             why.into(),
-            "unauthorized".into(),
+            posture.into(),
             Some("state_poll".into()),
             0,
         )]
     }
 
-    #[tokio::test]
-    async fn a_denied_state_poll_is_recorded_under_its_own_operation() {
-        let w = world("ctl-state-denied", "user", true);
-        let records = Records::new(0);
-        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
-        assert!(raw.is_empty(), "{} bytes were written", raw.len());
-        assert_eq!(
-            polls(&records),
-            refused_state_poll("agent.control: unknown operation")
-        );
+    async fn state_of(raw: &[u8]) -> maknae_proto::StateResponse {
+        let caps = maknae_proto::FrameCaps {
+            control: maknae_proto::control_state_cap(),
+            attempt: 0,
+            prompt: 0,
+            launch_input: 0,
+        };
+        let mut cursor = raw;
+        let (class, body) = maknae_proto::read_frame_zeroizing(&mut cursor, &caps)
+            .await
+            .expect("one control frame");
+        assert_eq!(class, FrameClass::Control);
+        assert!(cursor.is_empty(), "one frame only");
+        match maknae_proto::decode_control_down::<AgentNotice>(&body).expect("a control frame") {
+            maknae_proto::ControlDown::State(state) => state,
+            other => panic!("not a state: {other:?}"),
+        }
+    }
+
+    fn generations(records: &Records) -> Vec<Option<u64>> {
+        records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .map(|r| r.control.map(|c| c.generation))
+            .collect()
     }
 
     #[tokio::test]
-    async fn a_permitted_state_poll_is_refused_and_releases_no_notice() {
-        let w = world("ctl-state-permitted", "user", true);
+    async fn an_enrolled_agents_state_poll_is_answered_with_its_state_under_its_own_operation() {
+        let w = world("ctl-state-served", "user", true);
+        let records = Records::new(0);
+        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
+        assert!(state.stopped.is_empty(), "{state:?}");
+        assert_eq!(
+            polls(&records),
+            state_poll_record("permit", "authorized", "authorized")
+        );
+        assert_eq!(generations(&records), [Some(state.generation)]);
+    }
+
+    #[tokio::test]
+    async fn a_state_poll_names_a_stopped_task_and_releases_no_notice() {
+        let w = world("ctl-state-stopped", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
         stopped(&w, &id).await;
+        w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
         let records = Records::new(0);
-        let (session, gate) = w.control_session("hobi");
-        let permits = Arc::new(OnControl {
-            inner: Arc::clone(&w.pdp),
-            twist: Twist::Permits,
-        });
-        let raw = w
-            .frame_as(permits, session, gate, Some(state_poll_frame()), &records)
-            .await;
-        assert!(raw.is_empty(), "{} bytes were written", raw.len());
+        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
+        assert_eq!(
+            state.stopped,
+            [maknae_proto::desired::AgentResource::Task(
+                maknae_proto::desired::TaskRun { task: id, run: 1 }
+            )]
+        );
         assert_eq!(
             polls(&records),
-            refused_state_poll("the state poll is not served")
+            state_poll_record("permit", "authorized", "authorized")
         );
-        assert_eq!(stops(&w), [Some(id)]);
+        assert_eq!(stops(&w), [Some(id)], "the notice stays queued");
+    }
+
+    #[tokio::test]
+    async fn a_contained_agents_state_poll_is_denied_and_answered_with_its_stop() {
+        let w = world("ctl-state-contained", "user", true);
+        w.bind_hobi_as(&format!("adversary: [{{uid: {HOBI_UID}}}]"));
+        w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
+        let records = Records::new(0);
+        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
+        assert_eq!(state.stopped, [maknae_proto::desired::AgentResource::Agent]);
+        assert_eq!(
+            polls(&records),
+            state_poll_record("deny", "subject contained: role=adversary", "unauthorized")
+        );
+        assert_eq!(generations(&records), [Some(state.generation)]);
+        let rec = records.snapshot().pop().unwrap();
+        assert_eq!(rec.subject.role.as_deref(), Some("adversary"));
+    }
+
+    #[tokio::test]
+    async fn an_unenrolled_agents_state_poll_is_refused_unauthorized_and_releases_no_state() {
+        let w = world("ctl-state-unenrolled", "user", true);
+        let (session, gate) = w.control_session("hobi");
+        std::fs::remove_file(
+            w.root
+                .join(maknae_config::AGENTS_DIR)
+                .join("hobi")
+                .join(maknae_config::ENROLLMENT_FILE),
+        )
+        .unwrap();
+        w.pdp.baseline().reload_from_file().unwrap();
+        let records = Records::new(0);
+        let raw = w
+            .frame_as(
+                Arc::clone(&w.pdp),
+                session,
+                gate,
+                Some(state_poll_frame()),
+                &records,
+            )
+            .await;
+        assert_eq!(
+            reply_of(&raw).await.map(|r| r.result),
+            Some(Err(unauthorized_reply()))
+        );
+        assert_eq!(
+            polls(&records),
+            state_poll_record(
+                "deny",
+                &format!("agent channel: uid {HOBI_UID} is not enrolled agent hobi"),
+                "unauthorized"
+            )
+        );
+        assert_eq!(generations(&records), [None]);
     }
 
     #[tokio::test]

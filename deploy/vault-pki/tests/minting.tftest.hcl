@@ -4,6 +4,7 @@ variables {
   deployment_id     = "test"
   egress_bind_cidrs = ["10.0.0.5/32"]
   runner_bind_cidrs = ["10.0.0.6/32"]
+  proxy_bind_cidrs  = ["10.0.0.7/32"]
 }
 
 run "no_apps_plans_no_minting" {
@@ -106,7 +107,7 @@ run "policy_grants_nothing_else" {
   }
 }
 
-run "enroll_policy_gains_the_egress_and_runner_paths" {
+run "enroll_policy_gains_the_egress_runner_and_proxy_paths" {
   command = plan
 
   assert {
@@ -124,8 +125,11 @@ run "enroll_policy_gains_the_egress_and_runner_paths" {
       path "auth/maknae-runner-approle/role/maknae-tool-run-agents/role-id"                    { capabilities = ["read"] }
       path "auth/maknae-runner-approle/role/maknae-tool-run-agents/secret-id"                  { capabilities = ["create", "update", "list"] }
       path "auth/maknae-runner-approle/role/maknae-tool-run-agents/secret-id-accessor/destroy" { capabilities = ["update"] }
+      path "auth/maknae-proxy-approle/role/maknae-proxy/role-id"                    { capabilities = ["read"] }
+      path "auth/maknae-proxy-approle/role/maknae-proxy/secret-id"                  { capabilities = ["create", "update", "list"] }
+      path "auth/maknae-proxy-approle/role/maknae-proxy/secret-id-accessor/destroy" { capabilities = ["update"] }
     EOT
-    error_message = "maknae-enroll names the egress and runner role-id and SecretID paths"
+    error_message = "maknae-enroll names the egress, runner and proxy role-id and SecretID paths"
   }
 }
 

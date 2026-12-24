@@ -98,6 +98,9 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollMintingEnrolled => {
             "Sealed the SecretID of {member} for AppRole mount {mount} and destroyed {count} earlier one(s)"
         }
+        MsgId::EnrollMemberRestartMacos => {
+            "{member} is loaded in launchd and keeps the SecretID it read at start, which enroll has replaced, so its next Vault login fails: restart it with `sudo {restart}`"
+        }
         MsgId::EnrollAgentRetired => "Destroyed {count} earlier SecretID(s) of this agent",
         MsgId::EnrollAgentReload => {
             "If maknaed is running, reload it so it sees this enrollment: {command}"

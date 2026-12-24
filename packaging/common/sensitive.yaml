@@ -90,6 +90,8 @@ sensitive:
   - "/run/maknae-launch-order/**"
   - "/run/maknae-egress/**"
   - "/usr/local/var/run/maknae-egress/**"
+  - "/run/maknae-proxy/**"
+  - "/usr/local/var/run/maknae-proxy-control/**"
 
   # Process and runtime secrets, readable by the user on any host: another
   # process's environment, arguments and memory; agent sockets, keyrings and

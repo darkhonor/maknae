@@ -4,9 +4,11 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 use maknae_io::program::{command, Program};
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const DAEMON_BINARY: &str = "/usr/local/bin/maknaed";
 pub(crate) const EGRESS_BINARY: &str = "/usr/local/bin/maknae-egress";
+pub(crate) const PROXY_BINARY: &str = "/usr/local/bin/maknae-proxy";
+const PROXY_SIGNING_IDENTIFIER: &str = "io.maknae.maknae-proxy";
 pub(crate) const AGENT_BINARY: &str = "/usr/local/bin/maknae-agentd";
 const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 const DEVELOPER_ID_LEAF_OID: &str = "1.2.840.113635.100.6.1.13";
@@ -46,14 +48,12 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
     }
 }
 
-/// The plane whose signing identifier `verify_release` pins for an item's
-/// trusted binary: the graph item is trusted to `maknaed`, `io.maknae.maknaed`, and the
-/// egress login item to `maknae-egress`.
-pub(crate) const fn verification_plane(item: KeychainPlane) -> KeychainPlane {
+/// The signing identifier `verify_release` pins for an item's trusted binary.
+pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
     match item {
-        KeychainPlane::Graph => KeychainPlane::Daemon,
-        KeychainPlane::EgressSecretId => KeychainPlane::Egress,
-        other => other,
+        KeychainPlane::Daemon | KeychainPlane::Graph => KeychainPlane::Daemon.service(),
+        KeychainPlane::Egress | KeychainPlane::EgressSecretId => KeychainPlane::Egress.service(),
+        KeychainPlane::ProxySecretId => PROXY_SIGNING_IDENTIFIER,
     }
 }
 
@@ -269,7 +269,7 @@ pub(crate) async fn add_secret_macos(
         plane.service(),
         KEYCHAIN_ACCOUNT,
         binary,
-        verification_plane(plane).service(),
+        signing_identifier(plane),
         team,
     )
     .await
@@ -774,22 +774,113 @@ mod tests {
     }
 
     #[test]
-    fn the_graph_item_is_verified_as_maknaed_and_stored_under_its_own_service() {
+    fn uninstall_deletes_every_plane_item_enroll_writes_but_the_graph_key() {
+        use maknae_vault::{KeychainPlane, KEYCHAIN_ACCOUNT};
+        fn deleted(p: KeychainPlane) -> bool {
+            match p {
+                KeychainPlane::Daemon
+                | KeychainPlane::Egress
+                | KeychainPlane::EgressSecretId
+                | KeychainPlane::ProxySecretId => true,
+                KeychainPlane::Graph => false,
+            }
+        }
+        let planes = [
+            KeychainPlane::Daemon,
+            KeychainPlane::Egress,
+            KeychainPlane::EgressSecretId,
+            KeychainPlane::ProxySecretId,
+            KeychainPlane::Graph,
+        ];
+        let want: Vec<&str> = planes
+            .into_iter()
+            .filter(|p| deleted(*p))
+            .map(KeychainPlane::service)
+            .collect();
+        let read = |f: &str| {
+            std::fs::read_to_string(format!(
+                "{}/../../packaging/macos/{f}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+        };
+        let loops = |text: &str, head: &str| -> Vec<Vec<String>> {
+            let lines: Vec<&str> = text.lines().collect();
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    lines[i + 1..(i + 4).min(lines.len())]
+                        .iter()
+                        .any(|l| l.contains("-generic-password"))
+                })
+                .filter_map(|(_, l)| l.trim_start().strip_prefix(head))
+                .filter_map(|l| l.strip_suffix("; do"))
+                .map(|l| l.split_whitespace().map(str::to_string).collect())
+                .collect()
+        };
+        let uninstall = read("uninstall.sh");
+        assert_eq!(loops(&uninstall, "for s in "), std::slice::from_ref(&want));
+        assert!(uninstall.contains(&format!(
+            "security delete-generic-password -a {KEYCHAIN_ACCOUNT} -s \"$s\" /Library/Keychains/System.keychain"
+        )));
+        assert!(uninstall.contains(&format!(
+            "the graph key, System-keychain item {}",
+            KeychainPlane::Graph.service()
+        )));
+        let smoke = read("smoke.sh");
+        assert_eq!(loops(&smoke, "for svc in "), [want.clone(), want]);
+        for call in ["add-generic-password -U", "find-generic-password"] {
+            assert!(
+                smoke.contains(&format!(
+                    "security {call} -a {KEYCHAIN_ACCOUNT} -s \"$svc\""
+                )),
+                "{call}"
+            );
+        }
+    }
+    #[test]
+    fn each_login_item_is_verified_as_its_own_members_binary() {
         assert_eq!(
-            verification_plane(KeychainPlane::Graph),
-            KeychainPlane::Daemon
+            signing_identifier(KeychainPlane::EgressSecretId),
+            "io.maknae.maknae-egress"
         );
         assert_eq!(
-            verification_plane(KeychainPlane::Graph).service(),
+            signing_identifier(KeychainPlane::ProxySecretId),
+            "io.maknae.maknae-proxy"
+        );
+        assert_ne!(
+            signing_identifier(KeychainPlane::ProxySecretId),
+            KeychainPlane::ProxySecretId.service()
+        );
+        let bundle = include_str!("../../../../packaging/macos/Info.maknae-proxy.plist");
+        let id = bundle
+            .lines()
+            .find(|l| l.contains("<key>CFBundleIdentifier</key>"))
+            .expect("the proxy's bundle names its identifier");
+        assert!(
+            id.contains(&format!(
+                "<string>{}</string>",
+                signing_identifier(KeychainPlane::ProxySecretId)
+            )),
+            "{id}"
+        );
+        assert_eq!(PROXY_BINARY, "/usr/local/bin/maknae-proxy");
+    }
+
+    #[test]
+    fn the_graph_item_is_verified_as_maknaed_and_stored_under_its_own_service() {
+        assert_eq!(
+            signing_identifier(KeychainPlane::Graph),
             "io.maknae.maknaed"
         );
         assert_eq!(
-            verification_plane(KeychainPlane::Daemon),
-            KeychainPlane::Daemon
+            signing_identifier(KeychainPlane::Daemon),
+            "io.maknae.maknaed"
         );
         assert_eq!(
-            verification_plane(KeychainPlane::Egress),
-            KeychainPlane::Egress
+            signing_identifier(KeychainPlane::Egress),
+            "io.maknae.maknae-egress"
         );
         let hex = "ab".repeat(32);
         assert_eq!(

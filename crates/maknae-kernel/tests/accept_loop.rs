@@ -1694,6 +1694,7 @@ fn agents(pairs: &[(&str, u32)]) -> maknae_kernel::AgentAdmission {
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
         launching: Default::default(),
+        desired: maknae_kernel::AgentAdmission::none().desired,
     }
 }
 

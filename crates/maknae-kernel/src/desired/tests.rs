@@ -912,3 +912,144 @@ fn one_taskers_stop_and_resubmit_loop_never_makes_the_site() {
     let several: Vec<&str> = several.iter().map(String::as_str).collect();
     stop_and_resubmit(&several, 17 * 260, 34);
 }
+
+#[test]
+fn a_higher_run_of_an_acknowledged_task_replaces_the_lower_in_the_agents_memory() {
+    let (_blobs, d) = fresh();
+    let hobi = Component::Agent(id("hobi"));
+    d.reconcile([hobi.clone()].into());
+    for r in [1, 2] {
+        d.publish(&working(&[run(1, r)]), vec![cut_of("hobi", 1, r)]);
+        d.acknowledged(&hobi, &through(&d, &hobi));
+        d.publish(&StopFacts::default(), Vec::new());
+    }
+    let hobi = id("hobi");
+    assert_eq!(
+        d.acted_under(&hobi, Some(task(1)), Some(2)),
+        Some(ResourceKind::Task)
+    );
+    assert_eq!(d.acted_under(&hobi, Some(task(1)), Some(3)), None);
+    assert_eq!(d.lock().acked[&hobi].runs.len(), 1);
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    let own = Component::Agent(hobi.clone());
+    assert_eq!(state(&d, &own).1, [Resource::Task(run(1, 1))].to_vec());
+    d.acknowledged(&own, &through(&d, &own));
+    assert_eq!(
+        d.lock().acked[&hobi].runs,
+        [run(1, 2)],
+        "a lower run is not kept"
+    );
+}
+
+#[test]
+fn a_late_lower_run_or_a_repeated_cut_changes_nothing_and_owes_nothing_again() {
+    let (_blobs, d) = fresh();
+    d.reconcile(egress_proxy());
+    d.publish(&working(&[run(1, 2)]), vec![cut_of("hobi", 1, 2)]);
+    d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
+    assert_eq!(owed(&d, 1), [Component::Proxy].into());
+    let egress = state(&d, &Component::Egress);
+    let version = d.lock().cuts_version;
+    for late in [cut_of("hobi", 1, 1), cut_of("hobi", 1, 2)] {
+        d.publish(&working(&[run(1, 2)]), vec![late]);
+        assert_eq!(owed(&d, 1), [Component::Proxy].into());
+        assert_eq!(state(&d, &Component::Egress), egress);
+    }
+    assert_eq!(d.lock().cuts_version, version);
+}
+
+/// `components` held, and `OWED_FOLD_AT + 1` working runs of each of `agents` cut, none
+/// acknowledged, so each component owes each agent whole.
+fn folded(components: &[Component], agents: &[&str]) -> (MemTaskBlobs, Desired) {
+    let (blobs, d) = fresh();
+    d.reconcile(components.iter().cloned().collect());
+    let mut cuts = Vec::new();
+    for (i, agent) in agents.iter().enumerate() {
+        let base = 10_000 * (i as u32 + 1);
+        cuts.extend((0..=OWED_FOLD_AT as u32).map(|n| cut_of(agent, base + n, 1)));
+    }
+    let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
+    d.publish(&working(&runs), cuts);
+    let expect: BTreeSet<(Component, AgentId)> = components
+        .iter()
+        .flat_map(|c| agents.iter().map(move |a| (c.clone(), id(a))))
+        .collect();
+    assert_eq!(d.lock().backlog.0, expect);
+    (blobs, d)
+}
+
+#[test]
+fn a_folded_backlog_is_stored_and_still_sends_that_agent_whole_after_a_restart() {
+    let hobi = Component::Helper(id("hobi"));
+    let (blobs, d) = folded(std::slice::from_ref(&hobi), &["hobi"]);
+    d.save().unwrap();
+    let again = open(&blobs, EPOCH + 1);
+    assert_eq!(again.lock().backlog, d.lock().backlog);
+    again.publish(&working(&[]), Vec::new());
+    assert_eq!(state(&again, &hobi).1, [Resource::Agent("hobi".into())]);
+}
+
+#[test]
+fn dropping_one_component_clears_its_backlog_entries_and_keeps_the_others() {
+    let hobi = Component::Helper(id("hobi"));
+    let (_blobs, d) = folded(&[hobi.clone(), Component::Egress], &["hobi"]);
+    d.reconcile([hobi.clone()].into());
+    assert_eq!(d.lock().backlog, Backlog([(hobi, id("hobi"))].into()));
+}
+
+#[test]
+fn a_reconcile_saves_the_cuts_when_it_adds_or_drops_a_component_and_only_then() {
+    let (_blobs, d) = one_cut();
+    let version = || d.lock().cuts_version;
+    let before = version();
+    d.reconcile(egress_proxy());
+    assert_eq!(version(), before, "neither added nor dropped");
+    d.reconcile(
+        [
+            Component::Egress,
+            Component::Proxy,
+            Component::Helper(id("hobi")),
+        ]
+        .into(),
+    );
+    assert_eq!(version(), before + 1, "one added");
+    d.reconcile(egress_proxy());
+    assert_eq!(version(), before + 2, "one dropped");
+}
+
+#[test]
+fn a_pass_saves_the_cuts_when_it_removes_a_landed_one_and_only_then() {
+    let (_blobs, d) = one_cut();
+    for c in egress_proxy() {
+        d.acknowledged(&c, &through(&d, &c));
+    }
+    let before = d.lock().cuts_version;
+    d.publish(&working(&[run(1, 1)]), Vec::new());
+    assert_eq!(
+        d.lock().cuts_version,
+        before,
+        "still working: nothing lands"
+    );
+    d.publish(&working(&[]), Vec::new());
+    assert!(d.stored_cuts().is_empty());
+    assert_eq!(d.lock().cuts_version, before + 1);
+}
+
+#[test]
+fn an_acknowledgement_retires_exactly_its_own_backlog_entries() {
+    let (_blobs, d) = folded(&[Component::Egress, Component::Proxy], &["hobi", "jin"]);
+    assert_eq!(
+        d.acknowledged(&Component::Egress, &through(&d, &Component::Egress)),
+        Acked::Retired(2)
+    );
+    assert_eq!(
+        d.lock().backlog,
+        Backlog(
+            [
+                (Component::Proxy, id("hobi")),
+                (Component::Proxy, id("jin"))
+            ]
+            .into()
+        )
+    );
+}

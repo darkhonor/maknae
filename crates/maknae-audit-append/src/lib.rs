@@ -26,7 +26,7 @@ pub mod test_support;
 pub use error::AuditError;
 pub use record::{
     canonical_json, AuditRecord, BoardAudit, ByteRangeAudit, CategoryAudit, ConnectionAudit,
-    ConnectionStatus, EgressAudit, EgressStatus, GraphAudit, Integrity, LabelAudit,
+    ConnectionStatus, ControlAudit, EgressAudit, EgressStatus, GraphAudit, Integrity, LabelAudit,
     LaunchReportAudit, LaunchResultAudit, LineSpanAudit, MutationAudit, MutationEffectKind,
     MutationEffectRecord, MutationOperation, MutationOrigin, MutationPhase, MutationStatus,
     NoticeAudit, Outcome, PageAudit, ProvenanceAudit, RefusedToolCall, RuleAudit, Source, Subject,

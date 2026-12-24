@@ -287,6 +287,7 @@ mod tests {
             web: None,
             launch: None,
             launch_result: None,
+            control: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,

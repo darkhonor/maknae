@@ -1,0 +1,393 @@
+//! Each enrolled agent's own session in the desired state: linked while it is enrolled,
+//! owed the cuts routed to it, rung when its state changes, and what it acknowledged.
+use super::cuts::{apply_all, control, over_control, run, three, working_task};
+use super::*;
+use crate::desired::{Component, Desired, ACKED_RUNS_MAX};
+use crate::enrollment::Containing;
+use crate::task_store::{ManualClock, MemTaskBlobs};
+use maknae_proto::desired::{Ack, AgentResource, Applied, ResourceKind};
+use maknae_vault::Audience;
+
+fn agent(a: &str) -> Component {
+    Component::Agent(id(a))
+}
+
+fn agent_state(d: &Desired, a: &str) -> BTreeSet<AgentResource> {
+    d.agent(&id(a)).stopped.iter().copied().collect()
+}
+
+fn without_hobi() -> FixedEnrollment {
+    view(&[("jin", JIN), ("suga", SUGA)])
+}
+
+fn contained(uids: &[u32]) -> Containing<FixedEnrollment> {
+    Containing(three(), uids.iter().copied().collect())
+}
+
+/// The agent's answer for the state it was last given, applied through it, in `epoch`.
+fn applied(d: &Desired, a: &str, epoch: u64) {
+    apply_all(d, &agent(a), epoch);
+}
+
+fn subscribed(store: &TaskStore, a: &str, uid: u32) -> tokio::sync::watch::Receiver<u64> {
+    store.subscribe(&id(a), uid, &three()).unwrap()
+}
+
+fn rung(rx: &mut tokio::sync::watch::Receiver<u64>) -> bool {
+    let changed = rx.has_changed().unwrap();
+    rx.mark_unchanged();
+    changed
+}
+
+#[test]
+fn after_boot_an_enrolled_agents_session_is_owed_a_tasker_stop_until_it_applies_it() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    desired.follow_enrollment(&store, &three());
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    assert_eq!(
+        agent_state(&desired, "hobi"),
+        [AgentResource::Task(run(t, 1))].into()
+    );
+    assert_eq!(desired.owed_of(&t), Some([agent("hobi")].into()));
+    desired.refresh(&store, &three());
+    assert_eq!(
+        desired.stored_cuts().len(),
+        1,
+        "kept until the agent applies it"
+    );
+    applied(&desired, "hobi", 1);
+    desired.refresh(&store, &three());
+    assert!(desired.stored_cuts().is_empty());
+    assert!(agent_state(&desired, "hobi").is_empty());
+}
+
+#[test]
+fn an_agent_enrolled_while_running_is_owed_the_stored_cuts_routed_to_it() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    desired.reconcile([Component::Egress].into());
+    let store = over_control(&tasks, &desired);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    desired.follow_enrollment(&store, &without_hobi());
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &without_hobi());
+    assert_eq!(desired.owed_of(&t), Some([Component::Egress].into()));
+    let mut hobi = subscribed(&store, "hobi", HOBI);
+    desired.follow_enrollment(&store, &three());
+    assert!(
+        rung(&mut hobi),
+        "its session is rung with the state it is owed"
+    );
+    assert_eq!(
+        desired.owed_of(&t),
+        Some([agent("hobi"), Component::Egress].into())
+    );
+    assert_eq!(
+        agent_state(&desired, "hobi"),
+        [AgentResource::Task(run(t, 1))].into()
+    );
+}
+
+#[test]
+fn an_unenrolled_agent_is_dropped_and_its_cut_leaves_the_store_once_its_record_has() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    desired.follow_enrollment(&store, &three());
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.mark_unenrolled(&without_hobi());
+    desired.follow_enrollment(&store, &without_hobi());
+    assert!(!desired.held().contains(&agent("hobi")));
+    assert!(desired.held().contains(&agent("jin")));
+    assert_eq!(desired.owed_of(&t), Some(BTreeSet::new()), "owed by no one");
+    store.close_all_due();
+    desired.refresh(&store, &without_hobi());
+    assert!(desired.stored_cuts().is_empty());
+}
+
+#[test]
+fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
+    let tasks = MemTaskBlobs::default();
+    let (cuts, desired) = control();
+    desired.reconcile([Component::Egress].into());
+    let store = over_control(&tasks, &desired);
+    desired.follow_enrollment(&store, &three());
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    applied(&desired, "hobi", 1);
+    assert_eq!(desired.owed_of(&t), Some([Component::Egress].into()));
+    let generation = desired.agent(&id("hobi")).generation;
+    desired.save().unwrap();
+    drop(desired);
+    let again = Arc::new(Desired::open(Box::new(cuts.clone()), 2).unwrap());
+    let reopened = over_control(&tasks, &again);
+    again.follow_enrollment(&reopened, &three());
+    assert_eq!(again.owed_of(&t), Some([Component::Egress].into()));
+    assert!(agent_state(&again, "hobi").is_empty());
+    assert_eq!(again.agent(&id("hobi")).generation, generation);
+}
+
+#[test]
+fn following_enrollment_leaves_every_other_component_held_as_it_was() {
+    let (cuts, desired) = control();
+    let others: BTreeSet<Component> = [
+        Component::Helper(id("hobi")),
+        Component::Runner(Audience::Agents),
+        Component::PersonHelper(BOB),
+        Component::Egress,
+        Component::Proxy,
+    ]
+    .into();
+    let mut stored = others.clone();
+    stored.insert(agent("jimin"));
+    desired.reconcile(stored);
+    desired.save().unwrap();
+    let again = Desired::open(Box::new(cuts.clone()), 2).unwrap();
+    again.follow_enrollment(&TaskStore::new(), &view(&[("hobi", HOBI)]));
+    let mut want = others;
+    want.insert(agent("hobi"));
+    assert_eq!(again.held(), want);
+}
+
+#[test]
+fn a_state_change_rings_the_agent_and_an_unchanged_state_rings_no_one() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    desired.follow_enrollment(&store, &three());
+    let (mut hobi, mut jin) = (
+        subscribed(&store, "hobi", HOBI),
+        subscribed(&store, "jin", JIN),
+    );
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    assert!(rung(&mut hobi), "the stop's own ring");
+    desired.refresh(&store, &three());
+    assert!(rung(&mut hobi), "and the state it publishes");
+    assert!(!rung(&mut jin));
+    desired.refresh(&store, &three());
+    assert!(!rung(&mut hobi), "an unchanged state rings no one");
+    applied(&desired, "hobi", 1);
+    desired.refresh(&store, &three());
+    assert!(!rung(&mut hobi), "the agent's own answer is not rung back");
+}
+
+#[test]
+fn containing_an_agent_rings_it_once_its_state_holds_the_agent() {
+    let (_cuts, desired) = control();
+    let store = TaskStore::new();
+    desired.follow_enrollment(&store, &three());
+    let mut hobi = subscribed(&store, "hobi", HOBI);
+    store.mark_unenrolled(&contained(&[HOBI]));
+    assert!(!rung(&mut hobi));
+    desired.follow_enrollment(&store, &contained(&[HOBI]));
+    assert!(rung(&mut hobi));
+    assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
+}
+
+#[test]
+fn a_lapsed_lease_the_sweep_closes_rings_the_agent_through_the_refresher() {
+    let blobs = MemTaskBlobs::default();
+    let clock = Arc::new(ManualClock::at(1_000));
+    let (_cuts, desired) = control();
+    let store = TaskStore::open(Box::new(blobs.clone()), clock.clone())
+        .unwrap()
+        .with_cut_log(desired.clone());
+    desired.follow_enrollment(&store, &three());
+    let mut hobi = subscribed(&store, "hobi", HOBI);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
+    store.sweep();
+    assert!(!rung(&mut hobi), "the sweep itself rings no one");
+    desired.refresh(&store, &three());
+    assert!(rung(&mut hobi));
+    assert_eq!(
+        agent_state(&desired, "hobi"),
+        [AgentResource::Task(run(t, 1))].into()
+    );
+}
+
+#[test]
+fn a_tasker_stop_rings_its_agent_once_queued_even_when_its_folded_state_is_unchanged() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    desired.follow_enrollment(&store, &three());
+    for _ in 0..=crate::desired::OWED_FOLD_AT {
+        let t = working_task(&store, Tasker::Uid(BOB));
+        store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+        store.retire_stops(&id("hobi"));
+        desired.refresh(&store, &three());
+    }
+    assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
+    let mut hobi = subscribed(&store, "hobi", HOBI);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    assert!(
+        rung(&mut hobi),
+        "rung by the stop itself, its notice already queued"
+    );
+    let queued: Vec<_> = store
+        .notices_for(&id("hobi"))
+        .into_iter()
+        .map(|n| n.task)
+        .collect();
+    assert_eq!(queued, [Some(t)]);
+    desired.refresh(&store, &three());
+    assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
+    assert!(
+        !rung(&mut hobi),
+        "the refresher rings no one for an unchanged state"
+    );
+}
+
+fn ack(d: &Desired, a: &str, epoch: u64) -> Ack {
+    let generation = d.agent(&id(a)).generation;
+    Ack {
+        epoch,
+        received: generation,
+        applied: Applied::Through(generation),
+    }
+}
+
+#[test]
+fn an_acknowledged_task_run_is_acted_under_until_a_higher_run_of_it_works() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    desired.follow_enrollment(&store, &three());
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    let hobi = id("hobi");
+    assert_eq!(
+        desired.acted_under(&hobi, Some(t), None),
+        None,
+        "not yet applied"
+    );
+    applied(&desired, "hobi", 1);
+    desired.refresh(&store, &three());
+    assert!(agent_state(&desired, "hobi").is_empty(), "the cut retired");
+    for working in [None, Some(0), Some(1)] {
+        assert_eq!(
+            desired.acted_under(&hobi, Some(t), working),
+            Some(ResourceKind::Task),
+            "{working:?}"
+        );
+    }
+    assert_eq!(desired.acted_under(&hobi, Some(t), Some(2)), None);
+    assert_eq!(desired.acted_under(&hobi, None, None), None);
+    assert_eq!(
+        desired.acted_under(&hobi, Some(TaskId([9; 16])), None),
+        None
+    );
+    assert_eq!(desired.acted_under(&id("jin"), Some(t), None), None);
+}
+
+#[test]
+fn an_acknowledgement_from_another_epoch_or_generation_remembers_nothing() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    desired.follow_enrollment(&store, &three());
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    let c = agent("hobi");
+    desired.acknowledged(&c, &ack(&desired, "hobi", 2));
+    let mut behind = ack(&desired, "hobi", 1);
+    behind.applied = Applied::Through(behind.received - 1);
+    desired.acknowledged(&c, &behind);
+    let mut none = ack(&desired, "hobi", 1);
+    none.applied = Applied::Nothing;
+    desired.acknowledged(&c, &none);
+    assert_eq!(desired.acted_under(&id("hobi"), Some(t), None), None);
+    assert_eq!(desired.owed_of(&t), Some([c].into()));
+}
+
+#[test]
+fn a_contained_agents_acknowledgement_holds_until_the_containment_is_lifted() {
+    let (_cuts, desired) = control();
+    let store = TaskStore::new();
+    desired.follow_enrollment(&store, &contained(&[HOBI]));
+    let hobi = id("hobi");
+    assert_eq!(
+        desired.acted_under(&hobi, None, None),
+        None,
+        "not yet applied"
+    );
+    applied(&desired, "hobi", 1);
+    assert_eq!(
+        desired.acted_under(&hobi, None, None),
+        Some(ResourceKind::Agent)
+    );
+    desired.inject_site(true);
+    desired.refresh(&store, &contained(&[HOBI]));
+    applied(&desired, "hobi", 1);
+    assert_eq!(
+        desired.acted_under(&hobi, None, None),
+        Some(ResourceKind::Site)
+    );
+    desired.inject_site(false);
+    desired.follow_enrollment(&store, &three());
+    assert_eq!(
+        desired.acted_under(&hobi, None, None),
+        None,
+        "cleared when the state without it is published, before any answer"
+    );
+}
+
+#[test]
+fn past_its_bound_the_oldest_acknowledged_run_is_forgotten() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    desired.follow_enrollment(&store, &three());
+    let mut stopped = Vec::new();
+    for _ in 0..=ACKED_RUNS_MAX {
+        let t = working_task(&store, Tasker::Uid(BOB));
+        store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+        store.retire_stops(&id("hobi"));
+        desired.refresh(&store, &three());
+        applied(&desired, "hobi", 1);
+        stopped.push(t);
+    }
+    let hobi = id("hobi");
+    assert_eq!(desired.acted_under(&hobi, Some(stopped[0]), None), None);
+    for t in &stopped[1..] {
+        assert_eq!(
+            desired.acted_under(&hobi, Some(*t), None),
+            Some(ResourceKind::Task)
+        );
+    }
+}
+
+#[test]
+fn unenrolment_drops_what_the_agent_acknowledged() {
+    let (_cuts, desired) = control();
+    let store = TaskStore::new();
+    desired.follow_enrollment(&store, &contained(&[HOBI]));
+    applied(&desired, "hobi", 1);
+    desired.reconcile_agents([id("jin"), id("suga")]);
+    desired.reconcile_agents([id("hobi"), id("jin"), id("suga")]);
+    assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
+    assert_eq!(desired.acted_under(&id("hobi"), None, None), None);
+}
+
+#[test]
+fn only_a_working_task_has_a_working_run() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = over_control(&tasks, &desired);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    assert_eq!(store.working_run(&t), Some(1));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(store.record(&t).unwrap().starts, 1);
+    assert_eq!(store.working_run(&t), None);
+    assert_eq!(store.working_run(&TaskId([9; 16])), None);
+}
