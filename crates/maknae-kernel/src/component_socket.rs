@@ -471,7 +471,11 @@ async fn serve_seated<P, E>(
     };
     let mut state = Arc::clone(&states.borrow_and_update());
     let (r, mut w) = stream.into_split();
-    let mut reading = Box::pin(read_one(r, bounds));
+    let mut reading = Some(Box::pin(read_one(r, bounds)));
+    type Settled = (tokio::net::unix::OwnedReadHalf, Result<u64, AuditError>);
+    let mut settling: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Settled> + Send + '_>>,
+    > = None;
     let mut pending = Some(Arc::clone(&state));
     let mut received = None;
     let mut through = 0;
@@ -500,26 +504,39 @@ async fn serve_seated<P, E>(
         tokio::select! {
             biased;
             () = seat.displaced.notified() => return,
-            (r, up) = &mut reading => {
+            (r, up) = async { reading.as_mut().expect("guarded").await }, if reading.is_some() => {
+                reading = None;
                 match up {
                     None => return,
                     Some(ComponentUp::Report(report)) => {
-                        let seq = report.seq;
-                        let answer = channel.answer(peer, &report, SystemTime::now()).await;
-                        if let Err(e) = channel.settle(answer, trail, peer).await {
-                            eprintln!("maknaed: AUDIT WRITE FAILED on a component report: {e}");
-                            return;
+                        settling = Some(Box::pin(async move {
+                            let answer = channel.answer(peer, &report, SystemTime::now()).await;
+                            (r, channel.settle(answer, trail, peer).await.map(|()| report.seq))
+                        }));
+                    }
+                    Some(ComponentUp::Ack(ack)) => {
+                        match exchange.ack(desired, &ack) {
+                            Acked::Resend => resend = true,
+                            Acked::Refused => return,
+                            Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
                         }
+                        reading = Some(Box::pin(read_one(r, bounds)));
+                    }
+                }
+            }
+            (r, settled) = async { settling.as_mut().expect("guarded").await }, if settling.is_some() => {
+                settling = None;
+                match settled {
+                    Ok(seq) => {
                         through = through.max(seq);
                         received = Some(through);
                     }
-                    Some(ComponentUp::Ack(ack)) => match exchange.ack(desired, &ack) {
-                        Acked::Resend => resend = true,
-                        Acked::Refused => return,
-                        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
-                    },
+                    Err(e) => {
+                        eprintln!("maknaed: AUDIT WRITE FAILED on a component report: {e}");
+                        return;
+                    }
                 }
-                reading = Box::pin(read_one(r, bounds));
+                reading = Some(Box::pin(read_one(r, bounds)));
             }
             changed = states.changed() => {
                 if changed.is_err() {
@@ -1302,6 +1319,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_report_whose_record_fails_ends_the_session_it_came_on() {
+        let f = fixture();
+        let t = trail(Refuses);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let helper = as_helper(nobody());
+        let serving = serve_connection(theirs, &f.channel, &t, &helper, bounds(), &f.links, None);
+        let client = async {
+            up(&mut ours, &ComponentUp::Report(confine(1, inv(1)))).await;
+            let rest = tokio::time::timeout(Duration::from_secs(2), every_reply(&mut ours))
+                .await
+                .expect("the session ends with the client still open");
+            assert!(
+                rest.iter()
+                    .all(|r| !matches!(r, ComponentReply::Received { .. })),
+                "{rest:?}"
+            );
+        };
+        tokio::join!(serving, client);
+    }
+
+    #[tokio::test]
     async fn a_report_whose_record_fails_is_never_acknowledged() {
         let f = fixture();
         let t = trail(Refuses);
@@ -1445,6 +1483,80 @@ mod tests {
                 reply(&mut ours).await,
                 ComponentReply::Received { through: 1 }
             );
+            ours.shutdown().await.unwrap();
+        };
+        tokio::join!(serving, client);
+    }
+
+    /// Keeps each record, its append held until `release` is sent.
+    struct HeldAppend {
+        records: Mutex<Vec<AuditRecord>>,
+        held: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl AuditEmit for HeldAppend {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), AuditError>> + Send {
+            self.records.lock().unwrap().push(rec.clone());
+            let held = self.held.lock().unwrap().take();
+            async move {
+                if let Some(held) = held {
+                    let _ = held.await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_is_sent_its_stop_while_its_report_is_appended() {
+        let f = fixture();
+        let mut live = entry(nobody(), GrantStamp::Client);
+        live.deadline = SystemTime::now() + Duration::from_secs(3_600);
+        f.ledger.insert(inv(1), live, SystemTime::now());
+        let (release, held) = tokio::sync::oneshot::channel();
+        let t = trail(HeldAppend {
+            records: Mutex::default(),
+            held: Mutex::new(Some(held)),
+        });
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let helper = as_helper(nobody());
+        let serving = serve_connection(theirs, &f.channel, &t, &helper, bounds(), &f.links, None);
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            up(&mut ours, &ComponentUp::Report(confine(1, inv(1)))).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while t.emit.records.lock().unwrap().is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the report is never appended"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            f.links.desired().refresh(
+                &crate::task::TaskStore::new(),
+                &crate::enrollment::Containing(
+                    crate::enrollment::FixedEnrollment(Default::default()),
+                    [nobody()].into(),
+                ),
+            );
+            let told = tokio::time::timeout(Duration::from_secs(2), state_of(&mut ours))
+                .await
+                .expect("the stop is sent while the append is held");
+            assert!(
+                told.stopped
+                    .contains(&maknae_proto::desired::Resource::User(nobody())),
+                "{told:?}"
+            );
+            release.send(()).unwrap();
+            loop {
+                match reply(&mut ours).await {
+                    ComponentReply::Received { through } => break assert_eq!(through, 1),
+                    ComponentReply::State(_) | ComponentReply::Beat { .. } => {}
+                }
+            }
             ours.shutdown().await.unwrap();
         };
         tokio::join!(serving, client);
