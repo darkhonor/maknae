@@ -27,6 +27,10 @@ pub const POLL_EVERY: Duration = Duration::from_secs(5);
 
 /// The kernel's cap on one owner's active conversations: no more can be open to close.
 pub const UNCLOSED_MAX: usize = 32;
+
+/// The refusals a close is given before it is dropped: the kernel refuses a close of a
+/// conversation that changed since it was read, or under a stop, as it refuses one it denies.
+pub const CLOSE_REFUSALS_MAX: u8 = 3;
 /// The kernel's `CLAIM_LEASE`.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(15 * 60);
 /// A third of the kernel's `CLAIM_LEASE`.
@@ -116,12 +120,11 @@ pub enum Ending {
     Held,
     Gone,
     /// A stop covered the task: its step is cut, or it was never started, and nothing is
-    /// reported. Its conversation is closed at once under a stop of the task while claiming
-    /// is not stopped, otherwise once claiming resumes.
+    /// reported.
     Cut(ResourceKind),
     Restarted,
     Shutdown,
-    /// No report can be delivered: the fixed report is too large, or was refused or lost while the task is still `Working`, or the renewal budget ran out. Left to lapse, as `Undecodable` is.
+    /// No report can be delivered: the fixed report is too large, or was refused or lost while the task is still `Working`, or the renewal budget ran out. Left to lapse, as `Undecodable` is; its conversation is closed before the next claim.
     Unsendable,
 }
 
@@ -637,8 +640,11 @@ pub struct TaskDriver<P, C> {
     stops: Stops,
     /// The run of the delivery being worked, from its claim until its task ends.
     working: Option<Working>,
-    /// Conversations of cut tasks to close once claiming resumes, before the next claim.
-    unclosed: VecDeque<ConversationId>,
+    /// Conversations to close once claiming may go on, before the next claim, each with the
+    /// refusals its close has had.
+    unclosed: VecDeque<(ConversationId, u8)>,
+    /// A close failed and is tried again only after a back-off.
+    close_retry: bool,
     held: Option<Held>,
     /// The task found `Working` by the startup heartbeat, until a claim settles it.
     leftover: Option<TaskId>,
@@ -658,6 +664,7 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             stops,
             working: None,
             unclosed: VecDeque::new(),
+            close_retry: false,
             held: None,
             leftover: None,
             backoff: Backoff(BACKOFF_FIRST),
@@ -771,11 +778,14 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
     pub async fn run(&mut self) {
         self.startup().await;
         while !self.stopping() {
+            self.close_unclosed().await;
+            if self.stopping() {
+                break;
+            }
             let Some(claiming) = self.stops.try_claim() else {
                 self.released().await;
                 continue;
             };
-            self.close_unclosed().await;
             let Ok(answer) = self.claim().await else {
                 drop(claiming);
                 self.quiet().await;
@@ -846,13 +856,13 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             run: d.run,
         };
         if let Some(kind) = self.stops.covers(run) {
-            drop(claiming);
             if self.leftover == Some(id) {
                 self.leftover = None;
             }
             if let Some(held) = self.held.take_if(|h| h.id == id) {
-                self.close_cut(&held.session, kind).await;
+                self.close(&held.session).await;
             }
+            drop(claiming);
             self.ended(Some(id), Ending::Cut(kind));
             return;
         }
@@ -896,43 +906,61 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
         self.close(&held.session).await;
     }
 
-    /// A close the kernel refuses is noted, never fatal.
+    /// While claiming is stopped the kernel may refuse a close, so it is put off until
+    /// claiming may go on, as is a close that failed for a reason that may pass.
     async fn close(&mut self, session: &Session) {
-        if let Some(Err(e)) = session.close(&mut self.plane).await {
-            self.plane.note(DriverEvent::CloseFailed(e));
-        }
-    }
-
-    /// While claiming is stopped the kernel may refuse the close, so it waits until claiming
-    /// resumes; a close refused now is tried once more then.
-    async fn close_cut(&mut self, session: &Session, kind: ResourceKind) {
         let Some(id) = session.kernel_conversation().cloned() else {
             return;
         };
-        match kind {
-            ResourceKind::Task if self.stops.may_claim() => {
-                if let Err(e) = self.plane.close(&id).await {
-                    self.plane.note(DriverEvent::CloseFailed(e));
-                    self.put_off_close(id);
-                }
-            }
-            ResourceKind::Task | ResourceKind::Agent | ResourceKind::User | ResourceKind::Site => {
-                self.put_off_close(id)
+        if !self.stops.may_claim() {
+            return self.put_off_close(id, 0);
+        }
+        if let Err(e) = self.plane.close(&id).await {
+            if let Some(refusals) = self.close_failed(e, 0) {
+                self.put_off_close(id, refusals);
             }
         }
     }
 
-    fn put_off_close(&mut self, id: ConversationId) {
+    /// Notes a failed close; the refusals it has had when it is to be tried again, after a
+    /// back-off.
+    fn close_failed(&mut self, e: PlaneError, refusals: u8) -> Option<u8> {
+        let (retried, refusals) = match &e {
+            PlaneError::Transport(_) | PlaneError::Unavailable => (true, refusals),
+            PlaneError::Refused => (refusals + 1 < CLOSE_REFUSALS_MAX, refusals + 1),
+            PlaneError::FrameTooLarge
+            | PlaneError::Malformed
+            | PlaneError::ReplyUnusable(_)
+            | PlaneError::Declined { .. } => (false, refusals),
+        };
+        self.plane.note(DriverEvent::CloseFailed(e));
+        self.close_retry |= retried;
+        retried.then_some(refusals)
+    }
+
+    fn put_off_close(&mut self, id: ConversationId, refusals: u8) {
         if self.unclosed.len() == UNCLOSED_MAX {
             self.unclosed.pop_front();
         }
-        self.unclosed.push_back(id);
+        self.unclosed.push_back((id, refusals));
     }
 
     async fn close_unclosed(&mut self) {
-        while let Some(id) = self.unclosed.pop_front() {
+        if !self.stops.may_claim() {
+            return;
+        }
+        if std::mem::take(&mut self.close_retry) {
+            self.back_off().await;
+        }
+        while self.stops.may_claim() && !self.stopping() {
+            let Some((id, refusals)) = self.unclosed.pop_front() else {
+                return;
+            };
             if let Err(e) = self.plane.close(&id).await {
-                self.plane.note(DriverEvent::CloseFailed(e));
+                if let Some(refusals) = self.close_failed(e, refusals) {
+                    self.unclosed.push_front((id, refusals));
+                    return;
+                }
             }
         }
     }
@@ -943,8 +971,7 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
         self.conclude(id, None, fixed_ending(done, ending)).await;
     }
 
-    /// Uncites, then closes the conversation of a task that was reported or is
-    /// gone. A close the kernel refuses is noted, never fatal.
+    /// Uncites, then closes the task's conversation as `close` does.
     async fn conclude(&mut self, id: TaskId, session: Option<&Session>, ending: Ending) {
         self.plane.cite(None);
         let ending = match (ending, self.cut()) {
@@ -954,14 +981,21 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
         self.ended(Some(id), ending);
         if let Some(session) = session {
             match ending {
-                Ending::Answered | Ending::Stopped(_) | Ending::Gone => self.close(session).await,
-                Ending::Cut(kind) => self.close_cut(session, kind).await,
-                Ending::Unverified(_)
-                | Ending::Undecodable
+                Ending::Answered
+                | Ending::Stopped(_)
+                | Ending::Gone
                 | Ending::Held
-                | Ending::Restarted
-                | Ending::Shutdown
-                | Ending::Unsendable => {}
+                | Ending::Cut(_) => self.close(session).await,
+                // Nothing is sent while the task lapses.
+                Ending::Unsendable => {
+                    if let Some(id) = session.kernel_conversation() {
+                        self.put_off_close(id.clone(), 0);
+                    }
+                }
+                // A shutdown makes no further request.
+                Ending::Shutdown => {}
+                // These end before a conversation is opened.
+                Ending::Unverified(_) | Ending::Undecodable | Ending::Restarted => {}
             }
         }
         if ending == Ending::Unsendable {
@@ -1438,6 +1472,12 @@ mod tests {
         shutdown_on_report: bool,
         open_error: Option<PlaneError>,
         close_error: Option<PlaneError>,
+        /// The answers to the closes after `close_error`, in order; then each is taken.
+        close_errors: VecDeque<PlaneError>,
+        closes: usize,
+        /// The agent's own stop is read during this close.
+        stop_at_close: Option<usize>,
+        shutdown_at_close: Option<usize>,
         /// A task's stop arrives with the agent's own, its entry first.
         stop_with_agent: bool,
         lose_beats: bool,
@@ -1612,7 +1652,24 @@ mod tests {
         }
         async fn close(&mut self, c: &ConversationId) -> Result<ConversationView, PlaneError> {
             self.log(format!("close {}", c.as_str()));
-            match self.close_error.take() {
+            self.closes += 1;
+            {
+                let mut w = self.w.lock().unwrap();
+                if self.stop_at_close == Some(self.closes) {
+                    read_next(&w, vec![AgentResource::Agent]);
+                }
+                if self.shutdown_at_close == Some(self.closes) {
+                    w.shutdown.as_ref().unwrap().shut_down();
+                }
+                if let Some(ack) = w.stops.as_ref().map(StopsSender::ack) {
+                    w.acks.push(("close".into(), ack));
+                }
+            }
+            match self
+                .close_error
+                .take()
+                .or_else(|| self.close_errors.pop_front())
+            {
                 Some(e) => Err(e),
                 None => Ok(ConversationView {
                     conversation: c.clone(),
@@ -2820,7 +2877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_held_answer_mid_step_stops_work_with_no_report_and_no_further_request() {
+    async fn a_held_answer_mid_step_stops_work_with_no_report_and_closes_its_conversation() {
         let mut f = fake();
         f.claims = VecDeque::from([delivered(1, PART)]);
         f.step_cost = HEARTBEAT_EVERY;
@@ -2829,7 +2886,7 @@ mod tests {
         f.replies = VecDeque::from([read("c1", "/w/a"), read("c2", "/w/b")]);
         let (log, events) = run(f).await;
         let at = log.iter().position(|l| l == "read /w/a").unwrap();
-        let mut want = strs(&["read /w/a", "beat 0", "uncite"]);
+        let mut want = strs(&["read /w/a", "beat 0", "uncite", &format!("close {CONV}")]);
         want.extend(tail());
         assert_eq!(&log[at..], &want[..]);
         assert!(reports(&log).is_empty());
@@ -2965,6 +3022,7 @@ mod tests {
             "beat 0",
             "uncite",
             "sleep 990",
+            &format!("close {CONV}"),
         ]);
         want.extend(tail());
         assert_eq!(&log[at..], &want[..]);
@@ -3065,14 +3123,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_close_is_noted_and_the_next_claim_still_follows() {
+    async fn a_refused_close_is_noted_and_retried_and_the_next_claim_still_follows() {
         let mut f = fake();
         f.claims = VecDeque::from([delivered(1, PART), delivered(2, PART)]);
         f.close_error = Some(PlaneError::Refused);
         f.replies = VecDeque::from([answer("a1"), answer("a2")]);
         let (log, events) = run(f).await;
         assert_eq!(reports(&log), strs(&["report a1", "report a2"]));
-        assert_eq!(log.iter().filter(|l| l.starts_with("close")).count(), 2);
+        assert_eq!(log.iter().filter(|l| l.starts_with("close")).count(), 3);
         assert_eq!(
             events,
             vec![ended(1, Ending::Answered), ended(2, Ending::Answered)]
@@ -3080,14 +3138,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_held_task_or_a_resumed_one_keeps_its_conversation() {
+    async fn a_held_task_closes_its_conversation_and_a_resumed_one_keeps_it() {
         let mut f = fake();
         f.claims = VecDeque::from([delivered(1, PART)]);
         f.beats
             .push_back(Ok(BeatAnswer::State(view(TaskState::Held))));
         f.replies = VecDeque::from([answer("a1")]);
         let (log, _) = run(f).await;
-        assert!(!log.iter().any(|l| l.starts_with("close")));
+        assert_eq!(closes(&log).len(), 1);
 
         let mut f = fake();
         f.claims = VecDeque::from([delivered(1, PART)]);
@@ -3096,7 +3154,7 @@ mod tests {
             .push_back(Ok(BeatAnswer::State(view(TaskState::Held))));
         f.replies = VecDeque::from([read("c1", "/w/a")]);
         let (log, _) = run(f).await;
-        assert!(!log.iter().any(|l| l.starts_with("close")));
+        assert_eq!(closes(&log).len(), 1);
 
         let mut f = fake();
         f.claims = VecDeque::from([delivered(1, PART)]);
@@ -3609,7 +3667,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ending_5_a_held_task_at_the_done_heartbeat_is_never_reported_and_its_partition_is_left_alone(
+    async fn ending_5_a_held_task_at_the_done_heartbeat_is_never_reported_and_only_its_conversation_is_closed(
     ) {
         let mut f = fake();
         f.claims = VecDeque::from([delivered(1, PART)]);
@@ -3618,7 +3676,7 @@ mod tests {
         f.replies = VecDeque::from([answer("a1")]);
         let (log, events) = run(f).await;
         let at = log.iter().position(|l| l == "prompt 1").unwrap();
-        let mut want = strs(&["beat 0", "uncite"]);
+        let mut want = strs(&["beat 0", "uncite", &format!("close {CONV}")]);
         want.extend(tail());
         assert_eq!(&log[at + 1..], &want[..]);
         assert_eq!(events, vec![ended(1, Ending::Held)]);
@@ -3887,10 +3945,7 @@ mod tests {
             f.replies = VecDeque::from([Err(PlaneError::Transport("leaf expired".into()))]);
             let (log, events) = run(f).await;
             let at = log.iter().position(|l| l == "prompt 1").unwrap();
-            let mut want = strs(&["sleep 1", "beat 0", "uncite"]);
-            if ending == Ending::Gone {
-                want.push(format!("close {CONV}"));
-            }
+            let mut want = strs(&["sleep 1", "beat 0", "uncite", &format!("close {CONV}")]);
             want.extend(tail());
             assert_eq!(&log[at + 1..], &want[..]);
             assert_eq!(events, vec![ended(1, ending)]);
@@ -4291,13 +4346,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_close_of_a_task_cut_is_tried_once_more_before_the_next_claim() {
+    async fn a_close_of_a_task_cut_that_fails_is_tried_again_after_a_back_off_before_the_next_claim(
+    ) {
         let mut f = stopping(StopAt::Prompt(1), Stop::Task);
         f.close_error = Some(PlaneError::Unavailable);
         let (log, events, after) = stopped(f).await;
         assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Task))]);
         let close = format!("close {CONV}");
-        let mut want = strs(&["uncite", &close, &close]);
+        let mut want = strs(&["uncite", &close, "sleep 1", &close]);
         want.extend(tail());
         assert_eq!(after, want, "{log:?}");
     }
@@ -4322,12 +4378,147 @@ mod tests {
         );
     }
 
+    fn closes(log: &[String]) -> Vec<usize> {
+        let close = format!("close {CONV}");
+        log.iter()
+            .enumerate()
+            .filter(|(_, l)| **l == close)
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_close_that_fails_for_transport_or_capacity_is_kept_and_retried_after_each_back_off()
+    {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Task);
+        f.close_errors = VecDeque::from([
+            PlaneError::Transport("lost".into()),
+            PlaneError::Unavailable,
+            PlaneError::Transport("lost".into()),
+        ]);
+        f.refuse_claims = true;
+        f.w.lock().unwrap().shutdown_at_sleep = Some(12);
+        let (log, events, _) = stopped(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Task))]);
+        let at = closes(&log);
+        assert_eq!(at.len(), 4, "{log:?}");
+        for retry in &at[1..] {
+            assert_eq!(log[retry - 1], "sleep 1", "{log:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answered_tasks_close_that_fails_for_transport_is_kept_and_retried() {
+        let mut f = fake();
+        f.claims = VecDeque::from([delivered(1, PART)]);
+        f.replies = VecDeque::from([answer("a1")]);
+        f.close_errors = VecDeque::from([PlaneError::Transport("lost".into())]);
+        f.refuse_claims = true;
+        f.w.lock().unwrap().shutdown_at_sleep = Some(6);
+        let (log, events) = run(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Answered)]);
+        let at = closes(&log);
+        assert_eq!(at.len(), 2, "{log:?}");
+        assert_eq!(log[at[1] - 1], "sleep 1", "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_close_is_given_a_bounded_number_of_refusals() {
+        let mut f = fake();
+        f.claims = VecDeque::from([delivered(1, PART)]);
+        f.replies = VecDeque::from([answer("a1")]);
+        f.close_errors = VecDeque::from(vec![PlaneError::Refused; 8]);
+        f.refuse_claims = true;
+        f.w.lock().unwrap().shutdown_at_sleep = Some(12);
+        let (log, _) = run(f).await;
+        assert_eq!(
+            closes(&log).len(),
+            usize::from(CLOSE_REFUSALS_MAX),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_the_kernel_declines_is_noted_and_dropped() {
+        let mut f = fake();
+        f.claims = VecDeque::from([delivered(1, PART)]);
+        f.replies = VecDeque::from([answer("a1")]);
+        f.close_errors = VecDeque::from([PlaneError::Declined {
+            code: maknae_proto::ProtoErrCode::Internal,
+            reason: "no".into(),
+        }]);
+        f.refuse_claims = true;
+        f.w.lock().unwrap().shutdown_at_sleep = Some(6);
+        let (log, _) = run(f).await;
+        assert_eq!(closes(&log).len(), 1, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_close_refused_as_the_agents_stop_lands_is_kept_until_claiming_resumes() {
+        let mut f = fake();
+        f.claims = VecDeque::from([delivered(1, PART)]);
+        f.replies = VecDeque::from([answer("a1")]);
+        f.close_errors = VecDeque::from([PlaneError::Refused]);
+        f.stop_at_close = Some(1);
+        f.w.lock().unwrap().read_at = Some((2, state(9, vec![])));
+        let (log, events) = run(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Answered)]);
+        let at = closes(&log);
+        assert_eq!(at.len(), 2, "{log:?}");
+        assert_eq!(log[at[1] + 1], "claim", "{log:?}");
+        assert!(!log[at[0]..at[1]].contains(&"claim".to_string()), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_read_during_the_put_off_closes_holds_the_next_claim() {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Task);
+        f.close_error = Some(PlaneError::Transport("lost".into()));
+        f.stop_at_close = Some(2);
+        f.w.lock().unwrap().shutdown_at_sleep = Some(5);
+        let (log, _, _) = stopped(f).await;
+        let at = closes(&log);
+        assert_eq!(at.len(), 2, "{log:?}");
+        assert!(!log[at[1]..].contains(&"claim".to_string()), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_during_the_put_off_closes_makes_no_claim() {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Task);
+        f.close_error = Some(PlaneError::Transport("lost".into()));
+        f.shutdown_at_close = Some(2);
+        let (log, _, _) = stopped(f).await;
+        let at = closes(&log);
+        assert_eq!(at.len(), 2, "{log:?}");
+        assert!(!log[at[1]..].contains(&"claim".to_string()), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_covered_delivery_holds_its_claim_until_the_held_conversation_is_closed() {
+        let mut f = fake();
+        f.claims = VecDeque::from([delivered(1, PART), delivered(1, PART)]);
+        f.claim_states = VecDeque::from([vec![], vec![state(2, vec![run_of(1, 1)])]]);
+        f.beats.push_back(Ok(BeatAnswer::Refused(refused())));
+        f.replies = VecDeque::from([Err(PlaneError::Transport("leaf expired".into()))]);
+        let w = Arc::clone(&f.w);
+        let (log, _) = run(f).await;
+        assert_eq!(closes(&log).len(), 1, "{log:?}");
+        assert_eq!(applied_at(&w, "close"), [Applied::Through(1)]);
+    }
+
     #[tokio::test]
     async fn a_close_put_off_and_refused_is_noted_and_dropped() {
         let mut f = stopping(StopAt::Prompt(1), Stop::Everything);
         f.claims = VecDeque::from([delivered(1, PART)]);
-        f.close_error = Some(PlaneError::Unavailable);
-        f.w.lock().unwrap().read_at = Some((2, state(5, vec![])));
+        f.close_error = Some(PlaneError::Declined {
+            code: maknae_proto::ProtoErrCode::Internal,
+            reason: "no".into(),
+        });
+        f.refuse_claims = true;
+        {
+            let mut w = f.w.lock().unwrap();
+            w.read_at = Some((2, state(5, vec![])));
+            w.shutdown_at_sleep = Some(6);
+        }
         let (log, events, _) = stopped(f).await;
         assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Site))]);
         let at = log.iter().position(|l| l.starts_with("close")).unwrap();
@@ -4340,7 +4531,7 @@ mod tests {
     async fn the_closes_put_off_are_bounded_by_the_kernels_cap_and_the_oldest_goes() {
         let (mut d, w) = driver(fake(), PersonaMode::Own);
         for n in 0..=UNCLOSED_MAX {
-            d.put_off_close(ConversationId::parse(&format!("{n:032x}")).unwrap());
+            d.put_off_close(ConversationId::parse(&format!("{n:032x}")).unwrap(), 0);
         }
         d.close_unclosed().await;
         let closes: Vec<_> = w
@@ -4356,6 +4547,25 @@ mod tests {
             .collect();
         assert_eq!(closes, want);
         assert!(d.unclosed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_closes_put_off_end_at_a_stop_or_a_shutdown_read_during_one() {
+        for stop in [true, false] {
+            let mut f = fake();
+            match stop {
+                true => f.stop_at_close = Some(1),
+                false => f.shutdown_at_close = Some(1),
+            }
+            let (mut d, w) = driver(f, PersonaMode::Own);
+            for n in 0..2 {
+                d.put_off_close(ConversationId::parse(&format!("{n:032x}")).unwrap(), 0);
+            }
+            d.close_unclosed().await;
+            let closes = w.lock().unwrap().log.clone();
+            assert_eq!(closes, [format!("close {:032x}", 0)], "stop {stop}");
+            assert_eq!(d.unclosed.len(), 1, "stop {stop}");
+        }
     }
 
     #[tokio::test]
