@@ -11104,11 +11104,10 @@ where
         let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&self.reloader.authorizer));
         let next: std::collections::BTreeSet<(u32, String)> =
             candidate.snapshot.agents().into_iter().collect();
-        let removed: std::collections::BTreeSet<maknae_config::AgentId> =
+        let removed: std::collections::BTreeSet<(maknae_config::AgentId, u32)> =
             crate::enrollment::EnrollmentView::agents(&view)
                 .into_iter()
                 .filter(|(id, uid)| !next.contains(&(*uid, id.as_str().to_owned())))
-                .map(|(id, _)| id)
                 .collect();
         if removed.is_empty() {
             return;
@@ -11566,11 +11565,11 @@ fn open_control(
 
 /// The daemon's members as boot finds them, before the control plane's client exists, from the
 /// one resolution of each member's account that also serves it. A failed egress lookup reaches
-/// here only when egress is not the backend (it refuses boot when it is) and is journaled.
+/// here only when no provider is authorized (boot refuses it when one is) and is journaled.
 fn boot_members(
     launch: &LaunchSite,
     egress: &Result<Option<u32>, String>,
-    egress_backend: bool,
+    egress_used: bool,
     proxy: &Result<maknae_config::ReaderAccount, String>,
     deployment: maknae_config::Deployment,
 ) -> crate::desired::link::Members {
@@ -11584,11 +11583,14 @@ fn boot_members(
         }
     };
     crate::desired::link::Members::new(
-        crate::desired::link::launcher_here(),
-        crate::deployment::client_listener_wanted(deployment.mode),
+        (
+            crate::desired::link::launcher_here(),
+            crate::deployment::client_listener_wanted(deployment.mode),
+            crate::deployment::agent_listener_wanted(deployment.mode),
+        ),
         Arc::clone(launch),
         egress,
-        egress_backend,
+        egress_used,
         proxy.as_ref().ok().map(|account| account.uid),
     )
 }
@@ -13212,7 +13214,7 @@ async fn boot_after_sink(
     let members = Arc::new(boot_members(
         &launch_site,
         &egress_account,
-        !boot.providers().is_empty(),
+        boot.egress_used(),
         &proxy_account,
         deployment,
     ));
@@ -13634,7 +13636,12 @@ where
         trust_domain,
         &transport,
     )?;
-    members.ready(member_dials(&members, &agents.launching, client, ca)?);
+    reloader.links.dial(Arc::new(member_dials(
+        &members,
+        &agents.launching,
+        client,
+        ca,
+    )?));
     let launches = transport.relay_max_launches;
     let needed = agents.launching.locks.pinned_bound(launches);
     if let Some(warning) =
@@ -24444,13 +24451,15 @@ mod reload_fixture {
         let view: Arc<dyn crate::enrollment::EnrollmentView> = Arc::new(
             crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
         );
+        let fixed = Arc::new(crate::desired::link::Fixed(opts.dials));
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
             Arc::clone(&tasks),
             Arc::clone(&view),
-            Arc::new(crate::desired::link::Fixed(opts.dials)),
+            Arc::clone(&fixed) as _,
             crate::desired::status::Notes::channel().0,
         ));
+        links.dial(fixed);
         let reloader = Arc::new(Reloader {
             dir: booted.dir,
             key: booted.key,
@@ -33503,6 +33512,11 @@ mod agent_listener_tests {
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
         fx.remove_enrollment("hobi");
         reload(&fx).await;
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring),
+            "told to stop before the removal"
+        );
         assert_eq!(next_down(&mut hobi).await, None);
         until("unseated", || seated(&agents).is_empty()).await;
         stop_listening(run).await;
@@ -33527,6 +33541,11 @@ mod agent_listener_tests {
         fx.write_agent("hobi", "jin-svc", 2002, "user");
         reload(&fx).await;
         assert_eq!(fx.baseline().snapshot().agent_uid("hobi"), Some(2002));
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring),
+            "told to stop at its old uid before the move"
+        );
         assert_eq!(next_down(&mut hobi).await, None);
         stop_listening(run).await;
     }
@@ -34806,6 +34825,16 @@ mod agent_listener_tests {
             );
         }
 
+        fn no_member_stops_hobi(fx: &Fx) {
+            for c in three() {
+                let stopped = fx.reloader.desired.member(&c).borrow().stopped.clone();
+                assert!(
+                    !stopped.contains(&Resource::Agent("hobi".into())),
+                    "{c:?}: {stopped:?}"
+                );
+            }
+        }
+
         fn three() -> [Component; 3] {
             [
                 Component::Runner(Audience::Agents),
@@ -34843,6 +34872,17 @@ mod agent_listener_tests {
                 None
             );
             nothing_held_for_hobi(&m.fx);
+            no_member_stops_hobi(&m.fx);
+            m.fx.write_agent("hobi", "hobi-svc", HOBI_UID, "user");
+            reload(&m.fx).await;
+            no_member_stops_hobi(&m.fx);
+            assert!(!m
+                .fx
+                .reloader
+                .desired
+                .agent(&hobi(), HOBI_UID)
+                .stopped
+                .contains(&maknae_proto::desired::AgentResource::Agent));
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -34917,6 +34957,14 @@ mod agent_listener_tests {
                 agent: hobi(),
                 uid: HOBI_UID
             }));
+            no_member_stops_hobi(&m.fx);
+            let moved = m.fx.reloader.desired.agent(&hobi(), 2002);
+            assert!(
+                !moved
+                    .stopped
+                    .contains(&maknae_proto::desired::AgentResource::Agent),
+                "{moved:?}"
+            );
         }
     }
 
@@ -35232,6 +35280,49 @@ mod agent_listener_tests {
                 1,
                 "one session, ended only by the stop"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_that_removes_an_agent_waits_for_its_seated_session_to_apply_the_stop() {
+            const APPLY_TAKES: Duration = Duration::from_millis(300);
+            let fx = Arc::new(enrolled_hobi("state-removal-seated").await);
+            let mut p = polling(&fx).await;
+            fx.remove_enrollment("hobi");
+            let reloading = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move {
+                    let began = std::time::Instant::now();
+                    reload(&fx).await;
+                    began.elapsed()
+                })
+            };
+            rang(&mut p.hobi).await;
+            let told = state_on(&mut p.hobi, seen(&p.first)).await.unwrap();
+            assert_eq!(told.stopped, [AgentResource::Agent]);
+            tokio::time::sleep(APPLY_TAKES).await;
+            assert!(!reloading.is_finished(), "it waits for hobi's own session");
+            send_state_poll(&mut p.hobi, applying(&told)).await;
+            let took = reloading.await.unwrap();
+            assert!(
+                took >= APPLY_TAKES && took < REMOVAL_APPLIED_WITHIN,
+                "{took:?}"
+            );
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_agents_own_session_is_open_only_while_it_holds_the_seat() {
+            let fx = enrolled_hobi("state-seat-open").await;
+            let own = crate::desired::Component::Agent {
+                agent: hobi(),
+                uid: HOBI_UID,
+            };
+            assert!(!fx.reloader.desired.is_open(&own));
+            let p = polling(&fx).await;
+            assert!(fx.reloader.desired.is_open(&own));
+            stop_listening(p.run).await;
+            let desired = Arc::clone(&fx.reloader.desired);
+            until("the seat is left", || !desired.is_open(&own)).await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -37170,13 +37261,15 @@ mod task_sweep_tests {
                 .unwrap()
                 .with_cut_log(Arc::clone(&desired) as Arc<dyn crate::task::CutLog>),
         );
+        let fixed = Arc::new(crate::desired::link::Fixed(dials.into_iter().collect()));
         let links = crate::desired::link::Links::new(
             Arc::clone(&desired),
             Arc::clone(&tasks),
             Arc::clone(&view),
-            Arc::new(crate::desired::link::Fixed(dials.into_iter().collect())),
+            Arc::clone(&fixed) as _,
             crate::desired::status::Notes::channel().0,
         );
+        links.dial(fixed);
         Booting {
             desired,
             tasks,
@@ -37257,8 +37350,8 @@ mod task_sweep_tests {
         let m = boot_members(&launch, &Ok(Some(4300)), true, &proxy, host);
         assert_eq!((m.egress, m.proxy), (Some(4300), Some(4301)));
         let wanted = m.wanted(&*no_one());
-        assert!(wanted.contains_key(&crate::desired::Component::Egress));
-        assert!(wanted.contains_key(&crate::desired::Component::Proxy));
+        assert!(wanted.contains(&crate::desired::Component::Egress));
+        assert!(wanted.contains(&crate::desired::Component::Proxy));
         let (_, from) = journal_capture::since(usize::MAX, "");
         let m = boot_members(
             &launch,
@@ -37300,13 +37393,21 @@ mod task_sweep_tests {
             .await
             .expect("egress is dialled")
             .unwrap();
-        let opening: maknae_proto::EgressOrder = maknae_vault::framed::read_framed(&mut egress)
-            .await
-            .unwrap();
+        let opening: maknae_proto::EgressOrder = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_vault::framed::read_framed(&mut egress),
+        )
+        .await
+        .expect("egress's opening frame within 10 s")
+        .unwrap();
         assert_eq!(opening, maknae_proto::EgressOrder::Control);
-        let first: StandingDown = maknae_vault::framed::read_framed(&mut egress)
-            .await
-            .unwrap();
+        let first: StandingDown = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_vault::framed::read_framed(&mut egress),
+        )
+        .await
+        .expect("egress's first state within 10 s")
+        .unwrap();
         match first {
             StandingDown::State(s) => {
                 assert_eq!(s.stopped, [Resource::Agent("hobi".into())]);

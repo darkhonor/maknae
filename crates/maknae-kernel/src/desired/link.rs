@@ -2,7 +2,7 @@
 //! backoff, sends the whole state first, then every change and a beat each `CONTROL_POLL_EVERY`,
 //! and hands each answer to `Desired`. The set of links follows the live facts.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maknae_audit_append::AuditEmit;
@@ -141,9 +141,14 @@ fn helper_dial(
     Some(Arc::new(OrderEndpoint(target.dial()?)))
 }
 
-/// What the links follow: the members wanted now, each with its dial.
+/// What the links follow: the components held now.
 pub(crate) trait Wanting: Send + Sync {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeMap<Component, Arc<dyn StandingDial>>;
+    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component>;
+}
+
+/// How a held component is dialled; given to the links once the control plane's client exists.
+pub(crate) trait Dialing: Send + Sync {
+    fn dial(&self, c: &Component) -> Option<Arc<dyn StandingDial>>;
 }
 
 /// The dials to the daemon's members, which exist once the control plane's client does.
@@ -153,8 +158,8 @@ pub(crate) struct Dials {
     pub(crate) proxy: Option<Arc<dyn StandingDial>>,
 }
 
-impl Dials {
-    fn of(&self, c: &Component) -> Option<Arc<dyn StandingDial>> {
+impl Dialing for Dials {
+    fn dial(&self, c: &Component) -> Option<Arc<dyn StandingDial>> {
         match c {
             Component::Runner(audience) => runner_dial(&self.launching, *audience),
             Component::Helper { agent, uid } => helper_dial(&self.launching, agent, *uid),
@@ -165,63 +170,38 @@ impl Dials {
     }
 }
 
-/// A member's dial, refused until `Members::ready` is given the dials.
-struct Late {
-    dials: Arc<OnceLock<Dials>>,
-    c: Component,
-}
-
-impl StandingDial for Late {
-    fn open(&self) -> BoxFuture<'_, Result<StandingIo, String>> {
-        Box::pin(async move {
-            let dial = self
-                .dials
-                .get()
-                .and_then(|d| d.of(&self.c))
-                .ok_or("no dial to the member yet")?;
-            dial.open().await
-        })
-    }
-}
-
 /// The daemon's members: the launch members on a launcher host, egress at its uid when it is
-/// the backend, and the proxy at its uid while its socket is served. They are held from boot,
-/// before the control plane's client exists, and dialled once `ready`.
+/// used, the proxy at its uid while its socket is served, and each enrolled agent's own
+/// session where the agent listener is bound.
 pub(crate) struct Members {
     pub(crate) launcher: bool,
+    pub(crate) agents: bool,
     pub(crate) launch: crate::run::LaunchSite,
     pub(crate) egress: Option<u32>,
-    pub(crate) egress_backend: bool,
+    pub(crate) egress_used: bool,
     pub(crate) proxy: Option<u32>,
     pub(crate) proxy_served: std::sync::atomic::AtomicBool,
-    dials: Arc<OnceLock<Dials>>,
 }
 
 impl Members {
     /// None is wanted where the host does not `serve` clients.
     pub(crate) fn new(
-        launcher: bool,
-        serve: bool,
+        (launcher, serve, agents): (bool, bool, bool),
         launch: crate::run::LaunchSite,
         egress: Option<u32>,
-        egress_backend: bool,
+        egress_used: bool,
         proxy: Option<u32>,
     ) -> Self {
         let proxy = proxy.filter(|_| serve);
         Self {
             launcher: launcher && serve,
+            agents,
             launch,
             egress: egress.filter(|_| serve),
-            egress_backend,
+            egress_used,
             proxy_served: std::sync::atomic::AtomicBool::new(proxy.is_some()),
             proxy,
-            dials: Arc::default(),
         }
-    }
-
-    /// Gives the members their dials; only the first call counts.
-    pub(crate) fn ready(&self, dials: Dials) {
-        let _ = self.dials.set(dials);
     }
 
     fn mode(&self) -> RuntimeMode {
@@ -230,42 +210,46 @@ impl Members {
             .unwrap_or_else(PoisonError::into_inner)
             .mode
     }
-
-    fn late(&self, c: Component) -> Arc<dyn StandingDial> {
-        Arc::new(Late {
-            dials: Arc::clone(&self.dials),
-            c,
-        })
-    }
 }
 
 impl Wanting for Members {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeMap<Component, Arc<dyn StandingDial>> {
+    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component> {
         let served = self.proxy_served.load(std::sync::atomic::Ordering::SeqCst);
-        wanted(
+        let mut wanted = wanted(
             self.launcher,
             self.mode(),
             view,
-            self.egress.is_some() && self.egress_backend,
+            self.egress.is_some() && self.egress_used,
             self.proxy.is_some() && served,
-        )
-        .into_iter()
-        .map(|c| {
-            let dial = self.late(c.clone());
-            (c, dial)
-        })
-        .collect()
+        );
+        if self.agents {
+            wanted.extend(agents(view));
+        }
+        wanted
     }
 }
 
-/// Exactly the dials given, all wanted.
+fn agents(view: &dyn EnrollmentView) -> impl Iterator<Item = Component> {
+    view.agents()
+        .into_iter()
+        .map(|(agent, uid)| Component::Agent { agent, uid })
+}
+
+/// Exactly the dials given, all wanted, and each enrolled agent's own session.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) struct Fixed(pub(crate) BTreeMap<Component, Arc<dyn StandingDial>>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl Wanting for Fixed {
-    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeMap<Component, Arc<dyn StandingDial>> {
-        self.0.clone()
+    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component> {
+        self.0.keys().cloned().chain(agents(view)).collect()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Dialing for Fixed {
+    fn dial(&self, c: &Component) -> Option<Arc<dyn StandingDial>> {
+        self.0.get(c).cloned()
     }
 }
 
@@ -278,7 +262,6 @@ pub(crate) struct Exchange {
     late: Option<u64>,
     refused: Option<u64>,
     undecodable: Option<u64>,
-    spent: bool,
 }
 
 /// Whether `generation` is above the last one noted and at most the kernel's; if so, it is
@@ -301,7 +284,6 @@ impl Exchange {
             late: None,
             refused: None,
             undecodable: None,
-            spent: false,
         }
     }
 
@@ -376,18 +358,6 @@ impl Exchange {
         }
         acked
     }
-
-    /// The component's generation cannot advance: noted once.
-    pub(crate) fn spent(&mut self, generation: u64) {
-        if !std::mem::replace(&mut self.spent, true) {
-            self.apply(
-                generation,
-                "failed: generation".into(),
-                Some("generation"),
-                None,
-            );
-        }
-    }
 }
 
 async fn bounded<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> bool {
@@ -417,15 +387,12 @@ async fn read_one<R: AsyncRead + Unpin>(mut r: R) -> (R, Option<StandingUp>) {
 enum Ended {
     Heard,
     Silent,
-    Spent,
 }
 
 fn whole(state: &State<Resource>) -> StandingDown {
     StandingDown::State(state.clone())
 }
 
-/// One session on an open connection: the opening frame, the whole state, then each change,
-/// and a beat or the state again each `CONTROL_POLL_EVERY`.
 /// Marks `c`'s link session open for as long as it lives.
 struct Open<'a>(&'a Desired, &'a Component);
 
@@ -442,6 +409,8 @@ impl Drop for Open<'_> {
     }
 }
 
+/// One session on an open connection: the opening frame, the whole state, then each change,
+/// and a beat or the state again each `CONTROL_POLL_EVERY`.
 async fn session(
     c: &Component,
     io: StandingIo,
@@ -492,10 +461,6 @@ async fn session(
                 }
             }
             _ = beat.tick() => {
-                if desired.spent(c) {
-                    exchange.spent(state.generation);
-                    return Ended::Spent;
-                }
                 let down = match std::mem::take(&mut resend) {
                     true => whole(&state),
                     false => StandingDown::Beat { epoch: state.epoch, generation: state.generation },
@@ -508,23 +473,18 @@ async fn session(
     }
 }
 
-/// One component's link, until it is aborted or its generation is spent. A redial waits
+/// One component's link, until it is aborted. A redial waits
 /// `LINK_REDIAL_FIRST` after a session that was answered, and doubles from there after each
 /// one that was not, to `LINK_REDIAL_MAX`.
 async fn link(c: Component, dial: Arc<dyn StandingDial>, desired: Arc<Desired>, notes: Notes) {
     let mut exchange = Exchange::new(c.clone(), notes);
     let mut backoff = LINK_REDIAL_FIRST;
     loop {
-        if desired.spent(&c) {
-            exchange.spent(desired.member(&c).borrow().generation);
-            return;
-        }
         let ended = match tokio::time::timeout(LINK_IO_WITHIN, dial.open()).await {
             Ok(Ok(io)) => session(&c, io, &desired, &mut exchange).await,
             Ok(Err(_)) | Err(_) => Ended::Silent,
         };
         match ended {
-            Ended::Spent => return,
             Ended::Heard => backoff = LINK_REDIAL_FIRST,
             Ended::Silent => {}
         }
@@ -537,6 +497,7 @@ async fn link(c: Component, dial: Arc<dyn StandingDial>, desired: Arc<Desired>, 
 
 #[derive(Default)]
 struct Held {
+    dialing: Option<Arc<dyn Dialing>>,
     running: BTreeMap<Component, AbortOnDrop>,
     wanted: BTreeSet<Component>,
     seated: BTreeMap<u32, (u64, Arc<tokio::sync::Notify>)>,
@@ -595,27 +556,39 @@ impl Links {
         self.reconcile(self.wanting.wanted(&*self.view));
     }
 
-    /// Publishes inline what the stores say, then starts a link for each new component, keeps
-    /// an unchanged one, ends one no longer wanted, and passes the held set, with each enrolled
-    /// agent's own session and each seated person's helper, to `Desired::reconcile`.
-    pub(crate) fn reconcile(&self, wanted: BTreeMap<Component, Arc<dyn StandingDial>>) {
+    /// Gives the links their dials; a held component is dialled from the next `follow`.
+    pub(crate) fn dial(&self, dialing: Arc<dyn Dialing>) {
+        self.lock().dialing = Some(dialing);
+    }
+
+    /// Publishes inline what the stores say, then holds `wanted`: once the links have their
+    /// dials, starts a link for each new member, keeps an unchanged one, ends one no longer
+    /// wanted, and passes the held set, with each seated person's helper, to
+    /// `Desired::reconcile`.
+    pub(crate) fn reconcile(&self, wanted: BTreeSet<Component>) {
         self.desired.refresh(&self.tasks, &*self.view);
-        let agents = self
-            .view
-            .agents()
-            .into_iter()
-            .map(|(agent, uid)| Component::Agent { agent, uid });
         let mut held = self.lock();
-        held.wanted = wanted.keys().cloned().chain(agents).collect();
-        for (c, dial) in &wanted {
-            if !held.running.contains_key(c) {
-                let task = link(
-                    c.clone(),
-                    Arc::clone(dial),
-                    Arc::clone(&self.desired),
-                    self.notes.clone(),
-                );
-                held.running.insert(c.clone(), AbortOnDrop::spawn(task));
+        held.wanted = wanted;
+        let Held {
+            dialing,
+            running,
+            wanted,
+            ..
+        } = &mut *held;
+        if let Some(dialing) = dialing {
+            for c in wanted.iter() {
+                if running.contains_key(c) {
+                    continue;
+                }
+                if let Some(dial) = dialing.dial(c) {
+                    let task = link(
+                        c.clone(),
+                        dial,
+                        Arc::clone(&self.desired),
+                        self.notes.clone(),
+                    );
+                    running.insert(c.clone(), AbortOnDrop::spawn(task));
+                }
             }
         }
         self.settle(&mut held);

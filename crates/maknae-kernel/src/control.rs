@@ -63,9 +63,14 @@ impl ControlSessions {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Seats `session_id` for `agent`; the session it displaces sees its receiver resolve
-    /// and keeps sharing the agent's turn until it ends.
-    fn seat(&self, agent: &AgentId, session_id: u64) -> (oneshot::Receiver<()>, Arc<Semaphore>) {
+    /// Seats `session_id` for `agent`, calling `seated` while the seat is taken; the session
+    /// it displaces sees its receiver resolve and keeps sharing the agent's turn until it ends.
+    fn seat(
+        &self,
+        agent: &AgentId,
+        session_id: u64,
+        seated: impl FnOnce(),
+    ) -> (oneshot::Receiver<()>, Arc<Semaphore>) {
         let (closer, closed) = oneshot::channel();
         let mut seats = self.seats();
         let seat = seats.entry(agent.clone()).or_insert_with(|| Seat {
@@ -74,13 +79,21 @@ impl ControlSessions {
         });
         let displaced = seat.holder.replace((session_id, closer));
         let turn = Arc::clone(&seat.turn);
+        seated();
         drop(seats);
         drop(displaced);
         (closed, turn)
     }
 
     // The entry outlives its holder while a displaced session still shares its turn.
-    fn unseat(&self, agent: &AgentId, session_id: u64, turn: Arc<Semaphore>) {
+    /// Calls `vacated` if `session_id` still held the seat.
+    fn unseat(
+        &self,
+        agent: &AgentId,
+        session_id: u64,
+        turn: Arc<Semaphore>,
+        vacated: impl FnOnce(),
+    ) {
         let mut seats = self.seats();
         drop(turn);
         let Some(seat) = seats.get_mut(agent) else {
@@ -92,6 +105,7 @@ impl ControlSessions {
             .is_some_and(|(id, _)| *id == session_id)
         {
             seat.holder = None;
+            vacated();
         }
         if seat.holder.is_none() && Arc::strong_count(&seat.turn) == 1 {
             seats.remove(agent);
@@ -776,8 +790,15 @@ pub(crate) async fn hold<S, E, P>(
     let (_unseated, mut displaced) = oneshot::channel();
     let (_unrung, mut rung) = watch::channel(0);
     let mut turn = None;
+    let own = Component::Agent {
+        agent: agent.clone(),
+        uid: session.uid,
+    };
+    let desired = &ctx.agents.desired;
     if let Some(rings) = rings {
-        let (closed, shared) = seats.seat(agent, session.session_id);
+        let (closed, shared) = seats.seat(agent, session.session_id, || {
+            desired.opened(&own, true);
+        });
         (displaced, turn, rung) = (closed, Some(shared), rings);
         drop(lifeline.permit.take());
     }
@@ -813,7 +834,9 @@ pub(crate) async fn hold<S, E, P>(
     let mut stream = rd.inner.unsplit(wr);
     close_bounded(&mut stream).await;
     if let Some(turn) = turn {
-        seats.unseat(agent, session.session_id, turn);
+        seats.unseat(agent, session.session_id, turn, || {
+            desired.opened(&own, false);
+        });
     }
 }
 

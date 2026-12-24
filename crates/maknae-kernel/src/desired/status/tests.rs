@@ -4,7 +4,7 @@ use crate::desired::for_test::Kept;
 use crate::task::{CutCause, NewCut, StopFacts};
 use crate::task_store::MemTaskBlobs;
 use maknae_config::AgentId;
-use maknae_proto::desired::{ApplyFailure, Resource, TaskRun};
+use maknae_proto::desired::{ApplyFailure, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 
@@ -69,27 +69,37 @@ fn five_do_not() {
 }
 
 #[test]
-fn every_member_silent_at_once_is_reported_as_the_kernels_channel_once() {
+fn every_member_silent_at_once_is_each_named_and_the_kernels_channel_beside_them() {
     let s = both_answered();
     assert_eq!(
         ticks(&s, CONTROL_MISSED_MAX),
-        [Transition::KernelLost],
-        "the losses of that tick are replaced"
+        [
+            Transition::Lost(Component::Egress),
+            Transition::Lost(Component::Proxy),
+            Transition::KernelLost,
+        ]
     );
     assert_eq!(s.view()[2], "kernel_channel=lost");
     assert!(ticks(&s, 3).is_empty());
     s.exchanged(&Component::Proxy);
-    assert_eq!(s.drain(), [Transition::KernelRecovered]);
+    assert_eq!(
+        s.drain(),
+        [
+            Transition::KernelRecovered,
+            Transition::Recovered(Component::Proxy),
+        ]
+    );
     assert_eq!(s.view()[2], "kernel_channel=ok");
     s.exchanged(&Component::Egress);
-    assert!(
-        s.drain().is_empty(),
-        "one kernel recovered, not one per member"
+    assert_eq!(
+        s.drain(),
+        [Transition::Recovered(Component::Egress)],
+        "the kernel recovers once and every member by name"
     );
 }
 
 #[test]
-fn a_member_lost_before_the_rest_is_reported_alone_and_the_kernel_after() {
+fn a_member_lost_before_the_rest_is_named_once_and_the_last_with_the_kernel() {
     let s = both_answered();
     for _ in 0..CONTROL_MISSED_MAX - 1 {
         s.exchanged(&Component::Proxy);
@@ -99,15 +109,40 @@ fn a_member_lost_before_the_rest_is_reported_alone_and_the_kernel_after() {
     assert_eq!(s.tick(), [Transition::Lost(Component::Egress)]);
     assert_eq!(
         ticks(&s, CONTROL_MISSED_MAX),
-        [Transition::KernelLost],
-        "the last one going is the kernel's channel"
+        [Transition::Lost(Component::Proxy), Transition::KernelLost]
     );
     s.exchanged(&Component::Egress);
     assert_eq!(
         s.drain(),
-        [Transition::KernelRecovered],
-        "the kernel's channel recovers first"
+        [
+            Transition::KernelRecovered,
+            Transition::Recovered(Component::Egress),
+        ]
     );
+}
+
+#[test]
+fn the_kernels_channel_is_not_lost_while_nothing_is_tracked() {
+    let s = both_answered();
+    ticks(&s, CONTROL_MISSED_MAX);
+    assert_eq!(s.view()[2], "kernel_channel=lost");
+    s.track(&BTreeSet::new());
+    assert_eq!(s.view(), ["members=0", "lost=0", "kernel_channel=ok"]);
+    s.track(&egress_proxy());
+    s.exchanged(&Component::Proxy);
+    assert!(s.drain().is_empty(), "nothing it was told of is recovered");
+}
+
+#[test]
+fn a_member_tracked_after_the_kernels_channel_was_lost_recovers_it_alone() {
+    let s = Status::default();
+    s.track(&set(&[Component::Egress]));
+    s.exchanged(&Component::Egress);
+    ticks(&s, CONTROL_MISSED_MAX + 1);
+    s.track(&egress_proxy());
+    s.exchanged(&Component::Proxy);
+    assert_eq!(s.drain(), [Transition::KernelRecovered]);
+    assert_eq!(s.view(), ["members=2", "lost=1", "kernel_channel=ok"]);
 }
 
 #[test]
@@ -240,8 +275,39 @@ fn recorded(rec: &maknae_audit_append::AuditRecord) -> (&str, &str, &str, &str) 
     )
 }
 
-#[tokio::test]
-async fn a_projection_change_is_recorded_with_what_was_added_and_removed() {
+/// Runs `test` on a current-thread runtime in a thread of its own, failing once `WAIT` has
+/// passed: a recorder that never yields would starve the runtime's own timers.
+fn within_wait<F: std::future::Future<Output = ()> + 'static>(
+    test: impl FnOnce() -> F + Send + 'static,
+) {
+    const WAIT: Duration = Duration::from_secs(20);
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test());
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(WAIT) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the test did not finish within {WAIT:?}")
+        }
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_projection_change_is_recorded_with_what_was_added_and_removed() {
+    within_wait(a_projection_change_is_recorded);
+}
+
+async fn a_projection_change_is_recorded() {
     let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
     d.reconcile(set(&[Component::Egress]));
     let kept = Arc::new(Kept::default());
@@ -257,7 +323,7 @@ async fn a_projection_change_is_recorded_with_what_was_added_and_removed() {
     let control = recs[0].control.as_deref().unwrap();
     assert_eq!(control.component, "egress");
     assert_eq!(control.generation, 1);
-    let first = super::super::resource_name(&Resource::Task(run(1)));
+    let first = "task 00000001000000000000000000000000 run 1".to_owned();
     assert_eq!(control.added, std::slice::from_ref(&first));
     assert!(control.removed.is_empty());
     cut(&d, 2);
@@ -266,7 +332,7 @@ async fn a_projection_change_is_recorded_with_what_was_added_and_removed() {
     assert_eq!(recs[1].outcome.reason, "egress generation 2");
     assert_eq!(
         control.added,
-        [super::super::resource_name(&Resource::Task(run(2)))]
+        ["task 00000002000000000000000000000000 run 1"]
     );
     assert!(control.removed.is_empty());
     d.publish(&StopFacts::default(), Vec::new());
@@ -315,8 +381,51 @@ fn the_latest_generation_wins_with_what_changed_since_the_last_read() {
     assert_eq!(changes[0].added.len(), 2);
 }
 
-#[tokio::test]
-async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled() {
+#[test]
+fn every_kind_of_resource_is_recorded_by_its_name() {
+    within_wait(every_kind_recorded);
+}
+
+async fn every_kind_recorded() {
+    let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+    d.reconcile(set(&[Component::Egress]));
+    let kept = Arc::new(Kept::default());
+    let (_notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    let facts = StopFacts {
+        working: [run(3)].into(),
+        agents: [id("hobi")].into(),
+        people: [1000].into(),
+        site: true,
+        ..StopFacts::default()
+    };
+    let cut = NewCut {
+        run: run(3),
+        agent: id("hobi"),
+        cause: CutCause::Close(TaskClose::Stopped),
+    };
+    d.publish(&facts, vec![cut]);
+    let recs = until_records(&kept, 1).await;
+    let mut added = recs[0].control.as_deref().unwrap().added.clone();
+    added.sort();
+    assert_eq!(
+        added,
+        [
+            "agent hobi",
+            "site",
+            "task 00000003000000000000000000000000 run 1",
+            "user 1000"
+        ]
+    );
+}
+
+#[test]
+fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled() {
+    within_wait(each_note_is_recorded);
+}
+
+async fn each_note_is_recorded() {
     let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
     let kept = Arc::new(Kept::default());
     let (notes, rx) = Notes::channel();
