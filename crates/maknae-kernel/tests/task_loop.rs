@@ -13078,7 +13078,7 @@ async fn a_prompt_in_flight_when_a_reload_removes_its_agent_ends_before_the_inst
     let began = std::time::Instant::now();
     let got = w
         .agents
-        .while_removing([hobi()].into(), prompting)
+        .while_removing([(hobi(), HOBI_UID)].into(), prompting)
         .await
         .unwrap();
     assert!(

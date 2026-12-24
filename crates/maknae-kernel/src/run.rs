@@ -7302,7 +7302,7 @@ impl AgentAdmission {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn while_removing<T>(
         &self,
-        agents: std::collections::BTreeSet<maknae_config::AgentId>,
+        agents: std::collections::BTreeSet<(maknae_config::AgentId, u32)>,
         during: impl Future<Output = T>,
     ) -> T {
         let _removing = self

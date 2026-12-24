@@ -2274,7 +2274,7 @@ async fn a_launch_in_flight_when_a_reload_removes_its_agent_is_cut_before_the_in
             .stop_before_removal(
                 &c.tasks,
                 &enrolled(),
-                [hobi()].into(),
+                [(hobi(), HOBI_UID)].into(),
                 Duration::from_secs(2),
             )
             .await;

@@ -262,7 +262,7 @@ async fn an_agent_a_reload_is_removing_trips_its_guards_until_the_reload_install
         .stop_before_removal(
             &f.tasks,
             &enrolled(),
-            BTreeSet::from([hobi()]),
+            BTreeSet::from([(hobi(), HOBI)]),
             Duration::ZERO,
         )
         .await;
