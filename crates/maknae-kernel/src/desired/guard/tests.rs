@@ -282,6 +282,30 @@ async fn ended_resolves_at_once_for_a_guard_already_tripped() {
     assert_eq!(ended, Ok(Tripped::Closed));
 }
 
+#[test]
+fn ended_yields_to_its_caller_while_nothing_trips() {
+    let (yielded, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pending = rt.block_on(async {
+            let f = fx();
+            let cited = f.working();
+            let mut g = f.guard_on(&cited);
+            tokio::select! {
+                biased;
+                _ = g.ended() => false,
+                () = std::future::ready(()) => true,
+            }
+        });
+        let _ = yielded.send(pending);
+    });
+    let seen = seen.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(seen, Ok(true), "ended() returned control untripped");
+}
+
 #[tokio::test(start_paused = true)]
 async fn ended_waits_while_nothing_trips_and_wakes_on_a_stop_before_any_tick() {
     let f = fx();
