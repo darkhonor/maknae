@@ -689,9 +689,7 @@ where
         extra,
     )
     .await;
-    let Some(mut decided) = decided else {
-        return None;
-    };
+    let mut decided = decided?;
     let hold = decided.hold.take();
     let asked = Payload::RunCredentials {
         own_forge: own_forge_of(&decided.sealed.obligation),
