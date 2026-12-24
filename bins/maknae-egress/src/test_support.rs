@@ -54,6 +54,9 @@ impl ReachFrames for NoGithub {
     }
 }
 
+/// The mint and reach answerers a test serves egress with.
+pub type Answerers = (Option<Arc<dyn MintFrames>>, Option<Arc<dyn ReachFrames>>);
+
 /// Serves `frames` and `control` as the daemon does, with the kernel at this process's uid:
 /// `opener` opens each prompt's sealed key, `minter` answers mint frames, and `reach` answers
 /// reach frames, or without it they are answered as by a deputy without a GitHub client. A prompt
@@ -64,7 +67,7 @@ pub fn serve<O: KeyOpener + Send + Sync + 'static>(
     plane: ControlPlane,
     bounds: EgressBounds,
     opener: O,
-    (minter, reach): (Option<Arc<dyn MintFrames>>, Option<Arc<dyn ReachFrames>>),
+    (minter, reach): Answerers,
 ) -> Result<Served, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

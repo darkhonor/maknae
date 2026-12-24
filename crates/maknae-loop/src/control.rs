@@ -317,7 +317,7 @@ mod tests {
                 };
                 match reply {
                     Reply::Answer(d) => {
-                        let body = maknae_proto::encode_control_down(&*d).unwrap();
+                        let body = maknae_proto::encode_control_down(&d).unwrap();
                         let _ = write_frame(&mut server, FrameClass::Control, &body).await;
                     }
                     Reply::Frame(class, body) => {

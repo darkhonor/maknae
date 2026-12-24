@@ -751,14 +751,7 @@ impl Egress {
         egress
     }
 
-    fn serve(
-        &self,
-        pki: &Pki,
-        frames: (
-            Option<Arc<dyn maknae_egress::serve::MintFrames>>,
-            Option<Arc<dyn maknae_egress::serve::ReachFrames>>,
-        ),
-    ) {
+    fn serve(&self, pki: &Pki, frames: maknae_egress::test_support::Answerers) {
         for path in [&self.frames, &self.control] {
             let _ = std::fs::remove_file(path);
         }
