@@ -306,9 +306,20 @@ async fn drive_gated(
     gate: Arc<FactsGate>,
     lifetime: Duration,
 ) -> Vec<AuditRecord> {
-    drive_into(RecEmit::new(), class, script, cfg, drain, gate, lifetime).await
+    drive_into(
+        RecEmit::new(),
+        class,
+        script,
+        cfg,
+        drain,
+        gate,
+        lifetime,
+        maknae_kernel::AgentAdmission::none(),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_into(
     emit: Arc<RecEmit>,
     class: ChannelClass,
@@ -317,6 +328,7 @@ async fn drive_into(
     drain: tokio::sync::watch::Receiver<maknae_kernel::Drain>,
     gate: Arc<FactsGate>,
     lifetime: Duration,
+    agents: maknae_kernel::AgentAdmission,
 ) -> Vec<AuditRecord> {
     let acceptor = FakeAccept::new(script);
     let session_ids = Arc::new(SessionIds::with_nonce(1));
@@ -349,7 +361,7 @@ async fn drive_into(
             gate,
             lifetime,
             common::conversations(),
-            maknae_kernel::AgentAdmission::none(),
+            agents,
         )
         .await;
     });
@@ -1346,6 +1358,7 @@ async fn a_refusal_whose_record_cannot_be_appended_writes_no_frame() {
         common::serving(),
         common::ScriptedFacts::gate(vec![common::active_member(), common::non_member()]),
         Duration::MAX,
+        maknae_kernel::AgentAdmission::none(),
     )
     .await;
     assert_eq!(
@@ -1370,6 +1383,7 @@ async fn a_failed_admission_append_ends_the_session_as_an_infrastructure_denial(
         common::serving(),
         common::ScriptedFacts::gate(vec![common::active_member()]),
         Duration::MAX,
+        maknae_kernel::AgentAdmission::none(),
     )
     .await;
     let session = of_session(&recs);
@@ -2606,4 +2620,192 @@ impl<P: maknae_kernel::SensitiveNow> maknae_kernel::SensitiveNow for Seen<P> {
     fn sensitive_now(&self) -> std::sync::Arc<maknae_config::SensitiveList> {
         self.inner.sensitive_now()
     }
+}
+
+/// No agent enrolled; the uids it holds are contained.
+#[derive(Default)]
+struct Contains(Mutex<std::collections::BTreeSet<u32>>);
+
+impl Contains {
+    fn set(&self, uids: &[u32]) {
+        *self.0.lock().unwrap() = uids.iter().copied().collect();
+    }
+}
+
+impl maknae_kernel::EnrollmentView for Contains {
+    fn agent_uid(&self, _: &maknae_config::AgentId) -> Option<u32> {
+        None
+    }
+    fn agents(&self) -> Vec<(maknae_config::AgentId, u32)> {
+        Vec::new()
+    }
+    fn is_enrolled(&self, _: u32) -> bool {
+        false
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.0.lock().unwrap().contains(&uid)
+    }
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.0.lock().unwrap().clone()
+    }
+    fn unresolved(&self, _: u32) -> bool {
+        false
+    }
+    fn board(&self, _: &maknae_config::AgentId) -> bool {
+        false
+    }
+}
+
+fn admitting(view: &Arc<Contains>) -> maknae_kernel::AgentAdmission {
+    maknae_kernel::AgentAdmission {
+        view: Arc::clone(view) as Arc<dyn maknae_kernel::EnrollmentView>,
+        ..maknae_kernel::AgentAdmission::none()
+    }
+}
+
+/// Publishes `view` as a reload installs it: the task store marked, then the desired state.
+fn publish(agents: &maknae_kernel::AgentAdmission, view: &Contains) {
+    agents.tasks.mark_unenrolled(view);
+    agents.desired.refresh(&agents.tasks, view);
+}
+
+/// A session that sends nothing until `after`, then a ping.
+fn pinging_after(after: Duration) -> (Scripted, tokio::task::JoinHandle<DuplexStream>) {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        let ping = maknae_proto::encode_request(&maknae_proto::Request {
+            task: None,
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            verb: maknae_proto::Verb::Ping,
+        })
+        .unwrap();
+        let _ = common::write_frame(&mut client, &ping).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut client).await;
+        client
+    });
+    (
+        Scripted::Ok(server, certified("spiffe://d/plane/cli"), SESSION_UID),
+        late,
+    )
+}
+
+async fn drive_admitting(
+    agents: maknae_kernel::AgentAdmission,
+    script: Vec<Scripted>,
+    facts: usize,
+) -> Vec<AuditRecord> {
+    drive_into(
+        RecEmit::new(),
+        client_class(),
+        script,
+        cfg_with(8, 5_000),
+        common::serving(),
+        common::ScriptedFacts::gate(vec![common::active_member(); facts]),
+        Duration::MAX,
+        agents,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_contained_person_is_refused_at_connect() {
+    let view = Arc::new(Contains::default());
+    view.set(&[SESSION_UID]);
+    let (conn, client) = pinging().await;
+    let recs = drive_admitting(admitting(&view), vec![conn], 2).await;
+    let session = of_session(&recs);
+    assert_eq!(
+        trail(&session),
+        vec![row("connection", "connect", "deny", "contained")]
+    );
+    assert_eq!(session[0].outcome.posture, "unauthorized");
+    assert_eq!(
+        answer(client).await,
+        None,
+        "a connect-time deny writes no frame"
+    );
+}
+
+#[tokio::test]
+async fn containing_a_person_closes_their_idle_session_with_one_termination_record() {
+    let view = Arc::new(Contains::default());
+    let agents = admitting(&view);
+    let (conn, late) = pinging_after(Duration::from_secs(2));
+    let contain = {
+        let (agents, view) = (agents.clone(), Arc::clone(&view));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            view.set(&[SESSION_UID]);
+            publish(&agents, &view);
+        })
+    };
+    let recs = drive_admitting(agents, vec![conn], 2).await;
+    contain.await.unwrap();
+    assert_eq!(
+        trail(&of_session(&recs)),
+        vec![
+            admitted("active"),
+            row("request", "read", "deny", "contained"),
+            terminated("deny", "contained"),
+        ]
+    );
+    late.abort();
+}
+
+#[tokio::test]
+async fn a_site_stop_closes_no_client_session() {
+    let view = Arc::new(Contains::default());
+    let agents = admitting(&view);
+    let (conn, late) = pinging_after(Duration::from_millis(150));
+    let stop = {
+        let (agents, view) = (agents.clone(), Arc::clone(&view));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            agents.desired.inject_site(true);
+            publish(&agents, &view);
+            assert!(!agents.desired.kernel().borrow().is_empty());
+        })
+    };
+    let recs = drive_admitting(agents, vec![conn], 2).await;
+    stop.await.unwrap();
+    assert_eq!(
+        trail(&of_session(&recs)),
+        vec![
+            admitted("active"),
+            row("request", "liveness.ping", "permit", "authorized"),
+            terminated("permit", "disconnect"),
+        ]
+    );
+    assert!(matches!(
+        answer(late.await.unwrap()).await,
+        Some(maknae_proto::RespResult::Ok(_))
+    ));
+}
+
+#[tokio::test]
+async fn releasing_a_person_lets_them_connect_again() {
+    let view = Arc::new(Contains::default());
+    view.set(&[SESSION_UID]);
+    let (conn, _client) = pinging().await;
+    let refused = drive_admitting(admitting(&view), vec![conn], 2).await;
+    assert_eq!(
+        trail(&of_session(&refused)),
+        vec![row("connection", "connect", "deny", "contained")]
+    );
+    view.set(&[]);
+    let (conn, client) = pinging().await;
+    let served = drive_admitting(admitting(&view), vec![conn], 2).await;
+    assert_eq!(
+        trail(&of_session(&served)),
+        vec![
+            admitted("active"),
+            row("request", "liveness.ping", "permit", "authorized"),
+            terminated("permit", "disconnect"),
+        ]
+    );
+    assert!(matches!(
+        answer(client).await,
+        Some(maknae_proto::RespResult::Ok(_))
+    ));
 }

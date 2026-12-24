@@ -1078,11 +1078,34 @@ async fn serve_connection<S, E, P>(
     }
 
     // 2. Read exactly one request frame, bounded by read_timeout + the frame cap.
-    let read = tokio::time::timeout(
-        Duration::from_millis(cfg.read_timeout_ms),
-        read_frame_zeroizing(&mut stream, &request_caps(&cfg, attempt_caps)),
-    )
-    .await;
+    let person = match session.channel {
+        SessionChannel::Client => Some(agents.guards().guard(peer_uid, None, None)),
+        SessionChannel::Agent { .. } => None,
+    };
+    let caps = request_caps(&cfg, attempt_caps);
+    let read = tokio::select! {
+        biased;
+        read = tokio::time::timeout(
+            Duration::from_millis(cfg.read_timeout_ms),
+            read_frame_zeroizing(&mut stream, &caps),
+        ) => Some(read),
+        () = contained(person) => None,
+    };
+    let Some(read) = read else {
+        end_session(
+            &mut stream,
+            &emit,
+            (&host, &socket),
+            (&session, session.user.as_deref()),
+            peer_uri.as_deref(),
+            (&cfg, FrameClass::Control),
+            "read",
+            Ending::Denied(DenyCause::Contained),
+            &au3_1,
+        )
+        .await;
+        return;
+    };
     let body = match read {
         Err(_) | Ok(Err(_)) if session.sender.mismatched() => {
             end_session(
@@ -6982,6 +7005,25 @@ pub(crate) async fn end_session<S, E: AuditEmit + Send + Sync>(
     }
     session.end(ending);
     close_bounded(stream).await;
+}
+
+/// Resolves once the person `guard` is for is contained; never for no guard. A `Site` stop
+/// closes no client session.
+async fn contained(guard: Option<crate::desired::guard::Guard>) {
+    use crate::desired::guard::Tripped;
+    use maknae_proto::desired::ResourceKind;
+    let Some(mut guard) = guard else {
+        return std::future::pending().await;
+    };
+    loop {
+        match guard.ended().await {
+            Tripped::Stopped(ResourceKind::User) => return,
+            Tripped::Closed
+            | Tripped::Stopped(ResourceKind::Site | ResourceKind::Agent | ResourceKind::Task) => {
+                tokio::time::sleep(crate::desired::guard::TASK_TICK).await;
+            }
+        }
+    }
 }
 
 /// The event of a request an agent made under a stop it had acknowledged applying.

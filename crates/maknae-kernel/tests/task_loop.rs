@@ -12897,3 +12897,115 @@ mod reattach_874 {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn every_request_from_a_contained_uid_or_citing_a_held_task_is_refused_at_the_pep() {
+    let sentinel = "sentinel-875-pep";
+    let w = world("pep-held", "user", true);
+    let id = w.submit("hobi", sentinel).await;
+    assert_eq!(w.claimed("hobi").await, id);
+    w.store().mark_unenrolled(&containing(&w, &[w.me]));
+    w.store().sweep();
+    assert_eq!(w.store().record(&id).unwrap().state, TaskState::Held);
+    let path = w.root.join(sentinel);
+    std::fs::write(&path, sentinel).unwrap();
+    let path = path.to_str().unwrap();
+    let web = || Verb::WebFetch {
+        url: maknae_proto::SecretText::new("https://sentinel-875-pep.example/"),
+        conversation: None,
+    };
+    let post = Verb::BoardPost {
+        post: maknae_proto::PostDraft {
+            kind: maknae_proto::PostKind::Note,
+            to: maknae_proto::Addressee::Board,
+            in_reply_to: None,
+            body: secret(sentinel),
+            attachments: vec![],
+        },
+    };
+    let report = Verb::TaskReport {
+        text: secret(sentinel),
+        seen_follow_ups: None,
+    };
+    for verb in [
+        read_page(path),
+        web(),
+        post,
+        submit("suga", sentinel),
+        report,
+    ] {
+        assert!(w.cannot_cite("hobi", verb.clone(), id).await, "{verb:?}");
+    }
+
+    let mut w = world_in("pep-contained", "adversary", PROMPTING, PLAIN, PLAIN);
+    w.agents.web = Some(Arc::new(maknae_config::WebConfig {
+        proxy: "127.0.0.1:8899".parse().unwrap(),
+        sites: vec![maknae_config::Site::parse("sentinel-875-pep.example").unwrap()],
+        max_bytes: 65_536,
+        timeout_ms: 15_000,
+        search: None,
+    }));
+    let file = w.root.join(sentinel);
+    std::fs::write(&file, sentinel).unwrap();
+    let path = file.to_str().unwrap();
+    for (verb, delegated) in [
+        (read_page(path), Some(file.as_path())),
+        (web(), None),
+        (
+            Verb::BoardList {
+                before: None,
+                new: false,
+            },
+            None,
+        ),
+        (submit("hobi", sentinel), None),
+        (
+            Verb::TaskList {
+                agent: "hobi".into(),
+                after: None,
+            },
+            None,
+        ),
+    ] {
+        let records = Records::new(0);
+        let raw = {
+            let _shared = STORE.read().await;
+            let (session, gate) = w.person_session();
+            w.serve(session, gate, verb.clone(), None, &records, delegated)
+                .await
+        };
+        let mut cursor = &raw[..];
+        let frame = common::read_answer(&mut cursor, 1 << 20).await;
+        let answer = frame
+            .ok()
+            .map(|f| maknae_proto::decode_response(&f).unwrap().result);
+        assert!(
+            answer.as_ref().is_none_or(unauthorized),
+            "{verb:?}: {answer:?}"
+        );
+        assert!(
+            !raw.windows(sentinel.len())
+                .any(|b| b == sentinel.as_bytes()),
+            "{verb:?}"
+        );
+        let trail = records.snapshot();
+        assert!(
+            trail
+                .iter()
+                .any(|r| r.outcome.result == "deny" && r.outcome.reason.contains("contained")),
+            "{verb:?}: {:?}",
+            trail.iter().map(|r| &r.outcome.reason).collect::<Vec<_>>()
+        );
+    }
+    let egress = Arc::new(KeyPaths::default());
+    let records = Records::new(0);
+    let got = w
+        .prompt_as_me(prompt_wiring(w.me, None, &egress), &records)
+        .await;
+    assert!(got.as_ref().is_none_or(unauthorized), "{got:?}");
+    assert!(egress.seen().is_empty());
+    assert!(records
+        .snapshot()
+        .iter()
+        .any(|r| r.outcome.result == "deny" && r.outcome.reason.contains("contained")));
+}

@@ -31,6 +31,8 @@ pub enum DenyCause {
     },
     /// The agent acted under a stop it acknowledged applying that is still in force.
     ActedUnder(AgentResource),
+    /// The person is contained.
+    Contained,
 }
 
 /// The fact source that could not answer, named in an infrastructure denial.
@@ -94,6 +96,7 @@ pub fn admit(
             }
         },
         Admission::MaknaeGroupMember if view.is_enrolled(uid) => Err(DenyCause::AgentAccount),
+        Admission::MaknaeGroupMember if view.contained(uid) => Err(DenyCause::Contained),
         Admission::MaknaeGroupMember => Ok(()),
     }
 }
@@ -220,6 +223,7 @@ pub fn cause_reason(c: &DenyCause) -> std::borrow::Cow<'static, str> {
             };
             return format!("acted under an acknowledged stop ({stop})").into();
         }
+        DenyCause::Contained => "contained",
     };
     fixed.into()
 }
@@ -263,7 +267,8 @@ pub fn cause_posture(c: &DenyCause) -> &'static str {
         | DenyCause::TaskOnClientChannel
         | DenyCause::Task { .. }
         | DenyCause::TaskNotWorking { .. }
-        | DenyCause::ActedUnder(_) => "unauthorized",
+        | DenyCause::ActedUnder(_)
+        | DenyCause::Contained => "unauthorized",
     }
 }
 
@@ -1171,6 +1176,31 @@ mod tests {
             ),
             Err(DenyCause::AgentAccount)
         );
+    }
+
+    #[test]
+    fn a_contained_person_is_refused_at_connect_and_admitted_once_released() {
+        let contained = crate::enrollment::Containing(enrolled(&[("hobi", HOBI)]), [JIN].into());
+        assert_eq!(
+            admit(
+                Admission::MaknaeGroupMember,
+                &ChannelPeer::Certless,
+                JIN,
+                &contained
+            ),
+            Err(DenyCause::Contained)
+        );
+        assert_eq!(
+            admit(
+                Admission::MaknaeGroupMember,
+                &ChannelPeer::Certless,
+                JIN,
+                &enrolled(&[("hobi", HOBI)])
+            ),
+            Ok(())
+        );
+        assert_eq!(cause_reason(&DenyCause::Contained), "contained");
+        assert_eq!(cause_posture(&DenyCause::Contained), "unauthorized");
     }
 
     #[test]
