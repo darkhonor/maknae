@@ -857,7 +857,13 @@ pub(crate) async fn disclose<S: AsyncWrite + Unpin, E: AuditEmit>(
         match crate::desired::unless_tripped(guard, write).await {
             Ok(done) => matches!(done, Ok(Ok(()))),
             Err(tripped) => {
-                incomplete(cfg, emit, intent, seq, &stopped(tripped)).await;
+                let mut cut = completion(intent, seq.next(), MutationStatus::Incomplete);
+                cut.outcome.reason =
+                    format!("{}; {}", stopped(tripped), account(Delivery::Unknown));
+                cut.outcome.posture = "unavailable".into();
+                if let Err(e) = emit.emit_within(&cut, AUDIT_APPEND_TIMEOUT).await {
+                    eprintln!("maknaed: AUDIT WRITE FAILED on a disclosure's completion: {e}");
+                }
                 return false;
             }
         }
@@ -2036,9 +2042,10 @@ mod tests {
                 MutationPhase::Completion,
                 MutationStatus::Incomplete,
                 "permit".to_string(),
-                "stopped (task-closed)".to_string()
+                "stopped (task-closed); metadata: delivery unknown".to_string()
             )
         );
+        assert_eq!(trail.last().unwrap().outcome.posture, "unavailable");
     }
     fn retired(stoppable: &Arc<std::sync::atomic::AtomicBool>) -> bool {
         stoppable.load(std::sync::atomic::Ordering::SeqCst)
