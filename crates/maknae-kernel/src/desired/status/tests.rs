@@ -122,6 +122,20 @@ fn a_member_lost_before_the_rest_is_named_once_and_the_last_with_the_kernel() {
 }
 
 #[test]
+fn the_kernels_channel_is_lost_when_the_last_answering_member_leaves_and_the_rest_are_lost() {
+    let s = both_answered();
+    let mut got = Vec::new();
+    for _ in 0..CONTROL_MISSED_MAX {
+        s.exchanged(&Component::Egress);
+        got.extend(s.tick());
+    }
+    assert_eq!(got, [Transition::Lost(Component::Proxy)]);
+    s.track(&set(&[Component::Proxy]));
+    assert_eq!(s.tick(), [Transition::KernelLost]);
+    assert!(s.tick().is_empty());
+}
+
+#[test]
 fn the_kernels_channel_is_not_lost_while_nothing_is_tracked() {
     let s = both_answered();
     ticks(&s, CONTROL_MISSED_MAX);
@@ -275,36 +289,9 @@ fn recorded(rec: &maknae_audit_append::AuditRecord) -> (&str, &str, &str, &str) 
     )
 }
 
-/// Runs `test` on a current-thread runtime in a thread of its own, failing once `WAIT` has
-/// passed: a recorder that never yields would starve the runtime's own timers.
-fn within_wait<F: std::future::Future<Output = ()> + 'static>(
-    test: impl FnOnce() -> F + Send + 'static,
-) {
-    const WAIT: Duration = Duration::from_secs(20);
-    let (done, finished) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(test());
-        let _ = done.send(());
-    });
-    match finished.recv_timeout(WAIT) {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("the test did not finish within {WAIT:?}")
-        }
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            if let Err(panic) = thread.join() {
-                std::panic::resume_unwind(panic);
-            }
-        }
-    }
-}
-
 #[test]
 fn a_projection_change_is_recorded_with_what_was_added_and_removed() {
-    within_wait(a_projection_change_is_recorded);
+    crate::test_fixtures::within_wait(a_projection_change_is_recorded);
 }
 
 async fn a_projection_change_is_recorded() {
@@ -383,7 +370,7 @@ fn the_latest_generation_wins_with_what_changed_since_the_last_read() {
 
 #[test]
 fn every_kind_of_resource_is_recorded_by_its_name() {
-    within_wait(every_kind_recorded);
+    crate::test_fixtures::within_wait(every_kind_recorded);
 }
 
 async fn every_kind_recorded() {
@@ -422,7 +409,7 @@ async fn every_kind_recorded() {
 
 #[test]
 fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled() {
-    within_wait(each_note_is_recorded);
+    crate::test_fixtures::within_wait(each_note_is_recorded);
 }
 
 async fn each_note_is_recorded() {

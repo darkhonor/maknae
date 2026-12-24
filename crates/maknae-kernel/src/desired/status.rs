@@ -111,7 +111,7 @@ impl Status {
         }
         let all_lost = !inner.entries.is_empty() && inner.entries.values().all(|e| e.lost);
         let mut transitions = std::mem::take(&mut inner.pending);
-        let kernel = all_lost && !inner.kernel_lost && !lost.is_empty();
+        let kernel = all_lost && !inner.kernel_lost;
         transitions.extend(lost.into_iter().map(Transition::Lost));
         if kernel {
             inner.kernel_lost = true;
@@ -125,8 +125,8 @@ impl Status {
         std::mem::take(&mut self.lock().pending)
     }
 
-    pub(crate) async fn woken(&self) {
-        self.woken.notified().await;
+    pub(crate) fn woken(&self) -> tokio::sync::futures::Notified<'_> {
+        self.woken.notified()
     }
 
     pub(crate) fn lost(&self, c: &Component) -> Option<bool> {

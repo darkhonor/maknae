@@ -365,13 +365,16 @@ pub(crate) fn poll_record(
 /// state it is answered with, and a report too far ahead is refused.
 fn acknowledged_state(
     desired: &crate::desired::Desired,
-    (agent, uid): (&AgentId, u32),
+    (agent, uid, seated): (&AgentId, u32, bool),
     ack: &Ack,
 ) -> Result<(Arc<State<AgentResource>>, bool), String> {
     let c = Component::Agent {
         agent: agent.clone(),
         uid,
     };
+    if seated {
+        desired.opened(&c, true);
+    }
     desired.status().exchanged(&c);
     match desired.acknowledged(&c, ack) {
         Acked::Refused => Err(format!(
@@ -671,20 +674,21 @@ where
             (rec, Payload::Notices(notices), "permit")
         }
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
-            let (state, stale) = match acknowledged_state(&agents.desired, (agent, uid), &ack) {
-                Ok(taken) => taken,
-                Err(refused) => {
-                    let control = state_audit(
-                        (agent, uid),
-                        ack.received,
-                        (&ack, false),
-                        Some("generation"),
-                    );
-                    let rec = record(("deny", &refused, "unauthorized"), &[], Some(control));
-                    emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
-                    return Flow::End;
-                }
-            };
+            let (state, stale) =
+                match acknowledged_state(&agents.desired, (agent, uid, seated), &ack) {
+                    Ok(taken) => taken,
+                    Err(refused) => {
+                        let control = state_audit(
+                            (agent, uid),
+                            ack.received,
+                            (&ack, false),
+                            Some("generation"),
+                        );
+                        let rec = record(("deny", &refused, "unauthorized"), &[], Some(control));
+                        emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
+                        return Flow::End;
+                    }
+                };
             let (result, posture) = state_outcome(reply);
             let control = state_audit((agent, uid), state.generation, (&ack, stale), None);
             let rec = record((result, &reason, posture), &[], Some(control));

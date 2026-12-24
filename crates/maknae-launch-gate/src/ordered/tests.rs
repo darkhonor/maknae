@@ -1988,9 +1988,9 @@ async fn a_second_control_session_displaces_the_first() {
         Ack {
             epoch: 7,
             received: 1,
-            applied: Applied::Through(1),
+            applied: Applied::Nothing,
         },
-        "what the first applied outlasts it"
+        "what the first read outlasts it, and what it applied does not"
     );
     assert!(closed(&mut first).await, "the first session is closed");
     assert!(h

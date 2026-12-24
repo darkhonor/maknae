@@ -609,8 +609,12 @@ async fn silence_withholds_nothing() {
     assert!(dial.opened().len() >= 2);
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_redial_backoff_starts_at_one_second_and_is_bounded_at_five() {
+#[test]
+fn the_redial_backoff_starts_at_one_second_and_is_bounded_at_five() {
+    crate::test_fixtures::within_wait_paused(redial_backoff);
+}
+
+async fn redial_backoff() {
     let (dial, _rx) = Dial::new();
     dial.refuse.store(true, Ordering::SeqCst);
     let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
@@ -1281,4 +1285,233 @@ async fn an_agent_still_enrolled_once_its_removal_is_dropped_is_no_longer_stoppe
     k.links.follow();
     assert!(!stopped_whole(&k, 2001));
     assert!(!egress_stops_hobi(&k));
+}
+
+#[test]
+fn a_silent_member_is_lost_at_the_sixth_period_of_the_ticker_and_not_before() {
+    crate::test_fixtures::within_wait_paused(silent_member_lost_on_time);
+}
+
+async fn silent_member_lost_on_time() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let ctl = crate::desired::control_for_test(
+        Arc::new(TaskStore::new()),
+        nobody(),
+        Arc::new(fresh()),
+        [(Component::Egress, dial as Arc<dyn StandingDial>)].into(),
+    );
+    let lost_at = CONTROL_POLL_EVERY * CONTROL_MISSED_MAX;
+    tokio::time::sleep(lost_at - Duration::from_millis(1)).await;
+    assert_eq!(ctl.status.lost(&Component::Egress), Some(false));
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!(ctl.status.lost(&Component::Egress), Some(true));
+}
+
+/// Egress only while `on`, and the proxy always, which no dial reaches.
+struct EgressWhile {
+    on: AtomicBool,
+}
+
+impl Wanting for EgressWhile {
+    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+        let mut wanted = BTreeSet::from([Component::Proxy]);
+        if self.on.load(Ordering::SeqCst) {
+            wanted.insert(Component::Egress);
+        }
+        wanted
+    }
+}
+
+/// A member's stop state that records every state it is given.
+#[derive(Default)]
+struct Recorded(Mutex<Vec<(u64, Vec<Resource>)>>);
+
+impl maknae_vault::standing::Apply for Recorded {
+    fn apply(
+        &self,
+        state: State<Resource>,
+    ) -> maknae_vault::standing::BoxFuture<'_, Result<(), ApplyFailure>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((state.generation, state.stopped));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn settled(&self) -> bool {
+        true
+    }
+
+    fn stop_everything(&self) -> maknae_vault::standing::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+impl Recorded {
+    async fn until(&self, what: &str, done: impl Fn(&[(u64, Vec<Resource>)]) -> bool) {
+        timeout(WAIT, async {
+            while !done(&self.0.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: {:?}", self.0.lock().unwrap()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_passed_ahead_that_returns_at_the_number_it_finished_applies_what_it_is_sent() {
+    use maknae_vault::standing::{serve_standing, Apply, Seat};
+    let seat = Arc::new(Seat::new());
+    let recorded = Arc::new(Recorded::default());
+    let apply: Arc<dyn Apply> = Arc::clone(&recorded) as _;
+    let (kernel, member) = tokio::io::duplex(1 << 16);
+    let earlier = tokio::spawn({
+        let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
+        async move { serve_standing(member, &seat, apply, LINK_IO_WITHIN).await }
+    });
+    let mut earlier_kernel = Member { io: kernel };
+    let ahead = State {
+        epoch: EPOCH,
+        generation: 2,
+        stopped: Vec::new(),
+    };
+    write_framed(&mut earlier_kernel.io, &StandingDown::State(ahead))
+        .await
+        .unwrap();
+    recorded
+        .until("the earlier state applied", |r| r.len() == 1)
+        .await;
+    drop(earlier_kernel);
+    timeout(WAIT, earlier).await.unwrap().unwrap();
+
+    let (dial, mut rx) = Dial::new();
+    tokio::spawn({
+        let seat = Arc::clone(&seat);
+        async move {
+            while let Some(mut io) = rx.recv().await {
+                let opening: EgressOrder = read_framed(&mut io).await.unwrap();
+                assert_eq!(opening, EgressOrder::Control);
+                let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
+                tokio::spawn(async move { serve_standing(io, &seat, apply, LINK_IO_WITHIN).await });
+            }
+        }
+    });
+    let wanting = Arc::new(EgressWhile {
+        on: AtomicBool::new(true),
+    });
+    let k = Kit::over(
+        fresh(),
+        nobody(),
+        Arc::clone(&wanting) as _,
+        Some(fixed(&[(Component::Egress, dial)])),
+    );
+    k.links.follow();
+    recorded
+        .until("passed ahead to 3 and applied", |r| {
+            r.last().is_some_and(|(g, _)| *g == 3)
+        })
+        .await;
+    wanting.on.store(false, Ordering::SeqCst);
+    k.links.follow();
+    k.cut(1);
+    wanting.on.store(true, Ordering::SeqCst);
+    k.links.follow();
+    recorded
+        .until("the returning state applied", |r| {
+            r.contains(&(3, vec![Resource::Task(run(1))]))
+        })
+        .await;
+}
+
+/// Dials only components `Desired` already holds, and records any it was asked for early.
+struct HeldFirst {
+    desired: Arc<Desired>,
+    dial: Arc<Dial>,
+    early: Mutex<Vec<Component>>,
+}
+
+impl Dialing for HeldFirst {
+    fn dial(&self, c: &Component) -> Option<Arc<dyn StandingDial>> {
+        if !self.desired.published_for_test().contains(c) {
+            self.early.lock().unwrap().push(c.clone());
+        }
+        Some(Arc::clone(&self.dial) as _)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_is_started_only_for_a_component_desired_already_holds() {
+    let (dial, _rx) = Dial::new();
+    let k = Kit::over(
+        fresh(),
+        nobody(),
+        fixed(&[(Component::Egress, Arc::clone(&dial))]),
+        None,
+    );
+    let first = Arc::new(HeldFirst {
+        desired: Arc::clone(&k.desired),
+        dial,
+        early: Mutex::default(),
+    });
+    k.links.dial(Arc::clone(&first) as _);
+    k.links.follow();
+    assert_eq!(k.links.running(), [Component::Egress].into());
+    assert_eq!(*first.early.lock().unwrap(), Vec::<Component>::new());
+}
+
+/// The first call sees egress wanted and waits, at most `HOLD`, for another follow to finish;
+/// every later call sees only the proxy.
+struct Racing {
+    calls: AtomicUsize,
+    other_done: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+const HOLD: Duration = Duration::from_millis(300);
+
+impl Wanting for Racing {
+    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = self.other_done.lock().unwrap().recv_timeout(HOLD);
+            BTreeSet::from([Component::Egress])
+        } else {
+            BTreeSet::from([Component::Proxy])
+        }
+    }
+}
+
+#[test]
+fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
+    let (done, other_done) = std::sync::mpsc::channel();
+    let racing = Arc::new(Racing {
+        calls: AtomicUsize::new(0),
+        other_done: std::sync::Mutex::new(other_done),
+    });
+    let (tx, _notes) = Notes::channel();
+    let desired = Arc::new(fresh());
+    let links = Arc::new(Links::new(
+        Arc::clone(&desired),
+        Arc::new(TaskStore::new()),
+        nobody(),
+        Arc::clone(&racing) as _,
+        tx,
+    ));
+    let earlier = std::thread::spawn({
+        let links = Arc::clone(&links);
+        move || links.follow()
+    });
+    while racing.calls.load(Ordering::SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    let later = std::thread::spawn({
+        let links = Arc::clone(&links);
+        move || {
+            links.follow();
+            let _ = done.send(());
+        }
+    });
+    earlier.join().unwrap();
+    later.join().unwrap();
+    assert_eq!(desired.published_for_test(), [Component::Proxy].into());
 }

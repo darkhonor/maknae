@@ -822,3 +822,45 @@ impl EnrollmentView for Swap {
         self.now().board(a)
     }
 }
+
+/// Runs `test` on a current-thread runtime in a thread of its own, failing once `WAIT` of wall
+/// time has passed: a task that never yields starves the runtime's own timers.
+pub(crate) fn within_wait<F: std::future::Future<Output = ()> + 'static>(
+    test: impl FnOnce() -> F + Send + 'static,
+) {
+    within_wait_on(false, test);
+}
+
+/// As `within_wait`, on paused time.
+pub(crate) fn within_wait_paused<F: std::future::Future<Output = ()> + 'static>(
+    test: impl FnOnce() -> F + Send + 'static,
+) {
+    within_wait_on(true, test);
+}
+
+fn within_wait_on<F: std::future::Future<Output = ()> + 'static>(
+    paused: bool,
+    test: impl FnOnce() -> F + Send + 'static,
+) {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(paused)
+            .build()
+            .unwrap()
+            .block_on(test());
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(WAIT) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the test did not finish within {WAIT:?}")
+        }
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}

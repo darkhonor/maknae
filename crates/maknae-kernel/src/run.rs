@@ -35326,6 +35326,26 @@ mod agent_listener_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_agent_seated_before_its_own_session_is_held_is_open_once_it_polls() {
+            let fx = enrolled_hobi("state-seat-before-held").await;
+            let own = crate::desired::Component::Agent {
+                agent: hobi(),
+                uid: HOBI_UID,
+            };
+            fx.reloader
+                .links
+                .reconcile(std::collections::BTreeSet::new());
+            let mut p = polling(&fx).await;
+            fx.reloader.links.follow();
+            assert!(!fx.reloader.desired.is_open(&own), "seated while not held");
+            state_on(&mut p.hobi, seen(&p.first)).await.unwrap();
+            assert!(fx.reloader.desired.is_open(&own));
+            stop_listening(p.run).await;
+            let desired = Arc::clone(&fx.reloader.desired);
+            until("the seat is left", || !desired.is_open(&own)).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn containing_an_agent_rings_it() {
             let fx = enrolled_hobi("state-contain-rings").await;
             let mut p = polling(&fx).await;
