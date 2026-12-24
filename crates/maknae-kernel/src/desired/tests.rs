@@ -50,12 +50,12 @@ fn fresh() -> (MemTaskBlobs, Desired) {
 }
 
 fn state(d: &Desired, c: &Component) -> (u64, Vec<Resource>) {
-    let s = d.member(c).borrow().clone();
+    let s = d.member(c).unwrap().borrow().clone();
     (s.generation, s.stopped.clone())
 }
 
 fn through(d: &Desired, c: &Component) -> Ack {
-    let g = d.member(c).borrow().generation;
+    let g = d.member(c).unwrap().borrow().generation;
     Ack {
         epoch: d.epoch(),
         received: g,
@@ -268,7 +268,7 @@ fn an_outbox_cut_for_a_run_that_landed_and_left_the_store_is_not_inserted_again(
 #[test]
 fn an_applied_that_retires_a_cut_publishes_that_components_next_generation_at_once() {
     let (_blobs, d) = one_cut();
-    let mut watch = d.member(&Component::Egress);
+    let mut watch = d.member(&Component::Egress).unwrap();
     watch.borrow_and_update();
     assert_eq!(
         d.acknowledged(&Component::Egress, &through(&d, &Component::Egress)),
@@ -442,7 +442,9 @@ fn a_projection_past_its_cap_is_coarsened_and_shrinks_on_acknowledgement() {
     };
     d.publish(&facts, cuts);
     assert_eq!(
-        *d.agent(&id("hobi"), Component::test_uid("hobi")).stopped,
+        *d.agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
+            .stopped,
         [AgentResource::Agent]
     );
     let member = state(&d, &Component::Egress).1;
@@ -459,12 +461,14 @@ fn a_projection_past_its_cap_is_coarsened_and_shrinks_on_acknowledgement() {
     }
     assert_eq!(
         d.agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
             .stopped
             .len(),
         AGENT_STOPPED_MAX - 100
     );
     assert!(!d
         .agent(&id("hobi"), Component::test_uid("hobi"))
+        .unwrap()
         .stopped
         .contains(&AgentResource::Agent));
     let member = state(&d, &Component::Egress).1;
@@ -553,12 +557,12 @@ fn asking_after_a_component_that_is_not_held_keeps_nothing_for_it() {
     let (_blobs, d) = one_cut();
     let hobi = Component::agent_named("hobi");
     let helper = Component::helper_named("hobi");
-    assert_eq!(d.member(&helper).borrow().generation, 0);
+    assert!(d.member(&helper).is_none());
     assert_eq!(d.generation(&helper), 0);
     let Component::Agent { agent, uid } = &hobi else {
         unreachable!()
     };
-    assert!(d.agent(agent, *uid).stopped.is_empty());
+    assert!(d.agent(agent, *uid).is_none());
     let ack = Ack {
         epoch: d.epoch(),
         received: 7,
@@ -709,7 +713,7 @@ fn a_restart_republishes_the_same_generations_with_the_same_content_under_a_new_
     let (blobs, d) = one_cut();
     d.save().unwrap();
     let again = open(&blobs, EPOCH + 1);
-    let s = again.member(&Component::Egress).borrow().clone();
+    let s = again.member(&Component::Egress).unwrap().borrow().clone();
     assert_eq!((s.epoch, s.generation), (EPOCH + 1, 1));
     assert_eq!(s.stopped, [Resource::Task(run(1, 1))]);
     again.reconcile(egress_proxy());
@@ -884,7 +888,9 @@ fn site_reaches_every_component_by_injection() {
         all.len()
     );
     assert_eq!(
-        *d.agent(&id("hobi"), Component::test_uid("hobi")).stopped,
+        *d.agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
+            .stopped,
         [AgentResource::Site]
     );
     for c in all.iter().filter(|c| !matches!(c, Component::Agent { .. })) {
@@ -948,7 +954,7 @@ async fn the_refresher_publishes_on_a_wake_a_stop_and_each_poll() {
     );
     let view: Arc<dyn EnrollmentView> =
         Arc::new(crate::enrollment::FixedEnrollment(Default::default()));
-    let mut egress = d.member(&Component::Egress);
+    let mut egress = d.member(&Component::Egress).unwrap();
     let refresher = tokio::spawn(Arc::clone(&d).run(Arc::clone(&tasks), view));
     tokio::time::sleep(Duration::from_millis(1)).await;
     d.inject_site(true);

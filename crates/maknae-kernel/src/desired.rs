@@ -749,12 +749,13 @@ impl Desired {
     }
 
     /// `c`'s state; one that is not held is told nothing and gets no entry.
-    pub fn member(&self, c: &Component) -> watch::Receiver<Arc<State<Resource>>> {
+    /// `None` when `c` is not held.
+    pub fn member(&self, c: &Component) -> Option<watch::Receiver<Arc<State<Resource>>>> {
         let mut inner = self.lock();
         if !inner.held.contains(c) {
-            return watch::channel(Arc::new(self.nothing())).1;
+            return None;
         }
-        inner.published(self.epoch, c).member.subscribe()
+        Some(inner.published(self.epoch, c).member.subscribe())
     }
 
     /// The generation `c` was last published at, 0 when it is not held.
@@ -766,24 +767,17 @@ impl Desired {
         inner.published(self.epoch, c).generation
     }
 
-    pub fn agent(&self, a: &AgentId, uid: u32) -> Arc<State<AgentResource>> {
+    /// `None` when the agent's own component is not held.
+    pub fn agent(&self, a: &AgentId, uid: u32) -> Option<Arc<State<AgentResource>>> {
         let c = Component::Agent {
             agent: a.clone(),
             uid,
         };
         let mut inner = self.lock();
         if !inner.held.contains(&c) {
-            return Arc::new(self.nothing());
+            return None;
         }
-        Arc::clone(&inner.published(self.epoch, &c).agent)
-    }
-
-    fn nothing<T>(&self) -> State<T> {
-        State {
-            epoch: self.epoch,
-            generation: 0,
-            stopped: Vec::new(),
-        }
+        Some(Arc::clone(&inner.published(self.epoch, &c).agent))
     }
 
     /// On `Retired` the component's next projection is already published.

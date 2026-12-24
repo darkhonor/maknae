@@ -34616,7 +34616,14 @@ mod agent_listener_tests {
 
         fn no_member_stops_hobi(fx: &Fx) {
             for c in three() {
-                let stopped = fx.reloader.desired.member(&c).borrow().stopped.clone();
+                let stopped = fx
+                    .reloader
+                    .desired
+                    .member(&c)
+                    .unwrap()
+                    .borrow()
+                    .stopped
+                    .clone();
                 assert!(
                     !stopped.contains(&Resource::Agent("hobi".into())),
                     "{c:?}: {stopped:?}"
@@ -34670,6 +34677,7 @@ mod agent_listener_tests {
                 .reloader
                 .desired
                 .agent(&hobi(), HOBI_UID)
+                .unwrap()
                 .stopped
                 .contains(&maknae_proto::desired::AgentResource::Agent));
         }
@@ -34747,7 +34755,7 @@ mod agent_listener_tests {
                 uid: HOBI_UID
             }));
             no_member_stops_hobi(&m.fx);
-            let moved = m.fx.reloader.desired.agent(&hobi(), 2002);
+            let moved = m.fx.reloader.desired.agent(&hobi(), 2002).unwrap();
             assert!(
                 !moved
                     .stopped
@@ -35123,14 +35131,46 @@ mod agent_listener_tests {
             fx.reloader
                 .links
                 .reconcile(std::collections::BTreeSet::new());
-            let mut p = polling(&fx).await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            until("seated", || agents.control.sessions.seated().len() == 1).await;
             fx.reloader.links.follow();
             assert!(!fx.reloader.desired.is_open(&own), "seated while not held");
-            state_on(&mut p.hobi, seen(&p.first)).await.unwrap();
+            state_on(&mut hobi, first_poll()).await.unwrap();
             assert!(fx.reloader.desired.is_open(&own));
-            stop_listening(p.run).await;
+            stop_listening(run).await;
             let desired = Arc::clone(&fx.reloader.desired);
             until("the seat is left", || !desired.is_open(&own)).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_whose_agent_is_not_held_is_sent_no_state_and_ends_the_session() {
+            let fx = enrolled_hobi("state-poll-not-held").await;
+            fx.reloader
+                .links
+                .reconcile(std::collections::BTreeSet::new());
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            send_state_poll(&mut hobi, first_poll()).await;
+            assert_eq!(down(&mut hobi).await, None);
+            until("the session has ended", || endings(&emit).len() == 1).await;
+            stop_listening(run).await;
+            let refused = format!("state poll: agent hobi on uid {HOBI_UID} is not held");
+            let polls = state_polls(&emit);
+            assert_eq!(polls.len(), 1, "{polls:?}");
+            assert_eq!(
+                (
+                    polls[0].0.as_str(),
+                    polls[0].1.as_str(),
+                    polls[0].2.as_str()
+                ),
+                ("deny", refused.as_str(), "unauthorized")
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -35265,7 +35305,7 @@ mod agent_listener_tests {
             let emit = Arc::new(Recorder::default());
             let agents = admission(&fx);
             stopped_for_hobi(&fx);
-            let state = fx.reloader.desired.agent(&hobi(), HOBI_UID);
+            let state = fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap();
             let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
                 .with_lifetime(Duration::from_millis(1));
             std::thread::sleep(Duration::from_millis(5));
@@ -35345,6 +35385,7 @@ mod agent_listener_tests {
                 .reloader
                 .desired
                 .agent(&super::hobi(), HOBI_UID)
+                .unwrap()
                 .generation;
             assert_eq!(
                 state_polls(&emit),
@@ -37161,6 +37202,7 @@ mod task_sweep_tests {
         assert!(b
             .desired
             .agent(&hobi, 2001)
+            .unwrap()
             .stopped
             .contains(&AgentResource::Agent));
         let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())

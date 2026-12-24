@@ -110,6 +110,18 @@ impl ControlSessions {
         }
     }
 
+    /// Calls `holding` under the seats lock if `session_id` still holds `agent`'s seat.
+    fn while_seated(&self, agent: &AgentId, session_id: u64, holding: impl FnOnce()) {
+        let seats = self.seats();
+        if seats
+            .get(agent)
+            .and_then(|seat| seat.holder.as_ref())
+            .is_some_and(|(id, _)| *id == session_id)
+        {
+            holding();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn seated(&self) -> Vec<(AgentId, u64)> {
         let mut seated: Vec<_> = self
@@ -323,33 +335,45 @@ pub(crate) fn poll_record(
     rec
 }
 
+/// Why a state poll is refused, and the audit code that names it.
+type Refusal = (String, Option<&'static str>);
+
 /// The agent's state once its acknowledgement is taken, and whether a claim of what it
 /// applied was left untaken as stale: a retirement or a pass has already published the
 /// state it is answered with, and a report too far ahead is refused.
 fn acknowledged_state(
     desired: &crate::desired::Desired,
-    (agent, uid, seated): (&AgentId, u32, bool),
+    (agent, uid, seat): (&AgentId, u32, Option<(&ControlSessions, u64)>),
     ack: &Ack,
-) -> Result<(Arc<State<AgentResource>>, bool), String> {
+) -> Result<(Arc<State<AgentResource>>, bool), Refusal> {
     let c = Component::Agent {
         agent: agent.clone(),
         uid,
     };
-    if seated {
-        desired.opened(&c, true);
+    if let Some((seats, session_id)) = seat {
+        seats.while_seated(agent, session_id, || desired.opened(&c, true));
     }
     desired.status().exchanged(&c);
-    match desired.acknowledged(&c, ack) {
-        Acked::Refused => Err(format!(
-            "state poll refused: generation {} is beyond the kernel's {} by more than {}",
-            ack.received,
-            desired.agent(agent, uid).generation,
-            crate::desired::RECEIVED_AHEAD_MAX
+    let acked = desired.acknowledged(&c, ack);
+    let Some(state) = desired.agent(agent, uid) else {
+        let why = format!(
+            "state poll: agent {} on uid {uid} is not held",
+            agent.as_str()
+        );
+        return Err((why, None));
+    };
+    match acked {
+        Acked::Refused => Err((
+            format!(
+                "state poll refused: generation {} is beyond the kernel's {} by more than {}",
+                ack.received,
+                state.generation,
+                crate::desired::RECEIVED_AHEAD_MAX
+            ),
+            Some("generation"),
         )),
-        Acked::Resend => Ok((desired.agent(agent, uid), ack.applied != Applied::Nothing)),
-        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {
-            Ok((desired.agent(agent, uid), false))
-        }
+        Acked::Resend => Ok((state, ack.applied != Applied::Nothing)),
+        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => Ok((state, false)),
     }
 }
 
@@ -619,21 +643,17 @@ where
     };
     let (rec, payload, result) = match reply {
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
-            let (state, stale) =
-                match acknowledged_state(&agents.desired, (agent, uid, seated), &ack) {
-                    Ok(taken) => taken,
-                    Err(refused) => {
-                        let control = state_audit(
-                            (agent, uid),
-                            ack.received,
-                            (&ack, false),
-                            Some("generation"),
-                        );
-                        let rec = record(("deny", &refused, "unauthorized"), Some(control));
-                        emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
-                        return Flow::End;
-                    }
-                };
+            let seat = seated.then_some((&*agents.control.sessions, session_id));
+            let (state, stale) = match acknowledged_state(&agents.desired, (agent, uid, seat), &ack)
+            {
+                Ok(taken) => taken,
+                Err((refused, code)) => {
+                    let control = state_audit((agent, uid), ack.received, (&ack, false), code);
+                    let rec = record(("deny", &refused, "unauthorized"), Some(control));
+                    emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
+                    return Flow::End;
+                }
+            };
             let (result, posture) = state_outcome(reply);
             let control = state_audit((agent, uid), state.generation, (&ack, stale), None);
             let rec = record((result, &reason, posture), Some(control));
@@ -1146,6 +1166,27 @@ mod tests {
     use super::*;
     use maknae_security::Verdict;
     use std::time::Instant;
+
+    #[test]
+    fn only_the_session_holding_the_seat_acts_while_seated() {
+        let sessions = ControlSessions::default();
+        let hobi = AgentId::parse("hobi").unwrap();
+        let acted = |id| {
+            let mut acted = false;
+            sessions.while_seated(&hobi, id, || acted = true);
+            acted
+        };
+        assert!(!acted(1), "no seat yet");
+        let (_first, first_turn) = sessions.seat(&hobi, 1, || {});
+        assert!(acted(1));
+        let (_second, second_turn) = sessions.seat(&hobi, 2, || {});
+        assert!(!acted(1), "displaced");
+        assert!(acted(2));
+        sessions.unseat(&hobi, 1, first_turn, || {});
+        assert!(acted(2), "a displaced session leaving vacates nothing");
+        sessions.unseat(&hobi, 2, second_turn, || {});
+        assert!(!acted(2), "left");
+    }
 
     struct Fixed(Verdict, Option<&'static str>);
 
