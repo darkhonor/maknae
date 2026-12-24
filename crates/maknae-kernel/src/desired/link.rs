@@ -37,10 +37,6 @@ pub type StandingIo = Box<dyn OrderIo>;
 /// How the kernel reaches one member's control endpoint.
 pub trait StandingDial: Send + Sync {
     fn open(&self) -> BoxFuture<'_, Result<StandingIo, String>>;
-    /// The uid the member is reached at, where the component names no fixed account.
-    fn endpoint(&self) -> Option<u32> {
-        None
-    }
 }
 
 /// A launch member's order endpoint, on which the standing session opens with `RunUp::Control`.
@@ -186,10 +182,6 @@ impl StandingDial for Late {
             dial.open().await
         })
     }
-
-    fn endpoint(&self) -> Option<u32> {
-        self.uid
-    }
 }
 
 /// The daemon's members: the launch members on a launcher host, egress at its uid when it is
@@ -300,7 +292,6 @@ impl Wanting for Fixed {
 /// One component's answers, judged and noted: what persists across its sessions.
 pub(crate) struct Exchange {
     c: Component,
-    from: Option<u32>,
     notes: Notes,
     first_received: Option<(u64, Instant)>,
     still_running: Option<u64>,
@@ -321,10 +312,9 @@ fn above(last: &mut Option<u64>, generation: u64, kernel: u64) -> bool {
 }
 
 impl Exchange {
-    pub(crate) fn new(c: Component, from: Option<u32>, notes: Notes) -> Self {
+    pub(crate) fn new(c: Component, notes: Notes) -> Self {
         Self {
             c,
-            from,
             notes,
             first_received: None,
             still_running: None,
@@ -354,7 +344,8 @@ impl Exchange {
     /// Hands one answer to `Desired` and notes what it says, each failure or late apply once
     /// per generation, rising, and never above the kernel's own generation.
     pub(crate) fn ack(&mut self, desired: &Desired, ack: &Ack) -> Acked {
-        let acked = desired.acknowledged_from(&self.c, self.from, ack);
+        desired.status().exchanged(&self.c);
+        let acked = desired.acknowledged(&self.c, ack);
         let kernel = desired.generation(&self.c);
         let ours = ack.epoch == desired.epoch();
         let claim = Some((*ack, acked == Acked::Resend));
@@ -524,7 +515,7 @@ async fn session(
 /// `LINK_REDIAL_FIRST` after a session that was answered, and doubles from there after each
 /// one that was not, to `LINK_REDIAL_MAX`.
 async fn link(c: Component, dial: Arc<dyn StandingDial>, desired: Arc<Desired>, notes: Notes) {
-    let mut exchange = Exchange::new(c.clone(), dial.endpoint(), notes);
+    let mut exchange = Exchange::new(c.clone(), notes);
     let mut backoff = LINK_REDIAL_FIRST;
     loop {
         if desired.spent(&c) {
@@ -549,9 +540,8 @@ async fn link(c: Component, dial: Arc<dyn StandingDial>, desired: Arc<Desired>, 
 
 #[derive(Default)]
 struct Held {
-    running: BTreeMap<Component, (Option<u32>, AbortOnDrop)>,
+    running: BTreeMap<Component, AbortOnDrop>,
     wanted: BTreeSet<Component>,
-    agents: BTreeMap<Component, u32>,
     retiring: BTreeSet<Component>,
     seated: BTreeMap<u32, (u64, Arc<tokio::sync::Notify>)>,
     seats: u64,
@@ -615,15 +605,14 @@ impl Links {
     /// `Desired::reconcile`.
     pub(crate) fn reconcile(&self, wanted: BTreeMap<Component, Arc<dyn StandingDial>>) {
         self.desired.refresh(&self.tasks, &*self.view);
-        let agents: BTreeMap<Component, u32> = self
+        let agents: BTreeSet<Component> = self
             .view
             .agents()
             .into_iter()
-            .map(|(a, uid)| (Component::Agent(a), uid))
+            .map(|(a, _)| Component::Agent(a))
             .collect();
         let mut held = self.lock();
-        let next: BTreeSet<Component> = wanted.keys().chain(agents.keys()).cloned().collect();
-        held.agents = agents;
+        let next: BTreeSet<Component> = wanted.keys().cloned().chain(agents).collect();
         let earlier: BTreeSet<Component> = self
             .desired
             .held()
@@ -654,23 +643,15 @@ impl Links {
         held.retiring.retain(|c| !next.contains(c));
         held.wanted = next;
         for (c, dial) in &wanted {
-            let endpoint = dial.endpoint();
-            match held.running.get(c) {
-                Some((now, _)) if *now == endpoint => continue,
-                Some(_) => {
-                    held.running.remove(c);
-                    self.desired.status().reset(c);
-                }
-                None => {}
+            if !held.running.contains_key(c) {
+                let task = link(
+                    c.clone(),
+                    Arc::clone(dial),
+                    Arc::clone(&self.desired),
+                    self.notes.clone(),
+                );
+                held.running.insert(c.clone(), AbortOnDrop::spawn(task));
             }
-            let task = link(
-                c.clone(),
-                Arc::clone(dial),
-                Arc::clone(&self.desired),
-                self.notes.clone(),
-            );
-            held.running
-                .insert(c.clone(), (endpoint, AbortOnDrop::spawn(task)));
         }
         let retiring: Vec<Component> = held.retiring.iter().cloned().collect();
         for c in retiring {
@@ -678,14 +659,13 @@ impl Links {
                 continue;
             }
             if let Some(dial) = self.wanting.dial(&c, &*self.view) {
-                let endpoint = dial.endpoint();
                 let task = link(
                     c.clone(),
                     dial,
                     Arc::clone(&self.desired),
                     self.notes.clone(),
                 );
-                held.running.insert(c, (endpoint, AbortOnDrop::spawn(task)));
+                held.running.insert(c, AbortOnDrop::spawn(task));
             }
         }
         self.settle(&mut held);
@@ -700,7 +680,6 @@ impl Links {
         let Held {
             running,
             wanted,
-            agents,
             retiring,
             seated,
             ..
@@ -713,12 +692,7 @@ impl Links {
             .cloned()
             .chain(seated.keys().map(|uid| Component::PersonHelper(*uid)))
             .collect();
-        let endpoints = running
-            .iter()
-            .filter_map(|(c, (endpoint, _))| Some((c.clone(), (*endpoint)?)))
-            .chain(agents.iter().map(|(c, uid)| (c.clone(), *uid)))
-            .collect();
-        let changes = self.desired.reconcile_at(all, endpoints);
+        let changes = self.desired.reconcile(all);
         super::ring(&self.tasks, &changes);
     }
 
