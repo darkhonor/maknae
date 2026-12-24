@@ -118,6 +118,10 @@ files = [
   "crates/maknae-kernel/src/desired.rs",
   "crates/maknae-kernel/src/desired/project.rs",
   "crates/maknae-kernel/src/desired/store.rs",
+  # #875: the standing link to each member and which of them still answer; a wrong arm
+  # drops a link that still owes a cut, or reports a silent member as answering.
+  "crates/maknae-kernel/src/desired/link.rs",
+  "crates/maknae-kernel/src/desired/status.rs",
   # #695: the board store's write-through and cursor rules; a wrong arm loses a post or
   # moves a reader's cursor past a post it was never sent.
   "crates/maknae-kernel/src/board.rs",
@@ -1233,6 +1237,14 @@ path = "crates/maknae-kernel/src/desired/tests.rs"
 why = "#875: the desired state's unit tests, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
+path = "crates/maknae-kernel/src/desired/link/tests.rs"
+why = "#875: the standing links' unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/status/tests.rs"
+why = "#875: liveness and the control records' unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
 path = "crates/maknae-kernel/src/task/tests/agents.rs"
 why = "#875: the agents' own sessions in the desired state over a real task store, a #[cfg(test)] module in its own file; report-only test code"
 
@@ -1729,6 +1741,10 @@ why = "crate rustdoc and module declarations only; no executable production regi
 [[t3]]
 path = "bins/maknae-launch/src/podman/mod.rs"
 why = "#807: module rustdoc and declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/for_test.rs"
+why = "#875: the control plane as boot wires it over the dials a test gives, for the end-to-end tests; compiled only under the test-support feature, as launch_for_test.rs; fixture code with no production regions"
 
 [[t3]]
 path = "crates/maknae-kernel/src/launch_for_test.rs"

@@ -353,7 +353,9 @@ fn acknowledged_state(
     agent: &AgentId,
     ack: &maknae_proto::desired::Ack,
 ) -> Result<Arc<State<AgentResource>>, String> {
-    match desired.acknowledged(&Component::Agent(agent.clone()), ack) {
+    let c = Component::Agent(agent.clone());
+    desired.status().exchanged(&c);
+    match desired.acknowledged(&c, ack) {
         Acked::Refused => Err(format!(
             "state poll refused: generation {} is beyond the kernel's {} by more than {}",
             ack.received,

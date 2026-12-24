@@ -510,7 +510,7 @@ fn admission(
             .with_cut_log(Arc::clone(&desired) as Arc<dyn maknae_kernel::CutLog>),
     );
     let view = Arc::new(maknae_kernel::SnapshotEnrollment(Arc::clone(pdp)));
-    desired.follow_enrollment(&tasks, &*view);
+    maknae_kernel::desired::follow_once(&desired, &tasks, Arc::clone(&view) as _);
     let refresher = maknae_launch_gate::AbortOnDrop::spawn(
         Arc::clone(&desired).run(Arc::clone(&tasks), Arc::clone(&view) as _),
     );

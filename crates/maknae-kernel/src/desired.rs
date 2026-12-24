@@ -13,12 +13,21 @@ use crate::enrollment::EnrollmentView;
 use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
 use crate::task_store::{StoreError, TaskBlobs};
 
+#[cfg(any(test, feature = "test-support"))]
+mod for_test;
+pub(crate) mod link;
 mod project;
+pub(crate) mod status;
 mod store;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use for_test::{control_for_test, follow_once, ControlForTest, Kept};
+#[cfg(any(test, feature = "test-support"))]
+pub use link::{StandingDial, StandingIo};
 pub use project::{project, Projection};
+pub use status::{Status, Transition};
 pub use store::{CONTROL, CONTROL_RECORD_MAX};
 
 /// Cuts one component may owe for one agent before they fold into one `Agent` entry.
@@ -229,6 +238,16 @@ impl AckedStops {
     }
 }
 
+/// A resource as the control records name it.
+pub(crate) fn resource_name(r: &Resource) -> String {
+    match r {
+        Resource::Task(run) => format!("task {} run {}", run.task, run.run),
+        Resource::Agent(a) => format!("agent {a}"),
+        Resource::User(uid) => format!("user {uid}"),
+        Resource::Site => "site".into(),
+    }
+}
+
 fn whole_of(set: &BTreeSet<AgentResource>) -> Option<ResourceKind> {
     if set.contains(&AgentResource::Site) {
         Some(ResourceKind::Site)
@@ -252,6 +271,8 @@ struct Inner {
     cuts_saved: u64,
     dirty: BTreeSet<Component>,
     acked: BTreeMap<AgentId, AckedStops>,
+    /// Each component published since the recorder last read, with what it held before.
+    unrecorded: BTreeMap<Component, (u64, Vec<Resource>)>,
 }
 
 impl Inner {
@@ -338,10 +359,25 @@ impl Inner {
             }
         }
         let change = self.published(epoch, c).offer(epoch, c, next);
-        if change.is_some() {
+        if let Some(change) = &change {
             self.dirty.insert(c.clone());
+            if !self.unrecorded.contains_key(c) {
+                let mut before = self.published(epoch, c).content.resources(c);
+                before.retain(|r| !change.added.contains(r));
+                before.extend(change.removed.iter().cloned());
+                let was = change.generation.saturating_sub(1);
+                self.unrecorded.insert(c.clone(), (was, before));
+            }
         }
         change
+    }
+
+    fn unrecorded_as_is(&mut self, epoch: u64, c: &Component) {
+        if !self.unrecorded.contains_key(c) {
+            let p = self.published(epoch, c);
+            let before = (p.generation, p.content.resources(c));
+            self.unrecorded.insert(c.clone(), before);
+        }
     }
 
     fn publish_held(&mut self, epoch: u64) -> Vec<Change> {
@@ -391,6 +427,8 @@ pub struct Desired {
     kernel: watch::Sender<Arc<Vec<Resource>>>,
     wake: tokio::sync::Notify,
     unsaved: tokio::sync::Notify,
+    changed: tokio::sync::Notify,
+    status: Arc<Status>,
     #[cfg(any(test, feature = "test-support"))]
     site: std::sync::atomic::AtomicBool,
 }
@@ -423,6 +461,8 @@ impl Desired {
             kernel,
             wake: tokio::sync::Notify::new(),
             unsaved: tokio::sync::Notify::new(),
+            changed: tokio::sync::Notify::new(),
+            status: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             site: std::sync::atomic::AtomicBool::new(false),
         })
@@ -458,27 +498,6 @@ impl Desired {
         self.reconcile_with(|_| held)
     }
 
-    /// Each agent's own session is linked while it is enrolled; every other component is
-    /// left as it is.
-    pub fn reconcile_agents(&self, agents: impl IntoIterator<Item = AgentId>) -> Vec<Change> {
-        let agents: Vec<Component> = agents.into_iter().map(Component::Agent).collect();
-        self.reconcile_with(|held| {
-            held.iter()
-                .filter(|c| !matches!(c, Component::Agent(_)))
-                .cloned()
-                .chain(agents)
-                .collect()
-        })
-    }
-
-    /// Publishes inline what the store and the view now say, then links each enrolled
-    /// agent's session; every agent whose state changed is rung.
-    pub fn follow_enrollment(&self, tasks: &TaskStore, view: &dyn EnrollmentView) {
-        self.refresh(tasks, view);
-        let changes = self.reconcile_agents(view.agents().into_iter().map(|(a, _)| a));
-        ring(tasks, &changes);
-    }
-
     fn reconcile_with(
         &self,
         next: impl FnOnce(&BTreeSet<Component>) -> BTreeSet<Component>,
@@ -512,6 +531,7 @@ impl Desired {
             inner.publish_held(self.epoch)
         };
         self.unsaved.notify_one();
+        self.changed.notify_one();
         changes
     }
 
@@ -560,6 +580,9 @@ impl Desired {
             changes
         };
         self.unsaved.notify_one();
+        if !changes.is_empty() {
+            self.changed.notify_one();
+        }
         changes
     }
 
@@ -621,6 +644,8 @@ impl Desired {
                 let Some(to) = next else {
                     return Acked::Refused;
                 };
+                inner.unrecorded_as_is(epoch, c);
+                let p = inner.published(epoch, c);
                 p.generation = to;
                 p.send(epoch, c);
                 inner.dirty.insert(c.clone());
@@ -657,10 +682,70 @@ impl Desired {
             }
         };
         self.unsaved.notify_one();
-        if let Acked::Retired(_) = acked {
-            self.wake.notify_one();
+        match acked {
+            Acked::Retired(_) => {
+                self.wake.notify_one();
+                self.changed.notify_one();
+            }
+            Acked::Passed { .. } => self.changed.notify_one(),
+            Acked::Resend | Acked::Kept | Acked::Refused => {}
         }
         acked
+    }
+
+    /// Every generation published since the last call, latest wins per component, with what
+    /// it gained and lost against the one last read.
+    pub(crate) fn take_changes(&self) -> Vec<Change> {
+        let mut inner = self.lock();
+        let unrecorded = std::mem::take(&mut inner.unrecorded);
+        let epoch = self.epoch;
+        unrecorded
+            .into_iter()
+            .filter_map(|(c, (was, before))| {
+                let p = inner.published(epoch, &c);
+                let after = p.content.resources(&c);
+                (p.generation != was).then(|| Change {
+                    generation: p.generation,
+                    added: after
+                        .iter()
+                        .filter(|r| !before.contains(r))
+                        .cloned()
+                        .collect(),
+                    removed: before
+                        .iter()
+                        .filter(|r| !after.contains(r))
+                        .cloned()
+                        .collect(),
+                    component: c,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    pub fn status(&self) -> &Arc<Status> {
+        &self.status
+    }
+
+    /// Whether `c` still owes a cut or a backlog entry.
+    pub(crate) fn owes(&self, c: &Component) -> bool {
+        let inner = self.lock();
+        inner.cuts.values().any(|cut| cut.owed.contains(c))
+            || inner.backlog.0.iter().any(|(b, _)| b == c)
+    }
+
+    /// Every component a stored cut or backlog entry is owed by.
+    pub(crate) fn owing(&self) -> BTreeSet<Component> {
+        let inner = self.lock();
+        inner
+            .cuts
+            .values()
+            .flat_map(|cut| cut.owed.iter().cloned())
+            .chain(inner.backlog.0.iter().map(|(c, _)| c.clone()))
+            .collect()
     }
 
     /// What a request from `agent` other than its poll acts under: every stop of the agent
@@ -685,7 +770,6 @@ impl Desired {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn held(&self) -> BTreeSet<Component> {
         self.lock().held.clone()
     }
@@ -819,7 +903,7 @@ impl Desired {
     }
 }
 
-fn ring(tasks: &TaskStore, changes: &[Change]) {
+pub(crate) fn ring(tasks: &TaskStore, changes: &[Change]) {
     for change in changes {
         if let Component::Agent(a) = &change.component {
             tasks.ring(a);

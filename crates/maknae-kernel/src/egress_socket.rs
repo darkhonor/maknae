@@ -560,7 +560,6 @@ fn frame_of(
 
 /// The kernel's orders to the Egress Daemon (#874): one per connection, on its control-plane
 /// endpoint, to a server whose leaf names the egress role and whose socket is `_maknae-egress`'s.
-#[cfg(any(test, feature = "test-support"))]
 pub struct EgressControl {
     end: maknae_vault::MemberEnd,
     path: PathBuf,
@@ -573,7 +572,6 @@ pub struct EgressControl {
 pub const EGRESS_ORDER_WITHIN: Duration =
     Duration::from_millis(maknae_config::FORGE_CALL_TIMEOUT_MS + maknae_config::DEADLINE_MARGIN_MS);
 
-#[cfg(any(test, feature = "test-support"))]
 impl EgressControl {
     /// `egress_uid` is `_maknae-egress`'s, resolved by the caller.
     pub fn new(
@@ -604,6 +602,7 @@ impl EgressControl {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn revoke(
         &self,
         req: maknae_proto::RevokeRequest,
@@ -614,6 +613,22 @@ impl EgressControl {
             .await
             .map_err(|e| EgressFailure::Transport(format!("egress control: {e:?}")))?;
         order(stream, maknae_proto::EgressOrder::Revoke(req)).await
+    }
+}
+
+/// The standing session runs on the control endpoint, opened with `EgressOrder::Control`.
+impl crate::desired::link::StandingDial for EgressControl {
+    fn open(
+        &self,
+    ) -> crate::launch_order::BoxFuture<'_, Result<crate::desired::link::StandingIo, String>> {
+        Box::pin(async move {
+            let stream = self
+                .end
+                .connect(&self.path, &self.client, &self.trust)
+                .await
+                .map_err(|e| format!("egress control: {e:?}"))?;
+            Ok(Box::new(stream) as crate::desired::link::StandingIo)
+        })
     }
 }
 
@@ -1928,6 +1943,36 @@ mod tests {
                     maknae_proto::SEALED_KEY_MIN_BYTES
                 ])
                 .unwrap(),
+            }
+        }
+
+        #[tokio::test]
+        async fn the_kernel_dials_egress_control_in_production() {
+            use crate::desired::link::StandingDial;
+            let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+            let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
+            let trust = maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let (_dir, client) = offline_client(&ca);
+            let me = maknae_io::effective_uid();
+            let control = EgressControl::new(me, client, Arc::clone(&trust));
+            assert_eq!(
+                control.path,
+                PathBuf::from(maknae_config::EGRESS_CONTROL_SOCKET)
+            );
+            let sockets = tempfile::tempdir_in("/tmp").unwrap();
+            let path = sockets.path().join("e.sock");
+            let serving = serve_once(&int, &trust, &path, &Plane::Egress.uri_san("dev-01"));
+            let at = EgressControl { path, ..control };
+            let opened = tokio::time::timeout(Duration::from_secs(10), StandingDial::open(&at))
+                .await
+                .unwrap();
+            serving.abort();
+            match opened {
+                Err(m) => assert!(
+                    m.starts_with("egress control: Dial(") && m.contains("no minted identity"),
+                    "{m}"
+                ),
+                Ok(_) => panic!("a kernel with no leaf opens no session"),
             }
         }
 

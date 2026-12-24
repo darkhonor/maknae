@@ -1217,7 +1217,22 @@ fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
     lines.extend(s.baseline_pending.iter().map(|l| terminal_safe(l)));
     lines.extend(identity_sync_line(&s.identity_sync));
     lines.extend(containment_status_line(&s.containment));
+    lines.extend(control_status_line(&s.control));
     lines
+}
+
+fn control_status_line(entries: &[String]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "control: {}",
+        entries
+            .iter()
+            .map(|e| terminal_safe(e))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 fn containment_status_line(entries: &[String]) -> Option<String> {
@@ -3580,6 +3595,7 @@ mod tests {
             baseline_pending: vec![],
             identity_sync: vec![],
             containment: vec![],
+            control: vec![],
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4434,6 +4450,7 @@ mod tests {
             baseline_pending: vec!["baseline: 1 pending (live)".into()],
             identity_sync: vec![],
             containment: vec![],
+            control: vec![],
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -4679,6 +4696,45 @@ mod tests {
         assert_eq!(
             containment_status_line(&["subjects=\u{7}".into()]),
             Some("containment: subjects=\\u{7}".into())
+        );
+    }
+
+    #[test]
+    fn the_status_control_line_is_printed() {
+        let control: Vec<String> = ["members=3", "absent=1", "lost=0", "kernel_channel=ok"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            control_status_line(&control).as_deref(),
+            Some("control: members=3, absent=1, lost=0, kernel_channel=ok")
+        );
+        assert_eq!(control_status_line(&[]), None);
+        assert_eq!(
+            control_status_line(&["members=\u{1b}".into()]).as_deref(),
+            Some("control: members=\\u{1b}")
+        );
+        let mut s = maknae_proto::StatusView {
+            version: "v".into(),
+            protocol_version: 1,
+            listener: "l".into(),
+            authz_backend: "b".into(),
+            classification_policy: "US".into(),
+            plane_key: None,
+            kernel_graph_revision: None,
+            kernel_graph_anchor: None,
+            identity_problem_counts: vec![],
+            baseline_pending: vec![],
+            identity_sync: vec![],
+            containment: vec!["subjects=1".into(), "kernel_refused=0".into()],
+            control: vec![],
+        };
+        let base = status_lines(&s);
+        s.control = control;
+        let lines = status_lines(&s);
+        assert_eq!(&lines[..base.len()], &base[..]);
+        assert_eq!(
+            lines[base.len()..],
+            ["control: members=3, absent=1, lost=0, kernel_channel=ok"]
         );
     }
 

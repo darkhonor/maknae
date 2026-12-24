@@ -1,7 +1,9 @@
 //! The component socket (#772): a person's rootless launch helper reports why a launch it
 //! accepted did not start. Each report is bound to a launch the kernel signed, decided as the
 //! channel action `launch.report` on that launch's own subject, recorded, and acknowledged. A
-//! report informs the audit and nothing acts on it.
+//! report informs the audit and nothing acts on it. The connection stays open and is the
+//! person's helper's standing session (#875): it is sent its stop state first, each change
+//! after, and a beat each `CONTROL_POLL_EVERY`, and its acks come back beside the reports.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,17 +13,20 @@ use std::time::{Duration, SystemTime};
 use maknae_audit_append::{AuditEmit, AuditError, LaunchReportAudit, SessionIds};
 use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::component::{
-    ComponentEvent, ComponentReply, ComponentReport, NotStartedCause, Resource,
+    ComponentEvent, ComponentReply, ComponentReport, ComponentUp, NotStartedCause, Resource,
 };
 use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len};
 use maknae_proto::InvocationId;
 use maknae_security::{
     combine, finalize, Action, Attributes, Context, Decision, Request, RuleCitation,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::blocking_guard::{admit_blocking, BlockingBreaker};
+use crate::desired::link::{Exchange, HelperSeat, Links};
+use crate::desired::{Acked, Component};
 use crate::handler::{Stamp, CHANNEL_ACTIONS};
 use crate::launch_ledger::{Entry, LaunchLedger};
 use crate::proxy_identity::GrantStamp;
@@ -378,24 +383,29 @@ pub(crate) struct Bounds {
     pub(crate) io: Duration,
 }
 
-async fn read_report(stream: &mut UnixStream, bounds: Bounds) -> Option<ComponentReport> {
+async fn read_up<R: AsyncRead + Unpin>(stream: &mut R, bounds: Bounds) -> Option<ComponentUp> {
     let mut prefix = [0u8; 4];
     tokio::time::timeout(bounds.idle, stream.read_exact(&mut prefix))
         .await
         .ok()?
         .ok()?;
-    let len = frame_len::<ComponentReport>(prefix).ok()?;
+    let len = frame_len::<ComponentUp>(prefix).ok()?;
     let mut frame = vec![0u8; 4 + len];
     frame[..4].copy_from_slice(&prefix);
     tokio::time::timeout(bounds.io, stream.read_exact(&mut frame[4..]))
         .await
         .ok()?
         .ok()?;
-    decode_frame::<ComponentReport>(&frame).ok()
+    decode_frame::<ComponentUp>(&frame).ok()
 }
 
-async fn write_reply(
-    stream: &mut UnixStream,
+async fn read_one<R: AsyncRead + Unpin>(mut r: R, bounds: Bounds) -> (R, Option<ComponentUp>) {
+    let up = read_up(&mut r, bounds).await;
+    (r, up)
+}
+
+async fn write_reply<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     reply: &ComponentReply,
     bound: Duration,
 ) -> Option<()> {
@@ -406,15 +416,19 @@ async fn write_reply(
         .ok()
 }
 
-/// One connection: closed unread unless its peer is admitted, then reports until it closes, is
-/// idle past `bounds.idle`, sends a malformed frame, or a record cannot be appended. Each
-/// recorded report is answered `Received` through the highest seq seen on the connection.
+/// One connection: closed unread unless its peer is admitted, then seated as its uid's
+/// standing session, which lets `permit` go, until it closes, is idle past `bounds.idle`,
+/// sends a malformed frame, a record cannot be appended, or a newer connection of its uid
+/// displaces it. Each recorded report is answered `Received` through the highest seq seen on
+/// the connection; a pending state is written ahead of it.
 pub(crate) async fn serve_connection<P, E>(
-    mut stream: UnixStream,
+    stream: UnixStream,
     channel: &ComponentChannel<P>,
     trail: &ComponentTrail<E>,
     peer_of: &PeerOf,
     bounds: Bounds,
+    links: &Links,
+    permit: Option<OwnedSemaphorePermit>,
 ) where
     P: DecidesPinned + Send + Sync + 'static,
     E: AuditEmit + Send + Sync,
@@ -431,23 +445,108 @@ pub(crate) async fn serve_connection<P, E>(
             return;
         }
     };
+    let seat = links.seat(peer);
+    drop(permit);
+    serve_seated(stream, peer, channel, trail, bounds, links, &seat).await;
+    links.unseat(peer, seat.id);
+}
+
+async fn serve_seated<P, E>(
+    stream: UnixStream,
+    peer: u32,
+    channel: &ComponentChannel<P>,
+    trail: &ComponentTrail<E>,
+    bounds: Bounds,
+    links: &Links,
+    seat: &HelperSeat,
+) where
+    P: DecidesPinned + Send + Sync + 'static,
+    E: AuditEmit + Send + Sync,
+{
+    let c = Component::PersonHelper(peer);
+    let desired = links.desired();
+    let mut exchange = Exchange::new(c.clone(), links.notes().clone());
+    let mut states = desired.member(&c);
+    let mut state = Arc::clone(&states.borrow_and_update());
+    let (r, mut w) = stream.into_split();
+    let mut reading = Box::pin(read_one(r, bounds));
+    let mut pending = Some(Arc::clone(&state));
+    let mut received = None;
     let mut through = 0;
-    while let Some(report) = read_report(&mut stream, bounds).await {
-        let seq = report.seq;
-        let answer = channel.answer(peer, &report, SystemTime::now()).await;
-        if let Err(e) = channel.settle(answer, trail, uid).await {
-            eprintln!("maknaed: AUDIT WRITE FAILED on a component report: {e}");
-            return;
+    let mut resend = false;
+    let every = maknae_proto::CONTROL_POLL_EVERY;
+    let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        if states.has_changed().unwrap_or(false) {
+            state = Arc::clone(&states.borrow_and_update());
+            pending = Some(Arc::clone(&state));
+            resend = false;
         }
-        through = through.max(seq);
-        let reply = ComponentReply::Received { through };
-        if write_reply(&mut stream, &reply, bounds.io).await.is_none() {
-            return;
+        if let Some(s) = pending.take() {
+            let reply = ComponentReply::State((*s).clone());
+            if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+                return;
+            }
+        }
+        if let Some(through) = received.take() {
+            let reply = ComponentReply::Received { through };
+            if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+                return;
+            }
+        }
+        tokio::select! {
+            biased;
+            () = seat.displaced.notified() => return,
+            (r, up) = &mut reading => {
+                match up {
+                    None => return,
+                    Some(ComponentUp::Report(report)) => {
+                        let seq = report.seq;
+                        let answer = channel.answer(peer, &report, SystemTime::now()).await;
+                        if let Err(e) = channel.settle(answer, trail, peer).await {
+                            eprintln!("maknaed: AUDIT WRITE FAILED on a component report: {e}");
+                            return;
+                        }
+                        through = through.max(seq);
+                        received = Some(through);
+                    }
+                    Some(ComponentUp::Ack(ack)) => match exchange.ack(desired, &ack) {
+                        Acked::Resend => resend = true,
+                        Acked::Refused => return,
+                        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {}
+                    },
+                }
+                reading = Box::pin(read_one(r, bounds));
+            }
+            changed = states.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                state = Arc::clone(&states.borrow_and_update());
+                pending = Some(Arc::clone(&state));
+                resend = false;
+            }
+            _ = beat.tick() => {
+                if desired.spent(&c) {
+                    exchange.spent(state.generation);
+                    return;
+                }
+                if std::mem::take(&mut resend) {
+                    pending = Some(Arc::clone(&state));
+                } else {
+                    let reply = ComponentReply::Beat { epoch: state.epoch, generation: state.generation };
+                    if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
 
-/// Serves `listener` until the task is aborted, at most `capacity` connections at once.
+/// Serves `listener` until the task is aborted, at most `capacity` connections at once before
+/// they are seated.
 pub(crate) async fn serve_component<P, E>(
     listener: tokio::net::UnixListener,
     channel: Arc<ComponentChannel<P>>,
@@ -455,6 +554,7 @@ pub(crate) async fn serve_component<P, E>(
     peer_of: PeerOf,
     bounds: Bounds,
     capacity: usize,
+    links: Arc<Links>,
 ) where
     P: DecidesPinned + Send + Sync + 'static,
     E: AuditEmit + Send + Sync + 'static,
@@ -468,14 +568,23 @@ pub(crate) async fn serve_component<P, E>(
             tokio::time::sleep(ACCEPT_BACKOFF).await;
             continue;
         };
-        let (channel, trail, peer_of) = (
+        let (channel, trail, peer_of, links) = (
             Arc::clone(&channel),
             Arc::clone(&trail),
             Arc::clone(&peer_of),
+            Arc::clone(&links),
         );
         tokio::spawn(async move {
-            serve_connection(stream, &channel, &trail, &peer_of, bounds).await;
-            drop(permit);
+            serve_connection(
+                stream,
+                &channel,
+                &trail,
+                &peer_of,
+                bounds,
+                &links,
+                Some(permit),
+            )
+            .await;
         });
     }
 }
@@ -562,6 +671,25 @@ mod tests {
         _guard: DirGuard,
         ledger: Arc<LaunchLedger>,
         channel: ComponentChannel<Pdp>,
+        links: Arc<Links>,
+    }
+
+    /// Links over no dials, with a fresh empty control store and a view enrolling no one.
+    fn links() -> Arc<Links> {
+        links_over(Arc::new(
+            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 7)
+                .unwrap(),
+        ))
+    }
+
+    fn links_over(desired: Arc<crate::desired::Desired>) -> Arc<Links> {
+        Arc::new(Links::new(
+            desired,
+            Arc::new(crate::task::TaskStore::new()),
+            Arc::new(crate::enrollment::FixedEnrollment(Default::default())),
+            Arc::new(crate::desired::link::Fixed(Default::default())),
+            crate::desired::status::Notes::channel().0,
+        ))
     }
 
     fn fixture() -> Fixture {
@@ -573,6 +701,7 @@ mod tests {
             _guard: guard,
             ledger,
             channel,
+            links: links(),
         }
     }
 
@@ -662,10 +791,10 @@ mod tests {
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         let peer_of: PeerOf =
             Arc::new(|_| Ok((0, Ok(Some("system_u:system_r:maknae_tool_t:s0".to_owned())))));
-        ours.write_all(&encode_frame(&confine(1, inv(1))).unwrap())
+        ours.write_all(&encode_frame(&ComponentUp::Report(confine(1, inv(1)))).unwrap())
             .await
             .unwrap();
-        serve_connection(theirs, &f.channel, &t, &peer_of, bounds()).await;
+        serve_connection(theirs, &f.channel, &t, &peer_of, bounds(), &f.links, None).await;
         assert!(drained(&mut ours).await.is_empty());
         assert!(records(&t).is_empty());
     }
@@ -1026,7 +1155,16 @@ mod tests {
         out
     }
 
+    /// The acknowledgements of reports; the standing session's state and beats are passed over.
     async fn replies(ours: &mut UnixStream) -> Vec<ComponentReply> {
+        every_reply(ours)
+            .await
+            .into_iter()
+            .filter(|r| matches!(r, ComponentReply::Received { .. }))
+            .collect()
+    }
+
+    async fn every_reply(ours: &mut UnixStream) -> Vec<ComponentReply> {
         let out = drained(ours).await;
         let mut got = Vec::new();
         let mut at = 0;
@@ -1046,11 +1184,20 @@ mod tests {
         f.ledger.insert(inv(1), live, SystemTime::now());
         let t = trail(Recorder::default());
         let (mut ours, theirs) = UnixStream::pair().unwrap();
-        ours.write_all(&encode_frame(&confine(1, inv(1))).unwrap())
+        ours.write_all(&encode_frame(&ComponentUp::Report(confine(1, inv(1)))).unwrap())
             .await
             .unwrap();
         ours.shutdown().await.unwrap();
-        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        serve_connection(
+            theirs,
+            &f.channel,
+            &t,
+            &as_helper(nobody()),
+            bounds(),
+            &f.links,
+            None,
+        )
+        .await;
         assert_eq!(
             replies(&mut ours).await,
             [ComponentReply::Received { through: 1 }]
@@ -1096,10 +1243,21 @@ mod tests {
             confine(3, inv(1)),
             runtime(7, inv(2)),
         ] {
-            ours.write_all(&encode_frame(&r).unwrap()).await.unwrap();
+            ours.write_all(&encode_frame(&ComponentUp::Report(r)).unwrap())
+                .await
+                .unwrap();
         }
         ours.shutdown().await.unwrap();
-        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        serve_connection(
+            theirs,
+            &f.channel,
+            &t,
+            &as_helper(nobody()),
+            bounds(),
+            &f.links,
+            None,
+        )
+        .await;
         assert_eq!(
             replies(&mut ours).await,
             [3, 3, 3, 7].map(|through| ComponentReply::Received { through })
@@ -1110,7 +1268,10 @@ mod tests {
     #[tokio::test]
     async fn the_listener_serves_each_connection_it_accepts() {
         let Fixture {
-            _guard, channel, ..
+            _guard,
+            channel,
+            links,
+            ..
         } = fixture();
         let t = Arc::new(trail(Recorder::default()));
         let dir = tempfile::tempdir().unwrap();
@@ -1123,12 +1284,15 @@ mod tests {
             as_helper(nobody()),
             bounds(),
             1,
+            links,
         ));
         for seq in [1, 2] {
             let mut ours = UnixStream::connect(&path).await.unwrap();
-            ours.write_all(&encode_frame(&confine(seq, inv(seq as u8))).unwrap())
-                .await
-                .unwrap();
+            ours.write_all(
+                &encode_frame(&ComponentUp::Report(confine(seq, inv(seq as u8)))).unwrap(),
+            )
+            .await
+            .unwrap();
             ours.shutdown().await.unwrap();
             let got = tokio::time::timeout(Duration::from_secs(10), replies(&mut ours))
                 .await
@@ -1144,14 +1308,23 @@ mod tests {
         let f = fixture();
         let t = trail(Refuses);
         let (mut ours, theirs) = UnixStream::pair().unwrap();
-        ours.write_all(&encode_frame(&confine(1, inv(1))).unwrap())
+        ours.write_all(&encode_frame(&ComponentUp::Report(confine(1, inv(1)))).unwrap())
             .await
             .unwrap();
-        ours.write_all(&encode_frame(&confine(2, inv(2))).unwrap())
+        ours.write_all(&encode_frame(&ComponentUp::Report(confine(2, inv(2)))).unwrap())
             .await
             .unwrap();
         ours.shutdown().await.unwrap();
-        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        serve_connection(
+            theirs,
+            &f.channel,
+            &t,
+            &as_helper(nobody()),
+            bounds(),
+            &f.links,
+            None,
+        )
+        .await;
         assert!(replies(&mut ours).await.is_empty());
     }
 
@@ -1161,7 +1334,16 @@ mod tests {
         let t = trail(Recorder::default());
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         ours.write_all(&[0, 0, 0xff, 0xff]).await.unwrap();
-        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        serve_connection(
+            theirs,
+            &f.channel,
+            &t,
+            &as_helper(nobody()),
+            bounds(),
+            &f.links,
+            None,
+        )
+        .await;
         assert!(replies(&mut ours).await.is_empty());
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         let idle = Bounds {
@@ -1170,12 +1352,260 @@ mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(5),
-            serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), idle),
+            serve_connection(
+                theirs,
+                &f.channel,
+                &t,
+                &as_helper(nobody()),
+                idle,
+                &f.links,
+                None,
+            ),
         )
         .await
         .expect("an idle connection is closed at its bound");
         assert!(replies(&mut ours).await.is_empty());
         assert!(records(&t).is_empty());
+    }
+
+    /// Holds each append until the test releases it.
+    #[derive(Default)]
+    struct Gated {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl AuditEmit for Gated {
+        async fn emit(&self, _: &AuditRecord) -> Result<(), AuditError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    async fn reply(ours: &mut UnixStream) -> ComponentReply {
+        let read = async {
+            let mut prefix = [0u8; 4];
+            ours.read_exact(&mut prefix).await.unwrap();
+            let len = frame_len::<ComponentReply>(prefix).unwrap();
+            let mut frame = vec![0u8; 4 + len];
+            frame[..4].copy_from_slice(&prefix);
+            ours.read_exact(&mut frame[4..]).await.unwrap();
+            decode_frame::<ComponentReply>(&frame).unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("a reply in time")
+    }
+
+    async fn state_of(
+        ours: &mut UnixStream,
+    ) -> maknae_proto::desired::State<maknae_proto::desired::Resource> {
+        match reply(ours).await {
+            ComponentReply::State(s) => s,
+            other => panic!("{other:?} where a state was due"),
+        }
+    }
+
+    fn site(links: &Links) {
+        links.desired().inject_site(true);
+        links
+            .desired()
+            .publish(&crate::task::StopFacts::default(), Vec::new());
+    }
+
+    async fn up(ours: &mut UnixStream, up: &ComponentUp) {
+        ours.write_all(&encode_frame(up).unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_state_frame_passes_a_queued_reply() {
+        let f = fixture();
+        let t = trail(Gated::default());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = async {
+            serve_connection(
+                theirs,
+                &f.channel,
+                &t,
+                &as_helper(nobody()),
+                bounds(),
+                &f.links,
+                None,
+            )
+            .await;
+        };
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            up(&mut ours, &ComponentUp::Report(confine(1, inv(1)))).await;
+            t.emit.entered.notified().await;
+            site(&f.links);
+            t.emit.release.notify_one();
+            let s = state_of(&mut ours).await;
+            assert_eq!(s.stopped, [maknae_proto::desired::Resource::Site]);
+            assert_eq!(
+                reply(&mut ours).await,
+                ComponentReply::Received { through: 1 }
+            );
+            ours.shutdown().await.unwrap();
+        };
+        tokio::join!(serving, client);
+    }
+
+    #[tokio::test]
+    async fn a_held_helper_connection_releases_its_capacity_permit() {
+        let Fixture {
+            _guard,
+            channel,
+            links,
+            ..
+        } = fixture();
+        let t = Arc::new(trail(Recorder::default()));
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("c.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let uids = Arc::new(std::sync::atomic::AtomicU32::new(5_000));
+        let peer_of: PeerOf = Arc::new(move |_| {
+            Ok((
+                uids.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                Ok(None),
+            ))
+        });
+        let served = tokio::spawn(serve_component(
+            listener,
+            Arc::new(channel),
+            t,
+            peer_of,
+            bounds(),
+            1,
+            Arc::clone(&links),
+        ));
+        let mut first = UnixStream::connect(&path).await.unwrap();
+        assert_eq!(state_of(&mut first).await.generation, 0);
+        let mut second = UnixStream::connect(&path).await.unwrap();
+        assert_eq!(state_of(&mut second).await.generation, 0);
+        assert!(links.desired().held().is_superset(
+            &[
+                Component::PersonHelper(5_000),
+                Component::PersonHelper(5_001)
+            ]
+            .into()
+        ));
+        served.abort();
+    }
+
+    #[tokio::test]
+    async fn a_second_connection_from_the_same_uid_displaces_the_first() {
+        let f = fixture();
+        let t = trail(Recorder::default());
+        let helper = as_helper(nobody());
+        let (mut a, theirs_a) = UnixStream::pair().unwrap();
+        let (mut b, theirs_b) = UnixStream::pair().unwrap();
+        let first = serve_connection(theirs_a, &f.channel, &t, &helper, bounds(), &f.links, None);
+        let second = async {
+            assert_eq!(state_of(&mut a).await.generation, 0);
+            let serving =
+                serve_connection(theirs_b, &f.channel, &t, &helper, bounds(), &f.links, None);
+            let client = async {
+                assert_eq!(state_of(&mut b).await.generation, 0);
+                assert!(drained(&mut a).await.is_empty(), "the first is closed");
+                site(&f.links);
+                assert_eq!(state_of(&mut b).await.generation, 1);
+                assert!(f
+                    .links
+                    .desired()
+                    .held()
+                    .contains(&Component::PersonHelper(nobody())));
+                b.shutdown().await.unwrap();
+            };
+            tokio::join!(serving, client);
+        };
+        tokio::join!(first, second);
+        assert!(!f
+            .links
+            .desired()
+            .held()
+            .contains(&Component::PersonHelper(nobody())));
+    }
+
+    #[tokio::test]
+    async fn a_persons_helper_that_exits_is_not_reported_lost() {
+        let f = fixture();
+        let t = trail(Recorder::default());
+        let helper = as_helper(nobody());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &t, &helper, bounds(), &f.links, None);
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            let ack = maknae_proto::desired::Ack {
+                epoch: f.links.desired().epoch(),
+                received: 0,
+                applied: maknae_proto::desired::Applied::Through(0),
+            };
+            up(&mut ours, &ComponentUp::Ack(ack)).await;
+            assert!(f
+                .links
+                .desired()
+                .held()
+                .contains(&Component::PersonHelper(nobody())));
+            let status = f.links.desired().status();
+            for _ in 0..=maknae_proto::desired::CONTROL_MISSED_MAX {
+                assert!(status.tick().is_empty(), "a silent helper is never lost");
+            }
+            assert_eq!(status.view()[0], "members=0");
+            drop(ours);
+        };
+        tokio::join!(serving, client);
+        let helper = Component::PersonHelper(nobody());
+        assert!(!f.links.desired().held().contains(&helper));
+        for _ in 0..=maknae_proto::desired::CONTROL_MISSED_MAX * 2 {
+            assert!(f.links.desired().status().tick().is_empty());
+        }
+        assert_eq!(
+            f.links.desired().status().view(),
+            ["members=0", "absent=0", "lost=0", "kernel_channel=ok"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_state_reply_on_the_component_socket_is_resent() {
+        let f = fixture();
+        let t = trail(Recorder::default());
+        let helper = as_helper(nobody());
+        let standing = Bounds {
+            idle: IDLE,
+            io: Duration::from_secs(5),
+        };
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &t, &helper, standing, &f.links, None);
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            site(&f.links);
+            let lost = state_of(&mut ours).await;
+            assert_eq!(lost.generation, 1);
+            let ack = maknae_proto::desired::Ack {
+                epoch: lost.epoch,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Through(0),
+            };
+            up(&mut ours, &ComponentUp::Ack(ack)).await;
+            assert_eq!(state_of(&mut ours).await, lost, "resent with the next beat");
+            let ack = maknae_proto::desired::Ack {
+                epoch: lost.epoch,
+                received: 1,
+                applied: maknae_proto::desired::Applied::Through(1),
+            };
+            up(&mut ours, &ComponentUp::Ack(ack)).await;
+            assert_eq!(
+                reply(&mut ours).await,
+                ComponentReply::Beat {
+                    epoch: lost.epoch,
+                    generation: 1
+                }
+            );
+            ours.shutdown().await.unwrap();
+        };
+        tokio::join!(serving, client);
     }
 
     #[test]

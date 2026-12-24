@@ -1796,3 +1796,47 @@ fn each_target_names_its_member_for_the_outcome_record() {
     assert_eq!(runner.member(), "runner");
     assert_eq!(helper.member(), "helper");
 }
+
+/// A member that counts each order dial and each relay dial, refusing both.
+#[derive(Default)]
+struct Counted {
+    orders: std::sync::atomic::AtomicUsize,
+    relays: std::sync::atomic::AtomicUsize,
+}
+
+impl MemberDial for Counted {
+    fn order(&self) -> BoxFuture<'_, Result<AuthenticatedStream, LaunchError>> {
+        self.orders
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err(LaunchError::Dial("sentinel-875-order".into())) })
+    }
+
+    fn relay(&self) -> BoxFuture<'_, Result<UnixStream, LaunchError>> {
+        self.relays
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err(LaunchError::Unknown) })
+    }
+}
+
+#[tokio::test]
+async fn the_standing_session_is_dialed_on_the_order_endpoint_under_the_members_role() {
+    use crate::desired::link::{OrderEndpoint, StandingDial};
+    let counted = Arc::new(Counted::default());
+    let dial: Arc<dyn MemberDial> = Arc::clone(&counted) as Arc<dyn MemberDial>;
+    let hobi = AgentId::parse("hobi").unwrap();
+    let runner = RunnerTarget::new(maknae_vault::Audience::Agents, Arc::clone(&dial));
+    let helper = HelperTarget::new(hobi, 2001, Arc::clone(&dial));
+    for target in [&runner as &dyn LaunchTarget, &helper] {
+        let got = target.dial().expect("a launch member names its dial");
+        assert!(Arc::ptr_eq(&got, &dial), "{}", target.member());
+    }
+    assert!(Never.dial().is_none());
+    let opened = OrderEndpoint(dial).open().await;
+    assert!(
+        matches!(&opened, Err(e) if e.contains("sentinel-875-order")),
+        "{:?}",
+        opened.err()
+    );
+    assert_eq!(counted.orders.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(counted.relays.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

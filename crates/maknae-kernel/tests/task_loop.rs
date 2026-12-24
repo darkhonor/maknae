@@ -263,7 +263,11 @@ fn world_under(
             .expect("an empty store")
             .with_cut_log(Arc::clone(&desired) as Arc<dyn maknae_kernel::CutLog>),
     );
-    desired.follow_enrollment(&tasks, &maknae_kernel::SnapshotEnrollment(Arc::clone(&pdp)));
+    maknae_kernel::desired::follow_once(
+        &desired,
+        &tasks,
+        Arc::new(maknae_kernel::SnapshotEnrollment(Arc::clone(&pdp))),
+    );
     let board_blobs = MemTaskBlobs::default();
     let board = maknae_kernel::BoardStore::open(Box::new(board_blobs.clone()), clock.clone())
         .expect("an empty board");

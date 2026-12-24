@@ -229,6 +229,10 @@ pub trait LaunchTarget: Send + Sync {
     ) -> BoxFuture<'_, Result<OrderSession, LaunchError>>;
     /// Re-asks for the launch; the relay is attached only once the reattach is decided.
     fn reattach(&self, id: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>>;
+    /// The member's order endpoint, on which the kernel's standing session runs.
+    fn dial(&self) -> Option<Arc<dyn MemberDial>> {
+        None
+    }
 }
 
 /// An order connection: the control-plane stream, once its descriptor is armed.
@@ -332,6 +336,10 @@ impl LaunchTarget for RunnerTarget {
     fn reattach(&self, id: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
         Box::pin(reattach_on(&self.dial, id))
     }
+
+    fn dial(&self) -> Option<Arc<dyn MemberDial>> {
+        Some(Arc::clone(&self.dial))
+    }
 }
 
 /// A rootless agent's helper, at the agent's own uid (#874).
@@ -362,6 +370,10 @@ impl LaunchTarget for HelperTarget {
 
     fn reattach(&self, id: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
         Box::pin(reattach_on(&self.dial, id))
+    }
+
+    fn dial(&self) -> Option<Arc<dyn MemberDial>> {
+        Some(Arc::clone(&self.dial))
     }
 }
 

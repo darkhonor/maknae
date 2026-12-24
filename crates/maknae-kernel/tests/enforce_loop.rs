@@ -2156,6 +2156,31 @@ async fn a_granted_status_reports_real_posture_from_the_real_pdp() {
 /// `-basic` literal: `AlwaysPermit` does not implement `backend_name`, so it takes the
 /// seam default. Two tests, two backends, two different expected strings --
 /// which is what "asked, not hardcoded" actually requires.
+/// The standing links' counts ride `admin.status`; a kernel that has linked nothing yet
+/// reports zero of each and its own channel up.
+#[tokio::test]
+async fn status_reports_the_control_counts() {
+    let fx = Fixture::new("status-control");
+    let emit = RecEmit::new();
+    let frame = drive(
+        &fx.dir,
+        Arc::new(AlwaysPermit),
+        emit.clone(),
+        0,
+        maknae_proto::Verb::AdminStatus,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("a frame");
+    match maknae_proto::decode_response(&frame).unwrap().result {
+        RespResult::Ok(maknae_proto::Payload::Status(s)) => assert_eq!(
+            s.control,
+            ["members=0", "absent=0", "lost=0", "kernel_channel=ok"]
+        ),
+        other => panic!("expected a Status payload, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn status_reports_the_backend_that_actually_decided() {
     let fx = Fixture::new("status-unknown-backend");

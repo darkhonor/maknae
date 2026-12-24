@@ -2638,6 +2638,7 @@ async fn serve_connection<S, E, P>(
                         .as_ref()
                         .map(|k| k.containment.lines(k.identity.contained()))
                         .unwrap_or_default(),
+                    control: agents.desired.status().view(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -9010,6 +9011,8 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     /// Reconciled against every installed snapshot.
     tasks: Arc<crate::task::TaskStore>,
     desired: Arc<crate::desired::Desired>,
+    /// Owns the components `desired` holds; reconciled with every enrollment or mode change.
+    links: Arc<crate::desired::link::Links>,
     board: Arc<crate::board::BoardStore>,
     switches: Arc<dyn crate::board_verbs::BoardSwitches>,
     count_breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
@@ -9177,7 +9180,7 @@ where
             None => self.board.mark(&view),
         }
         self.tasks.mark_unenrolled(&view);
-        self.desired.follow_enrollment(&self.tasks, &view);
+        self.links.follow();
     }
 
     /// Records and performs the closes `install_and_reconcile` marked, in a session of its
@@ -10961,6 +10964,7 @@ where
             .launch
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = candidate.launch;
+        self.reloader.links.follow();
         *self
             .reloader
             .applied_source
@@ -11371,6 +11375,74 @@ fn open_control(
     (seams.control_open)(&dir, owner, WrappingKey::new(key.into_zeroizing()), epoch)
         .map(Arc::new)
         .map_err(|e| refused(e.to_string()))
+}
+
+/// The daemon's members as boot finds them, before the control plane's client exists.
+fn boot_members(
+    launch: &LaunchSite,
+    egress: Option<u32>,
+    egress_backend: bool,
+    deployment: maknae_config::Deployment,
+) -> crate::desired::link::Members {
+    use maknae_config::ReaderLookup;
+    let proxy =
+        crate::proxy_socket::proxy_account(|name| maknae_vault::NssAccounts::HOST.account(name))
+            .ok()
+            .map(|account| account.uid);
+    crate::desired::link::Members::new(
+        crate::desired::link::launcher_here(),
+        crate::deployment::client_listener_wanted(deployment.mode),
+        Arc::clone(launch),
+        egress,
+        egress_backend,
+        proxy,
+    )
+}
+
+/// The members' dials, under the control plane's client and trust.
+fn member_dials(
+    members: &crate::desired::link::Members,
+    launching: &crate::launch_order::Launching,
+    client: &Arc<maknae_vault::PlaneClient>,
+    ca: &maknae_vault::CaBundle,
+) -> Result<crate::desired::link::Dials, String> {
+    let trust = maknae_vault::ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+    Ok(crate::desired::link::Dials {
+        launching: launching.clone(),
+        egress: members.egress.map(|uid| {
+            Arc::new(crate::egress_socket::EgressControl::new(
+                uid,
+                Arc::clone(client),
+                Arc::clone(&trust),
+            )) as Arc<dyn crate::desired::link::StandingDial>
+        }),
+        proxy: members.proxy.map(|uid| {
+            Arc::new(crate::desired::link::PlaneEndpoint {
+                end: maknae_vault::MemberEnd::proxy(uid),
+                path: maknae_config::PROXY_CONTROL_SOCKET.into(),
+                client: Arc::clone(client),
+                trust,
+            }) as Arc<dyn crate::desired::link::StandingDial>
+        }),
+    })
+}
+
+/// Holds every wanted member before the stored cuts are marked and the boot sweep cuts, so
+/// each of those cuts is owed by them.
+#[allow(clippy::too_many_arguments)]
+async fn boot_control<E: AuditEmit>(
+    links: &crate::desired::link::Links,
+    tasks: &Arc<crate::task::TaskStore>,
+    board: &Arc<crate::board::BoardStore>,
+    desired: &crate::desired::Desired,
+    view: &dyn crate::enrollment::EnrollmentView,
+    emit: &E,
+    ctx: &BootCtx<'_>,
+    budget: Duration,
+) -> Result<(), RunError> {
+    links.follow();
+    reconcile_cuts_at_boot(tasks, desired);
+    reconcile_tasks_at_boot(tasks, board, view, emit, ctx, budget).await
 }
 
 /// Boot, before any listener serves and before the boot sweep: each stored cut whose
@@ -12937,26 +13009,51 @@ async fn boot_after_sink(
         .await;
     }
     let authorizer = Arc::new(authorizer);
-    reconcile_cuts_at_boot(&tasks, &desired);
-    reconcile_tasks_at_boot(
+    let launch_site: LaunchSite = Arc::new(std::sync::RwLock::new(Arc::new(launch)));
+    let members = Arc::new(boot_members(
+        &launch_site,
+        seams.env.egress_account().ok().flatten(),
+        !boot.providers().is_empty(),
+        deployment,
+    ));
+    let view: Arc<dyn crate::enrollment::EnrollmentView> = Arc::new(
+        crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
+    );
+    let (notes, noted) = crate::desired::status::Notes::channel();
+    let links = Arc::new(crate::desired::link::Links::new(
+        Arc::clone(&desired),
+        Arc::clone(&tasks),
+        Arc::clone(&view),
+        Arc::clone(&members) as Arc<dyn crate::desired::link::Wanting>,
+        notes,
+    ));
+    boot_control(
+        &links,
         &tasks,
         &board,
-        &crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
+        &desired,
+        &*view,
         sink.as_ref(),
         &graph_ctx,
         BLOCKING_OPERATION_TIMEOUT,
     )
     .await?;
-    desired.follow_enrollment(
-        &tasks,
-        &crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
+    let _refresher = maknae_launch_gate::AbortOnDrop::spawn(
+        Arc::clone(&desired).run(Arc::clone(&tasks), Arc::clone(&view)),
     );
-    let _refresher = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&desired).run(
-        Arc::clone(&tasks),
-        Arc::new(crate::enrollment::SnapshotEnrollment(Arc::clone(
-            &authorizer,
-        ))),
-    ));
+    let _control = crate::desired::link::run(
+        &links,
+        Arc::new(crate::desired::status::ControlTrail {
+            emit: Arc::clone(sink),
+            host: host.to_string(),
+            socket: socket.to_string(),
+            euid,
+            au3_1: audit_cfg.au3_1.clone(),
+            session_ids: Arc::clone(session_ids),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+        }),
+        noted,
+    );
     let identity = booted.status.identity.clone();
     let graph_revision = Arc::clone(&booted.status.revision);
     let baseline_status = booted.status.baseline.clone();
@@ -13105,6 +13202,7 @@ async fn boot_after_sink(
         containment: containment_status,
         tasks,
         desired: Arc::clone(&desired),
+        links: Arc::clone(&links),
         board,
         switches: Arc::new(crate::board_verbs::ConfiguredSwitches::from_boot(
             &boot,
@@ -13115,7 +13213,7 @@ async fn boot_after_sink(
         count_breaker: Arc::default(),
         banner: Arc::new(std::sync::RwLock::new(banner)),
         banner_load: seams.banner_load,
-        launch: Arc::new(std::sync::RwLock::new(Arc::new(launch))),
+        launch: launch_site,
         launch_seam: seams.launch,
         #[cfg(test)]
         load_gate: None,
@@ -13149,6 +13247,7 @@ async fn boot_after_sink(
         conversations,
         &trust_domain,
         proxy_cfg,
+        members,
     )
     .await;
 
@@ -13202,6 +13301,7 @@ async fn serve_after_mint<B>(
     conversations: Arc<dyn ConversationStore>,
     trust_domain: &str,
     proxy_cfg: maknae_config::ProxyConfig,
+    members: Arc<crate::desired::link::Members>,
 ) -> Result<ServeOutcome, String>
 where
     B: maknae_authz_basic::Baseline,
@@ -13331,6 +13431,7 @@ where
         trust_domain,
         &transport,
     )?;
+    members.ready(member_dials(&members, &agents.launching, client, ca)?);
     let launches = transport.relay_max_launches;
     let needed = agents.launching.locks.pinned_bound(launches);
     if let Some(warning) =
@@ -13347,11 +13448,16 @@ where
         &session_ids,
         &transport,
     );
+    members
+        .proxy_served
+        .store(proxy.is_some(), std::sync::atomic::Ordering::SeqCst);
+    reloader.links.follow();
     let component = serve_component_socket(
         std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET),
         gid,
         &authorizer,
         &agents,
+        &reloader.links,
         sink,
         &wctx,
         &session_ids,
@@ -13466,6 +13572,7 @@ fn serve_component_socket<B: maknae_authz_basic::Baseline>(
     gid: nix::unistd::Gid,
     authorizer: &Arc<crate::composition::Composition<B>>,
     agents: &AgentAdmission,
+    links: &Arc<crate::desired::link::Links>,
     sink: &Arc<maknae_audit_append::AuditSink>,
     wctx: &WhereCtx,
     session_ids: &Arc<SessionIds>,
@@ -13504,6 +13611,7 @@ fn serve_component_socket<B: maknae_authz_basic::Baseline>(
             io: Duration::from_millis(transport.read_timeout_ms),
         },
         transport.max_connections as usize,
+        Arc::clone(links),
     )))
 }
 
@@ -23828,6 +23936,10 @@ mod reload_fixture {
         pub(super) held_stage: Duration,
         pub(super) task_blobs: Option<crate::task_store::MemTaskBlobs>,
         pub(super) board_blobs: Option<crate::task_store::MemTaskBlobs>,
+        pub(super) dials: std::collections::BTreeMap<
+            crate::desired::Component,
+            Arc<dyn crate::desired::link::StandingDial>,
+        >,
     }
 
     impl Default for Opts<'_> {
@@ -23847,6 +23959,7 @@ mod reload_fixture {
                 held_stage: Duration::from_millis(maknae_config::BLOCKING_STAGE_TIMEOUT_MS),
                 task_blobs: None,
                 board_blobs: None,
+                dials: std::collections::BTreeMap::new(),
                 count_decisions: false,
                 accounts: Arc::new(maknae_vault::account_uid),
                 lookup_bound: BLOCKING_OPERATION_TIMEOUT,
@@ -24091,6 +24204,27 @@ mod reload_fixture {
             crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
                 .unwrap(),
         );
+        let tasks = Arc::new(
+            match opts.task_blobs {
+                Some(blobs) => crate::task::TaskStore::open(
+                    Box::new(blobs),
+                    Arc::new(crate::task_store::SystemClock),
+                )
+                .unwrap(),
+                None => crate::task::TaskStore::new(),
+            }
+            .with_cut_log(Arc::clone(&desired) as Arc<dyn crate::task::CutLog>),
+        );
+        let view: Arc<dyn crate::enrollment::EnrollmentView> = Arc::new(
+            crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
+        );
+        let links = Arc::new(crate::desired::link::Links::new(
+            Arc::clone(&desired),
+            Arc::clone(&tasks),
+            Arc::clone(&view),
+            Arc::new(crate::desired::link::Fixed(opts.dials)),
+            crate::desired::status::Notes::channel().0,
+        ));
         let reloader = Arc::new(Reloader {
             dir: booted.dir,
             key: booted.key,
@@ -24115,7 +24249,7 @@ mod reload_fixture {
             host: "h".into(),
             socket: "s".into(),
             euid,
-            au3_1,
+            au3_1: au3_1.clone(),
             identity: status.identity.clone(),
             stopping: tokio::sync::watch::channel(false).0,
             append_bound: opts.bound,
@@ -24133,18 +24267,9 @@ mod reload_fixture {
             lookup_bound: opts.lookup_bound,
             lookup_breaker: Arc::default(),
             containment: Arc::clone(&status.containment),
-            tasks: Arc::new(
-                match opts.task_blobs {
-                    Some(blobs) => crate::task::TaskStore::open(
-                        Box::new(blobs),
-                        Arc::new(crate::task_store::SystemClock),
-                    )
-                    .unwrap(),
-                    None => crate::task::TaskStore::new(),
-                }
-                .with_cut_log(Arc::clone(&desired) as Arc<dyn crate::task::CutLog>),
-            ),
+            tasks,
             desired,
+            links,
             board: Arc::new(match opts.board_blobs {
                 Some(blobs) => crate::board::BoardStore::open(
                     Box::new(blobs),
@@ -24169,10 +24294,18 @@ mod reload_fixture {
             held_between: std::sync::Mutex::new(None),
             web: None,
         });
-        reloader.desired.follow_enrollment(
+        boot_control(
+            &reloader.links,
             &reloader.tasks,
-            &crate::enrollment::SnapshotEnrollment(Arc::clone(&reloader.authorizer)),
-        );
+            &reloader.board,
+            &reloader.desired,
+            &*view,
+            &*reloader.sink,
+            &ctx,
+            opts.bound,
+        )
+        .await
+        .unwrap();
         Fx {
             _guard: Guard(owned),
             dir,
@@ -36229,6 +36362,153 @@ mod task_sweep_tests {
             "{refused:?}"
         );
         assert_eq!(store.next_for(&hobi, 2001), None, "still marked");
+    }
+
+    /// A member endpoint that hands the member's end of each connection to the test.
+    struct Duplexes(tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+    impl crate::desired::link::StandingDial for Duplexes {
+        fn open(
+            &self,
+        ) -> crate::launch_order::BoxFuture<'_, Result<crate::desired::link::StandingIo, String>>
+        {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let _ = self.0.send(theirs);
+            Box::pin(async move { Ok(Box::new(ours) as crate::desired::link::StandingIo) })
+        }
+    }
+
+    struct Booting {
+        desired: Arc<crate::desired::Desired>,
+        tasks: Arc<TaskStore>,
+        links: crate::desired::link::Links,
+        view: Arc<dyn crate::enrollment::EnrollmentView>,
+    }
+
+    /// A fresh control store and a task store linked to it, as boot opens them, with links
+    /// over exactly `dials`.
+    fn booting(
+        clock: Arc<ManualClock>,
+        view: Arc<dyn crate::enrollment::EnrollmentView>,
+        dials: Vec<(
+            crate::desired::Component,
+            Arc<dyn crate::desired::link::StandingDial>,
+        )>,
+    ) -> Booting {
+        let desired =
+            Arc::new(crate::desired::Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+        let tasks = Arc::new(
+            TaskStore::open(Box::new(MemTaskBlobs::default()), clock)
+                .unwrap()
+                .with_cut_log(Arc::clone(&desired) as Arc<dyn crate::task::CutLog>),
+        );
+        let links = crate::desired::link::Links::new(
+            Arc::clone(&desired),
+            Arc::clone(&tasks),
+            Arc::clone(&view),
+            Arc::new(crate::desired::link::Fixed(dials.into_iter().collect())),
+            crate::desired::status::Notes::channel().0,
+        );
+        Booting {
+            desired,
+            tasks,
+            links,
+            view,
+        }
+    }
+
+    impl Booting {
+        async fn boot(&self, trail: &Trail) {
+            let (seq, au) = (Seq::new(), serde_json::json!({}));
+            boot_control(
+                &self.links,
+                &self.tasks,
+                &Arc::new(crate::board::BoardStore::new()),
+                &self.desired,
+                &*self.view,
+                trail,
+                &ctx(&seq, &au),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_the_boot_sweep_makes_is_owed_by_every_member_that_routes_it() {
+        use crate::desired::Component;
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let (tx, _members) = tokio::sync::mpsc::unbounded_channel();
+        let dial: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Duplexes(tx));
+        let clock = Arc::new(ManualClock::at(1_000));
+        let b = booting(
+            Arc::clone(&clock),
+            Arc::new(hobi_enrolled()),
+            vec![
+                (Component::Egress, Arc::clone(&dial)),
+                (Component::Helper(hobi.clone()), dial),
+            ],
+        );
+        let lost = working(&b.tasks, "hobi", Tasker::Uid(1000));
+        b.tasks
+            .acted(&lost, b.tasks.hot(&lost).map_or(0, |h| h.start));
+        clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
+        let trail = Trail::new(0);
+        b.boot(&trail).await;
+        assert_eq!(trail.reasons(), ["closed:agent-lost"]);
+        assert_eq!(
+            b.desired.owed_of(&lost),
+            Some(
+                [
+                    Component::Agent(hobi.clone()),
+                    Component::Helper(hobi),
+                    Component::Egress
+                ]
+                .into()
+            ),
+            "the cut is owed by each member before the sweep makes it"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contained_agent_is_held_whole_from_boot_by_its_own_poll_and_every_linked_member() {
+        use crate::desired::Component;
+        use maknae_proto::desired::{AgentResource, Resource, StandingDown};
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let (tx, mut members) = tokio::sync::mpsc::unbounded_channel();
+        let view = crate::enrollment::Containing(hobi_enrolled(), [2001].into());
+        let b = booting(
+            Arc::new(ManualClock::at(1_000)),
+            Arc::new(view),
+            vec![(
+                Component::Egress,
+                Arc::new(Duplexes(tx)) as Arc<dyn crate::desired::link::StandingDial>,
+            )],
+        );
+        b.boot(&Trail::new(0)).await;
+        assert!(b
+            .desired
+            .agent(&hobi)
+            .stopped
+            .contains(&AgentResource::Agent));
+        let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())
+            .await
+            .expect("egress is dialled")
+            .unwrap();
+        let opening: maknae_proto::EgressOrder = maknae_vault::framed::read_framed(&mut egress)
+            .await
+            .unwrap();
+        assert_eq!(opening, maknae_proto::EgressOrder::Control);
+        let first: StandingDown = maknae_vault::framed::read_framed(&mut egress)
+            .await
+            .unwrap();
+        match first {
+            StandingDown::State(s) => {
+                assert_eq!(s.stopped, [Resource::Agent("hobi".into())]);
+            }
+            beat @ StandingDown::Beat { .. } => panic!("{beat:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
