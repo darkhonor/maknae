@@ -89,6 +89,15 @@ impl BootConfig {
         &self.forges
     }
 
+    /// Egress is used: a provider is authorized, or a git forge observes reach through it.
+    pub fn egress_used(&self) -> bool {
+        !self.providers.is_empty()
+            || self
+                .forges
+                .iter()
+                .any(|f| maknae_forge::observes_reach(f.provider))
+    }
+
     pub fn deployment(&self) -> Deployment {
         self.deployment
     }
@@ -927,6 +936,24 @@ mod tests {
         );
         assert_eq!(cfg.providers().len(), 1);
         assert!(format!("{cfg:?}").contains("openai"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn egress_is_used_by_a_provider_or_by_a_git_forge_that_observes_reach() {
+        let d = new_dir("egress-used");
+        let base = "core:\n  identity:\n    name: t\ndeployment:\n  mode: linux-host\n";
+        let used = |extra: &str| {
+            put(&d.0, "maknae.yaml", &format!("{base}{extra}"), 0o640);
+            owned(&d.0).unwrap().egress_used()
+        };
+        let forge = |provider: &str| {
+            format!("forges:\n  - {{ name: f, kind: git, host: git.sentinel-875.example, provider: {provider} }}\n")
+        };
+        assert!(!used(""));
+        assert!(used(PROVIDERS_BLOCK));
+        assert!(used(&forge("github")));
+        assert!(!used(&forge("gitlab")), "gitlab observes no reach");
     }
 
     #[cfg(unix)]

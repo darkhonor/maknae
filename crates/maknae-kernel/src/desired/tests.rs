@@ -220,48 +220,6 @@ fn a_received_two_to_the_thirty_two_ahead_moves_the_generation_and_one_further_i
     );
 }
 
-fn planted(generation: u64, content: Projection) -> MemTaskBlobs {
-    let blobs = MemTaskBlobs::default();
-    let plain = store::encode_component(&Component::Egress, (generation, 0), &content).unwrap();
-    blobs.put("egress", &plain);
-    blobs
-}
-
-#[test]
-fn a_generation_at_its_maximum_is_not_wrapped_and_publishes_nothing_new() {
-    let blobs = planted(u64::MAX - 1, Projection::Member(BTreeSet::new()));
-    let d = open(&blobs, EPOCH);
-    d.reconcile(egress_proxy());
-    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
-    assert_eq!(state(&d, &Component::Egress).0, u64::MAX);
-    assert!(!d.spent(&Component::Egress));
-    d.publish(
-        &working(&[run(1, 1), run(2, 1)]),
-        vec![cut_of("hobi", 2, 1)],
-    );
-    assert_eq!(
-        state(&d, &Component::Egress),
-        (u64::MAX, vec![Resource::Task(run(1, 1))]),
-        "the watch keeps the last state"
-    );
-    assert!(d.spent(&Component::Egress));
-    assert_eq!(
-        d.acknowledged(&Component::Egress, &through(&d, &Component::Egress)),
-        Acked::Kept
-    );
-    assert!(
-        owed(&d, 1).contains(&Component::Egress),
-        "its cuts stay owed"
-    );
-    assert_eq!(state(&d, &Component::Proxy).0, 2, "the proxy goes on");
-    d.save().unwrap();
-    let again = open(&blobs, EPOCH + 1);
-    assert_eq!(
-        again.member(&Component::Egress).borrow().generation,
-        u64::MAX
-    );
-}
-
 #[test]
 fn a_cut_with_nobody_owing_it_stays_until_its_record_has_landed() {
     let (_blobs, d) = fresh();
@@ -349,7 +307,7 @@ fn a_component_added_later_is_owed_every_stored_cut_routed_to_it() {
     assert_eq!(owed(&d, 2), [Component::Egress].into());
     assert_eq!(
         state(&d, &Component::helper_named("hobi")),
-        (2, vec![Resource::Task(run(1, 1))])
+        (3, vec![Resource::Task(run(1, 1))])
     );
     assert_eq!(changes.len(), 1, "{changes:?}");
     assert_eq!(changes[0].added, [Resource::Task(run(1, 1))]);
@@ -378,7 +336,7 @@ fn a_component_that_is_dropped_has_nothing_kept_for_it_and_returns_owing_afresh(
     assert_eq!(
         state(&again, &Component::Egress),
         (
-            4,
+            5,
             vec![Resource::Task(run(1, 1)), Resource::Task(run(2, 1))]
         ),
         "it starts from nothing and is sent what it owes"
@@ -557,33 +515,68 @@ fn each_publish_draws_the_next_generation_of_the_run() {
 }
 
 #[test]
-fn a_persons_helper_back_in_the_same_run_takes_a_generation_above_any_it_was_sent() {
+fn a_persons_helper_back_in_the_same_run_is_never_told_a_generation_it_already_holds() {
     let (_blobs, d) = fresh();
     let bob = Component::PersonHelper(1000);
     let contained = StopFacts {
         people: [1000].into(),
         ..StopFacts::default()
     };
-    d.reconcile([Component::Egress, bob.clone()].into());
+    d.reconcile([bob.clone()].into());
     d.publish(&contained, Vec::new());
-    let first = through(&d, &bob);
-    d.acknowledged(&bob, &first);
+    d.acknowledged(&bob, &through(&d, &bob));
     d.publish(&StopFacts::default(), Vec::new());
     let lifted = through(&d, &bob);
     d.acknowledged(&bob, &lifted);
-    d.reconcile([Component::Egress].into());
-    d.reconcile([Component::Egress, bob.clone()].into());
+    d.reconcile(BTreeSet::new());
+    d.reconcile([bob.clone()].into());
+    if let Acked::Passed { .. } = d.acknowledged(&bob, &lifted) {
+        d.acknowledged(&bob, &through(&d, &bob));
+    }
+    let held = through(&d, &bob);
+    d.acknowledged(&bob, &held);
+    d.reconcile(BTreeSet::new());
+    d.publish(&contained, Vec::new());
+    d.reconcile([bob.clone()].into());
     d.publish(&contained, Vec::new());
     let (generation, stopped) = state(&d, &bob);
     assert_eq!(stopped, [Resource::User(1000)]);
-    assert!(
-        generation > lifted.received,
-        "{generation} must be above {}, which the helper has seen",
-        lifted.received
+    assert_ne!(
+        generation, held.received,
+        "it already holds {generation} without the containment"
     );
-    for old in [first, lifted] {
-        assert_ne!(old.applied, Applied::Through(generation));
-    }
+    assert_eq!(d.acknowledged(&bob, &held), Acked::Resend);
+}
+
+#[test]
+fn asking_after_a_component_that_is_not_held_keeps_nothing_for_it() {
+    let (_blobs, d) = one_cut();
+    let hobi = Component::agent_named("hobi");
+    let helper = Component::helper_named("hobi");
+    assert_eq!(d.member(&helper).borrow().generation, 0);
+    assert_eq!(d.generation(&helper), 0);
+    let Component::Agent { agent, uid } = &hobi else {
+        unreachable!()
+    };
+    assert!(d.agent(agent, *uid).stopped.is_empty());
+    let ack = Ack {
+        epoch: d.epoch(),
+        received: 7,
+        applied: Applied::Through(7),
+    };
+    assert_eq!(d.acknowledged(&helper, &ack), Acked::Kept);
+    let kept = d.published_for_test();
+    assert!(!kept.contains(&hobi) && !kept.contains(&helper), "{kept:?}");
+    d.save().unwrap();
+    d.reconcile([Component::Egress, Component::Proxy, helper.clone()].into());
+    assert_eq!(
+        owed(&d, 1),
+        [Component::Egress, Component::Proxy, helper.clone()].into()
+    );
+    assert!(
+        state(&d, &helper).0 < 7,
+        "nothing it was told while away moved it"
+    );
 }
 
 #[test]
@@ -674,7 +667,7 @@ fn a_restart_counts_on_from_the_stored_count_and_never_from_a_pushed_number() {
     again.reconcile(egress_proxy());
     assert_eq!(
         state(&again, &Component::Proxy).0,
-        3,
+        5,
         "back in this run, above every number the store held and below the pushed one"
     );
 }

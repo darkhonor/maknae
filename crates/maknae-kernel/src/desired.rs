@@ -157,25 +157,19 @@ pub struct Change {
 struct Published {
     generation: u64,
     content: Projection,
-    spent: bool,
     member: watch::Sender<Arc<State<Resource>>>,
     agent: Arc<State<AgentResource>>,
-    /// A link session to the member is open.
+    /// A session to the component is open: its link, or an agent's seated control session.
     open: bool,
     /// The highest generation the member has said it applied this run.
     applied: u64,
 }
 
 impl Published {
-    fn new(epoch: u64, c: &Component, stored: Option<&store::Stored>) -> Published {
-        let (generation, content) = match stored {
-            Some(s) => (s.generation, s.content.clone()),
-            None => (0, Projection::empty(c)),
-        };
+    fn new(epoch: u64, c: &Component, (generation, content): (u64, Projection)) -> Published {
         let mut p = Published {
             generation,
             content,
-            spent: false,
             member: watch::channel(Arc::new(State {
                 epoch,
                 generation,
@@ -212,8 +206,7 @@ impl Published {
     }
 
     /// Publishes `next` under the next generation of the run, drawn from `shared` unless a
-    /// report has pushed this component past it; at `u64::MAX` nothing is published and the
-    /// component is spent.
+    /// report has pushed this component past it.
     fn offer(
         &mut self,
         epoch: u64,
@@ -222,14 +215,10 @@ impl Published {
         shared: &mut u64,
     ) -> Option<Change> {
         if next == self.content {
-            self.spent = false;
             return None;
         }
         let drawn = self.generation <= *shared;
-        let Some(generation) = self.generation.max(*shared).checked_add(1) else {
-            self.spent = true;
-            return None;
-        };
+        let generation = self.generation.max(*shared).saturating_add(1);
         if drawn {
             *shared = generation;
         }
@@ -244,7 +233,7 @@ impl Published {
             .filter(|r| !after.contains(r))
             .cloned()
             .collect();
-        (self.generation, self.content, self.spent) = (generation, next, false);
+        (self.generation, self.content) = (generation, next);
         self.send(epoch, c);
         Some(Change {
             component: c.clone(),
@@ -327,8 +316,8 @@ struct Inner {
     acked: BTreeMap<AgentId, AckedStops>,
     /// Each component published since the recorder last read, with what it held before.
     unrecorded: BTreeMap<Component, (u64, Vec<Resource>)>,
-    /// Agents a reload is removing, stopped whole until it installs.
-    removing: BTreeSet<AgentId>,
+    /// Agents a reload is removing, each at the uid it leaves, stopped whole until it installs.
+    removing: BTreeSet<(AgentId, u32)>,
 }
 
 impl Inner {
@@ -395,9 +384,19 @@ impl Inner {
         }
     }
 
+    /// `c`'s published state; one with nothing stored that arrives once this run has drawn a
+    /// generation starts at a fresh one, so no member that kept its seat is ahead of it.
     fn published(&mut self, epoch: u64, c: &Component) -> &mut Published {
         if !self.published.contains_key(c) {
-            let p = Published::new(epoch, c, self.stored.get(c));
+            let start = match self.stored.get(c) {
+                Some(s) => (s.generation, s.content.clone()),
+                None if self.generations > 0 => {
+                    self.generations = self.generations.saturating_add(1);
+                    (self.generations, Projection::empty(c))
+                }
+                None => (0, Projection::empty(c)),
+            };
+            let p = Published::new(epoch, c, start);
             self.published.insert(c.clone(), p);
         }
         self.published
@@ -533,21 +532,23 @@ impl Desired {
         self.lock().published.get(c).is_some_and(|p| p.open)
     }
 
-    /// Whether a link session to `c` is open.
+    /// Whether a session to `c` is open.
     pub(crate) fn opened(&self, c: &Component, open: bool) {
         if let Some(p) = self.lock().published.get_mut(c) {
             p.open = open;
         }
+        self.applied.notify_waiters();
     }
 
-    /// Stops `agents` whole on every component and waits, at most `within`, until each
-    /// component with an open link that is told of them, and not lost, has applied that
-    /// state. They stay stopped until the returned guard is dropped.
+    /// Stops `agents` whole on every component, each while it is still enrolled at its uid,
+    /// and waits, at most `within`, until each component with an open session that is told
+    /// of them, and not lost, has applied that state. They stay stopped until the returned
+    /// guard is dropped.
     pub(crate) async fn stop_before_removal(
         self: &Arc<Self>,
         tasks: &TaskStore,
         view: &dyn EnrollmentView,
-        agents: BTreeSet<AgentId>,
+        agents: BTreeSet<(AgentId, u32)>,
         within: Duration,
     ) -> Removing {
         let guard = Removing(Arc::clone(self));
@@ -558,11 +559,8 @@ impl Desired {
             inner
                 .held
                 .iter()
-                .filter(|c| agents.iter().any(|a| project::routes_agent(c, a)))
-                .filter_map(|c| {
-                    let p = inner.published.get(c)?;
-                    p.open.then(|| (c.clone(), p.generation))
-                })
+                .filter(|c| agents.iter().any(|(a, _)| project::routes_agent(c, a)))
+                .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
                 .collect()
         };
         let settled = || {
@@ -581,10 +579,7 @@ impl Desired {
                 if settled() {
                     return;
                 }
-                tokio::select! {
-                    () = applied => {}
-                    () = tokio::time::sleep(maknae_proto::CONTROL_POLL_EVERY) => {}
-                }
+                applied.await;
             }
         })
         .await;
@@ -618,16 +613,8 @@ impl Desired {
     /// The components the kernel links. One dropped owes nothing any more and keeps its
     /// generation; one added owes every stored cut routed to it.
     pub fn reconcile(&self, held: BTreeSet<Component>) -> Vec<Change> {
-        self.reconcile_with(|_| held)
-    }
-
-    fn reconcile_with(
-        &self,
-        next: impl FnOnce(&BTreeSet<Component>) -> BTreeSet<Component>,
-    ) -> Vec<Change> {
         let changes = {
             let mut inner = self.lock();
-            let held = next(&inner.held);
             let dropped: Vec<Component> = inner.held.difference(&held).cloned().collect();
             let added: Vec<Component> = held.difference(&inner.held).cloned().collect();
             for c in &dropped {
@@ -736,11 +723,17 @@ impl Desired {
         for _ in 0..READINGS {
             let before = view.load();
             facts = tasks.stop_facts(view);
+            let removing = self.lock().removing.clone();
+            facts.agents.extend(
+                removing
+                    .into_iter()
+                    .filter(|(a, uid)| view.agent_uid(a) == Some(*uid))
+                    .map(|(a, _)| a),
+            );
             if view.load().same(&before) {
                 break;
             }
         }
-        facts.agents.extend(self.lock().removing.iter().cloned());
         let changes = self.pass(&facts, cuts, read_after);
         ring(tasks, &changes);
         changes
@@ -754,13 +747,22 @@ impl Desired {
             .collect()
     }
 
+    /// `c`'s state; one that is not held is told nothing and gets no entry.
     pub fn member(&self, c: &Component) -> watch::Receiver<Arc<State<Resource>>> {
-        self.lock().published(self.epoch, c).member.subscribe()
+        let mut inner = self.lock();
+        if !inner.held.contains(c) {
+            return watch::channel(Arc::new(self.nothing())).1;
+        }
+        inner.published(self.epoch, c).member.subscribe()
     }
 
-    /// The generation `c` was last published at.
+    /// The generation `c` was last published at, 0 when it is not held.
     pub(crate) fn generation(&self, c: &Component) -> u64 {
-        self.lock().published(self.epoch, c).generation
+        let mut inner = self.lock();
+        if !inner.held.contains(c) {
+            return 0;
+        }
+        inner.published(self.epoch, c).generation
     }
 
     pub fn agent(&self, a: &AgentId, uid: u32) -> Arc<State<AgentResource>> {
@@ -768,7 +770,19 @@ impl Desired {
             agent: a.clone(),
             uid,
         };
-        Arc::clone(&self.lock().published(self.epoch, &c).agent)
+        let mut inner = self.lock();
+        if !inner.held.contains(&c) {
+            return Arc::new(self.nothing());
+        }
+        Arc::clone(&inner.published(self.epoch, &c).agent)
+    }
+
+    fn nothing<T>(&self) -> State<T> {
+        State {
+            epoch: self.epoch,
+            generation: 0,
+            stopped: Vec::new(),
+        }
     }
 
     /// On `Retired` the component's next projection is already published.
@@ -776,19 +790,16 @@ impl Desired {
         let acked = {
             let mut inner = self.lock();
             let epoch = self.epoch;
-            let p = inner.published(epoch, c);
-            let generation = p.generation;
-            if generation == u64::MAX {
+            if !inner.held.contains(c) {
                 return Acked::Kept;
             }
+            let p = inner.published(epoch, c);
+            let generation = p.generation;
             if ack.received > generation {
-                let next = ack
-                    .received
-                    .checked_add(1)
-                    .filter(|_| ack.received - generation <= RECEIVED_AHEAD_MAX);
-                let Some(to) = next else {
+                if ack.received - generation > RECEIVED_AHEAD_MAX {
                     return Acked::Refused;
-                };
+                }
+                let to = ack.received.saturating_add(1);
                 inner.unrecorded_as_is(epoch, c);
                 let p = inner.published(epoch, c);
                 p.generation = to;
@@ -936,11 +947,6 @@ impl Desired {
     #[cfg(test)]
     pub(crate) fn owed_of(&self, task: &TaskId) -> Option<BTreeSet<Component>> {
         self.lock().cuts.get(task).map(|c| c.owed.clone())
-    }
-
-    /// Its generation is at `u64::MAX` and its content has changed since.
-    pub fn spent(&self, c: &Component) -> bool {
-        self.lock().published.get(c).is_some_and(|p| p.spent)
     }
 
     pub fn kernel(&self) -> watch::Receiver<Arc<Vec<Resource>>> {

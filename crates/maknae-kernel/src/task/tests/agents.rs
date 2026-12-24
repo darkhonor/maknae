@@ -423,15 +423,17 @@ impl crate::desired::link::StandingDial for Silent {
 }
 
 impl crate::desired::link::Wanting for Helpers {
-    fn wanted(
-        &self,
-        view: &dyn EnrollmentView,
-    ) -> std::collections::BTreeMap<Component, Arc<dyn crate::desired::link::StandingDial>> {
+    fn wanted(&self, view: &dyn EnrollmentView) -> std::collections::BTreeSet<Component> {
         view.agents()
             .into_iter()
-            .map(|(agent, uid)| {
-                let dial: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Silent);
-                (Component::Helper { agent, uid }, dial)
+            .flat_map(|(agent, uid)| {
+                [
+                    Component::Helper {
+                        agent: agent.clone(),
+                        uid,
+                    },
+                    Component::Agent { agent, uid },
+                ]
             })
             .collect()
     }

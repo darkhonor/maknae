@@ -385,8 +385,7 @@ async fn unenrolled_while_a_tool_runs(
         Arc::clone(&tasks),
         Arc::clone(&view) as Arc<dyn crate::enrollment::EnrollmentView>,
         Arc::new(Members::new(
-            true,
-            true,
+            (true, true, true),
             Arc::new(std::sync::RwLock::new(Arc::new(launch))),
             None,
             false,
@@ -394,6 +393,7 @@ async fn unenrolled_while_a_tool_runs(
         )),
         crate::desired::status::Notes::channel().0,
     );
+    links.dial(Arc::new(Unanswered));
     links.follow();
     let cited = crate::test_fixtures::cited_task_in(&tasks, "hobi", 2001, Vec::new());
     let id = cited.signed.task.task_id;
@@ -431,6 +431,24 @@ async fn unenrolled_while_a_tool_runs(
         links.running(),
         desired.held(),
     )
+}
+
+/// Every member dialled, and none answers.
+struct Unanswered;
+
+impl crate::desired::link::StandingDial for Unanswered {
+    fn open(&self) -> BoxFuture<'_, Result<crate::desired::link::StandingIo, String>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl crate::desired::link::Dialing for Unanswered {
+    fn dial(
+        &self,
+        _: &crate::desired::Component,
+    ) -> Option<Arc<dyn crate::desired::link::StandingDial>> {
+        Some(Arc::new(Unanswered))
+    }
 }
 
 fn of_hobi(c: &crate::desired::Component) -> bool {

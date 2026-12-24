@@ -1,8 +1,7 @@
 //! Standing links over fake members on in-memory duplexes, under paused time.
 use super::*;
-use crate::desired::project::Projection;
 use crate::desired::status::Transition;
-use crate::desired::{store, RECEIVED_AHEAD_MAX};
+use crate::desired::RECEIVED_AHEAD_MAX;
 use crate::enrollment::{EnrollmentView, FixedEnrollment};
 use crate::launch_order::{HelperTarget, LaunchError, LaunchTarget, RunnerTarget};
 use crate::task::{CutCause, NewCut, StopFacts};
@@ -181,7 +180,12 @@ struct Kit {
 }
 
 impl Kit {
-    fn over(desired: Desired, view: Arc<dyn EnrollmentView>, wanting: Arc<dyn Wanting>) -> Kit {
+    fn over(
+        desired: Desired,
+        view: Arc<dyn EnrollmentView>,
+        wanting: Arc<dyn Wanting>,
+        dialing: Option<Arc<dyn Dialing>>,
+    ) -> Kit {
         let (tx, notes) = Notes::channel();
         let desired = Arc::new(desired);
         let links = Links::new(
@@ -191,6 +195,9 @@ impl Kit {
             wanting,
             tx,
         );
+        if let Some(dialing) = dialing {
+            links.dial(dialing);
+        }
         Kit {
             desired,
             links,
@@ -233,7 +240,7 @@ fn fresh() -> Desired {
     Desired::open(Box::new(MemTaskBlobs::default()), EPOCH).unwrap()
 }
 
-fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<dyn Wanting> {
+fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<Fixed> {
     Arc::new(Fixed(
         dials
             .iter()
@@ -242,12 +249,18 @@ fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<dyn Wanting> {
     ))
 }
 
+impl Kit {
+    fn fixed(desired: Desired, view: Arc<dyn EnrollmentView>, fixed: Arc<Fixed>) -> Kit {
+        Kit::over(desired, view, Arc::clone(&fixed) as _, Some(fixed))
+    }
+}
+
 fn nobody() -> Arc<dyn EnrollmentView> {
     Arc::new(FixedEnrollment(BTreeMap::new()))
 }
 
 fn kit(dials: &[(Component, Arc<Dial>)]) -> Kit {
-    Kit::over(fresh(), nobody(), fixed(dials))
+    Kit::fixed(fresh(), nobody(), fixed(dials))
 }
 
 /// Egress linked, its first state read, and one cut of hobi's published to it.
@@ -506,57 +519,6 @@ async fn a_report_above_the_kernels_generation_is_passed_and_republished() {
     assert!(k.applies().is_empty());
 }
 
-fn planted(generation: u64) -> MemTaskBlobs {
-    let blobs = MemTaskBlobs::default();
-    let content = Projection::Member(BTreeSet::new());
-    let plain =
-        store::encode_component(&Component::Egress, (generation, generation), &content).unwrap();
-    blobs.put("egress", &plain);
-    blobs
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_component_whose_generation_is_spent_is_closed_and_never_dialled_again() {
-    let (dial, mut rx) = Dial::new();
-    let desired = Desired::open(Box::new(planted(u64::MAX - 1)), EPOCH).unwrap();
-    let mut k = Kit::over(
-        desired,
-        nobody(),
-        fixed(&[(Component::Egress, Arc::clone(&dial))]),
-    );
-    k.links.follow();
-    let mut m = Member::accept(&mut rx, &Component::Egress).await;
-    assert_eq!(m.state().await.generation, u64::MAX - 1);
-    k.cut(1);
-    assert_eq!(m.state().await.generation, u64::MAX);
-    k.cut(2);
-    assert!(k.desired.spent(&Component::Egress));
-    m.closed().await;
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(dial.opened().len(), 1);
-    assert_eq!(k.applies(), [(u64::MAX, "failed: generation".to_owned())]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_component_spent_before_its_link_starts_is_never_dialled() {
-    let (dial, _rx) = Dial::new();
-    let desired = Desired::open(Box::new(planted(u64::MAX - 1)), EPOCH).unwrap();
-    desired.reconcile([Component::Egress].into());
-    for n in [1, 2] {
-        desired.publish(&working(n), vec![cut_of(n)]);
-    }
-    assert!(desired.spent(&Component::Egress));
-    let mut k = Kit::over(
-        desired,
-        nobody(),
-        fixed(&[(Component::Egress, Arc::clone(&dial))]),
-    );
-    k.links.follow();
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert!(dial.opened().is_empty());
-    assert_eq!(k.applies(), [(u64::MAX, "failed: generation".to_owned())]);
-}
-
 #[tokio::test(start_paused = true)]
 async fn an_undecodable_failure_is_recorded_once_per_generation_across_sessions_and_recovery() {
     let (dial, mut rx) = Dial::new();
@@ -594,7 +556,13 @@ async fn a_member_that_never_answers_is_lost_and_still_owed_its_cuts_until_it_an
     let status = Arc::clone(k.desired.status());
     assert_eq!(status.lost(&Component::Egress), Some(true));
     assert!(k.desired.owes(&Component::Egress));
-    assert_eq!(k.notes(), [Note::Channel(Transition::KernelLost)]);
+    assert_eq!(
+        k.notes(),
+        [
+            Note::Channel(Transition::Lost(Component::Egress)),
+            Note::Channel(Transition::KernelLost),
+        ]
+    );
     dial.refuse.store(false, Ordering::SeqCst);
     let mut m = Member::accept(&mut rx, &Component::Egress).await;
     let s = m.state().await;
@@ -603,6 +571,19 @@ async fn a_member_that_never_answers_is_lost_and_still_owed_its_cuts_until_it_an
     assert!(m.state().await.stopped.is_empty());
     assert!(!k.desired.owes(&Component::Egress));
     assert_eq!(status.lost(&Component::Egress), Some(false));
+    k.links.tick();
+    let channel: Vec<Note> = k
+        .notes()
+        .into_iter()
+        .filter(|n| matches!(n, Note::Channel(_)))
+        .collect();
+    assert_eq!(
+        channel,
+        [
+            Note::Channel(Transition::KernelRecovered),
+            Note::Channel(Transition::Recovered(Component::Egress)),
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -664,14 +645,14 @@ async fn a_dial_that_never_answers_is_bounded_and_redialed() {
         }
     }
     let hangs = Arc::new(Hangs(AtomicUsize::new(0)));
-    let wanting: Arc<dyn Wanting> = Arc::new(Fixed(
+    let wanting = Arc::new(Fixed(
         [(
             Component::Egress,
             Arc::clone(&hangs) as Arc<dyn StandingDial>,
         )]
         .into(),
     ));
-    let k = Kit::over(fresh(), nobody(), wanting);
+    let k = Kit::fixed(fresh(), nobody(), wanting);
     k.links.follow();
     tokio::time::sleep(LINK_IO_WITHIN + LINK_REDIAL_FIRST + Duration::from_millis(1)).await;
     assert_eq!(hangs.0.load(Ordering::SeqCst), 2);
@@ -775,10 +756,6 @@ fn launching(orders: &Arc<Orders>) -> Launching {
     }
 }
 
-fn keys(m: &BTreeMap<Component, Arc<dyn StandingDial>>) -> BTreeSet<Component> {
-    m.keys().cloned().collect()
-}
-
 fn hobi_view() -> FixedEnrollment {
     FixedEnrollment([(id("hobi"), 2001)].into())
 }
@@ -813,8 +790,20 @@ fn no_member_is_wanted_where_no_client_is_served() {
     let launch = Arc::new(std::sync::RwLock::new(Arc::new(
         maknae_config::LaunchFile::default(),
     )));
-    let m = Members::new(true, false, launch, Some(1), true, Some(2));
+    let m = Members::new((true, false, false), launch, Some(1), true, Some(2));
     assert!(m.wanted(&hobi_view()).is_empty());
+}
+
+#[test]
+fn an_agents_own_session_is_held_only_where_the_agent_listener_is_bound() {
+    let mut m = unready(RuntimeMode::Rootful, None, None);
+    m.launcher = false;
+    assert!(m.wanted(&hobi_view()).is_empty());
+    m.agents = true;
+    assert_eq!(
+        m.wanted(&hobi_view()),
+        [Component::agent_named("hobi")].into()
+    );
 }
 
 /// An enrollment the test changes between reconciles.
@@ -861,14 +850,18 @@ impl EnrollmentView for Live {
     }
 }
 
-fn members(orders: &Arc<Orders>, mode: RuntimeMode) -> Arc<Members> {
-    let m = unready(mode, None, None);
-    m.ready(Dials {
-        launching: launching(orders),
+fn members(mode: RuntimeMode) -> Arc<Members> {
+    let mut m = unready(mode, None, None);
+    m.agents = true;
+    Arc::new(m)
+}
+
+fn dials(launching: Launching) -> Option<Arc<dyn Dialing>> {
+    Some(Arc::new(Dials {
+        launching,
         egress: None,
         proxy: None,
-    });
-    Arc::new(m)
+    }))
 }
 
 fn unready(mode: RuntimeMode, egress: Option<u32>, proxy: Option<u32>) -> Members {
@@ -877,8 +870,7 @@ fn unready(mode: RuntimeMode, egress: Option<u32>, proxy: Option<u32>) -> Member
         ..maknae_config::LaunchFile::default()
     };
     Members::new(
-        true,
-        true,
+        (true, true, false),
         Arc::new(std::sync::RwLock::new(Arc::new(file))),
         egress,
         false,
@@ -901,7 +893,8 @@ async fn an_agent_enrolled_after_boot_gets_a_helper_link() {
     let k = Kit::over(
         fresh(),
         Arc::clone(&live) as Arc<dyn EnrollmentView>,
-        members(&orders, RuntimeMode::Rootless),
+        members(RuntimeMode::Rootless),
+        dials(launching(&orders)),
     );
     k.links.follow();
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -919,28 +912,25 @@ async fn an_agent_enrolled_after_boot_gets_a_helper_link() {
 async fn an_agent_moved_to_another_uid_is_one_gone_and_another_present() {
     let orders = Arc::new(Orders::default());
     let asked: Arc<Mutex<Vec<(AgentId, u32)>>> = Arc::default();
-    let m = unready(RuntimeMode::Rootless, None, None);
+    let m = members(RuntimeMode::Rootless);
     let helper = Arc::clone(&orders) as Arc<dyn MemberDial>;
     let record = Arc::clone(&asked);
-    m.ready(Dials {
-        launching: Launching {
-            helpers: Some(Arc::new(move |agent: &AgentId, uid: u32| {
-                record.lock().unwrap().push((agent.clone(), uid));
-                Some(
-                    Arc::new(HelperTarget::new(agent.clone(), uid, Arc::clone(&helper)))
-                        as Arc<dyn LaunchTarget>,
-                )
-            })),
-            ..Launching::default()
-        },
-        egress: None,
-        proxy: None,
-    });
+    let launching = Launching {
+        helpers: Some(Arc::new(move |agent: &AgentId, uid: u32| {
+            record.lock().unwrap().push((agent.clone(), uid));
+            Some(
+                Arc::new(HelperTarget::new(agent.clone(), uid, Arc::clone(&helper)))
+                    as Arc<dyn LaunchTarget>,
+            )
+        })),
+        ..Launching::default()
+    };
     let live = Arc::new(Live::default());
     let k = Kit::over(
         fresh(),
         Arc::clone(&live) as Arc<dyn EnrollmentView>,
-        Arc::new(m),
+        m,
+        dials(launching),
     );
     live.enroll("hobi", 2001);
     k.links.follow();
@@ -969,11 +959,12 @@ async fn an_agent_moved_to_another_uid_is_one_gone_and_another_present() {
 #[tokio::test(start_paused = true)]
 async fn a_runtime_mode_change_swaps_the_runner_links_for_helper_links_and_back() {
     let orders = Arc::new(Orders::default());
-    let m = members(&orders, RuntimeMode::Rootful);
+    let m = members(RuntimeMode::Rootful);
     let k = Kit::over(
         fresh(),
         Arc::new(hobi_view()),
         Arc::clone(&m) as Arc<dyn Wanting>,
+        dials(launching(&orders)),
     );
     let runners: BTreeSet<Component> = [
         Component::Runner(Audience::People),
@@ -994,30 +985,22 @@ async fn a_runtime_mode_change_swaps_the_runner_links_for_helper_links_and_back(
     assert_eq!(k.links.running(), runners);
 }
 
-#[tokio::test(start_paused = true)]
-async fn egress_is_linked_only_as_the_backend_and_the_proxy_only_while_served() {
-    let orders = Arc::new(Orders::default());
-    let (egress, _e) = Dial::new();
-    let (proxy, _p) = Dial::new();
+#[test]
+fn egress_is_linked_only_while_used_and_the_proxy_only_while_served() {
     let m = unready(RuntimeMode::Rootless, Some(1), Some(2));
-    m.ready(Dials {
-        launching: launching(&orders),
-        egress: Some(egress as Arc<dyn StandingDial>),
-        proxy: Some(proxy as Arc<dyn StandingDial>),
-    });
     m.proxy_served.store(false, Ordering::SeqCst);
     let view = FixedEnrollment(BTreeMap::new());
     assert!(m.wanted(&view).is_empty());
     m.proxy_served.store(true, Ordering::SeqCst);
-    assert_eq!(keys(&m.wanted(&view)), [Component::Proxy].into());
+    assert_eq!(m.wanted(&view), [Component::Proxy].into());
     let mut m = m;
-    m.egress_backend = true;
+    m.egress_used = true;
     assert_eq!(
-        keys(&m.wanted(&view)),
+        m.wanted(&view),
         [Component::Egress, Component::Proxy].into()
     );
     assert_eq!(
-        keys(&m.wanted(&hobi_view())),
+        m.wanted(&hobi_view()),
         [
             Component::helper_named("hobi"),
             Component::Egress,
@@ -1032,26 +1015,25 @@ async fn a_member_held_before_its_dials_exist_is_dialled_once_they_do() {
     let (egress, mut rx) = Dial::new();
     let mut m = unready(RuntimeMode::Rootful, Some(1), None);
     m.launcher = false;
-    m.egress_backend = true;
-    let m = Arc::new(m);
-    let k = Kit::over(fresh(), nobody(), Arc::clone(&m) as Arc<dyn Wanting>);
+    m.egress_used = true;
+    let k = Kit::over(fresh(), nobody(), Arc::new(m), None);
     k.links.follow();
-    assert_eq!(k.links.running(), [Component::Egress].into());
     assert!(k.desired.held().contains(&Component::Egress));
-    tokio::time::sleep(LINK_REDIAL_FIRST * 3).await;
     assert!(
-        egress.opened().is_empty(),
-        "nothing is dialled before the dials exist"
+        k.links.running().is_empty(),
+        "no link starts before the dials exist"
     );
-    m.ready(Dials {
+    k.links.dial(Arc::new(Dials {
         launching: Launching::default(),
         egress: Some(Arc::clone(&egress) as Arc<dyn StandingDial>),
         proxy: None,
-    });
-    let start = Instant::now();
+    }));
+    assert!(k.links.running().is_empty(), "it starts on the next follow");
+    k.links.follow();
+    assert_eq!(k.links.running(), [Component::Egress].into());
     let mut member = Member::accept(&mut rx, &Component::Egress).await;
-    assert!(start.elapsed() <= LINK_REDIAL_MAX);
     assert_eq!(member.state().await.generation, 0);
+    assert_eq!(egress.opened().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1086,7 +1068,7 @@ async fn a_component_not_present_at_boot_has_everything_stored_for_it_dropped() 
     assert!(blobs.names().unwrap().contains(&runner.name()));
     let desired = Desired::open(Box::new(blobs.clone()), EPOCH + 1).unwrap();
     assert!(desired.owes(&runner));
-    let k = Kit::over(desired, nobody(), fixed(&[]));
+    let k = Kit::fixed(desired, nobody(), fixed(&[]));
     k.links.follow();
     assert!(k.links.running().is_empty());
     assert!(!k.desired.held().contains(&runner));
@@ -1097,4 +1079,177 @@ async fn a_component_not_present_at_boot_has_everything_stored_for_it_dropped() 
     let again = Desired::open(Box::new(blobs.clone()), EPOCH + 2).unwrap();
     assert!(!again.held().contains(&runner));
     assert!(!again.owes(&runner));
+}
+
+const REMOVAL_BOUND: Duration = Duration::from_secs(2);
+
+fn hobi_at(uid: u32) -> BTreeSet<(AgentId, u32)> {
+    [(id("hobi"), uid)].into()
+}
+
+fn stopped_whole(k: &Kit, uid: u32) -> bool {
+    k.desired
+        .agent(&id("hobi"), uid)
+        .stopped
+        .contains(&maknae_proto::desired::AgentResource::Agent)
+}
+
+fn egress_stops_hobi(k: &Kit) -> bool {
+    k.desired
+        .member(&Component::Egress)
+        .borrow()
+        .stopped
+        .contains(&Resource::Agent("hobi".into()))
+}
+
+/// Hobi enrolled at 2001 and egress linked over `dial`, its first state read.
+async fn hobi_and_egress(
+    dial: &Arc<Dial>,
+    rx: &mut mpsc::UnboundedReceiver<DuplexStream>,
+) -> (Kit, Arc<Live>, Member) {
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, Arc::clone(dial))]),
+    );
+    k.links.follow();
+    let mut m = Member::accept(rx, &Component::Egress).await;
+    m.state().await;
+    while !k.desired.is_open(&Component::Egress) {
+        tokio::task::yield_now().await;
+    }
+    (k, live, m)
+}
+
+/// The removal of hobi at 2001, run beside the test: how long it took, and its guard.
+fn removing(
+    k: &Kit,
+    live: &Arc<Live>,
+) -> tokio::task::JoinHandle<(Duration, crate::desired::Removing)> {
+    let (desired, live) = (Arc::clone(&k.desired), Arc::clone(live));
+    tokio::spawn(async move {
+        let began = Instant::now();
+        let guard = desired
+            .stop_before_removal(&TaskStore::new(), &*live, hobi_at(2001), REMOVAL_BOUND)
+            .await;
+        (began.elapsed(), guard)
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_waits_until_a_linked_member_applies_the_stop() {
+    let (dial, mut rx) = Dial::new();
+    let (k, live, mut m) = hobi_and_egress(&dial, &mut rx).await;
+    let removal = removing(&k, &live);
+    let s = m.state().await;
+    assert!(s.stopped.contains(&Resource::Agent("hobi".into())));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!removal.is_finished(), "it waits for the member");
+    m.ack(s.generation, Applied::Through(s.generation)).await;
+    let (took, _guard) = removal.await.unwrap();
+    assert!(
+        took >= Duration::from_millis(300) && took < REMOVAL_BOUND,
+        "{took:?}"
+    );
+    assert!(stopped_whole(&k, 2001));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_waits_for_no_member_without_an_open_session() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, dial)]),
+    );
+    k.links.follow();
+    let (took, _guard) = removing(&k, &live).await.unwrap();
+    assert_eq!(took, Duration::ZERO);
+    assert!(egress_stops_hobi(&k), "it is still told");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_ends_its_wait_when_the_session_closes() {
+    let (dial, mut rx) = Dial::new();
+    dial.close.store(true, Ordering::SeqCst);
+    let (k, live, m) = hobi_and_egress_kept(&dial, &mut rx).await;
+    let removal = removing(&k, &live);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!removal.is_finished());
+    drop(m);
+    let (took, _guard) = removal.await.unwrap();
+    assert!(
+        took >= Duration::from_millis(300) && took < REMOVAL_BOUND,
+        "{took:?}"
+    );
+}
+
+/// As `hobi_and_egress`, with every later dial closed at once, so the session is not reopened.
+async fn hobi_and_egress_kept(
+    dial: &Arc<Dial>,
+    rx: &mut mpsc::UnboundedReceiver<DuplexStream>,
+) -> (Kit, Arc<Live>, Member) {
+    dial.close.store(false, Ordering::SeqCst);
+    let kept = hobi_and_egress(dial, rx).await;
+    dial.close.store(true, Ordering::SeqCst);
+    kept
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_waits_for_no_member_that_is_lost() {
+    let (dial, mut rx) = Dial::new();
+    let (k, live, _m) = hobi_and_egress(&dial, &mut rx).await;
+    for _ in 0..CONTROL_MISSED_MAX {
+        k.links.tick();
+    }
+    assert_eq!(k.desired.status().lost(&Component::Egress), Some(true));
+    assert!(k.desired.is_open(&Component::Egress));
+    let (took, _guard) = removing(&k, &live).await.unwrap();
+    assert_eq!(took, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_moved_while_its_removal_holds_is_never_stopped_at_its_new_uid() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, dial)]),
+    );
+    k.links.follow();
+    let (_, guard) = removing(&k, &live).await.unwrap();
+    assert!(stopped_whole(&k, 2001) && egress_stops_hobi(&k));
+    live.enroll("hobi", 2002);
+    k.links.follow();
+    assert!(!stopped_whole(&k, 2002), "the guard still holds");
+    assert!(!egress_stops_hobi(&k));
+    drop(guard);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_still_enrolled_once_its_removal_is_dropped_is_no_longer_stopped() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, dial)]),
+    );
+    k.links.follow();
+    let (_, guard) = removing(&k, &live).await.unwrap();
+    assert!(stopped_whole(&k, 2001));
+    drop(guard);
+    k.links.follow();
+    assert!(!stopped_whole(&k, 2001));
+    assert!(!egress_stops_hobi(&k));
 }

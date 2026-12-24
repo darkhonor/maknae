@@ -69,27 +69,37 @@ fn five_do_not() {
 }
 
 #[test]
-fn every_member_silent_at_once_is_reported_as_the_kernels_channel_once() {
+fn every_member_silent_at_once_is_each_named_and_the_kernels_channel_beside_them() {
     let s = both_answered();
     assert_eq!(
         ticks(&s, CONTROL_MISSED_MAX),
-        [Transition::KernelLost],
-        "the losses of that tick are replaced"
+        [
+            Transition::Lost(Component::Egress),
+            Transition::Lost(Component::Proxy),
+            Transition::KernelLost,
+        ]
     );
     assert_eq!(s.view()[2], "kernel_channel=lost");
     assert!(ticks(&s, 3).is_empty());
     s.exchanged(&Component::Proxy);
-    assert_eq!(s.drain(), [Transition::KernelRecovered]);
+    assert_eq!(
+        s.drain(),
+        [
+            Transition::KernelRecovered,
+            Transition::Recovered(Component::Proxy),
+        ]
+    );
     assert_eq!(s.view()[2], "kernel_channel=ok");
     s.exchanged(&Component::Egress);
-    assert!(
-        s.drain().is_empty(),
-        "one kernel recovered, not one per member"
+    assert_eq!(
+        s.drain(),
+        [Transition::Recovered(Component::Egress)],
+        "the kernel recovers once and every member by name"
     );
 }
 
 #[test]
-fn a_member_lost_before_the_rest_is_reported_alone_and_the_kernel_after() {
+fn a_member_lost_before_the_rest_is_named_once_and_the_last_with_the_kernel() {
     let s = both_answered();
     for _ in 0..CONTROL_MISSED_MAX - 1 {
         s.exchanged(&Component::Proxy);
@@ -99,15 +109,40 @@ fn a_member_lost_before_the_rest_is_reported_alone_and_the_kernel_after() {
     assert_eq!(s.tick(), [Transition::Lost(Component::Egress)]);
     assert_eq!(
         ticks(&s, CONTROL_MISSED_MAX),
-        [Transition::KernelLost],
-        "the last one going is the kernel's channel"
+        [Transition::Lost(Component::Proxy), Transition::KernelLost]
     );
     s.exchanged(&Component::Egress);
     assert_eq!(
         s.drain(),
-        [Transition::KernelRecovered],
-        "the kernel's channel recovers first"
+        [
+            Transition::KernelRecovered,
+            Transition::Recovered(Component::Egress),
+        ]
     );
+}
+
+#[test]
+fn the_kernels_channel_is_not_lost_while_nothing_is_tracked() {
+    let s = both_answered();
+    ticks(&s, CONTROL_MISSED_MAX);
+    assert_eq!(s.view()[2], "kernel_channel=lost");
+    s.track(&BTreeSet::new());
+    assert_eq!(s.view(), ["members=0", "lost=0", "kernel_channel=ok"]);
+    s.track(&egress_proxy());
+    s.exchanged(&Component::Proxy);
+    assert!(s.drain().is_empty(), "nothing it was told of is recovered");
+}
+
+#[test]
+fn a_member_tracked_after_the_kernels_channel_was_lost_recovers_it_alone() {
+    let s = Status::default();
+    s.track(&set(&[Component::Egress]));
+    s.exchanged(&Component::Egress);
+    ticks(&s, CONTROL_MISSED_MAX + 1);
+    s.track(&egress_proxy());
+    s.exchanged(&Component::Proxy);
+    assert_eq!(s.drain(), [Transition::KernelRecovered]);
+    assert_eq!(s.view(), ["members=2", "lost=1", "kernel_channel=ok"]);
 }
 
 #[test]

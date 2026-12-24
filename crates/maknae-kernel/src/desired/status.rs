@@ -35,8 +35,6 @@ struct Entry {
     heard: bool,
     misses: u32,
     lost: bool,
-    /// Its loss was recorded under its own name, not as the kernel's channel.
-    reported: bool,
 }
 
 #[derive(Default)]
@@ -66,6 +64,9 @@ impl Status {
         for c in members {
             inner.entries.entry(c.clone()).or_default();
         }
+        if inner.entries.is_empty() {
+            inner.kernel_lost = false;
+        }
     }
 
     /// An answer from `c`: an ack on its link, or an agent's poll.
@@ -80,15 +81,16 @@ impl Status {
             heard: true,
             ..Entry::default()
         };
-        let transition = match (kernel_lost, was.lost && was.reported) {
-            (true, _) => {
-                inner.kernel_lost = false;
-                Transition::KernelRecovered
-            }
-            (false, true) => Transition::Recovered(c.clone()),
-            (false, false) => return,
-        };
-        inner.pending.push(transition);
+        if !kernel_lost && !was.lost {
+            return;
+        }
+        if kernel_lost {
+            inner.kernel_lost = false;
+            inner.pending.push(Transition::KernelRecovered);
+        }
+        if was.lost {
+            inner.pending.push(Transition::Recovered(c.clone()));
+        }
         drop(inner);
         self.woken.notify_one();
     }
@@ -109,16 +111,11 @@ impl Status {
         }
         let all_lost = !inner.entries.is_empty() && inner.entries.values().all(|e| e.lost);
         let mut transitions = std::mem::take(&mut inner.pending);
-        if all_lost && !inner.kernel_lost && !lost.is_empty() {
+        let kernel = all_lost && !inner.kernel_lost && !lost.is_empty();
+        transitions.extend(lost.into_iter().map(Transition::Lost));
+        if kernel {
             inner.kernel_lost = true;
             transitions.push(Transition::KernelLost);
-        } else {
-            for c in &lost {
-                if let Some(entry) = inner.entries.get_mut(c) {
-                    entry.reported = true;
-                }
-            }
-            transitions.extend(lost.into_iter().map(Transition::Lost));
         }
         transitions
     }

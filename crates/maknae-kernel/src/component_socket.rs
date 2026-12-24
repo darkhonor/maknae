@@ -528,10 +528,6 @@ async fn serve_seated<P, E>(
                 resend = false;
             }
             _ = beat.tick() => {
-                if desired.spent(&c) {
-                    exchange.spent(state.generation);
-                    return;
-                }
                 if std::mem::take(&mut resend) {
                     pending = Some(Arc::clone(&state));
                 } else {
