@@ -361,7 +361,7 @@ Dated as-built amendment; [#875](https://github.com/darkhonor/maknae/issues/875)
 
 **Limits.**
 - **A prompt cut while it is being uploaded stops at the socket, but bytes the operating system already holds still go.** Measured on loopback: 2.55 to 2.62 MB of a 12 MiB prompt. The HTTP client gives no access to the socket, so it cannot be reset.
-- **With the proxy engine this build pins, a stop that lands while the proxy is connecting upstream is not seen by the engine**, and a plain request (not a `CONNECT` tunnel) can still be sent on that connection.
+- **A `CONNECT` to a chained upstream proxy may already have gone when a stop lands.** The proxy then ends the exchange, and nothing more is sent on it.
 - **The order goes out before its cut is stored.** If the kernel dies in between, the task reads `Working` at the same run after the restart, while members still refuse that run until they restart. Nothing that was stopped runs; the tasker's stop was never confirmed, and stopping it again ends it.
 - **One file effect already granted when a stop lands can finish** after the agent reports the stop applied. No second one can start.
 - **A component that reports a number the kernel never sent** can later be sent that number again by the kernel. It affects only that component.
