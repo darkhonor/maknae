@@ -2777,3 +2777,59 @@ async fn a_reply_being_written_when_its_person_is_contained_never_reaches_a_slow
         ("deny", "stopped (control-stop-user)", "stopped")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_verb_whose_person_is_contained_is_dropped_unclosed_over_tls() {
+    use tokio::io::AsyncReadExt;
+    let (fx, contain) = containable("stat-contained-close");
+    let records = Records::new(0);
+    records.during(
+        "authorized; intent alone does not establish execution",
+        contain,
+    );
+    let target = fx.root.join("stat-875-close");
+    std::fs::write(&target, b"content").unwrap();
+    let fds = maknae_io::DelegatedFds::new(1);
+    fds.push(maknae_io::open_path_for_stat(&target).unwrap());
+    let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (mut client, server, _dir) = common::tls_pair(&ca).await;
+    let serving = fx.serve_on(
+        server,
+        Arc::new(fx.session()),
+        fx.authorizer(),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+        fds,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+        false,
+    );
+    let body = maknae_proto::encode_request(&maknae_proto::Request {
+        task: None,
+        protocol_version: maknae_proto::PROTOCOL_VERSION,
+        verb: Verb::FsStat {
+            path: target.to_str().unwrap().into(),
+            conversation: None,
+        },
+    })
+    .unwrap();
+    common::write_frame(&mut client, &body).await.unwrap();
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut got))
+        .await
+        .expect("the kernel ends the connection");
+    assert!(got.is_empty(), "nothing is answered after the stop");
+    assert!(read.is_err(), "the connection was closed: {read:?}");
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    let last = records
+        .snapshot()
+        .into_iter()
+        .rev()
+        .find(|r| r.action == "fs.stat")
+        .expect("an fs.stat record");
+    assert_eq!(last.outcome.reason, "stopped (control-stop-user)");
+}

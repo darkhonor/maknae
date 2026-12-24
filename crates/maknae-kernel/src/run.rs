@@ -620,6 +620,17 @@ pub(crate) async fn close_bounded<S: AsyncWrite + Unpin>(stream: &mut S) {
     let _ = tokio::time::timeout(STREAM_CLOSE_TIMEOUT, stream.shutdown()).await;
 }
 
+/// [`close_bounded`], unless `guard` has tripped: the stream is then left for the caller to
+/// drop, since a TLS close would flush output the stop withheld.
+async fn close_unless_tripped<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    guard: &mut crate::desired::guard::Guard,
+) {
+    if guard.check().is_none() {
+        close_bounded(stream).await;
+    }
+}
+
 /// How [`await_drain_with_timeout`] resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrainOutcome {
@@ -1909,7 +1920,7 @@ async fn serve_connection<S, E, P>(
             &mut guard,
         )
         .await;
-        close_bounded(&mut stream).await;
+        close_unless_tripped(&mut stream, &mut guard).await;
         return;
     }
 
@@ -16389,6 +16400,60 @@ fn unwrap_tool_invoke(verb: &mut Verb) -> Result<(), maknae_proto::tool::Signatu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Watched {
+        flushed: bool,
+        shut: bool,
+    }
+
+    impl AsyncWrite for Watched {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushed = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.shut = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tripped_guard_leaves_the_stream_unclosed_and_an_untripped_one_closes_it() {
+        let desired =
+            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+                .unwrap();
+        let view = crate::enrollment::Containing(
+            crate::enrollment::FixedEnrollment(Default::default()),
+            [7].into(),
+        );
+        let guards = crate::desired::guard::Guards::new(
+            Arc::new(desired),
+            Arc::new(crate::task::TaskStore::new()),
+            Arc::new(view),
+        );
+        let mut stream = Watched::default();
+        close_unless_tripped(&mut stream, &mut guards.guard(7, None, None)).await;
+        assert!(
+            !stream.flushed && !stream.shut,
+            "a tripped guard's stream is not closed"
+        );
+        close_unless_tripped(&mut stream, &mut guards.guard(8, None, None)).await;
+        assert!(stream.shut, "an untripped guard's stream is closed");
+    }
     use maknae_audit_append::ConnectionAudit;
 
     fn connection_facts(au: &serde_json::Value) -> ConnectionRecordFacts<'_> {
