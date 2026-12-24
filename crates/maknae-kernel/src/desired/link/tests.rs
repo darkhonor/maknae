@@ -502,7 +502,14 @@ async fn a_report_that_cannot_be_passed_closes_the_session_and_is_recorded_once(
         ],
         "each refusal once, rising"
     );
-    assert_eq!(k.desired.member(&Component::Egress).borrow().generation, 0);
+    assert_eq!(
+        k.desired
+            .member(&Component::Egress)
+            .unwrap()
+            .borrow()
+            .generation,
+        0
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -738,6 +745,23 @@ async fn an_applied_later_than_thirty_seconds_is_recorded_once() {
     m.ack(g, Applied::Through(g)).await;
     assert_eq!(m.state().await.generation, g + 1);
     assert!(k.applies().is_empty(), "recorded once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_generation_applied_on_time_and_standing_past_the_bound_is_never_late() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    let g = m.state().await.generation;
+    m.ack(g, Applied::Through(g)).await;
+    let began = Instant::now();
+    while began.elapsed() < APPLY_LATE_AFTER + CONTROL_POLL_EVERY * 2 {
+        m.beat().await;
+        m.ack(g, Applied::Through(g)).await;
+    }
+    m.beat().await;
+    assert_eq!(k.applies(), Vec::<(u64, String)>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1123,6 +1147,7 @@ fn hobi_at(uid: u32) -> BTreeSet<(AgentId, u32)> {
 fn stopped_whole(k: &Kit, uid: u32) -> bool {
     k.desired
         .agent(&id("hobi"), uid)
+        .unwrap()
         .stopped
         .contains(&maknae_proto::desired::AgentResource::Agent)
 }
@@ -1130,6 +1155,7 @@ fn stopped_whole(k: &Kit, uid: u32) -> bool {
 fn egress_stops_hobi(k: &Kit) -> bool {
     k.desired
         .member(&Component::Egress)
+        .unwrap()
         .borrow()
         .stopped
         .contains(&Resource::Agent("hobi".into()))
@@ -1150,10 +1176,13 @@ async fn hobi_and_egress(
     k.links.follow();
     let mut m = Member::accept(rx, &Component::Egress).await;
     m.state().await;
-    while !k.desired.is_open(&Component::Egress) {
+    for _ in 0..10_000 {
+        if k.desired.is_open(&Component::Egress) {
+            return (k, live, m);
+        }
         tokio::task::yield_now().await;
     }
-    (k, live, m)
+    panic!("the egress session never opened");
 }
 
 /// The removal of hobi at 2001, run beside the test: how long it took, and its guard.

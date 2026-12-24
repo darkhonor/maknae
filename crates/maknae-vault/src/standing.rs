@@ -90,11 +90,14 @@ impl Seat {
         lock(&self.held)
     }
 
-    /// A new session forgets what was finished and applied, so its first state is applied whole.
+    /// A new session forgets what was finished and a success it reported, so its first state is
+    /// applied whole; a failure stays until a state replaces it.
     fn take(&self) -> u64 {
         let mut held = self.held();
         held.done = None;
-        held.applied = Applied::Nothing;
+        if let Applied::Through(_) = held.applied {
+            held.applied = Applied::Nothing;
+        }
         held.turn = held.turn.wrapping_add(1);
         self.turn.send_replace(held.turn);
         held.turn

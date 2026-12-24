@@ -3893,7 +3893,7 @@ async fn a_claim_whose_run_is_stopped_before_its_delivery_is_written_is_refused(
             agent: hobi(),
             uid: HOBI_UID,
         };
-        let generation = desired.member(&hobi).borrow().generation;
+        let generation = desired.member(&hobi).unwrap().borrow().generation;
         desired.acknowledged(
             &hobi,
             &maknae_proto::desired::Ack {
@@ -12506,7 +12506,7 @@ mod reattach_874 {
             agent: super::hobi(),
             uid: HOBI_UID,
         };
-        let generation = desired.member(&hobi).borrow().generation;
+        let generation = desired.member(&hobi).unwrap().borrow().generation;
         desired.acknowledged(
             &hobi,
             &maknae_proto::desired::Ack {
@@ -12682,7 +12682,7 @@ mod reattach_874 {
                 agent: super::hobi(),
                 uid: HOBI_UID,
             };
-            let generation = desired.member(&hobi).borrow().generation;
+            let generation = desired.member(&hobi).unwrap().borrow().generation;
             desired.acknowledged(
                 &hobi,
                 &maknae_proto::desired::Ack {

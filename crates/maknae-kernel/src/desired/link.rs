@@ -257,7 +257,8 @@ impl Dialing for Fixed {
 pub(crate) struct Exchange {
     c: Component,
     notes: Notes,
-    first_received: Option<(u64, Instant)>,
+    /// The highest generation received, and when, until its first `Through` is judged.
+    first_received: Option<(u64, Option<Instant>)>,
     still_running: Option<u64>,
     late: Option<u64>,
     refused: Option<u64>,
@@ -312,7 +313,7 @@ impl Exchange {
         let ours = ack.epoch == desired.epoch();
         let claim = Some((*ack, acked == Acked::Resend));
         if ours && self.first_received.is_none_or(|(g, _)| ack.received > g) {
-            self.first_received = Some((ack.received, Instant::now()));
+            self.first_received = Some((ack.received, Some(Instant::now())));
         }
         match ack.applied {
             Applied::Failed {
@@ -334,8 +335,8 @@ impl Exchange {
                 }
             }
             Applied::Through(generation) => {
-                let late = match self.first_received {
-                    Some((g, at)) if ours && g == generation => Some(at.elapsed()),
+                let late = match &mut self.first_received {
+                    Some((g, at)) if ours && *g == generation => at.take().map(|at| at.elapsed()),
                     Some(_) | None => None,
                 };
                 if let Some(after) = late.filter(|after| *after >= APPLY_LATE_AFTER) {
@@ -417,13 +418,15 @@ async fn session(
     desired: &Desired,
     exchange: &mut Exchange,
 ) -> Ended {
+    let Some(mut states) = desired.member(c) else {
+        return Ended::Silent;
+    };
     let (r, mut w): (ReadHalf<StandingIo>, WriteHalf<StandingIo>) = tokio::io::split(io);
     if let Some(frame) = opening(c) {
         if !bounded(&mut w, &frame).await {
             return Ended::Silent;
         }
     }
-    let mut states = desired.member(c);
     let mut state = Arc::clone(&states.borrow_and_update());
     if !send(&mut w, &whole(&state)).await {
         return Ended::Silent;

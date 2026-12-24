@@ -14,6 +14,7 @@ fn agent(a: &str) -> Component {
 
 fn agent_state(d: &Desired, a: &str) -> BTreeSet<AgentResource> {
     d.agent(&id(a), Component::test_uid(a))
+        .unwrap()
         .stopped
         .iter()
         .copied()
@@ -150,6 +151,7 @@ async fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
     assert_eq!(desired.owed_of(&t), Some([Component::Egress].into()));
     let generation = desired
         .agent(&id("hobi"), Component::test_uid("hobi"))
+        .unwrap()
         .generation;
     desired.save().unwrap();
     drop(desired);
@@ -161,6 +163,7 @@ async fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
     assert_eq!(
         again
             .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
             .generation,
         generation
     );
@@ -227,7 +230,7 @@ fn a_lapsed_lease_the_sweep_closes_rings_the_agent_only_for_its_state() {
 }
 
 fn ack(d: &Desired, a: &str, epoch: u64) -> Ack {
-    let generation = d.agent(&id(a), Component::test_uid(a)).generation;
+    let generation = d.agent(&id(a), Component::test_uid(a)).unwrap().generation;
     Ack {
         epoch,
         received: generation,

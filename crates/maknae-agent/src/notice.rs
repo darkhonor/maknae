@@ -94,8 +94,29 @@ impl PollLog {
     }
 }
 
+/// What a poll carries, read once the session it goes out on is known.
+pub trait AckSource: Send {
+    /// `opened` when the poll goes out on a session it opened.
+    fn read(self, opened: bool) -> Ack;
+}
+
+impl AckSource for Ack {
+    fn read(self, _: bool) -> Ack {
+        self
+    }
+}
+
+impl AckSource for &StopsSender {
+    fn read(self, opened: bool) -> Ack {
+        if opened {
+            self.session_opened();
+        }
+        self.ack()
+    }
+}
+
 pub trait ControlPlane {
-    fn state_poll(&mut self, ack: Ack) -> impl Future<Output = PollAnswer> + Send;
+    fn state_poll(&mut self, ack: impl AckSource) -> impl Future<Output = PollAnswer> + Send;
     /// Resolves when a poll is due before the next tick. Cancel-safe: dropped unresolved,
     /// it loses no wake.
     fn wake(&mut self) -> impl Future<Output = ()> + Send;
@@ -121,7 +142,7 @@ pub async fn poll_state<CP: ControlPlane, C: Clock>(
 ) {
     let mut said = PollLog::default();
     loop {
-        let answer = plane.state_poll(stops.ack()).await;
+        let answer = plane.state_poll(stops).await;
         let line = said.observe(clock.now(), &answer);
         match answer {
             PollAnswer::State(state) => stops.replace(state),
@@ -183,16 +204,19 @@ mod tests {
     }
 
     /// Answers each poll with the next scripted answer, then never answers again; never wakes.
+    /// Each poll goes out on a session it opened if the next entry of `opens` says so.
     struct Script {
         answers: VecDeque<PollAnswer>,
+        opens: VecDeque<bool>,
         acks: Vec<Ack>,
         log: Log,
     }
 
     impl ControlPlane for Script {
-        fn state_poll(&mut self, ack: Ack) -> impl Future<Output = PollAnswer> + Send {
+        fn state_poll(&mut self, ack: impl AckSource) -> impl Future<Output = PollAnswer> + Send {
             self.log.lock().unwrap().push("poll".into());
-            self.acks.push(ack);
+            self.acks
+                .push(ack.read(self.opens.pop_front().unwrap_or(false)));
             let next = self.answers.pop_front();
             async move {
                 match next {
@@ -228,6 +252,7 @@ mod tests {
     fn script(answers: Vec<PollAnswer>, log: &Log) -> Script {
         Script {
             answers: answers.into(),
+            opens: VecDeque::new(),
             acks: vec![],
             log: Arc::clone(log),
         }
@@ -314,6 +339,34 @@ mod tests {
     fn the_control_poll_equals_the_claim_poll() {
         assert_eq!(CONTROL_POLL_EVERY, POLL_EVERY);
         assert_eq!(CONTROL_POLL_EVERY, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_poll_on_a_session_it_opened_carries_nothing_applied_and_its_state_is_taken_whole() {
+        let (sender, stops) = running();
+        let log = Log::default();
+        let mut plane = script(vec![clear(1), stopping(1, 2)], &log);
+        plane.opens = [false, true].into();
+        let mut clock = FakeClock {
+            now: Duration::ZERO,
+            log: Arc::clone(&log),
+        };
+        let mut said = |_| {};
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let polling = pin!(poll_state(&mut plane, &mut clock, &sender, &mut said));
+            assert!(polling.poll(&mut cx).is_pending(), "the poller returned");
+        }
+        let applied = |applied| Ack {
+            epoch: 7,
+            received: 1,
+            applied,
+        };
+        assert_eq!(
+            plane.acks[..2],
+            [applied(Applied::Through(1)), applied(Applied::Nothing)]
+        );
+        assert_eq!(stops.covers(run_of(2)), Some(ResourceKind::Task));
     }
 
     #[test]
@@ -632,7 +685,7 @@ mod tests {
     }
 
     impl ControlPlane for Waking {
-        fn state_poll(&mut self, _: Ack) -> impl Future<Output = PollAnswer> + Send {
+        fn state_poll(&mut self, _: impl AckSource) -> impl Future<Output = PollAnswer> + Send {
             self.log.lock().unwrap().push("poll".into());
             let next = self.answers.pop_front();
             async move {

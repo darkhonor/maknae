@@ -361,7 +361,7 @@ pub(super) fn over_control(blobs: &MemTaskBlobs, desired: &Arc<Desired>) -> Task
 }
 
 pub(super) fn apply_all(desired: &Desired, c: &Component, epoch: u64) {
-    let generation = desired.member(c).borrow().generation;
+    let generation = desired.member(c).unwrap().borrow().generation;
     let ack = Ack {
         epoch,
         received: generation,
@@ -618,6 +618,7 @@ fn a_stop_ends_a_three_level_chain_at_once() {
     desired.refresh(&store, &three());
     assert!(desired
         .agent(&id("suga"), Component::test_uid("suga"))
+        .unwrap()
         .stopped
         .contains(&maknae_proto::desired::AgentResource::Task(run(t3, 1))));
     apply_all(&desired, &suga, 1);

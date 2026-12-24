@@ -32,7 +32,13 @@ fn of(uids: &[u32]) -> Containing<FixedEnrollment> {
 }
 
 fn stopped_of(d: &Desired, c: &Component) -> BTreeSet<Resource> {
-    d.member(c).borrow().stopped.iter().cloned().collect()
+    d.member(c)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .cloned()
+        .collect()
 }
 
 fn task_of(t: TaskId, r: u64) -> Resource {
@@ -103,12 +109,14 @@ fn containing_an_agent_projects_its_open_tasks_and_its_tasks_as_tasker() {
     assert_eq!(
         *w.desired
             .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
             .stopped,
         [AgentResource::Task(run(t1, 1)), AgentResource::Agent]
     );
     assert_eq!(
         *w.desired
             .agent(&id("jin"), Component::test_uid("jin"))
+            .unwrap()
             .stopped,
         [AgentResource::Task(run(t2, 1))]
     );
@@ -139,6 +147,7 @@ fn containing_the_agent_of_a_closed_task_projects_nothing_for_it() {
     assert_eq!(
         *w.desired
             .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
             .stopped,
         [AgentResource::Agent]
     );
@@ -154,6 +163,7 @@ fn an_agents_projection_never_holds_a_user() {
     assert_eq!(
         *w.desired
             .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
             .stopped,
         [AgentResource::Task(run(t, 1))]
     );
@@ -282,7 +292,7 @@ fn a_held_task_stays_in_every_projection_while_it_is_held_even_once_applied() {
     hold(&w.store, &[BOB]);
     w.desired.refresh(&w.store, &containing(&[BOB]));
     for c in &held {
-        let g = w.desired.member(c).borrow().generation;
+        let g = w.desired.member(c).unwrap().borrow().generation;
         let ack = maknae_proto::desired::Ack {
             epoch: 1,
             received: g,
@@ -301,6 +311,7 @@ fn a_held_task_stays_in_every_projection_while_it_is_held_even_once_applied() {
     assert_eq!(
         *w.desired
             .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
             .stopped,
         [AgentResource::Task(run(t, 1))]
     );
@@ -355,14 +366,24 @@ fn a_held_release_is_a_new_generation_without_the_task_once_its_cut_is_applied()
     hold(&w.store, &[BOB]);
     w.desired.refresh(&w.store, &containing(&[]));
     apply_all(&w.desired, &Component::Egress, 1);
-    let before = w.desired.member(&Component::Egress).borrow().generation;
+    let before = w
+        .desired
+        .member(&Component::Egress)
+        .unwrap()
+        .borrow()
+        .generation;
     assert_eq!(
         stopped_of(&w.desired, &Component::Egress),
         [task_of(t, 1)].into()
     );
     w.store.release(&t, &containing(&[])).unwrap();
     w.desired.refresh(&w.store, &containing(&[]));
-    let after = w.desired.member(&Component::Egress).borrow().clone();
+    let after = w
+        .desired
+        .member(&Component::Egress)
+        .unwrap()
+        .borrow()
+        .clone();
     assert!(after.generation > before);
     assert!(after.stopped.is_empty());
     assert_eq!(
@@ -586,7 +607,7 @@ async fn a_stop_reaches_a_members_watch_well_inside_the_poll() {
     let (d, store, refresher) = refreshing(&[Component::Egress], clock, as_log).await;
     let t = working_task(&store, Tasker::Uid(BOB));
     tokio::time::sleep(Duration::from_millis(1)).await;
-    let mut egress = d.member(&Component::Egress);
+    let mut egress = d.member(&Component::Egress).unwrap();
     egress.borrow_and_update();
     store.stop(&t, &Tasker::Uid(BOB)).unwrap();
     tokio::time::timeout(AT_ONCE, egress.changed())
@@ -606,7 +627,7 @@ async fn a_retirement_reaches_the_kernels_watch_well_inside_the_poll() {
     tokio::time::sleep(Duration::from_millis(1)).await;
     let mut kernel = d.kernel();
     assert!(kernel.borrow_and_update().contains(&task_of(t, 1)));
-    let mut egress = d.member(&Component::Egress);
+    let mut egress = d.member(&Component::Egress).unwrap();
     egress.borrow_and_update();
     apply_all(&d, &Component::Egress, d.epoch());
     assert!(egress.has_changed().unwrap(), "its own next state at once");
@@ -647,7 +668,7 @@ async fn a_close_the_sweep_marks_reaches_a_members_watch_while_its_cut_is_being_
     .await;
     let t = working_task(&store, Tasker::Uid(BOB));
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut egress = d.member(&Component::Egress);
+    let mut egress = d.member(&Component::Egress).unwrap();
     egress.borrow_and_update();
     clock.set(1_000 + CLAIM_LEASE.as_secs() as i64 + 1);
     let sweep = tokio::task::spawn_blocking({
