@@ -374,12 +374,9 @@ impl Egress for SocketEgress {
             EgressSocketReply::Prompt(EgressFrameReply::Unusable { defect, usage }) => {
                 Err(EgressFailure::ReplyUnusable { defect, usage })
             }
-            EgressSocketReply::RefusedBeforeSend | EgressSocketReply::Stopped => {
-                Err(EgressFailure::RefusedBeforeSend)
-            }
-            EgressSocketReply::StoppedInFlight => {
-                Err(EgressFailure::AfterSend("stopped in flight".into()))
-            }
+            EgressSocketReply::RefusedBeforeSend => Err(EgressFailure::RefusedBeforeSend),
+            EgressSocketReply::Stopped => Err(EgressFailure::Stopped),
+            EgressSocketReply::StoppedInFlight => Err(EgressFailure::StoppedInFlight),
             EgressSocketReply::AtCapacity => Err(EgressFailure::DeputyAtCapacity),
             EgressSocketReply::Mint(_) | EgressSocketReply::Reach(_) => Err(Self::after_send(
                 Self::transport(maknae_proto::ProtoCodecError::Decode(
@@ -435,7 +432,9 @@ impl Unanswered {
             EgressFailure::AfterSend(m) => Self::Unknown(m),
             EgressFailure::DeadlineExpired => Self::Unknown("the socket wait expired".into()),
             EgressFailure::DeputyAtCapacity => Self::AtCapacity,
+            EgressFailure::Stopped => Self::Stopped(EGRESS_STOPPED),
             EgressFailure::RefusedBeforeSend
+            | EgressFailure::StoppedInFlight
             | EgressFailure::KernelAtCapacity
             | EgressFailure::CircuitOpen
             | EgressFailure::ReplyUnusable { .. } => Self::Unknown(format!("{e:?}")),
@@ -1082,30 +1081,36 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_refusal_is_refused_before_send() {
+    fn a_stopped_refusal_is_a_stop_that_sent_nothing() {
         let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::Stopped));
         let me = nix::unistd::getuid().as_raw();
         let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
         let intent = crate::egress::DurableEgressIntent::canned_for_test();
+        let f = e.send(&intent, req()).unwrap_err();
+        assert_eq!(f, EgressFailure::Stopped);
         assert_eq!(
-            e.send(&intent, req()).unwrap_err(),
-            EgressFailure::RefusedBeforeSend
+            crate::egress::outcome_for_failure(&f),
+            crate::egress::SendOutcome::Failed
         );
+        assert_eq!(crate::egress::stop_cause(&f), Some(EGRESS_STOPPED));
         assert!(seen.load(Ordering::SeqCst) > 0);
     }
 
     #[test]
-    fn a_prompt_stopped_in_flight_is_a_failure_after_send_not_refused_before_send() {
+    fn a_prompt_stopped_in_flight_is_a_stop_whose_outcome_is_unknown() {
         let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::StoppedInFlight));
         let me = nix::unistd::getuid().as_raw();
         let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
         let intent = crate::egress::DurableEgressIntent::canned_for_test();
+        let f = e.send(&intent, req()).unwrap_err();
+        assert_eq!(f, EgressFailure::StoppedInFlight);
         assert_eq!(
-            e.send(&intent, req()).unwrap_err(),
-            EgressFailure::AfterSend("stopped in flight".into())
+            crate::egress::outcome_for_failure(&f),
+            crate::egress::SendOutcome::OutcomeUnknown
         );
+        assert_eq!(crate::egress::stop_cause(&f), Some(EGRESS_STOPPED));
         assert!(seen.load(Ordering::SeqCst) > 0);
     }
 

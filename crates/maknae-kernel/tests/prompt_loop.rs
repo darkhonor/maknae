@@ -2352,3 +2352,282 @@ async fn unknown_meta_is_recorded_unbound() {
     let audit = recs[0].launch_result.as_ref().unwrap();
     assert_eq!((audit.bound, audit.launch_uid), (false, None));
 }
+
+/// No agent enrolled; the uids it holds are contained.
+#[derive(Default)]
+struct Contains(Mutex<std::collections::BTreeSet<u32>>);
+
+impl Contains {
+    fn set(&self, uids: &[u32]) {
+        *self.0.lock().unwrap() = uids.iter().copied().collect();
+    }
+}
+
+impl maknae_kernel::EnrollmentView for Contains {
+    fn agent_uid(&self, _: &maknae_config::AgentId) -> Option<u32> {
+        None
+    }
+    fn agents(&self) -> Vec<(maknae_config::AgentId, u32)> {
+        Vec::new()
+    }
+    fn is_enrolled(&self, _: u32) -> bool {
+        false
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.0.lock().unwrap().contains(&uid)
+    }
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.0.lock().unwrap().clone()
+    }
+    fn unresolved(&self, _: u32) -> bool {
+        false
+    }
+    fn board(&self, _: &maknae_config::AgentId) -> bool {
+        false
+    }
+}
+
+/// A fixture whose person `contain` contains, as a reload publishes it.
+fn containable(tag: &str) -> (Fixture, impl Fn() + Send + Sync + Clone + 'static) {
+    let (fx, view) = viewed(tag);
+    let agents = fx.admission();
+    let uid = fx.peer_uid;
+    let contain = move || {
+        view.set(&[uid]);
+        agents.tasks.mark_unenrolled(&*view);
+        agents.desired.refresh(&agents.tasks, &*view);
+    };
+    (fx, contain)
+}
+
+fn viewed(tag: &str) -> (Fixture, Arc<Contains>) {
+    let view = Arc::new(Contains::default());
+    let fx = Fixture::with_policy(tag, "Read", GRANTED)
+        .with_view(Arc::clone(&view) as Arc<dyn maknae_kernel::EnrollmentView>);
+    (fx, view)
+}
+
+/// A backend whose `send` runs `during` and then answers `ok`, or fails with `fail`.
+struct During {
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    fail: Option<maknae_kernel::EgressFailure>,
+    sends: Mutex<usize>,
+}
+
+impl During {
+    fn new(during: impl FnOnce() + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            during: Mutex::new(Some(Box::new(during))),
+            fail: None,
+            sends: Mutex::new(0),
+        })
+    }
+    fn failing(fail: maknae_kernel::EgressFailure) -> Arc<Self> {
+        Arc::new(Self {
+            during: Mutex::new(None),
+            fail: Some(fail),
+            sends: Mutex::new(0),
+        })
+    }
+    fn sends(&self) -> usize {
+        *self.sends.lock().unwrap()
+    }
+}
+
+impl maknae_kernel::Egress for During {
+    fn ready(&self) -> Result<(), maknae_kernel::EgressFailure> {
+        Ok(())
+    }
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+    fn send(
+        &self,
+        _: &maknae_kernel::DurableEgressIntent,
+        _: maknae_kernel::EgressRequest,
+    ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
+        *self.sends.lock().unwrap() += 1;
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        if let Some(f) = &self.fail {
+            return Err(f.clone());
+        }
+        Ok(maknae_kernel::EgressReply {
+            reply: maknae_proto::PromptReply {
+                menu_bytes: 0,
+                reasoning: None,
+                tool_calls: Vec::new(),
+                blocks: vec![text("sentinel-875-reply")],
+                usage: None,
+            },
+        })
+    }
+}
+
+/// `(status, result, reason, posture)` of the prompt's outcome record.
+fn stopped_outcome(records: &Records) -> (EgressStatus, String, String, String) {
+    let rec = records
+        .snapshot()
+        .into_iter()
+        .find(|r| r.egress.as_ref().is_some_and(|e| !e.is_intent()))
+        .expect("an outcome record");
+    (
+        rec.egress.as_ref().unwrap().status,
+        rec.outcome.result,
+        rec.outcome.reason,
+        rec.outcome.posture,
+    )
+}
+
+fn refused(resp: &Option<maknae_proto::Response>) -> bool {
+    matches!(resp, Some(r) if matches!(r.result, RespResult::Err(ref e) if e.code == ProtoErrCode::Unauthorized))
+}
+
+fn row(status: EgressStatus, result: &str, reason: &str) -> (EgressStatus, String, String, String) {
+    (status, result.into(), reason.into(), "stopped".into())
+}
+
+#[tokio::test]
+async fn a_prompt_from_a_person_contained_before_its_send_is_not_sent() {
+    let (fx, contain) = containable("prompt-contained-before");
+    contain();
+    let records = Records::new(0);
+    let eg = During::new(|| {});
+    let resp = fx
+        .roundtrip(
+            prompt("hello"),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await;
+    assert!(refused(&resp), "{resp:?}");
+    assert_eq!(eg.sends(), 0);
+    assert_eq!(
+        stopped_outcome(&records),
+        row(EgressStatus::Failed, "deny", "control-stop-user")
+    );
+}
+
+#[tokio::test]
+async fn containing_a_person_ends_their_prompt_in_flight_and_releases_no_reply() {
+    let (fx, contain) = containable("prompt-contained-in-flight");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let eg = During::new(move || {
+        contain();
+        let _ = released.recv_timeout(Duration::from_secs(5));
+    });
+    let records = Records::new(0);
+    let started = std::time::Instant::now();
+    let resp = fx
+        .roundtrip(
+            prompt("hello"),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the prompt ended before its send returned"
+    );
+    drop(release);
+    assert!(refused(&resp), "{resp:?}");
+    assert_eq!(
+        stopped_outcome(&records),
+        row(EgressStatus::OutcomeUnknown, "deny", "control-stop-user")
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_stopped_after_its_frame_was_written_is_recorded_as_possibly_sent() {
+    let fx = Fixture::with_policy("prompt-stopped-in-flight", "Read", GRANTED);
+    let records = Records::new(0);
+    let eg = During::failing(maknae_kernel::EgressFailure::StoppedInFlight);
+    let resp = fx
+        .roundtrip(
+            prompt("hello"),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await;
+    assert!(refused(&resp), "{resp:?}");
+    assert_eq!(
+        stopped_outcome(&records),
+        row(EgressStatus::OutcomeUnknown, "deny", "egress")
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_the_egress_daemon_stopped_before_its_send_is_recorded_as_nothing_sent() {
+    let fx = Fixture::with_policy("prompt-stopped-at-egress", "Read", GRANTED);
+    let records = Records::new(0);
+    let eg = During::failing(maknae_kernel::EgressFailure::Stopped);
+    let resp = fx
+        .roundtrip(
+            prompt("hello"),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await;
+    assert!(refused(&resp), "{resp:?}");
+    assert_eq!(
+        stopped_outcome(&records),
+        row(EgressStatus::Failed, "deny", "egress")
+    );
+}
+
+#[tokio::test]
+async fn a_reply_that_landed_after_its_person_was_contained_is_neither_bound_nor_written() {
+    let (fx, view) = viewed("prompt-contained-landed");
+    let uid = fx.peer_uid;
+    let eg = During::new(move || view.set(&[uid]));
+    let records = Records::new(0);
+    let resp = fx
+        .roundtrip(
+            prompt("hello"),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await;
+    assert!(refused(&resp), "{resp:?}");
+    assert_eq!(
+        stopped_outcome(&records),
+        row(
+            EgressStatus::LandedUndelivered,
+            "permit",
+            "control-stop-user"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_person_contained_once_their_outcome_is_recorded_is_written_no_reply() {
+    let (fx, contain) = containable("prompt-contained-recorded");
+    let records = Records::new(0);
+    records.during("sent", contain);
+    let eg = During::new(|| {});
+    let resp = fx
+        .roundtrip(
+            prompt("hello"),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await;
+    assert!(resp.is_none(), "no reply is written: {resp:?}");
+    let last = last_prompt_record(&records);
+    assert_eq!(
+        (
+            last.outcome.result.as_str(),
+            last.outcome.reason.as_str(),
+            last.outcome.posture.as_str()
+        ),
+        ("deny", "stopped (control-stop-user)", "stopped")
+    );
+}

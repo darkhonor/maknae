@@ -3345,11 +3345,16 @@ async fn serve_connection<S, E, P>(
             };
             let menu_bytes = maknae_proto::forms::menu_bytes(&menu);
             let egress_breaker = egress_send_breaker();
-            let egress_admission = { egress_breaker.lock().await.begin_attempt_at(Instant::now()) };
+            let mut stopped = guard.check().map(|t| t.name());
+            let egress_admission = match stopped {
+                Some(_) => None,
+                None => Some(egress_breaker.lock().await.begin_attempt_at(Instant::now())),
+            };
             let sent = match egress_admission {
+                None => Err(crate::egress::SendOutcome::Failed),
                 // Refused without spawning anything. Delivery did not happen,
                 // so this is a `Failed` — the content never left.
-                BreakerAdmission::RefuseOpen => {
+                Some(BreakerAdmission::RefuseOpen) => {
                     // Rate-limited, like the siblings': the trail says
                     // `send failed`; the journal must say why.
                     if egress_breaker
@@ -3361,9 +3366,9 @@ async fn serve_connection<S, E, P>(
                             "maknaed: egress circuit breaker open (peer_uid={peer_uid} session_id={session_id}) — refusing the send without spawning more egress work"
                         );
                     }
-                    Ok(Ok(Err(crate::egress::EgressFailure::CircuitOpen)))
+                    Ok(Ok(Ok(Err(crate::egress::EgressFailure::CircuitOpen))))
                 }
-                BreakerAdmission::RefuseAtCapacity => {
+                Some(BreakerAdmission::RefuseAtCapacity) => {
                     if egress_breaker
                         .lock()
                         .await
@@ -3373,9 +3378,9 @@ async fn serve_connection<S, E, P>(
                             "maknaed: egress blocking worker budget exhausted (peer_uid={peer_uid} session_id={session_id}) — refusing the send"
                         );
                     }
-                    Ok(Ok(Err(crate::egress::EgressFailure::KernelAtCapacity)))
+                    Ok(Ok(Ok(Err(crate::egress::EgressFailure::KernelAtCapacity))))
                 }
-                BreakerAdmission::Admit => {
+                Some(BreakerAdmission::Admit) => {
                     let egress = Arc::clone(&egress);
                     let intent = Arc::clone(&intent);
                     let mut req = crate::egress::EgressRequest::for_choice(
@@ -3384,29 +3389,38 @@ async fn serve_connection<S, E, P>(
                         conversation.clone(),
                         turns.clone(),
                         *output_tokens,
-                        stamp.scope(peer_uid),
+                        guard.scope().clone(),
                     );
                     req.menu = menu;
                     let deadline = egress.deadline();
-                    let settled = crate::blocking_guard::settle_admitted(
+                    let settling = crate::blocking_guard::settle_admitted(
                         Arc::clone(&egress_breaker),
                         deadline,
                         move || egress.send(&intent, req),
                         |sent| matches!(sent, Err(f) if crate::egress::failure_counts_as_expiry(f)),
-                    )
-                    .await;
-                    if settled.tripped {
-                        eprintln!(
-                            "maknaed: egress circuit breaker tripped after repeated {}s send deadlines — failing closed without spawning more egress work",
-                            deadline.as_secs()
-                        );
+                    );
+                    tokio::select! {
+                        biased;
+                        settled = settling => {
+                            if settled.tripped {
+                                eprintln!(
+                                    "maknaed: egress circuit breaker tripped after repeated {}s send deadlines — failing closed without spawning more egress work",
+                                    deadline.as_secs()
+                                );
+                            }
+                            Ok(settled.result)
+                        }
+                        tripped = guard.ended() => {
+                            stopped = Some(tripped.name());
+                            Err(crate::egress::SendOutcome::OutcomeUnknown)
+                        }
                     }
-                    settled.result
                 }
             };
             let mut unavailable = false;
             let (send_outcome, reply) = match sent {
-                Ok(Ok(Ok(r))) => {
+                Err(outcome) => (outcome, None),
+                Ok(Ok(Ok(Ok(r)))) => {
                     // Admission and the cap check happen HERE, before the
                     // outcome record, so the trail names the refusal with the
                     // reply's length (ADR-0023 decision 3: landed, undelivered)
@@ -3449,7 +3463,8 @@ async fn serve_connection<S, E, P>(
                         }
                     }
                 }
-                Ok(Ok(Err(f))) => {
+                Ok(Ok(Ok(Err(f)))) => {
+                    stopped = crate::egress::stop_cause(&f);
                     if f == crate::egress::EgressFailure::DeputyAtCapacity
                         && egress_breaker
                             .lock()
@@ -3463,7 +3478,7 @@ async fn serve_connection<S, E, P>(
                     unavailable = crate::egress::failure_is_unavailability(&f);
                     (crate::egress::outcome_for_failure(&f), None)
                 }
-                Ok(Err(join)) => {
+                Ok(Ok(Err(join))) => {
                     // The blocking worker was LOST (it panicked). Whether bytes
                     // left before the panic is unknowable to the kernel.
                     // Recorded `Failed` by an explicit collapse: #240's backend
@@ -3482,9 +3497,26 @@ async fn serve_connection<S, E, P>(
                     (crate::egress::SendOutcome::Failed, None)
                 }
                 // The worker keeps running detached; its late reply is dropped.
-                Err(_elapsed) => (crate::egress::SendOutcome::DeadlineExpired, None),
+                Ok(Err(_elapsed)) => (crate::egress::SendOutcome::DeadlineExpired, None),
             };
             let (send_outcome, reply) = match (send_outcome, reply) {
+                (
+                    crate::egress::SendOutcome::Sent {
+                        reply_length,
+                        usage,
+                    },
+                    Some(_),
+                ) if let Some(tripped) = guard.check() => {
+                    stopped = Some(tripped.name());
+                    (
+                        crate::egress::SendOutcome::LandedUndelivered {
+                            reply_length: Some(reply_length),
+                            refusal: crate::egress::ReplyRefusal::Stopped,
+                            usage,
+                        },
+                        None,
+                    )
+                }
                 (
                     crate::egress::SendOutcome::Sent {
                         reply_length,
@@ -3539,10 +3571,36 @@ async fn serve_connection<S, E, P>(
             let mut outcome =
                 crate::egress::outcome_for(&intent, seq.next(), rfc3339_now(), send_outcome);
             crate::egress::record_refused_tool_calls(&mut outcome, reply.as_ref());
+            if let Some(by) = stopped {
+                outcome.outcome.reason = by.into();
+                outcome.outcome.posture = "stopped".into();
+            }
             let appended =
                 emit_or_report(&emit, &outcome, "egress outcome", peer_uid, session_id).await;
             if may_respond(appended) {
                 match (send_outcome, reply) {
+                    (_, Some(_)) if let Some(tripped) = guard.check() => {
+                        emit_request_outcome(
+                            &emit,
+                            &host,
+                            &socket,
+                            peer_uid,
+                            peer_uri.as_deref(),
+                            peer_user.as_deref(),
+                            decided_role,
+                            decided_rule.as_ref(),
+                            session_id,
+                            seq.next(),
+                            "session.prompt",
+                            Some(destination.as_str()),
+                            None,
+                            "deny",
+                            &format!("stopped ({})", tripped.name()),
+                            "stopped",
+                            &au3_1,
+                        )
+                        .await;
+                    }
                     (_, Some(reply)) => {
                         // 5. within-cap: encode into a buffer that never grows
                         //    (no un-zeroized partial copies in freed heap).
@@ -7237,6 +7295,21 @@ impl AgentAdmission {
             Arc::clone(&self.tasks),
             Arc::clone(&self.view),
         )
+    }
+
+    /// Runs `during` while `agents` are stopped whole for their removal, as a reload does
+    /// before it installs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn while_removing<T>(
+        &self,
+        agents: std::collections::BTreeSet<maknae_config::AgentId>,
+        during: impl Future<Output = T>,
+    ) -> T {
+        let _removing = self
+            .desired
+            .stop_before_removal(&self.tasks, &*self.view, agents, REMOVAL_APPLIED_WITHIN)
+            .await;
+        during.await
     }
 
     #[cfg(any(test, feature = "hermetic-test-seam"))]
@@ -15914,7 +15987,8 @@ mod record_widths {
             | ReplyRefusal::ReasoningUnacceptable
             | ReplyRefusal::ConversationFull
             | ReplyRefusal::ConversationChanged
-            | ReplyRefusal::ConversationOutcomeUnknown => SendOutcome::LandedUndelivered {
+            | ReplyRefusal::ConversationOutcomeUnknown
+            | ReplyRefusal::Stopped => SendOutcome::LandedUndelivered {
                 reply_length: Some(u64::MAX),
                 refusal,
                 usage: usage(),
@@ -15944,6 +16018,7 @@ mod record_widths {
             ReplyRefusal::ConversationFull => 5 + defects.len(),
             ReplyRefusal::ConversationChanged => 6 + defects.len(),
             ReplyRefusal::ConversationOutcomeUnknown => 7 + defects.len(),
+            ReplyRefusal::Stopped => 8 + defects.len(),
         }
     }
 
@@ -15960,6 +16035,7 @@ mod record_widths {
             i if i == 5 + n => Some(ReplyRefusal::ConversationFull),
             i if i == 6 + n => Some(ReplyRefusal::ConversationChanged),
             i if i == 7 + n => Some(ReplyRefusal::ConversationOutcomeUnknown),
+            i if i == 8 + n => Some(ReplyRefusal::Stopped),
             _ => None,
         }
     }
@@ -15992,7 +16068,7 @@ mod record_widths {
         for (i, o) in all.iter().enumerate() {
             assert_eq!(outcome_ordinal(o), i, "{o:?}");
         }
-        let tail = outcome_of_refusal(ReplyRefusal::ConversationOutcomeUnknown);
+        let tail = outcome_of_refusal(ReplyRefusal::Stopped);
         assert_eq!(
             all.last().map(outcome_ordinal),
             Some(outcome_ordinal(&tail))

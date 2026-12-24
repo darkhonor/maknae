@@ -130,6 +130,10 @@ pub enum EgressFailure {
     CircuitOpen,
     /// The deputy could not be connected to (down or restarting); nothing was written, recorded `Failed`.
     DeputyUnreachable(String),
+    /// The Egress Daemon stopped the call before any provider I/O: recorded `Failed`.
+    Stopped,
+    /// The Egress Daemon stopped the call during provider I/O: recorded `OutcomeUnknown`.
+    StoppedInFlight,
     /// The deputy holds a provider answer it could not use: recorded `LandedUndelivered` (#427).
     ReplyUnusable {
         defect: maknae_proto::ReplyDefect,
@@ -258,14 +262,35 @@ pub fn failure_is_unavailability(f: &EgressFailure) -> bool {
         | EgressFailure::DeadlineExpired
         | EgressFailure::AfterSend(_)
         | EgressFailure::RefusedBeforeSend
+        | EgressFailure::Stopped
+        | EgressFailure::StoppedInFlight
         | EgressFailure::ReplyUnusable { .. } => false,
+    }
+}
+
+/// The cause a stopped call is named by, for a failure that is a stop.
+pub fn stop_cause(f: &EgressFailure) -> Option<&'static str> {
+    match f {
+        EgressFailure::Stopped | EgressFailure::StoppedInFlight => {
+            Some(crate::egress_socket::EGRESS_STOPPED)
+        }
+        EgressFailure::NotConfigured
+        | EgressFailure::Transport(_)
+        | EgressFailure::DeadlineExpired
+        | EgressFailure::AfterSend(_)
+        | EgressFailure::RefusedBeforeSend
+        | EgressFailure::DeputyAtCapacity
+        | EgressFailure::KernelAtCapacity
+        | EgressFailure::CircuitOpen
+        | EgressFailure::DeputyUnreachable(_)
+        | EgressFailure::ReplyUnusable { .. } => None,
     }
 }
 
 pub fn outcome_for_failure(f: &EgressFailure) -> SendOutcome {
     match f {
         EgressFailure::DeadlineExpired => SendOutcome::DeadlineExpired,
-        EgressFailure::AfterSend(_) => SendOutcome::OutcomeUnknown,
+        EgressFailure::AfterSend(_) | EgressFailure::StoppedInFlight => SendOutcome::OutcomeUnknown,
         EgressFailure::ReplyUnusable { defect, usage } => SendOutcome::LandedUndelivered {
             reply_length: None,
             refusal: ReplyRefusal::Unusable(*defect),
@@ -274,6 +299,7 @@ pub fn outcome_for_failure(f: &EgressFailure) -> SendOutcome {
         EgressFailure::NotConfigured
         | EgressFailure::Transport(_)
         | EgressFailure::RefusedBeforeSend
+        | EgressFailure::Stopped
         | EgressFailure::DeputyAtCapacity
         | EgressFailure::KernelAtCapacity
         | EgressFailure::CircuitOpen
@@ -548,6 +574,8 @@ pub enum ReplyRefusal {
     ConversationFull,
     ConversationChanged,
     ConversationOutcomeUnknown,
+    /// The request's guard tripped once the reply had landed.
+    Stopped,
 }
 
 pub fn refusal_answer(r: ReplyRefusal) -> (maknae_proto::ProtoErrCode, &'static str) {
@@ -564,9 +592,9 @@ pub fn refusal_answer(r: ReplyRefusal) -> (maknae_proto::ProtoErrCode, &'static 
             let b = crate::conversation::bounds::BoundRefusal::ConversationFull;
             (b.wire_code(), b.message())
         }
-        ReplyRefusal::ConversationChanged | ReplyRefusal::ConversationOutcomeUnknown => {
-            (C::Unauthorized, "not authorized")
-        }
+        ReplyRefusal::ConversationChanged
+        | ReplyRefusal::ConversationOutcomeUnknown
+        | ReplyRefusal::Stopped => (C::Unauthorized, "not authorized"),
     }
 }
 
@@ -786,6 +814,17 @@ pub fn outcome_for(
             "permit",
             "reply refused: conversation outcome unknown".into(),
             "unavailable",
+        ),
+        SendOutcome::LandedUndelivered {
+            reply_length,
+            refusal: ReplyRefusal::Stopped,
+            ..
+        } => (
+            EgressStatus::LandedUndelivered,
+            reply_length,
+            "permit",
+            "reply refused: stopped".into(),
+            "stopped",
         ),
     };
     r.outcome.result = result.into();

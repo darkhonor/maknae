@@ -13009,3 +13009,99 @@ async fn every_request_from_a_contained_uid_or_citing_a_held_task_is_refused_at_
         .iter()
         .any(|r| r.outcome.result == "deny" && r.outcome.reason.contains("contained")));
 }
+
+/// A backend that says it has been entered and holds its send until released or 5 s pass.
+struct Holding {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl maknae_kernel::Egress for Holding {
+    fn ready(&self) -> Result<(), maknae_kernel::EgressFailure> {
+        Ok(())
+    }
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+    fn send(
+        &self,
+        _: &maknae_kernel::DurableEgressIntent,
+        _: maknae_kernel::EgressRequest,
+    ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+        Ok(maknae_kernel::EgressReply {
+            reply: maknae_proto::PromptReply {
+                menu_bytes: 0,
+                reasoning: None,
+                tool_calls: vec![],
+                blocks: vec![maknae_proto::ContentBlock::Text {
+                    text: secret("sentinel-875-removed"),
+                }],
+                usage: None,
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_in_flight_when_a_reload_removes_its_agent_ends_before_the_install() {
+    let w = Arc::new(prompting("prompt-removed"));
+    let (entered, in_send) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let egress = Arc::new(Holding {
+        entered: std::sync::Mutex::new(Some(entered)),
+        release: std::sync::Mutex::new(released),
+    });
+    let mut authority = common::authority(Some("openai")).unwrap();
+    authority.agent_prefix = Some(AGENT_PREFIX.into());
+    let wiring = Wiring {
+        live: Arc::new(maknae_kernel::LiveConfig::new(
+            Default::default(),
+            Some(authority),
+        )),
+        egress,
+        conversations: common::seeded(HOBI_UID, "/"),
+    };
+    let records = Records::new(0);
+    let prompting = {
+        let (w, records) = (Arc::clone(&w), Arc::clone(&records));
+        tokio::spawn(async move { w.prompt_as_hobi(wiring, &records).await })
+    };
+    in_send.await.unwrap();
+    let began = std::time::Instant::now();
+    let got = w
+        .agents
+        .while_removing([hobi()].into(), prompting)
+        .await
+        .unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "the prompt ended without waiting for its send"
+    );
+    drop(release);
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    let outcome = records
+        .snapshot()
+        .into_iter()
+        .find(|r| r.egress.as_ref().is_some_and(|e| !e.is_intent()))
+        .expect("an outcome record");
+    assert_eq!(
+        (
+            outcome.egress.as_ref().unwrap().status,
+            outcome.outcome.reason.as_str(),
+            outcome.outcome.posture.as_str()
+        ),
+        (
+            maknae_audit_append::EgressStatus::OutcomeUnknown,
+            "control-stop-agent",
+            "stopped"
+        )
+    );
+}

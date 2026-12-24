@@ -984,7 +984,7 @@ impl Fixture {
             self.take_turns,
         )
     }
-    fn admission(&self) -> maknae_kernel::AgentAdmission {
+    pub fn admission(&self) -> maknae_kernel::AgentAdmission {
         let mut admission = self.daemon.clone();
         if let Some(signer) = &self.signer {
             admission.signer = Arc::clone(signer);
