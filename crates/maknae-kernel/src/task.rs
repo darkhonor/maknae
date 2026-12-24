@@ -2636,12 +2636,9 @@ impl TaskStore {
         })
     }
 
-    /// The run `id` works at now; `None` unless its record is `Working`.
-    pub(crate) fn working_run(&self, id: &TaskId) -> Option<u64> {
-        self.held()
-            .live(id)
-            .filter(|r| r.state == TaskState::Working)
-            .map(|r| r.starts)
+    /// The run `id`'s record is at now, in any state; `None` once the record is gone.
+    pub(crate) fn current_run(&self, id: &TaskId) -> Option<u64> {
+        self.held().live(id).map(|r| r.starts)
     }
 
     /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run

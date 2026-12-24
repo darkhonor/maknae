@@ -889,12 +889,13 @@ impl Desired {
 
     /// What a request from `agent` other than its poll, read at `arrived`, acts under: a stop
     /// of the whole site or agent it acknowledged by then while that stop is still in force,
-    /// else the acknowledged run of the task it cites, unless that task now works at a higher run.
+    /// else the acknowledged run of the task it cites, unless that task's record is now at a
+    /// higher run.
     pub fn acted_under(
         &self,
         agent: &AgentId,
         cited: Option<TaskId>,
-        working_run: Option<u64>,
+        current_run: Option<u64>,
         arrived: Instant,
     ) -> Option<AgentResource> {
         let inner = self.lock();
@@ -911,8 +912,8 @@ impl Desired {
             .runs
             .iter()
             .find(|(r, at)| r.task == cited && by_then(at))?;
-        match working_run {
-            Some(working) if working > run.run => None,
+        match current_run {
+            Some(current) if current > run.run => None,
             Some(_) | None => Some(AgentResource::Task(*run)),
         }
     }

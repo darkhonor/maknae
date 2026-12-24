@@ -239,7 +239,7 @@ fn ack(d: &Desired, a: &str, epoch: u64) -> Ack {
 }
 
 #[test]
-fn an_acknowledged_task_run_is_acted_under_until_a_higher_run_of_it_works() {
+fn an_acknowledged_task_run_is_acted_under_until_its_record_is_at_a_higher_run() {
     let tasks = MemTaskBlobs::default();
     let (_cuts, desired) = control();
     let store = Arc::new(over_control(&tasks, &desired));
@@ -256,11 +256,13 @@ fn an_acknowledged_task_run_is_acted_under_until_a_higher_run_of_it_works() {
     applied(&desired, "hobi", 1);
     desired.refresh(&store, &three());
     assert!(agent_state(&desired, "hobi").is_empty(), "the cut retired");
-    for working in [None, Some(0), Some(1)] {
+    let stopped_at_run_one = store.current_run(&t);
+    assert_eq!(stopped_at_run_one, Some(1));
+    for current in [None, Some(0), stopped_at_run_one] {
         assert_eq!(
-            desired.acted_under(&hobi, Some(t), working, now()),
+            desired.acted_under(&hobi, Some(t), current, now()),
             Some(AgentResource::Task(run(t, 1))),
-            "{working:?}"
+            "{current:?}"
         );
     }
     assert_eq!(desired.acted_under(&hobi, Some(t), Some(2), now()), None);
@@ -365,16 +367,19 @@ fn unenrolment_drops_what_the_agent_acknowledged() {
 }
 
 #[test]
-fn only_a_working_task_has_a_working_run() {
+fn a_tasks_current_run_is_its_records_in_any_state() {
     let tasks = MemTaskBlobs::default();
     let (_cuts, desired) = control();
     let store = Arc::new(over_control(&tasks, &desired));
     let t = working_task(&store, Tasker::Uid(BOB));
-    assert_eq!(store.working_run(&t), Some(1));
+    assert_eq!(store.current_run(&t), Some(1));
     store.stop(&t, &Tasker::Uid(BOB)).unwrap();
-    assert_eq!(store.record(&t).unwrap().starts, 1);
-    assert_eq!(store.working_run(&t), None);
-    assert_eq!(store.working_run(&TaskId([9; 16])), None);
+    assert_ne!(
+        store.record(&t).unwrap().state,
+        maknae_proto::TaskState::Working
+    );
+    assert_eq!(store.current_run(&t), Some(1));
+    assert_eq!(store.current_run(&TaskId([9; 16])), None);
 }
 
 /// Each enrolled agent's helper, over a dial that never answers.
