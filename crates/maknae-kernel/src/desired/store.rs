@@ -251,3 +251,86 @@ pub(crate) fn encode_cuts(
         held: held.iter().map(StoredComponent::of).collect(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task_store::MemTaskBlobs;
+
+    const NO_AGENT: &str = "not an agent";
+
+    fn refusal(name: &str, plain: maknae_io::Zeroizing<Vec<u8>>) -> String {
+        let blobs = MemTaskBlobs::default();
+        blobs.put(name, &plain);
+        load(&blobs).unwrap_err().to_string()
+    }
+
+    fn cut(task: u8, agent: &str, owed: Vec<StoredComponent>) -> CutRecord {
+        CutRecord {
+            ordinal: 1,
+            run: TaskRun {
+                task: TaskId([task; 16]),
+                run: 1,
+            },
+            agent: agent.into(),
+            cause: CutCause::Close(maknae_proto::TaskClose::Stopped),
+            owed,
+        }
+    }
+
+    #[test]
+    fn a_cuts_record_naming_no_real_agent_or_one_task_twice_is_refused() {
+        let bad = || StoredComponent::Helper(NO_AGENT.into(), 7);
+        let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
+        let cases = [
+            (vec![cut(1, NO_AGENT, vec![])], vec![], vec![], why.as_str()),
+            (vec![cut(1, "hobi", vec![bad()])], vec![], vec![], &why),
+            (vec![], vec![(bad(), "hobi".into())], vec![], &why),
+            (
+                vec![],
+                vec![(StoredComponent::Egress, NO_AGENT.into())],
+                vec![],
+                &why,
+            ),
+            (vec![], vec![], vec![bad()], &why),
+            (
+                vec![cut(1, "hobi", vec![]), cut(1, "hobi", vec![])],
+                vec![],
+                vec![],
+                "two cuts name one task",
+            ),
+        ];
+        for (n, (cuts, backlog, held, why)) in cases.into_iter().enumerate() {
+            let rec = CutsRecord {
+                ordinal: 1,
+                cuts,
+                backlog,
+                held,
+            };
+            let said = refusal(CUTS, encode(&rec).unwrap());
+            assert!(
+                said.contains("control record cuts cannot be read"),
+                "{said}"
+            );
+            assert!(said.contains(why), "case {n}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_component_record_naming_no_real_agent_is_refused() {
+        let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
+        for component in [
+            StoredComponent::Agent(NO_AGENT.into(), 7),
+            StoredComponent::Helper(NO_AGENT.into(), 7),
+        ] {
+            let rec = ComponentRecord {
+                component,
+                generation: 1,
+                shared: 1,
+                content: StoredContent::Member(vec![]),
+            };
+            let said = refusal("egress", encode(&rec).unwrap());
+            assert!(said.contains(&why), "{said}");
+        }
+    }
+}

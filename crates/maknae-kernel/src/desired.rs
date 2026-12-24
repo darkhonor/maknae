@@ -22,8 +22,6 @@ pub(crate) mod link;
 mod project;
 pub(crate) mod status;
 mod store;
-#[cfg(test)]
-mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use for_test::{
@@ -1140,3 +1138,6 @@ impl Drop for Removing {
         self.0.lock().removing.clear();
     }
 }
+
+#[cfg(test)]
+mod tests;

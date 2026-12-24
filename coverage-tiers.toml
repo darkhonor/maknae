@@ -1977,7 +1977,7 @@ why = "#874: a reattach's ticket draw, the same random-source failure as ticket(
 
 [[exception]]
 path = "crates/maknae-kernel/src/launch_order.rs"
-anchor = "Err(no_ticket) => return refuse_decided(stream, trail, &decided, &no_ticket).await,"
+anchor = "Err(no_ticket) => {"
 why = "#874: a ToolRun's ticket draw, the same random-source failure as ticket()'s exception"
 
 [[exception]]
