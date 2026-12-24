@@ -92,6 +92,17 @@ fn a_guard_scopes_what_it_was_made_for() {
 }
 
 #[test]
+fn a_guards_debug_output_names_its_scope() {
+    let shown = format!("{:?}", fx().guards.guard(BOB, None, None));
+    assert_eq!(
+        shown,
+        format!(
+            "Guard {{ scope: WorkScope {{ uid: {BOB}, agent: None, task: None }}, cited: None, .. }}"
+        )
+    );
+}
+
+#[test]
 fn a_guard_trips_on_the_cited_run_the_containment_and_the_set_and_on_nothing_else() {
     let f = fx();
     let cited = f.working();
