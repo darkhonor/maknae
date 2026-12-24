@@ -114,6 +114,14 @@ impl ControlForTest {
         self.links.follow();
     }
 
+    /// The components that still owe the cut of `task`; `None` once it is retired.
+    pub fn owed(
+        &self,
+        task: &maknae_proto::TaskId,
+    ) -> Option<std::collections::BTreeSet<Component>> {
+        self.desired.lock().cuts.get(task).map(|c| c.owed.clone())
+    }
+
     /// The generation published to `c` and the highest one its member has applied.
     pub fn applied(&self, c: &Component) -> Option<(u64, u64)> {
         let inner = self.desired.lock();

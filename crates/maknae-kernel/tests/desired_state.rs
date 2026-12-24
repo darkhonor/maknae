@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,8 @@ use maknae_proto::desired::{AgentResource, Applied, Resource, TaskRun};
 use maknae_proto::launch_wire::{LaunchRefusalCode, WireExit};
 use maknae_proto::run_order::{RunDown, RunOutput};
 use maknae_proto::{
-    FrameClass, Payload, RespResult, SecretText, TaskId, TaskSubmission, Verb, WireAttr,
-    WireObligation,
+    FrameClass, InvocationId, Payload, RespResult, SecretText, TaskId, TaskSubmission, Verb,
+    WireAttr, WireObligation,
 };
 use maknae_vault::test_pki::TestCa;
 use maknae_vault::{
@@ -289,7 +289,7 @@ struct Launches {
     started: AtomicUsize,
     killed: AtomicUsize,
     exit: tokio::sync::Notify,
-    exits: AtomicBool,
+    finished: AtomicUsize,
     proxy_identities: Mutex<Vec<String>>,
 }
 
@@ -302,9 +302,9 @@ impl Launches {
         self.killed.load(Ordering::SeqCst)
     }
 
-    /// Every running launch exits with its output, as a tool that finishes would.
+    /// Every launch started so far exits with its output, as a tool that finishes would.
     fn finish(&self) {
-        self.exits.store(true, Ordering::SeqCst);
+        self.finished.store(self.started(), Ordering::SeqCst);
         self.exit.notify_waiters();
     }
 
@@ -313,14 +313,15 @@ impl Launches {
     }
 }
 
-struct Run(Arc<Launches>);
+/// A launch and its place in the order they started.
+struct Run(Arc<Launches>, usize);
 
 impl Started for Run {
     fn wait(&mut self) -> maknae_launch_gate::ordered::BoxFuture<'_, Result<i32, LaunchFailure>> {
         Box::pin(async move {
-            while !self.0.exits.load(Ordering::SeqCst) {
+            loop {
                 let notified = self.0.exit.notified();
-                if self.0.exits.load(Ordering::SeqCst) {
+                if self.0.finished.load(Ordering::SeqCst) > self.1 {
                     break;
                 }
                 notified.await;
@@ -357,8 +358,8 @@ impl Launch for Script {
                 .unwrap()
                 .push(String::from_utf8(id.to_vec()).unwrap());
         }
-        self.0.started.fetch_add(1, Ordering::SeqCst);
-        let run = Run(Arc::clone(&self.0));
+        let n = self.0.started.fetch_add(1, Ordering::SeqCst);
+        let run = Run(Arc::clone(&self.0), n);
         Box::pin(async move { Ok(Box::new(run) as Box<dyn Started>) })
     }
 }
@@ -512,8 +513,23 @@ impl Runner {
         ))
     }
 
-    fn running(&self) -> usize {
-        self.server.running_ids().len()
+    fn running(&self, invocation: &InvocationId) -> bool {
+        self.server.running_ids().contains(invocation)
+    }
+
+    /// The runner stops hearing the kernel's state, so a stop sent now reaches it late.
+    fn deafen(&self) {
+        self.dial.set_down(true);
+    }
+
+    /// Each launch exits with its output before the runner has heard the stop; then it hears.
+    async fn exit_unheard(&self, launched: &[&Launched]) {
+        self.launches.finish();
+        until("the launches exit before the runner hears", || {
+            launched.iter().all(|l| !self.running(&l.invocation))
+        })
+        .await;
+        self.dial.set_down(false);
     }
 }
 
@@ -539,6 +555,7 @@ struct Provider {
     endpoint: String,
     seen: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
+    held: Arc<Mutex<Vec<std::net::TcpStream>>>,
 }
 
 impl Provider {
@@ -546,10 +563,12 @@ impl Provider {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1", l.local_addr().unwrap());
         let (seen, closed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (s, c) = (Arc::clone(&seen), Arc::clone(&closed));
+        let held: Arc<Mutex<Vec<std::net::TcpStream>>> = Arc::default();
+        let (s, c, h) = (Arc::clone(&seen), Arc::clone(&closed), Arc::clone(&held));
         std::thread::spawn(move || {
             for stream in l.incoming() {
                 let Ok(mut stream) = stream else { return };
+                h.lock().unwrap().push(stream.try_clone().unwrap());
                 let (s, c) = (Arc::clone(&s), Arc::clone(&c));
                 std::thread::spawn(move || {
                     use std::io::Read;
@@ -575,6 +594,16 @@ impl Provider {
             endpoint,
             seen,
             closed,
+            held,
+        }
+    }
+}
+
+impl Drop for Provider {
+    /// Hangs up every call it holds, so no egress call outlives the test.
+    fn drop(&mut self) {
+        for stream in self.held.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -885,7 +914,7 @@ type Pdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
 
 fn agent_policy() -> String {
     format!(
-        "schema_version: 1\nactions:\n  allow: [\"session.task\", \"tool.invoke\", \"session.prompt\", \"net.connect\"]\npermissions:\n  allow: [\"Tool({ENTRY} sentinel:run)\"]\ntaskers: [\"uid:{}\", \"agent:hobi\", \"agent:suga\"]\n",
+        "schema_version: 1\nactions:\n  allow: [\"session.task\", \"tool.invoke\", \"session.prompt\", \"net.connect\"]\npermissions:\n  allow: [\"Tool({ENTRY} sentinel:run)\"]\ntaskers: [\"uid:{}\", \"agent:hobi\", \"agent:suga\", \"agent:jin\"]\n",
         me()
     )
 }
@@ -1020,6 +1049,7 @@ struct Host {
     control: Option<ControlForTest>,
     _sockets: Vec<AbortOnDrop>,
     epoch: u64,
+    trail: Arc<Records>,
 }
 
 impl Host {
@@ -1096,6 +1126,7 @@ impl Host {
             control: None,
             _sockets: Vec::new(),
             epoch: 0,
+            trail: Records::new(0),
         };
         before(&mut host);
         host.boot();
@@ -1177,7 +1208,6 @@ impl Host {
         self.dir.path().join("cfg")
     }
 
-    /// Publishes the view's facts, as each reload does once it installs.
     /// What a reload does after it installs: marks, follows, and performs the closes.
     fn refresh(&self) {
         self.admission.tasks.mark_unenrolled(&*self.view);
@@ -1200,22 +1230,58 @@ impl Host {
         self.control().applied(c)
     }
 
-    /// Waits until `c` has applied a generation above `above` that stops `stopped`.
     /// Waits until `c`'s member has applied a state past `above` that stops `stopped`, and
     /// returns its generation.
     async fn applied_past(&self, c: &Component, above: u64, stopped: &Resource) -> u64 {
-        let mut state = self.admission.desired.member(c);
-        until(
-            &format!("{c:?} applies past {above} stopping {stopped:?}"),
-            || {
-                let s = state.borrow_and_update();
-                let covered = s.stopped.contains(stopped);
-                self.applied(c)
-                    .is_some_and(|(g, a)| covered && g > above && a == g)
-            },
-        )
+        self.applied_where(c, above, &format!("stopping {stopped:?}"), |set| {
+            set.contains(stopped)
+        })
+        .await
+    }
+
+    /// Waits until `c`'s member has applied a state past `above` whose stopped set meets
+    /// `holds`, and returns its generation.
+    async fn applied_where(
+        &self,
+        c: &Component,
+        above: u64,
+        what: &str,
+        holds: impl Fn(&[Resource]) -> bool,
+    ) -> u64 {
+        let state = self.admission.desired.member(c);
+        until(&format!("{c:?} applies past {above} {what}"), || {
+            let meets = holds(&state.borrow().stopped);
+            self.applied(c)
+                .is_some_and(|(g, a)| meets && g > above && a == g)
+        })
         .await;
         self.generation(c)
+    }
+
+    /// Waits until each of `members` has applied a state covering the cut of `run`, while
+    /// `run`'s agent, which has not polled, still owes it.
+    async fn cut_applied(&self, run: &TaskRun, members: &[Component]) {
+        until(&format!("{members:?} apply the cut of {run:?}"), || {
+            let cut = self.admission.desired.stored_cuts();
+            let owed = self.control().owed(&run.task);
+            cut.iter().any(|(r, _)| r == run)
+                && owed.is_some_and(|o| !o.is_empty() && members.iter().all(|c| !o.contains(c)))
+        })
+        .await;
+    }
+
+    /// The generation each of `members` is at now.
+    fn generations(&self, members: &[Component]) -> Vec<u64> {
+        members.iter().map(|c| self.generation(c)).collect()
+    }
+
+    /// The `control.violation` records the kernel wrote.
+    fn violations(&self) -> usize {
+        self.trail
+            .snapshot()
+            .iter()
+            .filter(|r| r.event == "control.violation")
+            .count()
     }
 
     fn generation(&self, c: &Component) -> u64 {
@@ -1371,7 +1437,7 @@ impl Host {
         verb: Verb,
         task: Option<TaskId>,
     ) -> RespResult {
-        let records = Records::new(0);
+        let records = Arc::clone(&self.trail);
         let mut front = self.request(session, verb, task, &records).await;
         let answer = front.answer().await;
         match answer {
@@ -1402,7 +1468,7 @@ impl Host {
         }
     }
 
-    async fn claim(&self, id: &str) -> Option<TaskId> {
+    async fn claim(&self, id: &str) -> Option<TaskRun> {
         let claim = Verb::TaskClaim {
             seen_follow_ups: None,
         };
@@ -1410,14 +1476,17 @@ impl Host {
             RespResult::Ok(Payload::TaskDelivered(d)) => {
                 let signed: maknae_proto::SignedTask =
                     ciborium::from_reader(d.signed.0.as_slice()).expect("a signed task");
-                Some(signed.task.task_id)
+                Some(TaskRun {
+                    task: signed.task.task_id,
+                    run: d.run,
+                })
             }
             RespResult::Ok(Payload::TaskIdle) => None,
             other => panic!("claim: {other:?}"),
         }
     }
 
-    async fn claimed(&self, id: &str) -> TaskId {
+    async fn claimed(&self, id: &str) -> TaskRun {
         self.claim(id).await.expect("a task")
     }
 
@@ -1440,17 +1509,17 @@ impl Host {
     ) -> Launched {
         let before = runner.launches.started();
         let owner = session.0.uid;
-        let records = Records::new(0);
+        let records = Arc::clone(&self.trail);
         let mut front = self.request(session, tool_run(), task, &records).await;
         match front.answer().await {
             Some(RespResult::Ok(Payload::RunCredentials { .. })) => {}
             other => panic!("no credentials asked: {other:?} {:?}", reasons(&records)),
         }
         front.client.write_all(&run_trailer().await).await.unwrap();
-        match front.answer().await {
-            Some(RespResult::Ok(Payload::RunStarted { .. })) => {}
+        let invocation = match front.answer().await {
+            Some(RespResult::Ok(Payload::RunStarted { invocation, .. })) => invocation,
             other => panic!("not started: {other:?} {:?}", reasons(&records)),
-        }
+        };
         until("the launch starts at the runner", || {
             runner.launches.started() > before
         })
@@ -1470,8 +1539,7 @@ impl Host {
         Launched {
             front,
             tunnel,
-            identity,
-            records,
+            invocation,
         }
     }
 
@@ -1482,7 +1550,7 @@ impl Host {
         task: Option<TaskId>,
     ) -> Front {
         let before = self.provider.seen.load(Ordering::SeqCst);
-        let records = Records::new(0);
+        let records = Arc::clone(&self.trail);
         let front = self.request(session, prompt(), task, &records).await;
         until("the provider reads the prompt", || {
             self.provider.seen.load(Ordering::SeqCst) > before
@@ -1504,7 +1572,7 @@ impl Host {
             },
         })
         .unwrap();
-        let records = Records::new(0);
+        let records = Arc::clone(&self.trail);
         let mut front = self
             .connect(session, gate, Some(First::Control(body)), &records)
             .await;
@@ -1598,18 +1666,17 @@ impl Front {
     }
 }
 
-/// A tool run in flight: its front end, its tunnel and its proxy identity.
+/// A tool run in flight: its front end, its tunnel and its invocation at the runner.
 struct Launched {
     front: Front,
     tunnel: tokio::net::TcpStream,
-    identity: String,
-    records: Arc<Records>,
+    invocation: InvocationId,
 }
 
 impl Launched {
     /// Once a stop has cut it, and the runner has written its output and exited
-    /// ([`Launches::finish`], right after the stop): the front end sees none of that output and
-    /// no exit, the tunnel is closed, and the runner holds the launch no more.
+    /// ([`Runner::exit_unheard`]): the front end sees none of that output and no exit, the
+    /// tunnel is closed, and the runner holds the launch no more.
     async fn cut(mut self, runner: &Runner) {
         let (output, exit) = self.front.rest().await;
         let leaked = output.iter().any(|f| match f {
@@ -1628,9 +1695,24 @@ impl Launched {
         );
         assert!(closed(&mut self.tunnel).await, "the tunnel is closed");
         until("the runner holds the launch no more", || {
-            runner.running() == 0
+            !runner.running(&self.invocation)
         })
         .await;
+    }
+
+    /// It is not cut: the tunnel still carries bytes and the runner still holds it.
+    async fn runs(&mut self, runner: &Runner) {
+        self.tunnel.write_all(b"ping").await.unwrap();
+        let mut back = [0u8; 4];
+        tokio::time::timeout(WITHIN, self.tunnel.read_exact(&mut back))
+            .await
+            .expect("the tunnel answers")
+            .unwrap();
+        assert_eq!(&back, b"ping");
+        assert!(
+            runner.running(&self.invocation),
+            "the runner holds the launch"
+        );
     }
 }
 
@@ -1707,11 +1789,7 @@ async fn run_trailer() -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn containing_a_person_cuts_their_prompt_session_launch_turn_and_tunnel_at_once() {
     let host = Host::start(&[]).await;
-    let before: Vec<u64> = host
-        .persons_members()
-        .iter()
-        .map(|c| host.generation(c))
-        .collect();
+    let before = host.generations(&host.persons_members());
     let launched = host
         .launch(host.person_session(me()), None, &host.people)
         .await;
@@ -1725,8 +1803,9 @@ async fn containing_a_person_cuts_their_prompt_session_launch_turn_and_tunnel_at
         )
         .await;
 
+    host.people.deafen();
     host.contain(me());
-    host.people.launches.finish();
+    host.people.exit_unheard(&[&launched]).await;
 
     for (c, above) in host.persons_members().iter().zip(before) {
         host.applied_past(c, above, &Resource::User(me())).await;
@@ -1771,12 +1850,8 @@ async fn a_stop_issued_while_a_member_is_down_is_applied_when_it_returns() {
 async fn unenrolling_an_agent_stops_its_launch_turn_and_tunnel_before_it_is_removed() {
     let host = Host::start(&["hobi", "suga"]).await;
     let task = host.submit("hobi", "a").await;
-    assert_eq!(host.claimed("hobi").await, task);
-    let before: Vec<u64> = host
-        .agents_members()
-        .iter()
-        .map(|c| host.generation(c))
-        .collect();
+    assert_eq!(host.claimed("hobi").await.task, task);
+    let before = host.generations(&host.agents_members());
     let launched = host
         .launch(host.agent_session("hobi"), Some(task), &host.agents)
         .await;
@@ -1817,7 +1892,6 @@ async fn unenrolling_an_agent_stops_its_launch_turn_and_tunnel_before_it_is_remo
         host.provider.closed.load(Ordering::SeqCst) >= 1
     })
     .await;
-    launched.cut(&host.agents).await;
     until("nothing is held for the removed agent", || {
         host.applied(&Component::Agent {
             agent: hobi.clone(),
@@ -1828,4 +1902,271 @@ async fn unenrolling_an_agent_stops_its_launch_turn_and_tunnel_before_it_is_remo
             && host.admission.desired.kernel().borrow().is_empty()
     })
     .await;
+    launched.cut(&host.agents).await;
+}
+
+fn agent_stopped(set: &[AgentResource], run: &TaskRun) -> bool {
+    set.contains(&AgentResource::Task(*run))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn containing_an_agent_stops_it_everywhere_and_its_tasks_as_tasker_are_held() {
+    let host = Host::start(&["hobi", "suga"]).await;
+    let task = host.submit("hobi", "a").await;
+    let hobis_run = host.claimed("hobi").await;
+    let sub = host.sub_task("hobi", task, "suga").await;
+    let sugas_run = host.claimed("suga").await;
+    assert_eq!(sugas_run.task, sub);
+    let before = host.generations(&host.agents_members());
+    let hobis = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    let sugas = host
+        .launch(host.agent_session("suga"), Some(sub), &host.agents)
+        .await;
+    let mut turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
+
+    host.agents.deafen();
+    host.contain(HOBI_UID);
+    host.agents.exit_unheard(&[&hobis, &sugas]).await;
+
+    for (c, above) in host.agents_members().iter().zip(before) {
+        host.applied_where(c, above, "stopping hobi and suga's run", |set| {
+            set.contains(&Resource::Agent("hobi".into()))
+                && set.contains(&Resource::Task(sugas_run))
+        })
+        .await;
+    }
+    assert!(host
+        .agent_applies("hobi")
+        .await
+        .contains(&AgentResource::Agent));
+    assert!(agent_stopped(&host.agent_applies("suga").await, &sugas_run));
+    assert!(turn.ended().await, "hobi's turn ends");
+    until("the provider's turn is closed", || {
+        host.provider.closed.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(
+        host.claim("suga").await,
+        None,
+        "the held task is not handed out"
+    );
+    assert_ne!(hobis_run, sugas_run);
+    hobis.cut(&host.agents).await;
+    sugas.cut(&host.agents).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tasker_stop_reaches_the_agent_the_runner_egress_and_the_proxy() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    let launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    let mut turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
+
+    host.agents.deafen();
+    host.stop_task(&task).await;
+    host.agents.exit_unheard(&[&launched]).await;
+
+    host.cut_applied(&run, &host.agents_members()).await;
+    assert!(agent_stopped(&host.agent_applies("hobi").await, &run));
+    until("the cut is retired", || {
+        host.control().owed(&task).is_none()
+    })
+    .await;
+    assert!(turn.ended().await, "the turn ends");
+    until("the provider's turn is closed", || {
+        host.provider.closed.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    launched.cut(&host.agents).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_released_from_containment_works_at_once_with_no_violation() {
+    let host = Host::start(&["hobi"]).await;
+    host.contain(HOBI_UID);
+    assert!(host
+        .agent_applies("hobi")
+        .await
+        .contains(&AgentResource::Agent));
+    let before = host.generations(&host.agents_members());
+
+    host.release(HOBI_UID);
+
+    for (c, above) in host.agents_members().iter().zip(before) {
+        host.applied_where(c, above, "stopping nothing of hobi's", |set| {
+            !set.contains(&Resource::Agent("hobi".into()))
+        })
+        .await;
+    }
+    let task = host.submit("hobi", "a").await;
+    assert_eq!(host.claimed("hobi").await.task, task);
+    let mut launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    let _turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
+    launched.runs(&host.agents).await;
+    assert_eq!(host.violations(), 0, "{:?}", reasons(&host.trail));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_enrolled_after_boot_is_linked_and_stopped_like_the_rest() {
+    let host = Host::start_with(&["hobi", "jin"], |h| {
+        h.view.agents.lock().unwrap().remove(&agent("jin"));
+    })
+    .await;
+    let jin = Component::Agent {
+        agent: agent("jin"),
+        uid: JIN_UID,
+    };
+    assert_eq!(host.applied(&jin), None, "jin is not enrolled at boot");
+
+    host.view
+        .agents
+        .lock()
+        .unwrap()
+        .insert(agent("jin"), JIN_UID);
+    host.refresh();
+    until("jin is linked", || host.applied(&jin).is_some()).await;
+    let task = host.submit("jin", "a").await;
+    assert_eq!(host.claimed("jin").await.task, task);
+    let before = host.generations(&host.agents_members());
+    let launched = host
+        .launch(host.agent_session("jin"), Some(task), &host.agents)
+        .await;
+
+    host.agents.deafen();
+    host.contain(JIN_UID);
+    host.agents.exit_unheard(&[&launched]).await;
+
+    for (c, above) in host.agents_members().iter().zip(before) {
+        host.applied_past(c, above, &Resource::Agent("jin".into()))
+            .await;
+    }
+    assert!(host
+        .agent_applies("jin")
+        .await
+        .contains(&AgentResource::Agent));
+    launched.cut(&host.agents).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_cuts_the_launches_of_a_three_level_chain_and_none_of_them_is_claimed_again() {
+    let host = Host::start(&["hobi", "suga", "jin"]).await;
+    let top = host.submit("hobi", "a").await;
+    let hobis = host.claimed("hobi").await;
+    let middle = host.sub_task("hobi", top, "suga").await;
+    let sugas = host.claimed("suga").await;
+    let bottom = host.sub_task("suga", middle, "jin").await;
+    let jins = host.claimed("jin").await;
+    let launches = [
+        host.launch(host.agent_session("hobi"), Some(top), &host.agents)
+            .await,
+        host.launch(host.agent_session("suga"), Some(middle), &host.agents)
+            .await,
+        host.launch(host.agent_session("jin"), Some(bottom), &host.agents)
+            .await,
+    ];
+
+    host.agents.deafen();
+    host.stop_task(&top).await;
+    host.agents
+        .exit_unheard(&launches.iter().collect::<Vec<_>>())
+        .await;
+
+    for run in [hobis, sugas, jins] {
+        host.cut_applied(&run, &host.agents_members()).await;
+    }
+    for (id, run) in [("hobi", hobis), ("suga", sugas), ("jin", jins)] {
+        assert!(agent_stopped(&host.agent_applies(id).await, &run), "{id}");
+        assert_eq!(host.claim(id).await, None, "{id} is handed nothing");
+    }
+    for launched in launches {
+        launched.cut(&host.agents).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lifting_a_containment_resumes_the_persons_work_and_their_held_tasks_wait_for_release() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    assert_eq!(run.task, task);
+    host.contain(me());
+    for c in host.agents_members() {
+        host.applied_past(&c, 0, &Resource::Task(run)).await;
+    }
+    let before = host.generations(&host.persons_members());
+
+    host.release(me());
+
+    for (c, above) in host.persons_members().iter().zip(before) {
+        host.applied_where(
+            c,
+            above,
+            "stopping the held run but not the person",
+            |set| !set.contains(&Resource::User(me())),
+        )
+        .await;
+    }
+    for c in host.agents_members() {
+        let state = host.admission.desired.member(&c);
+        assert!(
+            state.borrow().stopped.contains(&Resource::Task(run)),
+            "{c:?} still stops the held run"
+        );
+    }
+    assert_eq!(
+        host.claim("hobi").await,
+        None,
+        "the held task waits for release"
+    );
+    let mut launched = host
+        .launch(host.person_session(me()), None, &host.people)
+        .await;
+    let _turn = host.prompt(host.person_session(me()), None).await;
+    launched.runs(&host.people).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_release_resumes_the_task_on_every_component() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let first = host.claimed("hobi").await;
+    host.contain(me());
+    for c in host.agents_members() {
+        host.applied_past(&c, 0, &Resource::Task(first)).await;
+    }
+    host.release(me());
+    let before = host.generations(&host.agents_members());
+
+    host.admission
+        .tasks
+        .release(&task, &*host.view)
+        .expect("the held task is released");
+    host.refresh();
+
+    for (c, above) in host.agents_members().iter().zip(before) {
+        host.applied_where(c, above, "without the old run", |set| {
+            !set.contains(&Resource::Task(first))
+        })
+        .await;
+    }
+    assert!(agent_stopped(&host.agent_applies("hobi").await, &first));
+    until("the old cut is retired", || {
+        host.control().owed(&task).is_none()
+    })
+    .await;
+    assert!(!agent_stopped(&host.agent_applies("hobi").await, &first));
+    let second = host.claimed("hobi").await;
+    assert_eq!(second.task, task);
+    assert!(second.run > first.run, "{second:?} after {first:?}");
+    let mut launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    launched.runs(&host.agents).await;
 }
