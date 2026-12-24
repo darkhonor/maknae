@@ -90,7 +90,6 @@ enum StoredContent {
 struct ComponentRecord {
     component: StoredComponent,
     generation: u64,
-    #[serde(default)]
     shared: u64,
     content: StoredContent,
 }
