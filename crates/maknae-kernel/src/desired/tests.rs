@@ -141,7 +141,7 @@ fn an_applied_below_the_published_generation_retires_nothing() {
     );
     let ack = Ack {
         epoch: EPOCH,
-        received: 2,
+        received: state(&d, &Component::Egress).0,
         applied: Applied::Through(1),
     };
     assert_eq!(d.acknowledged(&Component::Egress, &ack), Acked::Kept);
@@ -222,7 +222,7 @@ fn a_received_two_to_the_thirty_two_ahead_moves_the_generation_and_one_further_i
 
 fn planted(generation: u64, content: Projection) -> MemTaskBlobs {
     let blobs = MemTaskBlobs::default();
-    let plain = store::encode_component(&Component::Egress, generation, &content).unwrap();
+    let plain = store::encode_component(&Component::Egress, (generation, 0), &content).unwrap();
     blobs.put("egress", &plain);
     blobs
 }
@@ -318,10 +318,10 @@ fn an_applied_that_retires_a_cut_publishes_that_components_next_generation_at_on
     );
     assert!(watch.has_changed().unwrap());
     assert!(watch.borrow().stopped.is_empty());
-    assert_eq!(watch.borrow().generation, 2);
+    assert_eq!(watch.borrow().generation, 3);
     assert_eq!(
         state(&d, &Component::Proxy),
-        (1, vec![Resource::Task(run(1, 1))])
+        (2, vec![Resource::Task(run(1, 1))])
     );
     assert_eq!(owed(&d, 1), [Component::Proxy].into());
 }
@@ -349,7 +349,7 @@ fn a_component_added_later_is_owed_every_stored_cut_routed_to_it() {
     assert_eq!(owed(&d, 2), [Component::Egress].into());
     assert_eq!(
         state(&d, &Component::helper_named("hobi")),
-        (1, vec![Resource::Task(run(1, 1))])
+        (2, vec![Resource::Task(run(1, 1))])
     );
     assert_eq!(changes.len(), 1, "{changes:?}");
     assert_eq!(changes[0].added, [Resource::Task(run(1, 1))]);
@@ -378,7 +378,7 @@ fn a_component_that_is_dropped_has_nothing_kept_for_it_and_returns_owing_afresh(
     assert_eq!(
         state(&again, &Component::Egress),
         (
-            1,
+            4,
             vec![Resource::Task(run(1, 1)), Resource::Task(run(2, 1))]
         ),
         "it starts from nothing and is sent what it owes"
@@ -525,7 +525,7 @@ fn an_unchanged_projection_keeps_its_generation() {
 }
 
 #[test]
-fn each_component_counts_its_own_generations() {
+fn each_publish_draws_the_next_generation_of_the_run() {
     let (_blobs, d) = fresh();
     let hobi = Component::helper_named("hobi");
     d.reconcile(
@@ -539,7 +539,7 @@ fn each_component_counts_its_own_generations() {
     d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
     d.publish(&working(&[run(1, 1), run(2, 1)]), vec![cut_of("jin", 2, 1)]);
     assert_eq!(state(&d, &hobi).0, 1);
-    assert_eq!(state(&d, &Component::Egress).0, 2);
+    assert_eq!(state(&d, &Component::Egress).0, 3);
     assert_eq!(state(&d, &Component::PersonHelper(1000)).0, 0);
     let facts = StopFacts {
         people: [1000].into(),
@@ -552,7 +552,130 @@ fn each_component_counts_its_own_generations() {
         .collect();
     assert_eq!(
         moved,
-        [(Component::PersonHelper(1000), 1), (Component::Egress, 3)]
+        [(Component::PersonHelper(1000), 4), (Component::Egress, 5)]
+    );
+}
+
+#[test]
+fn a_persons_helper_back_in_the_same_run_takes_a_generation_above_any_it_was_sent() {
+    let (_blobs, d) = fresh();
+    let bob = Component::PersonHelper(1000);
+    let contained = StopFacts {
+        people: [1000].into(),
+        ..StopFacts::default()
+    };
+    d.reconcile([Component::Egress, bob.clone()].into());
+    d.publish(&contained, Vec::new());
+    let first = through(&d, &bob);
+    d.acknowledged(&bob, &first);
+    d.publish(&StopFacts::default(), Vec::new());
+    let lifted = through(&d, &bob);
+    d.acknowledged(&bob, &lifted);
+    d.reconcile([Component::Egress].into());
+    d.reconcile([Component::Egress, bob.clone()].into());
+    d.publish(&contained, Vec::new());
+    let (generation, stopped) = state(&d, &bob);
+    assert_eq!(stopped, [Resource::User(1000)]);
+    assert!(
+        generation > lifted.received,
+        "{generation} must be above {}, which the helper has seen",
+        lifted.received
+    );
+    for old in [first, lifted] {
+        assert_ne!(old.applied, Applied::Through(generation));
+    }
+}
+
+#[test]
+fn an_agent_enrolled_again_in_the_same_run_is_owed_its_cut_until_it_applies_it_anew() {
+    let (_blobs, d) = fresh();
+    let hobi = Component::agent_named("hobi");
+    let both: BTreeSet<Component> = [hobi.clone(), Component::Egress].into();
+    d.reconcile(both.clone());
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    let old = through(&d, &hobi);
+    d.acknowledged(&hobi, &old);
+    assert_eq!(owed(&d, 1), [Component::Egress].into());
+    d.reconcile([Component::Egress].into());
+    d.reconcile(both);
+    assert_eq!(owed(&d, 1), [hobi.clone(), Component::Egress].into());
+    let (generation, stopped) = state(&d, &hobi);
+    assert_eq!(stopped, [Resource::Task(run(1, 1))]);
+    assert!(generation > old.received, "{generation}");
+    d.acknowledged(&hobi, &old);
+    assert_eq!(
+        owed(&d, 1),
+        [hobi.clone(), Component::Egress].into(),
+        "an answer from before it went retires nothing"
+    );
+    d.acknowledged(&hobi, &through(&d, &hobi));
+    assert_eq!(owed(&d, 1), [Component::Egress].into());
+}
+
+#[test]
+fn a_report_ahead_moves_only_its_own_component_and_never_the_shared_count() {
+    let (_blobs, d) = fresh();
+    let bob = Component::PersonHelper(1000);
+    d.reconcile([Component::Egress, bob.clone()].into());
+    let ahead = Ack {
+        epoch: d.epoch(),
+        received: RECEIVED_AHEAD_MAX,
+        applied: Applied::Through(RECEIVED_AHEAD_MAX),
+    };
+    assert_eq!(
+        d.acknowledged(&bob, &ahead),
+        Acked::Passed {
+            to: RECEIVED_AHEAD_MAX + 1
+        }
+    );
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    assert_eq!(state(&d, &Component::Egress).0, 1, "egress is not pushed");
+    let facts = StopFacts {
+        people: [1000].into(),
+        ..working(&[run(1, 1)])
+    };
+    d.publish(&facts, Vec::new());
+    assert_eq!(state(&d, &bob).0, RECEIVED_AHEAD_MAX + 2);
+    assert_eq!(state(&d, &Component::Egress).0, 2);
+    d.publish(
+        &working(&[run(1, 1), run(2, 1)]),
+        vec![cut_of("hobi", 2, 1)],
+    );
+    assert_eq!(
+        state(&d, &Component::Egress).0,
+        3,
+        "the helper's own number never became the shared one"
+    );
+}
+
+#[test]
+fn a_restart_counts_on_from_the_stored_count_and_never_from_a_pushed_number() {
+    let (blobs, d) = one_cut();
+    let bob = Component::PersonHelper(1000);
+    let all: BTreeSet<Component> = [Component::Egress, Component::Proxy, bob.clone()].into();
+    d.reconcile(all.clone());
+    let ahead = Ack {
+        epoch: d.epoch(),
+        received: RECEIVED_AHEAD_MAX,
+        applied: Applied::Nothing,
+    };
+    d.acknowledged(&bob, &ahead);
+    d.save().unwrap();
+    let again = open(&blobs, EPOCH + 1);
+    again.reconcile(all);
+    assert_eq!(state(&again, &bob).0, RECEIVED_AHEAD_MAX + 1);
+    assert_eq!(
+        state(&again, &Component::Egress).0,
+        1,
+        "unchanged, it keeps its number"
+    );
+    again.reconcile(egress_proxy());
+    again.reconcile([Component::Egress].into());
+    again.reconcile(egress_proxy());
+    assert_eq!(
+        state(&again, &Component::Proxy).0,
+        3,
+        "back in this run, above every number the store held and below the pushed one"
     );
 }
 
@@ -621,7 +744,7 @@ fn a_restart_after_a_lost_write_lands_new_content_on_the_same_generation() {
         &working(&[run(1, 1), run(2, 1)]),
         vec![cut_of("hobi", 2, 1)],
     );
-    assert_eq!(state(&d, &Component::Egress).0, 2);
+    assert_eq!(state(&d, &Component::Egress).0, 3);
     assert!(d.save().is_err());
     blobs.fail(None);
     let again = open(&blobs, EPOCH + 1);
@@ -633,7 +756,7 @@ fn a_restart_after_a_lost_write_lands_new_content_on_the_same_generation() {
     assert_eq!(
         state(&again, &Component::Egress),
         (
-            2,
+            3,
             vec![Resource::Task(run(1, 1)), Resource::Task(run(3, 1))]
         )
     );
@@ -683,7 +806,7 @@ fn a_restart_that_finds_a_different_projection_publishes_a_new_generation() {
         Vec::new(),
     );
     assert_eq!(changes.len(), 2);
-    assert_eq!(state(&again, &Component::Egress).0, 2);
+    assert_eq!(state(&again, &Component::Egress).0, 3);
     assert_eq!(changes[0].added, [Resource::Site]);
     assert!(changes[0].removed.is_empty());
 }
@@ -699,13 +822,21 @@ fn a_control_record_that_cannot_be_read_refuses_start() {
         assert!(Desired::open(Box::new(blobs), EPOCH).is_err(), "{name}");
     }
     let misnamed = MemTaskBlobs::default();
-    let plain = store::encode_component(&Component::Proxy, 1, &Projection::Member(BTreeSet::new()))
-        .unwrap();
+    let plain = store::encode_component(
+        &Component::Proxy,
+        (1, 1),
+        &Projection::Member(BTreeSet::new()),
+    )
+    .unwrap();
     misnamed.put("egress", &plain);
     assert!(Desired::open(Box::new(misnamed), EPOCH).is_err());
     let kind = MemTaskBlobs::default();
-    let plain = store::encode_component(&Component::Egress, 1, &Projection::Agent(BTreeSet::new()))
-        .unwrap();
+    let plain = store::encode_component(
+        &Component::Egress,
+        (1, 1),
+        &Projection::Agent(BTreeSet::new()),
+    )
+    .unwrap();
     kind.put("egress", &plain);
     assert!(Desired::open(Box::new(kind), EPOCH).is_err());
 }
@@ -735,7 +866,7 @@ fn publish_holds_no_lock_across_a_store_write() {
         "{:?}",
         began.elapsed()
     );
-    assert_eq!(state(&d, &Component::Egress).0, 2);
+    assert_eq!(state(&d, &Component::Egress).0, 3);
     blobs.slow(None);
     saver.join().unwrap().unwrap();
 }

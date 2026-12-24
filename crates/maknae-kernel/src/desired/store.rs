@@ -90,6 +90,8 @@ enum StoredContent {
 struct ComponentRecord {
     component: StoredComponent,
     generation: u64,
+    #[serde(default)]
+    shared: u64,
     content: StoredContent,
 }
 
@@ -126,6 +128,7 @@ pub(crate) struct Loaded {
     pub(crate) cuts: BTreeMap<TaskId, Cut>,
     pub(crate) backlog: Backlog,
     pub(crate) ordinal: u64,
+    pub(crate) generations: u64,
     pub(crate) held: BTreeSet<Component>,
 }
 
@@ -166,6 +169,7 @@ pub(crate) fn load(blobs: &dyn TaskBlobs) -> Result<Loaded, StoreError> {
                 return Err(refused(&name, "its content is of another kind"))
             }
         };
+        loaded.generations = loaded.generations.max(rec.shared);
         loaded.components.insert(
             component,
             Stored {
@@ -207,7 +211,7 @@ fn decode_cuts(rec: CutsRecord, into: &mut Loaded) -> Result<(), String> {
 
 pub(crate) fn encode_component(
     c: &Component,
-    generation: u64,
+    (generation, shared): (u64, u64),
     content: &Projection,
 ) -> Result<maknae_io::Zeroizing<Vec<u8>>, StoreError> {
     let content = match content {
@@ -217,6 +221,7 @@ pub(crate) fn encode_component(
     encode(&ComponentRecord {
         component: StoredComponent::of(c),
         generation,
+        shared,
         content,
     })
 }

@@ -363,7 +363,7 @@ fn a_held_release_is_a_new_generation_without_the_task_once_its_cut_is_applied()
     w.store.release(&t, &containing(&[])).unwrap();
     w.desired.refresh(&w.store, &containing(&[]));
     let after = w.desired.member(&Component::Egress).borrow().clone();
-    assert_eq!(after.generation, before + 1);
+    assert!(after.generation > before);
     assert!(after.stopped.is_empty());
     assert_eq!(
         stopped_of(&w.desired, &Component::Proxy),

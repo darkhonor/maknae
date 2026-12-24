@@ -204,17 +204,28 @@ impl Published {
         });
     }
 
-    /// Publishes `next` under the next generation; at `u64::MAX` nothing is published and
-    /// the component is spent.
-    fn offer(&mut self, epoch: u64, c: &Component, next: Projection) -> Option<Change> {
+    /// Publishes `next` under the next generation of the run, drawn from `shared` unless a
+    /// report has pushed this component past it; at `u64::MAX` nothing is published and the
+    /// component is spent.
+    fn offer(
+        &mut self,
+        epoch: u64,
+        c: &Component,
+        next: Projection,
+        shared: &mut u64,
+    ) -> Option<Change> {
         if next == self.content {
             self.spent = false;
             return None;
         }
-        let Some(generation) = self.generation.checked_add(1) else {
+        let drawn = self.generation <= *shared;
+        let Some(generation) = self.generation.max(*shared).checked_add(1) else {
             self.spent = true;
             return None;
         };
+        if drawn {
+            *shared = generation;
+        }
         let (before, after) = (self.content.resources(c), next.resources(c));
         let added = after
             .iter()
@@ -298,6 +309,8 @@ struct Inner {
     cuts: BTreeMap<TaskId, Cut>,
     backlog: Backlog,
     ordinal: u64,
+    /// The highest generation published this run, or stored; never a reported one.
+    generations: u64,
     facts: StopFacts,
     published: BTreeMap<Component, Published>,
     stored: BTreeMap<Component, store::Stored>,
@@ -390,7 +403,12 @@ impl Inner {
                 acked.lifted(set);
             }
         }
-        let change = self.published(epoch, c).offer(epoch, c, next);
+        self.published(epoch, c);
+        let change = self
+            .published
+            .get_mut(c)
+            .expect("the component was published above")
+            .offer(epoch, c, next, &mut self.generations);
         if let Some(change) = &change {
             self.dirty.insert(c.clone());
             if !self.unrecorded.contains_key(c) {
@@ -474,6 +492,7 @@ impl Desired {
             cuts: loaded.cuts,
             backlog: loaded.backlog,
             ordinal: loaded.ordinal,
+            generations: loaded.generations,
             stored: loaded.components,
             ..Inner::default()
         };
@@ -894,7 +913,7 @@ impl Desired {
             .component_writer
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (dirty, gone): (Vec<(Component, u64, Projection)>, Vec<Component>) = {
+        let (dirty, gone, shared): (Vec<(Component, u64, Projection)>, Vec<Component>, u64) = {
             let mut inner = self.lock();
             let (kept, gone): (Vec<Component>, Vec<Component>) = std::mem::take(&mut inner.dirty)
                 .into_iter()
@@ -906,7 +925,7 @@ impl Desired {
                     Some((c, p.generation, p.content.clone()))
                 })
                 .collect();
-            (dirty, gone)
+            (dirty, gone, inner.generations)
         };
         let mut failed = None;
         for c in gone {
@@ -916,7 +935,7 @@ impl Desired {
             }
         }
         for (c, generation, content) in dirty {
-            let written = store::encode_component(&c, generation, &content)
+            let written = store::encode_component(&c, (generation, shared), &content)
                 .and_then(|plain| self.blobs.save(&c.name(), &plain));
             if let Err(e) = written {
                 self.lock().dirty.insert(c);
