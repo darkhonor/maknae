@@ -35,6 +35,18 @@ pub use project::{project, Projection};
 pub use status::{Status, Transition};
 pub use store::{CONTROL, CONTROL_RECORD_MAX};
 
+/// `effect`'s output, unless `guard` trips first, which drops `effect`.
+pub(crate) async fn unless_tripped<F: std::future::Future>(
+    guard: &mut guard::Guard,
+    effect: F,
+) -> Result<F::Output, guard::Tripped> {
+    tokio::select! {
+        biased;
+        tripped = guard.ended() => Err(tripped),
+        done = effect => Ok(done),
+    }
+}
+
 /// Cuts one component may owe for one agent before they fold into one `Agent` entry.
 pub const OWED_FOLD_AT: usize = 256;
 /// How far a component's reported generation may be ahead of the kernel's.

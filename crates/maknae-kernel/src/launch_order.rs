@@ -1338,11 +1338,7 @@ where
     let exit = match known_exit {
         Some(exit) => exit,
         None => {
-            let read = tokio::select! {
-                biased;
-                tripped = watch.guard.ended() => Err(tripped),
-                exit = session.exit() => Ok(exit),
-            };
+            let read = crate::desired::unless_tripped(&mut watch.guard, session.exit()).await;
             match read {
                 Ok(Ok(exit @ (RunDown::Exit(_) | RunDown::NotStarted { .. }))) => exit,
                 Ok(Ok(
@@ -1369,11 +1365,8 @@ where
     if front_gone {
         return undelivered(outcome);
     }
-    let wrote = tokio::select! {
-        biased;
-        tripped = watch.guard.ended() => Err(tripped),
-        wrote = written(&mut front_w, &exit, watch.front_within) => Ok(wrote),
-    };
+    let wrote = written(&mut front_w, &exit, watch.front_within);
+    let wrote = crate::desired::unless_tripped(&mut watch.guard, wrote).await;
     match wrote {
         Ok(true) => {}
         Ok(false) => return undelivered(outcome),

@@ -620,6 +620,17 @@ pub(crate) async fn close_bounded<S: AsyncWrite + Unpin>(stream: &mut S) {
     let _ = tokio::time::timeout(STREAM_CLOSE_TIMEOUT, stream.shutdown()).await;
 }
 
+/// [`close_bounded`], unless `guard` has tripped: the stream is then left for the caller to
+/// drop, since a TLS close would flush output the stop withheld.
+async fn close_unless_tripped<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    guard: &mut crate::desired::guard::Guard,
+) {
+    if guard.check().is_none() {
+        close_bounded(stream).await;
+    }
+}
+
 /// How [`await_drain_with_timeout`] resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrainOutcome {
@@ -1909,7 +1920,7 @@ async fn serve_connection<S, E, P>(
             &mut guard,
         )
         .await;
-        close_bounded(&mut stream).await;
+        close_unless_tripped(&mut stream, &mut guard).await;
         return;
     }
 
@@ -3588,29 +3599,32 @@ async fn serve_connection<S, E, P>(
             }
             let appended =
                 emit_or_report(&emit, &outcome, "egress outcome", peer_uid, session_id).await;
+            let record_stopped = async |tripped: crate::desired::guard::Tripped| {
+                emit_request_outcome(
+                    &emit,
+                    &host,
+                    &socket,
+                    peer_uid,
+                    peer_uri.as_deref(),
+                    peer_user.as_deref(),
+                    decided_role,
+                    decided_rule.as_ref(),
+                    session_id,
+                    seq.next(),
+                    "session.prompt",
+                    Some(destination.as_str()),
+                    None,
+                    "deny",
+                    &format!("stopped ({})", tripped.name()),
+                    "stopped",
+                    &au3_1,
+                )
+                .await;
+            };
             if may_respond(appended) {
                 match (send_outcome, reply) {
                     (_, Some(_)) if let Some(tripped) = guard.check() => {
-                        emit_request_outcome(
-                            &emit,
-                            &host,
-                            &socket,
-                            peer_uid,
-                            peer_uri.as_deref(),
-                            peer_user.as_deref(),
-                            decided_role,
-                            decided_rule.as_ref(),
-                            session_id,
-                            seq.next(),
-                            "session.prompt",
-                            Some(destination.as_str()),
-                            None,
-                            "deny",
-                            &format!("stopped ({})", tripped.name()),
-                            "stopped",
-                            &au3_1,
-                        )
-                        .await;
+                        record_stopped(tripped).await;
                     }
                     (_, Some(reply)) => {
                         // 5. within-cap: encode into a buffer that never grows
@@ -3623,7 +3637,7 @@ async fn serve_connection<S, E, P>(
                         );
                         match encode_response_zeroizing(&response, cap) {
                             Ok(bytes) => {
-                                write_frame_bounded(
+                                let written = write_frame_bounded(
                                     &mut stream,
                                     &cfg,
                                     class,
@@ -3640,8 +3654,14 @@ async fn serve_connection<S, E, P>(
                                     seq,
                                     "session.prompt",
                                     &au3_1,
-                                )
-                                .await;
+                                );
+                                let written =
+                                    crate::desired::unless_tripped(&mut guard, written).await;
+                                if let Err(tripped) = written {
+                                    record_stopped(tripped).await;
+                                    // Dropped unclosed: a TLS close would flush the withheld reply.
+                                    return;
+                                }
                             }
                             Err(_) => {
                                 refuse_unencodable_bounded(
@@ -16380,6 +16400,60 @@ fn unwrap_tool_invoke(verb: &mut Verb) -> Result<(), maknae_proto::tool::Signatu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Watched {
+        flushed: bool,
+        shut: bool,
+    }
+
+    impl AsyncWrite for Watched {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushed = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.shut = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tripped_guard_leaves_the_stream_unclosed_and_an_untripped_one_closes_it() {
+        let desired =
+            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+                .unwrap();
+        let view = crate::enrollment::Containing(
+            crate::enrollment::FixedEnrollment(Default::default()),
+            [7].into(),
+        );
+        let guards = crate::desired::guard::Guards::new(
+            Arc::new(desired),
+            Arc::new(crate::task::TaskStore::new()),
+            Arc::new(view),
+        );
+        let mut stream = Watched::default();
+        close_unless_tripped(&mut stream, &mut guards.guard(7, None, None)).await;
+        assert!(
+            !stream.flushed && !stream.shut,
+            "a tripped guard's stream is not closed"
+        );
+        close_unless_tripped(&mut stream, &mut guards.guard(8, None, None)).await;
+        assert!(stream.shut, "an untripped guard's stream is closed");
+    }
     use maknae_audit_append::ConnectionAudit;
 
     fn connection_facts(au: &serde_json::Value) -> ConnectionRecordFacts<'_> {

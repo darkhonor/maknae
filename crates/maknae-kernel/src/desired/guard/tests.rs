@@ -373,6 +373,86 @@ async fn ended_resolves_at_once_for_a_guard_already_tripped() {
     assert_eq!(ended, Ok(Tripped::Closed));
 }
 
+#[test]
+fn ended_yields_to_its_caller_while_nothing_trips() {
+    let (yielded, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pending = rt.block_on(async {
+            let f = fx();
+            let cited = f.working();
+            let mut g = f.guard_on(&cited);
+            tokio::select! {
+                biased;
+                _ = g.ended() => false,
+                () = std::future::ready(()) => true,
+            }
+        });
+        let _ = yielded.send(pending);
+    });
+    let seen = seen.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(seen, Ok(true), "ended() returned control untripped");
+}
+
+fn ended_with_gone_senders(kernel_gone: bool, stops_gone: bool) -> Result<(), String> {
+    let (done, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let checked = rt.block_on(async {
+            let f = fx();
+            let cited = f.working();
+            let mut g = f.guard_on(&cited);
+            if kernel_gone {
+                g.kernel = watch::channel(Arc::new(Vec::new())).1;
+            }
+            if stops_gone {
+                g.stops = watch::channel(0).1;
+            }
+            let quiet = tokio::time::timeout(TASK_TICK * 3, g.ended()).await;
+            if quiet.is_ok() {
+                return Err("it tripped with nothing stopped".to_owned());
+            }
+            let tasks = Arc::clone(&f.tasks);
+            let id = cited.signed.task.task_id;
+            tokio::spawn(async move {
+                tokio::time::sleep(TASK_TICK / 2).await;
+                tasks.stop(&id, &Tasker::Uid(BOB)).unwrap();
+            });
+            let at = tokio::time::Instant::now();
+            let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+            if ended != Ok(Tripped::Closed) {
+                return Err(format!("the next read gave {ended:?}"));
+            }
+            let read_at = if stops_gone { TASK_TICK } else { TASK_TICK / 2 };
+            if at.elapsed() != read_at {
+                return Err(format!("read at {:?}, not {read_at:?}", at.elapsed()));
+            }
+            Ok(())
+        });
+        let _ = done.send(checked);
+    });
+    seen.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "ended() never returned control".to_owned())?
+}
+
+#[test]
+fn a_gone_sender_leaves_ended_waiting_for_the_tick_and_tripping_on_the_next_read() {
+    for (kernel_gone, stops_gone) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(
+            ended_with_gone_senders(kernel_gone, stops_gone),
+            Ok(()),
+            "kernel sender gone: {kernel_gone}, stops sender gone: {stops_gone}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn ended_waits_while_nothing_trips_and_wakes_on_a_stop_before_any_tick() {
     let f = fx();
@@ -387,7 +467,8 @@ async fn ended_waits_while_nothing_trips_and_wakes_on_a_stop_before_any_tick() {
         tokio::task::yield_now().await;
         tasks.stop(&id, &Tasker::Uid(BOB)).unwrap();
     });
-    assert_eq!(g.ended().await, Tripped::Closed);
+    let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+    assert_eq!(ended, Ok(Tripped::Closed));
     assert!(at.elapsed() < TASK_TICK, "woken by the stop, not the tick");
 }
 
@@ -404,7 +485,8 @@ async fn ended_wakes_on_the_kernels_set_and_reads_the_view_each_tick() {
         desired.inject_site(true);
         desired.refresh(&tasks, &enrolled());
     });
-    assert_eq!(g.ended().await, Tripped::Stopped(ResourceKind::Site));
+    let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+    assert_eq!(ended, Ok(Tripped::Stopped(ResourceKind::Site)));
     assert!(at.elapsed() < TASK_TICK, "woken by the set, not the tick");
 
     let f = fx();
@@ -416,7 +498,8 @@ async fn ended_wakes_on_the_kernels_set_and_reads_the_view_each_tick() {
         tokio::task::yield_now().await;
         view.set(containing(&[HOBI]));
     });
-    assert_eq!(g.ended().await, Tripped::Stopped(ResourceKind::Agent));
+    let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+    assert_eq!(ended, Ok(Tripped::Stopped(ResourceKind::Agent)));
     assert_eq!(
         at.elapsed(),
         TASK_TICK,

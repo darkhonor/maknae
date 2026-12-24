@@ -849,15 +849,25 @@ pub(crate) async fn disclose<S: AsyncWrite + Unpin, E: AuditEmit>(
         incomplete(cfg, emit, intent, seq, &stopped(tripped)).await;
         return false;
     }
-    let written = tokio::time::Instant::now() < deadline
-        && matches!(
-            tokio::time::timeout_at(
-                deadline,
-                maknae_proto::write_frame(stream, maknae_proto::FrameClass::Attempt, &bytes),
-            )
-            .await,
-            Ok(Ok(()))
+    let written = tokio::time::Instant::now() < deadline && {
+        let write = tokio::time::timeout_at(
+            deadline,
+            maknae_proto::write_frame(stream, maknae_proto::FrameClass::Attempt, &bytes),
         );
+        match crate::desired::unless_tripped(guard, write).await {
+            Ok(done) => matches!(done, Ok(Ok(()))),
+            Err(tripped) => {
+                let mut cut = completion(intent, seq.next(), MutationStatus::Incomplete);
+                cut.outcome.reason =
+                    format!("{}; {}", stopped(tripped), account(Delivery::Unknown));
+                cut.outcome.posture = "unavailable".into();
+                if let Err(e) = emit.emit_within(&cut, AUDIT_APPEND_TIMEOUT).await {
+                    eprintln!("maknaed: AUDIT WRITE FAILED on a disclosure's completion: {e}");
+                }
+                return false;
+            }
+        }
+    };
     let (status, delivery, posture) = if written {
         (MutationStatus::Applied, Delivery::Released, "authorized")
     } else {
@@ -1991,6 +2001,51 @@ mod tests {
             stop: Box::new(stop),
             retired,
         }
+    }
+    #[tokio::test]
+    async fn an_answer_a_stop_lands_on_while_it_is_written_is_withheld_and_recorded_stopped() {
+        let Stoppable {
+            mut guard, stop, ..
+        } = stoppable();
+        let emit = Recorder::default();
+        let (cfg, seq, intent) = (TransportConfig::default(), Seq::new(), test_intent());
+        let (_unread, mut server) = tokio::io::duplex(16);
+        let stopping = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop();
+        };
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                disclose(
+                    &mut server,
+                    &cfg,
+                    &emit,
+                    &seq,
+                    &intent,
+                    &stat_account,
+                    false,
+                    stat161(),
+                    maknae_proto::ATTEMPT_RESPONSE_MAX,
+                    far_deadline(),
+                    &mut guard,
+                ),
+                stopping
+            )
+        })
+        .await
+        .expect("the stop ends the write");
+        assert!(!sent);
+        let trail = emit.0.lock().unwrap().clone();
+        assert_eq!(
+            completion_of(&trail),
+            (
+                MutationPhase::Completion,
+                MutationStatus::Incomplete,
+                "permit".to_string(),
+                "stopped (task-closed); metadata: delivery unknown".to_string()
+            )
+        );
+        assert_eq!(trail.last().unwrap().outcome.posture, "unavailable");
     }
     fn retired(stoppable: &Arc<std::sync::atomic::AtomicBool>) -> bool {
         stoppable.load(std::sync::atomic::Ordering::SeqCst)

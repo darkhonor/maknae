@@ -12125,40 +12125,7 @@ mod reattach_874 {
             tokio::task::JoinHandle<()>,
             tempfile::TempDir,
         ) {
-            use maknae_crypto::rcgen;
-            use maknae_vault::{
-                Audience, ControlTrust, Plane, PlaneConnector, PlaneListener, SanRule,
-                ServerIdentity,
-            };
-            let td = maknae_vault::test_pki::TRUST_DOMAIN;
-            let int = ca.intermediate("maknae-int-front", &rcgen::PKCS_ML_DSA_87);
-            let trust = ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
-            let dir = tempfile::tempdir_in("/tmp").unwrap();
-            let path = dir.path().join("front.sock");
-            let (chain, key) = int.leaf_der(&Plane::Kernel.uri_san(td), &rcgen::PKCS_ML_DSA_87);
-            let front = Plane::Runner(Audience::People);
-            let bound = std::os::unix::net::UnixListener::bind(&path).unwrap();
-            let listener = PlaneListener::control_from_inherited(
-                std::os::fd::OwnedFd::from(bound),
-                ServerIdentity::from_leaf_for_test(chain, key),
-                Arc::clone(&trust),
-                SanRule::for_plane(front, td),
-            )
-            .unwrap();
-            let accepting = tokio::spawn(async move {
-                let (raw, creds) = listener.accept_raw().await.unwrap();
-                listener
-                    .finish_handshake(raw, creds, Duration::from_secs(5))
-                    .await
-                    .unwrap()
-            });
-            let (chain, key) = int.leaf_der(&front.uri_san(td), &rcgen::PKCS_ML_DSA_87);
-            let expect = SanRule::for_plane(Plane::Kernel, td);
-            let mut client =
-                PlaneConnector::connect_control_as_for_test(&path, chain, key, &trust, expect)
-                    .await
-                    .unwrap();
-            let server = accepting.await.unwrap();
+            let (mut client, server, dir) = common::tls_pair(ca).await;
             let serving = self.agent_serve(agent, server, records);
             common::write_frame(&mut client, &request_body(verb, task))
                 .await
