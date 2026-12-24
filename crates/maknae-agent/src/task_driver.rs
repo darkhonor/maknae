@@ -12,9 +12,10 @@ use crate::task::{BeatAnswer, ClaimAnswer, ReportOutcome, TaskerFail};
 use crate::transcript::Transcript;
 use maknae_proto::desired::{ResourceKind, TaskRun};
 use maknae_proto::{
-    Ask, Binding, BindingRequest, Bytes, SecretText, SignedAddendum, SignedTask, TaskAddendum,
-    TaskCursor, TaskDelivery, TaskId, TaskRef, TaskReportPage, TaskState, TaskView,
+    Ask, Binding, BindingRequest, Bytes, ConversationId, SecretText, SignedAddendum, SignedTask,
+    TaskAddendum, TaskCursor, TaskDelivery, TaskId, TaskRef, TaskReportPage, TaskState, TaskView,
 };
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,9 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 pub const POLL_EVERY: Duration = Duration::from_secs(5);
+
+/// The kernel's cap on one owner's active conversations: no more can be open to close.
+pub const UNCLOSED_MAX: usize = 32;
 /// The kernel's `CLAIM_LEASE`.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(15 * 60);
 /// A third of the kernel's `CLAIM_LEASE`.
@@ -111,8 +115,9 @@ pub enum Ending {
     Stopped(&'static str),
     Held,
     Gone,
-    /// A stop covered the task: its step is cut, or it was never started. Nothing it made is
-    /// closed and nothing is reported.
+    /// A stop covered the task: its step is cut, or it was never started, and nothing is
+    /// reported. Its conversation is closed at once under a stop of the task while claiming
+    /// is not stopped, otherwise once claiming resumes.
     Cut(ResourceKind),
     Restarted,
     Shutdown,
@@ -270,6 +275,12 @@ fn take_addendum<P: TaskPlane>(plane: &mut P, id: TaskId, bound: &mut Bound, new
             plane.note(DriverEvent::AddendumRefused { task: id, class });
         }
     }
+}
+
+/// A step of a task's start, or the stop that cut it before the step's request.
+enum Prepared<T> {
+    Done(T),
+    Cut(ResourceKind),
 }
 
 struct Held {
@@ -626,6 +637,8 @@ pub struct TaskDriver<P, C> {
     stops: Stops,
     /// The run of the delivery being worked, from its claim until its task ends.
     working: Option<Working>,
+    /// Conversations of cut tasks to close once claiming resumes, before the next claim.
+    unclosed: VecDeque<ConversationId>,
     held: Option<Held>,
     /// The task found `Working` by the startup heartbeat, until a claim settles it.
     leftover: Option<TaskId>,
@@ -644,6 +657,7 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             sender,
             stops,
             working: None,
+            unclosed: VecDeque::new(),
             held: None,
             leftover: None,
             backoff: Backoff(BACKOFF_FIRST),
@@ -757,11 +771,11 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
     pub async fn run(&mut self) {
         self.startup().await;
         while !self.stopping() {
-            if !self.stops.may_claim() {
+            let Some(claiming) = self.stops.try_claim() else {
                 self.released().await;
                 continue;
-            }
-            let claiming = self.stops.claiming();
+            };
+            self.close_unclosed().await;
             let Ok(answer) = self.claim().await else {
                 drop(claiming);
                 self.quiet().await;
@@ -789,11 +803,10 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
 
     async fn startup(&mut self) {
         while !self.stopping() {
-            if !self.stops.may_claim() {
+            let Some(claiming) = self.stops.try_claim() else {
                 self.released().await;
                 continue;
-            }
-            let claiming = self.stops.claiming();
+            };
             let beat = self.heartbeat(0).await;
             drop(claiming);
             let Ok(answer) = beat else {
@@ -837,8 +850,8 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             if self.leftover == Some(id) {
                 self.leftover = None;
             }
-            if self.held.as_ref().is_some_and(|h| h.id == id) {
-                self.held = None;
+            if let Some(held) = self.held.take_if(|h| h.id == id) {
+                self.close_cut(&held.session, kind).await;
             }
             self.ended(Some(id), Ending::Cut(kind));
             return;
@@ -880,8 +893,47 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
 
     /// Closes, uncited, the conversation of a held task the kernel no longer delivers.
     async fn drop_held(&mut self, held: Held) {
-        if let Some(Err(e)) = held.session.close(&mut self.plane).await {
+        self.close(&held.session).await;
+    }
+
+    /// A close the kernel refuses is noted, never fatal.
+    async fn close(&mut self, session: &Session) {
+        if let Some(Err(e)) = session.close(&mut self.plane).await {
             self.plane.note(DriverEvent::CloseFailed(e));
+        }
+    }
+
+    /// While claiming is stopped the kernel may refuse the close, so it waits until claiming
+    /// resumes; a close refused now is tried once more then.
+    async fn close_cut(&mut self, session: &Session, kind: ResourceKind) {
+        let Some(id) = session.kernel_conversation().cloned() else {
+            return;
+        };
+        match kind {
+            ResourceKind::Task if self.stops.may_claim() => {
+                if let Err(e) = self.plane.close(&id).await {
+                    self.plane.note(DriverEvent::CloseFailed(e));
+                    self.put_off_close(id);
+                }
+            }
+            ResourceKind::Task | ResourceKind::Agent | ResourceKind::User | ResourceKind::Site => {
+                self.put_off_close(id)
+            }
+        }
+    }
+
+    fn put_off_close(&mut self, id: ConversationId) {
+        if self.unclosed.len() == UNCLOSED_MAX {
+            self.unclosed.pop_front();
+        }
+        self.unclosed.push_back(id);
+    }
+
+    async fn close_unclosed(&mut self) {
+        while let Some(id) = self.unclosed.pop_front() {
+            if let Err(e) = self.plane.close(&id).await {
+                self.plane.note(DriverEvent::CloseFailed(e));
+            }
         }
     }
 
@@ -900,19 +952,16 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             (ending, _) => ending,
         };
         self.ended(Some(id), ending);
-        let closes = match ending {
-            Ending::Answered | Ending::Stopped(_) | Ending::Gone => true,
-            Ending::Unverified(_)
-            | Ending::Undecodable
-            | Ending::Held
-            | Ending::Cut(_)
-            | Ending::Restarted
-            | Ending::Shutdown
-            | Ending::Unsendable => false,
-        };
-        if let (true, Some(session)) = (closes, session) {
-            if let Some(Err(e)) = session.close(&mut self.plane).await {
-                self.plane.note(DriverEvent::CloseFailed(e));
+        if let Some(session) = session {
+            match ending {
+                Ending::Answered | Ending::Stopped(_) | Ending::Gone => self.close(session).await,
+                Ending::Cut(kind) => self.close_cut(session, kind).await,
+                Ending::Unverified(_)
+                | Ending::Undecodable
+                | Ending::Held
+                | Ending::Restarted
+                | Ending::Shutdown
+                | Ending::Unsendable => {}
             }
         }
         if ending == Ending::Unsendable {
@@ -985,14 +1034,29 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
         let id = task.task.task_id;
         self.plane.cite(Some(id));
         let cwd = format!("{}/{partition}", self.config.home);
-        if !partition_is_relative_and_canonical(partition) || !self.make_partition(&cwd).await {
-            return self
-                .stop_cited(id, None, PARTITION_UNAVAILABLE, &mut 0)
-                .await;
-        }
-        let Ok(persona) = self.persona(partition).await else {
-            return self.stop_cited(id, None, PERSONA_UNAVAILABLE, &mut 0).await;
+        let made = match partition_is_relative_and_canonical(partition) {
+            true => self.make_partition(&cwd).await,
+            false => Prepared::Done(false),
         };
+        match made {
+            Prepared::Done(true) => {}
+            Prepared::Done(false) => {
+                return self
+                    .stop_cited(id, None, PARTITION_UNAVAILABLE, &mut 0)
+                    .await
+            }
+            Prepared::Cut(kind) => return self.conclude(id, None, Ending::Cut(kind)).await,
+        }
+        let persona = match self.persona(partition).await {
+            Prepared::Done(Ok(persona)) => persona,
+            Prepared::Done(Err(_)) => {
+                return self.stop_cited(id, None, PERSONA_UNAVAILABLE, &mut 0).await
+            }
+            Prepared::Cut(kind) => return self.conclude(id, None, Ending::Cut(kind)).await,
+        };
+        if let Some(kind) = self.cut() {
+            return self.conclude(id, None, Ending::Cut(kind)).await;
+        }
         let Ask::Prompt { prompt } = &task.task.ask;
         let from = match &task.task.tasker {
             maknae_proto::Tasker::Agent { agent, .. } => Some(agent.as_str()),
@@ -1027,21 +1091,24 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
         self.work(held, Then::Run).await;
     }
 
-    async fn make_partition(&mut self, cwd: &str) -> bool {
+    async fn make_partition(&mut self, cwd: &str) -> Prepared<bool> {
         for dir in [cwd.to_string(), format!("{cwd}/tmp")] {
+            if let Some(kind) = self.cut() {
+                return Prepared::Cut(kind);
+            }
             match self.plane.make_partition_dir(&dir).await {
                 WriteOutcome::Applied(_) => {}
                 WriteOutcome::Stale
                 | WriteOutcome::Unavailable
                 | WriteOutcome::Unknown
                 | WriteOutcome::NotSent
-                | WriteOutcome::Protected(_) => return false,
+                | WriteOutcome::Protected(_) => return Prepared::Done(false),
             }
         }
-        true
+        Prepared::Done(true)
     }
 
-    async fn persona(&mut self, partition: &str) -> Result<Option<SecretText>, String> {
+    async fn persona(&mut self, partition: &str) -> Prepared<Result<Option<SecretText>, String>> {
         let order: &[PersonaAt<'_>] = match self.config.persona {
             PersonaMode::Admin => &[PersonaAt::Etc],
             PersonaMode::Own => &[
@@ -1051,11 +1118,16 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             ],
         };
         for at in order {
-            if let Some(text) = self.plane.persona(*at).await? {
-                return Ok(Some(text));
+            if let Some(kind) = self.cut() {
+                return Prepared::Cut(kind);
+            }
+            match self.plane.persona(*at).await {
+                Ok(Some(text)) => return Prepared::Done(Ok(Some(text))),
+                Ok(None) => {}
+                Err(e) => return Prepared::Done(Err(e)),
             }
         }
-        Ok(None)
+        Prepared::Done(Ok(None))
     }
 
     async fn stop_cited(
@@ -1366,6 +1438,8 @@ mod tests {
         shutdown_on_report: bool,
         open_error: Option<PlaneError>,
         close_error: Option<PlaneError>,
+        /// A task's stop arrives with the agent's own, its entry first.
+        stop_with_agent: bool,
         lose_beats: bool,
         lose_claims: bool,
         lose_reports: bool,
@@ -1436,7 +1510,11 @@ mod tests {
             match stop {
                 Stop::Task => {
                     let task = self.stop_for.or(w.cited).unwrap();
-                    read_next(&w, vec![run_of(task.0[0], 1)]);
+                    let mut stopped = vec![run_of(task.0[0], 1)];
+                    if self.stop_with_agent {
+                        stopped.push(AgentResource::Agent);
+                    }
+                    read_next(&w, stopped);
                 }
                 Stop::Agent => read_next(&w, vec![AgentResource::Agent]),
                 Stop::Everything => w.stops.as_ref().unwrap().stop_everything(),
@@ -1523,6 +1601,7 @@ mod tests {
         ) -> Result<crate::plane::Opened, PlaneError> {
             assert!(s.sensitive.is_empty());
             self.log(format!("open {}", cwd.display()));
+            self.stops_at(StopAt::Call("open"));
             match self.open_error.take() {
                 Some(e) => Err(e),
                 None => Ok(crate::plane::Opened {
@@ -1721,6 +1800,10 @@ mod tests {
         }
         async fn make_partition_dir(&mut self, path: &str) -> WriteOutcome {
             self.log(format!("mkdir {path} true"));
+            self.stops_at(StopAt::Call(match path.ends_with("/tmp") {
+                true => "mkdir tmp",
+                false => "mkdir partition",
+            }));
             self.mkdirs
                 .pop_front()
                 .unwrap_or(WriteOutcome::Applied(None))
@@ -1744,6 +1827,11 @@ mod tests {
                 PersonaAt::Partition(p) => format!("partition {p}"),
             };
             self.log(format!("persona {key}"));
+            self.stops_at(StopAt::Call(match at {
+                PersonaAt::Etc => "persona etc",
+                PersonaAt::Home => "persona home",
+                PersonaAt::Partition(_) => "persona partition",
+            }));
             self.personas.get(&key).cloned().unwrap_or(Ok(None))
         }
         fn note(&mut self, event: DriverEvent) {
@@ -1791,11 +1879,14 @@ mod tests {
         handed(n, partition, true)
     }
     fn handed(n: u8, partition: &str, fresh: bool) -> Result<ClaimAnswer, String> {
+        handed_run(n, 1, partition, fresh)
+    }
+    fn handed_run(n: u8, run: u64, partition: &str, fresh: bool) -> Result<ClaimAnswer, String> {
         Ok(ClaimAnswer::Delivered(TaskDelivery {
             signed: Bytes::new(Zeroizing::new(vec![n])),
             partition: partition.into(),
             fresh,
-            run: 1,
+            run,
         }))
     }
     fn view(state: TaskState) -> TaskView {
@@ -1892,10 +1983,14 @@ mod tests {
         (d, w)
     }
 
+    /// The deadline is polled first: `timeout` polls the driver as its timer fires, which
+    /// would hide a wake the driver never got.
     async fn settle(d: &mut TaskDriver<Fake, FakeClock>) {
-        tokio::time::timeout(Duration::from_secs(10), d.run())
-            .await
-            .expect("the driver did not settle");
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_secs(3)) => panic!("the driver did not settle"),
+            () = d.run() => {}
+        }
     }
 
     async fn run_with(f: Fake, persona: PersonaMode) -> (Vec<String>, Vec<DriverEvent>, Shared) {
@@ -3668,6 +3763,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_task_cut_on_delivery_keeps_the_leftover_marked() {
+        let mut f = Fake::default();
+        f.beats.push_back(follow_ups(0, &[]));
+        f.tasks.insert(1, Ok(signed(1, "prompt-1")));
+        f.tasks.insert(2, Ok(signed(2, "prompt-2")));
+        f.claims = VecDeque::from([delivered(2, PART), delivered(1, PART)]);
+        f.claim_states = VecDeque::from([vec![state(2, vec![run_of(2, 1)])]]);
+        let (log, events) = run(f).await;
+        assert_eq!(reports(&log), strs(&[&format!("report {RESTARTED}")]));
+        assert_eq!(
+            events,
+            vec![
+                ended(2, Ending::Cut(ResourceKind::Task)),
+                ended(1, Ending::Restarted)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leftover_cut_on_delivery_is_no_longer_marked() {
+        let mut f = Fake::default();
+        f.beats.push_back(follow_ups(0, &[]));
+        f.tasks.insert(1, Ok(signed(1, "prompt-1")));
+        f.claims = VecDeque::from([delivered(1, PART), handed_run(1, 2, PART, false)]);
+        f.claim_states = VecDeque::from([vec![state(2, vec![run_of(1, 1)])]]);
+        f.replies = VecDeque::from([answer("a1")]);
+        let (log, events) = run(f).await;
+        assert_eq!(reports(&log), strs(&["report a1"]));
+        assert_eq!(
+            events,
+            vec![
+                ended(1, Ending::Cut(ResourceKind::Task)),
+                ended(1, Ending::Answered)
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_leftover_that_fails_verification_is_refused_not_reported_restarted() {
         let mut f = Fake::default();
         f.beats.push_back(follow_ups(0, &[]));
@@ -3792,6 +3925,21 @@ mod tests {
         assert_eq!(log.iter().filter(|l| l.starts_with("open")).count(), 1);
         assert_eq!(log.iter().filter(|l| l.starts_with("mkdir")).count(), 2);
         assert_eq!(events, vec![ended(1, Ending::Answered)]);
+    }
+
+    #[tokio::test]
+    async fn a_covered_redelivery_of_the_held_id_closes_its_conversation_and_starts_nothing() {
+        let mut f = fake();
+        f.claims = VecDeque::from([delivered(1, PART), delivered(1, PART)]);
+        f.claim_states = VecDeque::from([vec![], vec![state(2, vec![run_of(1, 1)])]]);
+        f.beats.push_back(Ok(BeatAnswer::Refused(refused())));
+        f.replies = VecDeque::from([Err(PlaneError::Transport("leaf expired".into()))]);
+        let (log, events) = run(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Task))]);
+        let at = log.iter().rposition(|l| l == "verify").unwrap();
+        assert_eq!(log[at + 1], format!("close {CONV}"), "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("cite")).count(), 1);
+        assert_eq!(log.iter().filter(|l| l.starts_with("prompt")).count(), 1);
     }
 
     #[tokio::test]
@@ -3968,8 +4116,9 @@ mod tests {
         (g.log.clone(), g.events.clone(), g.log[at..].to_vec())
     }
 
+    /// A task's own stop closes its conversation at once.
     fn stopped_then_idle() -> Vec<String> {
-        let mut v = strs(&["uncite"]);
+        let mut v = strs(&["uncite", &format!("close {CONV}")]);
         v.extend(tail());
         v
     }
@@ -4052,11 +4201,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_covered_task_is_cut_through_the_drivers_cancel_path_and_nothing_is_destroyed() {
-        for (stop, kind) in [
-            (Stop::Task, ResourceKind::Task),
-            (Stop::Agent, ResourceKind::Agent),
-            (Stop::Everything, ResourceKind::Site),
+    async fn a_covered_task_is_cut_through_the_drivers_cancel_path_and_its_files_and_records_are_kept(
+    ) {
+        for (stop, kind, closed) in [
+            (Stop::Task, ResourceKind::Task, true),
+            (Stop::Agent, ResourceKind::Agent, false),
+            (Stop::Everything, ResourceKind::Site, false),
         ] {
             let mut f = stopping(StopAt::Call("write"), stop);
             f.replies =
@@ -4065,13 +4215,147 @@ mod tests {
             let (log, events, after) = stopped(f).await;
             assert_eq!(events, vec![ended(1, Ending::Cut(kind))], "{stop:?}");
             assert_eq!(after[0], "uncite", "{stop:?}: {log:?}");
-            for gone in ["close", "delete", "report", "write"] {
+            assert_eq!(
+                after.contains(&format!("close {CONV}")),
+                closed,
+                "{stop:?}: {log:?}"
+            );
+            for gone in ["delete", "report", "write"] {
                 assert!(
                     !after.iter().any(|l| l.starts_with(gone)),
                     "{stop:?}: {gone} after the cut: {log:?}"
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_stop_read_during_a_tasks_start_ends_it_before_its_next_request() {
+        for at in [
+            "mkdir partition",
+            "mkdir tmp",
+            "persona partition",
+            "persona home",
+            "persona etc",
+        ] {
+            let mut f = stopping(StopAt::Call(at), Stop::Task);
+            f.hang = false;
+            let (log, events, after) = stopped(f).await;
+            assert_eq!(
+                events,
+                vec![ended(1, Ending::Cut(ResourceKind::Task))],
+                "{at}"
+            );
+            let mut want = strs(&["uncite"]);
+            want.extend(tail());
+            assert_eq!(after, want, "{at}: {log:?}");
+        }
+        let mut f = stopping(StopAt::Call("open"), Stop::Task);
+        f.hang = false;
+        let (log, events, after) = stopped(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Task))]);
+        assert_eq!(
+            after,
+            stopped_then_idle(),
+            "the opened conversation is closed: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversation_cut_under_the_agents_stop_is_closed_once_claiming_resumes_before_the_claim(
+    ) {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Agent);
+        f.claims = VecDeque::from([delivered(1, PART), delivered(2, PART)]);
+        f.replies = VecDeque::from([answer("a2")]);
+        f.w.lock().unwrap().read_at = Some((3, state(5, vec![])));
+        let (log, events, after) = stopped(f).await;
+        assert_eq!(
+            events,
+            vec![
+                ended(1, Ending::Cut(ResourceKind::Agent)),
+                ended(2, Ending::Answered)
+            ]
+        );
+        assert_eq!(
+            after[..6],
+            strs(&[
+                "uncite",
+                "sleep 5",
+                "sleep 5",
+                "sleep 5",
+                &format!("close {CONV}"),
+                "claim"
+            ]),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_close_of_a_task_cut_is_tried_once_more_before_the_next_claim() {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Task);
+        f.close_error = Some(PlaneError::Unavailable);
+        let (log, events, after) = stopped(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Task))]);
+        let close = format!("close {CONV}");
+        let mut want = strs(&["uncite", &close, &close]);
+        want.extend(tail());
+        assert_eq!(after, want, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_task_cut_while_claiming_is_stopped_is_closed_once_claiming_resumes() {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Task);
+        f.stop_with_agent = true;
+        f.w.lock().unwrap().read_at = Some((2, state(5, vec![])));
+        let (log, events, after) = stopped(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Task))]);
+        assert_eq!(
+            after[..5],
+            strs(&[
+                "uncite",
+                "sleep 5",
+                "sleep 5",
+                &format!("close {CONV}"),
+                "claim"
+            ]),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_put_off_and_refused_is_noted_and_dropped() {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Everything);
+        f.claims = VecDeque::from([delivered(1, PART)]);
+        f.close_error = Some(PlaneError::Unavailable);
+        f.w.lock().unwrap().read_at = Some((2, state(5, vec![])));
+        let (log, events, _) = stopped(f).await;
+        assert_eq!(events, vec![ended(1, Ending::Cut(ResourceKind::Site))]);
+        let at = log.iter().position(|l| l.starts_with("close")).unwrap();
+        assert_eq!(log[at + 1], "claim", "{log:?}");
+        let closes = log.iter().filter(|l| l.starts_with("close")).count();
+        assert_eq!(closes, 1, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn the_closes_put_off_are_bounded_by_the_kernels_cap_and_the_oldest_goes() {
+        let (mut d, w) = driver(fake(), PersonaMode::Own);
+        for n in 0..=UNCLOSED_MAX {
+            d.put_off_close(ConversationId::parse(&format!("{n:032x}")).unwrap());
+        }
+        d.close_unclosed().await;
+        let closes: Vec<_> = w
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|l| l.starts_with("close"))
+            .cloned()
+            .collect();
+        let want: Vec<_> = (1..=UNCLOSED_MAX)
+            .map(|n| format!("close {n:032x}"))
+            .collect();
+        assert_eq!(closes, want);
+        assert!(d.unclosed.is_empty());
     }
 
     #[tokio::test]
@@ -4089,8 +4373,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            after[..5],
-            strs(&["uncite", "sleep 5", "sleep 5", "sleep 5", "claim"]),
+            after[..6],
+            strs(&[
+                "uncite",
+                "sleep 5",
+                "sleep 5",
+                "sleep 5",
+                &format!("close {CONV}"),
+                "claim"
+            ]),
             "{log:?}"
         );
         assert_eq!(reports(&log), strs(&["report a2"]));
@@ -4140,7 +4431,10 @@ mod tests {
                 ended(2, Ending::Answered)
             ]
         );
-        assert_eq!(after[..2], strs(&["uncite", "claim"]));
+        assert_eq!(
+            after[..3],
+            strs(&["uncite", &format!("close {CONV}"), "claim"])
+        );
         let cites: Vec<_> = after.iter().filter(|l| l.starts_with("cite")).collect();
         assert_eq!(cites, vec!["cite t2"], "{log:?}");
         assert_eq!(reports(&log), strs(&["report a2"]));
@@ -4155,6 +4449,17 @@ mod tests {
         f.replies = VecDeque::from([answer("a1")]);
         let (log, events, after) = stopped(f).await;
         assert_eq!(after[0], "beat 0", "{log:?}");
+        assert_eq!(events, vec![ended(1, Ending::Answered)]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_for_a_run_not_worked_is_applied_at_once_while_another_task_runs() {
+        let mut f = stopping(StopAt::Prompt(1), Stop::Task);
+        f.stop_for = Some(id(2));
+        f.replies = VecDeque::from([answer("a1")]);
+        let w = Arc::clone(&f.w);
+        let (log, events, _) = stopped(f).await;
+        assert_eq!(applied_at(&w, "stopped"), [Applied::Through(2)], "{log:?}");
         assert_eq!(events, vec![ended(1, Ending::Answered)]);
     }
 
@@ -4243,6 +4548,30 @@ mod tests {
         assert!(g.events.is_empty());
     }
 
+    /// On its own thread, so a driver that spins without yielding fails the test instead of
+    /// hanging it.
+    #[test]
+    fn a_driver_held_from_claiming_waits_between_looks() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let f = fake();
+            f.w.lock().unwrap().shutdown_at_sleep = Some(2);
+            let (mut d, w) = driver(f, PersonaMode::Own);
+            d.stops_handle()
+                .replace(state(2, vec![AgentResource::Agent]));
+            runtime.block_on(d.run());
+            let _ = done.send(w.lock().unwrap().log.clone());
+        });
+        let log = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the driver spun without waiting");
+        assert_eq!(log, strs(&["sleep 5", "sleep 5", "uncite"]));
+    }
+
     #[tokio::test]
     async fn a_task_claimed_as_its_stop_lands_is_not_started() {
         let mut f = fake();
@@ -4293,7 +4622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_task_the_kernel_calls_gone_under_its_stop_keeps_its_conversation() {
+    async fn a_task_the_kernel_calls_gone_under_its_stop_ends_cut_and_its_conversation_is_closed() {
         let mut f = stopping(StopAt::Beat, Stop::Task);
         f.hang = false;
         f.step_cost = HEARTBEAT_EVERY;
@@ -4330,7 +4659,14 @@ mod tests {
         let at = log.iter().position(|l| l == "prompt 1").unwrap();
         assert_eq!(
             log[at + 1..],
-            strs(&["sleep 1", "uncite", "claim", "sleep 5", "uncite"])
+            strs(&[
+                "sleep 1",
+                "uncite",
+                &format!("close {CONV}"),
+                "claim",
+                "sleep 5",
+                "uncite"
+            ])
         );
     }
 

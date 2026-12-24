@@ -291,11 +291,16 @@ impl Stops {
         }
     }
 
-    /// Held across one claim, until its reply is read and checked; while one lives no state
-    /// becomes applied.
-    pub fn claiming(&self) -> Claiming {
-        lock(&self.0).claims += 1;
-        Claiming(Arc::clone(&self.0))
+    /// A claim may be made: held across it, until its reply is read and checked; while one
+    /// lives no state becomes applied. Checked and registered under one lock, so no state is
+    /// applied between the two.
+    pub fn try_claim(&self) -> Option<Claiming> {
+        let mut h = lock(&self.0);
+        if !h.may_claim() {
+            return None;
+        }
+        h.claims += 1;
+        Some(Claiming(Arc::clone(&self.0)))
     }
 }
 
@@ -598,19 +603,19 @@ mod tests {
     fn nothing_is_reported_applied_before_this_epochs_state_is() {
         let (sender, stops) = stops();
         assert_eq!(sender.ack(), ack(0, 0, Applied::Nothing));
-        let claim = stops.claiming();
-        sender.replace(state(7, 4, vec![]));
+        let worked = stops.working(run(1, 1));
+        sender.replace(state(7, 4, vec![task(1, 1)]));
         assert_eq!(sender.ack(), ack(7, 4, Applied::Nothing));
-        drop(claim);
+        drop(worked);
         assert_eq!(sender.ack(), ack(7, 4, Applied::Through(4)));
-        let claim = stops.claiming();
-        sender.replace(state(8, 2, vec![]));
+        let worked = stops.working(run(2, 1));
+        sender.replace(state(8, 2, vec![task(2, 1)]));
         assert_eq!(
             sender.ack(),
             ack(8, 4, Applied::Nothing),
             "the earlier epoch's applied carries over"
         );
-        drop(claim);
+        drop(worked);
         assert_eq!(sender.ack(), ack(8, 4, Applied::Through(2)));
     }
 
@@ -627,10 +632,28 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_is_refused_whenever_claiming_is_and_a_refused_one_holds_nothing() {
+        let (sender, stops) = stops();
+        assert!(stops.try_claim().is_none(), "before the first state");
+        sender.replace(state(7, 1, vec![AgentResource::Agent]));
+        assert!(stops.try_claim().is_none());
+        sender.replace(state(7, 2, vec![]));
+        assert_eq!(sender.ack().applied, Applied::Through(2));
+        let claim = stops.try_claim().expect("released");
+        sender.replace(state(7, 3, vec![AgentResource::Site]));
+        assert!(stops.try_claim().is_none());
+        assert_eq!(sender.ack().applied, Applied::Through(2));
+        drop(claim);
+        assert_eq!(sender.ack().applied, Applied::Through(3));
+        sender.stop_everything();
+        assert!(stops.try_claim().is_none());
+    }
+
+    #[test]
     fn applied_is_not_reported_while_a_claim_is_outstanding() {
         let (sender, stops) = running();
-        let first = stops.claiming();
-        let second = stops.claiming();
+        let first = stops.try_claim().unwrap();
+        let second = stops.try_claim().unwrap();
         sender.replace(state(7, 2, vec![task(1, 1)]));
         assert_eq!(sender.ack(), ack(7, 2, Applied::Through(1)));
         drop(first);
@@ -734,6 +757,54 @@ mod tests {
         assert!(lock(&stops.0).wakers.is_empty());
     }
 
+    #[test]
+    fn a_pending_wait_dropped_leaves_no_waker_behind() {
+        let (sender, stops) = running();
+        sender.replace(state(7, 2, vec![AgentResource::Agent]));
+        let mut w = stops.until(run(1, 1));
+        let mut r = stops.released();
+        sender.replace(state(7, 3, vec![]));
+        assert_eq!(cut(&mut w), None);
+        assert_eq!(lock(&stops.0).wakers.len(), 1);
+        drop(w);
+        assert!(lock(&stops.0).wakers.is_empty());
+        sender.replace(state(7, 4, vec![AgentResource::Agent]));
+        assert!(!released(&mut r));
+        assert_eq!(lock(&stops.0).wakers.len(), 1);
+        drop(r);
+        assert!(lock(&stops.0).wakers.is_empty());
+    }
+
+    #[test]
+    fn a_task_entry_that_stays_in_the_state_pushes_no_kept_run_out() {
+        let id = |n: usize| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            TaskId(b)
+        };
+        let entry = |n: usize| {
+            AgentResource::Task(TaskRun {
+                task: id(n),
+                run: 1,
+            })
+        };
+        let (sender, stops) = running();
+        sender.replace(state(7, 2, (0..APPLIED_RUNS_MAX).map(entry).collect()));
+        sender.replace(state(7, 3, vec![entry(APPLIED_RUNS_MAX)]));
+        sender.replace(state(7, 4, vec![entry(APPLIED_RUNS_MAX)]));
+        sender.replace(state(7, 5, vec![entry(APPLIED_RUNS_MAX)]));
+        let kept = |n: usize| {
+            stops
+                .covers(TaskRun {
+                    task: id(n),
+                    run: 1,
+                })
+                .is_some()
+        };
+        assert!(kept(0), "the oldest kept run is still kept");
+        assert!(kept(APPLIED_RUNS_MAX - 1));
+    }
+
     #[tokio::test]
     async fn a_state_wakes_the_step_it_cuts_and_a_release_wakes_the_claimer() {
         let (sender, stops) = running();
@@ -769,6 +840,6 @@ mod tests {
         send(&stops.until(run(1, 1)));
         send(&stops.released());
         send(&stops.working(run(1, 1)));
-        send(&stops.claiming());
+        send(&running().1.try_claim().unwrap());
     }
 }

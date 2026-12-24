@@ -345,11 +345,11 @@ mod tests {
     #[test]
     fn each_poll_carries_what_was_read_and_applied() {
         let (sender, stops) = stops();
-        let claim = stops.claiming();
+        let worked = stops.working(run_of(1));
         let (_, acks) = run(
             vec![
                 PollAnswer::Failed(PollFailure::Timeout),
-                clear(4),
+                stopping(4, 1),
                 PollAnswer::State(State {
                     epoch: 7,
                     generation: 3,
@@ -372,7 +372,7 @@ mod tests {
                 ack(7, 4, Applied::Nothing),
             ]
         );
-        drop(claim);
+        drop(worked);
         assert_eq!(sender.ack(), ack(7, 4, Applied::Through(4)));
     }
 
