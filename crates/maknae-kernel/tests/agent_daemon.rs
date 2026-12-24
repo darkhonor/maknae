@@ -7,8 +7,8 @@ mod runner;
 use common::Records;
 use maknae_agent::budget::ContextBudget;
 use maknae_agent::drive::Budget;
-use maknae_agent::halt::HaltSender;
-use maknae_agent::notice::poll_notices;
+use maknae_agent::notice::poll_state;
+use maknae_agent::stops::StopsSender;
 use maknae_agent::task_driver::{
     Clock, DriverConfig, DriverEvent, Ending, PersonaMode, ShutdownHandle, TaskDriver,
 };
@@ -21,7 +21,7 @@ use maknae_kernel::{
 use maknae_loop::agent::{AgentPlane, PersonaFiles, PersonaRead, TaskTrust};
 use maknae_loop::keys::{AgentKeys, WrappedRead};
 use maknae_loop::plane::{Dial, LoopPlane};
-use maknae_proto::desired::{TaskRun, WorkScope};
+use maknae_proto::desired::{ResourceKind, TaskRun, WorkScope};
 use maknae_proto::{
     ContentBlock, Payload, PromptReply, ProposedToolCall, RespResult, SecretText, TaskClose,
     TaskId, TaskState, TaskSubmission, Turn, Verb,
@@ -279,8 +279,10 @@ struct Kernel {
     cut: bool,
     /// What each boot launches through, and in which mode.
     launch: Option<(Launching, maknae_config::RuntimeMode)>,
-    /// Every data connection the kernel serves, ended by `crash`.
+    /// Every connection the kernel serves, ended by `crash`.
     served: Vec<tokio::task::AbortHandle>,
+    /// Control connections are refused, as when the kernel is down.
+    control_down: bool,
 }
 
 impl Kernel {
@@ -455,7 +457,11 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
             ca.clone(),
             Arc::clone(&unsigned),
         );
-        Box::new(move || admission(&blobs, &clock, &pdp, &ca, &unsigned))
+        let boots = std::sync::atomic::AtomicU64::new(0);
+        Box::new(move || {
+            let epoch = boots.fetch_add(1, Ordering::SeqCst) + 1;
+            admission(&blobs, &clock, &pdp, &ca, &unsigned, epoch)
+        })
     };
     World {
         root,
@@ -479,6 +485,7 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
                 cut: false,
                 launch: None,
                 served: Vec::new(),
+                control_down: false,
             }
         })),
         conversations: common::conversations(),
@@ -492,16 +499,17 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
 type Booted = (AgentAdmission, maknae_launch_gate::AbortOnDrop);
 
 /// A kernel's task admission over `blobs` and its control store's refresher: opening them
-/// is what a kernel boot does.
+/// is what a kernel boot does. Each boot is its own epoch, and its control store starts empty.
 fn admission(
     blobs: &MemTaskBlobs,
     clock: &Arc<ManualClock>,
     pdp: &Arc<maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>>,
     ca: &TestCa,
     unsigned: &Arc<std::sync::atomic::AtomicU32>,
+    epoch: u64,
 ) -> Booted {
     let desired = Arc::new(
-        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), 1)
+        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), epoch)
             .expect("an empty control store"),
     );
     let tasks = Arc::new(
@@ -546,6 +554,16 @@ impl World {
 
     fn agents(&self) -> AgentAdmission {
         self.kernel.lock().unwrap().agents.clone()
+    }
+
+    /// Reloads the policy and follows it as a kernel's reload does, holds included.
+    fn reload(&self) {
+        self.pdp.baseline().reload_from_file().unwrap();
+        let agents = self.agents();
+        let view = Arc::new(maknae_kernel::SnapshotEnrollment(Arc::clone(&self.pdp)));
+        agents.tasks.mark_unenrolled(&*view);
+        maknae_kernel::desired::follow_once(&agents.desired, &agents.tasks, view as _);
+        agents.tasks.close_all_due();
     }
 
     fn wiring(&self, model: &Arc<Model>) -> Wiring {
@@ -710,6 +728,11 @@ impl Tap {
         self.0.lock().unwrap().received.clone()
     }
 
+    fn opened(&self, plane: ChannelPlane) -> usize {
+        let log = self.0.lock().unwrap();
+        log.planes.iter().filter(|p| **p == plane).count()
+    }
+
     fn open(self: &Arc<Self>, plane: ChannelPlane) -> Written {
         let mut log = self.0.lock().unwrap();
         log.planes.push(plane);
@@ -861,7 +884,12 @@ impl Dial for KernelDial {
             .filter(|_| self.plane == ChannelPlane::Data);
         let (agents, garble) = {
             let mut k = self.kernel.lock().unwrap();
-            if self.plane == ChannelPlane::Control {
+            if self.plane == ChannelPlane::Control && k.control_down {
+                return std::future::ready(Err(maknae_vault::VaultError::Io {
+                    path: "maknaed-control.sock".into(),
+                    source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+                }));
+            } else if self.plane == ChannelPlane::Control {
                 (k.agents.clone(), None)
             } else if !k.connects() {
                 return std::future::ready(Err(maknae_vault::VaultError::Io {
@@ -929,9 +957,7 @@ impl Dial for KernelDial {
             agents,
         );
         let served = tokio::spawn(served).abort_handle();
-        if self.plane == ChannelPlane::Data {
-            self.kernel.lock().unwrap().served.push(served);
-        }
+        self.kernel.lock().unwrap().served.push(served);
         if let Some((outer, inner, garble)) = relay {
             tokio::spawn(relay_one_exchange(outer, inner, garble));
         }
@@ -1078,10 +1104,12 @@ type Plane = AgentPlane<AgentKeys<Vault>, Personas, KernelDial>;
 
 struct Daemon {
     shutdown: ShutdownHandle,
-    halt: HaltSender,
     events: Arc<Mutex<Vec<DriverEvent>>>,
     ticks: Ticks,
     running: tokio::task::JoinHandle<()>,
+    /// The state poller `maknaed`'s agent daemon runs beside its driver.
+    poller: Poller,
+    stops: StopsSender,
 }
 
 impl Daemon {
@@ -1125,6 +1153,7 @@ impl Daemon {
     }
 
     async fn stop(self) {
+        self.poller.running.abort();
         self.shutdown.shut_down();
         tokio::time::timeout(Duration::from_secs(20), self.running)
             .await
@@ -1253,14 +1282,16 @@ fn start_holding(
         },
     );
     let shutdown = driver.shutdown_handle();
-    let halt = driver.halt_handle();
+    let stops = driver.stops_handle();
+    let poller = start_poller(w, agent, model, stops.clone());
     let running = tokio::spawn(async move { driver.run().await });
     Daemon {
         shutdown,
-        halt,
         events,
         ticks,
         running,
+        poller,
+        stops,
     }
 }
 
@@ -1667,6 +1698,7 @@ async fn a_kernel_restart_mid_step_resumes_the_same_task_with_the_lost_tool_call
     );
 }
 
+/// The state poller ends before the hold, so the heartbeat is what tells the driver.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_reported() {
     let _one = ONE_DAEMON.lock().await;
@@ -1675,6 +1707,8 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
     let notes = w.partition().join("notes.md");
     let model = Model::script(vec![read_file("r1", notes.to_str().unwrap())]);
     let ticks = Ticks::new();
+    let poller: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
+    let unpolled = Arc::clone(&poller);
     let (now, pdp, view, kernel, bindings, user) = (
         Arc::clone(&ticks.now),
         Arc::clone(&w.pdp),
@@ -1684,6 +1718,15 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
         w.user.clone(),
     );
     *model.on_prompt.lock().unwrap() = Some(Box::new(move |_| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while unpolled.lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the poller was never handed over"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        unpolled.lock().unwrap().as_ref().unwrap().abort();
         *now.lock().unwrap() += maknae_agent::task_driver::HEARTBEAT_EVERY;
         common::write_0640(
             &bindings,
@@ -1694,9 +1737,15 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
         tasks.retain_enrolled(&*view);
     }));
     let d = start_with(&w, &model, ticks, BUDGET);
+    *poller.lock().unwrap() = Some(d.poller.running.abort_handle());
     d.until("the hold ends the task", |d| !d.endings().is_empty())
         .await;
+    d.until("its conversation is closed", |d| {
+        !closed(&w).is_empty() || d.close_failures() > 0
+    })
+    .await;
     let endings = d.endings();
+    let close_failures = d.close_failures();
     d.stop().await;
     assert_eq!(endings, vec![(Some(id), Ending::Held)]);
     assert_eq!(w.state(&id), TaskState::Held);
@@ -1708,7 +1757,12 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
     let beats: Vec<_> = records(&w, "session.task", "the task is held");
     assert_eq!(beats.len(), 1, "{beats:?}");
     assert_eq!(beats[0].outcome.result, "permit");
-    assert!(closed(&w).is_empty(), "a held task's conversation is kept");
+    assert_eq!(close_failures, 0);
+    assert_eq!(
+        closed(&w).len(),
+        1,
+        "nothing could close a held task's conversation later"
+    );
     assert_eq!(model.prompts().len(), 1);
 }
 
@@ -2197,9 +2251,10 @@ impl Poller {
     }
 }
 
-fn start_poller(w: &World, model: &Arc<Model>, d: &Daemon) -> Poller {
+/// Its first poll is made at once; each later one waits for a step or a ring.
+fn start_poller(w: &World, agent: &'static str, model: &Arc<Model>, stops: StopsSender) -> Poller {
     let mut link = maknae_loop::control::ControlLink::new(
-        dial_for(w, "hobi", model, ChannelPlane::Control),
+        dial_for(w, agent, model, ChannelPlane::Control),
         w.cfg.clone(),
     );
     let clock = Stepped {
@@ -2208,10 +2263,10 @@ fn start_poller(w: &World, model: &Arc<Model>, d: &Daemon) -> Poller {
         steps: Arc::new(tokio::sync::Semaphore::new(0)),
     };
     let failures: Arc<Mutex<Vec<String>>> = Arc::default();
-    let (mut c, f, halt) = (clock.clone(), Arc::clone(&failures), d.halt.clone());
+    let (mut c, f) = (clock.clone(), Arc::clone(&failures));
     let running = tokio::spawn(async move {
         let mut failed = move |e| f.lock().unwrap().push(e);
-        poll_notices(&mut link, &mut c, &halt, &mut failed).await
+        poll_state(&mut link, &mut c, &stops, &mut failed).await
     });
     Poller {
         clock,
@@ -2241,13 +2296,12 @@ fn holding(replies: Vec<PromptReply>) -> (Arc<Model>, std::sync::mpsc::Sender<()
 }
 
 /// The agent's working task, held at its first prompt, with poll 1 made.
-async fn working_and_polled(w: &World, model: &Arc<Model>) -> (Daemon, Poller) {
+async fn working_and_polled(w: &World, model: &Arc<Model>) -> Daemon {
     let d = start(w, model);
-    let p = start_poller(w, model, &d);
     d.until("prompt 1 is held", |_| model.prompts().len() == 1)
         .await;
-    p.until_polls(1).await;
-    (d, p)
+    d.poller.until_polls(1).await;
+    d
 }
 
 /// Whether a stop asked at `asked` ended its task inside one read timeout: by the Ring, since
@@ -2256,9 +2310,13 @@ fn rung(w: &World, asked: std::time::Instant) -> bool {
     asked.elapsed() < Duration::from_millis(w.cfg.read_timeout_ms)
 }
 
-async fn end(d: Daemon, p: Poller) {
-    p.running.abort();
-    d.stop().await;
+/// What the kernel recorded as acted under a stop the agent acknowledged.
+fn violations(w: &World) -> Vec<String> {
+    w.snapshot()
+        .into_iter()
+        .filter(|r| r.event == "control.violation")
+        .map(|r| r.outcome.reason)
+        .collect()
 }
 
 fn after(w: &World, from: usize) -> Vec<maknae_audit_append::AuditRecord> {
@@ -2274,7 +2332,8 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
         answer("sentinel-746-answer"),
         answer("sentinel-746-answer"),
     ]);
-    let (d, p) = working_and_polled(&w, &model).await;
+    let d = working_and_polled(&w, &model).await;
+    let p = &d.poller;
     assert_eq!(p.polls(), [Duration::ZERO]);
     assert!(d.endings().is_empty());
     let asked = std::time::Instant::now();
@@ -2290,7 +2349,7 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
     d.until("the stop ends the task", |d| !d.endings().is_empty())
         .await;
     assert!(rung(&w, asked), "the stop waited {:?}", asked.elapsed());
-    assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
+    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
     p.until_polls(2).await;
     assert_eq!(p.polls()[..2], [Duration::ZERO, Duration::ZERO]);
     drop(release);
@@ -2298,7 +2357,10 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
     d.until("the next task's report", |d| d.ended(&next)).await;
     assert_eq!(
         d.endings(),
-        [(Some(id), Ending::Gone), (Some(next), Ending::Answered)]
+        [
+            (Some(id), Ending::Cut(ResourceKind::Task)),
+            (Some(next), Ending::Answered)
+        ]
     );
     assert_eq!(
         w.collected().await,
@@ -2324,7 +2386,8 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
         "{sent:?}"
     );
     assert!(p.failures.lock().unwrap().is_empty());
-    end(d, p).await;
+    assert_eq!(violations(&w), Vec::<String>::new());
+    d.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2372,7 +2435,7 @@ async fn a_stop_cuts_each_kernel_tool_call_held_on_tool_invoke() {
             BUDGET,
             Some(Arc::clone(&hold)),
         );
-        let p = start_poller(&w, &model, &d);
+        let p = &d.poller;
         d.until("the tool call is held", |_| hold.taken()).await;
         p.until_polls(1).await;
         let asked = std::time::Instant::now();
@@ -2388,7 +2451,11 @@ async fn a_stop_cuts_each_kernel_tool_call_held_on_tool_invoke() {
         d.until("the stop ends the task", |d| !d.endings().is_empty())
             .await;
         assert!(rung(&w, asked), "{entry}: {:?}", asked.elapsed());
-        assert_eq!(d.endings(), [(Some(id), Ending::Gone)], "{entry}");
+        assert_eq!(
+            d.endings(),
+            [(Some(id), Ending::Cut(ResourceKind::Task))],
+            "{entry}"
+        );
         assert!(
             hold.seen().iter().any(|e| e == entry),
             "{entry}: {:?}",
@@ -2399,18 +2466,20 @@ async fn a_stop_cuts_each_kernel_tool_call_held_on_tool_invoke() {
             [(id, Some(TaskClose::Stopped), String::new())],
             "{entry}"
         );
+        assert_eq!(violations(&w), Vec::<String>::new(), "{entry}");
         hold.release.notify_waiters();
-        end(d, p).await;
+        d.stop().await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stalled_loop_lapses_agent_lost_while_notice_polls_continue() {
+async fn a_stalled_loop_lapses_agent_lost_while_state_polls_continue() {
     let _one = ONE_DAEMON.lock().await;
     let w = world("notice-lapse", HOBI_POLICY);
     let id = w.submit("sentinel-746-stalled-prompt").await;
     let (model, release) = holding(vec![answer("sentinel-746-answer")]);
-    let (d, p) = working_and_polled(&w, &model).await;
+    let d = working_and_polled(&w, &model).await;
+    let p = &d.poller;
     let third = (CLAIM_LEASE + SWEEP_EVERY) / 3;
     for polled in [true, true, false] {
         assert_eq!(w.state(&id), TaskState::Working);
@@ -2432,13 +2501,13 @@ async fn a_stalled_loop_lapses_agent_lost_while_notice_polls_continue() {
     );
     p.until_polls(4).await;
     assert!(p.failures.lock().unwrap().is_empty());
-    d.until("the lapse's Stop ends the task", |d| {
+    d.until("the lapse's stop ends the task", |d| {
         !d.endings().is_empty()
     })
     .await;
-    assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
+    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
     drop(release);
-    end(d, p).await;
+    d.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2447,7 +2516,8 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     let w = world("notice-held", HOBI_POLICY);
     let id = w.submit("sentinel-746-held-prompt").await;
     let (model, release) = holding(vec![answer("sentinel-746-answer")]);
-    let (d, p) = working_and_polled(&w, &model).await;
+    let d = working_and_polled(&w, &model).await;
+    let p = &d.poller;
     let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
     common::write_0640(
         &bindings,
@@ -2458,22 +2528,16 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     );
     w.pdp.baseline().reload_from_file().unwrap();
     let view = maknae_kernel::SnapshotEnrollment(Arc::clone(&w.pdp));
-    w.store().mark_unenrolled(&view);
-    p.until_polls(2).await;
-    assert!(
-        d.endings().is_empty(),
-        "the held state's ring finds no stop yet"
-    );
     let held = std::time::Instant::now();
-    w.store().close_all_due();
+    w.store().retain_enrolled(&view);
     assert_eq!(w.state(&id), TaskState::Held);
     let before = format!("{:?}", w.store().record(&id));
     let from = w.snapshot().len();
-    d.until("the hold's Stop ends the task", |d| !d.endings().is_empty())
+    d.until("the hold's stop ends the task", |d| !d.endings().is_empty())
         .await;
     assert!(rung(&w, held), "{:?}", held.elapsed());
-    assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
-    p.until_polls(3).await;
+    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
+    p.until_polls(2).await;
     assert_eq!(format!("{:?}", w.store().record(&id)), before);
     let named = id.to_string();
     let naming: Vec<_> = after(&w, from)
@@ -2483,57 +2547,69 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     assert!(naming.is_empty(), "{naming:?}");
     assert!(!reported(&w, &id));
     drop(release);
-    end(d, p).await;
+    d.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_contained_agent_ceases_work_on_its_refused_poll() {
+async fn a_contained_agent_receives_its_stop_and_halts_without_reconnecting() {
     let _one = ONE_DAEMON.lock().await;
-    let w = world("notice-contained", HOBI_POLICY);
-    let id = w.submit("sentinel-746-contained-prompt").await;
-    let (model, release) = holding(vec![answer("sentinel-746-answer")]);
-    let (d, p) = working_and_polled(&w, &model).await;
+    let w = world("state-contained", HOBI_POLICY);
+    let id = w.submit("sentinel-773-contained-prompt").await;
+    let (model, release) = holding(vec![answer("sentinel-773-answer")]);
+    let d = working_and_polled(&w, &model).await;
     let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
     let bound = std::fs::read_to_string(&bindings).unwrap();
     common::write_0640(
         &bindings,
         &format!("{bound}  adversary: [{{uid: {HOBI_UID}}}]\n"),
     );
-    w.pdp.baseline().reload_from_file().unwrap();
     let contained = w.snapshot().len();
-    p.step();
-    d.until("the refused poll ends the task", |d| {
-        !d.endings().is_empty()
+    let sessions = w.tap.opened(ChannelPlane::Control);
+    w.reload();
+    d.until("the containment ends the task", |d| !d.endings().is_empty())
+        .await;
+    assert!(
+        matches!(
+            d.endings()[..],
+            [(Some(t), Ending::Cut(ResourceKind::Agent | ResourceKind::Task))] if t == id
+        ),
+        "{:?}",
+        d.endings()
+    );
+    d.until("the stop is applied", |d| {
+        let ack = d.stops.ack();
+        ack.applied == maknae_proto::desired::Applied::Through(ack.received)
     })
     .await;
-    assert_eq!(d.endings(), [(Some(id), Ending::Held)]);
-    assert_eq!(
-        *p.failures.lock().unwrap(),
-        ["notice poll refused: ceasing work"]
-    );
+    let acked = d.poller.polls().len() + 1;
+    d.poller.step();
+    d.poller.until_polls(acked).await;
+    let idle = d.ticks.slept().len() + 50;
+    d.until("the driver waits without claiming", |d| {
+        d.ticks.slept().len() >= idle
+    })
+    .await;
+    assert_eq!(violations(&w), Vec::<String>::new());
     let polled: Vec<_> = after(&w, contained)
         .into_iter()
         .filter(|r| r.action == "agent.control")
         .map(|r| r.outcome.result)
         .collect();
-    assert_eq!(polled, ["deny"]);
-    let refused_claim = |r: &maknae_audit_append::AuditRecord| {
-        r.action == "session.task" && r.outcome.result == "deny"
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !after(&w, contained).iter().any(refused_claim) {
-        assert!(std::time::Instant::now() < deadline, "no claim was refused");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    assert!(
+        !polled.is_empty() && polled.iter().all(|r| r == "deny"),
+        "{polled:?}"
+    );
     assert!(
         !after(&w, contained)
             .iter()
-            .any(|r| r.action == "session.task" && r.outcome.result == "permit"),
-        "a claim was permitted while contained"
+            .any(|r| r.action == "session.task"),
+        "a contained agent asked for a task"
     );
+    assert!(d.poller.failures.lock().unwrap().is_empty());
+    assert_eq!(w.tap.opened(ChannelPlane::Control), sessions);
     common::write_0640(&bindings, &bound);
-    w.pdp.baseline().reload_from_file().unwrap();
     let released = w.snapshot().len();
+    w.reload();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !after(&w, released)
         .iter()
@@ -2546,8 +2622,189 @@ async fn a_contained_agent_ceases_work_on_its_refused_poll() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(!reported(&w, &id));
+    assert_eq!(violations(&w), Vec::<String>::new());
     drop(release);
-    end(d, p).await;
+    d.stop().await;
+}
+
+/// A model whose every prompt is held until the returned sender sends once or is dropped.
+fn holding_each(replies: Vec<PromptReply>) -> (Arc<Model>, std::sync::mpsc::Sender<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let model = Model {
+        agent: "hobi",
+        replies: Mutex::new(replies.into_iter().map(Ok).collect()),
+        deadline: Some(HOLD),
+        ..Default::default()
+    };
+    *model.on_prompt.lock().unwrap() = Some(Box::new(move |_| {
+        let _ = held.recv_timeout(HOLD);
+    }));
+    (Arc::new(model), release)
+}
+
+async fn stop_task(w: &World, id: &TaskId) {
+    let stopped = w
+        .ask(Verb::TaskStop {
+            task: maknae_proto::TaskRef::from_id(id),
+        })
+        .await;
+    assert!(
+        matches!(stopped, RespResult::Ok(Payload::TaskAcknowledged(_))),
+        "{stopped:?}"
+    );
+}
+
+/// The kernel restarts and stays out of the agent's reach on both planes.
+fn crash_out_of_reach(w: &World) {
+    let mut k = w.kernel.lock().unwrap();
+    (k.control_down, k.up_for, k.down) = (true, 0, u32::MAX);
+    k.crash();
+}
+
+fn applied_generation(d: &Daemon) -> u64 {
+    match d.stops.ack().applied {
+        maknae_proto::desired::Applied::Through(g) => g,
+        other => panic!("applied {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_kernel_restarts_the_agent_reconnects_and_takes_its_state_whole() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-restart", HOBI_POLICY);
+    let first = w.submit("sentinel-875-first-prompt").await;
+    let (model, release) = holding_each(vec![
+        answer("sentinel-875-answer"),
+        answer("sentinel-875-answer"),
+    ]);
+    let d = working_and_polled(&w, &model).await;
+    stop_task(&w, &first).await;
+    d.until("the first stop ends its task", |d| d.ended(&first))
+        .await;
+    release.send(()).unwrap();
+    let second = w.submit("sentinel-875-second-prompt").await;
+    d.until("prompt 2 is held", |_| model.prompts().len() == 2)
+        .await;
+    let before = d.stops.ack();
+    assert_eq!(before.epoch, 1);
+    let taken = applied_generation(&d);
+    crash_out_of_reach(&w);
+    w.kernel.lock().unwrap().control_down = false;
+    d.poller.step();
+    d.until("the agent reads the restarted kernel's state", |d| {
+        d.stops.ack().epoch == 2
+    })
+    .await;
+    let after = d.stops.ack();
+    assert!(
+        applied_generation(&d) > taken,
+        "the restarted kernel moves past what the agent received: {before:?} {after:?}"
+    );
+    assert!(!d.ended(&second));
+    stop_task(&w, &second).await;
+    d.until("the restarted kernel's stop ends the second task", |d| {
+        d.ended(&second)
+    })
+    .await;
+    assert_eq!(
+        d.endings(),
+        [
+            (Some(first), Ending::Cut(ResourceKind::Task)),
+            (Some(second), Ending::Cut(ResourceKind::Task))
+        ]
+    );
+    assert_eq!(violations(&w), Vec::<String>::new());
+    w.kernel.lock().unwrap().down = 0;
+    drop(release);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_made_while_the_kernel_was_down_is_not_worked_on_after_the_restart() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-down-stop", HOBI_POLICY);
+    let id = w.submit("sentinel-875-down-prompt").await;
+    let (model, release) = holding_each(vec![
+        answer("sentinel-875-answer"),
+        answer("sentinel-875-answer"),
+    ]);
+    let d = working_and_polled(&w, &model).await;
+    crash_out_of_reach(&w);
+    let from = w.snapshot().len();
+    stop_task(&w, &id).await;
+    release.send(()).unwrap();
+    w.kernel.lock().unwrap().down = 0;
+    d.until("the stopped task ends", |d| d.ended(&id)).await;
+    assert!(
+        matches!(
+            d.endings()[..],
+            [(Some(t), Ending::Gone | Ending::Cut(ResourceKind::Task))] if t == id
+        ),
+        "{:?}",
+        d.endings()
+    );
+    w.kernel.lock().unwrap().control_down = false;
+    d.poller.step();
+    d.until("the agent reads the restarted kernel's state", |d| {
+        d.stops.ack().epoch == 2
+    })
+    .await;
+    let named = id.to_string();
+    let worked: Vec<_> = after(&w, from)
+        .into_iter()
+        .filter(|r| {
+            r.subject.agent.is_some()
+                && r.subject.task_id.as_deref() == Some(named.as_str())
+                && r.outcome.result == "permit"
+                && r.outcome.reason != "heartbeat: the task is closed"
+        })
+        .map(|r| (r.action, r.outcome.reason))
+        .collect();
+    assert!(worked.is_empty(), "worked on after its stop: {worked:?}");
+    assert_eq!(model.prompts().len(), 1, "no prompt after the restart");
+    assert_eq!(
+        w.collected().await,
+        [(id, Some(TaskClose::Stopped), String::new())]
+    );
+    assert_eq!(violations(&w), Vec::<String>::new());
+    drop(release);
+    d.stop().await;
+}
+
+/// More stops in a row than one owner may hold conversations open.
+const STOPS_IN_A_ROW: usize = 33;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_task_stopped_in_a_row_gets_one_close_and_the_agent_goes_on_opening_conversations() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-stops-in-a-row", HOBI_POLICY);
+    let (model, release) = holding_each(
+        (0..STOPS_IN_A_ROW)
+            .map(|_| answer("sentinel-875-answer"))
+            .collect(),
+    );
+    let d = start(&w, &model);
+    for n in 1..=STOPS_IN_A_ROW {
+        let id = w.submit(&format!("sentinel-875-row-{n}")).await;
+        d.until(&format!("task {n} opens a conversation"), |_| {
+            model.prompts().len() == n
+        })
+        .await;
+        stop_task(&w, &id).await;
+        d.until(&format!("task {n} is cut"), |d| d.ended(&id)).await;
+        release.send(()).unwrap();
+    }
+    assert!(d
+        .endings()
+        .iter()
+        .all(|(_, e)| *e == Ending::Cut(ResourceKind::Task)));
+    d.until("each cut conversation is closed once", |d| {
+        closed(&w).len() + d.close_failures() == STOPS_IN_A_ROW
+    })
+    .await;
+    assert_eq!(violations(&w), Vec::<String>::new());
+    drop(release);
+    d.stop().await;
 }
 
 const TOOL_ROLES: &str = "roles:\n  user:\n    allow: [\"session.task\", \"session.prompt\", \"session.new\", \"session.close\", \"tool.catalog\", \"tool.invoke\"]\ndestinations:\n  user:\n    allow: [\"provider:openai\"]\n";
@@ -2972,7 +3229,7 @@ async fn an_agents_ungranted_call_reads_unavailable_and_is_recorded() {
 async fn launched_and_polled(
     w: &World,
     prompt: &str,
-) -> (TaskId, maknae_proto::InvocationId, Daemon, Poller) {
+) -> (TaskId, maknae_proto::InvocationId, Daemon) {
     let id = w.submit(prompt).await;
     let model = Model::script(vec![
         cargo_call("c1", &["build", "x"]),
@@ -2980,10 +3237,9 @@ async fn launched_and_polled(
         answer("sentinel-771-answer"),
     ]);
     let d = start(w, &model);
-    let p = start_poller(w, &model, &d);
     let invocation = until_running(w, 1).await;
-    p.until_polls(1).await;
-    (id, invocation, d, p)
+    d.poller.until_polls(1).await;
+    (id, invocation, d)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2991,7 +3247,7 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
     let _one = ONE_DAEMON.lock().await;
     let (_release, script) = held(b"");
     let w = tool_world("tool771-stop", script);
-    let (id, invocation, d, p) = launched_and_polled(&w, "sentinel-771-stop-prompt").await;
+    let (id, invocation, d) = launched_and_polled(&w, "sentinel-771-stop-prompt").await;
     assert_eq!(
         ordered(&w)[0].obligation.params.get("task"),
         Some(&maknae_proto::WireAttr::Str(id.to_string()))
@@ -3009,9 +3265,9 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
     d.until("the stop ends the task", |d| !d.endings().is_empty())
         .await;
     assert!(rung(&w, asked), "{:?}", asked.elapsed());
-    assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
+    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
     until_stopped(&w, invocation).await;
-    end(d, p).await;
+    d.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3026,25 +3282,31 @@ async fn a_contained_task_released_and_reclaimed_launches_on_a_fresh_obligation(
         answer("sentinel-771-answer"),
     ]);
     let d = start(&w, &model);
-    let p = start_poller(&w, &model, &d);
     let first = until_running(&w, 1).await;
-    p.until_polls(1).await;
+    d.poller.until_polls(1).await;
     let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
     let bound = std::fs::read_to_string(&bindings).unwrap();
     common::write_0640(
         &bindings,
         &format!("{bound}  adversary: [{{uid: {HOBI_UID}}}]\n"),
     );
-    w.pdp.baseline().reload_from_file().unwrap();
-    p.step();
-    d.until("the refused poll ends the task", |d| {
-        !d.endings().is_empty()
-    })
-    .await;
-    assert_eq!(d.endings(), [(Some(id), Ending::Held)]);
+    w.reload();
+    d.until("the containment ends the task", |d| !d.endings().is_empty())
+        .await;
+    assert!(
+        matches!(
+            d.endings()[..],
+            [(Some(t), Ending::Cut(ResourceKind::Agent | ResourceKind::Task))] if t == id
+        ),
+        "{:?}",
+        d.endings()
+    );
     until_stopped(&w, first).await;
     common::write_0640(&bindings, &bound);
-    w.pdp.baseline().reload_from_file().unwrap();
+    w.reload();
+    w.store()
+        .release(&id, &maknae_kernel::SnapshotEnrollment(Arc::clone(&w.pdp)))
+        .unwrap();
     until_running(&w, 2).await;
     let launches: Vec<_> = ordered(&w).into_iter().map(|o| o.obligation).collect();
     let task = maknae_proto::WireAttr::Str(id.to_string());
@@ -3054,7 +3316,7 @@ async fn a_contained_task_released_and_reclaimed_launches_on_a_fresh_obligation(
         other => panic!("issued {other:?}"),
     };
     assert!(issued(&launches[1]) > issued(&launches[0]));
-    end(d, p).await;
+    d.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3062,8 +3324,8 @@ async fn a_dropped_agentd_stops_its_work() {
     let _one = ONE_DAEMON.lock().await;
     let (_release, script) = held(b"");
     let w = tool_world("tool771-dropped", script);
-    let (_id, invocation, d, p) = launched_and_polled(&w, "sentinel-771-dropped-prompt").await;
-    p.running.abort();
+    let (_id, invocation, d) = launched_and_polled(&w, "sentinel-771-dropped-prompt").await;
+    d.poller.running.abort();
     d.running.abort();
     assert!(d.running.await.unwrap_err().is_cancelled());
     until_stopped(&w, invocation).await;
@@ -3074,8 +3336,8 @@ async fn a_shutdown_mid_launch_stops_the_work_and_ends_promptly() {
     let _one = ONE_DAEMON.lock().await;
     let (_release, script) = held(b"");
     let w = tool_world("tool771-shutdown", script);
-    let (_id, invocation, d, p) = launched_and_polled(&w, "sentinel-771-shutdown-prompt").await;
-    p.running.abort();
+    let (_id, invocation, d) = launched_and_polled(&w, "sentinel-771-shutdown-prompt").await;
+    d.poller.running.abort();
     d.shutdown.shut_down();
     tokio::time::timeout(Duration::from_secs(2), d.running)
         .await

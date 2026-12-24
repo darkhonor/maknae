@@ -541,11 +541,11 @@ files = [
   # #629: the task driver. Reporting a task it did not finish, or working on after
   # the kernel answered Held, is false assurance to the tasker.
   "crates/maknae-agent/src/task_driver.rs",
-  # #746: the driver's halt. A Stop that cuts another task, or a halt that
-  # latches, ends work the kernel never asked to stop.
-  "crates/maknae-agent/src/halt.rs",
-  # #746: the notice poller. A refusal read as a failure keeps a contained agent
-  # working; any other failure read as a refusal holds every task on a blip.
+  # #773: the agent's stops. A stop that does not latch, or an applied reported while
+  # covered work runs or a claim is out, lets the agent act under a stop it acknowledged.
+  "crates/maknae-agent/src/stops.rs",
+  # #746, #875: the state poller. A refusal or an undecodable state read as a passing
+  # failure keeps a contained agent working; any other failure read as one stops every task.
   "crates/maknae-agent/src/notice.rs",
   # #609: task_agent. A wait read as a report, or a report acknowledged before it is
   # stored, tells the tasking model work was done that it cannot use.
@@ -925,11 +925,11 @@ why = "thin main: env scrub + FIPS install + arg parse + bounds load + uid resol
 
 [[t3]]
 path = "bins/maknae-agentd/src/main.rs"
-why = "#629: thin main: arg parse + runtime + signal listener + config, enrollment and SecretID load + the euid check + mint + wiring into maknae-agent's TaskDriver; every refusal is exit 1, and needs a live Vault and kernel. The driver is T1 in maknae-agent::task_driver, the plane T2 in maknae-loop::agent, the drain T2 in shutdown.rs; the whole wiring short of Vault is exercised by maknae-kernel's tests/agent_daemon.rs. Amended 2026-11-28 (#746): serve spawns the notice poller beside the driver and joins it before it returns; the poller is T1 in maknae-agent::notice, spawn_poller T2 in shutdown.rs"
+why = "#629: thin main: arg parse + runtime + signal listener + config, enrollment and SecretID load + the euid check + mint + wiring into maknae-agent's TaskDriver; every refusal is exit 1, and needs a live Vault and kernel. The driver is T1 in maknae-agent::task_driver, the plane T2 in maknae-loop::agent, the drain T2 in shutdown.rs; the whole wiring short of Vault is exercised by maknae-kernel's tests/agent_daemon.rs. Amended 2026-11-28 (#746): serve spawns the state poller beside the driver and joins it before it returns; the poller is T1 in maknae-agent::notice, spawn_poller T2 in shutdown.rs"
 
 [[t3]]
 path = "bins/maknae-agentd/src/plane_impl.rs"
-why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, next_backoff, task_trust and agent_id are table-tested; mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the notice poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
+why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, next_backoff, task_trust and agent_id are table-tested; mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the state poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
 
 [[t3]]
 path = "bins/maknae-proxy/src/main.rs"
@@ -1045,7 +1045,7 @@ why = "#470: RealPlane moved from bins/maknae/src/agent.rs as LoopPlane, unchang
 
 [[t3]]
 path = "crates/maknae-loop/src/control.rs"
-why = "#746: the agent's control-channel client: one connection per notice poll over a Dial to control.sock, with no decision of its own. The reply is mapped by maknae_agent::notice::read_reply (T1); the one Control frame it writes, the reply cap, the class check, the handshake bound and the reply wait are pinned against an in-process fake by a_poll_sends_one_control_frame_with_no_task_and_reads_the_notices, an_oversized_reply_is_undecodable, a_reply_of_another_class_is_undecodable, a_closed_connection_with_no_reply_is_undecodable, a_dial_failure_is_a_dial_failure, a_stalled_write_times_out_at_the_read_timeout, a_failed_write_is_a_write_failure, a_handshake_that_never_completes_fails_at_the_handshake_timeout and a_stalled_reply_times_out_within_the_control_wait; against the real kernel by maknae-kernel's tests/agent_daemon.rs"
+why = "#746, #875: the agent's control-channel client: it holds one session over a Dial to control.sock and sends each state poll on it, with no decision of its own. The reply is mapped by maknae_agent::notice::read_reply (T1); the one Control frame it writes, the state cap, the class check, the handshake bound and the reply wait are pinned against an in-process fake by a_poll_sends_one_control_frame_with_its_ack_and_no_task_and_reads_the_state, a_full_state_is_read_and_an_oversized_reply_is_undecodable, a_reply_of_another_class_is_undecodable, an_undecodable_control_frame_is_undecodable, notices_answering_a_state_poll_are_undecodable, a_connection_closed_before_or_within_its_reply_is_closed_not_undecodable, a_dial_failure_is_a_dial_failure, a_stalled_write_times_out_at_the_read_timeout, a_failed_write_is_a_write_failure, a_handshake_that_never_completes_fails_at_the_handshake_timeout and a_stalled_reply_times_out_within_the_control_wait; against the real kernel by maknae-kernel's tests/agent_daemon.rs"
 
 [[t3]]
 path = "crates/maknae-loop/src/task.rs"

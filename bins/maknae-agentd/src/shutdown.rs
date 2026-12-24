@@ -48,7 +48,7 @@ impl Clock for TokioClock {
     }
 }
 
-/// The notice poller, on its own task so a stalled driver cannot stall it; it ends at `stop`.
+/// The state poller, on its own task so a stalled driver cannot stall it; it ends at `stop`.
 pub fn spawn_poller<F: Future<Output = ()> + Send + 'static>(
     poll: F,
     stop: watch::Receiver<bool>,
@@ -99,7 +99,7 @@ pub struct Served {
     pub poller_lost: Option<String>,
 }
 
-/// Runs `work` beside the notice poller. A poller that ends before `stop` sends `stop`, so the
+/// Runs `work` beside the state poller. A poller that ends before `stop` sends `stop`, so the
 /// driver is drained as at SIGTERM, and its end is returned for the daemon to exit on.
 pub async fn supervise<W: Future<Output = ()>>(
     work: W,
@@ -116,8 +116,8 @@ pub async fn supervise<W: Future<Output = ()>>(
             () = at_stop => {}
             ended = &mut poller => {
                 poller_lost = Some(match ended {
-                    Ok(()) => "the notice poller ended; the control channel is gone".to_string(),
-                    Err(e) => format!("the notice poller ended abnormally: {e}"),
+                    Ok(()) => "the state poller ended; the control channel is gone".to_string(),
+                    Err(e) => format!("the state poller ended abnormally: {e}"),
                 });
                 stop.send_replace(true);
             }
@@ -128,7 +128,7 @@ pub async fn supervise<W: Future<Output = ()>>(
         poller.abort();
         if let Err(e) = poller.await {
             if !e.is_cancelled() {
-                eprintln!("maknae-agentd: the notice poller ended abnormally: {e}");
+                eprintln!("maknae-agentd: the state poller ended abnormally: {e}");
             }
         }
     }
@@ -138,8 +138,10 @@ pub async fn supervise<W: Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_agent::notice::{poll_notices, ControlPlane, PollAnswer, NOTICE_POLL_EVERY};
+    use maknae_agent::notice::{poll_state, ControlPlane, PollAnswer};
     use maknae_agent::task_driver::UNDECODABLE_WAIT;
+    use maknae_proto::desired::{Ack, State};
+    use maknae_proto::CONTROL_POLL_EVERY;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -281,9 +283,13 @@ mod tests {
     struct Counting(Arc<std::sync::atomic::AtomicUsize>);
 
     impl ControlPlane for Counting {
-        fn notice_poll(&mut self) -> impl Future<Output = PollAnswer> + Send {
+        fn state_poll(&mut self, _: Ack) -> impl Future<Output = PollAnswer> + Send {
             self.0.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(PollAnswer::Notices(vec![]))
+            std::future::ready(PollAnswer::State(State {
+                epoch: 1,
+                generation: 1,
+                stopped: vec![],
+            }))
         }
         fn wake(&mut self) -> impl Future<Output = ()> + Send {
             std::future::pending()
@@ -293,7 +299,7 @@ mod tests {
     struct Silent;
 
     impl ControlPlane for Silent {
-        fn notice_poll(&mut self) -> impl Future<Output = PollAnswer> + Send {
+        fn state_poll(&mut self, _: Ack) -> impl Future<Output = PollAnswer> + Send {
             std::future::pending()
         }
         fn wake(&mut self) -> impl Future<Output = ()> + Send {
@@ -305,14 +311,14 @@ mod tests {
         mut plane: CP,
         stop: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
-        let (halt, _halts) = maknae_agent::halt::halts();
+        let (sender, _stops) = maknae_agent::stops::stops();
         let clock_stop = stop.clone();
         spawn_poller(
             async move {
-                poll_notices(
+                poll_state(
                     &mut plane,
                     &mut TokioClock::new(clock_stop),
-                    &halt,
+                    &sender,
                     &mut |_| {},
                 )
                 .await
@@ -338,7 +344,7 @@ mod tests {
         let (_tx, rx) = stop_signal();
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let polling = poller(Counting(Arc::clone(&polls)), rx);
-        tokio::time::sleep(NOTICE_POLL_EVERY * 3 + Duration::from_millis(1)).await;
+        tokio::time::sleep(CONTROL_POLL_EVERY * 3 + Duration::from_millis(1)).await;
         assert_eq!(polls.load(Ordering::SeqCst), 4);
         polling.abort();
     }
@@ -438,7 +444,7 @@ mod tests {
         assert!(signalled.load(Ordering::SeqCst));
         assert_eq!(
             served.poller_lost.as_deref(),
-            Some("the notice poller ended; the control channel is gone")
+            Some("the state poller ended; the control channel is gone")
         );
     }
 
