@@ -262,7 +262,8 @@ fn tool_results(turns: &[Turn]) -> Vec<String> {
 /// outlive it.
 struct Kernel {
     agents: AgentAdmission,
-    boot: Box<dyn Fn() -> AgentAdmission + Send>,
+    boot: Box<dyn Fn() -> Booted + Send>,
+    refresher: maknae_launch_gate::AbortOnDrop,
     restarts: u32,
     /// Connections that still reach the kernel before it goes down.
     up_for: u32,
@@ -284,7 +285,7 @@ struct Kernel {
 
 impl Kernel {
     fn restart(&mut self) {
-        self.agents = (self.boot)();
+        (self.agents, self.refresher) = (self.boot)();
         self.restarts += 1;
         self.install();
     }
@@ -463,18 +464,22 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
         me,
         user,
         cfg,
-        kernel: Arc::new(Mutex::new(Kernel {
-            agents: boot(),
-            boot,
-            restarts: 0,
-            up_for: 0,
-            down: 0,
-            restart_when_up: false,
-            garble: Arc::new(AtomicBool::new(false)),
-            unsigned,
-            cut: false,
-            launch: None,
-            served: Vec::new(),
+        kernel: Arc::new(Mutex::new({
+            let (agents, refresher) = boot();
+            Kernel {
+                agents,
+                boot,
+                refresher,
+                restarts: 0,
+                up_for: 0,
+                down: 0,
+                restart_when_up: false,
+                garble: Arc::new(AtomicBool::new(false)),
+                unsigned,
+                cut: false,
+                launch: None,
+                served: Vec::new(),
+            }
         })),
         conversations: common::conversations(),
         records: Records::new(0),
@@ -484,17 +489,34 @@ fn world_with_tools(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)], tool
     }
 }
 
-/// A kernel's task admission over `blobs`: opening it is what a kernel boot does.
+type Booted = (AgentAdmission, maknae_launch_gate::AbortOnDrop);
+
+/// A kernel's task admission over `blobs` and its control store's refresher: opening them
+/// is what a kernel boot does.
 fn admission(
     blobs: &MemTaskBlobs,
     clock: &Arc<ManualClock>,
     pdp: &Arc<maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>>,
     ca: &TestCa,
     unsigned: &Arc<std::sync::atomic::AtomicU32>,
-) -> AgentAdmission {
-    AgentAdmission {
-        view: Arc::new(maknae_kernel::SnapshotEnrollment(Arc::clone(pdp))),
-        tasks: Arc::new(TaskStore::open(Box::new(blobs.clone()), clock.clone()).expect("opens")),
+) -> Booted {
+    let desired = Arc::new(
+        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), 1)
+            .expect("an empty control store"),
+    );
+    let tasks = Arc::new(
+        TaskStore::open(Box::new(blobs.clone()), clock.clone())
+            .expect("opens")
+            .with_cut_log(Arc::clone(&desired) as Arc<dyn maknae_kernel::CutLog>),
+    );
+    let view = Arc::new(maknae_kernel::SnapshotEnrollment(Arc::clone(pdp)));
+    desired.follow_enrollment(&tasks, &*view);
+    let refresher = maknae_launch_gate::AbortOnDrop::spawn(
+        Arc::clone(&desired).run(Arc::clone(&tasks), Arc::clone(&view) as _),
+    );
+    let agents = AgentAdmission {
+        view,
+        tasks,
         signer: Arc::new(CaSigner {
             identity: ca.kernel(PlaneKey::MlDsa87, None),
             unsigned: Arc::clone(unsigned),
@@ -512,7 +534,9 @@ fn admission(
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
         launching: Default::default(),
-    }
+        desired,
+    };
+    (agents, refresher)
 }
 
 impl World {

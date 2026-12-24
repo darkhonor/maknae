@@ -1231,6 +1231,10 @@ path = "crates/maknae-kernel/src/desired/tests.rs"
 why = "#875: the desired state's unit tests, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
+path = "crates/maknae-kernel/src/task/tests/agents.rs"
+why = "#875: the agents' own sessions in the desired state over a real task store, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
 path = "crates/maknae-kernel/src/task/tests/cuts.rs"
 why = "#875: the task store's cut tests, a #[cfg(test)] module in its own file; report-only test code"
 

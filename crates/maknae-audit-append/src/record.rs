@@ -231,6 +231,20 @@ pub struct NoticeAudit {
     pub task: Option<String>,
 }
 
+/// The control block (#875): the component, the generation of the state it was given or
+/// reported, what that state gained and lost, and a failure code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlAudit {
+    pub component: String,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
 /// The board block of a `board.post`, `board.read`, `board.manage` or `admin.release`
 /// record (ADR-0040 decision 12).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,6 +608,8 @@ pub struct AuditRecord {
     /// The notices a control poll returned: id, kind and task only, never a body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<NoticeAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Box<ControlAudit>>,
     /// The loop's conversation identifier on `fs.write` records (#265) —
     /// client-supplied, informational.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -686,7 +702,7 @@ mod tests {
 
     #[test]
     fn an_audit_record_stays_under_its_stack_ceiling() {
-        const CEILING: usize = 1944;
+        const CEILING: usize = 1952;
         let size = std::mem::size_of::<AuditRecord>();
         assert!(
             size <= CEILING,
@@ -735,6 +751,7 @@ mod tests {
             web: None,
             launch: None,
             launch_result: None,
+            control: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,
@@ -799,6 +816,42 @@ mod tests {
         let back: AuditRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back.notices, rec.notices);
         assert_eq!(back.subject.control_op.as_deref(), Some("notice_poll"));
+    }
+
+    #[test]
+    fn a_control_block_is_canonical_round_trips_and_omits_what_is_absent() {
+        let mut rec = sample();
+        assert!(!canonical_json(&rec).unwrap().contains("\"control\""));
+        rec.control = Some(Box::new(ControlAudit {
+            component: "agent-hobi".into(),
+            generation: 7,
+            added: Vec::new(),
+            removed: Vec::new(),
+            code: None,
+        }));
+        let json = canonical_json(&rec).unwrap();
+        assert!(
+            json.contains(r#""control":{"component":"agent-hobi","generation":7}"#),
+            "{json}"
+        );
+        let full = ControlAudit {
+            component: "egress".into(),
+            generation: u64::MAX,
+            added: vec!["task:ab".into()],
+            removed: vec!["agent:hobi".into()],
+            code: Some("generation".into()),
+        };
+        rec.control = Some(Box::new(full.clone()));
+        let json = canonical_json(&rec).unwrap();
+        assert!(
+            json.contains(&format!(
+                r#""control":{{"added":["task:ab"],"code":"generation","component":"egress","generation":{},"removed":["agent:hobi"]}}"#,
+                u64::MAX
+            )),
+            "{json}"
+        );
+        let back: AuditRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.control.as_deref(), Some(&full));
     }
 
     #[test]
@@ -1476,6 +1529,7 @@ mod tests {
                 web: None,
                 launch: None,
                 launch_result: None,
+                control: None,
                 notices: Vec::new(),
                 conversation: None,
                 graph: None,

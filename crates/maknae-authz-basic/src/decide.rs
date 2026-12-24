@@ -1170,7 +1170,10 @@ fn control_arm(agents: &AgentUids, uid: u32, role: Role, req: &SecRequest) -> Op
         Role::User | Role::Guest => {}
     }
     match req.context.0.get(maknae_security::CONTEXT_CONTROL_OP) {
-        Some(AttrValue::Str(op)) if op == maknae_security::CONTROL_OP_NOTICE_POLL => {
+        Some(AttrValue::Str(op))
+            if op == maknae_security::CONTROL_OP_NOTICE_POLL
+                || op == maknae_security::CONTROL_OP_STATE_POLL =>
+        {
             Some(permit_with_audit())
         }
         Some(AttrValue::Str(_)) => deny("agent.control: unknown operation".into()),
@@ -8513,13 +8516,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_state_poll_is_an_unknown_operation_until_it_is_served() {
+    fn state_poll() -> SecRequest {
         let op = AttrValue::Str(maknae_security::CONTROL_OP_STATE_POLL.into());
-        let r = poll_by(HOBI_UID, control_plane(), Some(op));
+        poll_by(HOBI_UID, control_plane(), Some(op))
+    }
+
+    #[test]
+    fn an_enrolled_agents_state_poll_on_the_control_plane_is_permitted() {
+        for role in ["user", "guest"] {
+            let d = decide_loaded_cited(&lp_agent(role, None), &principal(), &state_poll());
+            assert_eq!(d.verdict, permit_with_audit(), "{role}");
+            assert_eq!((d.role, d.cited), (Some(role), None), "{role}");
+        }
+    }
+
+    #[test]
+    fn a_contained_agents_state_poll_is_denied() {
+        let lp = lp_agent("adversary", None);
+        let d = decide_loaded_cited(&lp, &principal(), &state_poll());
+        assert_eq!(d.verdict, deny("subject contained: role=adversary"));
+        assert_eq!(d.role, Some("adversary"));
         assert_eq!(
-            decide_loaded_cited(&lp_agent("user", None), &principal(), &r).verdict,
-            deny("agent.control: unknown operation")
+            control_arm(&lp.agents, HOBI_UID, Role::Adversary, &state_poll()),
+            Some(deny("subject contained: role=adversary"))
         );
     }
 

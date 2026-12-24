@@ -1096,9 +1096,10 @@ impl TaskStore {
         self.rings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Advanced for every stop queued for `agent` while `view` enrolls it at `uid`; closed
-    /// when its enrollment ends or moves. `None`, and nothing kept, when `view` does not
-    /// enroll it there. A subscription at a new uid closes the old uid's.
+    /// Advanced for every stop a tasker queues for `agent` and every change to the state
+    /// published to it while `view` enrolls it at `uid`; closed when its enrollment ends or
+    /// moves. `None`, and nothing kept, when `view` does not enroll it there. A subscription
+    /// at a new uid closes the old uid's.
     pub fn subscribe(
         &self,
         agent: &AgentId,
@@ -1118,7 +1119,7 @@ impl TaskStore {
         Some(entry.1.subscribe())
     }
 
-    fn ring(&self, agent: &AgentId) {
+    pub(crate) fn ring(&self, agent: &AgentId) {
         if let Some((_, rings)) = self.rings().get(agent) {
             rings.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -1400,7 +1401,7 @@ impl TaskStore {
         let hold = REPORT_HOLD.as_secs() as i64;
         let (mut done, mut disk) = (0, true);
         for d in due {
-            let (still, rings) = {
+            let still = {
                 let mut held = self.held();
                 let lapsed = held.hot.get(&d.task).is_none_or(|h| h.lease_until < now);
                 let rec = held.live(&d.task);
@@ -1460,17 +1461,13 @@ impl TaskStore {
                     | DueFor::Hold(Contained::Tasker | Contained::Root) => true,
                     DueFor::Hold(Contained::Agent) | DueFor::Expiry | DueFor::Orphaned => false,
                 };
-                let rings = still && working && !d.recorded && stop;
-                if rings {
+                if still && working && !d.recorded && stop {
                     held.queue_stop(d.task, &d.agent, &d.tasker);
                 }
-                (still, rings)
+                still
             };
             if still {
                 self.bump();
-            }
-            if rings {
-                self.ring(&d.agent);
             }
             match (still, d.why, disk) {
                 (false, _, _) => {}
@@ -2704,6 +2701,14 @@ impl TaskStore {
             run: rec.starts,
             addendum: rec.addendum.clone(),
         })
+    }
+
+    /// The run `id` works at now; `None` unless its record is `Working`.
+    pub(crate) fn working_run(&self, id: &TaskId) -> Option<u64> {
+        self.held()
+            .live(id)
+            .filter(|r| r.state == TaskState::Working)
+            .map(|r| r.starts)
     }
 
     /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
@@ -4257,6 +4262,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
 
+    mod agents;
     mod cuts;
     mod projections;
     use crate::blocking_guard::BlockingBreaker;
@@ -13525,7 +13531,7 @@ mod tests {
     }
 
     #[test]
-    fn every_stop_the_due_sweep_queues_rings_its_agent() {
+    fn every_stop_the_due_sweep_queues_leaves_the_ring_to_the_refresher() {
         let (_blobs, store) = mem();
         let parent = held_by(&store, Tasker::Uid(1000));
         store.start_for_test(&parent);
@@ -13534,7 +13540,7 @@ mod tests {
         store.mark_unenrolled(&containing(&[1000]));
         assert_eq!((rung(&hobi), rung(&jin)), (Ok(false), Ok(false)));
         store.close_all_due();
-        assert_eq!((rung(&hobi), rung(&jin)), (Ok(true), Ok(true)));
+        assert_eq!((rung(&hobi), rung(&jin)), (Ok(false), Ok(false)));
         one_stop(&store, "hobi", parent);
         one_stop(&store, "jin", child);
 
@@ -13544,7 +13550,7 @@ mod tests {
         let hobi = subscribed(&store, "hobi");
         clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
         store.sweep();
-        assert_eq!(rung(&hobi), Ok(true));
+        assert_eq!(rung(&hobi), Ok(false));
         one_stop(&store, "hobi", task);
     }
 

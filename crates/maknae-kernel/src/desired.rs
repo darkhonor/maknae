@@ -1,10 +1,10 @@
 //! Desired state (#875): what each component must hold stopped, under its own generation,
 //! published to a watch per component; the cuts and generations are kept in the control store.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use maknae_config::AgentId;
-use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
+use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, ResourceKind, State, TaskRun};
 use maknae_proto::TaskId;
 use maknae_vault::Audience;
 use tokio::sync::watch;
@@ -25,6 +25,8 @@ pub use store::{CONTROL, CONTROL_RECORD_MAX};
 pub const OWED_FOLD_AT: usize = 256;
 /// How far a component's reported generation may be ahead of the kernel's.
 pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
+/// Task runs remembered for one agent as acknowledged applied.
+pub const ACKED_RUNS_MAX: usize = 256;
 /// Readings of the facts tried while a reload keeps replacing the view.
 const READINGS: usize = 4;
 const EPOCH_DRAWS: usize = 4;
@@ -198,6 +200,45 @@ impl Published {
     }
 }
 
+/// What an agent has acknowledged applying, in this kernel run, of what is still in force.
+#[derive(Default)]
+struct AckedStops {
+    whole: Option<ResourceKind>,
+    runs: VecDeque<TaskRun>,
+}
+
+impl AckedStops {
+    fn remember(&mut self, set: &BTreeSet<AgentResource>) {
+        self.whole = whole_of(set);
+        for r in set {
+            let AgentResource::Task(run) = r else {
+                continue;
+            };
+            match self.runs.iter().position(|kept| kept.task == run.task) {
+                Some(i) if self.runs[i].run >= run.run => continue,
+                Some(i) => {
+                    self.runs.remove(i);
+                }
+                None => {}
+            }
+            if self.runs.len() == ACKED_RUNS_MAX {
+                self.runs.pop_front();
+            }
+            self.runs.push_back(*run);
+        }
+    }
+}
+
+fn whole_of(set: &BTreeSet<AgentResource>) -> Option<ResourceKind> {
+    if set.contains(&AgentResource::Site) {
+        Some(ResourceKind::Site)
+    } else if set.contains(&AgentResource::Agent) {
+        Some(ResourceKind::Agent)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     held: BTreeSet<Component>,
@@ -210,6 +251,7 @@ struct Inner {
     cuts_version: u64,
     cuts_saved: u64,
     dirty: BTreeSet<Component>,
+    acked: BTreeMap<AgentId, AckedStops>,
 }
 
 impl Inner {
@@ -288,6 +330,13 @@ impl Inner {
 
     fn publish_to(&mut self, epoch: u64, c: &Component, cuts: &[Cut]) -> Option<Change> {
         let next = project(&self.facts, cuts, &self.backlog, c);
+        if let (Component::Agent(a), Projection::Agent(set)) = (c, &next) {
+            if whole_of(set).is_none() {
+                if let Some(acked) = self.acked.get_mut(a) {
+                    acked.whole = None;
+                }
+            }
+        }
         let change = self.published(epoch, c).offer(epoch, c, next);
         if change.is_some() {
             self.dirty.insert(c.clone());
@@ -406,8 +455,37 @@ impl Desired {
     /// The components the kernel links. One dropped owes nothing any more and keeps its
     /// generation; one added owes every stored cut routed to it.
     pub fn reconcile(&self, held: BTreeSet<Component>) -> Vec<Change> {
+        self.reconcile_with(|_| held)
+    }
+
+    /// Each agent's own session is linked while it is enrolled; every other component is
+    /// left as it is.
+    pub fn reconcile_agents(&self, agents: impl IntoIterator<Item = AgentId>) -> Vec<Change> {
+        let agents: Vec<Component> = agents.into_iter().map(Component::Agent).collect();
+        self.reconcile_with(|held| {
+            held.iter()
+                .filter(|c| !matches!(c, Component::Agent(_)))
+                .cloned()
+                .chain(agents)
+                .collect()
+        })
+    }
+
+    /// Publishes inline what the store and the view now say, then links each enrolled
+    /// agent's session; every agent whose state changed is rung.
+    pub fn follow_enrollment(&self, tasks: &TaskStore, view: &dyn EnrollmentView) {
+        self.refresh(tasks, view);
+        let changes = self.reconcile_agents(view.agents().into_iter().map(|(a, _)| a));
+        ring(tasks, &changes);
+    }
+
+    fn reconcile_with(
+        &self,
+        next: impl FnOnce(&BTreeSet<Component>) -> BTreeSet<Component>,
+    ) -> Vec<Change> {
         let changes = {
             let mut inner = self.lock();
+            let held = next(&inner.held);
             let dropped: Vec<Component> = inner.held.difference(&held).cloned().collect();
             let added: Vec<Component> = held.difference(&inner.held).cloned().collect();
             for c in &dropped {
@@ -415,6 +493,9 @@ impl Desired {
                     cut.owed.remove(c);
                 }
                 inner.backlog.0.retain(|(b, _)| b != c);
+                if let Component::Agent(a) = c {
+                    inner.acked.remove(a);
+                }
             }
             for c in &added {
                 for cut in inner.cuts.values_mut() {
@@ -483,7 +564,8 @@ impl Desired {
     }
 
     /// Takes the outbox and reads the facts; a reload that replaced the view between two
-    /// readings has them read again. Passes run one at a time.
+    /// readings has them read again. Passes run one at a time, and each agent whose state
+    /// changed is rung.
     pub fn refresh(&self, tasks: &TaskStore, view: &dyn EnrollmentView) -> Vec<Change> {
         let _one = self
             .refreshing
@@ -499,7 +581,9 @@ impl Desired {
                 break;
             }
         }
-        self.pass(&facts, cuts, read_after)
+        let changes = self.pass(&facts, cuts, read_after);
+        ring(tasks, &changes);
+        changes
     }
 
     pub fn stored_cuts(&self) -> Vec<(TaskRun, CutCause)> {
@@ -543,6 +627,9 @@ impl Desired {
                 Acked::Passed { to }
             } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
                 let content = p.content.clone();
+                if let (Component::Agent(a), Projection::Agent(set)) = (c, &content) {
+                    inner.acked.entry(a.clone()).or_default().remember(set);
+                }
                 let mut n = 0;
                 for cut in inner.cuts.values_mut() {
                     if cut.owed.contains(c) && content.covers(cut) {
@@ -574,6 +661,38 @@ impl Desired {
             self.wake.notify_one();
         }
         acked
+    }
+
+    /// What a request from `agent` other than its poll acts under: every stop of the agent
+    /// it acknowledged while that stop is still in force, else the acknowledged stop of the
+    /// task it cites, unless that task now works at a higher run.
+    pub fn acted_under(
+        &self,
+        agent: &AgentId,
+        cited: Option<TaskId>,
+        working_run: Option<u64>,
+    ) -> Option<ResourceKind> {
+        let inner = self.lock();
+        let acked = inner.acked.get(agent)?;
+        if let Some(kind) = acked.whole {
+            return Some(kind);
+        }
+        let cited = cited?;
+        let run = acked.runs.iter().find(|r| r.task == cited)?;
+        match working_run {
+            Some(working) if working > run.run => None,
+            Some(_) | None => Some(ResourceKind::Task),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> BTreeSet<Component> {
+        self.lock().held.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owed_of(&self, task: &TaskId) -> Option<BTreeSet<Component>> {
+        self.lock().cuts.get(task).map(|c| c.owed.clone())
     }
 
     /// Its generation is at `u64::MAX` and its content has changed since.
@@ -696,6 +815,14 @@ impl Desired {
                 }
                 (Ok(Err(_)) | Err(_), true) => {}
             }
+        }
+    }
+}
+
+fn ring(tasks: &TaskStore, changes: &[Change]) {
+    for change in changes {
+        if let Component::Agent(a) = &change.component {
+            tasks.ring(a);
         }
     }
 }

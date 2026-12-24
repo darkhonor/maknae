@@ -912,3 +912,31 @@ fn one_taskers_stop_and_resubmit_loop_never_makes_the_site() {
     let several: Vec<&str> = several.iter().map(String::as_str).collect();
     stop_and_resubmit(&several, 17 * 260, 34);
 }
+
+#[test]
+fn a_higher_run_of_an_acknowledged_task_replaces_the_lower_in_the_agents_memory() {
+    let (_blobs, d) = fresh();
+    let hobi = Component::Agent(id("hobi"));
+    d.reconcile([hobi.clone()].into());
+    for r in [1, 2] {
+        d.publish(&working(&[run(1, r)]), vec![cut_of("hobi", 1, r)]);
+        d.acknowledged(&hobi, &through(&d, &hobi));
+        d.publish(&StopFacts::default(), Vec::new());
+    }
+    let hobi = id("hobi");
+    assert_eq!(
+        d.acted_under(&hobi, Some(task(1)), Some(2)),
+        Some(ResourceKind::Task)
+    );
+    assert_eq!(d.acted_under(&hobi, Some(task(1)), Some(3)), None);
+    assert_eq!(d.lock().acked[&hobi].runs.len(), 1);
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    let own = Component::Agent(hobi.clone());
+    assert_eq!(state(&d, &own).1, [Resource::Task(run(1, 1))].to_vec());
+    d.acknowledged(&own, &through(&d, &own));
+    assert_eq!(
+        d.lock().acked[&hobi].runs,
+        [run(1, 2)],
+        "a lower run is not kept"
+    );
+}

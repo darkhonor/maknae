@@ -1029,33 +1029,56 @@ pub(crate) enum ControlOutcome {
     },
 }
 
-/// What the control socket writes back to a poll.
+/// What the control socket writes back to a poll. A state poll's acknowledgement rides with
+/// the state it is answered with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlReply {
     Notices,
+    State(maknae_proto::desired::Ack),
+    Contained(maknae_proto::desired::Ack),
     Unauthorized,
     None,
 }
 
-/// `Unauthorized` only for a refusal the agent must act on: it is contained, or it is no
-/// longer enrolled as the uid its leaf was admitted under, which a permit does not override.
-pub(crate) fn control_reply(outcome: &ControlOutcome, enrolled_now: bool) -> ControlReply {
+/// `Unauthorized` only for a refusal the agent must act on: it is no longer enrolled as the
+/// uid its leaf was admitted under, which a permit does not override, or it is contained and
+/// polled for notices. A contained agent's state poll is answered with its state.
+pub(crate) fn control_reply(
+    outcome: &ControlOutcome,
+    enrolled_now: bool,
+    verb: &maknae_proto::ControlVerb,
+) -> ControlReply {
+    use maknae_proto::ControlVerb;
     use maknae_security::Verdict;
     let (verdict, role) = match outcome {
         ControlOutcome::Unavailable { .. } => return ControlReply::None,
         ControlOutcome::Decided { verdict, role } => (verdict, *role),
     };
+    let ack = match verb {
+        ControlVerb::NoticePoll {} => None,
+        ControlVerb::StatePoll {
+            epoch,
+            received,
+            applied,
+        } => Some(maknae_proto::desired::Ack {
+            epoch: *epoch,
+            received: *received,
+            applied: *applied,
+        }),
+    };
     match verdict {
         Verdict::Permit { .. } if !enrolled_now => ControlReply::Unauthorized,
-        Verdict::Permit { obligations } => match discharge_plan(obligations) {
-            Ok(()) => ControlReply::Notices,
-            Err(_) => ControlReply::None,
+        Verdict::Permit { obligations } => match (discharge_plan(obligations), ack) {
+            (Ok(()), None) => ControlReply::Notices,
+            (Ok(()), Some(ack)) => ControlReply::State(ack),
+            (Err(_), _) => ControlReply::None,
         },
         Verdict::Deny { .. } | Verdict::NotApplicable { .. } | Verdict::Indeterminate => {
-            if role == Some("adversary") || !enrolled_now {
-                ControlReply::Unauthorized
-            } else {
-                ControlReply::None
+            match (enrolled_now, role == Some("adversary"), ack) {
+                (false, _, _) => ControlReply::Unauthorized,
+                (true, true, Some(ack)) => ControlReply::Contained(ack),
+                (true, true, None) => ControlReply::Unauthorized,
+                (true, false, _) => ControlReply::None,
             }
         }
     }
@@ -1243,6 +1266,8 @@ mod tests {
 
     #[test]
     fn control_reply_maps_every_outcome() {
+        use maknae_proto::desired::{Ack, Applied};
+        use maknae_proto::ControlVerb;
         use maknae_security::{Obligation, Verdict};
         let ob = |id: &str| Obligation {
             id: id.into(),
@@ -1260,73 +1285,106 @@ mod tests {
                 Verdict::Indeterminate,
             ]
         };
-        for reason in [
-            "authorization decision circuit breaker open",
-            "authorization decision blocking worker budget exhausted",
-            "authorization decision failed (join)",
-            "authorization decision timed out",
-            "the live baseline changed between admission and decision",
-        ] {
-            for (enrolled, role) in [true, false]
-                .into_iter()
-                .flat_map(|e| [(e, None), (e, Some("user")), (e, Some("adversary"))])
-            {
-                assert_eq!(
-                    control_reply(&ControlOutcome::Unavailable { reason, role }, enrolled),
-                    ControlReply::None,
-                    "{reason}"
-                );
+        let ack = Ack {
+            epoch: 9,
+            received: 4,
+            applied: Applied::Through(3),
+        };
+        let notice = ControlVerb::NoticePoll {};
+        let state = ControlVerb::StatePoll {
+            epoch: ack.epoch,
+            received: ack.received,
+            applied: ack.applied,
+        };
+        for verb in [&notice, &state] {
+            for reason in [
+                "authorization decision circuit breaker open",
+                "authorization decision blocking worker budget exhausted",
+                "authorization decision failed (join)",
+                "authorization decision timed out",
+                "the live baseline changed between admission and decision",
+            ] {
+                for (enrolled, role) in [true, false]
+                    .into_iter()
+                    .flat_map(|e| [(e, None), (e, Some("user")), (e, Some("adversary"))])
+                {
+                    assert_eq!(
+                        control_reply(
+                            &ControlOutcome::Unavailable { reason, role },
+                            enrolled,
+                            verb
+                        ),
+                        ControlReply::None,
+                        "{reason}"
+                    );
+                }
             }
         }
-        for (enrolled, released, unhonorable) in [
-            (true, ControlReply::Notices, ControlReply::None),
+        for (verb, released, contained) in [
+            (&notice, ControlReply::Notices, ControlReply::Unauthorized),
             (
-                false,
-                ControlReply::Unauthorized,
-                ControlReply::Unauthorized,
+                &state,
+                ControlReply::State(ack),
+                ControlReply::Contained(ack),
             ),
         ] {
-            let audit = Verdict::Permit {
-                obligations: vec![ob("audit")],
-            };
+            for (enrolled, released, unhonorable, contained) in [
+                (true, released, ControlReply::None, contained),
+                (
+                    false,
+                    ControlReply::Unauthorized,
+                    ControlReply::Unauthorized,
+                    ControlReply::Unauthorized,
+                ),
+            ] {
+                let audit = Verdict::Permit {
+                    obligations: vec![ob("audit")],
+                };
+                assert_eq!(
+                    control_reply(&decided(audit, Some("user")), enrolled, verb),
+                    released
+                );
+                let notify = Verdict::Permit {
+                    obligations: vec![ob("notify")],
+                };
+                assert_eq!(
+                    control_reply(&decided(notify, Some("user")), enrolled, verb),
+                    unhonorable
+                );
+                for v in refusals() {
+                    assert_eq!(
+                        control_reply(&decided(v.clone(), Some("adversary")), enrolled, verb),
+                        contained,
+                        "{v:?}"
+                    );
+                }
+            }
+            for v in refusals() {
+                assert_eq!(
+                    control_reply(&decided(v.clone(), Some("user")), false, verb),
+                    ControlReply::Unauthorized,
+                    "{v:?}"
+                );
+                assert_eq!(
+                    control_reply(&decided(v.clone(), None), false, verb),
+                    ControlReply::Unauthorized,
+                    "{v:?}"
+                );
+                assert_eq!(
+                    control_reply(&decided(v.clone(), Some("user")), true, verb),
+                    ControlReply::None,
+                    "{v:?}"
+                );
+                assert_eq!(
+                    control_reply(&decided(v, None), true, verb),
+                    ControlReply::None
+                );
+            }
             assert_eq!(
-                control_reply(&decided(audit, Some("user")), enrolled),
-                released
-            );
-            let notify = Verdict::Permit {
-                obligations: vec![ob("notify")],
-            };
-            assert_eq!(
-                control_reply(&decided(notify, Some("user")), enrolled),
-                unhonorable
-            );
-            assert_eq!(
-                control_reply(&decided(deny(), Some("adversary")), enrolled),
-                ControlReply::Unauthorized
+                control_reply(&decided(deny(), Some("admin")), true, verb),
+                ControlReply::None
             );
         }
-        for v in refusals() {
-            assert_eq!(
-                control_reply(&decided(v.clone(), Some("user")), false),
-                ControlReply::Unauthorized,
-                "{v:?}"
-            );
-            assert_eq!(
-                control_reply(&decided(v.clone(), None), false),
-                ControlReply::Unauthorized,
-                "{v:?}"
-            );
-            assert_eq!(
-                control_reply(&decided(v.clone(), Some("user")), true),
-                ControlReply::None,
-                "{v:?}"
-            );
-            assert_eq!(control_reply(&decided(v, None), true), ControlReply::None);
-        }
-        assert_eq!(
-            control_reply(&decided(deny(), Some("admin")), true),
-            ControlReply::None
-        );
     }
 
     #[test]

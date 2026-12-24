@@ -21,8 +21,15 @@ pub enum DenyCause {
     NotEnrolled,
     HumanAccount,
     TaskOnClientChannel,
-    Task { refusal: TaskRefusal, cited: TaskId },
-    TaskNotWorking { cited: TaskId },
+    Task {
+        refusal: TaskRefusal,
+        cited: TaskId,
+    },
+    TaskNotWorking {
+        cited: TaskId,
+    },
+    /// The agent acted under a stop it acknowledged applying that is still in force.
+    ActedUnder(maknae_proto::desired::ResourceKind),
 }
 
 /// The fact source that could not answer, named in an infrastructure denial.
@@ -204,6 +211,9 @@ pub fn cause_reason(c: &DenyCause) -> std::borrow::Cow<'static, str> {
         DenyCause::TaskNotWorking { cited } => {
             return format!("task-not-working:{cited}").into();
         }
+        DenyCause::ActedUnder(kind) => {
+            return format!("acted under an acknowledged stop ({})", kind.as_str()).into();
+        }
     };
     fixed.into()
 }
@@ -246,7 +256,8 @@ pub fn cause_posture(c: &DenyCause) -> &'static str {
         | DenyCause::HumanAccount
         | DenyCause::TaskOnClientChannel
         | DenyCause::Task { .. }
-        | DenyCause::TaskNotWorking { .. } => "unauthorized",
+        | DenyCause::TaskNotWorking { .. }
+        | DenyCause::ActedUnder(_) => "unauthorized",
     }
 }
 
