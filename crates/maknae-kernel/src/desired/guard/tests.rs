@@ -320,7 +320,8 @@ async fn ended_waits_while_nothing_trips_and_wakes_on_a_stop_before_any_tick() {
         tokio::task::yield_now().await;
         tasks.stop(&id, &Tasker::Uid(BOB)).unwrap();
     });
-    assert_eq!(g.ended().await, Tripped::Closed);
+    let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+    assert_eq!(ended, Ok(Tripped::Closed));
     assert!(at.elapsed() < TASK_TICK, "woken by the stop, not the tick");
 }
 
@@ -337,7 +338,8 @@ async fn ended_wakes_on_the_kernels_set_and_reads_the_view_each_tick() {
         desired.inject_site(true);
         desired.refresh(&tasks, &enrolled());
     });
-    assert_eq!(g.ended().await, Tripped::Stopped(ResourceKind::Site));
+    let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+    assert_eq!(ended, Ok(Tripped::Stopped(ResourceKind::Site)));
     assert!(at.elapsed() < TASK_TICK, "woken by the set, not the tick");
 
     let f = fx();
@@ -349,7 +351,8 @@ async fn ended_wakes_on_the_kernels_set_and_reads_the_view_each_tick() {
         tokio::task::yield_now().await;
         view.set(containing(&[HOBI]));
     });
-    assert_eq!(g.ended().await, Tripped::Stopped(ResourceKind::Agent));
+    let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+    assert_eq!(ended, Ok(Tripped::Stopped(ResourceKind::Agent)));
     assert_eq!(
         at.elapsed(),
         TASK_TICK,
