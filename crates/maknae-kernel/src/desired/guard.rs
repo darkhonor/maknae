@@ -136,12 +136,6 @@ const WIDEST_FIRST: [ResourceKind; 4] = [
     ResourceKind::Task,
 ];
 
-async fn changed<T>(rx: &mut watch::Receiver<T>) {
-    if rx.changed().await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 impl Guard {
     pub(crate) fn scope(&self) -> &WorkScope {
         &self.scope
@@ -183,8 +177,8 @@ impl Guard {
                 return tripped;
             }
             tokio::select! {
-                () = changed(&mut self.kernel) => {}
-                () = changed(&mut self.stops) => {}
+                Ok(()) = self.kernel.changed() => {}
+                Ok(()) = self.stops.changed() => {}
                 () = tokio::time::sleep(TASK_TICK) => {}
             }
         }

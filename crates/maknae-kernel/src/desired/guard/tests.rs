@@ -306,6 +306,62 @@ fn ended_yields_to_its_caller_while_nothing_trips() {
     assert_eq!(seen, Ok(true), "ended() returned control untripped");
 }
 
+fn ended_with_gone_senders(kernel_gone: bool, stops_gone: bool) -> Result<(), String> {
+    let (done, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let checked = rt.block_on(async {
+            let f = fx();
+            let cited = f.working();
+            let mut g = f.guard_on(&cited);
+            if kernel_gone {
+                g.kernel = watch::channel(Arc::new(Vec::new())).1;
+            }
+            if stops_gone {
+                g.stops = watch::channel(0).1;
+            }
+            let quiet = tokio::time::timeout(TASK_TICK * 3, g.ended()).await;
+            if quiet.is_ok() {
+                return Err("it tripped with nothing stopped".to_owned());
+            }
+            let tasks = Arc::clone(&f.tasks);
+            let id = cited.signed.task.task_id;
+            tokio::spawn(async move {
+                tokio::time::sleep(TASK_TICK / 2).await;
+                tasks.stop(&id, &Tasker::Uid(BOB)).unwrap();
+            });
+            let at = tokio::time::Instant::now();
+            let ended = tokio::time::timeout(TASK_TICK * 2, g.ended()).await;
+            if ended != Ok(Tripped::Closed) {
+                return Err(format!("the next read gave {ended:?}"));
+            }
+            let read_at = if stops_gone { TASK_TICK } else { TASK_TICK / 2 };
+            if at.elapsed() != read_at {
+                return Err(format!("read at {:?}, not {read_at:?}", at.elapsed()));
+            }
+            Ok(())
+        });
+        let _ = done.send(checked);
+    });
+    seen.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "ended() never returned control".to_owned())?
+}
+
+#[test]
+fn a_gone_sender_leaves_ended_waiting_for_the_tick_and_tripping_on_the_next_read() {
+    for (kernel_gone, stops_gone) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(
+            ended_with_gone_senders(kernel_gone, stops_gone),
+            Ok(()),
+            "kernel sender gone: {kernel_gone}, stops sender gone: {stops_gone}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn ended_waits_while_nothing_trips_and_wakes_on_a_stop_before_any_tick() {
     let f = fx();
