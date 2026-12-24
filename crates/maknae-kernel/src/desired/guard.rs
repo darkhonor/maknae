@@ -1,6 +1,7 @@
 //! The check every kernel start makes on an earlier decision (#875, D5): the cited run in the
 //! task store, the containment of the unit's uid and its agent's enrollment, then the kernel's
-//! own stopped set, read in that order so the cause named never depends on which wake came first.
+//! own stopped set, named in that order so the cause never depends on which wake came first.
+//! The set is taken before the view is read, so a removal finishing between them still trips.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -158,6 +159,7 @@ impl Guard {
             Some(RunNow::Closed) => return Some(Tripped::Closed),
             Some(RunNow::Working | RunNow::Cut) | None => {}
         }
+        let set = Arc::clone(&self.kernel.borrow_and_update());
         if self.view.contained(self.scope.uid) {
             return Some(Tripped::Stopped(match self.scope.agent {
                 Some(_) => ResourceKind::Agent,
@@ -172,7 +174,6 @@ impl Guard {
                 return Some(Tripped::Stopped(ResourceKind::Agent));
             }
         }
-        let set = Arc::clone(&self.kernel.borrow_and_update());
         let scope = &self.scope;
         let covered = WIDEST_FIRST.into_iter().find(|kind| {
             set.iter()
