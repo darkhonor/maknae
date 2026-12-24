@@ -462,6 +462,21 @@ mod tests {
             .count()
     }
 
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::disallowed_methods)]
+    fn open_to(port: u16) -> usize {
+        let out = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-a", "-nP", "-Fn", "-p", &std::process::id().to_string()])
+            .arg(format!("-iTCP:{port}"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| l.ends_with(&format!("->127.0.0.1:{port}")))
+            .count()
+    }
+
     /// `sockets`, where the platform can count them, reports the sockets open to the provider.
     async fn cut_mid_upload(tls: bool, cut: Cut, sockets: Option<fn(u16) -> usize>) -> Upload {
         let _one = ONE_CALL_AT_A_TIME.lock().await;
@@ -533,8 +548,12 @@ mod tests {
         upload
     }
 
+    /// macOS can leave the provider without a FIN for a socket closed with bytes unsent, so there
+    /// only the count of this process's own sockets shows the close.
     fn assert_stopped(u: &Upload) {
-        assert!(u.closed, "the connection outlived its call: {u:?}");
+        if cfg!(target_os = "linux") {
+            assert!(u.closed, "the connection outlived its call: {u:?}");
+        }
         assert!(
             u.before_cut + u.after_cut < u.content_length,
             "the whole body went after the cut: {u:?}"
@@ -561,27 +580,28 @@ mod tests {
         assert_stopped(&cut_mid_upload(true, Cut::TimedOut, None).await);
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_or_timed_out_call_holds_no_socket_to_its_provider_when_it_ends() {
-        let dropped = cut_mid_upload(false, Cut::Dropped, Some(open_to)).await;
-        assert_stopped(&dropped);
-        assert_eq!(
-            dropped.open_before_cut,
-            Some(1),
-            "the call held its connection until cut"
-        );
-        assert_eq!(
-            dropped.open_after_cut,
-            Some(0),
-            "the dropped call's connection outlived it"
-        );
-        let timed_out = cut_mid_upload(false, Cut::TimedOut, Some(open_to)).await;
-        assert_stopped(&timed_out);
-        assert_eq!(
-            timed_out.open_after_cut,
-            Some(0),
-            "the timed-out call's connection outlived it"
-        );
+        for tls in [false, true] {
+            let dropped = cut_mid_upload(tls, Cut::Dropped, Some(open_to)).await;
+            assert_stopped(&dropped);
+            assert_eq!(
+                dropped.open_before_cut,
+                Some(1),
+                "the call held its connection until cut"
+            );
+            assert_eq!(
+                dropped.open_after_cut,
+                Some(0),
+                "the dropped call's connection outlived it"
+            );
+            let timed_out = cut_mid_upload(tls, Cut::TimedOut, Some(open_to)).await;
+            assert_stopped(&timed_out);
+            assert_eq!(
+                timed_out.open_after_cut,
+                Some(0),
+                "the timed-out call's connection outlived it"
+            );
+        }
     }
 }
