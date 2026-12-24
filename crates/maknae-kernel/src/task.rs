@@ -1064,8 +1064,8 @@ impl TaskStore {
         self.rings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Advanced for every stop queued for `agent` and every change to the state published
-    /// to it while `view` enrolls it at `uid`; closed when its enrollment ends or moves.
+    /// Advanced for every change to the state published to `agent` while `view` enrolls it at
+    /// `uid`; closed when its enrollment ends or moves.
     /// `None`, and nothing kept, when `view` does not enroll it there. A subscription at a
     /// new uid closes the old uid's.
     pub fn subscribe(
