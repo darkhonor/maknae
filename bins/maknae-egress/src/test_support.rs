@@ -55,16 +55,16 @@ impl ReachFrames for NoGithub {
 }
 
 /// Serves `frames` and `control` as the daemon does, with the kernel at this process's uid:
-/// `opener` opens each prompt's sealed key, `minter` answers mint frames, and a reach frame is
-/// answered as by a deputy without a GitHub client. A prompt names its own provider, which may be
-/// plain HTTP on loopback.
+/// `opener` opens each prompt's sealed key, `minter` answers mint frames, and `reach` answers
+/// reach frames, or without it they are answered as by a deputy without a GitHub client. A prompt
+/// names its own provider, which may be plain HTTP on loopback.
 pub fn serve<O: KeyOpener + Send + Sync + 'static>(
     frames: UnixListener,
     control: UnixListener,
     plane: ControlPlane,
     bounds: EgressBounds,
     opener: O,
-    minter: Option<Arc<dyn MintFrames>>,
+    (minter, reach): (Option<Arc<dyn MintFrames>>, Option<Arc<dyn ReachFrames>>),
 ) -> Result<Served, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -100,7 +100,7 @@ pub fn serve<O: KeyOpener + Send + Sync + 'static>(
     };
     let wired = Frames {
         mint: minter,
-        reach: Arc::new(NoGithub),
+        reach: reach.unwrap_or_else(|| Arc::new(NoGithub)),
         turns: turns.clone(),
     };
     std::thread::Builder::new()
@@ -204,7 +204,7 @@ mod tests {
             },
             bounds(),
             Key,
-            None,
+            (None, None),
         )
         .unwrap();
 

@@ -114,6 +114,11 @@ impl ControlForTest {
         self.links.follow();
     }
 
+    /// Whether `c` is lost; `None` for one not counted.
+    pub fn lost(&self, c: &Component) -> Option<bool> {
+        self.status.lost(c)
+    }
+
     /// The components that still owe the cut of `task`; `None` once it is retired.
     pub fn owed(
         &self,

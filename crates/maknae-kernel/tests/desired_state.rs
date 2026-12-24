@@ -70,10 +70,14 @@ fn now_secs() -> i64 {
 }
 
 /// Waits, at most [`WITHIN`], until `holds`.
-async fn until(what: &str, mut holds: impl FnMut() -> bool) {
-    let by = Instant::now() + WITHIN;
+async fn until(what: &str, holds: impl FnMut() -> bool) {
+    until_within(what, WITHIN, holds).await;
+}
+
+async fn until_within(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
+    let by = Instant::now() + within;
     while !holds() {
-        assert!(Instant::now() < by, "not within {WITHIN:?}: {what}");
+        assert!(Instant::now() < by, "not within {within:?}: {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -220,6 +224,7 @@ struct Severable {
     inner: Arc<dyn StandingDial>,
     down: tokio::sync::watch::Sender<bool>,
     garble: Arc<AtomicBool>,
+    mute: Arc<AtomicBool>,
 }
 
 impl Severable {
@@ -228,6 +233,7 @@ impl Severable {
             inner,
             down: tokio::sync::watch::channel(false).0,
             garble: Arc::default(),
+            mute: Arc::default(),
         })
     }
 
@@ -237,6 +243,29 @@ impl Severable {
 
     fn garble_next_state(&self) {
         self.garble.store(true, Ordering::SeqCst);
+    }
+
+    /// The member hears the kernel but nothing it answers arrives.
+    fn mute(&self) {
+        self.mute.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Carries the member's answers to the kernel, dropping them while `mute` is set.
+async fn upstream(
+    mut from: tokio::io::ReadHalf<StandingIo>,
+    mut to: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    mute: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if !mute.load(Ordering::SeqCst) {
+            to.write_all(&buf[..n]).await?;
+        }
     }
 }
 
@@ -272,14 +301,14 @@ impl StandingDial for Severable {
             }
             let far = self.inner.open().await?;
             let (near, bridge) = tokio::io::duplex(1 << 20);
-            let (mut far_r, far_w) = tokio::io::split(far);
-            let (bridge_r, mut bridge_w) = tokio::io::split(bridge);
+            let (far_r, far_w) = tokio::io::split(far);
+            let (bridge_r, bridge_w) = tokio::io::split(bridge);
             let mut down = self.down.subscribe();
-            let garble = Arc::clone(&self.garble);
+            let (garble, mute) = (Arc::clone(&self.garble), Arc::clone(&self.mute));
             tokio::spawn(async move {
                 tokio::select! {
                     _ = downstream(bridge_r, far_w, garble) => {}
-                    _ = tokio::io::copy(&mut far_r, &mut bridge_w) => {}
+                    _ = upstream(far_r, bridge_w, mute) => {}
                     _ = down.wait_for(|d| *d) => {}
                 }
             });
@@ -717,11 +746,18 @@ impl Egress {
             served: Mutex::default(),
             dial,
         };
-        egress.serve(pki, None);
+        egress.serve(pki, (None, None));
         egress
     }
 
-    fn serve(&self, pki: &Pki, minter: Option<Arc<dyn maknae_egress::serve::MintFrames>>) {
+    fn serve(
+        &self,
+        pki: &Pki,
+        frames: (
+            Option<Arc<dyn maknae_egress::serve::MintFrames>>,
+            Option<Arc<dyn maknae_egress::serve::ReachFrames>>,
+        ),
+    ) {
         for path in [&self.frames, &self.control] {
             let _ = std::fs::remove_file(path);
         }
@@ -743,7 +779,7 @@ impl Egress {
                 vault_addr: "https://vault.example:8200".into(),
             },
             Key,
-            minter,
+            frames,
         )
         .unwrap();
         *self.served.lock().unwrap() = Some(served);
@@ -763,6 +799,26 @@ impl Egress {
     }
 }
 
+/// `frame`, written straight to the Egress Daemon as the kernel writes it, and its reply.
+fn egress_send(
+    frames: &Path,
+    frame: &maknae_proto::EgressFrame,
+) -> maknae_proto::EgressSocketReply {
+    use std::io::{Read, Write};
+    let body =
+        maknae_proto::encode_egress_frame(frame, maknae_proto::EGRESS_REQUEST_FRAME_ENCODE_BYTES)
+            .unwrap();
+    let mut s = std::os::unix::net::UnixStream::connect(frames).unwrap();
+    s.set_read_timeout(Some(WITHIN)).unwrap();
+    s.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+    s.write_all(&body).unwrap();
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len).unwrap();
+    let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
+    s.read_exact(&mut reply).unwrap();
+    maknae_proto::decode_egress_socket_reply(&reply).unwrap()
+}
+
 /// A prompt frame for `scope`, written straight to the Egress Daemon, and its reply. Its
 /// deadline is too short for any call, so one egress does not stop is refused before sending.
 fn egress_frame(
@@ -770,7 +826,6 @@ fn egress_frame(
     scope: maknae_proto::desired::WorkScope,
     endpoint: &str,
 ) -> maknae_proto::EgressSocketReply {
-    use std::io::{Read, Write};
     let request = maknae_proto::EgressFrameRequest {
         deadline_ms: Some(1),
         destination: "provider:openai".into(),
@@ -797,20 +852,7 @@ fn egress_frame(
         sealed_key: maknae_proto::SealedKey::new(vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES])
             .unwrap(),
     };
-    let body = maknae_proto::encode_egress_frame(
-        &maknae_proto::EgressFrame::Prompt(request),
-        maknae_proto::EGRESS_REQUEST_FRAME_ENCODE_BYTES,
-    )
-    .unwrap();
-    let mut s = std::os::unix::net::UnixStream::connect(frames).unwrap();
-    s.set_read_timeout(Some(WITHIN)).unwrap();
-    s.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
-    s.write_all(&body).unwrap();
-    let mut len = [0u8; 4];
-    s.read_exact(&mut len).unwrap();
-    let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
-    s.read_exact(&mut reply).unwrap();
-    maknae_proto::decode_egress_socket_reply(&reply).unwrap()
+    egress_send(frames, &maknae_proto::EgressFrame::Prompt(request))
 }
 
 fn persons_scope(uid: u32) -> maknae_proto::desired::WorkScope {
@@ -1135,6 +1177,7 @@ struct Host {
     _sockets: Vec<AbortOnDrop>,
     epoch: u64,
     trail: Arc<Records>,
+    proxy_up: bool,
 }
 
 impl Host {
@@ -1212,11 +1255,14 @@ impl Host {
             _sockets: Vec::new(),
             epoch: 0,
             trail: Records::new(0),
+            proxy_up: true,
         };
         before(&mut host);
         host.boot();
         let kernel = host.dir.path().join("proxy-kernel.sock");
-        host.proxy.serve(&host.pki, &kernel).await;
+        if host.proxy_up {
+            host.proxy.serve(&host.pki, &kernel).await;
+        }
         host
     }
 
@@ -1603,15 +1649,24 @@ impl Host {
 
     /// The person collects `task`'s report and acknowledges it, so its record is removed.
     async fn collect(&self, task: &TaskId) {
+        self.collect_through(Some(task), &[*task]).await;
+    }
+
+    /// The person reads hobi's reports, `only` the one task's when set, and acknowledges them
+    /// through the last of `tasks`.
+    async fn collect_through(&self, only: Option<&TaskId>, tasks: &[TaskId]) {
         let collect = |after| Verb::TaskCollect {
             agent: "hobi".into(),
             after,
-            task: Some(maknae_proto::TaskRef::from_id(task)),
+            task: only.map(maknae_proto::TaskRef::from_id),
         };
         self.ask(self.person_session(me()), collect(None), None)
             .await;
-        let upto = self.admission.tasks.record(task).and_then(|r| r.rseq);
-        let upto = upto.expect("the closed task holds a report");
+        let upto = tasks
+            .iter()
+            .filter_map(|t| self.admission.tasks.record(t).and_then(|r| r.rseq))
+            .max();
+        let upto = upto.expect("the closed tasks hold reports");
         let after = Some(maknae_proto::TaskCursor::from_seq(upto));
         self.ask(self.person_session(me()), collect(after), None)
             .await;
@@ -1664,16 +1719,20 @@ impl Host {
         .await;
         self.proxy.owner.store(owner, Ordering::SeqCst);
         let identity = runner.launches.identity(before);
-        let tunnel = self
-            .proxy
-            .tunnel(self.target, &identity)
-            .await
-            .unwrap_or_else(|e| {
-                panic!(
-                    "the tunnel opens: {e} {:?}",
-                    self.control().records.records()
-                )
-            });
+        let tunnel = match self.proxy_up {
+            false => None,
+            true => Some(
+                self.proxy
+                    .tunnel(self.target, &identity)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "the tunnel opens: {e} {:?}",
+                            self.control().records.records()
+                        )
+                    }),
+            ),
+        };
         Launched {
             front,
             tunnel,
@@ -1721,17 +1780,19 @@ impl Host {
             prompt: 0,
             launch_input: 0,
         };
-        let (class, body) = tokio::time::timeout(
-            WITHIN,
-            maknae_proto::read_frame_zeroizing(&mut front.client, &caps),
-        )
-        .await
-        .expect("the poll is answered")
-        .unwrap_or_else(|e| panic!("{e:?} {:?}", reasons(&records)));
-        assert_eq!(class, FrameClass::Control);
-        match maknae_proto::decode_control_down(&body).unwrap() {
-            maknae_proto::ControlDown::State(reply) => reply,
-            maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+        loop {
+            let (class, body) = tokio::time::timeout(
+                WITHIN,
+                maknae_proto::read_frame_zeroizing(&mut front.client, &caps),
+            )
+            .await
+            .expect("the poll is answered")
+            .unwrap_or_else(|e| panic!("{e:?} {:?}", reasons(&records)));
+            assert_eq!(class, FrameClass::Control);
+            match maknae_proto::decode_control_down(&body).unwrap() {
+                maknae_proto::ControlDown::State(reply) => return reply,
+                maknae_proto::ControlDown::Ring => {}
+            }
         }
     }
 
@@ -1807,7 +1868,7 @@ impl Front {
 /// A tool run in flight: its front end, its tunnel and its invocation at the runner.
 struct Launched {
     front: Front,
-    tunnel: tokio::net::TcpStream,
+    tunnel: Option<tokio::net::TcpStream>,
     invocation: InvocationId,
 }
 
@@ -1838,7 +1899,9 @@ impl Launched {
             !matches!(exit, Some(RunDown::Exit(WireExit::Code(_)))),
             "the runner's exit after the stop reached the front end: {exit:?}"
         );
-        assert!(closed(&mut self.tunnel).await, "the tunnel is closed");
+        if let Some(tunnel) = self.tunnel.as_mut() {
+            assert!(closed(tunnel).await, "the tunnel is closed");
+        }
         until("the runner holds the launch no more", || {
             !runner.running(&self.invocation)
         })
@@ -1847,13 +1910,15 @@ impl Launched {
 
     /// It is not cut: the tunnel still carries bytes and the runner still holds it.
     async fn runs(&mut self, runner: &Runner) {
-        self.tunnel.write_all(b"ping").await.unwrap();
-        let mut back = [0u8; 4];
-        tokio::time::timeout(WITHIN, self.tunnel.read_exact(&mut back))
-            .await
-            .expect("the tunnel answers")
-            .unwrap();
-        assert_eq!(&back, b"ping");
+        if let Some(tunnel) = self.tunnel.as_mut() {
+            tunnel.write_all(b"ping").await.unwrap();
+            let mut back = [0u8; 4];
+            tokio::time::timeout(WITHIN, tunnel.read_exact(&mut back))
+                .await
+                .expect("the tunnel answers")
+                .unwrap();
+            assert_eq!(&back, b"ping");
+        }
         assert!(
             runner.running(&self.invocation),
             "the runner holds the launch"
@@ -1974,7 +2039,7 @@ async fn a_stop_issued_while_a_member_is_down_is_applied_when_it_returns() {
     host.egress.stop();
 
     host.contain(me());
-    host.egress.serve(&host.pki, None);
+    host.egress.serve(&host.pki, (None, None));
 
     host.applied_past(&Component::Egress, before, &Resource::User(me()))
         .await;
@@ -2573,4 +2638,386 @@ async fn after_an_undecodable_state_each_member_recovers_on_the_next_send() {
         maknae_proto::EgressSocketReply::RefusedBeforeSend,
         "egress takes the uncontained person's work again"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_stop_by_injection_is_applied_by_every_component() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    host.claimed("hobi").await;
+    let members = [
+        Component::Runner(Audience::People),
+        Component::Runner(Audience::Agents),
+        Component::Egress,
+        Component::Proxy,
+    ];
+    let before = host.generations(&members);
+    let persons = host
+        .launch(host.person_session(me()), None, &host.people)
+        .await;
+    let agents = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    let mut turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
+
+    host.people.exit_held(1).await;
+    host.agents.exit_held(1).await;
+    host.admission.desired.inject_site(true);
+    host.refresh();
+    host.people.release_output();
+    host.agents.release_output();
+
+    for (c, above) in members.iter().zip(before) {
+        host.applied_past(c, above, &Resource::Site).await;
+    }
+    assert!(host
+        .agent_applies("hobi")
+        .await
+        .contains(&AgentResource::Site));
+    assert_eq!(
+        egress_frame(
+            &host.egress.frames,
+            persons_scope(SUGA_UID),
+            &host.provider.endpoint
+        ),
+        maknae_proto::EgressSocketReply::Stopped,
+        "egress refuses everyone's work"
+    );
+    assert!(turn.ended().await, "the turn ends");
+    persons.cut(&host.people).await;
+    agents.cut(&host.agents).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_member_that_never_answers_changes_no_other_members_outcome() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    let launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    host.proxy.dial.mute();
+    let proxy_before = host
+        .applied(&Component::Proxy)
+        .expect("the proxy is linked")
+        .1;
+
+    host.agents.exit_held(1).await;
+    host.stop_task(&task).await;
+    host.contain(SUGA_UID);
+    host.agents.release_output();
+
+    let others = [Component::Runner(Audience::Agents), Component::Egress];
+    host.cut_applied(&run, &others).await;
+    for c in [Component::Runner(Audience::People), Component::Egress] {
+        host.applied_past(&c, 0, &Resource::User(SUGA_UID)).await;
+    }
+    let (generation, applied) = host.applied(&Component::Proxy).unwrap();
+    assert!(generation > proxy_before, "the proxy is sent the stop");
+    assert_eq!(applied, proxy_before, "and never answers");
+    assert!(
+        host.control()
+            .owed(&task)
+            .is_some_and(|o| o.contains(&Component::Proxy)),
+        "it still owes the cut"
+    );
+    launched.cut(&host.agents).await;
+}
+
+/// A forge whose mint has issued one token when it starts, then waits for its frame's stop; it
+/// counts the tokens revoked.
+struct Forge {
+    config: maknae_config::MintingConfig,
+    minting: AtomicBool,
+    revoked: AtomicUsize,
+}
+
+impl Forge {
+    fn new() -> Arc<Forge> {
+        Arc::new(Forge {
+            config: maknae_config::MintingConfig {
+                vault: maknae_config::MintVault {
+                    approle_mount: "approle".into(),
+                },
+                github_apps: BTreeMap::from([(
+                    "deploy".to_string(),
+                    maknae_config::GithubAppConfig {
+                        app_id: 1,
+                        installation_id: 2,
+                        host: "github.example".into(),
+                        api: maknae_config::ApiBase::parse("https://api.github.example").unwrap(),
+                        transit_mount: "transit".into(),
+                        transit_key: "deploy-app".into(),
+                    },
+                )]),
+            },
+            minting: AtomicBool::new(false),
+            revoked: AtomicUsize::new(0),
+        })
+    }
+}
+
+/// Polls `stopped` until it holds or the bound passes.
+fn wait_stopped(stopped: &dyn Fn() -> bool) {
+    let by = Instant::now() + WITHIN;
+    while !stopped() && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+impl maknae_egress::serve::MintFrames for Forge {
+    fn config(&self) -> Result<&maknae_config::MintingConfig, &'static str> {
+        Ok(&self.config)
+    }
+
+    fn mint(
+        &self,
+        admitted: &maknae_deputy::mint::admit::AdmittedMint<'_>,
+        stopped: &dyn Fn() -> bool,
+    ) -> (
+        maknae_deputy::mint::minter::MintOutcome,
+        maknae_deputy::mint::minter::LiveTokens,
+    ) {
+        let token = maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new(
+            "sentinel-875-minted".into(),
+        ))
+        .unwrap();
+        self.minting.store(true, Ordering::SeqCst);
+        wait_stopped(stopped);
+        (
+            maknae_deputy::mint::minter::MintOutcome::Stopped,
+            maknae_deputy::mint::minter::LiveTokens {
+                api: admitted.app.api.clone(),
+                label: String::new(),
+                tokens: vec![token],
+            },
+        )
+    }
+
+    fn revoke(
+        &self,
+        _: &maknae_proto::RevokeRequest,
+        _: &AgentId,
+        _: &maknae_config::GithubAppConfig,
+    ) -> maknae_proto::RevokeReply {
+        maknae_proto::RevokeReply::AlreadyGone
+    }
+
+    fn revoke_all(&self, live: maknae_deputy::mint::minter::LiveTokens) {
+        self.revoked.fetch_add(live.tokens.len(), Ordering::SeqCst);
+    }
+}
+
+fn tasks_scope(uid: u32, id: &str, run: TaskRun) -> maknae_proto::desired::WorkScope {
+    maknae_proto::desired::WorkScope {
+        uid,
+        agent: Some(id.into()),
+        task: Some(run),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mint_in_flight_is_stopped_and_its_tokens_revoked() {
+    let host = Host::start(&["hobi"]).await;
+    let forge = Forge::new();
+    host.egress.stop();
+    host.egress.serve(
+        &host.pki,
+        (
+            Some(Arc::clone(&forge) as Arc<dyn maknae_egress::serve::MintFrames>),
+            None,
+        ),
+    );
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    let frame = maknae_proto::EgressFrame::Mint(maknae_proto::MintRequest {
+        task: task.to_string(),
+        agent: "hobi".into(),
+        scope: tasks_scope(HOBI_UID, "hobi", run),
+        class: "git-write".into(),
+        kind: "github-app-installation".into(),
+        app: "deploy".into(),
+        sets: vec![maknae_proto::PermissionSet {
+            repositories: vec!["o-r".into()],
+            permissions: BTreeMap::from([(
+                maknae_proto::GithubPermission::Contents,
+                maknae_proto::AccessLevel::Write,
+            )]),
+        }],
+    });
+    let frames = host.egress.frames.clone();
+    let mint = tokio::task::spawn_blocking(move || egress_send(&frames, &frame));
+    until("the mint is in flight", || {
+        forge.minting.load(Ordering::SeqCst)
+    })
+    .await;
+
+    host.stop_task(&task).await;
+
+    assert_eq!(
+        mint.await.unwrap(),
+        maknae_proto::EgressSocketReply::StoppedInFlight
+    );
+    until("its token is revoked", || {
+        forge.revoked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    host.cut_applied(&run, &[Component::Egress]).await;
+}
+
+/// A forge whose reach check waits for its frame's stop.
+#[derive(Default)]
+struct Reach {
+    checking: AtomicBool,
+}
+
+impl maknae_egress::serve::ReachFrames for Reach {
+    fn reach(
+        &self,
+        _: &maknae_proto::ReachRequest,
+        stopped: &dyn Fn() -> bool,
+    ) -> maknae_proto::ReachReply {
+        self.checking.store(true, Ordering::SeqCst);
+        wait_stopped(stopped);
+        maknae_proto::ReachReply::NoForgeCredential
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_a_reach_check_reaches_egress_on_a_host_with_no_providers() {
+    let host = Host::start(&[]).await;
+    let reach = Arc::new(Reach::default());
+    host.egress.stop();
+    host.egress.serve(
+        &host.pki,
+        (
+            None,
+            Some(Arc::clone(&reach) as Arc<dyn maknae_egress::serve::ReachFrames>),
+        ),
+    );
+    let me_name = common::euid_name();
+    let request = maknae_proto::ReachRequest::new(
+        "github.com".into(),
+        "github".into(),
+        20_000,
+        maknae_proto::ReachSide::Tasker {
+            tasker: me_name.clone(),
+            expected_path: format!("maknae/users/{me_name}/forges/github.com"),
+            key_field: "token".into(),
+            nonce: "0123456789abcdef0123456789abcdef".into(),
+            sealed: maknae_proto::SealedKey::new(vec![7; 200]).unwrap(),
+        },
+        vec![maknae_proto::RepoAsk {
+            base: "o/r".into(),
+            change: None,
+            head: None,
+        }],
+        persons_scope(me()),
+    )
+    .unwrap();
+    let frames = host.egress.frames.clone();
+    let check = tokio::task::spawn_blocking(move || {
+        egress_send(&frames, &maknae_proto::EgressFrame::Reach(request))
+    });
+    until("the reach check is in flight", || {
+        reach.checking.load(Ordering::SeqCst)
+    })
+    .await;
+
+    host.contain(me());
+
+    assert_eq!(
+        check.await.unwrap(),
+        maknae_proto::EgressSocketReply::StoppedInFlight
+    );
+    host.applied_past(&Component::Egress, 0, &Resource::User(me()))
+        .await;
+}
+
+/// `until`, for a wait the control plane's own clock sets: past the misses that make a member
+/// lost.
+async fn until_lost(what: &str, cond: impl FnMut() -> bool) {
+    let by = maknae_proto::CONTROL_POLL_EVERY * (maknae_proto::desired::CONTROL_MISSED_MAX + 3);
+    until_within(what, by, cond).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_hundred_stops_while_the_proxy_never_started_leave_the_agent_working_everywhere_else()
+{
+    let host = Host::start_with(&["hobi"], |h| h.proxy_up = false).await;
+    let hobi = Resource::Agent("hobi".into());
+    let mut runs = Vec::new();
+    for n in 0..300 {
+        let task = host.submit("hobi", "a").await;
+        let run = host.claimed("hobi").await;
+        host.stop_task(&task).await;
+        runs.push(run);
+        if n % 50 == 49 {
+            host.agent_applies("hobi").await;
+            let stopped: Vec<TaskId> = runs[n - 49..].iter().map(|r| r.task).collect();
+            host.collect_through(None, &stopped).await;
+        }
+    }
+    let others = [Component::Runner(Audience::Agents), Component::Egress];
+    until("every other member applies every cut", || {
+        runs.iter().all(|r| {
+            host.control()
+                .owed(&r.task)
+                .is_none_or(|o| others.iter().all(|c| !o.contains(c)))
+        })
+    })
+    .await;
+    until_lost("the proxy is lost", || {
+        host.control().lost(&Component::Proxy) == Some(true)
+    })
+    .await;
+    let folded = host
+        .admission
+        .desired
+        .member(&Component::Proxy)
+        .borrow()
+        .clone();
+    assert!(
+        folded.stopped.contains(&hobi),
+        "the proxy alone is told the agent"
+    );
+    for c in others {
+        assert!(!host
+            .admission
+            .desired
+            .member(&c)
+            .borrow()
+            .stopped
+            .contains(&hobi));
+    }
+    assert!(!host.admission.desired.kernel().borrow().contains(&hobi));
+
+    let task = host.submit("hobi", "b").await;
+    assert_eq!(host.claimed("hobi").await.task, task);
+    let mut launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    let _turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
+    launched.runs(&host.agents).await;
+
+    let kernel = host.dir.path().join("proxy-kernel.sock");
+    host.proxy.serve(&host.pki, &kernel).await;
+    until("the proxy applies the agent's stop", || {
+        host.applied(&Component::Proxy)
+            .is_some_and(|(_, a)| a >= folded.generation)
+    })
+    .await;
+    host.applied_where(
+        &Component::Proxy,
+        folded.generation,
+        "exact, without the agent",
+        |set| !set.contains(&hobi),
+    )
+    .await;
+    assert!(runs.iter().all(|r| {
+        host.control()
+            .owed(&r.task)
+            .is_none_or(|o| !o.contains(&Component::Proxy))
+    }));
+    assert_eq!(host.control().lost(&Component::Proxy), Some(false));
 }
