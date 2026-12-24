@@ -537,11 +537,11 @@ files = [
   # #629: the task driver. Reporting a task it did not finish, or working on after
   # the kernel answered Held, is false assurance to the tasker.
   "crates/maknae-agent/src/task_driver.rs",
-  # #746: the driver's halt. A Stop that cuts another task, or a halt that
-  # latches, ends work the kernel never asked to stop.
-  "crates/maknae-agent/src/halt.rs",
-  # #746: the notice poller. A refusal read as a failure keeps a contained agent
-  # working; any other failure read as a refusal holds every task on a blip.
+  # #773: the agent's stops. A stop that does not latch, or an applied reported while
+  # covered work runs or a claim is out, lets the agent act under a stop it acknowledged.
+  "crates/maknae-agent/src/stops.rs",
+  # #746, #875: the state poller. A refusal or an undecodable state read as a passing
+  # failure keeps a contained agent working; any other failure read as one stops every task.
   "crates/maknae-agent/src/notice.rs",
   # #609: task_agent. A wait read as a report, or a report acknowledged before it is
   # stored, tells the tasking model work was done that it cannot use.

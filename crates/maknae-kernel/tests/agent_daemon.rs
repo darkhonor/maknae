@@ -7,8 +7,8 @@ mod runner;
 use common::Records;
 use maknae_agent::budget::ContextBudget;
 use maknae_agent::drive::Budget;
-use maknae_agent::halt::HaltSender;
-use maknae_agent::notice::poll_notices;
+use maknae_agent::notice::poll_state;
+use maknae_agent::stops::StopsSender;
 use maknae_agent::task_driver::{
     Clock, DriverConfig, DriverEvent, Ending, PersonaMode, ShutdownHandle, TaskDriver,
 };
@@ -1054,7 +1054,7 @@ type Plane = AgentPlane<AgentKeys<Vault>, Personas, KernelDial>;
 
 struct Daemon {
     shutdown: ShutdownHandle,
-    halt: HaltSender,
+    stops: StopsSender,
     events: Arc<Mutex<Vec<DriverEvent>>>,
     ticks: Ticks,
     running: tokio::task::JoinHandle<()>,
@@ -1229,11 +1229,16 @@ fn start_holding(
         },
     );
     let shutdown = driver.shutdown_handle();
-    let halt = driver.halt_handle();
+    let stops = driver.stops_handle();
+    stops.replace(maknae_proto::desired::State {
+        epoch: 1,
+        generation: 0,
+        stopped: vec![],
+    });
     let running = tokio::spawn(async move { driver.run().await });
     Daemon {
         shutdown,
-        halt,
+        stops,
         events,
         ticks,
         running,
@@ -2184,10 +2189,10 @@ fn start_poller(w: &World, model: &Arc<Model>, d: &Daemon) -> Poller {
         steps: Arc::new(tokio::sync::Semaphore::new(0)),
     };
     let failures: Arc<Mutex<Vec<String>>> = Arc::default();
-    let (mut c, f, halt) = (clock.clone(), Arc::clone(&failures), d.halt.clone());
+    let (mut c, f, stops) = (clock.clone(), Arc::clone(&failures), d.stops.clone());
     let running = tokio::spawn(async move {
         let mut failed = move |e| f.lock().unwrap().push(e);
-        poll_notices(&mut link, &mut c, &halt, &mut failed).await
+        poll_state(&mut link, &mut c, &stops, &mut failed).await
     });
     Poller {
         clock,
