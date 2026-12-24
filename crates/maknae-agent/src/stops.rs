@@ -217,13 +217,16 @@ impl StopsSender {
         wake(wakers);
     }
 
-    /// A new control session: what was taken and applied is forgotten, so its first state is
-    /// taken whole whatever its generation; what is in force stays in force until then.
+    /// A new control session: what was taken, and a success reported, are forgotten, so its
+    /// first state is taken whole whatever its generation; a failure, and what is in force,
+    /// stay until then.
     pub fn session_opened(&self) {
         let mut h = lock(&self.0);
         h.taken = None;
         h.pending = None;
-        h.applied = Applied::Nothing;
+        if let Applied::Through(_) = h.applied {
+            h.applied = Applied::Nothing;
+        }
     }
 
     /// Cuts every step and refuses every claim until the next state, which is taken whole.

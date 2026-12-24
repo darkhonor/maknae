@@ -288,6 +288,28 @@ async fn an_undecodable_frame_stops_everything_and_reports_the_failure() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_undecodable_failure_the_kernel_never_read_is_answered_on_the_next_session() {
+    let failed = Applied::Failed {
+        generation: 3,
+        code: ApplyFailure::Undecodable,
+    };
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    let mut k = session(&seat, &fake);
+    k.send(state(E, 3)).await;
+    k.ack().await;
+    assert_eq!(k.ack().await, ack(E, 3, Applied::Through(3)));
+    let Kernel { mut io, session } = k;
+    io.write_all(&[0, 0, 0, 1, 0xff]).await.unwrap();
+    drop(io);
+    assert_eq!(
+        timeout(ANSWER_WITHIN, session).await.unwrap().unwrap(),
+        StandingEnd::Undecodable
+    );
+    let mut next = session_on(&seat, &fake, 1 << 20);
+    assert_eq!(next.exchange(beat()).await, ack(0, 3, failed));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_undecodable_frame_during_a_cut_stops_everything_at_once() {
     let (seat, fake) = (Arc::new(Seat::new()), Fake::holding());
     let mut k = session(&seat, &fake);

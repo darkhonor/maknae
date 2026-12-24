@@ -1016,6 +1016,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_undecodable_reply_is_reported_on_the_first_poll_of_the_next_session() {
+        let (link, mut conns, _) = kernel(vec![true, true]);
+        let (sender, _stops) = stops();
+        let _p = poller(link, sender);
+        let mut first = next_conn(&mut conns).await;
+        next_ack(&mut first).await;
+        reply(&mut first, nothing(3)).await;
+        down(&mut first, ControlDown::Ring).await;
+        assert_eq!(next_ack(&mut first).await, ack(7, 3, Applied::Through(3)));
+        write_frame(&mut first, FrameClass::Control, &[0xff])
+            .await
+            .unwrap();
+        let mut second = next_conn(&mut conns).await;
+        let failed = Applied::Failed {
+            generation: 3,
+            code: maknae_proto::desired::ApplyFailure::Undecodable,
+        };
+        assert_eq!(next_ack(&mut second).await, ack(0, 3, failed));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_poll_dropped_before_its_reply_leaves_no_stream_for_the_next_poll() {
         let (mut link, mut conns, dials) = kernel(vec![true, true]);
         let (to_kernel, mut told) = mpsc::unbounded_channel::<()>();
