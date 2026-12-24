@@ -1919,12 +1919,14 @@ async fn nine_unopened_connections_do_not_block_a_tenth_for_longer_than_the_hand
     for _ in 0..2 {
         unopened.push(UnixStream::connect(&h.order_path).await.unwrap());
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let began = std::time::Instant::now();
-    assert!(
-        h.dial_as(&Plane::Kernel.uri_san(TD)).await.is_err(),
-        "every opening permit is held"
-    );
+    while h.dial_as(&Plane::Kernel.uri_san(TD)).await.is_ok() {
+        assert!(
+            began.elapsed() < HANDSHAKE_WITHIN,
+            "every opening permit was never held"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let served = loop {
         if let Ok(stream) = h.dial_as(&Plane::Kernel.uri_san(TD)).await {
             break stream;
