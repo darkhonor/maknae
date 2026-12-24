@@ -3168,10 +3168,7 @@ mod tests {
             }
         };
         let control = || Some(AttrValue::Str(maknae_security::PLANE_CONTROL.into()));
-        let polls = [
-            maknae_security::CONTROL_OP_NOTICE_POLL,
-            maknae_security::CONTROL_OP_STATE_POLL,
-        ];
+        let polls = [maknae_security::CONTROL_OP_STATE_POLL];
         let poll = |op| request(control(), Some(maknae_security::CHANNEL_AGENT), Some(op));
         let auth_over = |src: &PolicySource| {
             BasicAuthorizer::from_snapshot(principal(), paths(), test_digest, compiled(src))
@@ -3217,7 +3214,6 @@ mod tests {
                 ] {
                     for op in [
                         None,
-                        Some(maknae_security::CONTROL_OP_NOTICE_POLL),
                         Some(maknae_security::CONTROL_OP_STATE_POLL),
                         Some("reboot"),
                     ] {

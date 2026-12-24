@@ -26,7 +26,7 @@ maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
 maknae-proto = { path = "../../crates/maknae-proto" }
 maknae-vault = { path = "../../crates/maknae-vault" }
 # Pinned by rev so a push to the engine's default branch cannot change what ships.
-microkosmos-proxy-engine = { git = "https://github.com/darkhonor/microkosmos-proxy-engine", rev = "96c361a5c76731c6491d9cfa25794a23eb8f1ca2" }
+microkosmos-proxy-engine = { git = "https://github.com/darkhonor/microkosmos-proxy-engine", rev = "746954b873cb5dadbbf057d8b7b811c919a930d6" }
 # The engine's seams name http 1.x's StatusCode, HeaderValue and HeaderName.
 http = "1"
 # The version maknae-egress pins: it hands back the socket systemd passes as an owned listener.

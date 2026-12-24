@@ -1269,6 +1269,8 @@ dependencies = [
  "maknae-classification-aus",
  "maknae-config",
  "maknae-crypto",
+ "maknae-deputy",
+ "maknae-egress",
  "maknae-forge",
  "maknae-graph",
  "maknae-io",
@@ -1279,6 +1281,7 @@ dependencies = [
  "maknae-msgs",
  "maknae-plane",
  "maknae-proto",
+ "maknae-proxy",
  "maknae-seal",
  "maknae-security",
  "maknae-spif",
@@ -1562,7 +1565,7 @@ dependencies = [
 [[package]]
 name = "microkosmos-proxy-engine"
 version = "0.1.0"
-source = "git+https://github.com/darkhonor/microkosmos-proxy-engine?rev=96c361a5c76731c6491d9cfa25794a23eb8f1ca2#96c361a5c76731c6491d9cfa25794a23eb8f1ca2"
+source = "git+https://github.com/darkhonor/microkosmos-proxy-engine?rev=746954b873cb5dadbbf057d8b7b811c919a930d6#746954b873cb5dadbbf057d8b7b811c919a930d6"
 dependencies = [
  "base64 0.23.1",
  "bytes",

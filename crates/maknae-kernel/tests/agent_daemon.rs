@@ -3501,3 +3501,157 @@ async fn a_front_end_reattaches_after_a_kernel_restart() {
     assert_eq!(ordered(&w).len(), 1);
     assert_eq!(runner_of(&w).seen(|s| s.reattaches.clone()), [invocation]);
 }
+
+fn hobi_component() -> maknae_kernel::desired::Component {
+    maknae_kernel::desired::Component::Agent {
+        agent: maknae_config::AgentId::parse("hobi").unwrap(),
+        uid: HOBI_UID,
+    }
+}
+
+/// Puts a stop of everything in force, or lifts it, on every component the kernel holds.
+fn site(w: &World, on: bool) {
+    let desired = w.agents().desired;
+    desired.inject_site(on);
+    desired.publish(&maknae_kernel::StopFacts::default(), Vec::new());
+}
+
+/// The control block of each state poll recorded after `from`: generation and what it claimed.
+fn polled_after(w: &World, from: usize) -> Vec<(u64, Option<u64>)> {
+    after(w, from)
+        .into_iter()
+        .filter(|r| r.action == "agent.control")
+        .filter_map(|r| r.control.map(|c| (c.generation, c.applied)))
+        .collect()
+}
+
+/// The agent's driver goes on ticking for a while and, with a stop of everything applied,
+/// asks for no task.
+async fn claims_nothing(w: &World, d: &Daemon, model: &Arc<Model>, from: usize) {
+    let idle = d.ticks.slept().len() + 50;
+    d.until("the driver waits without claiming", |d| {
+        d.ticks.slept().len() >= idle
+    })
+    .await;
+    let claims: Vec<_> = after(w, from)
+        .into_iter()
+        .filter(|r| r.action == "session.task")
+        .map(|r| (r.outcome.result, r.outcome.reason))
+        .collect();
+    assert!(claims.is_empty(), "{claims:?}");
+    assert!(model.prompts().is_empty());
+    assert_eq!(violations(w), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_passed_ahead_that_returns_at_the_generation_it_holds_takes_its_state() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-returns", HOBI_POLICY);
+    let model = Model::script(vec![answer("sentinel-875-never-asked")]);
+    let d = start(&w, &model);
+    d.poller.until_polls(1).await;
+    for on in [true, false] {
+        site(&w, on);
+        d.poller.poll_once().await;
+    }
+    d.until("the first kernel's second generation is applied", |d| {
+        d.stops.ack().applied == maknae_proto::desired::Applied::Through(2)
+    })
+    .await;
+    crash_out_of_reach(&w);
+    w.kernel.lock().unwrap().control_down = false;
+    d.poller.step();
+    d.until("the agent is passed ahead by the restarted kernel", |d| {
+        let ack = d.stops.ack();
+        ack.epoch == 2 && ack.applied == maknae_proto::desired::Applied::Through(3)
+    })
+    .await;
+    let kernel = w.agents().desired;
+    let sessions = w.tap.opened(ChannelPlane::Control);
+    kernel.reconcile(std::collections::BTreeSet::new());
+    d.poller.step();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !w.snapshot().iter().any(|r| {
+        r.outcome.reason == format!("state poll: agent hobi on uid {HOBI_UID} is not held")
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unheld poll was never refused"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    kernel.reconcile([maknae_kernel::desired::Component::Egress].into());
+    kernel.inject_site(true);
+    kernel.publish(&maknae_kernel::StopFacts::default(), Vec::new());
+    let from = w.snapshot().len();
+    kernel.reconcile([hobi_component()].into());
+    let returned = kernel.agent(&maknae_config::AgentId::parse("hobi").unwrap(), HOBI_UID);
+    let returned = returned.unwrap();
+    assert_eq!(
+        (returned.generation, returned.stopped.clone()),
+        (3, vec![maknae_proto::desired::AgentResource::Site]),
+        "the returning state lands on the generation the agent holds"
+    );
+    w.submit("sentinel-875-after-the-return").await;
+    let submitted = w.snapshot().len();
+    d.until("the agent reconnects and polls", |_| {
+        w.tap.opened(ChannelPlane::Control) > sessions && !polled_after(&w, from).is_empty()
+    })
+    .await;
+    assert_eq!(
+        polled_after(&w, from)[0],
+        (3, None),
+        "the new session's first poll claims nothing applied"
+    );
+    claims_nothing(&w, &d, &model, submitted).await;
+    d.until("the returned state is applied", |d| {
+        d.stops.ack().applied == maknae_proto::desired::Applied::Through(3)
+    })
+    .await;
+    w.kernel.lock().unwrap().down = 0;
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_reconnect_keeps_the_stop_in_force_claims_nothing_and_applies_it_again() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-reconnect", HOBI_POLICY);
+    let model = Model::script(vec![answer("sentinel-875-never-asked")]);
+    let d = start(&w, &model);
+    d.poller.until_polls(1).await;
+    site(&w, true);
+    d.poller.poll_once().await;
+    let g = w
+        .agents()
+        .desired
+        .agent(&maknae_config::AgentId::parse("hobi").unwrap(), HOBI_UID)
+        .unwrap()
+        .generation;
+    d.until("the stop of everything is applied", |d| {
+        d.stops.ack().applied == maknae_proto::desired::Applied::Through(g)
+    })
+    .await;
+    w.submit("sentinel-875-while-stopped").await;
+    let from = w.snapshot().len();
+    let sessions = w.tap.opened(ChannelPlane::Control);
+    for served in w.kernel.lock().unwrap().served.drain(..) {
+        served.abort();
+    }
+    d.poller.step();
+    d.until("the agent reconnects and polls", |_| {
+        w.tap.opened(ChannelPlane::Control) > sessions
+            && polled_after(&w, from).iter().any(|(_, a)| a.is_none())
+    })
+    .await;
+    assert!(
+        polled_after(&w, from).contains(&(g, None)),
+        "the new session's first poll claims nothing applied: {:?}",
+        polled_after(&w, from)
+    );
+    claims_nothing(&w, &d, &model, from).await;
+    d.until("the stop is applied again", |d| {
+        d.stops.ack().applied == maknae_proto::desired::Applied::Through(g)
+    })
+    .await;
+    d.stop().await;
+}

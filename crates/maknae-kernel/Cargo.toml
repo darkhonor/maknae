@@ -80,5 +80,10 @@ maknae-seal = { path = "../maknae-seal" }
 # #807: the launch helper's renderer, driven over launches the kernel builds and seals
 # (tests/launch_render.rs). DEV-ONLY, as maknae-agent above.
 maknae-launch = { path = "../../bins/maknae-launch" }
+# #875: the real egress daemon and proxy, driven by the real kernel control plane
+# (tests/desired_state.rs). DEV-ONLY, as maknae-agent above.
+maknae-egress = { path = "../../bins/maknae-egress", features = ["test-support"] }
+maknae-proxy = { path = "../../bins/maknae-proxy", features = ["test-support"] }
+maknae-deputy = { path = "../maknae-deputy" }
 # signal: the mount fixtures sweep entries whose test process is gone (`kill(pid, 0)`).
 nix = { version = "0.32", default-features = false, features = ["user", "poll", "socket", "signal"] }

@@ -881,7 +881,6 @@ pub fn build_authz_request(
 
 pub(crate) fn control_op(verb: &maknae_proto::ControlVerb) -> &'static str {
     match verb {
-        maknae_proto::ControlVerb::NoticePoll {} => maknae_security::CONTROL_OP_NOTICE_POLL,
         maknae_proto::ControlVerb::StatePoll { .. } => maknae_security::CONTROL_OP_STATE_POLL,
     }
 }
@@ -1016,7 +1015,7 @@ pub(crate) fn build_kernel_request(
     }
 }
 
-/// A notice poll's decision, or why none was made.
+/// A state poll's decision, or why none was made.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ControlOutcome {
     Decided {
@@ -1033,7 +1032,6 @@ pub(crate) enum ControlOutcome {
 /// the state it is answered with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlReply {
-    Notices,
     State(maknae_proto::desired::Ack),
     Contained(maknae_proto::desired::Ack),
     Unauthorized,
@@ -1041,8 +1039,8 @@ pub(crate) enum ControlReply {
 }
 
 /// `Unauthorized` only for a refusal the agent must act on: it is no longer enrolled as the
-/// uid its leaf was admitted under, which a permit does not override, or it is contained and
-/// polled for notices. A contained agent's state poll is answered with its state.
+/// uid its leaf was admitted under, which a permit does not override. A contained agent's
+/// state poll is answered with its state.
 pub(crate) fn control_reply(
     outcome: &ControlOutcome,
     enrolled_now: bool,
@@ -1055,30 +1053,27 @@ pub(crate) fn control_reply(
         ControlOutcome::Decided { verdict, role } => (verdict, *role),
     };
     let ack = match verb {
-        ControlVerb::NoticePoll {} => None,
         ControlVerb::StatePoll {
             epoch,
             received,
             applied,
-        } => Some(maknae_proto::desired::Ack {
+        } => maknae_proto::desired::Ack {
             epoch: *epoch,
             received: *received,
             applied: *applied,
-        }),
+        },
     };
     match verdict {
         Verdict::Permit { .. } if !enrolled_now => ControlReply::Unauthorized,
-        Verdict::Permit { obligations } => match (discharge_plan(obligations), ack) {
-            (Ok(()), None) => ControlReply::Notices,
-            (Ok(()), Some(ack)) => ControlReply::State(ack),
-            (Err(_), _) => ControlReply::None,
+        Verdict::Permit { obligations } => match discharge_plan(obligations) {
+            Ok(()) => ControlReply::State(ack),
+            Err(_) => ControlReply::None,
         },
         Verdict::Deny { .. } | Verdict::NotApplicable { .. } | Verdict::Indeterminate => {
-            match (enrolled_now, role == Some("adversary"), ack) {
-                (false, _, _) => ControlReply::Unauthorized,
-                (true, true, Some(ack)) => ControlReply::Contained(ack),
-                (true, true, None) => ControlReply::Unauthorized,
-                (true, false, _) => ControlReply::None,
+            match (enrolled_now, role == Some("adversary")) {
+                (false, _) => ControlReply::Unauthorized,
+                (true, true) => ControlReply::Contained(ack),
+                (true, false) => ControlReply::None,
             }
         }
     }
@@ -1290,13 +1285,12 @@ mod tests {
             received: 4,
             applied: Applied::Through(3),
         };
-        let notice = ControlVerb::NoticePoll {};
         let state = ControlVerb::StatePoll {
             epoch: ack.epoch,
             received: ack.received,
             applied: ack.applied,
         };
-        for verb in [&notice, &state] {
+        for verb in [&state] {
             for reason in [
                 "authorization decision circuit breaker open",
                 "authorization decision blocking worker budget exhausted",
@@ -1320,14 +1314,11 @@ mod tests {
                 }
             }
         }
-        for (verb, released, contained) in [
-            (&notice, ControlReply::Notices, ControlReply::Unauthorized),
-            (
-                &state,
-                ControlReply::State(ack),
-                ControlReply::Contained(ack),
-            ),
-        ] {
+        for (verb, released, contained) in [(
+            &state,
+            ControlReply::State(ack),
+            ControlReply::Contained(ack),
+        )] {
             for (enrolled, released, unhonorable, contained) in [
                 (true, released, ControlReply::None, contained),
                 (
@@ -1476,7 +1467,11 @@ mod tests {
         let r = build_control_request(
             2001,
             &hobi,
-            &maknae_proto::ControlVerb::NoticePoll {},
+            &maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
             maknae_security::Lane::Local,
         );
         let mut subject = maknae_security::Attributes::new();
@@ -1489,12 +1484,8 @@ mod tests {
         assert_eq!(r.action.0, "agent.control");
         let mut context = maknae_security::Attributes::new();
         context.insert(CONTEXT_DAC_LANE, s("local"));
-        context.insert(CONTEXT_CONTROL_OP, s("notice_poll"));
+        context.insert(CONTEXT_CONTROL_OP, s("state_poll"));
         assert_eq!(r.context.0, context);
-        assert_eq!(
-            control_op(&maknae_proto::ControlVerb::NoticePoll {}),
-            "notice_poll"
-        );
         assert_eq!(
             control_op(&maknae_proto::ControlVerb::StatePoll {
                 epoch: 0,

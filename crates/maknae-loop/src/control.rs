@@ -4,13 +4,13 @@
 //! `maknae_agent::notice::read_reply`.
 use crate::plane::Dial;
 use crate::send::class_wait;
-use maknae_agent::notice::{read_reply, ControlPlane, PollAnswer, PollFailure};
+use maknae_agent::notice::{read_reply, AckSource, ControlPlane, PollAnswer, PollFailure};
 use maknae_config::TransportConfig;
-use maknae_proto::desired::{Ack, AgentResource, State};
+use maknae_proto::desired::{AgentResource, State};
 use maknae_proto::{
     control_state_cap, decode_control_down, encode_control_request, read_next_frame_zeroizing,
-    write_frame, AgentNotice, ControlDown, ControlRequest, ControlVerb, FrameCaps, FrameClass,
-    ProtoError, ProtoFrameError, CONTROL_POLL_EVERY, PROTOCOL_VERSION,
+    write_frame, ControlDown, ControlRequest, ControlVerb, FrameCaps, FrameClass, ProtoError,
+    ProtoFrameError, CONTROL_POLL_EVERY, PROTOCOL_VERSION,
 };
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadHalf, WriteHalf};
@@ -20,7 +20,7 @@ pub const RECONNECT_FIRST: Duration = Duration::from_millis(100);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(5);
 
 enum Down {
-    Frame(ControlDown<AgentNotice>),
+    Frame(ControlDown),
     Undecodable,
 }
 
@@ -50,12 +50,10 @@ async fn read_downs<S: AsyncRead>(mut reader: ReadHalf<S>, downs: mpsc::Sender<D
     loop {
         let down = match read_next_frame_zeroizing(&mut reader, &caps).await {
             Ok(None) | Err(ProtoFrameError::Truncated | ProtoFrameError::Io(_)) => return,
-            Ok(Some((FrameClass::Control, frame))) => {
-                match decode_control_down::<AgentNotice>(&frame) {
-                    Ok(down) => Down::Frame(down),
-                    Err(_) => Down::Undecodable,
-                }
-            }
+            Ok(Some((FrameClass::Control, frame))) => match decode_control_down(&frame) {
+                Ok(down) => Down::Frame(down),
+                Err(_) => Down::Undecodable,
+            },
             Ok(Some((FrameClass::Attempt | FrameClass::Prompt | FrameClass::LaunchInput, _)))
             | Err(
                 ProtoFrameError::Oversize { .. }
@@ -122,12 +120,16 @@ where
 
     /// The session is out of `self` until its reply is read, so a poll dropped midway leaves
     /// no stream whose reply a later poll could take as its own. An answer that is not a
-    /// state, nor a refusal, is undecodable.
-    async fn poll(&mut self, ack: Ack) -> Result<(Answered, Session<D::Stream>), PollFailure> {
-        let mut session = match self.session.take() {
-            Some(session) => session,
-            None => connect(&self.dial, &self.transport).await?,
+    /// state, nor a refusal, is undecodable. `ack` is read once the session is known.
+    async fn poll(
+        &mut self,
+        ack: impl AckSource,
+    ) -> Result<(Answered, Session<D::Stream>), PollFailure> {
+        let (mut session, opened) = match self.session.take() {
+            Some(session) => (session, false),
+            None => (connect(&self.dial, &self.transport).await?, true),
         };
+        let ack = ack.read(opened);
         let t = &self.transport;
         let body = encode_control_request(&ControlRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -150,12 +152,6 @@ where
             loop {
                 match session.downs.recv().await {
                     Some(Down::Frame(ControlDown::State(reply))) => return Ok(reply.result),
-                    Some(Down::Frame(ControlDown::Reply(reply))) => {
-                        return match reply.result {
-                            Err(e) => Ok(Err(e)),
-                            Ok(_) => Err(PollFailure::Undecodable),
-                        }
-                    }
                     Some(Down::Frame(ControlDown::Ring)) => *rung = true,
                     Some(Down::Undecodable) => return Err(PollFailure::Undecodable),
                     None => return Err(PollFailure::Closed),
@@ -172,7 +168,7 @@ impl<D: Dial> ControlPlane for ControlLink<D>
 where
     D::Stream: 'static,
 {
-    async fn state_poll(&mut self, ack: Ack) -> PollAnswer {
+    async fn state_poll(&mut self, ack: impl AckSource) -> PollAnswer {
         let (reply, session) = match self.poll(ack).await {
             Ok(polled) => polled,
             Err(failure) => {
@@ -205,11 +201,9 @@ where
             match &mut self.session {
                 Some(session) => match session.downs.recv().await {
                     Some(Down::Frame(ControlDown::Ring)) => return,
-                    Some(
-                        Down::Frame(ControlDown::Reply(_) | ControlDown::State(_))
-                        | Down::Undecodable,
-                    )
-                    | None => self.session = None,
+                    Some(Down::Frame(ControlDown::State(_)) | Down::Undecodable) | None => {
+                        self.session = None
+                    }
                 },
                 None => {
                     tokio::time::sleep(self.backoff).await;
@@ -227,14 +221,14 @@ mod tests {
     use maknae_agent::notice::poll_state;
     use maknae_agent::stops::{stops, StopsSender};
     use maknae_agent::task_driver::Clock;
-    use maknae_proto::desired::{Applied, ResourceKind, TaskRun, AGENT_STOPPED_MAX};
-    use maknae_proto::{Notice, NoticeId, ProtoErrCode, TaskId};
+    use maknae_proto::desired::{Ack, Applied, ResourceKind, TaskRun, AGENT_STOPPED_MAX};
+    use maknae_proto::{ProtoErrCode, TaskId};
     use maknae_vault::VaultError;
     use std::future::Future;
     use std::sync::{Arc, Mutex};
 
     enum Reply {
-        Answer(Box<ControlDown<AgentNotice>>),
+        Answer(Box<ControlDown>),
         Frame(FrameClass, Vec<u8>),
         Header(u32, FrameClass),
         HeaderThenHangUp(u32),
@@ -327,7 +321,7 @@ mod tests {
                 };
                 match reply {
                     Reply::Answer(d) => {
-                        let body = maknae_proto::encode_control_down(&*d).unwrap();
+                        let body = maknae_proto::encode_control_down(&d).unwrap();
                         let _ = write_frame(&mut server, FrameClass::Control, &body).await;
                     }
                     Reply::Frame(class, body) => {
@@ -369,7 +363,7 @@ mod tests {
         }
     }
 
-    fn state_down(result: Result<State<AgentResource>, ProtoError>) -> ControlDown<AgentNotice> {
+    fn state_down(result: Result<State<AgentResource>, ProtoError>) -> ControlDown {
         ControlDown::State(maknae_proto::StateResponse {
             protocol_version: PROTOCOL_VERSION,
             result,
@@ -383,30 +377,8 @@ mod tests {
         }
     }
 
-    fn refusal_down(code: ProtoErrCode) -> ControlDown<AgentNotice> {
-        ControlDown::Reply(maknae_proto::ControlResponse {
-            protocol_version: PROTOCOL_VERSION,
-            result: Err(error(code)),
-        })
-    }
-
-    fn notices_down(notices: Vec<Notice<AgentNotice>>) -> ControlDown<AgentNotice> {
-        ControlDown::Reply(maknae_proto::ControlResponse {
-            protocol_version: PROTOCOL_VERSION,
-            result: Ok(notices),
-        })
-    }
-
-    fn answer(d: ControlDown<AgentNotice>) -> Reply {
+    fn answer(d: ControlDown) -> Reply {
         Reply::Answer(Box::new(d))
-    }
-
-    fn notice(n: u8) -> Notice<AgentNotice> {
-        Notice {
-            id: NoticeId([n; 16]),
-            task: Some(TaskId([n; 16])),
-            body: AgentNotice::Stop,
-        }
     }
 
     fn task_run(n: u8) -> TaskRun {
@@ -481,20 +453,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_in_either_frame_is_mapped_by_read_reply() {
-        let refused =
-            |code: ProtoErrCode| [refusal_down(code.clone()), state_down(Err(error(code)))];
-        for d in refused(ProtoErrCode::Unauthorized) {
-            let mut l = link(FakeControl::serving(answer(d)));
-            assert_eq!(l.state_poll(ACK).await, PollAnswer::Refused);
-        }
-        for d in refused(ProtoErrCode::Internal) {
-            let mut l = link(FakeControl::serving(answer(d)));
-            assert_eq!(
-                l.state_poll(ACK).await,
-                PollAnswer::Failed(PollFailure::Code(ProtoErrCode::Internal))
-            );
-        }
+    async fn a_refusal_is_mapped_by_read_reply() {
+        let mut l = link(FakeControl::serving(answer(state_down(Err(error(
+            ProtoErrCode::Unauthorized,
+        ))))));
+        assert_eq!(l.state_poll(ACK).await, PollAnswer::Refused);
+        let mut l = link(FakeControl::serving(answer(state_down(Err(error(
+            ProtoErrCode::Internal,
+        ))))));
+        assert_eq!(
+            l.state_poll(ACK).await,
+            PollAnswer::Failed(PollFailure::Code(ProtoErrCode::Internal))
+        );
     }
 
     #[tokio::test]
@@ -530,15 +500,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn notices_answering_a_state_poll_are_undecodable() {
-        let mut l = link(FakeControl::serving(answer(notices_down(vec![notice(1)]))));
-        assert_eq!(
-            l.state_poll(ACK).await,
-            PollAnswer::Failed(PollFailure::Undecodable)
-        );
     }
 
     #[tokio::test]
@@ -702,7 +663,6 @@ mod tests {
                 received,
                 applied,
             } => ack(epoch, received, applied),
-            other => panic!("not a state poll: {other:?}"),
         }
     }
 
@@ -712,7 +672,7 @@ mod tests {
         tokio::time::Instant::now()
     }
 
-    async fn down(k: &mut tokio::io::DuplexStream, d: ControlDown<AgentNotice>) {
+    async fn down(k: &mut tokio::io::DuplexStream, d: ControlDown) {
         let body = maknae_proto::encode_control_down(&d).unwrap();
         write_frame(k, FrameClass::Control, &body).await.unwrap();
     }
@@ -822,14 +782,13 @@ mod tests {
         next_poll(&mut k).await;
         reply(&mut k, nothing(1)).await;
         down(&mut k, ControlDown::Ring).await;
-        let asked = next_ack(&mut k).await;
-        assert_eq!(asked, ack(7, 1, Applied::Through(1)));
+        assert_eq!(next_ack(&mut k).await, ack(7, 1, Applied::Through(1)));
         drop(k);
         let mut k = next_conn(&mut conns).await;
         assert_eq!(
             next_ack(&mut k).await,
-            asked,
-            "the lost reply was taken as read"
+            ack(7, 1, Applied::Nothing),
+            "the lost reply was taken as read, and the new session claims nothing applied"
         );
         reply(&mut k, state(7, 2, naming(1))).await;
         let w = stops.until(task_run(1));
@@ -848,7 +807,11 @@ mod tests {
         assert!(!stops.may_claim());
         drop(k);
         let mut k = next_conn(&mut conns).await;
-        assert_eq!(next_ack(&mut k).await, ack(7, 5, Applied::Through(5)));
+        assert_eq!(next_ack(&mut k).await, ack(7, 5, Applied::Nothing));
+        assert!(
+            !stops.may_claim(),
+            "the stop in force stays until the next state"
+        );
         reply(&mut k, state(9, 2, vec![])).await;
         bounded(stops.released()).await;
         assert_eq!(next_ack(&mut k).await, ack(9, 5, Applied::Through(2)));
@@ -1033,6 +996,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_reconnected_session_first_polls_with_nothing_applied_and_takes_its_state_whole() {
+        let (link, mut conns, _) = kernel(vec![true, true]);
+        let (sender, stops) = stops();
+        let _p = poller(link, sender);
+        let mut first = next_conn(&mut conns).await;
+        next_ack(&mut first).await;
+        reply(&mut first, state(7, 3, vec![AgentResource::Site])).await;
+        down(&mut first, ControlDown::Ring).await;
+        assert_eq!(next_ack(&mut first).await, ack(7, 3, Applied::Through(3)));
+        reply(&mut first, state(7, 3, vec![AgentResource::Site])).await;
+        drop(first);
+        let mut second = next_conn(&mut conns).await;
+        assert_eq!(next_ack(&mut second).await, ack(7, 3, Applied::Nothing));
+        assert!(!stops.may_claim(), "the stop in force stays in force");
+        reply(&mut second, state(7, 3, naming(1))).await;
+        bounded(stops.released()).await;
+        assert_eq!(stops.covers(task_run(1)), Some(ResourceKind::Task));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undecodable_reply_is_reported_on_the_first_poll_of_the_next_session() {
+        let (link, mut conns, _) = kernel(vec![true, true]);
+        let (sender, _stops) = stops();
+        let _p = poller(link, sender);
+        let mut first = next_conn(&mut conns).await;
+        next_ack(&mut first).await;
+        reply(&mut first, nothing(3)).await;
+        down(&mut first, ControlDown::Ring).await;
+        assert_eq!(next_ack(&mut first).await, ack(7, 3, Applied::Through(3)));
+        write_frame(&mut first, FrameClass::Control, &[0xff])
+            .await
+            .unwrap();
+        let mut second = next_conn(&mut conns).await;
+        let failed = Applied::Failed {
+            generation: 3,
+            code: maknae_proto::desired::ApplyFailure::Undecodable,
+        };
+        assert_eq!(next_ack(&mut second).await, ack(0, 3, failed));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_poll_dropped_before_its_reply_leaves_no_stream_for_the_next_poll() {
         let (mut link, mut conns, dials) = kernel(vec![true, true]);
         let (to_kernel, mut told) = mpsc::unbounded_channel::<()>();
@@ -1065,9 +1069,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_unexpected_frame_between_polls_drops_the_stream_and_reconnects() {
-        let unsolicited =
-            maknae_proto::encode_control_down(&notices_down(vec![notice(5)])).unwrap();
-        for frame in [unsolicited, state_frame(), vec![0xff]] {
+        for frame in [state_frame(), vec![0xff]] {
             let (mut link, mut conns, _) = kernel(vec![true, true]);
             let served = tokio::spawn(async move {
                 let mut k = next_conn(&mut conns).await;
@@ -1119,30 +1121,13 @@ mod tests {
         assert!(std::pin::pin!(link.wake()).poll(&mut cx).is_ready());
     }
 
-    #[tokio::test]
-    async fn notices_answering_a_state_poll_are_undecodable_whatever_follows() {
-        let (mut link, mut conns, _) = kernel(vec![true]);
-        let served = tokio::spawn(async move {
-            let mut k = next_conn(&mut conns).await;
-            next_poll(&mut k).await;
-            down(&mut k, notices_down(vec![notice(4)])).await;
-            reply(&mut k, nothing(4)).await;
-            k
-        });
-        assert_eq!(
-            link.state_poll(ACK).await,
-            PollAnswer::Failed(PollFailure::Undecodable)
-        );
-        drop(bounded(served).await.unwrap());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_refused_reply_drops_the_stream_and_waits_a_whole_tick() {
         let (mut link, mut conns, _) = kernel(vec![true]);
         let served = tokio::spawn(async move {
             let mut k = next_conn(&mut conns).await;
             next_poll(&mut k).await;
-            down(&mut k, refusal_down(ProtoErrCode::Unauthorized)).await;
+            down(&mut k, state_down(Err(error(ProtoErrCode::Unauthorized)))).await;
             let mut rest = vec![];
             bounded(tokio::io::AsyncReadExt::read_to_end(&mut k, &mut rest)).await
         });

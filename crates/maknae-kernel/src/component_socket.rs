@@ -466,7 +466,9 @@ async fn serve_seated<P, E>(
     let c = Component::PersonHelper(peer);
     let desired = links.desired();
     let mut exchange = Exchange::new(c.clone(), links.notes().clone());
-    let mut states = desired.member(&c);
+    let Some(mut states) = desired.member(&c) else {
+        return;
+    };
     let mut state = Arc::clone(&states.borrow_and_update());
     let (r, mut w) = stream.into_split();
     let mut reading = Box::pin(read_one(r, bounds));

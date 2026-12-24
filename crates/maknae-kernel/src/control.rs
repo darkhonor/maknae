@@ -1,7 +1,6 @@
 //! The agent control channel (#746, #772, #875): one held session per agent, which serves
-//! each notice or state poll like any request, answers only as
-//! `crate::handler::control_reply` allows, and rings the agent when a stop is queued for it
-//! or its state changes.
+//! each state poll like any request, answers only as `crate::handler::control_reply`
+//! allows, and rings the agent when its state changes.
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,13 +8,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use maknae_audit_append::{AuditEmit, AuditRecord, ControlAudit, NoticeAudit};
+use maknae_audit_append::{AuditEmit, AuditRecord, ControlAudit};
 use maknae_config::{AgentId, TransportConfig};
 use maknae_proto::desired::{Ack, AgentResource, Applied, State};
 use maknae_proto::{
-    AgentNotice, ControlDown, ControlResponse, FrameCaps, FrameClass, Notice, NoticeBody,
-    ProtoErrCode, ProtoError, ProtoFrameError, StateResponse, CONTROL_REQUEST_MAX,
-    PROTOCOL_VERSION,
+    ControlDown, FrameCaps, FrameClass, ProtoErrCode, ProtoError, ProtoFrameError, StateResponse,
+    CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
 use maknae_security::{finalize, Authorizer, Decision};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -112,6 +110,18 @@ impl ControlSessions {
         }
     }
 
+    /// Calls `holding` under the seats lock if `session_id` still holds `agent`'s seat.
+    fn while_seated(&self, agent: &AgentId, session_id: u64, holding: impl FnOnce()) {
+        let seats = self.seats();
+        if seats
+            .get(agent)
+            .and_then(|seat| seat.holder.as_ref())
+            .is_some_and(|(id, _)| *id == session_id)
+        {
+            holding();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn seated(&self) -> Vec<(AgentId, u64)> {
         let mut seated: Vec<_> = self
@@ -195,19 +205,6 @@ where
     E: AuditEmit + Send + Sync,
     P: Authorizer + Send + Sync + 'static,
 {
-    /// A seated session's writer handed `notices` as one reply, until its queue is empty.
-    #[cfg(test)]
-    pub(crate) async fn write_reply_for_test<W: AsyncWrite + Unpin>(
-        &self,
-        w: &mut W,
-        session: &SessionRecord,
-        op: &'static str,
-        notices: Vec<Notice<AgentNotice>>,
-    ) {
-        self.write_for_test(w, session, (op, Payload::Notices(notices)), None)
-            .await;
-    }
-
     /// A seated session's writer handed `state` as one state reply, until its queue is empty.
     #[cfg(test)]
     pub(crate) async fn write_state_for_test<W: AsyncWrite + Unpin>(
@@ -217,29 +214,16 @@ where
         state: Arc<State<AgentResource>>,
         control: ControlAudit,
     ) {
-        let op = maknae_security::CONTROL_OP_STATE_POLL;
-        self.write_for_test(w, session, (op, Payload::State(state)), Some(control))
-            .await;
-    }
-
-    #[cfg(test)]
-    async fn write_for_test<W: AsyncWrite + Unpin>(
-        &self,
-        w: &mut W,
-        session: &SessionRecord,
-        (op, payload): (&'static str, Payload),
-        control: Option<ControlAudit>,
-    ) {
         let (out_tx, out_rx) = mpsc::channel(1);
         out_tx
             .send(Outgoing {
-                result: Ok(payload),
+                result: Ok(state),
                 undelivered: Some(Undelivered {
                     user: session.user.clone(),
-                    op,
+                    op: maknae_security::CONTROL_OP_STATE_POLL,
                     role: Some("user"),
                     result: "permit",
-                    control,
+                    control: Some(control),
                 }),
             })
             .await
@@ -319,8 +303,7 @@ fn outcome_reason(outcome: &ControlOutcome) -> String {
     }
 }
 
-/// A poll's request record: its operation, each notice by id, kind and task only, and the
-/// state it was answered with.
+/// A poll's request record: its operation and the state it was answered with.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn poll_record(
     (host, socket): (&str, &str),
@@ -330,7 +313,7 @@ pub(crate) fn poll_record(
     (op, role): (&'static str, Option<&'static str>),
     (session_id, seq): (u64, u64),
     (result, reason, posture): (&str, &str, &str),
-    (notices, control): (&[Notice<AgentNotice>], Option<ControlAudit>),
+    control: Option<ControlAudit>,
     au3_1: &serde_json::Value,
 ) -> AuditRecord {
     let mut rec = request_outcome_record(
@@ -348,42 +331,49 @@ pub(crate) fn poll_record(
         au3_1,
     );
     rec.subject.control_op = Some(op.into());
-    rec.notices = notices
-        .iter()
-        .map(|n| NoticeAudit {
-            id: n.id.to_string(),
-            kind: n.body.kind().into(),
-            task: n.task.map(|t| t.to_string()),
-        })
-        .collect();
     rec.control = control.map(Box::new);
     rec
 }
+
+/// Why a state poll is refused, and the audit code that names it.
+type Refusal = (String, Option<&'static str>);
 
 /// The agent's state once its acknowledgement is taken, and whether a claim of what it
 /// applied was left untaken as stale: a retirement or a pass has already published the
 /// state it is answered with, and a report too far ahead is refused.
 fn acknowledged_state(
     desired: &crate::desired::Desired,
-    (agent, uid): (&AgentId, u32),
+    (agent, uid, seat): (&AgentId, u32, Option<(&ControlSessions, u64)>),
     ack: &Ack,
-) -> Result<(Arc<State<AgentResource>>, bool), String> {
+) -> Result<(Arc<State<AgentResource>>, bool), Refusal> {
     let c = Component::Agent {
         agent: agent.clone(),
         uid,
     };
+    if let Some((seats, session_id)) = seat {
+        seats.while_seated(agent, session_id, || desired.opened(&c, true));
+    }
     desired.status().exchanged(&c);
-    match desired.acknowledged(&c, ack) {
-        Acked::Refused => Err(format!(
-            "state poll refused: generation {} is beyond the kernel's {} by more than {}",
-            ack.received,
-            desired.agent(agent, uid).generation,
-            crate::desired::RECEIVED_AHEAD_MAX
+    let acked = desired.acknowledged(&c, ack);
+    let Some(state) = desired.agent(agent, uid) else {
+        let why = format!(
+            "state poll: agent {} on uid {uid} is not held",
+            agent.as_str()
+        );
+        return Err((why, None));
+    };
+    match acked {
+        Acked::Refused => Err((
+            format!(
+                "state poll refused: generation {} is beyond the kernel's {} by more than {}",
+                ack.received,
+                state.generation,
+                crate::desired::RECEIVED_AHEAD_MAX
+            ),
+            Some("generation"),
         )),
-        Acked::Resend => Ok((desired.agent(agent, uid), ack.applied != Applied::Nothing)),
-        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => {
-            Ok((desired.agent(agent, uid), false))
-        }
+        Acked::Resend => Ok((state, ack.applied != Applied::Nothing)),
+        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => Ok((state, false)),
     }
 }
 
@@ -391,10 +381,9 @@ fn acknowledged_state(
 fn state_outcome(reply: ControlReply) -> (&'static str, &'static str) {
     match reply {
         ControlReply::Contained(_) => ("deny", "unauthorized"),
-        ControlReply::State(_)
-        | ControlReply::Notices
-        | ControlReply::Unauthorized
-        | ControlReply::None => ("permit", "authorized"),
+        ControlReply::State(_) | ControlReply::Unauthorized | ControlReply::None => {
+            ("permit", "authorized")
+        }
     }
 }
 
@@ -457,12 +446,6 @@ async fn seated_on<'s>(
     }
 }
 
-/// What a reply releases: the notices a notice poll asked for, or the agent's state.
-pub(crate) enum Payload {
-    Notices(Vec<Notice<AgentNotice>>),
-    State(Arc<State<AgentResource>>),
-}
-
 /// Who, what operation, what result and what state a release's record was written for, so
 /// a reply that is never written is recorded as such.
 pub(crate) struct Undelivered {
@@ -475,7 +458,7 @@ pub(crate) struct Undelivered {
 
 /// A reply handed to the session's writer.
 pub(crate) struct Outgoing {
-    result: Result<Payload, ProtoError>,
+    result: Result<Arc<State<AgentResource>>, ProtoError>,
     undelivered: Option<Undelivered>,
 }
 
@@ -503,12 +486,8 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
     out: Outgoing,
     why: &str,
 ) {
-    let (Ok(payload), Some(u)) = (out.result, out.undelivered) else {
+    let (Ok(_), Some(u)) = (out.result, out.undelivered) else {
         return;
-    };
-    let notices = match payload {
-        Payload::Notices(notices) => notices,
-        Payload::State(_) => Vec::new(),
     };
     let rec = poll_record(
         (ctx.host, ctx.socket),
@@ -518,7 +497,7 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
         (u.op, u.role),
         (session.session_id, session.seq.next()),
         (u.result, why, "undelivered"),
-        (&notices, u.control),
+        u.control,
         ctx.au3_1,
     );
     emit_or_report(
@@ -534,7 +513,7 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
 async fn write_down<W: AsyncWrite + Unpin>(
     w: &mut W,
     cfg: &TransportConfig,
-    down: &ControlDown<AgentNotice>,
+    down: &ControlDown,
 ) -> bool {
     let Ok(bytes) = maknae_proto::encode_control_down(down) else {
         return false;
@@ -548,8 +527,8 @@ async fn write_down<W: AsyncWrite + Unpin>(
 }
 
 /// Serves one control frame on a held session: decides and audits a poll and hands its
-/// reply to the writer. Nothing is handed over except a notice list or the agent's state
-/// after its record lands, or `Unauthorized` per `control_reply`; every refusal but a
+/// reply to the writer. Nothing is handed over except the agent's state after its record
+/// lands, or `Unauthorized` per `control_reply`; every refusal but a
 /// contained agent's state poll ends the session.
 pub(crate) async fn serve_control<E, P>(
     (session, seated): (&SessionRecord, bool),
@@ -649,9 +628,7 @@ where
     } else {
         outcome_reason(&outcome)
     };
-    let record = |(result, reason, posture): (&str, &str, &str),
-                  notices: &[Notice<AgentNotice>],
-                  control: Option<ControlAudit>| {
+    let record = |(result, reason, posture): (&str, &str, &str), control: Option<ControlAudit>| {
         poll_record(
             (host, socket),
             uid,
@@ -660,38 +637,30 @@ where
             (op, role),
             (session_id, session.seq.next()),
             (result, reason, posture),
-            (notices, control),
+            control,
             au3_1,
         )
     };
     let (rec, payload, result) = match reply {
-        ControlReply::Notices => {
-            let notices = agents.tasks.notices_for(agent);
-            let rec = record(("permit", &reason, "authorized"), &notices, None);
-            (rec, Payload::Notices(notices), "permit")
-        }
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
-            let (state, stale) = match acknowledged_state(&agents.desired, (agent, uid), &ack) {
+            let seat = seated.then_some((&*agents.control.sessions, session_id));
+            let (state, stale) = match acknowledged_state(&agents.desired, (agent, uid, seat), &ack)
+            {
                 Ok(taken) => taken,
-                Err(refused) => {
-                    let control = state_audit(
-                        (agent, uid),
-                        ack.received,
-                        (&ack, false),
-                        Some("generation"),
-                    );
-                    let rec = record(("deny", &refused, "unauthorized"), &[], Some(control));
+                Err((refused, code)) => {
+                    let control = state_audit((agent, uid), ack.received, (&ack, false), code);
+                    let rec = record(("deny", &refused, "unauthorized"), Some(control));
                     emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
                     return Flow::End;
                 }
             };
             let (result, posture) = state_outcome(reply);
             let control = state_audit((agent, uid), state.generation, (&ack, stale), None);
-            let rec = record((result, &reason, posture), &[], Some(control));
-            (rec, Payload::State(state), result)
+            let rec = record((result, &reason, posture), Some(control));
+            (rec, state, result)
         }
         ControlReply::Unauthorized => {
-            let rec = record(("deny", &reason, "unauthorized"), &[], None);
+            let rec = record(("deny", &reason, "unauthorized"), None);
             if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
                 return Flow::End;
             }
@@ -707,7 +676,7 @@ where
             };
         }
         ControlReply::None => {
-            let rec = record(("deny", &reason, refusal_posture(&outcome)), &[], None);
+            let rec = record(("deny", &reason, refusal_posture(&outcome)), None);
             emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
             return Flow::End;
         }
@@ -1094,21 +1063,14 @@ async fn read_failed<E: AuditEmit + Send + Sync, P>(
     .await;
 }
 
-fn down_of(result: &Result<Payload, ProtoError>) -> ControlDown<AgentNotice> {
-    match result {
-        Ok(Payload::Notices(notices)) => ControlDown::Reply(ControlResponse {
-            protocol_version: PROTOCOL_VERSION,
-            result: Ok(notices.clone()),
-        }),
-        Ok(Payload::State(state)) => ControlDown::State(StateResponse {
-            protocol_version: PROTOCOL_VERSION,
-            result: Ok((**state).clone()),
-        }),
-        Err(e) => ControlDown::Reply(ControlResponse {
-            protocol_version: PROTOCOL_VERSION,
-            result: Err(e.clone()),
-        }),
-    }
+fn down_of(result: &Result<Arc<State<AgentResource>>, ProtoError>) -> ControlDown {
+    ControlDown::State(StateResponse {
+        protocol_version: PROTOCOL_VERSION,
+        result: match result {
+            Ok(state) => Ok((**state).clone()),
+            Err(e) => Err(e.clone()),
+        },
+    })
 }
 
 /// The session's one writer: at most one pending `Ring`, written ahead of any queued
@@ -1205,6 +1167,27 @@ mod tests {
     use maknae_security::Verdict;
     use std::time::Instant;
 
+    #[test]
+    fn only_the_session_holding_the_seat_acts_while_seated() {
+        let sessions = ControlSessions::default();
+        let hobi = AgentId::parse("hobi").unwrap();
+        let acted = |id| {
+            let mut acted = false;
+            sessions.while_seated(&hobi, id, || acted = true);
+            acted
+        };
+        assert!(!acted(1), "no seat yet");
+        let (_first, first_turn) = sessions.seat(&hobi, 1, || {});
+        assert!(acted(1));
+        let (_second, second_turn) = sessions.seat(&hobi, 2, || {});
+        assert!(!acted(1), "displaced");
+        assert!(acted(2));
+        sessions.unseat(&hobi, 1, first_turn, || {});
+        assert!(acted(2), "a displaced session leaving vacates nothing");
+        sessions.unseat(&hobi, 2, second_turn, || {});
+        assert!(!acted(2), "left");
+    }
+
     struct Fixed(Verdict, Option<&'static str>);
 
     impl Authorizer for Fixed {
@@ -1258,7 +1241,11 @@ mod tests {
         build_control_request(
             2001,
             &maknae_config::AgentId::parse("hobi").unwrap(),
-            &maknae_proto::ControlVerb::NoticePoll {},
+            &maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
             maknae_security::Lane::Local,
         )
     }

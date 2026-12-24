@@ -14,6 +14,7 @@ fn agent(a: &str) -> Component {
 
 fn agent_state(d: &Desired, a: &str) -> BTreeSet<AgentResource> {
     d.agent(&id(a), Component::test_uid(a))
+        .unwrap()
         .stopped
         .iter()
         .copied()
@@ -150,6 +151,7 @@ async fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
     assert_eq!(desired.owed_of(&t), Some([Component::Egress].into()));
     let generation = desired
         .agent(&id("hobi"), Component::test_uid("hobi"))
+        .unwrap()
         .generation;
     desired.save().unwrap();
     drop(desired);
@@ -161,6 +163,7 @@ async fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
     assert_eq!(
         again
             .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
             .generation,
         generation
     );
@@ -178,9 +181,9 @@ fn a_state_change_rings_the_agent_and_an_unchanged_state_rings_no_one() {
     );
     let t = working_task(&store, Tasker::Uid(BOB));
     store.stop(&t, &Tasker::Uid(BOB)).unwrap();
-    assert!(rung(&mut hobi), "the stop's own ring");
+    assert!(!rung(&mut hobi), "the stop itself rings no one");
     desired.refresh(&store, &three());
-    assert!(rung(&mut hobi), "and the state it publishes");
+    assert!(rung(&mut hobi), "the state the refresher publishes");
     assert!(!rung(&mut jin));
     desired.refresh(&store, &three());
     assert!(!rung(&mut hobi), "an unchanged state rings no one");
@@ -203,7 +206,7 @@ fn containing_an_agent_rings_it_once_its_state_holds_the_agent() {
 }
 
 #[test]
-fn a_lapsed_lease_the_sweep_closes_rings_the_agent_once_queued_and_again_for_its_state() {
+fn a_lapsed_lease_the_sweep_closes_rings_the_agent_only_for_its_state() {
     let blobs = MemTaskBlobs::default();
     let clock = Arc::new(ManualClock::at(1_000));
     let (_cuts, desired) = control();
@@ -217,51 +220,17 @@ fn a_lapsed_lease_the_sweep_closes_rings_the_agent_once_queued_and_again_for_its
     let t = working_task(&store, Tasker::Uid(BOB));
     clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
     store.sweep();
-    assert!(rung(&mut hobi), "the stop the sweep queued");
+    assert!(!rung(&mut hobi), "the sweep itself rings no one");
     desired.refresh(&store, &three());
-    assert!(rung(&mut hobi), "and the state it publishes");
+    assert!(rung(&mut hobi), "the state the refresher publishes");
     assert_eq!(
         agent_state(&desired, "hobi"),
         [AgentResource::Task(run(t, 1))].into()
     );
 }
 
-#[test]
-fn a_tasker_stop_rings_its_agent_once_queued_even_when_its_folded_state_is_unchanged() {
-    let tasks = MemTaskBlobs::default();
-    let (_cuts, desired) = control();
-    let store = Arc::new(over_control(&tasks, &desired));
-    follow(&desired, &store, three());
-    for _ in 0..=crate::desired::OWED_FOLD_AT {
-        let t = working_task(&store, Tasker::Uid(BOB));
-        store.stop(&t, &Tasker::Uid(BOB)).unwrap();
-        store.retire_stops(&id("hobi"));
-        desired.refresh(&store, &three());
-    }
-    assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
-    let mut hobi = subscribed(&store, "hobi", HOBI);
-    let t = working_task(&store, Tasker::Uid(BOB));
-    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
-    assert!(
-        rung(&mut hobi),
-        "rung by the stop itself, its notice already queued"
-    );
-    let queued: Vec<_> = store
-        .notices_for(&id("hobi"))
-        .into_iter()
-        .map(|n| n.task)
-        .collect();
-    assert_eq!(queued, [Some(t)]);
-    desired.refresh(&store, &three());
-    assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
-    assert!(
-        !rung(&mut hobi),
-        "the refresher rings no one for an unchanged state"
-    );
-}
-
 fn ack(d: &Desired, a: &str, epoch: u64) -> Ack {
-    let generation = d.agent(&id(a), Component::test_uid(a)).generation;
+    let generation = d.agent(&id(a), Component::test_uid(a)).unwrap().generation;
     Ack {
         epoch,
         received: generation,
@@ -366,7 +335,6 @@ fn past_its_bound_the_oldest_acknowledged_run_is_forgotten() {
     for _ in 0..=ACKED_RUNS_MAX {
         let t = working_task(&store, Tasker::Uid(BOB));
         store.stop(&t, &Tasker::Uid(BOB)).unwrap();
-        store.retire_stops(&id("hobi"));
         desired.refresh(&store, &three());
         applied(&desired, "hobi", 1);
         stopped.push(t);

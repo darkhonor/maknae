@@ -288,6 +288,28 @@ async fn an_undecodable_frame_stops_everything_and_reports_the_failure() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_undecodable_failure_the_kernel_never_read_is_answered_on_the_next_session() {
+    let failed = Applied::Failed {
+        generation: 3,
+        code: ApplyFailure::Undecodable,
+    };
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    let mut k = session(&seat, &fake);
+    k.send(state(E, 3)).await;
+    k.ack().await;
+    assert_eq!(k.ack().await, ack(E, 3, Applied::Through(3)));
+    let Kernel { mut io, session } = k;
+    io.write_all(&[0, 0, 0, 1, 0xff]).await.unwrap();
+    drop(io);
+    assert_eq!(
+        timeout(ANSWER_WITHIN, session).await.unwrap().unwrap(),
+        StandingEnd::Undecodable
+    );
+    let mut next = session_on(&seat, &fake, 1 << 20);
+    assert_eq!(next.exchange(beat()).await, ack(0, 3, failed));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_undecodable_frame_during_a_cut_stops_everything_at_once() {
     let (seat, fake) = (Arc::new(Seat::new()), Fake::holding());
     let mut k = session(&seat, &fake);
@@ -522,16 +544,14 @@ async fn a_second_session_displaces_the_first() {
     assert_eq!(first.ack().await, ack(E, 1, Applied::Through(1)));
     let mut second = session(&seat, &fake);
     assert_eq!(first.ended().await, StandingEnd::Displaced);
-    assert_eq!(
-        second.exchange(beat()).await,
-        ack(E, 1, Applied::Through(1))
-    );
+    assert_eq!(second.exchange(beat()).await, ack(E, 1, Applied::Nothing));
     let mut third = session(&seat, &fake);
     assert_eq!(second.ended().await, StandingEnd::Displaced);
     assert_eq!(
         third.exchange(state(E, 2)).await,
-        ack(E, 2, Applied::Through(1))
+        ack(E, 2, Applied::Nothing)
     );
+    assert_eq!(third.ack().await, ack(E, 2, Applied::Through(2)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -567,6 +587,7 @@ async fn a_silent_kernel_ends_the_session_stalled() {
 async fn a_session_that_ends_stalled_closed_or_displaced_changes_nothing_held_stopped() {
     let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
     let applied = ack(E, 1, Applied::Through(1));
+    let unapplied = ack(E, 1, Applied::Nothing);
     let mut k = session(&seat, &fake);
     k.send(state(E, 1)).await;
     k.ack().await;
@@ -578,7 +599,7 @@ async fn a_session_that_ends_stalled_closed_or_displaced_changes_nothing_held_st
         StandingEnd::Closed
     );
     let mut k = session(&seat, &fake);
-    assert_eq!(k.exchange(beat()).await, applied);
+    assert_eq!(k.exchange(beat()).await, unapplied);
 
     let end = timeout(ANSWER_WITHIN, &mut k.session)
         .await
@@ -586,11 +607,11 @@ async fn a_session_that_ends_stalled_closed_or_displaced_changes_nothing_held_st
         .unwrap();
     assert_eq!(end, StandingEnd::Stalled);
     let mut k = session(&seat, &fake);
-    assert_eq!(k.exchange(beat()).await, applied);
+    assert_eq!(k.exchange(beat()).await, unapplied);
 
     let mut next = session(&seat, &fake);
     assert_eq!(k.ended().await, StandingEnd::Displaced);
-    assert_eq!(next.exchange(beat()).await, applied);
+    assert_eq!(next.exchange(beat()).await, unapplied);
     assert_eq!(fake.log(), [Seen::Swapped(1), Seen::Waited(1)]);
     assert_eq!(
         *fake.holding.lock().unwrap(),
@@ -691,6 +712,83 @@ async fn a_state_resent_after_a_displaced_apply_is_applied() {
     );
     fake.release_apply();
     assert_eq!(second.ack().await, ack(E, 5, Applied::Through(5)));
+    assert_eq!(
+        fake.log(),
+        [Seen::Swapped(5), Seen::Swapped(5), Seen::Waited(5)]
+    );
+}
+
+fn other_state(epoch: u64, generation: u64) -> StandingDown {
+    StandingDown::State(State {
+        epoch,
+        generation,
+        stopped: vec![Resource::Site],
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_sessions_first_state_is_applied_whole_at_a_generation_an_earlier_one_finished() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    let mut first = session(&seat, &fake);
+    first.send(state(E, 15)).await;
+    first.ack().await;
+    assert_eq!(first.ack().await, ack(E, 15, Applied::Through(15)));
+    drop(first.io);
+    assert_eq!(
+        timeout(ANSWER_WITHIN, first.session)
+            .await
+            .unwrap()
+            .unwrap(),
+        StandingEnd::Closed
+    );
+    let mut second = session(&seat, &fake);
+    assert_eq!(
+        second.exchange(other_state(E, 15)).await,
+        ack(E, 15, Applied::Nothing)
+    );
+    assert_eq!(second.ack().await, ack(E, 15, Applied::Through(15)));
+    assert_eq!(*fake.holding.lock().unwrap(), [Resource::Site]);
+    assert_eq!(
+        fake.log(),
+        [
+            Seen::Swapped(15),
+            Seen::Waited(15),
+            Seen::Swapped(15),
+            Seen::Waited(15)
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_session_answers_nothing_applied_until_its_own_state_is() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    let mut first = session(&seat, &fake);
+    first.send(state(E, 15)).await;
+    first.ack().await;
+    assert_eq!(first.ack().await, ack(E, 15, Applied::Through(15)));
+    let mut second = session(&seat, &fake);
+    assert_eq!(first.ended().await, StandingEnd::Displaced);
+    assert_eq!(second.exchange(beat()).await, ack(E, 15, Applied::Nothing));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_apply_in_hand_when_its_session_is_displaced_does_not_make_the_same_generation_taken() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::holding());
+    let mut first = session(&seat, &fake);
+    assert_eq!(
+        first.exchange(state(E, 5)).await,
+        ack(E, 5, Applied::Nothing)
+    );
+    settle().await;
+    let mut second = session(&seat, &fake);
+    assert_eq!(first.ended().await, StandingEnd::Displaced);
+    assert_eq!(
+        second.exchange(other_state(E, 5)).await,
+        ack(E, 5, Applied::Nothing)
+    );
+    fake.release_apply();
+    assert_eq!(second.ack().await, ack(E, 5, Applied::Through(5)));
+    assert_eq!(*fake.holding.lock().unwrap(), [Resource::Site]);
     assert_eq!(
         fake.log(),
         [Seen::Swapped(5), Seen::Swapped(5), Seen::Waited(5)]

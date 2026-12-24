@@ -751,7 +751,6 @@ pub(crate) fn make_record(
         launch: None,
         launch_result: None,
         control: None,
-        notices: Vec::new(),
         conversation: None,
         graph: None,
         rule: None,
@@ -5883,7 +5882,6 @@ async fn serve_task_verb<S, E, P>(
                     .await;
                 return;
             };
-            store.retire_stops(&agent);
             let of =
                 |rec: AuditRecord, id: &maknae_proto::TaskId, tasker: &maknae_proto::Tasker| {
                     cite_task(rec, id, Some(maknae_proto::tasker_text(tasker)))
@@ -11968,21 +11966,6 @@ fn task_notice_record(ctx: &BootCtx<'_>, notice: &crate::task::Notice) -> AuditR
                 None,
             );
             rec.subject.task_op = Some("submit".into());
-            rec
-        }
-        Notice::StopUnqueued { task, agent, why } => {
-            let mut rec = task_record(
-                ctx,
-                (
-                    "deny",
-                    "unavailable",
-                    &format!("stop notice not queued: {why}"),
-                ),
-                Some(task),
-                None,
-                None,
-            );
-            rec.subject.agent = Some(agent.as_str().to_owned());
             rec
         }
     }
@@ -32733,7 +32716,11 @@ mod agent_listener_tests {
         use tokio::io::AsyncReadExt;
         let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
             protocol_version: PROTOCOL_VERSION,
-            verb: maknae_proto::ControlVerb::NoticePoll {},
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
         })
         .unwrap();
         let _ = maknae_proto::write_frame(&mut client, FrameClass::Control, &body).await;
@@ -32746,9 +32733,9 @@ mod agent_listener_tests {
         got
     }
 
-    async fn polled(raw: &[u8]) -> maknae_proto::ControlResponse<maknae_proto::AgentNotice> {
+    async fn polled(raw: &[u8]) -> maknae_proto::StateResponse {
         let caps = maknae_proto::FrameCaps {
-            control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
+            control: maknae_proto::control_state_cap(),
             attempt: 0,
             prompt: 0,
             launch_input: 0,
@@ -32760,9 +32747,8 @@ mod agent_listener_tests {
         assert_eq!(class, FrameClass::Control);
         assert!(cursor.is_empty(), "one frame only");
         match maknae_proto::decode_control_down(&body).unwrap() {
-            maknae_proto::ControlDown::Reply(reply) => reply,
+            maknae_proto::ControlDown::State(reply) => reply,
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
-            maknae_proto::ControlDown::State(_) => panic!("a state, not a reply"),
         }
     }
 
@@ -32873,7 +32859,7 @@ mod agent_listener_tests {
         let raw = tokio::time::timeout(Duration::from_secs(3), poll_over(client))
             .await
             .expect("answered while the agent socket's one permit is held");
-        assert_eq!(polled(&raw).await.result, Ok(Vec::new()));
+        assert_eq!(polled(&raw).await.result.map(|s| s.stopped), Ok(Vec::new()));
         assert!(
             of_socket(&emit, "/run/maknae-agent/test-agent.sock").is_empty(),
             "the agent connection still holds its permit"
@@ -32934,15 +32920,10 @@ mod agent_listener_tests {
             (agent, open),
             (control, control_gate, agents),
         );
+        published(&fx);
         let raw = poll_over(control_client).await;
-        let notices = polled(&raw).await.result.expect("the poll is permitted");
-        assert_eq!(
-            notices
-                .iter()
-                .map(|n| (n.task, n.body.clone()))
-                .collect::<Vec<_>>(),
-            [(Some(id), maknae_proto::AgentNotice::Stop)]
-        );
+        let state = polled(&raw).await.result.expect("the poll is permitted");
+        assert_eq!(stop_tasks(Ok(state.stopped)), [Some(id)]);
         assert!(
             poll_over(agent_client).await.is_empty(),
             "the data plane's open breaker refuses its own connection"
@@ -33013,7 +32994,10 @@ mod agent_listener_tests {
             (control, agent_gate(Arc::default()), admission(&fx)),
         );
         assert_eq!(
-            polled(&poll_over(client).await).await.result,
+            polled(&poll_over(client).await)
+                .await
+                .result
+                .map(|s| s.stopped),
             Ok(Vec::new())
         );
         stop_listening(run).await;
@@ -33205,7 +33189,11 @@ mod agent_listener_tests {
     async fn send_poll(client: &mut tokio::io::DuplexStream) {
         let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
             protocol_version: PROTOCOL_VERSION,
-            verb: maknae_proto::ControlVerb::NoticePoll {},
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
         })
         .unwrap();
         maknae_proto::write_frame(client, FrameClass::Control, &body)
@@ -33213,12 +33201,12 @@ mod agent_listener_tests {
             .unwrap();
     }
 
-    type Down = maknae_proto::ControlDown<maknae_proto::AgentNotice>;
+    type Down = maknae_proto::ControlDown;
 
     /// The next frame the session writes, or `None` once it closes; bounded at 10 s.
     async fn next_down(client: &mut tokio::io::DuplexStream) -> Option<Down> {
         let caps = maknae_proto::FrameCaps {
-            control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
+            control: maknae_proto::control_state_cap(),
             attempt: 0,
             prompt: 0,
             launch_input: 0,
@@ -33236,12 +33224,12 @@ mod agent_listener_tests {
         })
     }
 
-    type Polled =
-        Result<Vec<maknae_proto::Notice<maknae_proto::AgentNotice>>, maknae_proto::ProtoError>;
+    /// What a state reply names stopped, or its refusal.
+    type Polled = Result<Vec<maknae_proto::desired::AgentResource>, maknae_proto::ProtoError>;
 
     async fn reply_on(client: &mut tokio::io::DuplexStream) -> Polled {
         match next_down(client).await {
-            Some(maknae_proto::ControlDown::Reply(reply)) => reply.result,
+            Some(maknae_proto::ControlDown::State(reply)) => reply.result.map(|s| s.stopped),
             other => panic!("not a reply: {other:?}"),
         }
     }
@@ -33251,13 +33239,15 @@ mod agent_listener_tests {
         reply_on(client).await
     }
 
-    /// The reply to a notice poll, passing over any ring written before it.
+    /// The reply to a state poll, passing over any ring written before it.
     async fn poll_past_rings(client: &mut tokio::io::DuplexStream) -> Polled {
         send_poll(client).await;
         loop {
             match next_down(client).await {
                 Some(maknae_proto::ControlDown::Ring) => {}
-                Some(maknae_proto::ControlDown::Reply(reply)) => return reply.result,
+                Some(maknae_proto::ControlDown::State(reply)) => {
+                    return reply.result.map(|s| s.stopped)
+                }
                 other => panic!("not a reply: {other:?}"),
             }
         }
@@ -33265,13 +33255,23 @@ mod agent_listener_tests {
 
     fn stop_tasks(polled: Polled) -> Vec<Option<maknae_proto::TaskId>> {
         polled
-            .expect("notices")
+            .expect("a state")
             .into_iter()
-            .map(|n| n.task)
+            .map(|r| match r {
+                maknae_proto::desired::AgentResource::Task(run) => Some(run.task),
+                maknae_proto::desired::AgentResource::Agent
+                | maknae_proto::desired::AgentResource::Site => None,
+            })
             .collect()
     }
 
-    /// A working task of hobi's, stopped by its tasker.
+    /// One refresher pass: the state each change gives is published and its agent rung.
+    fn published(fx: &Fx) {
+        let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&fx.reloader.authorizer));
+        fx.reloader.desired.refresh(&fx.reloader.tasks, &view);
+    }
+
+    /// A working task of hobi's, stopped by its tasker, and the state that names it published.
     fn stopped_for_hobi(fx: &Fx) -> maknae_proto::TaskId {
         let id = fx
             .reloader
@@ -33284,6 +33284,7 @@ mod agent_listener_tests {
             .tasks
             .stop(&id, &maknae_proto::Tasker::Uid(1002))
             .unwrap();
+        published(fx);
         id
     }
 
@@ -33403,10 +33404,11 @@ mod agent_listener_tests {
             Some(maknae_proto::ControlDown::Ring)
         );
         assert_eq!(stop_tasks(reply_on(&mut hobi).await), [Some(first)]);
-        assert_eq!(
-            stop_tasks(poll_on(&mut hobi).await),
-            [Some(first), Some(second)]
-        );
+        let mut both = stop_tasks(poll_on(&mut hobi).await);
+        both.sort();
+        let mut want = [Some(first), Some(second)];
+        want.sort();
+        assert_eq!(both, want);
         stop_listening(run).await;
     }
 
@@ -33503,7 +33505,7 @@ mod agent_listener_tests {
             (&*last.outcome.result, &*last.outcome.reason),
             ("deny", "agent hobi is no longer enrolled on uid 2001")
         );
-        assert!(last.notices.is_empty(), "{:?}", last.notices);
+        assert!(last.control.is_none(), "{:?}", last.control);
         assert_eq!(
             endings(&emit)
                 .into_iter()
@@ -33736,112 +33738,6 @@ mod agent_listener_tests {
         stop_listening(run).await;
     }
 
-    /// hobi's session, polled once, and a working task of hobi's given under `parent`.
-    async fn ringing_with(
-        fx: &Fx,
-        parent: Option<maknae_proto::TaskId>,
-    ) -> (
-        (Listening, tokio::sync::oneshot::Sender<()>),
-        tokio::io::DuplexStream,
-        maknae_proto::TaskId,
-    ) {
-        let emit = Arc::new(Recorder::default());
-        let (door, knock) = door();
-        let run = held_by_default(fx, &emit, door, admission(fx));
-        let mut signed = signed_for_hobi();
-        signed.task.parent = parent;
-        let id = fx
-            .reloader
-            .tasks
-            .insert_for_test(signed, HOBI_UID)
-            .task
-            .task_id;
-        fx.reloader.tasks.start_for_test(&id);
-        let mut hobi = knock.as_agent("hobi", HOBI_UID);
-        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
-        (run, hobi, id)
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_tasker_held_after_its_agent_polled_on_the_ring_rings_it_again_once_the_stop_is_queued(
-    ) {
-        let fx = enrolled_hobi("control-hold-rings-again").await;
-        let _refresher = fx.refresher();
-        let (run, mut hobi, id) = ringing_with(&fx, None).await;
-        fx.reloader
-            .live_edit_in_turn(
-                LiveRequest {
-                    op: crate::containment::LiveOp::Edit(maknae_config::LiveEdit::Contain(
-                        maknae_config::BindingEntry::Uid(1002),
-                    )),
-                    who: maknae_state::store::LiveInitiator::Operator,
-                    check: crate::containment::LiveCheck::None,
-                    note: crate::containment::LiveNote::none(),
-                    authorized: None,
-                },
-                &mut None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            next_down(&mut hobi).await,
-            Some(maknae_proto::ControlDown::Ring)
-        );
-        assert_eq!(
-            poll_on(&mut hobi).await,
-            Ok(Vec::new()),
-            "nothing queued yet"
-        );
-        fx.reloader.settle_tasks().await;
-        assert_eq!(
-            next_down(&mut hobi).await,
-            Some(maknae_proto::ControlDown::Ring)
-        );
-        assert_eq!(stop_tasks(poll_past_rings(&mut hobi).await), [Some(id)]);
-        stop_listening(run).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_sub_task_ended_after_its_agent_polled_on_the_ring_rings_it_again_once_the_stop_is_queued(
-    ) {
-        let fx = enrolled_hobi("control-ended-rings-again").await;
-        let _refresher = fx.refresher();
-        let parent = fx
-            .reloader
-            .tasks
-            .insert_for_test(signed_for_hobi(), HOBI_UID)
-            .task
-            .task_id;
-        fx.reloader.tasks.start_for_test(&parent);
-        let (run, mut hobi, sub) = ringing_with(&fx, Some(parent)).await;
-        fx.reloader
-            .tasks
-            .report(
-                &parent,
-                &maknae_config::AgentId::parse("hobi").unwrap(),
-                HOBI_UID,
-                maknae_proto::SecretText::new("sentinel-875-parent-report"),
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            next_down(&mut hobi).await,
-            Some(maknae_proto::ControlDown::Ring)
-        );
-        assert_eq!(
-            poll_on(&mut hobi).await,
-            Ok(Vec::new()),
-            "nothing queued yet"
-        );
-        fx.reloader.settle_tasks().await;
-        assert_eq!(
-            next_down(&mut hobi).await,
-            Some(maknae_proto::ControlDown::Ring)
-        );
-        assert_eq!(stop_tasks(poll_past_rings(&mut hobi).await), [Some(sub)]);
-        stop_listening(run).await;
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_session_ends_promptly_on_shutdown_with_its_termination_record() {
         let fx = enrolled_hobi("control-shutdown").await;
@@ -34032,7 +33928,7 @@ mod agent_listener_tests {
         );
         let floor = maknae_proto::CONTROL_POLL_EVERY * 3;
         let caps = maknae_proto::FrameCaps {
-            control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
+            control: maknae_proto::control_state_cap(),
             attempt: 0,
             prompt: 0,
             launch_input: 0,
@@ -34085,7 +33981,7 @@ mod agent_listener_tests {
             .await
             .unwrap();
         let caps = maknae_proto::FrameCaps {
-            control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
+            control: maknae_proto::control_state_cap(),
             attempt: 0,
             prompt: 0,
             launch_input: 0,
@@ -34201,126 +34097,15 @@ mod agent_listener_tests {
         control_records(emit)
             .into_iter()
             .filter(|r| r.event != "connection")
-            .map(|r| (r.event, r.outcome.reason, r.outcome.result, r.notices.len()))
+            .map(|r| {
+                let stated = usize::from(r.control.is_some());
+                (r.event, r.outcome.reason, r.outcome.result, stated)
+            })
             .collect()
     }
 
-    fn row(
-        event: &str,
-        why: &str,
-        result: &str,
-        notices: usize,
-    ) -> (String, String, String, usize) {
-        (event.into(), why.into(), result.into(), notices)
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reply_the_writer_takes_after_the_expiry_is_withheld() {
-        use tokio::io::AsyncReadExt;
-        let fx = enrolled_hobi("control-writer-expiry").await;
-        let emit = Arc::new(Recorder::default());
-        let agents = admission(&fx);
-        stopped_for_hobi(&fx);
-        let notices = fx.reloader.tasks.notices_for(&hobi());
-        assert_eq!(notices.len(), 1);
-        let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
-            .with_lifetime(Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(5));
-        let gate = agent_gate(Arc::default());
-        let cfg = maknae_config::transport_from_section(None).unwrap();
-        let ctx = crate::control::ControlCtx {
-            emit: &emit,
-            host: "h",
-            socket: "s",
-            peer_uri: None,
-            gate: &gate,
-            cfg: &cfg,
-            au3_1: &serde_json::Value::Null,
-            authorizer: &fx.reloader.authorizer,
-            live: fx.live_config(),
-            timeout: Duration::from_secs(5),
-            agents: &agents,
-        };
-        let (mut client, mut server) = tokio::io::duplex(1 << 16);
-        ctx.write_reply_for_test(
-            &mut server,
-            &session,
-            maknae_security::CONTROL_OP_NOTICE_POLL,
-            notices,
-        )
-        .await;
-        drop(server);
-        let mut written = Vec::new();
-        client.read_to_end(&mut written).await.unwrap();
-        assert!(
-            written.is_empty(),
-            "{} bytes left after the expiry",
-            written.len()
-        );
-        let records: Vec<_> = emit
-            .records()
-            .into_iter()
-            .map(|r| {
-                (
-                    r.outcome.result,
-                    r.outcome.reason,
-                    r.outcome.posture,
-                    r.notices.len(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            records,
-            [(
-                "permit".to_string(),
-                "delivery withheld: lifetime".to_string(),
-                "undelivered".to_string(),
-                1
-            )]
-        );
-        assert_eq!(session.ending(), Ending::Revisit);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_undelivered_reply_is_recorded_under_the_operation_it_answers() {
-        let fx = enrolled_hobi("control-undelivered-op").await;
-        let emit = Arc::new(Recorder::default());
-        let agents = admission(&fx);
-        let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
-            .with_lifetime(Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(5));
-        let gate = agent_gate(Arc::default());
-        let cfg = maknae_config::transport_from_section(None).unwrap();
-        let ctx = crate::control::ControlCtx {
-            emit: &emit,
-            host: "h",
-            socket: "s",
-            peer_uri: None,
-            gate: &gate,
-            cfg: &cfg,
-            au3_1: &serde_json::Value::Null,
-            authorizer: &fx.reloader.authorizer,
-            live: fx.live_config(),
-            timeout: Duration::from_secs(5),
-            agents: &agents,
-        };
-        let (_client, mut server) = tokio::io::duplex(1 << 16);
-        ctx.write_reply_for_test(
-            &mut server,
-            &session,
-            maknae_security::CONTROL_OP_STATE_POLL,
-            Vec::new(),
-        )
-        .await;
-        let records: Vec<_> = emit
-            .records()
-            .into_iter()
-            .map(|r| (r.outcome.posture, r.subject.control_op))
-            .collect();
-        assert_eq!(
-            records,
-            [("undelivered".to_string(), Some("state_poll".to_string()))]
-        );
+    fn row(event: &str, why: &str, result: &str, stated: usize) -> (String, String, String, usize) {
+        (event.into(), why.into(), result.into(), stated)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -34616,7 +34401,11 @@ mod agent_listener_tests {
             FrameClass::Control,
             &maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
                 protocol_version: PROTOCOL_VERSION,
-                verb: maknae_proto::ControlVerb::NoticePoll {},
+                verb: maknae_proto::ControlVerb::StatePoll {
+                    epoch: 0,
+                    received: 0,
+                    applied: maknae_proto::desired::Applied::Nothing,
+                },
             })
             .unwrap(),
         )
@@ -34839,7 +34628,14 @@ mod agent_listener_tests {
 
         fn no_member_stops_hobi(fx: &Fx) {
             for c in three() {
-                let stopped = fx.reloader.desired.member(&c).borrow().stopped.clone();
+                let stopped = fx
+                    .reloader
+                    .desired
+                    .member(&c)
+                    .unwrap()
+                    .borrow()
+                    .stopped
+                    .clone();
                 assert!(
                     !stopped.contains(&Resource::Agent("hobi".into())),
                     "{c:?}: {stopped:?}"
@@ -34893,6 +34689,7 @@ mod agent_listener_tests {
                 .reloader
                 .desired
                 .agent(&hobi(), HOBI_UID)
+                .unwrap()
                 .stopped
                 .contains(&maknae_proto::desired::AgentResource::Agent));
         }
@@ -34970,7 +34767,7 @@ mod agent_listener_tests {
                 uid: HOBI_UID
             }));
             no_member_stops_hobi(&m.fx);
-            let moved = m.fx.reloader.desired.agent(&hobi(), 2002);
+            let moved = m.fx.reloader.desired.agent(&hobi(), 2002).unwrap();
             assert!(
                 !moved
                     .stopped
@@ -35026,11 +34823,10 @@ mod agent_listener_tests {
                 .unwrap();
         }
 
-        /// The next frame, read under the larger of the two control caps; bounded at 10 s.
+        /// The next frame, read under the control cap; bounded at 10 s.
         async fn down(client: &mut tokio::io::DuplexStream) -> Option<Down> {
             let caps = maknae_proto::FrameCaps {
-                control: maknae_proto::control_state_cap()
-                    .max(maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>()),
+                control: maknae_proto::control_state_cap(),
                 attempt: 0,
                 prompt: 0,
                 launch_input: 0,
@@ -35338,6 +35134,58 @@ mod agent_listener_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_agent_seated_before_its_own_session_is_held_is_open_once_it_polls() {
+            let fx = enrolled_hobi("state-seat-before-held").await;
+            let own = crate::desired::Component::Agent {
+                agent: hobi(),
+                uid: HOBI_UID,
+            };
+            fx.reloader
+                .links
+                .reconcile(std::collections::BTreeSet::new());
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            until("seated", || agents.control.sessions.seated().len() == 1).await;
+            fx.reloader.links.follow();
+            assert!(!fx.reloader.desired.is_open(&own), "seated while not held");
+            state_on(&mut hobi, first_poll()).await.unwrap();
+            assert!(fx.reloader.desired.is_open(&own));
+            stop_listening(run).await;
+            let desired = Arc::clone(&fx.reloader.desired);
+            until("the seat is left", || !desired.is_open(&own)).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_whose_agent_is_not_held_is_sent_no_state_and_ends_the_session() {
+            let fx = enrolled_hobi("state-poll-not-held").await;
+            fx.reloader
+                .links
+                .reconcile(std::collections::BTreeSet::new());
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            send_state_poll(&mut hobi, first_poll()).await;
+            assert_eq!(down(&mut hobi).await, None);
+            until("the session has ended", || endings(&emit).len() == 1).await;
+            stop_listening(run).await;
+            let refused = format!("state poll: agent hobi on uid {HOBI_UID} is not held");
+            let polls = state_polls(&emit);
+            assert_eq!(polls.len(), 1, "{polls:?}");
+            assert_eq!(
+                (
+                    polls[0].0.as_str(),
+                    polls[0].1.as_str(),
+                    polls[0].2.as_str()
+                ),
+                ("deny", refused.as_str(), "unauthorized")
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn containing_an_agent_rings_it() {
             let fx = enrolled_hobi("state-contain-rings").await;
             let mut p = polling(&fx).await;
@@ -35433,7 +35281,7 @@ mod agent_listener_tests {
             switch.0.store(true, AtomicOrdering::SeqCst);
             send_state_poll(&mut hobi, seen(&first)).await;
             match down(&mut hobi).await {
-                Some(maknae_proto::ControlDown::Reply(reply)) => assert_eq!(
+                Some(maknae_proto::ControlDown::State(reply)) => assert_eq!(
                     reply.result.unwrap_err().code,
                     maknae_proto::ProtoErrCode::Unauthorized
                 ),
@@ -35469,7 +35317,7 @@ mod agent_listener_tests {
             let emit = Arc::new(Recorder::default());
             let agents = admission(&fx);
             stopped_for_hobi(&fx);
-            let state = fx.reloader.desired.agent(&hobi(), HOBI_UID);
+            let state = fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap();
             let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
                 .with_lifetime(Duration::from_millis(1));
             std::thread::sleep(Duration::from_millis(5));
@@ -35549,6 +35397,7 @@ mod agent_listener_tests {
                 .reloader
                 .desired
                 .agent(&super::hobi(), HOBI_UID)
+                .unwrap()
                 .generation;
             assert_eq!(
                 state_polls(&emit),
@@ -36206,40 +36055,6 @@ mod task_sweep_tests {
             TASK_SWEEP_STOP_TIMEOUT + TASK_SWEEP_ABORT_RECORD_TIMEOUT <= RELOAD_STOP_TIMEOUT,
             "the final sweep is joined inside the reloader's stop bound"
         );
-    }
-
-    #[test]
-    fn a_stop_notice_not_queued_is_recorded() {
-        let (seq, au) = (Seq::new(), serde_json::json!({}));
-        let ctx = ctx(&seq, &au);
-        let task = TaskId([7; 16]);
-        let rec = task_notice_record(
-            &ctx,
-            &Notice::StopUnqueued {
-                task,
-                agent: maknae_config::AgentId::parse("hobi").unwrap(),
-                why: "sentinel-746-why".into(),
-            },
-        );
-        assert_eq!(
-            (
-                rec.event.as_str(),
-                rec.action.as_str(),
-                rec.outcome.result.as_str(),
-                rec.outcome.reason.as_str(),
-                rec.outcome.posture.as_str(),
-            ),
-            (
-                "task",
-                "session.task",
-                "deny",
-                "stop notice not queued: sentinel-746-why",
-                "unavailable"
-            )
-        );
-        assert_eq!(rec.subject.task_id, Some(task.to_string()));
-        assert_eq!(rec.object, Some(format!("task:{task}")));
-        assert_eq!(rec.subject.agent.as_deref(), Some("hobi"));
     }
 
     #[test]
@@ -37399,6 +37214,7 @@ mod task_sweep_tests {
         assert!(b
             .desired
             .agent(&hobi, 2001)
+            .unwrap()
             .stopped
             .contains(&AgentResource::Agent));
         let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())

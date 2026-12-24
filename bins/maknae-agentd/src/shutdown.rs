@@ -138,9 +138,9 @@ pub async fn supervise<W: Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_agent::notice::{poll_state, ControlPlane, PollAnswer};
+    use maknae_agent::notice::{poll_state, AckSource, ControlPlane, PollAnswer};
     use maknae_agent::task_driver::UNDECODABLE_WAIT;
-    use maknae_proto::desired::{Ack, State};
+    use maknae_proto::desired::State;
     use maknae_proto::CONTROL_POLL_EVERY;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -283,7 +283,7 @@ mod tests {
     struct Counting(Arc<std::sync::atomic::AtomicUsize>);
 
     impl ControlPlane for Counting {
-        fn state_poll(&mut self, _: Ack) -> impl Future<Output = PollAnswer> + Send {
+        fn state_poll(&mut self, _: impl AckSource) -> impl Future<Output = PollAnswer> + Send {
             self.0.fetch_add(1, Ordering::SeqCst);
             std::future::ready(PollAnswer::State(State {
                 epoch: 1,
@@ -299,7 +299,7 @@ mod tests {
     struct Silent;
 
     impl ControlPlane for Silent {
-        fn state_poll(&mut self, _: Ack) -> impl Future<Output = PollAnswer> + Send {
+        fn state_poll(&mut self, _: impl AckSource) -> impl Future<Output = PollAnswer> + Send {
             std::future::pending()
         }
         fn wake(&mut self) -> impl Future<Output = ()> + Send {

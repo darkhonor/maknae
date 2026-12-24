@@ -243,8 +243,7 @@ mod tests {
     /// The deputy's and the Agent Daemon's units each carry EVERY `[Service]`
     /// line maknaed's unit carries, except a NAMED set that differs by design,
     /// and none carries the two directives maknaed's unit records as a measured
-    /// SIGSYS crash-loop for aws-lc-fips — the module all three binaries install
-    /// at start. Derived from the daemon's file, not an allowlist: a directive
+    /// SIGSYS crash-loop for aws-lc-fips. Derived from the daemon's file, not an allowlist: a directive
     /// added to maknaed.service is held to both by default (review round 6; the
     /// first version of this test was an allowlist that already missed
     /// `AmbientCapabilities=`). Lines are trimmed, as systemd trims them.

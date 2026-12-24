@@ -1,17 +1,21 @@
-title = "The control plane (#772): the PDP and each component's PEP, out of band — PROPOSED design, NOT authoritative"
+title = "The control plane: the PDP and each component's PEP (built: #875), with open proposals (#772)"
 subtitle = [
-  "The control plane is the out-of-band channel between maknaed, the sole PDP (ADR-0005), and the PEP in each component: decisions and orders go PDP → PEP; enforcement results, reports, acknowledgements and liveness go PEP → PDP.",
-  "Each row is marked PDP, PEP, deputy (acts on the PDP's frames), on (enforced on), or out of scope. What is enforced on (a person's CLI, the agent runtime, the model, the tool) reaches Maknae only by the normal request path:",
-  "the client and agent sockets, session.prompt, tool calls. Under #772 none is a party on a PEP's channel; the agent's own control.sock is an open decision in the messages diagram.",
-  "Each cell holds for TODAY and for PROPOSED under #772 alike, except: × is a right #772 removes; ⇅ and ↑ are rights only #772 adds. A «#772» footnote marks a trust gap, or the status file's hardening item. mTLS (CA source configurable) is a CANDIDATE control, not a chosen one.",
-  "\"Writes\" a channel means it can originate a frame on it; \"reads\" means it receives one. A heartbeat is data plane today (TaskClaim); #772 decision 3 decides which of its jobs move.",
-  "Drawn for the one topology built, a single node: local Unix sockets, peer uid and SELinux. Multi-system and Kubernetes carriage, where mTLS becomes the authentication, is an open decision in generated-control-plane-messages.svg.",
+  "The control plane is the out-of-band channel between maknaed, the sole PDP (ADR-0005), and the PEP in each component: decisions and orders go PDP → PEP; enforcement results, reports,",
+  "acknowledgements and liveness go PEP → PDP.",
+  "Each row is marked PDP, PEP, deputy (acts on the PDP's frames), on (enforced on), or out of scope. What is enforced on (a person's CLI, the agent runtime, the model, the tool) reaches",
+  "Maknae only by the normal request path: the client and agent sockets, session.prompt, tool calls, and, for the agent, control.sock for its own stop state. None is a party on a PEP's",
+  "channel.",
+  "Each cell states what is built. PROPOSED marks a change under #772, and × a right it would remove. A «#772» footnote marks a trust gap, or the status file's hardening item. mTLS on",
+  "component.sock is a CANDIDATE control, not a chosen one.",
+  "\"Writes\" a channel means it can originate a frame on it; \"reads\" means it receives one. A task's heartbeat (TaskClaim) is data plane; liveness is the control exchange.",
+  "Drawn for the one topology built, a single node: local Unix sockets, peer uid and SELinux, and mutual TLS on the member and agent endpoints. Multi-system and Kubernetes",
+  "carriage, where mTLS becomes the authentication everywhere, is an open decision in generated-control-plane-messages.svg.",
   "The person is out of scope: what their own processes can do at their uid is their own right (ADR-0036 amendment 2026-12-11, ruling 14); the model acting for them is in scope.",
-  "A Dn here is that diagram's D entry. A deputy acts on the PDP's frames: the Egress Daemon is a PEP only under #772/#168 if ruled; maknaed enforces model turns.",
+  "A Dn here is that diagram's D entry. A deputy acts on the PDP's frames: the Egress Daemon does, and it also enforces the stop state it is sent.",
 ]
-scope = "Out of scope: root on the host. The component socket and launch order endpoints are Linux only; macOS (#478) has only the Egress Daemon's control socket."
-svg_title = "Maknae control-plane access matrix, today and as proposed under #772"
-svg_desc = "Lampson access-control matrix of which subject can read or write each control-plane channel (the people's component socket, the confine status file, the agent control socket, the proposed component order endpoints, liveness and the audit trail), today and as proposed under #772, with the control for each cell and the trust gaps and the hardening item marked."
+scope = "Out of scope: root on the host. component.sock and the launch order endpoints are Linux only; macOS (#478) has the agent, egress and proxy control sockets."
+svg_title = "Maknae control-plane access matrix"
+svg_desc = "Lampson access-control matrix of which subject can read or write each control-plane channel (the people's component socket, the confine status file, the agent control socket, the member order and control endpoints, liveness and the audit trail), as built and as further proposed under #772, with the control for each cell and the trust gaps and the hardening item marked."
 
 [[subject]]
 id = "kernel"
@@ -79,7 +83,7 @@ label = "control.sock (agents)"
 
 [[object]]
 id = "orders"
-label = "member order endpoints (#874)"
+label = "member endpoints (#874, #875)"
 
 [[object]]
 id = "beat"
@@ -92,12 +96,12 @@ label = "audit trail"
 [[right]]
 id = "rw"
 glyph = "rw"
-meaning = "reads and writes, today and under #772"
+meaning = "reads and writes"
 
 [[right]]
 id = "w"
 glyph = "w"
-meaning = "writes, today and under #772"
+meaning = "writes"
 
 [[right]]
 id = "gap_i"
@@ -112,27 +116,22 @@ meaning = "the person's own right at their uid, out of scope (ADR-0036 amendment
 [[right]]
 id = "r"
 glyph = "r"
-meaning = "reads, today and under #772"
-
-[[right]]
-id = "new_rw"
-glyph = "⇅"
-meaning = "none today; under #772 reads its own projection and writes its acknowledgements"
+meaning = "reads"
 
 [[right]]
 id = "order"
 glyph = "o"
-meaning = "built (#874): an order endpoint on the control plane's Cnsa2 mutual TLS, the member a server that admits only the kernel; #772 phase 2 adds desired state and acknowledgements"
+meaning = "an endpoint on the control plane's Cnsa2 mutual TLS, the member a server that admits only the kernel (#874); the standing session on it carries stop state down and acknowledgements up (#875)"
 
 [[right]]
 id = "new_w"
 glyph = "↑"
-meaning = "none today; under #772 sends liveness (its poll), a metric"
+meaning = "answers the kernel on its session, which is its liveness: six 5 s intervals without an exchange and it is lost, by name (#875)"
 
 [[right]]
 id = "none"
 glyph = "—"
-meaning = "none, today and under #772"
+meaning = "none"
 
 # --- maknaed --------------------------------------------------------------
 
@@ -140,7 +139,7 @@ meaning = "none, today and under #772"
 subject = "kernel"
 object = "comp"
 right = "rw"
-control = "binds it _maknae:maknae 0660, for a person's rootless helper alone; reads ComponentReport, writes Received { through }. TODAY a report matching no held launch is recorded bound: false «#772 gap 3». PROPOSED: refuses it, binding each report to its launch (per-launch nonce or the signed obligation)"
+control = "binds it _maknae:maknae 0660, for a person's rootless helper alone; sends it what is stopped for that person and a beat, reads its reports and acknowledgements, writes Received { through }. A report matching no held launch is recorded bound: false «#772 gap 3». PROPOSED: refuses it, binding each report to its launch (per-launch nonce or the signed obligation)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · crates/maknae-kernel/src/run.rs · crates/maknae-proto/src/component.rs"
 
 [[cell]]
@@ -161,22 +160,22 @@ evidence = "crates/maknae-kernel/src/tool_invoke.rs · crates/maknae-kernel/src/
 subject = "kernel"
 object = "ctl"
 right = "rw"
-control = "answers each 5 s poll; plane-leaf mTLS (SanRule::Agent) and enrolled-agent admission. TODAY the whole notice queue on every poll. PROPOSED: the agent's projection under its own generation"
+control = "answers each state poll with the agent's whole stop state under a generation, and rings the session when it changes; plane-leaf mTLS (SanRule::Agent) and enrolled-agent admission"
 evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/control.rs · crates/maknae-vault/src/peer_auth.rs"
 
 [[cell]]
 subject = "kernel"
 object = "orders"
 right = "order"
-control = "TODAY (#874): the client of each member's order endpoint, the root runners, an agent's rootless helper and the Egress Daemon's control endpoint; writes the order, Stop and Delivered, reads the outcome; admits a member's server end only by the role it dialed, its uid and its path: root-owned directories that no group or other may write, and a root-owned socket that no other may write. PROPOSED (#875): each component's desired state, received and applied"
-evidence = "crates/maknae-kernel/src/launch_order.rs · crates/maknae-kernel/src/egress_socket.rs · crates/maknae-vault/src/admit.rs"
+control = "the client of each member's endpoint: the root runners, an agent's rootless helper, the Egress Daemon and maknae-proxy. Writes orders and the stop state, reads outcomes and acknowledgements; admits a member's server end only by the role it dialed, its uid and its path: root-owned directories that no group or other may write, and a root-owned socket that no other may write (on macOS the egress and proxy sockets are their own accounts')"
+evidence = "crates/maknae-kernel/src/launch_order.rs · crates/maknae-kernel/src/desired/link.rs · crates/maknae-vault/src/admit.rs"
 
 [[cell]]
 subject = "kernel"
 object = "beat"
 right = "rw"
-control = "TODAY reads the TaskClaim heartbeat on the agent data socket and answers follow-ups; audits each. PROPOSED: liveness from control polls as metrics (#753), progress stays on the data plane"
-evidence = "crates/maknae-kernel/src/control.rs · #772 · #753"
+control = "reads the TaskClaim heartbeat on the agent data socket; follows each member's acknowledgements and each agent's state poll, and marks one with none for six 5 s intervals lost (#875). A person's helper is not counted. PROPOSED: metrics (#753)"
+evidence = "crates/maknae-kernel/src/control.rs · crates/maknae-kernel/src/desired/status.rs · #753"
 
 [[cell]]
 subject = "kernel"
@@ -191,7 +190,7 @@ evidence = "packaging/common/maknae.te · crates/maknae-audit-append/src/sink.rs
 subject = "helper_p"
 object = "comp"
 right = "rw"
-control = "writes reports, reads Received: group maknae, SO_PEERCRED uid ≠ 0, and where SELinux is on SO_PEERSEC maknae_launch_user_t. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
+control = "writes reports and acknowledgements, reads Received, its stop state and beats: group maknae, SO_PEERCRED uid ≠ 0, and where SELinux is on SO_PEERSEC maknae_launch_user_t. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te · crates/maknae-launch-gate/src/report.rs"
 
 [[cell]]
@@ -218,16 +217,16 @@ evidence = "crates/maknae-kernel/src/handler.rs · packaging/common/maknae.sysus
 [[cell]]
 subject = "helper_p"
 object = "orders"
-right = "new_rw"
-control = "none today: a person's helper takes a stop only from its own front end (stop_all and the dead-man rule). PROPOSED: its own endpoint; reads stops for what it launched and each launch's pull identity, writes received and applied; candidate: mTLS (CA source configurable), with its leaf key's custody to be decided"
-evidence = "crates/maknae-launch-gate/src/gate.rs · #772 · #481 · #874"
+right = "none"
+control = "no order endpoint: it is sent its stop state on component.sock and answers there (#875). Its front end's stop_all and the dead-man rule also stop what it launched"
+evidence = "crates/maknae-launch-gate/src/report.rs · crates/maknae-launch-gate/src/gate.rs"
 
 [[cell]]
 subject = "helper_p"
 object = "beat"
-right = "new_w"
-control = "PROPOSED: its poll is its liveness; lost after B = 30 s, a metric and a status, never a halt (#772 decision 2)"
-evidence = "#772"
+right = "none"
+control = "not counted: a person's helper has no lost state, and silence withholds nothing (#875)"
+evidence = "crates/maknae-kernel/src/desired/status.rs"
 
 [[cell]]
 subject = "helper_p"
@@ -270,15 +269,15 @@ evidence = "crates/maknae-kernel/src/handler.rs · #772"
 subject = "helper_a"
 object = "orders"
 right = "order"
-control = "TODAY (#874), rootless mode: as the root runner's, at the agent's uid, for its own uid's launches only. PROPOSED (#875): its own projection (#772, need to know)"
-evidence = "bins/maknae-launch/src/ordered.rs · crates/maknae-launch-gate/src/lib.rs · crates/maknae-vault/src/admit.rs"
+control = "rootless mode: as the root runner's, at the agent's uid, for its own uid's launches only. The standing session carries its agent's stop state, and it answers received and applied (#875)"
+evidence = "bins/maknae-launch/src/ordered.rs · crates/maknae-launch-gate/src/ordered.rs · crates/maknae-vault/src/standing.rs"
 
 [[cell]]
 subject = "helper_a"
 object = "beat"
 right = "new_w"
-control = "PROPOSED: its poll is its liveness"
-evidence = "#772"
+control = "its acknowledgements on the standing session are its liveness"
+evidence = "crates/maknae-vault/src/standing.rs · crates/maknae-kernel/src/desired/status.rs"
 
 [[cell]]
 subject = "helper_a"
@@ -321,15 +320,15 @@ evidence = "crates/maknae-kernel/src/handler.rs"
 subject = "runner"
 object = "orders"
 right = "order"
-control = "TODAY (#874): its order socket admits only the kernel's leaf at maknaed's uid and, wherever SELinux is present, in maknaed_t; it takes orders and Stop and returns each launch's outcome. PROPOSED (#875): its desired state"
+control = "its order socket admits only the kernel's leaf at maknaed's uid and, wherever SELinux is present, in maknaed_t; it takes orders and Stop, returns each launch's outcome, and holds the standing session that carries its stop state (#875)"
 evidence = "crates/maknae-launch-gate/src/ordered.rs · crates/maknae-vault/src/admit.rs · packaging/launch/maknae-tool-run.socket"
 
 [[cell]]
 subject = "runner"
 object = "beat"
 right = "new_w"
-control = "PROPOSED: its poll is its liveness"
-evidence = "#772"
+control = "its acknowledgements on the standing session are its liveness"
+evidence = "crates/maknae-vault/src/standing.rs · crates/maknae-kernel/src/desired/status.rs"
 
 [[cell]]
 subject = "runner"
@@ -467,8 +466,8 @@ evidence = "crates/maknae-loop/src/ordered.rs · crates/maknae-kernel/src/launch
 subject = "agentd"
 object = "ctl"
 right = "rw"
-control = "an untrusted peer on its OWN endpoint: maknae-agents 0660, plane-leaf mTLS. TODAY polls notices. PROPOSED: reads its projection, writes received and applied (#773); what it reports informs and never authorizes, and no TCB channel takes its frames"
-evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/control.rs · #773"
+control = "an untrusted peer on its OWN endpoint: maknae-agents 0660, plane-leaf mTLS. Each state poll (every 5 s, and when rung) says what it has received and applied and reads its own stop state (#875). What it says informs and never authorizes; a request citing work it said it stopped is refused and recorded as control.violation"
+evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/control.rs · crates/maknae-proto/src/control.rs"
 
 [[cell]]
 subject = "agentd"
@@ -481,8 +480,8 @@ evidence = "#772"
 subject = "agentd"
 object = "beat"
 right = "w"
-control = "TODAY: the TaskClaim heartbeat every 5 minutes on the data plane renews the lease. PROPOSED: liveness from its control poll, progress stays in the work loop (#772 decision 3)"
-evidence = "crates/maknae-kernel/src/control.rs · #772"
+control = "the TaskClaim heartbeat every 5 minutes on the data plane renews the lease; its state poll is its control liveness (#875)"
+evidence = "crates/maknae-kernel/src/control.rs · crates/maknae-kernel/src/desired/status.rs"
 
 [[cell]]
 subject = "agentd"
@@ -576,8 +575,8 @@ evidence = "crates/maknae-kernel/src/handler.rs"
 subject = "cli"
 object = "orders"
 right = "none"
-control = "the client has no control-plane connection, for now; containment reaches a person from the kernel's side (#772)"
-evidence = "#772"
+control = "the client has no control-plane connection; a containment reaches a person from the kernel's side: it ends their waiting session and tells the runners, their helper, egress and the proxy (#875)"
+evidence = "crates/maknae-kernel/src/desired/project.rs · crates/maknae-kernel/src/desired/guard.rs"
 
 [[cell]]
 subject = "cli"
@@ -627,15 +626,15 @@ evidence = "packaging/common/maknae.sysusers"
 subject = "egress"
 object = "orders"
 right = "order"
-control = "TODAY (#874): its control endpoint admits only the kernel and takes a credential revoke, which nothing in the kernel sends yet (#875). PROPOSED: a Stop cuts model turns and outbound access and revokes the task's credentials"
+control = "its control endpoint admits only the kernel. The standing session sends it what is stopped: it cuts covered turns, refuses new ones and stops a mint or reach check, revoking the tokens it holds (#875). The endpoint also takes a credential revoke, which the kernel does not send"
 evidence = "bins/maknae-egress/src/control.rs · crates/maknae-proto/src/egress_order.rs"
 
 [[cell]]
 subject = "egress"
 object = "beat"
 right = "new_w"
-control = "PROPOSED: its poll is its liveness"
-evidence = "#772"
+control = "its acknowledgements on the standing session are its liveness"
+evidence = "crates/maknae-kernel/src/desired/status.rs"
 
 [[cell]]
 subject = "egress"
@@ -677,16 +676,16 @@ evidence = "packaging/common/maknae.sysusers"
 [[cell]]
 subject = "proxy"
 object = "orders"
-right = "new_rw"
-control = "a PEP in code today: it asks the kernel per CONNECT on its own socket, the data plane, and enforces the verdict. #772 names agentd, egress and the helper, not the proxy, so its endpoint is drawn per the PEP framing and is the maintainer's call"
-evidence = "design/container-architecture.md · #772"
+right = "order"
+control = "a control socket of its own that admits only the kernel, on the plane/proxy leaf: the stop state closes the tunnels it covers and refuses new ones (#875). It still asks the kernel per connection on proxy.sock, the data plane"
+evidence = "bins/maknae-proxy/src/control.rs · bins/maknae-proxy/src/tickets.rs · crates/maknae-kernel/src/proxy_socket.rs"
 
 [[cell]]
 subject = "proxy"
 object = "beat"
 right = "new_w"
-control = "PROPOSED, if it gets an endpoint: its poll is its liveness"
-evidence = "#772"
+control = "its acknowledgements on the standing session are its liveness"
+evidence = "crates/maknae-kernel/src/desired/status.rs"
 
 [[cell]]
 subject = "proxy"

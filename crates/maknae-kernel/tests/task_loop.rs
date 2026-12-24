@@ -3893,7 +3893,7 @@ async fn a_claim_whose_run_is_stopped_before_its_delivery_is_written_is_refused(
             agent: hobi(),
             uid: HOBI_UID,
         };
-        let generation = desired.member(&hobi).borrow().generation;
+        let generation = desired.member(&hobi).unwrap().borrow().generation;
         desired.acknowledged(
             &hobi,
             &maknae_proto::desired::Ack {
@@ -10958,109 +10958,37 @@ mod board {
     }
 }
 
-fn stops(w: &World) -> Vec<Option<TaskId>> {
-    w.store()
-        .notices_for(&hobi())
-        .iter()
-        .map(|n| n.task)
-        .collect()
-}
-
-async fn stopped(w: &World, id: &TaskId) {
-    match w.ask(Verb::TaskStop { task: r(id) }).await {
-        RespResult::Ok(Payload::TaskAcknowledged(v)) => {
-            assert_eq!(v.close, Some(TaskClose::Stopped));
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(stops(w), [Some(*id)]);
-}
-
-#[tokio::test]
-async fn a_stop_is_retired_by_the_next_claim() {
-    let w = world("stop-retired-claim", "user", true);
-    let first = w.submit("hobi", "a").await;
-    let next = w.submit("hobi", "b").await;
-    assert_eq!(w.claimed("hobi").await, first);
-    stopped(&w, &first).await;
-    assert_eq!(w.claimed("hobi").await, next);
-    assert!(stops(&w).is_empty());
-}
-
-#[tokio::test]
-async fn a_stop_is_retired_by_the_next_heartbeat() {
-    let w = world("stop-retired-beat", "user", true);
-    let id = w.submit("hobi", "a").await;
-    assert_eq!(w.claimed("hobi").await, id);
-    stopped(&w, &id).await;
-    w.beat("hobi", 0).await;
-    assert!(stops(&w).is_empty());
-}
-
-#[tokio::test]
-async fn a_claim_answered_idle_by_the_standing_check_still_retires() {
-    let w = world("stop-retired-undecided", "user", true);
-    let mine = w.mine("hobi");
-    w.working(&mine);
-    w.store().stop(&mine, &Tasker::Uid(w.me)).unwrap();
-    assert_eq!(stops(&w), [Some(mine)]);
-    w.anothers("hobi");
-    common::write_0640(
-        &maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings,
-        &format!(
-            "schema_version: 1\nbindings:\n  user: [\"{}\", \"sentinel-746-no-such-user\"]\n",
-            w.user
-        ),
-    );
-    w.pdp.baseline().reload_from_file().unwrap();
-    let records = Records::new(0);
-    let resp = w.agent_response_with("hobi", CLAIM, &records).await;
-    assert!(
-        matches!(resp.result, RespResult::Ok(Payload::TaskIdle)),
-        "{resp:?}"
-    );
-    assert!(task_records(&records)
-        .pop()
-        .unwrap()
-        .outcome
-        .reason
-        .starts_with("idle: the tasker's standing could not be decided: "));
-    assert!(stops(&w).is_empty());
-}
-
-#[tokio::test]
-async fn a_stale_stop_is_retired_by_the_first_permitted_claim_after_release() {
-    let w = world("stop-stale-release", "user", true);
-    let id = w.submit("hobi", "a").await;
-    assert_eq!(w.claimed("hobi").await, id);
-    stopped(&w, &id).await;
-    let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
-    let bound = std::fs::read_to_string(&bindings).unwrap();
-    common::write_0640(
-        &bindings,
-        &format!("{bound}  adversary: [{{uid: {HOBI_UID}}}]\n"),
-    );
-    w.pdp.baseline().reload_from_file().unwrap();
-    let records = Records::new(0);
-    let refused = w.agent_with("hobi", CLAIM, None, &records).await;
-    assert!(refused.as_ref().is_none_or(unauthorized), "{refused:?}");
-    assert_eq!(stops(&w), [Some(id)], "a refused claim retires nothing");
-    common::write_0640(&bindings, &bound);
-    w.pdp.baseline().reload_from_file().unwrap();
-    assert!(w.claim("hobi").await.is_none());
-    assert!(stops(&w).is_empty());
-}
-
 mod control_plane {
     use super::*;
-    use maknae_proto::{AgentNotice, ControlResponse, FrameClass, Notice, ProtoError};
+    use maknae_proto::desired::{AgentResource, TaskRun};
+    use maknae_proto::{FrameClass, ProtoError};
 
-    type Polled = Result<Vec<Notice<AgentNotice>>, ProtoError>;
+    /// What a state reply names stopped, or its refusal.
+    type Polled = Result<Vec<AgentResource>, ProtoError>;
+
+    /// A tasker's stop of `id`, and the state it gives published.
+    async fn stopped(w: &World, id: &TaskId) {
+        match w.ask(Verb::TaskStop { task: r(id) }).await {
+            RespResult::Ok(Payload::TaskAcknowledged(v)) => {
+                assert_eq!(v.close, Some(TaskClose::Stopped));
+            }
+            other => panic!("{other:?}"),
+        }
+        published(w);
+    }
+
+    fn published(w: &World) {
+        w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
+    }
 
     fn poll_body() -> Vec<u8> {
         maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
             protocol_version: maknae_proto::PROTOCOL_VERSION,
-            verb: maknae_proto::ControlVerb::NoticePoll {},
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
         })
         .unwrap()
     }
@@ -11069,12 +10997,12 @@ mod control_plane {
         (FrameClass::Control, poll_body())
     }
 
-    async fn reply_of(raw: &[u8]) -> Option<ControlResponse<AgentNotice>> {
+    async fn reply_of(raw: &[u8]) -> Option<maknae_proto::StateResponse> {
         if raw.is_empty() {
             return None;
         }
         let caps = maknae_proto::FrameCaps {
-            control: maknae_proto::control_reply_cap::<AgentNotice>(),
+            control: maknae_proto::control_state_cap(),
             attempt: 0,
             prompt: 0,
             launch_input: 0,
@@ -11086,9 +11014,8 @@ mod control_plane {
         assert_eq!(class, FrameClass::Control);
         assert!(cursor.is_empty(), "one frame only");
         match maknae_proto::decode_control_down(&body).expect("a control frame") {
-            maknae_proto::ControlDown::Reply(reply) => Some(reply),
+            maknae_proto::ControlDown::State(reply) => Some(reply),
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
-            maknae_proto::ControlDown::State(_) => panic!("a state, not a reply"),
         }
     }
 
@@ -11323,7 +11250,7 @@ mod control_plane {
         async fn poll_with(&self, agent: &str, records: &Arc<Records>) -> Option<Polled> {
             reply_of(&self.control_raw(agent, poll_frame(), records).await)
                 .await
-                .map(|r| r.result)
+                .map(|r| r.result.map(|s| s.stopped))
         }
 
         async fn poll(&self, agent: &str) -> Polled {
@@ -11341,16 +11268,12 @@ mod control_plane {
         }
     }
 
-    fn stop_for(id: TaskId) -> Vec<(Option<TaskId>, AgentNotice)> {
-        vec![(Some(id), AgentNotice::Stop)]
+    fn stop_for(id: TaskId) -> Vec<AgentResource> {
+        vec![AgentResource::Task(TaskRun { task: id, run: 1 })]
     }
 
-    fn shape(polled: Polled) -> Vec<(Option<TaskId>, AgentNotice)> {
-        polled
-            .expect("notices")
-            .into_iter()
-            .map(|n| (n.task, n.body))
-            .collect()
+    fn shape(polled: Polled) -> Vec<AgentResource> {
+        polled.expect("a state")
     }
 
     #[tokio::test]
@@ -11360,23 +11283,14 @@ mod control_plane {
         assert_eq!(w.claimed("hobi").await, id);
         assert_eq!(shape(w.poll("hobi").await), []);
         stopped(&w, &id).await;
-        let first = w.poll("hobi").await.unwrap();
-        assert_eq!(
-            first
-                .iter()
-                .map(|n| (n.task, n.body.clone()))
-                .collect::<Vec<_>>(),
-            stop_for(id)
-        );
-        let again = w.poll("hobi").await.unwrap();
-        assert_eq!(again, first, "offered until retired, under the same id");
-        assert!(w.claim("hobi").await.is_none());
-        assert_eq!(shape(w.poll("hobi").await), []);
+        let first = shape(w.poll("hobi").await);
+        assert_eq!(first, stop_for(id));
+        assert_eq!(shape(w.poll("hobi").await), first, "offered until applied");
         assert_eq!(shape(w.poll("suga").await), [], "only its own agent's");
     }
 
     #[tokio::test]
-    async fn a_notice_poll_never_renews_the_lease() {
+    async fn a_state_poll_never_renews_the_lease() {
         let w = world("ctl-no-renew", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
@@ -11394,7 +11308,7 @@ mod control_plane {
     }
 
     #[tokio::test]
-    async fn a_working_task_whose_loop_is_stalled_lapses_agent_lost_while_notice_polls_continue() {
+    async fn a_working_task_whose_loop_is_stalled_lapses_agent_lost_while_state_polls_continue() {
         let w = world("ctl-stalled", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
@@ -11404,6 +11318,7 @@ mod control_plane {
             at += 5;
             w.clock.set(at);
             w.store().sweep();
+            published(&w);
             let polled = w.poll("hobi").await;
             if at <= T0 + lease {
                 assert_eq!(shape(polled), [], "at {at}: the lease still holds");
@@ -11419,22 +11334,25 @@ mod control_plane {
     }
 
     #[tokio::test]
-    async fn a_contained_agents_poll_is_refused_unauthorized_and_recorded() {
+    async fn a_contained_agents_poll_is_never_answered_unauthorized_while_it_is_enrolled() {
         let w = world("ctl-contained", "user", true);
         w.bind_hobi_as(&format!("adversary: [{{uid: {HOBI_UID}}}]"));
-        let records = Records::new(0);
-        assert_eq!(
-            w.poll_with("hobi", &records).await,
-            Some(Err(unauthorized_reply()))
-        );
-        assert_eq!(
-            said(&records),
-            one("agent.control", "deny", "subject contained: role=adversary")
-        );
-        let rec = records.snapshot().pop().unwrap();
-        assert_eq!(rec.subject.role.as_deref(), Some("adversary"));
-        assert_eq!(rec.subject.control_op.as_deref(), Some("notice_poll"));
-        assert!(rec.notices.is_empty());
+        published(&w);
+        for _ in 0..2 {
+            let records = Records::new(0);
+            assert_eq!(
+                w.poll_with("hobi", &records).await,
+                Some(Ok(vec![AgentResource::Agent]))
+            );
+            assert_eq!(
+                said(&records),
+                one("agent.control", "deny", "subject contained: role=adversary")
+            );
+            let rec = records.snapshot().pop().unwrap();
+            assert_eq!(rec.subject.role.as_deref(), Some("adversary"));
+            assert_eq!(rec.subject.control_op.as_deref(), Some("state_poll"));
+            assert!(rec.control.is_some());
+        }
     }
 
     #[tokio::test]
@@ -11544,7 +11462,11 @@ mod control_plane {
         let records = Records::new(0);
         let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
             protocol_version: maknae_proto::PROTOCOL_VERSION + 1,
-            verb: maknae_proto::ControlVerb::NoticePoll {},
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
         })
         .unwrap();
         let raw = w
@@ -11642,7 +11564,7 @@ mod control_plane {
             said(&records),
             one("agent.control", "deny", "unhonorable obligation: notify")
         );
-        assert!(records.snapshot().pop().unwrap().notices.is_empty());
+        assert!(records.snapshot().pop().unwrap().control.is_none());
     }
 
     #[tokio::test]
@@ -11776,7 +11698,6 @@ mod control_plane {
         assert_eq!(w.poll_with("hobi", &records).await, None);
         assert_eq!(said(&records).len(), 1);
         assert_eq!(said(&records)[0].1, "permit");
-        assert_eq!(stops(&w), [Some(id)], "nothing released, nothing retired");
 
         w.bind_hobi_as(&format!("adversary: [{{uid: {HOBI_UID}}}]"));
         let records = Records::new(2);
@@ -11855,13 +11776,13 @@ mod control_plane {
                 ),
             ]
         );
-        assert_eq!(polls[1].subject.control_op.as_deref(), Some("notice_poll"));
-        assert_eq!(polls[1].notices, polls[0].notices);
-        assert_eq!(polls[1].notices.len(), 1);
+        assert_eq!(polls[1].subject.control_op.as_deref(), Some("state_poll"));
+        assert!(polls[1].control.is_some());
+        assert_eq!(polls[1].control, polls[0].control);
         assert_eq!(
-            stops(&w),
-            [Some(id)],
-            "an undelivered Stop is offered again"
+            shape(w.poll("hobi").await),
+            stop_for(id),
+            "an undelivered state is offered again"
         );
     }
 
@@ -11871,7 +11792,11 @@ mod control_plane {
         let req = maknae_kernel::build_control_request(
             HOBI_UID,
             &hobi(),
-            &maknae_proto::ControlVerb::NoticePoll {},
+            &maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
             maknae_security::Lane::Local,
         );
         match maknae_security::Authorizer::decide(&*w.pdp, &req) {
@@ -11891,20 +11816,7 @@ mod control_plane {
         assert_eq!(said(&records), one("agent.control", "permit", "authorized"));
     }
 
-    fn state_poll_frame() -> (FrameClass, Vec<u8>) {
-        let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
-            protocol_version: maknae_proto::PROTOCOL_VERSION,
-            verb: maknae_proto::ControlVerb::StatePoll {
-                epoch: 0,
-                received: 0,
-                applied: maknae_proto::desired::Applied::Nothing,
-            },
-        })
-        .unwrap();
-        (FrameClass::Control, body)
-    }
-
-    fn polls(records: &Records) -> Vec<(String, String, String, Option<String>, usize)> {
+    fn polls(records: &Records) -> Vec<(String, String, String, Option<String>)> {
         records
             .snapshot()
             .into_iter()
@@ -11915,7 +11827,6 @@ mod control_plane {
                     r.outcome.reason,
                     r.outcome.posture,
                     r.subject.control_op,
-                    r.notices.len(),
                 )
             })
             .collect()
@@ -11925,13 +11836,12 @@ mod control_plane {
         result: &str,
         why: &str,
         posture: &str,
-    ) -> Vec<(String, String, String, Option<String>, usize)> {
+    ) -> Vec<(String, String, String, Option<String>)> {
         vec![(
             result.into(),
             why.into(),
             posture.into(),
             Some("state_poll".into()),
-            0,
         )]
     }
 
@@ -11948,7 +11858,7 @@ mod control_plane {
             .expect("one control frame");
         assert_eq!(class, FrameClass::Control);
         assert!(cursor.is_empty(), "one frame only");
-        match maknae_proto::decode_control_down::<AgentNotice>(&body).expect("a control frame") {
+        match maknae_proto::decode_control_down(&body).expect("a control frame") {
             maknae_proto::ControlDown::State(state) => state,
             other => panic!("not a state: {other:?}"),
         }
@@ -11967,7 +11877,7 @@ mod control_plane {
     async fn an_enrolled_agents_state_poll_is_answered_with_its_state_under_its_own_operation() {
         let w = world("ctl-state-served", "user", true);
         let records = Records::new(0);
-        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
         let state = state_of(&raw).await.result.expect("a state");
         assert!(state.stopped.is_empty(), "{state:?}");
         assert_eq!(
@@ -11978,14 +11888,13 @@ mod control_plane {
     }
 
     #[tokio::test]
-    async fn a_state_poll_names_a_stopped_task_and_releases_no_notice() {
+    async fn a_state_poll_names_a_stopped_task() {
         let w = world("ctl-state-stopped", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
         stopped(&w, &id).await;
-        w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
         let records = Records::new(0);
-        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
         let state = state_of(&raw).await.result.expect("a state");
         assert_eq!(
             state.stopped,
@@ -11997,16 +11906,15 @@ mod control_plane {
             polls(&records),
             state_poll_record("permit", "authorized", "authorized")
         );
-        assert_eq!(stops(&w), [Some(id)], "the notice stays queued");
     }
 
     #[tokio::test]
     async fn a_contained_agents_state_poll_is_denied_and_answered_with_its_stop() {
         let w = world("ctl-state-contained", "user", true);
         w.bind_hobi_as(&format!("adversary: [{{uid: {HOBI_UID}}}]"));
-        w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
+        published(&w);
         let records = Records::new(0);
-        let raw = w.control_raw("hobi", state_poll_frame(), &records).await;
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
         let state = state_of(&raw).await.result.expect("a state");
         assert_eq!(state.stopped, [maknae_proto::desired::AgentResource::Agent]);
         assert_eq!(
@@ -12036,7 +11944,7 @@ mod control_plane {
                 Arc::clone(&w.pdp),
                 session,
                 gate,
-                Some(state_poll_frame()),
+                Some(poll_frame()),
                 &records,
             )
             .await;
@@ -12056,37 +11964,26 @@ mod control_plane {
     }
 
     #[tokio::test]
-    async fn a_poll_record_names_each_notice_and_never_more() {
+    async fn a_poll_record_names_the_agent_and_the_state_and_no_task() {
         let w = world("ctl-record", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
         stopped(&w, &id).await;
         let records = Records::new(0);
-        let notices = w.poll_with("hobi", &records).await.unwrap().unwrap();
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
         let rec = records
             .snapshot()
             .into_iter()
             .find(|r| r.event == "request")
             .unwrap();
         assert_eq!(rec.action, "agent.control");
-        assert_eq!(rec.subject.control_op.as_deref(), Some("notice_poll"));
+        assert_eq!(rec.subject.control_op.as_deref(), Some("state_poll"));
         assert_eq!(rec.subject.agent.as_deref(), Some("hobi"));
         assert_eq!(rec.subject.task_id, None);
         assert_eq!(rec.subject.tasker, None);
         assert_eq!(rec.object, None);
-        assert_eq!(
-            rec.notices,
-            vec![maknae_audit_append::NoticeAudit {
-                id: notices[0].id.to_string(),
-                kind: "stop".into(),
-                task: Some(id.to_string()),
-            }]
-        );
-        assert_eq!(rec.notices[0].id.len(), 32);
-        assert!(rec.notices[0]
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(rec.control.map(|c| c.generation), Some(state.generation));
     }
 }
 
@@ -12836,7 +12733,7 @@ mod reattach_874 {
             agent: super::hobi(),
             uid: HOBI_UID,
         };
-        let generation = desired.member(&hobi).borrow().generation;
+        let generation = desired.member(&hobi).unwrap().borrow().generation;
         desired.acknowledged(
             &hobi,
             &maknae_proto::desired::Ack {
@@ -13012,7 +12909,7 @@ mod reattach_874 {
                 agent: super::hobi(),
                 uid: HOBI_UID,
             };
-            let generation = desired.member(&hobi).borrow().generation;
+            let generation = desired.member(&hobi).unwrap().borrow().generation;
             desired.acknowledged(
                 &hobi,
                 &maknae_proto::desired::Ack {

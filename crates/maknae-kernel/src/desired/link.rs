@@ -257,7 +257,8 @@ impl Dialing for Fixed {
 pub(crate) struct Exchange {
     c: Component,
     notes: Notes,
-    first_received: Option<(u64, Instant)>,
+    /// The highest generation received, and when, until its first `Through` is judged.
+    first_received: Option<(u64, Option<Instant>)>,
     still_running: Option<u64>,
     late: Option<u64>,
     refused: Option<u64>,
@@ -312,7 +313,7 @@ impl Exchange {
         let ours = ack.epoch == desired.epoch();
         let claim = Some((*ack, acked == Acked::Resend));
         if ours && self.first_received.is_none_or(|(g, _)| ack.received > g) {
-            self.first_received = Some((ack.received, Instant::now()));
+            self.first_received = Some((ack.received, Some(Instant::now())));
         }
         match ack.applied {
             Applied::Failed {
@@ -334,8 +335,8 @@ impl Exchange {
                 }
             }
             Applied::Through(generation) => {
-                let late = match self.first_received {
-                    Some((g, at)) if ours && g == generation => Some(at.elapsed()),
+                let late = match &mut self.first_received {
+                    Some((g, at)) if ours && *g == generation => at.take().map(|at| at.elapsed()),
                     Some(_) | None => None,
                 };
                 if let Some(after) = late.filter(|after| *after >= APPLY_LATE_AFTER) {
@@ -417,13 +418,15 @@ async fn session(
     desired: &Desired,
     exchange: &mut Exchange,
 ) -> Ended {
+    let Some(mut states) = desired.member(c) else {
+        return Ended::Silent;
+    };
     let (r, mut w): (ReadHalf<StandingIo>, WriteHalf<StandingIo>) = tokio::io::split(io);
     if let Some(frame) = opening(c) {
         if !bounded(&mut w, &frame).await {
             return Ended::Silent;
         }
     }
-    let mut states = desired.member(c);
     let mut state = Arc::clone(&states.borrow_and_update());
     if !send(&mut w, &whole(&state)).await {
         return Ended::Silent;
@@ -551,9 +554,13 @@ impl Links {
         &self.desired
     }
 
-    /// Reconciles against what the live facts want now.
+    /// Reconciles against what the live facts want now, read under the lock so an earlier
+    /// reading never installs over a later one.
     pub(crate) fn follow(&self) {
-        self.reconcile(self.wanting.wanted(&*self.view));
+        self.desired.refresh(&self.tasks, &*self.view);
+        let mut held = self.lock();
+        let wanted = self.wanting.wanted(&*self.view);
+        self.hold(&mut held, wanted);
     }
 
     /// Gives the links their dials; a held component is dialled from the next `follow`.
@@ -561,20 +568,25 @@ impl Links {
         self.lock().dialing = Some(dialing);
     }
 
-    /// Publishes inline what the stores say, then holds `wanted`: once the links have their
-    /// dials, starts a link for each new member, keeps an unchanged one, ends one no longer
-    /// wanted, and passes the held set, with each seated person's helper, to
-    /// `Desired::reconcile`.
+    #[cfg(test)]
     pub(crate) fn reconcile(&self, wanted: BTreeSet<Component>) {
         self.desired.refresh(&self.tasks, &*self.view);
         let mut held = self.lock();
+        self.hold(&mut held, wanted);
+    }
+
+    /// Holds `wanted`: ends each link no longer wanted and passes the held set, with each
+    /// seated person's helper, to `Desired::reconcile`; then, once the links have their dials,
+    /// starts a link for each new member and keeps an unchanged one.
+    fn hold(&self, held: &mut Held, wanted: BTreeSet<Component>) {
         held.wanted = wanted;
+        self.settle(held);
         let Held {
             dialing,
             running,
             wanted,
             ..
-        } = &mut *held;
+        } = held;
         if let Some(dialing) = dialing {
             for c in wanted.iter() {
                 if running.contains_key(c) {
@@ -591,7 +603,6 @@ impl Links {
                 }
             }
         }
-        self.settle(&mut held);
     }
 
     /// Ends every link for a component no longer wanted, and passes the held set.

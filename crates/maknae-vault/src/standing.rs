@@ -45,8 +45,8 @@ pub enum StandingEnd {
     Stalled,
 }
 
-/// A member's one standing session: a newer session displaces the older, and what it has read and
-/// applied outlasts both.
+/// A member's one standing session: a newer session displaces the older, and the epoch and the
+/// highest generation read outlast both.
 pub struct Seat {
     held: Arc<Mutex<Held>>,
     turn: watch::Sender<u64>,
@@ -90,8 +90,14 @@ impl Seat {
         lock(&self.held)
     }
 
+    /// A new session forgets what was finished and a success it reported, so its first state is
+    /// applied whole; a failure stays until a state replaces it.
     fn take(&self) -> u64 {
         let mut held = self.held();
+        held.done = None;
+        if let Applied::Through(_) = held.applied {
+            held.applied = Applied::Nothing;
+        }
         held.turn = held.turn.wrapping_add(1);
         self.turn.send_replace(held.turn);
         held.turn
