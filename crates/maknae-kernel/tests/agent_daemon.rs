@@ -2566,11 +2566,20 @@ async fn a_contained_agent_receives_its_stop_and_halts_without_reconnecting() {
         "{:?}",
         d.endings()
     );
+    d.until("the stop is applied", |d| {
+        let ack = d.stops.ack();
+        ack.applied == maknae_proto::desired::Applied::Through(ack.received)
+    })
+    .await;
+    let acked = d.poller.polls().len() + 1;
+    d.poller.step();
+    d.poller.until_polls(acked).await;
     let idle = d.ticks.slept().len() + 50;
     d.until("the driver waits without claiming", |d| {
         d.ticks.slept().len() >= idle
     })
     .await;
+    assert_eq!(violations(&w), Vec::<String>::new());
     let polled: Vec<_> = after(&w, contained)
         .into_iter()
         .filter(|r| r.action == "agent.control")
@@ -2747,6 +2756,80 @@ async fn a_stop_made_while_the_kernel_was_down_is_not_worked_on_after_the_restar
         w.collected().await,
         [(id, Some(TaskClose::Stopped), String::new())]
     );
+    assert_eq!(violations(&w), Vec::<String>::new());
+    drop(release);
+    d.stop().await;
+}
+
+/// More stops in a row than one owner may hold conversations open.
+const STOPS_IN_A_ROW: usize = 33;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_thirty_third_task_stopped_in_a_row_still_opens_a_conversation() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-stops-in-a-row", HOBI_POLICY);
+    let (model, release) = holding_each(
+        (0..STOPS_IN_A_ROW)
+            .map(|_| answer("sentinel-875-answer"))
+            .collect(),
+    );
+    let d = start(&w, &model);
+    for n in 1..=STOPS_IN_A_ROW {
+        let id = w.submit(&format!("sentinel-875-row-{n}")).await;
+        d.until(&format!("task {n} opens a conversation"), |_| {
+            model.prompts().len() == n
+        })
+        .await;
+        stop_task(&w, &id).await;
+        d.until(&format!("task {n} is cut"), |d| d.ended(&id)).await;
+        release.send(()).unwrap();
+    }
+    assert!(d
+        .endings()
+        .iter()
+        .all(|(_, e)| *e == Ending::Cut(ResourceKind::Task)));
+    d.until("every cut conversation is closed", |_| {
+        closed(&w).len() == STOPS_IN_A_ROW
+    })
+    .await;
+    assert_eq!(violations(&w), Vec::<String>::new());
+    drop(release);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_thirty_three_containments_and_releases_the_next_task_still_opens_a_conversation() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("state-contained-in-a-row", HOBI_POLICY);
+    let (model, release) = holding_each(
+        (0..STOPS_IN_A_ROW)
+            .map(|_| answer("sentinel-875-answer"))
+            .collect(),
+    );
+    let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
+    let bound = std::fs::read_to_string(&bindings).unwrap();
+    let d = start(&w, &model);
+    for n in 1..=STOPS_IN_A_ROW {
+        let id = w.submit(&format!("sentinel-875-contained-{n}")).await;
+        d.until(&format!("task {n} opens a conversation"), |_| {
+            model.prompts().len() == n
+        })
+        .await;
+        common::write_0640(
+            &bindings,
+            &format!("{bound}  adversary: [{{uid: {HOBI_UID}}}]\n"),
+        );
+        w.reload();
+        d.until(&format!("task {n} is cut"), |d| d.ended(&id)).await;
+        release.send(()).unwrap();
+        common::write_0640(&bindings, &bound);
+        w.reload();
+    }
+    d.until("every cut conversation is closed", |_| {
+        closed(&w).len() == STOPS_IN_A_ROW
+    })
+    .await;
+    assert_eq!(d.close_failures(), 0);
     assert_eq!(violations(&w), Vec::<String>::new());
     drop(release);
     d.stop().await;
