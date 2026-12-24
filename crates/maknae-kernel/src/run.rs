@@ -11381,25 +11381,32 @@ fn open_control(
         .map_err(|e| refused(e.to_string()))
 }
 
-/// The daemon's members as boot finds them, before the control plane's client exists.
+/// The daemon's members as boot finds them, before the control plane's client exists, from the
+/// one resolution of each member's account that also serves it. A failed egress lookup reaches
+/// here only when egress is not the backend (it refuses boot when it is) and is journaled.
 fn boot_members(
     launch: &LaunchSite,
-    egress: Option<u32>,
+    egress: &Result<Option<u32>, String>,
     egress_backend: bool,
+    proxy: &Result<maknae_config::ReaderAccount, String>,
     deployment: maknae_config::Deployment,
 ) -> crate::desired::link::Members {
-    use maknae_config::ReaderLookup;
-    let proxy =
-        crate::proxy_socket::proxy_account(|name| maknae_vault::NssAccounts::HOST.account(name))
-            .ok()
-            .map(|account| account.uid);
+    let egress = match egress {
+        Ok(uid) => *uid,
+        Err(why) => {
+            journal(format!(
+                "maknaed: control: egress is not linked: its account could not be resolved: {why}"
+            ));
+            None
+        }
+    };
     crate::desired::link::Members::new(
         crate::desired::link::launcher_here(),
         crate::deployment::client_listener_wanted(deployment.mode),
         Arc::clone(launch),
         egress,
         egress_backend,
-        proxy,
+        proxy.as_ref().ok().map(|account| account.uid),
     )
 }
 
@@ -12814,13 +12821,14 @@ async fn boot_after_sink(
         return Err(graph_refusal(GraphFailure::Inconsistent(why), state_dir));
     }
     let audit_cfg = &audit;
+    let egress_account = seams.env.egress_account();
     let egress =
         crate::egress::production_egress_with(boot.providers(), &egress_cfg, boot.web(), |_| {
-            seams.env.egress_account()
+            egress_account.clone()
         })
         .map_err(|e| RunError::Other(e.to_string()))?;
     let reach =
-        crate::egress_socket::production_reach_with(&egress_cfg, |_| seams.env.egress_account());
+        crate::egress_socket::production_reach_with(&egress_cfg, |_| egress_account.clone());
     let banner = crate::boot_gate::banner_boot_gate(config_dir, seams.banner_load)
         .map_err(|e| RunError::Other(e.to_string()))?;
     let launch = seams
@@ -13014,10 +13022,15 @@ async fn boot_after_sink(
     }
     let authorizer = Arc::new(authorizer);
     let launch_site: LaunchSite = Arc::new(std::sync::RwLock::new(Arc::new(launch)));
+    let proxy_account = {
+        use maknae_config::ReaderLookup;
+        crate::proxy_socket::proxy_account(|name| maknae_vault::NssAccounts::HOST.account(name))
+    };
     let members = Arc::new(boot_members(
         &launch_site,
-        seams.env.egress_account().ok().flatten(),
+        &egress_account,
         !boot.providers().is_empty(),
+        &proxy_account,
         deployment,
     ));
     let view: Arc<dyn crate::enrollment::EnrollmentView> = Arc::new(
@@ -13250,7 +13263,7 @@ async fn boot_after_sink(
         deployment,
         conversations,
         &trust_domain,
-        proxy_cfg,
+        (proxy_cfg, proxy_account),
         members,
     )
     .await;
@@ -13304,7 +13317,10 @@ async fn serve_after_mint<B>(
     deployment: maknae_config::Deployment,
     conversations: Arc<dyn ConversationStore>,
     trust_domain: &str,
-    proxy_cfg: maknae_config::ProxyConfig,
+    (proxy_cfg, proxy_account): (
+        maknae_config::ProxyConfig,
+        Result<maknae_config::ReaderAccount, String>,
+    ),
     members: Arc<crate::desired::link::Members>,
 ) -> Result<ServeOutcome, String>
 where
@@ -13445,6 +13461,7 @@ where
     }
     let proxy = serve_proxy_socket(
         &proxy_cfg,
+        proxy_account,
         &authorizer,
         &agents,
         sink,
@@ -13622,6 +13639,7 @@ fn serve_component_socket<B: maknae_authz_basic::Baseline>(
 /// The proxy socket's serve task, or `None` with the reason journaled when it is not bound.
 fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
     cfg: &maknae_config::ProxyConfig,
+    account: Result<maknae_config::ReaderAccount, String>,
     authorizer: &Arc<crate::composition::Composition<B>>,
     agents: &AgentAdmission,
     sink: &Arc<maknae_audit_append::AuditSink>,
@@ -13634,11 +13652,8 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
         maknae_audit_append::AuditSink,
     >,
 > {
-    use maknae_config::ReaderLookup;
     let path = cfg.socket_path.display();
-    let account = match crate::proxy_socket::proxy_account(|name| {
-        maknae_vault::NssAccounts::HOST.account(name)
-    }) {
+    let account = match account {
         Ok(account) => account,
         Err(why) => {
             journal(crate::proxy_socket::not_bound(&cfg.socket_path, &why));
@@ -19715,6 +19730,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         binds: std::sync::atomic::AtomicUsize,
         connects: std::sync::atomic::AtomicUsize,
         lookups: std::sync::atomic::AtomicUsize,
+        egress_accounts: std::sync::atomic::AtomicUsize,
     }
 
     #[derive(Clone)]
@@ -19810,6 +19826,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 })
         }
         fn egress_account(&self) -> Result<Option<u32>, String> {
+            self.counts
+                .egress_accounts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Some(65534))
         }
         fn trail_prepared(&self, _: &Path) -> Result<(), String> {
@@ -20344,6 +20363,21 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             Box::new(held_at_boot().0.clone()),
             Arc::new(crate::task_store::SystemClock),
         )
+    }
+
+    #[test]
+    fn boot_resolves_the_egress_account_once_for_its_reach_and_its_link() {
+        let _g = env_lock();
+        let d = fixture("egress-once");
+        let env = TestEnv::default();
+        let counts = Arc::clone(&env.counts);
+        let _ = block_on_run_inner_with(&d.0, seams_with(env));
+        assert_eq!(
+            counts
+                .egress_accounts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[test]
@@ -36736,6 +36770,43 @@ mod task_sweep_tests {
                 .into()
             ),
             "the cut is owed by each member before the sweep makes it"
+        );
+    }
+
+    #[test]
+    fn boot_links_each_member_at_the_account_it_resolved_and_says_why_egress_is_not() {
+        use crate::desired::link::Wanting;
+        let launch: LaunchSite = Arc::new(std::sync::RwLock::new(Arc::new(
+            maknae_config::LaunchFile::default(),
+        )));
+        let host = maknae_config::Deployment {
+            mode: maknae_config::DeploymentMode::LinuxHost,
+            account_source: maknae_config::AccountSource::None,
+        };
+        let proxy = Ok(maknae_config::ReaderAccount {
+            name: "maknae-proxy".into(),
+            uid: 4301,
+            gid: 4301,
+            groups: Vec::new(),
+        });
+        let m = boot_members(&launch, &Ok(Some(4300)), true, &proxy, host);
+        assert_eq!((m.egress, m.proxy), (Some(4300), Some(4301)));
+        let wanted = m.wanted(&*no_one());
+        assert!(wanted.contains_key(&crate::desired::Component::Egress));
+        assert!(wanted.contains_key(&crate::desired::Component::Proxy));
+        let (_, from) = journal_capture::since(usize::MAX, "");
+        let m = boot_members(
+            &launch,
+            &Err("sentinel-875-nss".into()),
+            false,
+            &Err("the proxy's account could not be resolved: down".into()),
+            host,
+        );
+        assert_eq!((m.egress, m.proxy), (None, None));
+        let (lines, _) = journal_capture::since(from, "sentinel-875-nss");
+        assert_eq!(
+            lines,
+            ["maknaed: control: egress is not linked: its account could not be resolved: sentinel-875-nss"]
         );
     }
 
