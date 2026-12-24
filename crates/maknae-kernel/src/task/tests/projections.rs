@@ -653,6 +653,10 @@ impl CutLog for Stalls {
         }
         self.desired.store(cuts)
     }
+
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        self.desired.reported(agent, task);
+    }
 }
 
 #[tokio::test]

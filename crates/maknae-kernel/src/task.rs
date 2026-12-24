@@ -136,6 +136,9 @@ pub struct NewCut {
 /// Where cuts are stored; a record leaves `Working` on disk only once its cut is.
 pub trait CutLog: Send + Sync {
     fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError>;
+
+    /// `agent`'s report of `task` was taken.
+    fn reported(&self, agent: &AgentId, task: TaskId);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2428,6 +2431,9 @@ impl TaskStore {
                 ) => Err(TaskRefusal::NotWorking),
             }
         })?;
+        if let Some(log) = &self.cut_log {
+            log.reported(agent, *id);
+        }
         Ok(self.view_of(&self.held(), &next))
     }
 

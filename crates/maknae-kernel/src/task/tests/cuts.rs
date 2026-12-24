@@ -62,6 +62,8 @@ impl CutLog for Recorder {
         }
         Ok(())
     }
+
+    fn reported(&self, _: &AgentId, _: TaskId) {}
 }
 
 struct Fx {

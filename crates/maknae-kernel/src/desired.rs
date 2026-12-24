@@ -903,8 +903,8 @@ impl Desired {
 
     /// What a request from `agent` other than its poll, read at `arrived`, acts under: a stop
     /// of the whole site or agent it acknowledged by then while that stop is still in force,
-    /// else the acknowledged run of the task it cites, unless that task's record is now at a
-    /// higher run.
+    /// else the acknowledged run of the task it cites, unless that task's record, or a cut of
+    /// it not yet applied, is now at a higher run.
     pub fn acted_under(
         &self,
         agent: &AgentId,
@@ -926,8 +926,9 @@ impl Desired {
             .runs
             .iter()
             .find(|(r, at)| r.task == cited && by_then(at))?;
-        match current_run {
-            Some(current) if current > run.run => None,
+        let cut = inner.cuts.get(&cited).map(|c| c.run.run);
+        match current_run.max(cut) {
+            Some(later) if later > run.run => None,
             Some(_) | None => Some(AgentResource::Task(*run)),
         }
     }
@@ -1100,6 +1101,14 @@ impl CutLog for Desired {
             }
         }
         self.save_cuts()
+    }
+
+    /// A report is taken only while its run works, so every stop of `task` that `agent`
+    /// acknowledged was of an earlier run.
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        if let Some(acked) = self.lock().acked.get_mut(agent) {
+            acked.runs.retain(|(r, _)| r.task != task);
+        }
     }
 }
 

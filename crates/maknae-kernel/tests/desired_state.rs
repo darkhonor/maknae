@@ -3348,3 +3348,116 @@ async fn a_stop_applied_and_retired_while_work_is_on_its_way_starts_none_of_it()
         "a turn reaches the provider"
     );
 }
+
+/// `by`'s claim of `task` at run 1, stopped by a containment `by` acknowledged, then released
+/// and claimed again: its run 2.
+async fn reclaimed(host: &Host, by: &str, uid: u32, task: TaskId) -> TaskRun {
+    assert_eq!(host.claimed(by).await, TaskRun { task, run: 1 });
+    host.contain(uid);
+    let stopped = host.agent_applies(by).await;
+    assert!(
+        stopped.contains(&AgentResource::Task(TaskRun { task, run: 1 })),
+        "{stopped:?}"
+    );
+    host.release(uid);
+    host.admission.tasks.release(&task, &*host.view).unwrap();
+    let again = host.claimed(by).await;
+    assert_eq!(again, TaskRun { task, run: 2 });
+    again
+}
+
+/// A ping from `by` citing `task`: the kernel's answer and the violations written for it.
+async fn ping_citing(host: &Host, by: &str, task: TaskId) -> (Option<RespResult>, usize) {
+    let before = host.violations();
+    let mut front = host
+        .request(host.agent_session(by), Verb::Ping, Some(task), &host.trail)
+        .await;
+    let answer = front.answer().await;
+    (answer, host.violations() - before)
+}
+
+fn refused(answer: &Option<RespResult>) -> bool {
+    matches!(answer, Some(RespResult::Err(_)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_under_a_stopped_and_collected_later_run_is_an_ordinary_refusal() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = reclaimed(&host, "hobi", HOBI_UID, task).await;
+    host.stop_task(&task).await;
+    host.collect(&task).await;
+    assert!(
+        host.admission.tasks.record(&task).is_none(),
+        "the record left"
+    );
+    assert!(host
+        .admission
+        .desired
+        .stored_cuts()
+        .iter()
+        .any(|(r, _)| *r == run));
+    let (answer, violations) = ping_citing(&host, "hobi", task).await;
+    assert!(refused(&answer), "{answer:?}");
+    assert_eq!(violations, 0, "{:?}", reasons(&host.trail));
+
+    assert!(host
+        .agent_applies("hobi")
+        .await
+        .contains(&AgentResource::Task(run)));
+    let (answer, violations) = ping_citing(&host, "hobi", task).await;
+    assert!(refused(&answer), "{answer:?}");
+    assert_eq!(
+        violations,
+        1,
+        "acting on after the stop it acknowledged: {:?}",
+        reasons(&host.trail)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_under_a_later_run_of_a_sub_task_its_parent_ended_is_an_ordinary_refusal() {
+    let host = Host::start(&["hobi", "suga"]).await;
+    let parent = host.submit("hobi", "a").await;
+    assert_eq!(host.claimed("hobi").await.task, parent);
+    let sub = host.sub_task("hobi", parent, "suga").await;
+    let run = reclaimed(&host, "suga", SUGA_UID, sub).await;
+    host.stop_task(&parent).await;
+    host.admission.tasks.close_all_due();
+    until("the sub-task's record left with its parent", || {
+        host.admission.tasks.record(&sub).is_none()
+    })
+    .await;
+    assert!(host
+        .admission
+        .desired
+        .stored_cuts()
+        .iter()
+        .any(|(r, _)| *r == run));
+    let (answer, violations) = ping_citing(&host, "suga", sub).await;
+    assert!(refused(&answer), "{answer:?}");
+    assert_eq!(violations, 0, "{:?}", reasons(&host.trail));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn once_a_later_run_is_reported_its_task_is_cited_under_no_earlier_acknowledged_run() {
+    let host = Host::start(&["hobi"]).await;
+    let task = host.submit("hobi", "a").await;
+    reclaimed(&host, "hobi", HOBI_UID, task).await;
+    let report = Verb::TaskReport {
+        text: secret("sentinel-875-run-2-done"),
+        seen_follow_ups: None,
+    };
+    let reported = host
+        .ask(host.agent_session("hobi"), report, Some(task))
+        .await;
+    assert!(matches!(reported, RespResult::Ok(_)), "{reported:?}");
+    host.collect(&task).await;
+    assert!(
+        host.admission.tasks.record(&task).is_none(),
+        "the record left"
+    );
+    let (answer, violations) = ping_citing(&host, "hobi", task).await;
+    assert!(refused(&answer), "{answer:?}");
+    assert_eq!(violations, 0, "{:?}", reasons(&host.trail));
+}
