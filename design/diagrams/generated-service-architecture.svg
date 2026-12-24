@@ -1,12 +1,12 @@
-<svg width="1400" height="2154" viewBox="0 0 1400 2154" xmlns="http://www.w3.org/2000/svg" role="img">
+<svg width="1400" height="2219" viewBox="0 0 1400 2219" xmlns="http://www.w3.org/2000/svg" role="img">
   <title>Maknae service architecture</title>
   <desc>UML 2.5.1 deployment view of Maknae installed on a host as system services: each service's account and trust plane, and which flows are built, proposed or vision.</desc>
-  <rect x="0" y="0" width="1400" height="2154" fill="#FFFFFF"/>
+  <rect x="0" y="0" width="1400" height="2219" fill="#FFFFFF"/>
 <text x="44" y="44" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#2C2C2A">Service Architecture</text>
 <text x="44" y="66" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#2C2C2A">UML 2.5.1 deployment view · What runs on the host, under which account, in which trust plane, and what may talk to what?</text>
 <text x="44" y="86" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">Readers: contributor, security assessor.</text>
 <defs><marker id="sa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9" fill="none" stroke="#534AB7" stroke-width="1.3"/></marker></defs>
-<rect x="44" y="104" width="1312" height="112" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+<rect x="44" y="104" width="1312" height="125" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
 <line x1="58" y1="120" x2="92" y2="120" stroke="#534AB7" stroke-width="1.4"/>
 <text x="98" y="123" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#26215C">built</text>
 <line x1="208" y1="120" x2="242" y2="120" stroke="#534AB7" stroke-width="1.4" stroke-dasharray="6 4"/>
@@ -16,298 +16,312 @@
 <text x="58" y="140" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#2C2C2A">Solid = built. Dashed = proposed or post-mvp: designed, no code. Dotted = vision: NO ADR and NO code, unratified. The Agent Daemon is built (#629): one instance per enrolled agent, under the agent's own account, logging in to</text>
 <text x="58" y="153" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Vault with its own AppRole and reaching maknaed only on the agent socket. Tool containers are built on Linux (ADR-0036): one launch helper per uid, an agent's under systemd maknae-launch@&lt;uid&gt; and a person's under their own</text>
 <text x="58" y="166" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">user manager, starts them after a kernel decision as rootless Podman containers, a person's for the CLI and an agent's on maknaed's order; with runtime.mode: rootful no helper runs and maknaed orders each launch from the root</text>
-<text x="58" y="179" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">runner maknae-tool-run; each runs under maknae-confine. maknaed is the client of each member it orders, the runners and an agent's helper, each admitting only the kernel (#874); the Egress Daemon's control endpoint also</text>
-<text x="58" y="192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">admits only the kernel, and nothing in the kernel orders it yet «#875»; a person's rootless helper reports a launch that did not start to maknaed on the people's component socket, and the trust gaps of that channel, and the</text>
-<text x="58" y="205" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">confine status file's hardening item, are marked «#772». A direct-model interactive TUI, direct prompt delivery to the Egress Daemon, and shared and dedicated modes are vision.</text>
-<text x="58" y="254" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Actors</text>
-<text x="58" y="268" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Outside the planes.</text>
-<rect x="536" y="246" width="254" height="55" rx="7" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-<text x="547" y="264" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2C2C2A">operator</text>
-<text x="547" y="277" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«actor» · built</text>
-<text x="547" y="290" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Local. Logs in on the host.</text>
-<rect x="814" y="246" width="254" height="55" rx="7" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="6 4"/>
-<text x="825" y="264" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2C2C2A">remote tasker</text>
-<text x="825" y="277" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«actor» · proposed</text>
-<text x="825" y="290" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">OIDC principal, through the gateway.</text>
-<rect x="44" y="361" width="1312" height="184" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
-<text x="58" y="381" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Interaction plane</text>
-<text x="58" y="395" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Accepts work; trusts nothing.</text>
-<rect x="536" y="373" width="254" height="160" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
-<text x="547" y="391" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">maknae</text>
-<text x="547" y="404" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · built</text>
-<text x="547" y="417" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">operator's uid, in group maknae</text>
-<text x="547" y="429" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">CLI · the 0660 socket requires the group</text>
-<text x="547" y="443" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The operator's console: status, monitoring,</text>
-<text x="547" y="454" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">tasking. The same binary runs the MVP agent</text>
-<text x="547" y="465" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">loop (maknae -p) and the agent session</text>
-<text x="547" y="476" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">(maknae agent &lt;name&gt;, a full-screen terminal</text>
-<text x="547" y="487" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">session that tasks an enrolled agent through</text>
-<text x="547" y="498" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknaed's task verbs and collects its</text>
-<text x="547" y="509" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">reports), untrusted per ADR-0023, under the</text>
-<text x="547" y="520" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">operator's uid.</text>
-<rect x="258" y="373" width="254" height="160" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="2 3"/>
-<text x="269" y="391" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">direct-model TUI</text>
-<text x="269" y="404" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · vision</text>
-<text x="269" y="417" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">operator's uid</text>
-<text x="269" y="429" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">terminal console</text>
-<text x="269" y="443" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">An interactive terminal session with the</text>
-<text x="269" y="454" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">model itself, with no agent in between. No</text>
-<text x="269" y="465" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">ADR, no code. The agent session (maknae</text>
-<text x="269" y="476" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">agent &lt;name&gt;) is built in the maknae CLI.</text>
-<rect x="814" y="373" width="254" height="160" rx="7" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.75" stroke-dasharray="6 4"/>
-<text x="825" y="391" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#04342C">gateway</text>
-<text x="825" y="404" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#0F6E56">«security-relevant» · proposed</text>
-<text x="825" y="417" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">account not set</text>
-<text x="825" y="429" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">issue #117</text>
-<text x="825" y="443" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The remote door: channels and scheduler,</text>
-<text x="825" y="454" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">scoped task identities. Becomes a</text>
-<text x="825" y="465" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">trust-plane PEP when #117 lands (ADR-0006</text>
-<text x="825" y="476" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">assumption 5).</text>
-<rect x="1092" y="373" width="254" height="160" rx="7" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.75" stroke-dasharray="6 4"/>
-<text x="1103" y="391" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#04342C">web-ui</text>
-<text x="1103" y="404" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#0F6E56">«security-relevant» · post-mvp</text>
-<text x="1103" y="417" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">account not set</text>
-<text x="1103" y="429" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">roadmap</text>
-<text x="1103" y="443" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Browser console. Deferred.</text>
-<rect x="44" y="638" width="1312" height="343" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
-<text x="58" y="658" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Trust plane</text>
-<text x="58" y="672" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Maknae's trusted code, and the secrets</text>
-<text x="58" y="684" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">service it depends on.</text>
-<rect x="258" y="650" width="254" height="171" rx="7" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
-<text x="269" y="668" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#5F5E5A">vault</text>
-<text x="269" y="681" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«vendor» · built</text>
-<text x="269" y="694" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">external</text>
-<text x="269" y="706" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">HashiCorp Vault</text>
-<text x="269" y="720" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">AppRole (maknaed, each agent, the Egress</text>
-<text x="269" y="731" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Daemon, each root runner), userpass (users),</text>
-<text x="269" y="742" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">PKI and KV. Holds each user's provider key.</text>
-<rect x="536" y="650" width="254" height="171" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
-<text x="547" y="668" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-egress</text>
-<text x="547" y="681" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
-<text x="547" y="694" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">_maknae-egress</text>
-<text x="547" y="706" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd socket activation · launchd</text>
-<text x="547" y="720" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Egress Daemon, a control-plane member. Logs</text>
-<text x="547" y="731" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">in with its own AppRole for its plane leaf,</text>
-<text x="547" y="742" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">and signs with Transit only when minting is</text>
-<text x="547" y="753" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">configured; serves its own control socket</text>
-<text x="547" y="764" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">for the kernel's orders, which nothing in</text>
-<text x="547" y="775" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">the kernel sends yet «#875»; unwraps each</text>
-<text x="547" y="786" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">user's key for one call and makes the model</text>
-<text x="547" y="797" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">calls.</text>
-<rect x="814" y="650" width="254" height="171" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
-<text x="825" y="668" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknaed</text>
-<text x="825" y="681" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
-<text x="825" y="694" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">_maknae</text>
-<text x="825" y="706" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd · launchd</text>
-<text x="825" y="720" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The sole PDP. Authorizes on metadata;</text>
-<text x="825" y="731" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">content passes through only on the prompt</text>
-<text x="825" y="742" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">relay. Audit writer. Orders each launch from</text>
-<text x="825" y="753" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">the runner or an agent's helper and relays</text>
-<text x="825" y="764" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">its input and output. Binds the people's</text>
-<text x="825" y="775" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">component socket (Linux) and records each</text>
-<text x="825" y="786" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">report, bound to a launch it signed or</text>
-<text x="825" y="797" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">recorded unbound «#772».</text>
-<rect x="1092" y="650" width="254" height="171" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
-<text x="1103" y="668" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-launch</text>
-<text x="1103" y="681" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
-<text x="1103" y="694" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">the subject's own uid</text>
-<text x="1103" y="706" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">maknae-launch@&lt;uid&gt; · maknae-launch.service (user)</text>
-<text x="1103" y="720" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The launch helper, a launch PEP, rootless</text>
-<text x="1103" y="731" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">only. Starts a tool only from a</text>
-<text x="1103" y="742" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">kernel-signed obligation: a person's from</text>
-<text x="1103" y="753" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">their maknae, an agent's on the kernel's</text>
-<text x="1103" y="764" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">order; places its credentials in RAM; pulls</text>
-<text x="1103" y="775" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">and relays only through maknae-proxy. A</text>
-<text x="1103" y="786" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">person's helper reports a launch that did</text>
-<text x="1103" y="797" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">not start; an agent's returns it on the</text>
-<text x="1103" y="808" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">kernel's order connection. Linux only.</text>
-<rect x="44" y="1149" width="1312" height="239" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
-<text x="58" y="1169" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Runtime plane</text>
-<text x="58" y="1183" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Untrusted by design.</text>
-<rect x="258" y="1161" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
-<text x="269" y="1179" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">tool containers</text>
-<text x="269" y="1192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · built</text>
-<text x="269" y="1205" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">the subject's uid · rootless or rootful Podman</text>
-<text x="269" y="1217" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">one per invocation · maknae_tool_t · maknae-confine</text>
-<text x="269" y="1231" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">ADR-0036. Images by digest, checked by</text>
-<text x="269" y="1242" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">signature and SBOM; commands from the tool's</text>
-<text x="269" y="1253" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">allowlist; mounts: the task's own directory</text>
-<text x="269" y="1264" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">in its tasker's partition (agent) or the</text>
-<text x="269" y="1275" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">operator's chosen workspace; network only</text>
-<text x="269" y="1286" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">through the relay to maknae-proxy.</text>
-<text x="269" y="1297" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Entrypoint maknae-confine (Landlock,</text>
-<text x="269" y="1308" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">seccomp) writes a refusal to</text>
-<text x="269" y="1319" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">/.maknae/status, which no process the model</text>
-<text x="269" y="1330" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">drives can write: Landlock holds the tool</text>
-<text x="269" y="1341" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">off (hardening, «#772»). Linux only;</text>
-<text x="269" y="1352" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">unconfined on AppArmor hosts. The only</text>
-<text x="269" y="1363" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">containers in the deployment.</text>
-<rect x="536" y="1161" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
-<text x="547" y="1179" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">maknae-agentd</text>
-<text x="547" y="1192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · built</text>
-<text x="547" y="1205" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">one account per agent, in maknae-agents</text>
-<text x="547" y="1217" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd maknae-agent@&lt;id&gt; · launchd</text>
-<text x="547" y="1231" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Agent Daemon, one instance per enrolled</text>
-<text x="547" y="1242" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">agent. Claims kernel-signed tasks and works</text>
-<text x="547" y="1253" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">each in its tasker's partition of the</text>
-<text x="547" y="1264" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">agent's home. Every request is decided by</text>
-<text x="547" y="1275" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknaed.</text>
-<rect x="814" y="1161" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="6 4"/>
-<text x="825" y="1179" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">lake</text>
-<text x="825" y="1192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · proposed</text>
-<text x="825" y="1205" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">account not set</text>
-<text x="825" y="1217" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">container-architecture.md</text>
-<text x="825" y="1231" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Knowledge Lake and memory. A policy</text>
-<text x="825" y="1242" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">information point, never a decision point.</text>
-<rect x="1092" y="1161" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="6 4"/>
-<text x="1103" y="1179" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">dreamer</text>
-<text x="1103" y="1192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · proposed</text>
-<text x="1103" y="1205" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">scoped identity</text>
-<text x="1103" y="1217" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">container-architecture.md</text>
-<text x="1103" y="1231" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Out-of-band consolidation. Proposals only.</text>
-<rect x="44" y="1421" width="1312" height="220" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
-<text x="58" y="1441" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Trust plane: host services</text>
-<text x="58" y="1455" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">maknae-proxy, the PEP for tool</text>
-<text x="58" y="1467" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">connections, the root tool runner, and</text>
-<text x="58" y="1479" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">the OS manager that starts them.</text>
-<rect x="536" y="1433" width="254" height="160" rx="7" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
-<text x="547" y="1451" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#5F5E5A">systemd · user manager</text>
-<text x="547" y="1464" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«vendor» · built</text>
-<text x="547" y="1477" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">root</text>
-<text x="547" y="1489" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">the host's service manager</text>
-<text x="547" y="1503" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The system manager starts an agent's</text>
-<text x="547" y="1514" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknae-launch@&lt;uid&gt; through the enroll</text>
-<text x="547" y="1525" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">drop-ins (Wants, BindsTo); a person's own</text>
-<text x="547" y="1536" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">user manager starts their</text>
-<text x="547" y="1547" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknae-launch.service, which only that</text>
-<text x="547" y="1558" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">person can reach.</text>
-<rect x="814" y="1433" width="254" height="160" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
-<text x="825" y="1451" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-tool-run</text>
-<text x="825" y="1464" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
-<text x="825" y="1477" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">root</text>
-<text x="825" y="1489" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">maknae-tool-run(-agent).socket · maknae_tool_run_(people|agents)_t</text>
-<text x="825" y="1503" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The root runner, for runtime.mode: rootful</text>
-<text x="825" y="1514" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">(#845). One per audience, people and agents,</text>
-<text x="825" y="1525" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">each on its own order and relay sockets,</text>
-<text x="825" y="1536" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">which admit only the kernel; logs in to</text>
-<text x="825" y="1547" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Vault for its own plane leaf; starts a</text>
-<text x="825" y="1558" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">container only from an obligation the kernel</text>
-<text x="825" y="1569" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">signed and ordered, as the signed uid; pulls</text>
-<text x="825" y="1580" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">through maknae-proxy. Linux only.</text>
-<rect x="1092" y="1433" width="254" height="160" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
-<text x="1103" y="1451" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-proxy</text>
-<text x="1103" y="1464" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
-<text x="1103" y="1477" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">_maknae-proxy</text>
-<text x="1103" y="1489" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd maknae-proxy</text>
-<text x="1103" y="1503" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The egress PEP for launched tools and the</text>
-<text x="1103" y="1514" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">web tools (#566). Admits a CONNECT only</text>
-<text x="1103" y="1525" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">under a kernel-minted proxy identity and its</text>
-<text x="1103" y="1536" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">sites; every image pull goes through it</text>
-<text x="1103" y="1547" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">under a pull identity.</text>
-<path d="M 860 821 L 860 889 L 663 889 L 663 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="761.590909090909" y="901" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">relays the turn today</text>
-<path d="M 883 821 L 883 833 L 705 833 L 705 821" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="2 3" marker-end="url(#sa)"/>
-<text x="794.3030303030303" y="845" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">grant only</text>
-<path d="M 837 821 L 837 917 L 385 917 L 385 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="611.0454545454545" y="929" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign plane/kernel</text>
-<path d="M 578 821 L 578 833 L 300 833 L 300 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="439.33333333333337" y="845" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign plane/egress · unwrap the user's wrapping token</text>
-<path d="M 999 821 L 999 833 L 1237 833 L 1237 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="1117.935064935065" y="845" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">order and relay sockets · an agent's helper, rootless</text>
-<path d="M 1273 821 L 1273 861 L 1022 861 L 1022 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="1147.6233766233765" y="873" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">component.sock · a person's helper's reports «#772»</text>
-<path d="M 929 821 L 929 861 L 748 861 L 748 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="838.560606060606" y="873" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">control.sock · the kernel's orders «#875»</text>
-<path d="M 1165 821 L 1165 945 L 470 945 L 470 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="817.1190476190477" y="957" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">agent's helper: AppRole · PKI sign plane/helper</text>
-<path d="M 663 1593 L 663 1605 L 899 1605 L 899 1593" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="780.8333333333333" y="1617" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">socket activation</text>
-<path d="M 983 1593 L 983 1605 L 1219 1605 L 1219 1593" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="1101.1666666666667" y="1617" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">pulls</text>
-<path d="M 663 301 C 663 337 663 337 663 373" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="663.0" y="330" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">console</text>
-<path d="M 941 301 C 941 337 941 337 941 373" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
-<text x="941.0" y="345" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">remote tasking</text>
-<path d="M 587 533 C 587 592 385 592 385 650" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="570.3734124977718" y="562" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">userpass · mints cli leaf (not requested by maknaed)</text>
-<path d="M 638 533 C 638 592 663 592 663 650" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="2 3" marker-end="url(#sa)"/>
-<text x="643.4013258937836" y="577" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">prompt content, direct</text>
-<path d="M 688 533 C 688 592 899 592 899 650" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="784.5669650006909" y="592" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">decisions · tasker verbs · prompt relay today · tool runs (rootful)</text>
-<path d="M 941 533 C 941 592 983 592 983 650" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
-<text x="970.7586755741953" y="607" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">requests a decision</text>
-<path d="M 739 533 C 739 592 1219 592 1219 650" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="1161.0885681047312" y="622" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">rootless: launch socket · its own uid's helper</text>
-<path d="M 600 1161 C 600 991 343 991 343 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="477.12250923358795" y="998" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign its own agent leaf</text>
-<path d="M 663 1161 C 663 991 621 991 621 821" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="2 3" marker-end="url(#sa)"/>
-<text x="646.4961709311387" y="1013" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">prompt content, direct</text>
-<path d="M 941 1433 C 941 1127 427 1127 427 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="531.9436613749541" y="1028" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign plane/runner</text>
-<path d="M 1128 821 C 1128 991 385 991 385 1161" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="560.8832451251649" y="1043" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">rootless: starts after a kernel decision · relay to maknae-proxy</text>
-<path d="M 726 1161 C 726 991 906 991 906 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="757.9267219223999" y="1058" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">every action · task claim and report · tool runs · its own plane leaf</text>
-<path d="M 663 1433 C 663 1127 1201 1127 1201 821" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="1028.23253241129" y="1073" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">systemd (agent: Wants/BindsTo) · user manager (person: own uid)</text>
-<path d="M 941 1161 C 941 991 976 991 976 821" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
-<text x="943.856382035178" y="1088" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">PIP · informs only</text>
-<path d="M 953 821 C 953 1127 1004 1127 1004 1433" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="973.9802274428373" y="1103" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">order and relay sockets · rootful</text>
-<path d="M 1219 1161 C 1219 991 1045 991 1045 821" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
-<text x="1214.1792375369162" y="1118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">proposals only</text>
-<path d="M 1310 821 C 1310 1127 1219 1127 1219 1433" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="1263.4678884096584" y="1133" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">pull and relay · maknae_proxy_port_t only</text>
-<path d="M 878 1433 C 878 1404 385 1404 385 1376" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
-<text x="588.4369358129204" y="1405" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">rootful: starts as the caller's uid</text>
-<text x="44" y="1673" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#26215C">Artifacts on the host</text>
-<rect x="44.0" y="1685" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-<text x="55.0" y="1703" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">/etc/maknae</text>
-<text x="285.8" y="1703" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · built</text>
-<text x="55.0" y="1717" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">Config. Root-owned; the daemons read it.</text>
-<text x="55.0" y="1737" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed ro · maknae-egress ro</text>
-<rect x="308.8" y="1685" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-<text x="319.8" y="1703" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">/var/log/maknae</text>
-<text x="550.6" y="1703" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · built</text>
-<text x="319.8" y="1717" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">Audit trail. Append-only.</text>
-<text x="319.8" y="1737" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed append</text>
-<rect x="573.6" y="1685" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-<text x="584.6" y="1703" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">agent homes</text>
-<text x="815.4000000000001" y="1703" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · built</text>
-<text x="584.6" y="1717" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">One per agent; a partition per tasker under tasks/.</text>
-<text x="584.6" y="1737" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">Agent Daemon rw (its own)</text>
-<rect x="838.4000000000001" y="1685" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="6 4"/>
-<text x="849.4000000000001" y="1703" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">skills</text>
-<text x="1080.2" y="1703" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · proposed</text>
-<text x="849.4000000000001" y="1717" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">Signed manifests.</text>
-<text x="849.4000000000001" y="1737" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed rw · Agent Daemon ro (vision)</text>
-<rect x="1103.2" y="1685" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="6 4"/>
-<text x="1114.2" y="1703" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">lake data</text>
-<text x="1345.0" y="1703" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · proposed</text>
-<text x="1114.2" y="1717" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">The governed corpus. Writes brokered by the kernel.</text>
-<text x="1114.2" y="1737" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed rw · lake ro · dreamer ro</text>
-<rect x="44" y="1771" width="1312" height="68" rx="8" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
-<text x="58" y="1793" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#26215C">HOST SERVICES. Maknae installs from rpm, deb and the macOS .pkg as system services, each under its own account: systemd on Linux, launchd on macOS. The only containers drawn are tool invocations, decided by ADR-0036 and</text>
-<text x="58" y="1807" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">started by the launch helper from the maknae-launch package; the OCI Dockerfiles in packaging/oci are a deferred stub (#81). A containerized deployment (Compose or Kubernetes) is a possible future option, designed in</text>
-<text x="58" y="1821" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">design/container-architecture.md; this view is the baseline it would build from.</text>
-<text x="44" y="1853" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">Built today: the maknae CLI, maknaed under _maknae and maknae-egress under _maknae-egress, with root-owned config and an append-only audit trail. maknaed logs in to Vault with its own AppRole and has its plane certificate signed; each</text>
-<text x="44" y="1866" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">user's CLI logs in with userpass (`maknae login`) and mints its cli leaf with the user's token (not requested by `maknaed`; removed by #116), and the Egress Daemon logs in with its own AppRole for its plane leaf, whose token also signs</text>
-<text x="44" y="1879" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">with Transit when minting is configured; each root runner and each agent's rootless helper logs in too, for its own plane leaf (#874): the shipped model, which ADR-0006 supersedes in target (ADR-0005 amendment). Shipped code still</text>
-<text x="44" y="1892" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">relays prompt content through maknaed: the CLI sends each session.prompt turn to maknaed, which forwards it to maknae-egress. Direct delivery to the Egress Daemon, with maknaed issuing only the grant, is vision. ADR-0023 (Proposed)</text>
-<text x="44" y="1905" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">decides that the loop is untrusted and is maknae -p, and that a separate Rust egress process under _maknae-egress makes the model call at the kernel's direction. None of its decisions ratifies tool containers, a direct-model</text>
-<text x="44" y="1918" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">interactive TUI, direct prompt delivery, or shared/dedicated modes; tool containers are decided by ADR-0036. The launch helper (maknae-launch, #755) runs one instance per uid from its own package, confined on SELinux hosts by</text>
-<text x="44" y="1931" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">maknae_launch_t (an agent's) or maknae_launch_user_t (a person's); an agent's helper runs under systemd maknae-launch@&lt;uid&gt; bound to the agent, and a person's is the user service maknae-launch.service in their own user manager, started</text>
-<text x="44" y="1944" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">at maknae login or at first launch. With runtime.mode: rootless (the default in /etc/maknae-launch/launch.yaml) it starts each tool as a rootless Podman container: an agent's helper takes each launch as an order from maknaed over the</text>
-<text x="44" y="1957" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">control plane's mutual TLS (#874), and a person's helper serves the person's launch.sock. maknae-agentd, and a person's maknae on a rootful host, send each configured call to maknaed as a tool run, and maknaed relays the tool's output</text>
-<text x="44" y="1970" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">back; neither holds the signed obligation. With rootful, for a host without user namespaces (#845), no helper runs: maknaed orders each launch to maknae-tool-run, a root service on its socket-activated order and relay sockets, which</text>
-<text x="44" y="1983" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">admits only the kernel, checks the kernel's signature for the subject uid and starts the container as that uid, the people's runner under maknae_tool_run_people_t and the agents' under maknae_tool_run_agents_t. Either way the tool runs</text>
-<text x="44" y="1996" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">as maknae_tool_t on SELinux hosts and unconfined on AppArmor hosts, its entrypoint is maknae-confine (#811: Landlock and seccomp, refusing with exit 122 and writing its reason to the per-launch status file /.maknae/status), and its</text>
-<text x="44" y="2009" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">only route out is a relay to maknae-proxy. A launch the kernel orders returns its outcome on the order connection. A person's rootless helper reports a launch that did not start (a confine or Podman cause) to maknaed on</text>
-<text x="44" y="2022" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">/run/maknae/component.sock; maknaed binds each report to a launch it signed, decides it as launch.report and records it in the audit trail, and nothing acts on it. Agents have no component socket; a kernel-ordered launch reports on its</text>
-<text x="44" y="2035" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">order connection (#874). The people's channel is not a trusted path (#772): only the person's own processes could report in their helper's place, which is out of scope; report text comes from Podman and the tool, a report that matches</text>
-<text x="44" y="2048" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">no launch is recorded rather than refused, and the confine status file is hardening, not a gap the model can exploit: no process the model drives can write it (the tool: Landlock at ABI 3 or later, unplaced below; maknae-agentd:</text>
-<text x="44" y="2061" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">ProtectSystem=strict on RPM, AppArmor on Debian; a model file request: sensitive.yaml lists /run/maknae-launch/**, /run/user/*/** and /run/maknae-tool-run/**), and the person is out of scope (ADR-0036 amendment 2026-12-11, ruling 14).</text>
-<text x="44" y="2074" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">The Agent Daemon (maknae-agentd, #629) runs one instance per enrolled agent under the agent's own account (systemd maknae-agent@&lt;id&gt;, launchd io.maknae.maknae-agentd.&lt;id&gt;), confined by its own SELinux domain or a shared AppArmor</text>
-<text x="44" y="2087" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">profile; it logs in with the agent's AppRole, has its agent leaf signed, claims kernel-signed tasks on the agent socket and works each in its tasker's partition of its home, with every request decided by maknaed.</text>
-<text x="24" y="2138" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/service-architecture.toml@1af5d73f23 · maknae fc9661d6 · 2026-12-23</text><text x="1376" y="2138" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+<text x="58" y="179" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">runner maknae-tool-run; each runs under maknae-confine. maknaed is the client of each member it orders, the runners and an agent's helper, each admitting only the kernel (#874); the Egress Daemon's and maknae-proxy's control</text>
+<text x="58" y="192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">endpoints also admit only the kernel, and each member holds a session on which the kernel sends what is stopped «#875»; a person's rootless helper reports a launch that did not start to maknaed on the people's component</text>
+<text x="58" y="205" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">socket, and the trust gaps of that channel, and the confine status file's hardening item, are marked «#772». A direct-model interactive TUI, direct prompt delivery to the Egress Daemon, and shared and dedicated modes are</text>
+<text x="58" y="218" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">vision.</text>
+<text x="58" y="267" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Actors</text>
+<text x="58" y="281" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Outside the planes.</text>
+<rect x="536" y="259" width="254" height="55" rx="7" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+<text x="547" y="277" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2C2C2A">operator</text>
+<text x="547" y="290" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«actor» · built</text>
+<text x="547" y="303" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Local. Logs in on the host.</text>
+<rect x="814" y="259" width="254" height="55" rx="7" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="6 4"/>
+<text x="825" y="277" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2C2C2A">remote tasker</text>
+<text x="825" y="290" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«actor» · proposed</text>
+<text x="825" y="303" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">OIDC principal, through the gateway.</text>
+<rect x="44" y="374" width="1312" height="184" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
+<text x="58" y="394" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Interaction plane</text>
+<text x="58" y="408" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Accepts work; trusts nothing.</text>
+<rect x="536" y="386" width="254" height="160" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
+<text x="547" y="404" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">maknae</text>
+<text x="547" y="417" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · built</text>
+<text x="547" y="430" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">operator's uid, in group maknae</text>
+<text x="547" y="442" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">CLI · the 0660 socket requires the group</text>
+<text x="547" y="456" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The operator's console: status, monitoring,</text>
+<text x="547" y="467" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">tasking. The same binary runs the MVP agent</text>
+<text x="547" y="478" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">loop (maknae -p) and the agent session</text>
+<text x="547" y="489" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">(maknae agent &lt;name&gt;, a full-screen terminal</text>
+<text x="547" y="500" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">session that tasks an enrolled agent through</text>
+<text x="547" y="511" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknaed's task verbs and collects its</text>
+<text x="547" y="522" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">reports), untrusted per ADR-0023, under the</text>
+<text x="547" y="533" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">operator's uid.</text>
+<rect x="258" y="386" width="254" height="160" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="2 3"/>
+<text x="269" y="404" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">direct-model TUI</text>
+<text x="269" y="417" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · vision</text>
+<text x="269" y="430" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">operator's uid</text>
+<text x="269" y="442" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">terminal console</text>
+<text x="269" y="456" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">An interactive terminal session with the</text>
+<text x="269" y="467" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">model itself, with no agent in between. No</text>
+<text x="269" y="478" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">ADR, no code. The agent session (maknae</text>
+<text x="269" y="489" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">agent &lt;name&gt;) is built in the maknae CLI.</text>
+<rect x="814" y="386" width="254" height="160" rx="7" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.75" stroke-dasharray="6 4"/>
+<text x="825" y="404" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#04342C">gateway</text>
+<text x="825" y="417" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#0F6E56">«security-relevant» · proposed</text>
+<text x="825" y="430" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">account not set</text>
+<text x="825" y="442" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">issue #117</text>
+<text x="825" y="456" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The remote door: channels and scheduler,</text>
+<text x="825" y="467" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">scoped task identities. Becomes a</text>
+<text x="825" y="478" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">trust-plane PEP when #117 lands (ADR-0006</text>
+<text x="825" y="489" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">assumption 5).</text>
+<rect x="1092" y="386" width="254" height="160" rx="7" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.75" stroke-dasharray="6 4"/>
+<text x="1103" y="404" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#04342C">web-ui</text>
+<text x="1103" y="417" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#0F6E56">«security-relevant» · post-mvp</text>
+<text x="1103" y="430" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">account not set</text>
+<text x="1103" y="442" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">roadmap</text>
+<text x="1103" y="456" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Browser console. Deferred.</text>
+<rect x="44" y="651" width="1312" height="354" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
+<text x="58" y="671" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Trust plane</text>
+<text x="58" y="685" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Maknae's trusted code, and the secrets</text>
+<text x="58" y="697" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">service it depends on.</text>
+<rect x="258" y="663" width="254" height="182" rx="7" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
+<text x="269" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#5F5E5A">vault</text>
+<text x="269" y="694" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«vendor» · built</text>
+<text x="269" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">external</text>
+<text x="269" y="719" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">HashiCorp Vault</text>
+<text x="269" y="733" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">AppRole (maknaed, each agent, the Egress</text>
+<text x="269" y="744" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Daemon, maknae-proxy, each root runner),</text>
+<text x="269" y="755" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">userpass (users), PKI and KV. Holds each</text>
+<text x="269" y="766" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">user's provider key.</text>
+<rect x="536" y="663" width="254" height="182" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+<text x="547" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-egress</text>
+<text x="547" y="694" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
+<text x="547" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">_maknae-egress</text>
+<text x="547" y="719" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd socket activation · launchd</text>
+<text x="547" y="733" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Egress Daemon, a control-plane member. Logs</text>
+<text x="547" y="744" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">in with its own AppRole for its plane leaf,</text>
+<text x="547" y="755" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">and signs with Transit only when minting is</text>
+<text x="547" y="766" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">configured; serves its own control socket,</text>
+<text x="547" y="777" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">where the kernel sends what is stopped, and</text>
+<text x="547" y="788" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">cuts the model turns and forge work it</text>
+<text x="547" y="799" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">covers «#875»; unwraps each user's key for</text>
+<text x="547" y="810" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">one call and makes the model calls.</text>
+<rect x="814" y="663" width="254" height="182" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+<text x="825" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknaed</text>
+<text x="825" y="694" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
+<text x="825" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">_maknae</text>
+<text x="825" y="719" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd · launchd</text>
+<text x="825" y="733" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The sole PDP. Authorizes on metadata;</text>
+<text x="825" y="744" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">content passes through only on the prompt</text>
+<text x="825" y="755" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">relay. Audit writer. Orders each launch from</text>
+<text x="825" y="766" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">the runner or an agent's helper and relays</text>
+<text x="825" y="777" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">its input and output. Keeps what is stopped</text>
+<text x="825" y="788" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">and sends it to each component until that</text>
+<text x="825" y="799" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">component says it has applied it «#875».</text>
+<text x="825" y="810" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Binds the people's component socket (Linux)</text>
+<text x="825" y="821" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">and records each report, bound to a launch</text>
+<text x="825" y="832" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">it signed or recorded unbound «#772».</text>
+<rect x="1092" y="663" width="254" height="182" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+<text x="1103" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-launch</text>
+<text x="1103" y="694" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
+<text x="1103" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">the subject's own uid</text>
+<text x="1103" y="719" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">maknae-launch@&lt;uid&gt; · maknae-launch.service (user)</text>
+<text x="1103" y="733" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The launch helper, a launch PEP, rootless</text>
+<text x="1103" y="744" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">only. Starts a tool only from a</text>
+<text x="1103" y="755" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">kernel-signed obligation: a person's from</text>
+<text x="1103" y="766" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">their maknae, an agent's on the kernel's</text>
+<text x="1103" y="777" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">order; places its credentials in RAM; pulls</text>
+<text x="1103" y="788" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">and relays only through maknae-proxy. A</text>
+<text x="1103" y="799" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">person's helper reports a launch that did</text>
+<text x="1103" y="810" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">not start; an agent's returns it on the</text>
+<text x="1103" y="821" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">kernel's order connection. Kills the</text>
+<text x="1103" y="832" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">launches its stop state covers. Linux only.</text>
+<rect x="44" y="1203" width="1312" height="239" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
+<text x="58" y="1223" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Runtime plane</text>
+<text x="58" y="1237" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Untrusted by design.</text>
+<rect x="258" y="1215" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
+<text x="269" y="1233" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">tool containers</text>
+<text x="269" y="1246" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · built</text>
+<text x="269" y="1259" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">the subject's uid · rootless or rootful Podman</text>
+<text x="269" y="1271" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">one per invocation · maknae_tool_t · maknae-confine</text>
+<text x="269" y="1285" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">ADR-0036. Images by digest, checked by</text>
+<text x="269" y="1296" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">signature and SBOM; commands from the tool's</text>
+<text x="269" y="1307" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">allowlist; mounts: the task's own directory</text>
+<text x="269" y="1318" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">in its tasker's partition (agent) or the</text>
+<text x="269" y="1329" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">operator's chosen workspace; network only</text>
+<text x="269" y="1340" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">through the relay to maknae-proxy.</text>
+<text x="269" y="1351" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Entrypoint maknae-confine (Landlock,</text>
+<text x="269" y="1362" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">seccomp) writes a refusal to</text>
+<text x="269" y="1373" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">/.maknae/status, which no process the model</text>
+<text x="269" y="1384" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">drives can write: Landlock holds the tool</text>
+<text x="269" y="1395" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">off (hardening, «#772»). Linux only;</text>
+<text x="269" y="1406" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">unconfined on AppArmor hosts. The only</text>
+<text x="269" y="1417" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">containers in the deployment.</text>
+<rect x="536" y="1215" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
+<text x="547" y="1233" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">maknae-agentd</text>
+<text x="547" y="1246" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · built</text>
+<text x="547" y="1259" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">one account per agent, in maknae-agents</text>
+<text x="547" y="1271" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd maknae-agent@&lt;id&gt; · launchd</text>
+<text x="547" y="1285" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Agent Daemon, one instance per enrolled</text>
+<text x="547" y="1296" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">agent. Claims kernel-signed tasks and works</text>
+<text x="547" y="1307" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">each in its tasker's partition of the</text>
+<text x="547" y="1318" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">agent's home. Every request is decided by</text>
+<text x="547" y="1329" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknaed. Holds a control session for its</text>
+<text x="547" y="1340" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">stop state and cuts the step it covers.</text>
+<rect x="814" y="1215" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="6 4"/>
+<text x="825" y="1233" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">lake</text>
+<text x="825" y="1246" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · proposed</text>
+<text x="825" y="1259" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">account not set</text>
+<text x="825" y="1271" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">container-architecture.md</text>
+<text x="825" y="1285" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Knowledge Lake and memory. A policy</text>
+<text x="825" y="1296" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">information point, never a decision point.</text>
+<rect x="1092" y="1215" width="254" height="215" rx="7" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="6 4"/>
+<text x="1103" y="1233" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#7A2415">dreamer</text>
+<text x="1103" y="1246" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» · proposed</text>
+<text x="1103" y="1259" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">scoped identity</text>
+<text x="1103" y="1271" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">container-architecture.md</text>
+<text x="1103" y="1285" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Out-of-band consolidation. Proposals only.</text>
+<rect x="44" y="1475" width="1312" height="231" rx="10" fill="#FBFAF7" stroke="#E2DFD6" stroke-width="0.75"/>
+<text x="58" y="1495" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Trust plane: host services</text>
+<text x="58" y="1509" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">maknae-proxy, the PEP for tool</text>
+<text x="58" y="1521" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">connections, the root tool runner, and</text>
+<text x="58" y="1533" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">the OS manager that starts them.</text>
+<rect x="536" y="1487" width="254" height="171" rx="7" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
+<text x="547" y="1505" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#5F5E5A">systemd · user manager</text>
+<text x="547" y="1518" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«vendor» · built</text>
+<text x="547" y="1531" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">root</text>
+<text x="547" y="1543" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">the host's service manager</text>
+<text x="547" y="1557" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The system manager starts an agent's</text>
+<text x="547" y="1568" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknae-launch@&lt;uid&gt; through the enroll</text>
+<text x="547" y="1579" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">drop-ins (Wants, BindsTo); a person's own</text>
+<text x="547" y="1590" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">user manager starts their</text>
+<text x="547" y="1601" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">maknae-launch.service, which only that</text>
+<text x="547" y="1612" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">person can reach.</text>
+<rect x="814" y="1487" width="254" height="171" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+<text x="825" y="1505" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-tool-run</text>
+<text x="825" y="1518" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
+<text x="825" y="1531" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">root</text>
+<text x="825" y="1543" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">maknae-tool-run(-agent).socket · maknae_tool_run_(people|agents)_t</text>
+<text x="825" y="1557" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The root runner, for runtime.mode: rootful</text>
+<text x="825" y="1568" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">(#845). One per audience, people and agents,</text>
+<text x="825" y="1579" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">each on its own order and relay sockets,</text>
+<text x="825" y="1590" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">which admit only the kernel; logs in to</text>
+<text x="825" y="1601" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">Vault for its own plane leaf; starts a</text>
+<text x="825" y="1612" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">container only from an obligation the kernel</text>
+<text x="825" y="1623" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">signed and ordered, as the signed uid; pulls</text>
+<text x="825" y="1634" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">through maknae-proxy; kills the launches its</text>
+<text x="825" y="1645" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">stop state covers. Linux only.</text>
+<rect x="1092" y="1487" width="254" height="171" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+<text x="1103" y="1505" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#26215C">maknae-proxy</text>
+<text x="1103" y="1518" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» · built</text>
+<text x="1103" y="1531" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#2C2C2A">_maknae-proxy</text>
+<text x="1103" y="1543" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">systemd maknae-proxy</text>
+<text x="1103" y="1557" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">The egress PEP for launched tools and the</text>
+<text x="1103" y="1568" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">web tools (#566). Admits a CONNECT only</text>
+<text x="1103" y="1579" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">under a kernel-minted proxy identity and its</text>
+<text x="1103" y="1590" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">sites; every image pull goes through it</text>
+<text x="1103" y="1601" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">under a pull identity. Logs in for its own</text>
+<text x="1103" y="1612" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">plane leaf; the kernel's stop state arrives</text>
+<text x="1103" y="1623" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">on its control socket and closes the tunnels</text>
+<text x="1103" y="1634" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#2C2C2A">it covers «#875».</text>
+<path d="M 856 845 L 856 913 L 663 913 L 663 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="759.6666666666667" y="925" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">relays the turn today</text>
+<path d="M 878 845 L 878 857 L 705 857 L 705 845" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="2 3" marker-end="url(#sa)"/>
+<text x="791.4166666666667" y="869" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">grant only</text>
+<path d="M 835 845 L 835 941 L 367 941 L 367 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="601.0119047619048" y="953" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign plane/kernel</text>
+<path d="M 578 845 L 578 857 L 294 857 L 294 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="436.30952380952385" y="869" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign plane/egress · unwrap the user's wrapping token</text>
+<path d="M 983 845 L 983 857 L 1237 857 L 1237 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="1110.2380952380952" y="869" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">order and relay sockets · stop state · an agent's helper, rootless</text>
+<path d="M 1273 845 L 1273 885 L 1004 885 L 1004 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="1138.9642857142858" y="897" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">component.sock · a person's helper: reports and stop state «#772»</text>
+<path d="M 920 845 L 920 885 L 748 885 L 748 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="833.75" y="897" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">control.sock · stop state «#875»</text>
+<path d="M 1165 845 L 1165 969 L 476 969 L 476 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="820.1428571428572" y="981" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">agent's helper: AppRole · PKI sign plane/helper</text>
+<path d="M 663 1658 L 663 1670 L 899 1670 L 899 1658" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="780.8333333333333" y="1682" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">socket activation</text>
+<path d="M 983 1658 L 983 1670 L 1219 1670 L 1219 1658" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="1101.1666666666667" y="1682" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FBFAF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">pulls</text>
+<path d="M 663 314 C 663 350 663 350 663 386" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="663.0" y="343" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">console</text>
+<path d="M 941 314 C 941 350 941 350 941 386" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
+<text x="941.0" y="358" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">remote tasking</text>
+<path d="M 587 546 C 587 604 385 604 385 663" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="570.3734124977718" y="575" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">userpass · mints cli leaf (not requested by maknaed)</text>
+<path d="M 638 546 C 638 604 663 604 663 663" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="2 3" marker-end="url(#sa)"/>
+<text x="643.4013258937836" y="590" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">prompt content, direct</text>
+<path d="M 688 546 C 688 604 899 604 899 663" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="784.5669650006909" y="605" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">decisions · tasker verbs · prompt relay today · tool runs (rootful)</text>
+<path d="M 941 546 C 941 604 983 604 983 663" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
+<text x="970.7586755741953" y="620" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">requests a decision</text>
+<path d="M 739 546 C 739 604 1219 604 1219 663" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="1161.0885681047312" y="635" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">rootless: launch socket · its own uid's helper</text>
+<path d="M 600 1215 C 600 1030 331 1030 331 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="449.11195090331194" y="1022" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign its own agent leaf</text>
+<path d="M 663 1215 C 663 1030 621 1030 621 845" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="2 3" marker-end="url(#sa)"/>
+<text x="642.7481419230933" y="1037" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">prompt content, direct</text>
+<path d="M 941 1487 C 941 1166 403 1166 403 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="501.30440280963654" y="1052" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign plane/runner</text>
+<path d="M 1128 845 C 1128 1030 385 1030 385 1215" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="625.2031685921394" y="1067" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">rootless: starts after a kernel decision · relay to maknae-proxy</text>
+<path d="M 1156 1487 C 1156 1166 439 1166 439 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="618.3995085688999" y="1082" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">AppRole · PKI sign plane/proxy</text>
+<path d="M 726 1215 C 726 1030 899 1030 899 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="760.0604931934512" y="1097" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">every action · task claim and report · tool runs · its own plane leaf</text>
+<path d="M 663 1487 C 663 1166 1201 1166 1201 845" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="1024.0530705277288" y="1112" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">systemd (agent: Wants/BindsTo) · user manager (person: own uid)</text>
+<path d="M 941 1215 C 941 1030 962 1030 962 845" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
+<text x="943.1606402708481" y="1127" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">PIP · informs only</text>
+<path d="M 941 845 C 941 1166 1004 1166 1004 1487" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="967.453109851161" y="1142" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">order and relay sockets · stop state · rootful</text>
+<path d="M 1026 845 C 1026 1166 1219 1166 1219 1487" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="1115.1178601167787" y="1157" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">control.sock · stop state «#875»</text>
+<path d="M 1219 1215 C 1219 1030 1047 1030 1047 845" fill="none" stroke="#534AB7" stroke-width="1.1" stroke-dasharray="6 4" marker-end="url(#sa)"/>
+<text x="1215.0169178154197" y="1172" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">proposals only</text>
+<path d="M 1310 845 C 1310 1166 1282 1166 1282 1487" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="1294.5867636192977" y="1187" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">pull and relay · maknae_proxy_port_t only</text>
+<path d="M 878 1487 C 878 1458 385 1458 385 1430" fill="none" stroke="#534AB7" stroke-width="1.1" marker-end="url(#sa)"/>
+<text x="588.4369358129204" y="1459" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">rootful: starts as the caller's uid</text>
+<text x="44" y="1738" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#26215C">Artifacts on the host</text>
+<rect x="44.0" y="1750" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+<text x="55.0" y="1768" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">/etc/maknae</text>
+<text x="285.8" y="1768" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · built</text>
+<text x="55.0" y="1782" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">Config. Root-owned; the daemons read it.</text>
+<text x="55.0" y="1802" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed ro · maknae-egress ro</text>
+<rect x="308.8" y="1750" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+<text x="319.8" y="1768" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">/var/log/maknae</text>
+<text x="550.6" y="1768" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · built</text>
+<text x="319.8" y="1782" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">Audit trail. Append-only.</text>
+<text x="319.8" y="1802" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed append</text>
+<rect x="573.6" y="1750" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+<text x="584.6" y="1768" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">agent homes</text>
+<text x="815.4000000000001" y="1768" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · built</text>
+<text x="584.6" y="1782" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">One per agent; a partition per tasker under tasks/.</text>
+<text x="584.6" y="1802" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">Agent Daemon rw (its own)</text>
+<rect x="838.4000000000001" y="1750" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="6 4"/>
+<text x="849.4000000000001" y="1768" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">skills</text>
+<text x="1080.2" y="1768" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · proposed</text>
+<text x="849.4000000000001" y="1782" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">Signed manifests.</text>
+<text x="849.4000000000001" y="1802" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed rw · Agent Daemon ro (vision)</text>
+<rect x="1103.2" y="1750" width="252.8" height="66" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="6 4"/>
+<text x="1114.2" y="1768" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2C2C2A">lake data</text>
+<text x="1345.0" y="1768" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«artifact» · proposed</text>
+<text x="1114.2" y="1782" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">The governed corpus. Writes brokered by the kernel.</text>
+<text x="1114.2" y="1802" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#2C2C2A">maknaed rw · lake ro · dreamer ro</text>
+<rect x="44" y="1836" width="1312" height="68" rx="8" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+<text x="58" y="1858" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#26215C">HOST SERVICES. Maknae installs from rpm, deb and the macOS .pkg as system services, each under its own account: systemd on Linux, launchd on macOS. The only containers drawn are tool invocations, decided by ADR-0036 and</text>
+<text x="58" y="1872" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">started by the launch helper from the maknae-launch package; the OCI Dockerfiles in packaging/oci are a deferred stub (#81). A containerized deployment (Compose or Kubernetes) is a possible future option, designed in</text>
+<text x="58" y="1886" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">design/container-architecture.md; this view is the baseline it would build from.</text>
+<text x="44" y="1918" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">Built today: the maknae CLI, maknaed under _maknae and maknae-egress under _maknae-egress, with root-owned config and an append-only audit trail. maknaed logs in to Vault with its own AppRole and has its plane certificate signed; each</text>
+<text x="44" y="1931" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">user's CLI logs in with userpass (`maknae login`) and mints its cli leaf with the user's token (not requested by `maknaed`; removed by #116), and the Egress Daemon logs in with its own AppRole for its plane leaf, whose token also signs</text>
+<text x="44" y="1944" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">with Transit when minting is configured; each root runner and each agent's rootless helper logs in too, for its own plane leaf (#874), as does maknae-proxy (#875): the shipped model, which ADR-0006 supersedes in target (ADR-0005</text>
+<text x="44" y="1957" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">amendment). Shipped code still relays prompt content through maknaed: the CLI sends each session.prompt turn to maknaed, which forwards it to maknae-egress. Direct delivery to the Egress Daemon, with maknaed issuing only the grant, is</text>
+<text x="44" y="1970" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">vision. ADR-0023 (Proposed) decides that the loop is untrusted and is maknae -p, and that a separate Rust egress process under _maknae-egress makes the model call at the kernel's direction. None of its decisions ratifies tool</text>
+<text x="44" y="1983" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">containers, a direct-model interactive TUI, direct prompt delivery, or shared/dedicated modes; tool containers are decided by ADR-0036. The launch helper (maknae-launch, #755) runs one instance per uid from its own package, confined on</text>
+<text x="44" y="1996" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">SELinux hosts by maknae_launch_t (an agent's) or maknae_launch_user_t (a person's); an agent's helper runs under systemd maknae-launch@&lt;uid&gt; bound to the agent, and a person's is the user service maknae-launch.service in their own user</text>
+<text x="44" y="2009" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">manager, started at maknae login or at first launch. With runtime.mode: rootless (the default in /etc/maknae-launch/launch.yaml) it starts each tool as a rootless Podman container: an agent's helper takes each launch as an order from</text>
+<text x="44" y="2022" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">maknaed over the control plane's mutual TLS (#874), and a person's helper serves the person's launch.sock. maknae-agentd, and a person's maknae on a rootful host, send each configured call to maknaed as a tool run, and maknaed relays</text>
+<text x="44" y="2035" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">the tool's output back; neither holds the signed obligation. With rootful, for a host without user namespaces (#845), no helper runs: maknaed orders each launch to maknae-tool-run, a root service on its socket-activated order and relay</text>
+<text x="44" y="2048" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">sockets, which admits only the kernel, checks the kernel's signature for the subject uid and starts the container as that uid, the people's runner under maknae_tool_run_people_t and the agents' under maknae_tool_run_agents_t. Either</text>
+<text x="44" y="2061" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">way the tool runs as maknae_tool_t on SELinux hosts and unconfined on AppArmor hosts, its entrypoint is maknae-confine (#811: Landlock and seccomp, refusing with exit 122 and writing its reason to the per-launch status file</text>
+<text x="44" y="2074" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">/.maknae/status), and its only route out is a relay to maknae-proxy. A launch the kernel orders returns its outcome on the order connection. A person's rootless helper reports a launch that did not start (a confine or Podman cause) to</text>
+<text x="44" y="2087" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">maknaed on /run/maknae/component.sock; maknaed binds each report to a launch it signed, decides it as launch.report and records it in the audit trail, and nothing acts on it. Agents have no component socket; a kernel-ordered launch</text>
+<text x="44" y="2100" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">reports on its order connection (#874). The people's channel is not a trusted path (#772): only the person's own processes could report in their helper's place, which is out of scope; report text comes from Podman and the tool, a</text>
+<text x="44" y="2113" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">report that matches no launch is recorded rather than refused, and the confine status file is hardening, not a gap the model can exploit: no process the model drives can write it (the tool: Landlock at ABI 3 or later, unplaced below;</text>
+<text x="44" y="2126" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">maknae-agentd: ProtectSystem=strict on RPM, AppArmor on Debian; a model file request: sensitive.yaml lists /run/maknae-launch/**, /run/user/*/** and /run/maknae-tool-run/**), and the person is out of scope (ADR-0036 amendment</text>
+<text x="44" y="2139" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">2026-12-11, ruling 14). The Agent Daemon (maknae-agentd, #629) runs one instance per enrolled agent under the agent's own account (systemd maknae-agent@&lt;id&gt;, launchd io.maknae.maknae-agentd.&lt;id&gt;), confined by its own SELinux domain or</text>
+<text x="44" y="2152" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#B3452F">a shared AppArmor profile; it logs in with the agent's AppRole, has its agent leaf signed, claims kernel-signed tasks on the agent socket and works each in its tasker's partition of its home, with every request decided by maknaed.</text>
+<text x="24" y="2203" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/service-architecture.toml@26525b2291 · maknae fdcd7cb3 · 2026-12-24</text><text x="1376" y="2203" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>
