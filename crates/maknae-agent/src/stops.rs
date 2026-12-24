@@ -217,6 +217,15 @@ impl StopsSender {
         wake(wakers);
     }
 
+    /// A new control session: what was taken and applied is forgotten, so its first state is
+    /// taken whole whatever its generation; what is in force stays in force until then.
+    pub fn session_opened(&self) {
+        let mut h = lock(&self.0);
+        h.taken = None;
+        h.pending = None;
+        h.applied = Applied::Nothing;
+    }
+
     /// Cuts every step and refuses every claim until the next state, which is taken whole.
     pub fn stop_everything(&self) {
         let wakers = {
@@ -445,6 +454,41 @@ mod tests {
         let (sender, stops) = stops();
         sender.replace(state(7, 1, vec![]));
         (sender, stops)
+    }
+
+    #[test]
+    fn a_new_session_takes_its_first_state_whole_at_a_generation_already_taken() {
+        let (sender, stops) = stops();
+        sender.replace(state(7, 3, vec![]));
+        assert_eq!(sender.ack().applied, Applied::Through(3));
+        sender.session_opened();
+        assert_eq!(
+            sender.ack(),
+            Ack {
+                epoch: 7,
+                received: 3,
+                applied: Applied::Nothing
+            }
+        );
+        sender.replace(state(7, 3, vec![AgentResource::Site]));
+        assert!(!stops.may_claim());
+        assert_eq!(sender.ack().applied, Applied::Through(3));
+    }
+
+    #[test]
+    fn what_is_in_force_stays_in_force_across_a_new_session_until_its_first_state() {
+        let (sender, stops) = stops();
+        sender.replace(state(7, 3, vec![task(1, 1)]));
+        sender.session_opened();
+        assert_eq!(stops.covers(run(1, 1)), Some(ResourceKind::Task));
+        assert!(stops.may_claim());
+        sender.replace(state(7, 3, vec![AgentResource::Agent]));
+        assert!(!stops.may_claim());
+        sender.session_opened();
+        assert!(!stops.may_claim());
+        sender.stop_everything();
+        sender.session_opened();
+        assert_eq!(stops.covers(run(2, 1)), Some(ResourceKind::Site));
     }
 
     #[test]
