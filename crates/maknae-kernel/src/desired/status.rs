@@ -125,8 +125,8 @@ impl Status {
         std::mem::take(&mut self.lock().pending)
     }
 
-    pub(crate) async fn woken(&self) {
-        self.woken.notified().await;
+    pub(crate) fn woken(&self) -> tokio::sync::futures::Notified<'_> {
+        self.woken.notified()
     }
 
     pub(crate) fn lost(&self, c: &Component) -> Option<bool> {

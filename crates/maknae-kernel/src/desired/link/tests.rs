@@ -609,8 +609,12 @@ async fn silence_withholds_nothing() {
     assert!(dial.opened().len() >= 2);
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_redial_backoff_starts_at_one_second_and_is_bounded_at_five() {
+#[test]
+fn the_redial_backoff_starts_at_one_second_and_is_bounded_at_five() {
+    crate::test_fixtures::within_wait_paused(redial_backoff);
+}
+
+async fn redial_backoff() {
     let (dial, _rx) = Dial::new();
     dial.refuse.store(true, Ordering::SeqCst);
     let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
@@ -1281,4 +1285,25 @@ async fn an_agent_still_enrolled_once_its_removal_is_dropped_is_no_longer_stoppe
     k.links.follow();
     assert!(!stopped_whole(&k, 2001));
     assert!(!egress_stops_hobi(&k));
+}
+
+#[test]
+fn a_silent_member_is_lost_at_the_sixth_period_of_the_ticker_and_not_before() {
+    crate::test_fixtures::within_wait_paused(silent_member_lost_on_time);
+}
+
+async fn silent_member_lost_on_time() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let ctl = crate::desired::control_for_test(
+        Arc::new(TaskStore::new()),
+        nobody(),
+        Arc::new(fresh()),
+        [(Component::Egress, dial as Arc<dyn StandingDial>)].into(),
+    );
+    let lost_at = CONTROL_POLL_EVERY * CONTROL_MISSED_MAX;
+    tokio::time::sleep(lost_at - Duration::from_millis(1)).await;
+    assert_eq!(ctl.status.lost(&Component::Egress), Some(false));
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!(ctl.status.lost(&Component::Egress), Some(true));
 }
