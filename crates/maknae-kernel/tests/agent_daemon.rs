@@ -2458,8 +2458,14 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     );
     w.pdp.baseline().reload_from_file().unwrap();
     let view = maknae_kernel::SnapshotEnrollment(Arc::clone(&w.pdp));
+    w.store().mark_unenrolled(&view);
+    p.until_polls(2).await;
+    assert!(
+        d.endings().is_empty(),
+        "the held state's ring finds no stop yet"
+    );
     let held = std::time::Instant::now();
-    w.store().retain_enrolled(&view);
+    w.store().close_all_due();
     assert_eq!(w.state(&id), TaskState::Held);
     let before = format!("{:?}", w.store().record(&id));
     let from = w.snapshot().len();
@@ -2467,7 +2473,7 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
         .await;
     assert!(rung(&w, held), "{:?}", held.elapsed());
     assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
-    p.until_polls(2).await;
+    p.until_polls(3).await;
     assert_eq!(format!("{:?}", w.store().record(&id)), before);
     let named = id.to_string();
     let naming: Vec<_> = after(&w, from)

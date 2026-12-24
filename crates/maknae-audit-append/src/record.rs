@@ -232,11 +232,16 @@ pub struct NoticeAudit {
 }
 
 /// The control block (#875): the component, the generation of the state it was given or
-/// reported, what that state gained and lost, and a failure code.
+/// reported, the generation the poll claimed to have received and the one it claimed to have
+/// applied through, what that state gained and lost, and a failure code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlAudit {
     pub component: String,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -825,6 +830,8 @@ mod tests {
         rec.control = Some(Box::new(ControlAudit {
             component: "agent-hobi".into(),
             generation: 7,
+            received: None,
+            applied: None,
             added: Vec::new(),
             removed: Vec::new(),
             code: None,
@@ -837,6 +844,8 @@ mod tests {
         let full = ControlAudit {
             component: "egress".into(),
             generation: u64::MAX,
+            received: Some(5),
+            applied: Some(4),
             added: vec!["task:ab".into()],
             removed: vec!["agent:hobi".into()],
             code: Some("generation".into()),
@@ -845,7 +854,7 @@ mod tests {
         let json = canonical_json(&rec).unwrap();
         assert!(
             json.contains(&format!(
-                r#""control":{{"added":["task:ab"],"code":"generation","component":"egress","generation":{},"removed":["agent:hobi"]}}"#,
+                r#""control":{{"added":["task:ab"],"applied":4,"code":"generation","component":"egress","generation":{},"received":5,"removed":["agent:hobi"]}}"#,
                 u64::MAX
             )),
             "{json}"

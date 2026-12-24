@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use maknae_config::AgentId;
-use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, ResourceKind, State, TaskRun};
+use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
 use maknae_proto::TaskId;
 use maknae_vault::Audience;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::enrollment::EnrollmentView;
 use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
@@ -200,22 +201,29 @@ impl Published {
     }
 }
 
-/// What an agent has acknowledged applying, in this kernel run, of what is still in force.
+/// What an agent has acknowledged applying, in this kernel run, of what is still in force,
+/// each with when the kernel first took its acknowledgement.
 #[derive(Default)]
 struct AckedStops {
-    whole: Option<ResourceKind>,
-    runs: VecDeque<TaskRun>,
+    site: Option<Instant>,
+    agent: Option<Instant>,
+    runs: VecDeque<(TaskRun, Instant)>,
 }
 
 impl AckedStops {
-    fn remember(&mut self, set: &BTreeSet<AgentResource>) {
-        self.whole = whole_of(set);
+    fn remember(&mut self, set: &BTreeSet<AgentResource>, at: Instant) {
+        self.site = set
+            .contains(&AgentResource::Site)
+            .then_some(self.site.unwrap_or(at));
+        self.agent = set
+            .contains(&AgentResource::Agent)
+            .then_some(self.agent.unwrap_or(at));
         for r in set {
             let AgentResource::Task(run) = r else {
                 continue;
             };
-            match self.runs.iter().position(|kept| kept.task == run.task) {
-                Some(i) if self.runs[i].run >= run.run => continue,
+            match self.runs.iter().position(|(kept, _)| kept.task == run.task) {
+                Some(i) if self.runs[i].0.run >= run.run => continue,
                 Some(i) => {
                     self.runs.remove(i);
                 }
@@ -224,18 +232,17 @@ impl AckedStops {
             if self.runs.len() == ACKED_RUNS_MAX {
                 self.runs.pop_front();
             }
-            self.runs.push_back(*run);
+            self.runs.push_back((*run, at));
         }
     }
-}
 
-fn whole_of(set: &BTreeSet<AgentResource>) -> Option<ResourceKind> {
-    if set.contains(&AgentResource::Site) {
-        Some(ResourceKind::Site)
-    } else if set.contains(&AgentResource::Agent) {
-        Some(ResourceKind::Agent)
-    } else {
-        None
+    fn lifted(&mut self, set: &BTreeSet<AgentResource>) {
+        if !set.contains(&AgentResource::Site) {
+            self.site = None;
+        }
+        if !set.contains(&AgentResource::Agent) {
+            self.agent = None;
+        }
     }
 }
 
@@ -331,10 +338,8 @@ impl Inner {
     fn publish_to(&mut self, epoch: u64, c: &Component, cuts: &[Cut]) -> Option<Change> {
         let next = project(&self.facts, cuts, &self.backlog, c);
         if let (Component::Agent(a), Projection::Agent(set)) = (c, &next) {
-            if whole_of(set).is_none() {
-                if let Some(acked) = self.acked.get_mut(a) {
-                    acked.whole = None;
-                }
+            if let Some(acked) = self.acked.get_mut(a) {
+                acked.lifted(set);
             }
         }
         let change = self.published(epoch, c).offer(epoch, c, next);
@@ -628,7 +633,10 @@ impl Desired {
             } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
                 let content = p.content.clone();
                 if let (Component::Agent(a), Projection::Agent(set)) = (c, &content) {
-                    inner.acked.entry(a.clone()).or_default().remember(set);
+                    if inner.held.contains(c) {
+                        let at = Instant::now();
+                        inner.acked.entry(a.clone()).or_default().remember(set, at);
+                    }
                 }
                 let mut n = 0;
                 for cut in inner.cuts.values_mut() {
@@ -663,25 +671,33 @@ impl Desired {
         acked
     }
 
-    /// What a request from `agent` other than its poll acts under: every stop of the agent
-    /// it acknowledged while that stop is still in force, else the acknowledged stop of the
-    /// task it cites, unless that task now works at a higher run.
+    /// What a request from `agent` other than its poll, read at `arrived`, acts under: a stop
+    /// of the whole site or agent it acknowledged by then while that stop is still in force,
+    /// else the acknowledged run of the task it cites, unless that task now works at a higher run.
     pub fn acted_under(
         &self,
         agent: &AgentId,
         cited: Option<TaskId>,
         working_run: Option<u64>,
-    ) -> Option<ResourceKind> {
+        arrived: Instant,
+    ) -> Option<AgentResource> {
         let inner = self.lock();
         let acked = inner.acked.get(agent)?;
-        if let Some(kind) = acked.whole {
-            return Some(kind);
+        let by_then = |at: &Instant| *at <= arrived;
+        if acked.site.as_ref().is_some_and(by_then) {
+            return Some(AgentResource::Site);
+        }
+        if acked.agent.as_ref().is_some_and(by_then) {
+            return Some(AgentResource::Agent);
         }
         let cited = cited?;
-        let run = acked.runs.iter().find(|r| r.task == cited)?;
+        let (run, _) = acked
+            .runs
+            .iter()
+            .find(|(r, at)| r.task == cited && by_then(at))?;
         match working_run {
             Some(working) if working > run.run => None,
-            Some(_) | None => Some(ResourceKind::Task),
+            Some(_) | None => Some(AgentResource::Task(*run)),
         }
     }
 

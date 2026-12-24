@@ -1,6 +1,7 @@
 //! Connection-admission and per-request session decisions (spec §5, #115). Pure; T1/0-missed.
 
 use maknae_config::AgentId;
+use maknae_proto::desired::AgentResource;
 use maknae_proto::TaskId;
 use maknae_vault::ChannelPeer;
 
@@ -29,7 +30,7 @@ pub enum DenyCause {
         cited: TaskId,
     },
     /// The agent acted under a stop it acknowledged applying that is still in force.
-    ActedUnder(maknae_proto::desired::ResourceKind),
+    ActedUnder(AgentResource),
 }
 
 /// The fact source that could not answer, named in an infrastructure denial.
@@ -211,8 +212,13 @@ pub fn cause_reason(c: &DenyCause) -> std::borrow::Cow<'static, str> {
         DenyCause::TaskNotWorking { cited } => {
             return format!("task-not-working:{cited}").into();
         }
-        DenyCause::ActedUnder(kind) => {
-            return format!("acted under an acknowledged stop ({})", kind.as_str()).into();
+        DenyCause::ActedUnder(stop) => {
+            let stop = match stop {
+                AgentResource::Task(run) => format!("task {} run {}", run.task, run.run),
+                AgentResource::Agent => "agent".into(),
+                AgentResource::Site => "site".into(),
+            };
+            return format!("acted under an acknowledged stop ({stop})").into();
         }
     };
     fixed.into()
@@ -1621,6 +1627,21 @@ mod tests {
             (
                 DenyCause::TaskNotWorking { cited },
                 format!("task-not-working:{hex}"),
+            ),
+            (
+                DenyCause::ActedUnder(AgentResource::Task(maknae_proto::desired::TaskRun {
+                    task: cited,
+                    run: 7,
+                })),
+                format!("acted under an acknowledged stop (task {hex} run 7)"),
+            ),
+            (
+                DenyCause::ActedUnder(AgentResource::Agent),
+                "acted under an acknowledged stop (agent)".to_string(),
+            ),
+            (
+                DenyCause::ActedUnder(AgentResource::Site),
+                "acted under an acknowledged stop (site)".to_string(),
             ),
         ] {
             assert_eq!(

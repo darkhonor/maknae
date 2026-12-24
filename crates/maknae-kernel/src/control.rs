@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use maknae_audit_append::{AuditEmit, AuditRecord, ControlAudit, NoticeAudit};
 use maknae_config::{AgentId, TransportConfig};
-use maknae_proto::desired::{AgentResource, State};
+use maknae_proto::desired::{Ack, AgentResource, Applied, State};
 use maknae_proto::{
     AgentNotice, ControlDown, ControlResponse, FrameCaps, FrameClass, Notice, NoticeBody,
     ProtoErrCode, ProtoError, ProtoFrameError, StateResponse, CONTROL_REQUEST_MAX,
@@ -351,7 +351,7 @@ pub(crate) fn poll_record(
 fn acknowledged_state(
     desired: &crate::desired::Desired,
     agent: &AgentId,
-    ack: &maknae_proto::desired::Ack,
+    ack: &Ack,
 ) -> Result<Arc<State<AgentResource>>, String> {
     match desired.acknowledged(&Component::Agent(agent.clone()), ack) {
         Acked::Refused => Err(format!(
@@ -378,11 +378,16 @@ fn state_outcome(reply: ControlReply) -> (&'static str, &'static str) {
 }
 
 /// The control block of a state poll's record: the state's generation, with no failure, or
-/// the generation the agent reported with the code that refused it.
-fn state_audit(agent: &AgentId, generation: u64, code: Option<&str>) -> ControlAudit {
+/// the generation the agent reported with the code that refused it; and what `ack` claimed.
+fn state_audit(agent: &AgentId, generation: u64, ack: &Ack, code: Option<&str>) -> ControlAudit {
     ControlAudit {
         component: Component::Agent(agent.clone()).name(),
         generation,
+        received: Some(ack.received),
+        applied: match ack.applied {
+            Applied::Through(g) => Some(g),
+            Applied::Nothing | Applied::Failed { .. } => None,
+        },
         added: Vec::new(),
         removed: Vec::new(),
         code: code.map(str::to_owned),
@@ -645,14 +650,14 @@ where
             let state = match acknowledged_state(&agents.desired, agent, &ack) {
                 Ok(state) => state,
                 Err(refused) => {
-                    let control = state_audit(agent, ack.received, Some("generation"));
+                    let control = state_audit(agent, ack.received, &ack, Some("generation"));
                     let rec = record(("deny", &refused, "unauthorized"), &[], Some(control));
                     emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
                     return Flow::End;
                 }
             };
             let (result, posture) = state_outcome(reply);
-            let control = state_audit(agent, state.generation, None);
+            let control = state_audit(agent, state.generation, &ack, None);
             let rec = record((result, &reason, posture), &[], Some(control));
             (rec, Payload::State(state), result)
         }
