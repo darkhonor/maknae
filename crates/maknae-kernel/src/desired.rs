@@ -658,6 +658,11 @@ impl Desired {
         self.lock().published(self.epoch, c).member.subscribe()
     }
 
+    /// The generation `c` was last published at.
+    pub(crate) fn generation(&self, c: &Component) -> u64 {
+        self.lock().published(self.epoch, c).generation
+    }
+
     pub fn agent(&self, a: &AgentId) -> Arc<State<AgentResource>> {
         let c = Component::Agent(a.clone());
         Arc::clone(&self.lock().published(self.epoch, &c).agent)

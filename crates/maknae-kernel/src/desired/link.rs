@@ -306,8 +306,18 @@ pub(crate) struct Exchange {
     still_running: Option<u64>,
     late: Option<u64>,
     refused: Option<u64>,
-    undecodable: bool,
+    undecodable: Option<u64>,
     spent: bool,
+}
+
+/// Whether `generation` is above the last one noted and at most the kernel's; if so, it is
+/// the last one noted.
+fn above(last: &mut Option<u64>, generation: u64, kernel: u64) -> bool {
+    let fresh = generation <= kernel && last.is_none_or(|l| generation > l);
+    if fresh {
+        *last = Some(generation);
+    }
+    fresh
 }
 
 impl Exchange {
@@ -320,7 +330,7 @@ impl Exchange {
             still_running: None,
             late: None,
             refused: None,
-            undecodable: false,
+            undecodable: None,
             spent: false,
         }
     }
@@ -341,9 +351,11 @@ impl Exchange {
         });
     }
 
-    /// Hands one answer to `Desired` and notes what it says once.
+    /// Hands one answer to `Desired` and notes what it says, each failure or late apply once
+    /// per generation, rising, and never above the kernel's own generation.
     pub(crate) fn ack(&mut self, desired: &Desired, ack: &Ack) -> Acked {
         let acked = desired.acknowledged_from(&self.c, self.from, ack);
+        let kernel = desired.generation(&self.c);
         let ours = ack.epoch == desired.epoch();
         let claim = Some((*ack, acked == Acked::Resend));
         if ours && self.first_received.is_none_or(|(g, _)| ack.received > g) {
@@ -354,7 +366,7 @@ impl Exchange {
                 code: ApplyFailure::Undecodable,
                 generation,
             } => {
-                if !std::mem::replace(&mut self.undecodable, true) {
+                if above(&mut self.undecodable, generation, kernel) {
                     let code = ApplyFailure::Undecodable.as_str();
                     self.apply(generation, format!("failed: {code}"), None, claim);
                 }
@@ -363,21 +375,18 @@ impl Exchange {
                 code: ApplyFailure::StillRunning,
                 generation,
             } => {
-                if ours && self.still_running != Some(generation) {
-                    self.still_running = Some(generation);
+                if ours && above(&mut self.still_running, generation, kernel) {
                     let code = ApplyFailure::StillRunning.as_str();
                     self.apply(generation, format!("failed: {code}"), None, claim);
                 }
             }
             Applied::Through(generation) => {
-                self.undecodable = false;
                 let late = match self.first_received {
                     Some((g, at)) if ours && g == generation => Some(at.elapsed()),
                     Some(_) | None => None,
                 };
                 if let Some(after) = late.filter(|after| *after >= APPLY_LATE_AFTER) {
-                    if self.late != Some(generation) {
-                        self.late = Some(generation);
+                    if above(&mut self.late, generation, kernel) {
                         let reason = format!("late: applied {}s after received", after.as_secs());
                         self.apply(generation, reason, None, claim);
                     }
@@ -385,7 +394,7 @@ impl Exchange {
             }
             Applied::Nothing => {}
         }
-        if acked == Acked::Refused && self.refused != Some(ack.received) {
+        if acked == Acked::Refused && self.refused.is_none_or(|r| ack.received > r) {
             self.refused = Some(ack.received);
             self.apply(
                 ack.received,

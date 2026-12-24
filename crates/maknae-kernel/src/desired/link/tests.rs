@@ -377,6 +377,50 @@ async fn a_still_running_failure_is_recorded_once_and_applied_when_the_member_sa
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_still_running_failure_is_noted_only_above_the_last_and_never_above_the_kernels() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    for reported in [g, g - 1, g, g - 1, g, g + 1, g + 7] {
+        m.ack(g, failed(ApplyFailure::StillRunning, reported)).await;
+        m.beat().await;
+    }
+    k.cut(2);
+    let next = m.state().await.generation;
+    m.ack(next, failed(ApplyFailure::StillRunning, next)).await;
+    m.beat().await;
+    assert_eq!(
+        k.applies(),
+        [
+            (g, "failed: still-running".to_owned()),
+            (next, "failed: still-running".to_owned())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_alternating_recovery_and_an_undecodable_failure_is_noted_once_per_generation() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    m.ack(g, failed(ApplyFailure::Undecodable, g)).await;
+    m.ack(g, Applied::Through(g)).await;
+    let next = m.state().await.generation;
+    for _ in 0..4 {
+        m.ack(next, failed(ApplyFailure::Undecodable, next)).await;
+        m.ack(next, Applied::Through(next)).await;
+    }
+    m.ack(next, failed(ApplyFailure::Undecodable, next + 3))
+        .await;
+    m.beat().await;
+    assert_eq!(
+        k.applies(),
+        [
+            (g, "failed: undecodable".to_owned()),
+            (next, "failed: undecodable".to_owned())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_apply_failure_is_recorded_and_retires_nothing() {
     let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
     let g = s.generation;
@@ -425,22 +469,24 @@ async fn a_report_that_cannot_be_passed_closes_the_session_and_is_recorded_once(
     let (dial, mut rx) = Dial::new();
     let mut k = kit(&[(Component::Egress, dial)]);
     k.links.follow();
-    for _ in 0..2 {
+    for received in [
+        RECEIVED_AHEAD_MAX + 1,
+        RECEIVED_AHEAD_MAX + 1,
+        u64::MAX,
+        RECEIVED_AHEAD_MAX + 1,
+    ] {
         let mut m = Member::accept(&mut rx, &Component::Egress).await;
         assert_eq!(m.state().await.generation, 0);
-        m.ack(u64::MAX, Applied::Nothing).await;
+        m.ack(received, Applied::Nothing).await;
         m.closed().await;
     }
-    let mut m = Member::accept(&mut rx, &Component::Egress).await;
-    assert_eq!(m.state().await.generation, 0);
-    m.ack(RECEIVED_AHEAD_MAX + 1, Applied::Nothing).await;
-    m.closed().await;
     assert_eq!(
         k.applies(),
         [
-            (u64::MAX, "failed: generation".to_owned()),
-            (RECEIVED_AHEAD_MAX + 1, "failed: generation".to_owned())
-        ]
+            (RECEIVED_AHEAD_MAX + 1, "failed: generation".to_owned()),
+            (u64::MAX, "failed: generation".to_owned())
+        ],
+        "each refusal once, rising"
     );
     assert_eq!(k.desired.member(&Component::Egress).borrow().generation, 0);
 }
@@ -510,7 +556,7 @@ async fn a_component_spent_before_its_link_starts_is_never_dialled() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_undecodable_failure_is_recorded_once_until_the_component_recovers() {
+async fn an_undecodable_failure_is_recorded_once_per_generation_across_sessions_and_recovery() {
     let (dial, mut rx) = Dial::new();
     let mut k = kit(&[(Component::Egress, dial)]);
     k.links.follow();
@@ -526,7 +572,10 @@ async fn an_undecodable_failure_is_recorded_once_until_the_component_recovers() 
     m.ack(0, Applied::Through(0)).await;
     m.ack(0, failed(ApplyFailure::Undecodable, 0)).await;
     m.beat().await;
-    assert_eq!(k.applies(), [(0, "failed: undecodable".to_owned())]);
+    assert!(
+        k.applies().is_empty(),
+        "the same generation again, after recovery"
+    );
 }
 
 #[tokio::test(start_paused = true)]
