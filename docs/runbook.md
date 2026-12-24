@@ -1905,7 +1905,7 @@ A task that is stopped, held or closed by the kernel, and a containment, stop wo
 
 `maknaed` does not wait for them: it checks again before it releases a launch, a file, a reply or a credential. A contained person's waiting `maknae` session is closed, and their new connections are refused. Unenrolling an agent stops it on every component, waits at most 2 seconds for those connected, then removes it ([configuration §6.4](configuration.md#64-enrolling-an-agent-daemon)). Releasing a containment admits the work again; held tasks wait for an administrator ([Release held tasks](#release-held-tasks)).
 
-The record of a request that `maknaed` cut reads `stopped (<name>)`, where `<name>` is `task-closed`, `control-stop-task`, `control-stop-agent`, `control-stop-user` or `control-stop-site`. A launch it stopped is recorded `launch.outcome: stopped`, with the name in `launch.step`, or `member` there when the helper or runner stopped it first.
+The record of a request that `maknaed` cut reads `stopped (<name>)`, where `<name>` is `task-closed`, `control-stop-task`, `control-stop-agent`, `control-stop-user` or `control-stop-site`, or `egress` when the Egress Daemon stopped it first. A launch it stopped is recorded `launch.outcome: stopped`, with the name in `launch.step`, or `member` there when the helper or runner stopped it first.
 
 Some things can still happen after a stop:
 
