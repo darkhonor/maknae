@@ -790,6 +790,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                 let recorded =
                     held.closed(&ticket, format!("stopped ({})", tripped.name()), (0, 0, 0));
                 if let Err(e) = trail.record(recorded).await {
+                    self.dropped_at_stop.fetch_add(1, Ordering::Relaxed);
                     eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
                 }
                 return ProxyReply::Refuse {
@@ -3367,6 +3368,27 @@ mod tests {
             }
         );
         assert_eq!(f.channel.stop(&rec).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_tripped_admit_whose_close_is_not_recorded_is_counted() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let tripped = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        f.view
+            .set(crate::enrollment::Containing(enrolled(), [nobody()].into()));
+        let refusing = trail(RefusesClosed(Recorder::default()), 0);
+        assert_eq!(
+            f.channel.settle(tripped, &refusing).await,
+            ProxyReply::Refuse {
+                status: FORBIDDEN,
+                reason: "not permitted".into()
+            }
+        );
+        assert_eq!(f.channel.stop(&trail(Recorder::default(), 0)).await, 1);
     }
 
     #[tokio::test]

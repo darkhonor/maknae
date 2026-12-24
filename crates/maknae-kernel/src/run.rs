@@ -1630,7 +1630,7 @@ async fn serve_connection<S, E, P>(
         };
         let home = crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await;
         let stamped = session.agent().map(|agent| (agent.clone(), task.clone()));
-        match crate::handler::ordered(request.verb) {
+        let launched = match crate::handler::ordered(request.verb) {
             Some(crate::handler::Ordered::Run { call, conversation }) => {
                 let deciding = crate::tool_invoke::Deciding {
                     authorizer: Arc::clone(&authorizer),
@@ -1663,7 +1663,7 @@ async fn serve_connection<S, E, P>(
                     deciding,
                     running,
                 )
-                .await;
+                .await
             }
             Some(crate::handler::Ordered::Reattach { invocation }) => {
                 let reattaching = crate::launch_order::Reattaching {
@@ -1688,9 +1688,13 @@ async fn serve_connection<S, E, P>(
                     invocation,
                     reattaching,
                 )
-                .await;
+                .await
             }
-            None => {}
+            None => None,
+        };
+        // Dropped unclosed: a TLS close would flush output the stop withheld.
+        if launched.is_some_and(|ended| ended.cut_by_kernel()) {
+            return;
         }
         close_bounded(&mut stream).await;
         return;

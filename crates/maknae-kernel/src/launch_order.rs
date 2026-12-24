@@ -646,7 +646,8 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     delegated: Option<OwnedFd>,
     deciding: Deciding<P>,
     running: Running,
-) where
+) -> Option<Ended>
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync,
     P: crate::CatalogNow + Send + Sync + 'static,
@@ -658,7 +659,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     let mode = deciding.pulls.launch_file().mode;
     let caller = agent.as_ref().map(|agent| (agent, trail.uid));
     let Some(target) = running.launching.target(caller, mode) else {
-        return refuse(
+        refuse(
             stream,
             trail,
             recorded.as_deref(),
@@ -666,6 +667,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
             no_target_posture(mode),
         )
         .await;
+        return None;
     };
     let launches = Arc::clone(&deciding.launches);
     let (lane, stamp) = (
@@ -688,32 +690,42 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     )
     .await;
     let Some(mut decided) = decided else {
-        return;
+        return None;
     };
     let hold = decided.hold.take();
     let asked = Payload::RunCredentials {
         own_forge: own_forge_of(&decided.sealed.obligation),
     };
     if !trail.ask(stream, asked, ACTION).await {
-        return;
+        return None;
     }
     let (credentials, inputs) = match read_inputs(stream, running.read_timeout).await {
         Ok(read) => read,
-        Err(reason) => return refuse_after(stream, trail, &decided, reason).await,
+        Err(reason) => {
+            refuse_after(stream, trail, &decided, reason).await;
+            return None;
+        }
     };
     if credentials.carries_identity() {
-        return refuse_after(stream, trail, &decided, IDENTITY).await;
+        refuse_after(stream, trail, &decided, IDENTITY).await;
+        return None;
     }
     let release = release_of(&decided.sealed.obligation, Some(&credentials));
     let mut locked = match credentials.lock_in_ram(&running.launching.locks) {
         Ok(locked) => locked,
-        Err(_) => return refuse_decided(stream, trail, &decided, &LaunchError::Unlocked).await,
+        Err(_) => {
+            refuse_decided(stream, trail, &decided, &LaunchError::Unlocked).await;
+            return None;
+        }
     };
     let (pull, proxy) = decided.identities();
     let invocation = decided.sealed.invocation;
     let ticket = match ticket() {
         Ok(ticket) => ticket,
-        Err(no_ticket) => return refuse_decided(stream, trail, &decided, &no_ticket).await,
+        Err(no_ticket) => {
+            refuse_decided(stream, trail, &decided, &no_ticket).await;
+            return None;
+        }
     };
     let workspace = decided.workspace.take().filter(|_| {
         decided
@@ -733,19 +745,21 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     let mut kernel = running.kernel;
     let rec = decided.permit(trail);
     if !trail.record_bounded(&rec).await {
-        return;
+        return None;
     }
     decided.hold(trail, &launches, stamp, lane);
     locked.bind_to(invocation.0);
     if let Some(tripped) = guard.check() {
         drop((locked, inputs));
-        return refuse_after(stream, trail, &decided, &stopped_reason(tripped)).await;
+        refuse_after(stream, trail, &decided, &stopped_reason(tripped)).await;
+        return None;
     }
     let mut session = match target.order(order, workspace).await {
         Ok(session) => session,
         Err(e) => {
             drop((locked, inputs));
-            return refuse_decided(stream, trail, &decided, &e).await;
+            refuse_decided(stream, trail, &decided, &e).await;
+            return None;
         }
     };
     let (role, rule) = (decided.cited.role, decided.cited.rule.clone());
@@ -759,22 +773,31 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     if let Some(tripped) = guard.check() {
         drop((locked, inputs));
         let cause = StopCause::of(tripped);
-        let send = Some(cause.frame());
-        let answer = stop_answered(&mut session, send, &mut kernel, None, grace()).await;
-        ended.record(&after_stop(answer, cause)).await;
-        return refuse_after(stream, trail, &decided, &stopped_reason(tripped)).await;
+        let outcome = stop_answered(&mut session, cause, false, &mut kernel, None, None, grace());
+        ended.record(&outcome.await).await;
+        refuse_after(stream, trail, &decided, &stopped_reason(tripped)).await;
+        return None;
     }
     let delivered = session.deliver(locked.credentials(), &inputs).await;
     drop((locked, inputs));
     if let Err(e) = delivered {
-        let send = Some(StopCause::OrderFailed.frame());
-        let answer = stop_answered(&mut session, send, &mut kernel, None, grace()).await;
+        let cause = StopCause::OrderFailed;
+        let watched = Some(&mut guard);
+        let outcome = stop_answered(
+            &mut session,
+            cause,
+            false,
+            &mut kernel,
+            watched,
+            None,
+            grace(),
+        );
+        let outcome = outcome.await;
         if !matches!(e, LaunchError::Refused(_)) {
-            ended
-                .record(&after_stop(answer, StopCause::OrderFailed))
-                .await;
+            ended.record(&outcome).await;
         }
-        return refuse_decided(stream, trail, &decided, &e).await;
+        refuse_decided(stream, trail, &decided, &e).await;
+        return None;
     }
     let started = Payload::RunStarted {
         invocation,
@@ -784,11 +807,19 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         .reply_recorded(stream, started, role, rule.as_ref(), ACTION)
         .await
     {
-        let send = Some(StopCause::FrontGone.frame());
-        let answer = stop_answered(&mut session, send, &mut kernel, hold, grace()).await;
-        return ended
-            .record(&after_stop(answer, StopCause::FrontGone))
-            .await;
+        let cause = StopCause::FrontGone;
+        let watched = Some(&mut guard);
+        let outcome = stop_answered(
+            &mut session,
+            cause,
+            false,
+            &mut kernel,
+            watched,
+            hold,
+            grace(),
+        );
+        ended.record(&outcome.await).await;
+        return None;
     }
     let watch = Watch {
         guard,
@@ -801,6 +832,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     };
     let relayed = relay_launch(stream, &mut session, None, watch, hold).await;
     ended.record_relayed(&relayed).await;
+    Some(relayed)
 }
 
 fn grace() -> tokio::time::Instant {
@@ -864,8 +896,14 @@ pub(crate) enum Outcome {
         code: LaunchRefusalCode,
         step: NotStartedStep,
         cause: Option<ReportText>,
+        /// The kernel's stop the member answered, if it sent one.
+        stop: Option<StopCause>,
     },
-    Exit(i32),
+    Exit {
+        code: i32,
+        /// The kernel's stop the member answered, if it sent one.
+        stop: Option<StopCause>,
+    },
     /// By the kernel for its cause, or by the member when there is none.
     Stopped(Option<StopCause>),
     /// The member did not answer the kernel's `Stop` within its grace.
@@ -880,7 +918,7 @@ impl Outcome {
     fn kind(&self) -> &'static str {
         match self {
             Outcome::NotStarted { .. } => "not-started",
-            Outcome::Exit(_) => "exit",
+            Outcome::Exit { .. } => "exit",
             Outcome::Stopped(_) => "stopped",
             Outcome::Unanswered(_) => "unanswered",
             Outcome::RunnerGone => "runner-gone",
@@ -896,12 +934,17 @@ impl Outcome {
         cut: bool,
     ) -> LaunchReportAudit {
         let (code, step, text) = match self {
-            Outcome::NotStarted { code, step, cause } => (
+            Outcome::NotStarted {
+                code,
+                step,
+                cause,
+                stop,
+            } => (
                 code.as_str().to_owned(),
-                step_name(*step),
+                stop.map(StopCause::as_str).or(step_name(*step)),
                 cause.as_ref().map_or("", ReportText::as_str),
             ),
-            Outcome::Exit(code) => (code.to_string(), None, ""),
+            Outcome::Exit { code, stop } => (code.to_string(), stop.map(StopCause::as_str), ""),
             Outcome::Stopped(by) => (
                 "stopped".to_owned(),
                 Some(by.map_or("member", StopCause::as_str)),
@@ -926,6 +969,18 @@ impl Outcome {
     }
 }
 
+impl Outcome {
+    /// The kernel's stop this outcome answers.
+    fn stop(&self) -> Option<StopCause> {
+        match self {
+            Outcome::NotStarted { stop, .. } | Outcome::Exit { stop, .. } => *stop,
+            Outcome::Stopped(by) => *by,
+            Outcome::Unanswered(by) => Some(*by),
+            Outcome::RunnerGone | Outcome::KernelStopping => None,
+        }
+    }
+}
+
 fn step_name(step: NotStartedStep) -> Option<&'static str> {
     match step {
         NotStartedStep::Runtime(step) => Some(step.as_str()),
@@ -937,33 +992,28 @@ fn step_name(step: NotStartedStep) -> Option<&'static str> {
 /// The outcome an exit frame reports, given whether the kernel had stopped the launch.
 fn outcome_of(exit: &RunDown, stopped: Option<StopCause>, cause: Option<ReportText>) -> Outcome {
     match exit {
-        RunDown::Exit(WireExit::Code(code)) => Outcome::Exit(*code),
+        RunDown::Exit(WireExit::Code(code)) => Outcome::Exit {
+            code: *code,
+            stop: stopped,
+        },
         RunDown::Exit(WireExit::Stopped) => Outcome::Stopped(stopped),
         RunDown::Exit(WireExit::NotStarted { code }) => Outcome::NotStarted {
             code: *code,
             step: NotStartedStep::Other,
             cause,
+            stop: stopped,
         },
         RunDown::NotStarted { code, step } => Outcome::NotStarted {
             code: *code,
             step: *step,
             cause,
+            stop: stopped,
         },
         RunDown::Accepted
         | RunDown::Refused(_)
         | RunDown::Running { .. }
         | RunDown::Held { .. }
         | RunDown::Unknown => stopped.map_or(Outcome::RunnerGone, Outcome::Unanswered),
-    }
-}
-
-/// A stop of the run itself is the outcome whatever exit code the member answers it with.
-fn after_stop(answer: Option<RunDown>, cause: StopCause) -> Outcome {
-    let cut = matches!(cause.frame(), RunUp::Cut);
-    match answer {
-        Some(RunDown::Exit(WireExit::Code(_))) if cut => Outcome::Stopped(Some(cause)),
-        Some(exit) => outcome_of(&exit, Some(cause), None),
-        None => Outcome::Unanswered(cause),
     }
 }
 
@@ -1089,36 +1139,56 @@ async fn past(deadline: std::time::SystemTime) {
     tokio::time::sleep(left).await;
 }
 
-/// `send` unless the stop was already sent, then the runner's answer to it by `by`: the
-/// launch's exit, or `None` for the order connection closing, the bound passing or the kernel
-/// stopping. `hold` is released only after that.
+/// `cause`'s frame unless it was `sent`, then the member's answer to the stop by `by`; with no
+/// answer, from the order connection closing, the bound passing or the kernel stopping, the stop
+/// is unanswered. A trip of `guard` meanwhile sends `Cut`, and its stop is the one answered.
+/// `hold` is released only after that.
 async fn stop_answered(
     session: &mut OrderSession,
-    send: Option<&RunUp>,
+    mut cause: StopCause,
+    sent: bool,
     kernel: &mut watch::Receiver<bool>,
+    mut guard: Option<&mut Guard>,
     hold: Option<RelayHold>,
     by: tokio::time::Instant,
-) -> Option<RunDown> {
+) -> Outcome {
     let _hold = hold;
     drop(session.relay.take());
-    if let Some(frame) = send {
-        if session.up(frame).await.is_err() {
-            return None;
-        }
+    let (mut from, mut to) = tokio::io::split(&mut session.order);
+    if !sent {
+        let _ = within(write_framed(&mut to, cause.frame())).await;
     }
     let answer = async {
         loop {
-            match read_framed::<RunDown, _>(&mut session.order).await {
+            match read_framed::<RunDown, _>(&mut from).await {
                 Ok(RunDown::Accepted) => {}
                 answer => return answer.ok(),
             }
         }
     };
-    tokio::select! {
-        answer = answer => answer,
-        () = stopping(kernel) => None,
-        () = tokio::time::sleep_until(by) => None,
-    }
+    tokio::pin!(answer);
+    let answer = loop {
+        let tripped = async {
+            match guard.as_deref_mut() {
+                Some(guard) => guard.ended().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            tripped = tripped => {
+                cause = StopCause::of(tripped);
+                guard = None;
+                let _ = within(write_framed(&mut to, cause.frame())).await;
+            }
+            answer = &mut answer => break answer,
+            () = stopping(kernel) => break None,
+            () = tokio::time::sleep_until(by) => break None,
+        }
+    };
+    answer.map_or(Outcome::Unanswered(cause), |exit| {
+        outcome_of(&exit, Some(cause), None)
+    })
 }
 
 async fn until(by: Option<tokio::time::Instant>) {
@@ -1142,6 +1212,16 @@ pub(crate) struct Ended {
     pub(crate) outcome: Outcome,
     /// The member cut the launch's output.
     pub(crate) cut: bool,
+}
+
+impl Ended {
+    /// Whether the launch ended on a stop of its run, after which nothing more of it reaches
+    /// the front end.
+    pub(crate) fn cut_by_kernel(&self) -> bool {
+        self.outcome
+            .stop()
+            .is_some_and(|cause| matches!(cause.frame(), RunUp::Cut))
+    }
 }
 
 fn known_outcome(known_exit: Option<&RunDown>) -> Outcome {
@@ -1178,9 +1258,8 @@ where
             Some(exit) => outcome_of(exit, None, None),
             None => {
                 let by = tokio::time::Instant::now() + watch.grace;
-                let send = Some(StopCause::RunnerGone.frame());
-                let answer = stop_answered(session, send, &mut watch.kernel, None, by).await;
-                after_stop(answer, StopCause::RunnerGone)
+                let (cause, watched) = (StopCause::RunnerGone, Some(&mut watch.guard));
+                stop_answered(session, cause, false, &mut watch.kernel, watched, None, by).await
             }
         };
         return undelivered(outcome);
@@ -1226,13 +1305,11 @@ where
         Ok(relayed) => relayed,
         Err(tripped) => {
             let cause = StopCause::of(tripped);
-            let outcome = match ended {
-                true => Outcome::Stopped(Some(cause)),
-                false => {
+            let outcome = match &known_exit {
+                Some(exit) => outcome_of(exit, Some(cause), None),
+                None => {
                     let by = tokio::time::Instant::now() + watch.grace;
-                    let send = Some(cause.frame());
-                    let answer = stop_answered(session, send, &mut watch.kernel, None, by).await;
-                    after_stop(answer, cause)
+                    stop_answered(session, cause, false, &mut watch.kernel, None, None, by).await
                 }
             };
             return undelivered(outcome);
@@ -1253,38 +1330,59 @@ where
             Some(exit) => outcome_of(exit, None, None),
             None => {
                 let by = stop_by.unwrap_or_else(|| tokio::time::Instant::now() + watch.grace);
-                let send = match stopped {
-                    Some(_) => None,
-                    None => Some(gone.frame()),
-                };
-                let answer = stop_answered(session, send, &mut watch.kernel, None, by).await;
-                after_stop(answer, stopped.unwrap_or(gone))
+                let (cause, sent) = (stopped.unwrap_or(gone), stopped.is_some());
+                let watched = Some(&mut watch.guard);
+                stop_answered(session, cause, sent, &mut watch.kernel, watched, None, by).await
             }
         };
         return undelivered(outcome);
     }
     let exit = match known_exit {
         Some(exit) => exit,
-        None => match session.exit().await {
-            Ok(exit @ (RunDown::Exit(_) | RunDown::NotStarted { .. })) => exit,
-            Ok(
-                RunDown::Accepted
-                | RunDown::Refused(_)
-                | RunDown::Running { .. }
-                | RunDown::Held { .. }
-                | RunDown::Unknown,
-            )
-            | Err(_) => {
-                return undelivered(stopped.map_or(Outcome::RunnerGone, Outcome::Unanswered));
+        None => {
+            let read = tokio::select! {
+                biased;
+                tripped = watch.guard.ended() => Err(tripped),
+                exit = session.exit() => Ok(exit),
+            };
+            match read {
+                Ok(Ok(exit @ (RunDown::Exit(_) | RunDown::NotStarted { .. }))) => exit,
+                Ok(Ok(
+                    RunDown::Accepted
+                    | RunDown::Refused(_)
+                    | RunDown::Running { .. }
+                    | RunDown::Held { .. }
+                    | RunDown::Unknown,
+                ))
+                | Ok(Err(_)) => {
+                    return undelivered(stopped.map_or(Outcome::RunnerGone, Outcome::Unanswered));
+                }
+                Err(tripped) => {
+                    let by = tokio::time::Instant::now() + watch.grace;
+                    let cause = StopCause::of(tripped);
+                    let outcome =
+                        stop_answered(session, cause, false, &mut watch.kernel, None, None, by);
+                    return undelivered(outcome.await);
+                }
             }
-        },
+        }
     };
-    if let Some(tripped) = watch.guard.check() {
-        return undelivered(Outcome::Stopped(Some(StopCause::of(tripped))));
-    }
-    let outcome = outcome_of(&exit, stopped, diagnostic);
-    if front_gone || !written(&mut front_w, &exit, watch.front_within).await {
+    let outcome = outcome_of(&exit, stopped, diagnostic.clone());
+    if front_gone {
         return undelivered(outcome);
+    }
+    let wrote = tokio::select! {
+        biased;
+        tripped = watch.guard.ended() => Err(tripped),
+        wrote = written(&mut front_w, &exit, watch.front_within) => Ok(wrote),
+    };
+    match wrote {
+        Ok(true) => {}
+        Ok(false) => return undelivered(outcome),
+        Err(tripped) => {
+            let stop = Some(StopCause::of(tripped));
+            return undelivered(outcome_of(&exit, stop, diagnostic));
+        }
     }
     let finished = match session.up(&RunUp::Delivered).await {
         Ok(()) => Finished::Delivered,
@@ -1406,7 +1504,8 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     trail: &Trail<'_, E>,
     invocation: InvocationId,
     reattaching: Reattaching<P>,
-) where
+) -> Option<Ended>
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync,
     P: Authorizer + Send + Sync + 'static,
@@ -1421,39 +1520,45 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     let mut guard = reattaching.guard;
     if let Some(reason) = untasked(agent.is_some(), cited, &mut guard) {
         let rec = refuse(None, &reason, Posture::Unauthorized, None);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     let decided_for = reattaching
         .launches
         .lookup(&invocation, std::time::SystemTime::now());
     if decided_for.as_ref().is_some_and(|e| e.uid != uid) {
         let rec = refuse(None, NOT_SUBJECT, Posture::Unauthorized, None);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     if decided_for
         .as_ref()
         .is_some_and(|e| ledger_task(e) != cited.map(|c| (c.signed.task.task_id, c.run)))
     {
         let rec = refuse(None, NOT_TASK, Posture::Unauthorized, None);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     let caller = agent.as_ref().map(|agent| (agent, uid));
     let Some(target) = reattaching.launching.target(caller, reattaching.mode) else {
         let rec = refuse(None, NO_TARGET, no_target_posture(reattaching.mode), None);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     };
     let hold = match reattaching.launching.budget.take(uid) {
         Ok(hold) => hold,
         Err(bound) => {
             let rec = refuse(None, bound.audit(), Posture::Unavailable, None);
-            return trail.unauthorized(stream, &rec).await;
+            trail.unauthorized(stream, &rec).await;
+            return None;
         }
     };
     let mut session = match target.reattach(invocation).await {
         Ok(session) => session,
         Err(e) => {
             let rec = refuse(None, &e.audit(), e.posture(), None);
-            return trail.unauthorized(stream, &rec).await;
+            trail.unauthorized(stream, &rec).await;
+            return None;
         }
     };
     let (ob, known_exit) = match session.answer().cloned() {
@@ -1473,7 +1578,8 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         | None => {
             let reason = "tool.invoke: reattach: the runner's answer is not a launch";
             let rec = refuse(None, reason, Posture::Unauthorized, None);
-            return trail.unauthorized(stream, &rec).await;
+            trail.unauthorized(stream, &rec).await;
+            return None;
         }
     };
     let verified = reattaching
@@ -1486,15 +1592,18 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     if !verified || !named {
         let reason = "tool.invoke: reattach: the launch's signature does not verify";
         let rec = refuse(None, reason, Posture::Unauthorized, None);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     if !bound_to_caller(&ob, uid, agent.as_ref(), &*reattaching.view) {
         let rec = refuse(Some(&ob), NOT_SUBJECT, Posture::Unauthorized, None);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     if !signed_for_task(&ob, reattaching.cited.as_ref()) {
         let rec = refuse(Some(&ob), NOT_TASK, Posture::Unauthorized, None);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     let authorizer = Arc::clone(&reattaching.authorizer);
     let conversations = Arc::clone(&reattaching.conversations);
@@ -1537,7 +1646,8 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     let role = match decided {
         Ok(Err(reason)) => {
             let rec = refuse(Some(&ob), &reason, Posture::Unauthorized, None);
-            return trail.unauthorized(stream, &rec).await;
+            trail.unauthorized(stream, &rec).await;
+            return None;
         }
         Ok(Ok((Decision::Permit { obligations }, role))) => {
             match crate::handler::discharge_plan(&obligations) {
@@ -1545,28 +1655,32 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
                 Err(crate::handler::UnhonorableObligation(id)) => {
                     let reason = format!("tool: an obligation the call cannot honor: {id}");
                     let rec = refuse(Some(&ob), &reason, Posture::Unauthorized, role);
-                    return trail.unauthorized(stream, &rec).await;
+                    trail.unauthorized(stream, &rec).await;
+                    return None;
                 }
             }
         }
         Ok(Ok((Decision::Deny { reason }, role))) => {
             let rec = refuse(Some(&ob), &reason, Posture::Unauthorized, role);
-            return trail.unauthorized(stream, &rec).await;
+            trail.unauthorized(stream, &rec).await;
+            return None;
         }
         Err(_) => {
             let reason = crate::tool_call::UNEVALUATED;
             let rec = refuse(Some(&ob), reason, Posture::Unavailable, None);
-            return trail.unauthorized(stream, &rec).await;
+            trail.unauthorized(stream, &rec).await;
+            return None;
         }
     };
     let permitted = ("permit", "authorized: reattach", "authorized");
     let rec = launch_record(trail, ACTION, invocation, Some(&ob), permitted, role);
     if !trail.record_bounded(&rec).await {
-        return;
+        return None;
     }
     if let Err(e) = session.attach().await {
         let rec = refuse(Some(&ob), &e.audit(), e.posture(), role);
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     reattaching.launches.insert(
         invocation,
@@ -1596,9 +1710,10 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     if let Some(tripped) = guard.check() {
         if known_exit.is_none() {
             let cause = StopCause::of(tripped);
-            let send = Some(cause.frame());
-            let answer = stop_answered(&mut session, send, &mut kernel, Some(hold), grace());
-            ended.record(&after_stop(answer.await, cause)).await;
+            let held = Some(hold);
+            let outcome =
+                stop_answered(&mut session, cause, false, &mut kernel, None, held, grace());
+            ended.record(&outcome.await).await;
         }
         let rec = refuse(
             Some(&ob),
@@ -1606,7 +1721,8 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
             Posture::Unauthorized,
             role,
         );
-        return trail.unauthorized(stream, &rec).await;
+        trail.unauthorized(stream, &rec).await;
+        return None;
     }
     if !trail
         .reply_recorded(stream, started, role, None, ACTION)
@@ -1615,12 +1731,21 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         let outcome = match &known_exit {
             Some(exit) => outcome_of(exit, None, None),
             None => {
-                let send = Some(StopCause::FrontGone.frame());
-                let answer = stop_answered(&mut session, send, &mut kernel, Some(hold), grace());
-                after_stop(answer.await, StopCause::FrontGone)
+                let (cause, watched, held) = (StopCause::FrontGone, Some(&mut guard), Some(hold));
+                stop_answered(
+                    &mut session,
+                    cause,
+                    false,
+                    &mut kernel,
+                    watched,
+                    held,
+                    grace(),
+                )
+                .await
             }
         };
-        return ended.record(&outcome).await;
+        ended.record(&outcome).await;
+        return None;
     }
     let watch = Watch {
         guard,
@@ -1633,6 +1758,7 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     };
     let relayed = relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
     ended.record_relayed(&relayed).await;
+    Some(relayed)
 }
 
 /// Whether the launch was signed for the cited task: the same task, or none for either.
