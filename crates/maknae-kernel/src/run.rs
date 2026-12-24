@@ -626,9 +626,7 @@ async fn close_unless_tripped<S: AsyncWrite + Unpin>(
     stream: &mut S,
     guard: &mut crate::desired::guard::Guard,
 ) {
-    if guard.check().is_none() {
-        close_bounded(stream).await;
-    }
+    let _ = crate::desired::unless_tripped(guard, close_bounded(stream)).await;
 }
 
 /// How [`await_drain_with_timeout`] resolved.
@@ -3599,7 +3597,7 @@ async fn serve_connection<S, E, P>(
             }
             let appended =
                 emit_or_report(&emit, &outcome, "egress outcome", peer_uid, session_id).await;
-            let record_stopped = async |tripped: crate::desired::guard::Tripped| {
+            let record_stopped = async |reason: String| {
                 emit_request_outcome(
                     &emit,
                     &host,
@@ -3615,7 +3613,7 @@ async fn serve_connection<S, E, P>(
                     Some(destination.as_str()),
                     None,
                     "deny",
-                    &format!("stopped ({})", tripped.name()),
+                    &reason,
                     "stopped",
                     &au3_1,
                 )
@@ -3624,7 +3622,7 @@ async fn serve_connection<S, E, P>(
             if may_respond(appended) {
                 match (send_outcome, reply) {
                     (_, Some(_)) if let Some(tripped) = guard.check() => {
-                        record_stopped(tripped).await;
+                        record_stopped(format!("stopped ({})", tripped.name())).await;
                     }
                     (_, Some(reply)) => {
                         // 5. within-cap: encode into a buffer that never grows
@@ -3658,7 +3656,9 @@ async fn serve_connection<S, E, P>(
                                 let written =
                                     crate::desired::unless_tripped(&mut guard, written).await;
                                 if let Err(tripped) = written {
-                                    record_stopped(tripped).await;
+                                    let reason =
+                                        format!("stopped ({}); delivery unknown", tripped.name());
+                                    record_stopped(reason).await;
                                     // Dropped unclosed: a TLS close would flush the withheld reply.
                                     return;
                                 }
@@ -3711,7 +3711,7 @@ async fn serve_connection<S, E, P>(
                     }
                 }
             }
-            close_bounded(&mut stream).await;
+            close_unless_tripped(&mut stream, &mut guard).await;
             return;
         }
     }
