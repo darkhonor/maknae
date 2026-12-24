@@ -382,6 +382,35 @@ fn a_stop_added_and_retired_between_two_reads_is_named_in_both() {
 }
 
 #[test]
+fn a_component_dropped_before_the_recorder_reads_it_is_still_named_and_not_held_again() {
+    let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
+    let hobi = Component::Agent {
+        agent: id("hobi"),
+        uid: 2001,
+    };
+    d.reconcile(set(&[hobi.clone(), Component::Egress]));
+    assert!(d.take_changes().is_empty());
+    cut(&d, 1);
+    d.reconcile(set(&[Component::Egress]));
+    let changes: Vec<_> = d
+        .take_changes()
+        .into_iter()
+        .filter(|c| c.component == hobi)
+        .collect();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(
+        changes[0].added,
+        [maknae_proto::desired::Resource::Task(run(1))]
+    );
+    assert_eq!(
+        d.published_for_test(),
+        set(&[Component::Egress]),
+        "nothing is kept for it"
+    );
+    assert!(d.take_changes().is_empty(), "taken once");
+}
+
+#[test]
 fn a_pass_is_recorded_once_and_the_polls_after_it_write_nothing() {
     let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
     d.reconcile(set(&[Component::Proxy]));

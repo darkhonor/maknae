@@ -157,10 +157,12 @@ pub struct Change {
     pub removed: Vec<Resource>,
 }
 
-/// The generation the recorder last read for a component, and everything each publish since
-/// gained and lost, so a stop added and retired between two reads is named in both.
+/// The generation the recorder last read for a component, the last one published since, and
+/// everything each publish gained and lost, so a stop added and retired between two reads is
+/// named in both. It outlives the component, so a stop published as it goes is named.
 struct Unrecorded {
     read: u64,
+    last: u64,
     added: Vec<Resource>,
     removed: Vec<Resource>,
 }
@@ -441,9 +443,11 @@ impl Inner {
             let read = change.generation.saturating_sub(1);
             let u = self.unrecorded.entry(c.clone()).or_insert(Unrecorded {
                 read,
+                last: read,
                 added: Vec::new(),
                 removed: Vec::new(),
             });
+            u.last = change.generation;
             gather(&mut u.added, &change.added);
             gather(&mut u.removed, &change.removed);
         }
@@ -457,6 +461,7 @@ impl Inner {
                 c.clone(),
                 Unrecorded {
                     read,
+                    last: read,
                     added: Vec::new(),
                     removed: Vec::new(),
                 },
@@ -672,7 +677,6 @@ impl Desired {
             for c in gone {
                 inner.published.remove(&c);
                 inner.stored.remove(&c);
-                inner.unrecorded.remove(&c);
                 inner.dirty.insert(c);
             }
             inner.held = held;
@@ -882,7 +886,10 @@ impl Desired {
         unrecorded
             .into_iter()
             .filter_map(|(c, u)| {
-                let generation = inner.published(epoch, &c).generation;
+                let generation = match inner.held.contains(&c) {
+                    true => inner.published(epoch, &c).generation,
+                    false => u.last,
+                };
                 (generation != u.read).then_some(Change {
                     generation,
                     added: u.added,
