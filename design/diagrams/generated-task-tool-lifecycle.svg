@@ -1,50 +1,50 @@
-<svg width="1362" height="4469" viewBox="0 0 1362 4469" xmlns="http://www.w3.org/2000/svg" role="img">
+<svg width="1362" height="4481" viewBox="0 0 1362 4481" xmlns="http://www.w3.org/2000/svg" role="img">
   <title>Maknae agent task lifecycle</title>
-  <desc>UML sequence diagram of an agent task, each step marked live, unreachable or with the issue that builds it: binding recognition, the sealed tasker token, intake, forge_auth on the agent's notice poll for a stored-token agent, one Reach frame per server observing both sides in the Egress Daemon, the queue, the agent's claim poll, the hand-out, the agentic loop with the tool-call sequence, the credential's storage and re-mint, the heartbeat and the optional add, ask, approval and stop exchanges, then the report, the revoke and the collect.</desc>
-  <rect x="0" y="0" width="1362" height="4469" fill="#FFFFFF"/>
+  <desc>UML sequence diagram of an agent task, each step marked live, unreachable or with the issue that builds it: binding recognition, the sealed tasker token, intake, forge_auth for a stored-token agent, one Reach frame per server observing both sides in the Egress Daemon, the queue, the agent's claim poll, the hand-out, the agentic loop with the tool-call sequence, the credential's storage and re-mint, the heartbeat and the optional add, ask, approval and stop exchanges, then the report, the revoke and the collect.</desc>
+  <rect x="0" y="0" width="1362" height="4481" fill="#FFFFFF"/>
 <text x="40" y="44" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#2C2C2A">An agent's task: bindings and reach, the pull hand-off, the agentic loop, the outcome and the revoke</text>
 <text x="40" y="64" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">maknaed never dials an agent: maknae-agentd polls until a task is queued for it, then works it in the agentic loop. Each tool call is the one a person makes (generated-tool-invocation.svg).</text>
-<text x="40" y="79" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">When the agent's forge credential is a stored token, the kernel first asks the agent for it through forge_auth on its notice poll (#168), then sends one Reach frame that works both sides.</text>
+<text x="40" y="79" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">When the agent's forge credential is a stored token, the kernel is to ask the agent for it through forge_auth (#168; nothing carries it yet), then send one Reach frame that works both sides.</text>
 <text x="40" y="94" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">Inside the loop, the tasker may add to the task, the agent may ask (#736), a tool call may wait for the tasker's approval (#174), and the tasker may stop it, and the kernel then stops its containers through the launch helper, or the runner on a rootful host. Each step shows its build state.</text>
 <defs><marker id="call" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="#2C2C2A"/></marker><marker id="rep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9" fill="none" stroke="#5F5E5A" stroke-width="1.1"/></marker></defs>
 <rect data-frag-fill="2" x="217" y="474" width="530" height="152" fill="#FAEFD2" fill-opacity="0.6"/>
 <rect data-frag-fill="6" x="209" y="1644" width="546" height="152" fill="#FAEFD2" fill-opacity="0.6"/>
-<rect data-frag-fill="7" x="14" y="1926" width="1340" height="1300" fill="#FAEFD2" fill-opacity="0.6"/>
-<rect data-frag-fill="12" x="14" y="3424" width="741" height="140" fill="#FAEFD2" fill-opacity="0.6"/>
-<rect x="384.5" y="116" width="585.0" height="3468" fill="#EEEDFE" opacity="0.35"/>
-<line x1="384.5" y1="116" x2="384.5" y2="3584" stroke="#B3452F" stroke-width="1.2" stroke-dasharray="7 4"/>
+<rect data-frag-fill="7" x="14" y="1926" width="1340" height="1312" fill="#FAEFD2" fill-opacity="0.6"/>
+<rect data-frag-fill="12" x="14" y="3436" width="741" height="140" fill="#FAEFD2" fill-opacity="0.6"/>
+<rect x="384.5" y="116" width="585.0" height="3480" fill="#EEEDFE" opacity="0.35"/>
+<line x1="384.5" y1="116" x2="384.5" y2="3596" stroke="#B3452F" stroke-width="1.2" stroke-dasharray="7 4"/>
 <text x="376.5" y="110" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#B3452F">untrusted · tasker uid · agent uid</text>
 <text x="392.5" y="110" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#B3452F">TRUST BOUNDARY — trust plane</text>
-<line x1="969.5" y1="116" x2="969.5" y2="3584" stroke="#B3452F" stroke-width="1.2" stroke-dasharray="7 4"/>
+<line x1="969.5" y1="116" x2="969.5" y2="3596" stroke="#B3452F" stroke-width="1.2" stroke-dasharray="7 4"/>
 <text x="977.5" y="110" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#B3452F">external</text>
 <rect x="17.0" y="122" width="150" height="34" rx="4" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
 <text x="92" y="136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#7A2415">tasker CLI</text>
 <text x="92" y="147" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» maknae agent &lt;name&gt;</text>
-<line x1="92" y1="156" x2="92" y2="3572" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
+<line x1="92" y1="156" x2="92" y2="3584" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
 <rect x="212.0" y="122" width="150" height="34" rx="4" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
 <text x="287" y="136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#7A2415">maknae-agentd</text>
 <text x="287" y="147" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#B3452F">«untrusted» the agent's uid</text>
-<line x1="287" y1="156" x2="287" y2="3572" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
+<line x1="287" y1="156" x2="287" y2="3584" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
 <rect x="407.0" y="122" width="150" height="34" rx="4" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
 <text x="482" y="136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#26215C">launch helper</text>
 <text x="482" y="147" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» launch PEP · the agent's uid</text>
-<line x1="482" y1="156" x2="482" y2="3572" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
+<line x1="482" y1="156" x2="482" y2="3584" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
 <rect x="602.0" y="122" width="150" height="34" rx="4" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
 <text x="677" y="136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#26215C">maknaed</text>
 <text x="677" y="147" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» sole PDP · task store</text>
-<line x1="677" y1="156" x2="677" y2="3572" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
+<line x1="677" y1="156" x2="677" y2="3584" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
 <rect x="797.0" y="122" width="150" height="34" rx="4" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
 <text x="872" y="136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#26215C">maknae-egress</text>
 <text x="872" y="147" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#534AB7">«trusted» deputy · reach · minter</text>
-<line x1="872" y1="156" x2="872" y2="3572" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
+<line x1="872" y1="156" x2="872" y2="3584" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
 <rect x="992.0" y="122" width="150" height="34" rx="4" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
 <text x="1067" y="136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#2C2C2A">Vault</text>
 <text x="1067" y="147" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«external» KV · Transit</text>
-<line x1="1067" y1="156" x2="1067" y2="3572" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
+<line x1="1067" y1="156" x2="1067" y2="3584" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
 <rect x="1187.0" y="122" width="150" height="34" rx="4" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
 <text x="1262" y="136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#2C2C2A">GitHub</text>
 <text x="1262" y="147" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="400" fill="#5F5E5A">«external» forge API</text>
-<line x1="1262" y1="156" x2="1262" y2="3572" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
+<line x1="1262" y1="156" x2="1262" y2="3584" stroke="#5F5E5A" stroke-width="0.7" stroke-dasharray="3 4"/>
 <rect data-frag="1" x="209" y="398" width="936" height="390" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
 <path d="M 209 398 h 32 v 9 l -5 5 h -27 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
 <text x="215" y="408.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">opt</text>
@@ -69,7 +69,7 @@
 <path d="M 209 1644 h 38 v 9 l -5 5 h -33 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
 <text x="215" y="1654.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">loop</text>
 <text x="255" y="1654.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">[until a task is queued for this agent]</text>
-<rect data-frag="7" x="14" y="1926" width="1340" height="1300" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
+<rect data-frag="7" x="14" y="1926" width="1340" height="1312" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
 <path d="M 14 1926 h 38 v 9 l -5 5 h -33 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
 <text x="20" y="1936.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">loop</text>
 <text x="60" y="1936.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">[until TaskReport, or the task ends]</text>
@@ -85,14 +85,14 @@
 <path d="M 22 2566 h 32 v 9 l -5 5 h -27 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
 <text x="28" y="2576.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">opt</text>
 <text x="62" y="2576.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">«#174» [the tasker's settings say “ask me first”]</text>
-<rect data-frag="11" x="22" y="2960" width="725" height="256" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
+<rect data-frag="11" x="22" y="2960" width="725" height="268" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
 <path d="M 22 2960 h 32 v 9 l -5 5 h -27 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
 <text x="28" y="2970.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">opt</text>
 <text x="62" y="2970.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">[the tasker stops]</text>
-<rect data-frag="12" x="14" y="3424" width="741" height="140" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
-<path d="M 14 3424 h 38 v 9 l -5 5 h -33 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
-<text x="20" y="3434.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">loop</text>
-<text x="60" y="3434.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">[while the session is open]</text>
+<rect data-frag="12" x="14" y="3436" width="741" height="140" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
+<path d="M 14 3436 h 38 v 9 l -5 5 h -33 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
+<text x="20" y="3446.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">loop</text>
+<text x="60" y="3446.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">[while the session is open]</text>
 <path d="M 92 178 h 30 v 20 h -30" fill="none" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
 <text x="132" y="182" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">1. «live» bind from prompt links and checkout remotes; echo what was not bound</text>
 <text x="132" y="199" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0037 decision 3 · crates/maknae-agent/src/hints.rs</text>
@@ -112,9 +112,9 @@
 <text x="717" y="426" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">5. «#168» queue forge_auth for the agent: a nonce and the forge servers</text>
 <text x="717" y="443" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">#168 · ADR-0037 decision 7</text>
 <line x1="287" y1="520" x2="677" y2="520" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
-<text x="482.0" y="502" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">6. «live» notice poll on control.sock,</text>
-<text x="482.0" y="514" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">every 5 s</text>
-<text x="482.0" y="531" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0033 · crates/maknae-kernel/src/control.rs</text>
+<text x="482.0" y="502" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">6. «live» state poll on control.sock,</text>
+<text x="482.0" y="514" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">every 5 s and when rung</text>
+<text x="482.0" y="531" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0041 · crates/maknae-kernel/src/control.rs</text>
 <line x1="677" y1="576" x2="287" y2="576" stroke="#5F5E5A" stroke-width="1" stroke-dasharray="5 3" marker-end="url(#rep)"/>
 <text x="482.0" y="558" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">7. «#168» forge_auth: the nonce and the</text>
 <text x="482.0" y="570" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">forge servers</text>
@@ -260,95 +260,96 @@
 <text x="384.5" y="3017" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0033 · crates/maknae-kernel/src/task.rs</text>
 <line x1="677" y1="3086" x2="287" y2="3086" stroke="#5F5E5A" stroke-width="1" stroke-dasharray="5 3" marker-end="url(#rep)"/>
 <text x="482.0" y="3044" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">41. «live» the stop rings the agent's</text>
-<text x="482.0" y="3056" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">control session; the notice poll it</text>
-<text x="482.0" y="3068" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">sends at once reads Stop for the</text>
-<text x="482.0" y="3080" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">task, and the step in flight is cut</text>
-<text x="482.0" y="3097" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0033 · crates/maknae-kernel/src/task.rs · crates/maknae-agent/src/task_driver.rs</text>
-<line x1="677" y1="3166" x2="482" y2="3166" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
-<text x="579.5" y="3124" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">42. «live» RunUp::Stop on the order</text>
+<text x="482.0" y="3056" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">control session; the poll it sends</text>
+<text x="482.0" y="3068" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">at once reads the task as stopped,</text>
+<text x="482.0" y="3080" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">and the step in flight is cut</text>
+<text x="482.0" y="3097" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0041 · crates/maknae-kernel/src/task.rs · crates/maknae-agent/src/task_driver.rs</text>
+<line x1="677" y1="3178" x2="482" y2="3178" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
+<text x="579.5" y="3124" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">42. «live» RunUp::Cut on the order</text>
 <text x="579.5" y="3136" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">connection of each of the task's</text>
-<text x="579.5" y="3148" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">launches: the helper stops the</text>
-<text x="579.5" y="3160" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">container and answers the exit</text>
-<text x="579.5" y="3177" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0036 · crates/maknae-kernel/src/launch_order.rs · #874</text>
-<line x1="287" y1="3246" x2="677" y2="3246" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
-<text x="482.0" y="3240" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">43. «live» TaskReport: the outcome</text>
-<text x="482.0" y="3257" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0033 · crates/maknae-kernel/src/run.rs</text>
-<line x1="677" y1="3314" x2="872" y2="3314" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
-<text x="774.5" y="3284" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">44. «#168» Revoke frame per stored</text>
-<text x="774.5" y="3296" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">for_revocation blob, at every close</text>
-<text x="774.5" y="3308" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">and move to Held</text>
-<text x="774.5" y="3325" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">#168 · ADR-0038 decision 4</text>
-<line x1="872" y1="3382" x2="1262" y2="3382" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
-<text x="1067.0" y="3352" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">45. «unreachable» DELETE</text>
-<text x="1067.0" y="3364" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">/installation/token, for a Revoke</text>
-<text x="1067.0" y="3376" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">frame</text>
-<text x="1067.0" y="3393" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0038 decision 4 · bins/maknae-egress/src/serve.rs</text>
-<line x1="92" y1="3470" x2="677" y2="3470" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
-<text x="384.5" y="3452" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">46. «live» TaskCollect, every 2 s with a</text>
-<text x="384.5" y="3464" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">task on screen, else 5 s</text>
-<text x="384.5" y="3481" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0033 · crates/maknae-kernel/src/run.rs · crates/maknae-agent/src/tasking/book.rs</text>
-<line x1="677" y1="3514" x2="92" y2="3514" stroke="#5F5E5A" stroke-width="1" stroke-dasharray="5 3" marker-end="url(#rep)"/>
-<text x="384.5" y="3508" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">47. «live» the report</text>
-<text x="384.5" y="3525" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">crates/maknae-agent/src/tasking/book.rs</text>
-<text x="40" y="3616" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#5F5E5A">«live» built, reachable in production · «unreachable» built, no production caller · «decided» in an ADR, not built · «#N» planned in that issue</text>
-<text x="40" y="3638" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#2C2C2A">Notes</text>
-<text x="40" y="3665" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">Before step 1.</text>
-<text x="126.39999999999999" y="3665" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">GitHub forge token in Vault at &lt;kv_mount&gt;/data/&lt;user_prefix&gt;/&lt;you&gt;/forges/&lt;host&gt;, field token: vault write -wrap-ttl=60s, or maknae forge login &lt;host&gt;. docs/first-provider.md U2.</text>
-<text x="40" y="3692" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">1.</text>
-<text x="60" y="3692" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Only hosts of git forges in the subject's catalog bind. A task carries at most 8 bindings; a binding never changes after sealing.</text>
-<text x="40" y="3719" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">4.</text>
-<text x="60" y="3719" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">A binding's server must be a current git forge host; a sub-task's binding must equal one of its parent's.</text>
-<text x="40" y="3746" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">5.</text>
-<text x="60" y="3746" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">No credential is carried. At most 8 outstanding per agent. The wait takes no reach permit.</text>
-<text x="40" y="3773" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">6.</text>
-<text x="60" y="3773" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Control requests only, on the control socket. It never renews the claim lease; the heartbeat still does, so a wedged loop lapses.</text>
-<text x="40" y="3800" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">8.</text>
-<text x="60" y="3800" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">At &lt;kv_mount&gt;/data/&lt;agent_prefix&gt;/&lt;id&gt;/forges/&lt;host&gt;, field token. The seal binds the nonce.</text>
-<text x="40" y="3827" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">10.</text>
-<text x="60" y="3827" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Only after the full 10 s; a shorter wait gives the reach refusal. Nothing is stored. The CLI offers retry or another agent; for an /add, retry.</text>
-<text x="40" y="3854" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">11.</text>
-<text x="60" y="3854" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The kernel carries the tasker's token sealed and never opens it. Sub-tasks take the tasker side from the parent's reach. Ruled 2026-11-26, not built (#168): the same frame carries the agent's sealed tokens.</text>
-<text x="40" y="3881" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">13.</text>
-<text x="60" y="3881" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Every answer but 200 refuses the task, a 404 included. The tasker's token is used for this read only and never stored.</text>
-<text x="40" y="3908" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">15.</text>
-<text x="60" y="3908" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">GET /repos is never called with an installation token: its permissions block reads all false (measured 2026-11-19).</text>
-<text x="40" y="3935" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">17.</text>
-<text x="60" y="3935" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">404, or 403 without rate-limit headers: empty, AgentNotCovered. 401, 429, a rate-limited 403, 5xx, a redirect or the deadline refuses.</text>
-<text x="40" y="3962" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">18.</text>
-<text x="60" y="3962" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Ruled 2026-11-26, not built (#168): egress computes the intersection and returns it with both sides.</text>
-<text x="40" y="3989" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">19.</text>
-<text x="60" y="3989" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Queued in the task store; nothing is sent to the agent. GitLab tools stay refused in tasks. github-machine-user's reach is empty today (AtHandOut). Ruled 2026-11-26, not built (#168): observed through forge_auth, in the same Reach frame.</text>
-<text x="40" y="4016" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">23.</text>
-<text x="60" y="4016" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Hand-out re-decides the tasker's role and the agent's taskers:, not the tasker's provider reach (ADR-0037 residual 1).</text>
-<text x="40" y="4043" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">25.</text>
-<text x="60" y="4043" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Live for the file tools, sub-tasks and container tools, whose decision, launch and output are generated-tool-invocation.svg. An agent's minted credential is #168 (generated-tool-credentials.svg).</text>
-<text x="40" y="4070" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">26.</text>
-<text x="60" y="4070" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Produced by the mint in generated-tool-credentials.svg (steps 10 to 13). The task store has no field for it yet. A rotation of egress's seal key strands every outstanding blob (ADR-0038 residual 2).</text>
-<text x="40" y="4097" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">27.</text>
-<text x="60" y="4097" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Ruled 2026-11-26: at each launch, when the remaining life is under the call's timeout plus launch time; the old token is revoked at once.</text>
-<text x="40" y="4124" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">28.</text>
-<text x="60" y="4124" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Sent after a step once HEARTBEAT_EVERY has passed; it renews the 15-minute claim lease. A stop or follow-up is seen here.</text>
-<text x="40" y="4151" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">30.</text>
-<text x="60" y="4151" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Refused once Reported. An /add with new bindings repeats steps 11 to 18 as a signed addendum, delivered on the next heartbeat. Ruled 2026-11-26, not built (#168): steps 5 to 10 first for a stored-token agent.</text>
-<text x="40" y="4178" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">31.</text>
-<text x="60" y="4178" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">At the agent's discretion; this is not an interactive session. The question's shape is open in #736.</text>
-<text x="40" y="4205" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">34.</text>
-<text x="60" y="4205" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The tasker may narrow what the site allows, never widen it. Matching and expiry of an approval are open in #174.</text>
-<text x="40" y="4232" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">36.</text>
-<text x="60" y="4232" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The agent never reaches the tasker; the request waits in maknaed until the tasker's session reads it.</text>
-<text x="40" y="4259" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">37.</text>
-<text x="60" y="4259" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The decision never passes through the agent; the kernel still checks it against the site's authorization.</text>
-<text x="40" y="4286" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">40.</text>
-<text x="60" y="4286" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The agent learns it on its next notice poll.</text>
-<text x="40" y="4313" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">41.</text>
-<text x="60" y="4313" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The heartbeat reply still reports the stop, so an agent that missed every poll learns it there.</text>
-<text x="40" y="4340" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">42.</text>
-<text x="60" y="4340" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">agentd holds no launcher: the kernel ordered the launch, so the kernel stops it, whatever agentd does. The kernel also stops a launch when agentd's run connection closes.</text>
-<text x="40" y="4367" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">44.</text>
-<text x="60" y="4367" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Ruled 2026-11-26: every close and move to Held, best effort; the kernel caller is wired with #168 PR C. Each gets a trail intent and outcome (ADR-0038 decision 10).</text>
-<text x="40" y="4394" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">45.</text>
-<text x="60" y="4394" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">No kernel caller sends this until step 44 is built; an ADR-0038 as-built line follows then. The reach driver's metadata-read token is already revoked live (step 15).</text>
-<text x="40" y="4421" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">46.</text>
-<text x="60" y="4421" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Nothing is pushed: the open session pulls. On opening a session, it first shows what came while you were away.</text>
-<text x="24" y="4453" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/task-tool-lifecycle.toml@5c759a0462 · maknae fc9661d6 · 2026-12-23</text><text x="1338" y="4453" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+<text x="579.5" y="3148" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">launches: the helper kills the</text>
+<text x="579.5" y="3160" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">container at once and answers the</text>
+<text x="579.5" y="3172" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">exit</text>
+<text x="579.5" y="3189" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0036 · crates/maknae-kernel/src/launch_order.rs · #874</text>
+<line x1="287" y1="3258" x2="677" y2="3258" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
+<text x="482.0" y="3252" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">43. «live» TaskReport: the outcome</text>
+<text x="482.0" y="3269" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0033 · crates/maknae-kernel/src/run.rs</text>
+<line x1="677" y1="3326" x2="872" y2="3326" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
+<text x="774.5" y="3296" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">44. «#168» Revoke frame per stored</text>
+<text x="774.5" y="3308" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">for_revocation blob, at every close</text>
+<text x="774.5" y="3320" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">and move to Held</text>
+<text x="774.5" y="3337" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">#168 · ADR-0038 decision 4</text>
+<line x1="872" y1="3394" x2="1262" y2="3394" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
+<text x="1067.0" y="3364" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">45. «unreachable» DELETE</text>
+<text x="1067.0" y="3376" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">/installation/token, for a Revoke</text>
+<text x="1067.0" y="3388" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">frame</text>
+<text x="1067.0" y="3405" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0038 decision 4 · bins/maknae-egress/src/serve.rs</text>
+<line x1="92" y1="3482" x2="677" y2="3482" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
+<text x="384.5" y="3464" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">46. «live» TaskCollect, every 2 s with a</text>
+<text x="384.5" y="3476" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">task on screen, else 5 s</text>
+<text x="384.5" y="3493" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0033 · crates/maknae-kernel/src/run.rs · crates/maknae-agent/src/tasking/book.rs</text>
+<line x1="677" y1="3526" x2="92" y2="3526" stroke="#5F5E5A" stroke-width="1" stroke-dasharray="5 3" marker-end="url(#rep)"/>
+<text x="384.5" y="3520" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">47. «live» the report</text>
+<text x="384.5" y="3537" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">crates/maknae-agent/src/tasking/book.rs</text>
+<text x="40" y="3628" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#5F5E5A">«live» built, reachable in production · «unreachable» built, no production caller · «decided» in an ADR, not built · «#N» planned in that issue</text>
+<text x="40" y="3650" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#2C2C2A">Notes</text>
+<text x="40" y="3677" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">Before step 1.</text>
+<text x="126.39999999999999" y="3677" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">GitHub forge token in Vault at &lt;kv_mount&gt;/data/&lt;user_prefix&gt;/&lt;you&gt;/forges/&lt;host&gt;, field token: vault write -wrap-ttl=60s, or maknae forge login &lt;host&gt;. docs/first-provider.md U2.</text>
+<text x="40" y="3704" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">1.</text>
+<text x="60" y="3704" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Only hosts of git forges in the subject's catalog bind. A task carries at most 8 bindings; a binding never changes after sealing.</text>
+<text x="40" y="3731" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">4.</text>
+<text x="60" y="3731" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">A binding's server must be a current git forge host; a sub-task's binding must equal one of its parent's.</text>
+<text x="40" y="3758" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">5.</text>
+<text x="60" y="3758" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">No credential is carried. At most 8 outstanding per agent. The wait takes no reach permit.</text>
+<text x="40" y="3785" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">6.</text>
+<text x="60" y="3785" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Control requests only, on the control socket. It never renews the claim lease; the heartbeat still does, so a wedged loop lapses.</text>
+<text x="40" y="3812" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">8.</text>
+<text x="60" y="3812" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">At &lt;kv_mount&gt;/data/&lt;agent_prefix&gt;/&lt;id&gt;/forges/&lt;host&gt;, field token. The seal binds the nonce.</text>
+<text x="40" y="3839" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">10.</text>
+<text x="60" y="3839" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Only after the full 10 s; a shorter wait gives the reach refusal. Nothing is stored. The CLI offers retry or another agent; for an /add, retry.</text>
+<text x="40" y="3866" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">11.</text>
+<text x="60" y="3866" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The kernel carries the tasker's token sealed and never opens it. Sub-tasks take the tasker side from the parent's reach. Ruled 2026-11-26, not built (#168): the same frame carries the agent's sealed tokens.</text>
+<text x="40" y="3893" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">13.</text>
+<text x="60" y="3893" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Every answer but 200 refuses the task, a 404 included. The tasker's token is used for this read only and never stored.</text>
+<text x="40" y="3920" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">15.</text>
+<text x="60" y="3920" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">GET /repos is never called with an installation token: its permissions block reads all false (measured 2026-11-19).</text>
+<text x="40" y="3947" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">17.</text>
+<text x="60" y="3947" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">404, or 403 without rate-limit headers: empty, AgentNotCovered. 401, 429, a rate-limited 403, 5xx, a redirect or the deadline refuses.</text>
+<text x="40" y="3974" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">18.</text>
+<text x="60" y="3974" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Ruled 2026-11-26, not built (#168): egress computes the intersection and returns it with both sides.</text>
+<text x="40" y="4001" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">19.</text>
+<text x="60" y="4001" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Queued in the task store; nothing is sent to the agent. GitLab tools stay refused in tasks. github-machine-user's reach is empty today (AtHandOut). Ruled 2026-11-26, not built (#168): observed through forge_auth, in the same Reach frame.</text>
+<text x="40" y="4028" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">23.</text>
+<text x="60" y="4028" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Hand-out re-decides the tasker's role and the agent's taskers:, not the tasker's provider reach (ADR-0037 residual 1).</text>
+<text x="40" y="4055" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">25.</text>
+<text x="60" y="4055" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Live for the file tools, sub-tasks and container tools, whose decision, launch and output are generated-tool-invocation.svg. An agent's minted credential is #168 (generated-tool-credentials.svg).</text>
+<text x="40" y="4082" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">26.</text>
+<text x="60" y="4082" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Produced by the mint in generated-tool-credentials.svg (steps 10 to 13). The task store has no field for it yet. A rotation of egress's seal key strands every outstanding blob (ADR-0038 residual 2).</text>
+<text x="40" y="4109" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">27.</text>
+<text x="60" y="4109" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Ruled 2026-11-26: at each launch, when the remaining life is under the call's timeout plus launch time; the old token is revoked at once.</text>
+<text x="40" y="4136" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">28.</text>
+<text x="60" y="4136" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Sent after a step once HEARTBEAT_EVERY has passed; it renews the 15-minute claim lease. A stop or follow-up is seen here.</text>
+<text x="40" y="4163" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">30.</text>
+<text x="60" y="4163" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Refused once Reported. An /add with new bindings repeats steps 11 to 18 as a signed addendum, delivered on the next heartbeat. Ruled 2026-11-26, not built (#168): steps 5 to 10 first for a stored-token agent.</text>
+<text x="40" y="4190" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">31.</text>
+<text x="60" y="4190" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">At the agent's discretion; this is not an interactive session. The question's shape is open in #736.</text>
+<text x="40" y="4217" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">34.</text>
+<text x="60" y="4217" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The tasker may narrow what the site allows, never widen it. Matching and expiry of an approval are open in #174.</text>
+<text x="40" y="4244" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">36.</text>
+<text x="60" y="4244" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The agent never reaches the tasker; the request waits in maknaed until the tasker's session reads it.</text>
+<text x="40" y="4271" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">37.</text>
+<text x="60" y="4271" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The decision never passes through the agent; the kernel still checks it against the site's authorization.</text>
+<text x="40" y="4298" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">40.</text>
+<text x="60" y="4298" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The agent learns it on its next state poll.</text>
+<text x="40" y="4325" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">41.</text>
+<text x="60" y="4325" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The heartbeat reply still reports the stop, so an agent that missed every poll learns it there.</text>
+<text x="40" y="4352" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">42.</text>
+<text x="60" y="4352" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">agentd holds no launcher: the kernel ordered the launch, so the kernel stops it, whatever agentd does. The kernel also stops a launch when agentd's run connection closes.</text>
+<text x="40" y="4379" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">44.</text>
+<text x="60" y="4379" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Ruled 2026-11-26: every close and move to Held, best effort; the kernel caller is wired with #168 PR C. Each gets a trail intent and outcome (ADR-0038 decision 10).</text>
+<text x="40" y="4406" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">45.</text>
+<text x="60" y="4406" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">No kernel caller sends this until step 44 is built; an ADR-0038 as-built line follows then. The reach driver's metadata-read token is already revoked live (step 15).</text>
+<text x="40" y="4433" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">46.</text>
+<text x="60" y="4433" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Nothing is pushed: the open session pulls. On opening a session, it first shows what came while you were away.</text>
+<text x="24" y="4465" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/task-tool-lifecycle.toml@ad01546e99 · maknae fdcd7cb3 · 2026-12-24</text><text x="1338" y="4465" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

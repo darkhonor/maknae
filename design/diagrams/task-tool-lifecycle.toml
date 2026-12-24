@@ -3,11 +3,11 @@
 title = "An agent's task: bindings and reach, the pull hand-off, the agentic loop, the outcome and the revoke"
 subtitle = [
   "maknaed never dials an agent: maknae-agentd polls until a task is queued for it, then works it in the agentic loop. Each tool call is the one a person makes (generated-tool-invocation.svg).",
-  "When the agent's forge credential is a stored token, the kernel first asks the agent for it through forge_auth on its notice poll (#168), then sends one Reach frame that works both sides.",
+  "When the agent's forge credential is a stored token, the kernel is to ask the agent for it through forge_auth (#168; nothing carries it yet), then send one Reach frame that works both sides.",
   "Inside the loop, the tasker may add to the task, the agent may ask (#736), a tool call may wait for the tasker's approval (#174), and the tasker may stop it, and the kernel then stops its containers through the launch helper, or the runner on a rootful host. Each step shows its build state.",
 ]
 svg_title = "Maknae agent task lifecycle"
-svg_desc = "UML sequence diagram of an agent task, each step marked live, unreachable or with the issue that builds it: binding recognition, the sealed tasker token, intake, forge_auth on the agent's notice poll for a stored-token agent, one Reach frame per server observing both sides in the Egress Daemon, the queue, the agent's claim poll, the hand-out, the agentic loop with the tool-call sequence, the credential's storage and re-mint, the heartbeat and the optional add, ask, approval and stop exchanges, then the report, the revoke and the collect."
+svg_desc = "UML sequence diagram of an agent task, each step marked live, unreachable or with the issue that builds it: binding recognition, the sealed tasker token, intake, forge_auth for a stored-token agent, one Reach frame per server observing both sides in the Egress Daemon, the queue, the agent's claim poll, the hand-out, the agentic loop with the tool-call sequence, the credential's storage and re-mint, the heartbeat and the optional add, ask, approval and stop exchanges, then the report, the revoke and the collect."
 pitch = 195
 wrap_cols = 36
 precondition = "GitHub forge token in Vault at <kv_mount>/data/<user_prefix>/<you>/forges/<host>, field token: vault write -wrap-ttl=60s, or maknae forge login <host>. docs/first-provider.md U2."
@@ -117,13 +117,13 @@ evidence = "#168 · ADR-0037 decision 7"
 note = "No credential is carried. At most 8 outstanding per agent. The wait takes no reach permit."
 
 [[step]]
-id = "notice-poll"
+id = "state-poll"
 from = "agentd"
 to = "kernel"
 kind = "call"
-label = "notice poll on control.sock, every 5 s"
+label = "state poll on control.sock, every 5 s and when rung"
 status = "live"
-evidence = "ADR-0033 · crates/maknae-kernel/src/control.rs"
+evidence = "ADR-0041 · crates/maknae-kernel/src/control.rs"
 note = "Control requests only, on the control socket. It never renews the claim lease; the heartbeat still does, so a wedged loop lapses."
 
 [[step]]
@@ -450,16 +450,16 @@ kind = "call"
 label = "TaskStop: close the working task as Stopped"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/task.rs"
-note = "The agent learns it on its next notice poll."
+note = "The agent learns it on its next state poll."
 
 [[step]]
 id = "stopped"
 from = "kernel"
 to = "agentd"
 kind = "reply"
-label = "the stop rings the agent's control session; the notice poll it sends at once reads Stop for the task, and the step in flight is cut"
+label = "the stop rings the agent's control session; the poll it sends at once reads the task as stopped, and the step in flight is cut"
 status = "live"
-evidence = "ADR-0033 · crates/maknae-kernel/src/task.rs · crates/maknae-agent/src/task_driver.rs"
+evidence = "ADR-0041 · crates/maknae-kernel/src/task.rs · crates/maknae-agent/src/task_driver.rs"
 note = "The heartbeat reply still reports the stop, so an agent that missed every poll learns it there."
 
 [[step]]
@@ -467,7 +467,7 @@ id = "halt"
 from = "kernel"
 to = "helper"
 kind = "call"
-label = "RunUp::Stop on the order connection of each of the task's launches: the helper stops the container and answers the exit"
+label = "RunUp::Cut on the order connection of each of the task's launches: the helper kills the container at once and answers the exit"
 status = "live"
 evidence = "ADR-0036 · crates/maknae-kernel/src/launch_order.rs · #874"
 note = "agentd holds no launcher: the kernel ordered the launch, so the kernel stops it, whatever agentd does. The kernel also stops a launch when agentd's run connection closes."
@@ -528,7 +528,7 @@ evidence = "#168 · ADR-0037 decision 7"
 [[fragment]]
 operator = "loop"
 guard = "every 5 s, in every state"
-first = "notice-poll"
+first = "state-poll"
 last = "forge-auth"
 
 [[fragment]]

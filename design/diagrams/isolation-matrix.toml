@@ -312,7 +312,7 @@ evidence = "crates/maknae-deputy/src/call.rs:243"
 subject = "egress"
 object = "meta"
 right = "r"
-control = "the egress frame carries the destination, model, admitted key path (naming the user), key field and conversation"
+control = "the egress frame carries the destination, model, admitted key path (naming the user), key field and conversation, and the scope a stop names (uid, agent, task run)"
 evidence = "crates/maknae-proto/src/egress_frame.rs:25"
 
 # --- Vault ----------------------------------------------------------------
