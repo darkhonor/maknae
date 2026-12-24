@@ -12153,7 +12153,7 @@ mod reattach_874 {
     use super::*;
     use crate::runner::{Runner, Script, Up};
     use maknae_proto::launch_wire::{LaunchInputsWire, OutputStream, WireExit};
-    use maknae_proto::run_order::{RunDown, RunOutput};
+    use maknae_proto::run_order::RunOutput;
 
     impl World {
         /// One request on the agent channel as `agent`, its connection left open.
@@ -12361,16 +12361,19 @@ mod reattach_874 {
             .await;
         assert!(!stopped.is_empty());
         runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
-        let mut output = Vec::new();
-        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
-            let end = matches!(frame, RunOutput::End { .. });
-            output.push(frame);
-            if end {
-                break;
-            }
-        }
-        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
-        assert_eq!(exit, Some(RunDown::Exit(WireExit::Stopped)));
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !seen.windows(16).any(|w| w == b"sentinel-874-out"),
+            "output after the stop reached the agent"
+        );
+        assert!(seen.is_empty(), "nothing follows the stop: {seen:?}");
         tokio::time::timeout(Duration::from_secs(10), serving)
             .await
             .unwrap()
@@ -12469,24 +12472,54 @@ mod reattach_874 {
         w.raw_alone(Verb::TaskStop { task: r(&mine) }, &Records::new(0))
             .await;
         runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
-        let mut output = Vec::new();
-        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
-            let end = matches!(frame, RunOutput::End { .. });
-            output.push(frame);
-            if end {
-                break;
-            }
-        }
-        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
-        assert_eq!(
-            exit,
-            Some(RunDown::Exit(WireExit::Stopped)),
-            "the output went to the launch's own front end, which its task's stop ended"
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            seen.is_empty(),
+            "the launch's own front end, which its task's stop ended, gets nothing: {seen:?}"
         );
         tokio::time::timeout(Duration::from_secs(10), serving)
             .await
             .unwrap()
             .unwrap();
+        release.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn a_reattach_citing_a_later_run_of_the_launchs_task_is_refused() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-reattach-run");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let (_client, _serving, invocation) = launched(&w, id).await;
+        w.store().mark_unenrolled(&containing(&w, &[w.me]));
+        w.store().sweep();
+        w.store().release(&id, &everyone()).unwrap();
+        match w.claim("hobi").await {
+            Some((task, _)) => assert_eq!(task.task.task_id, id),
+            None => panic!("not claimed again"),
+        }
+
+        let recs = refused_reattach(&w, invocation, id).await;
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(
+            recs[0].outcome.reason,
+            "tool.invoke: reattach: the cited task is not the launch's task"
+        );
+        assert!(
+            runner.seen(|s| s.reattaches.is_empty()),
+            "the ledger refuses before the runner is asked"
+        );
         release.send_replace(true);
     }
 

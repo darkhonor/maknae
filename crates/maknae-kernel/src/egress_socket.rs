@@ -472,10 +472,12 @@ impl ReachEgress for SocketEgress {
             Ok(EgressSocketReply::Stopped) => {
                 ReachOutcome::Unanswered(Unanswered::Stopped(EGRESS_STOPPED))
             }
+            Ok(EgressSocketReply::StoppedInFlight) => {
+                ReachOutcome::Unanswered(Unanswered::Unknown("egress stopped it in flight".into()))
+            }
             Ok(
                 EgressSocketReply::Prompt(_)
                 | EgressSocketReply::RefusedBeforeSend
-                | EgressSocketReply::StoppedInFlight
                 | EgressSocketReply::Mint(_),
             ) => ReachOutcome::Unanswered(Unanswered::Unknown(
                 "a non-reach reply to a reach frame".into(),
@@ -1817,10 +1819,22 @@ mod tests {
     }
 
     #[test]
+    fn a_reach_egress_stopped_in_flight_is_outcome_unknown_and_says_so() {
+        let out = reach_through(EgressSocketReply::StoppedInFlight);
+        let ReachOutcome::Unanswered(u @ Unanswered::Unknown(_)) = out else {
+            panic!("expected outcome unknown, got {out:?}");
+        };
+        assert_eq!(
+            u.trail(),
+            "reach outcome unknown: egress stopped it in flight"
+        );
+        assert_eq!(u.class(), maknae_proto::ReachRefusal::Unanswered);
+    }
+
+    #[test]
     fn a_non_reach_reply_to_a_reach_frame_is_outcome_unknown() {
         for reply in [
             EgressSocketReply::RefusedBeforeSend,
-            EgressSocketReply::StoppedInFlight,
             EgressSocketReply::Mint(maknae_proto::MintReply::Refused(
                 maknae_proto::MintRefusal::Request,
             )),

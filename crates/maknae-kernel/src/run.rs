@@ -106,6 +106,12 @@ fn egress_send_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
     Arc::clone(EGRESS_SEND_BREAKER.get_or_init(|| Arc::new(Default::default())))
 }
 
+/// Holds the prompt breaker's lock until the returned value drops.
+#[cfg(feature = "test-support")]
+pub async fn hold_egress_breaker() -> Box<dyn Send> {
+    Box::new(egress_send_breaker().lock_owned().await)
+}
+
 static CONTROL_DECIDE_BREAKER: OnceLock<Arc<tokio::sync::Mutex<BlockingBreaker>>> = OnceLock::new();
 static CONTROL_LOOKUP_BREAKER: OnceLock<Arc<tokio::sync::Mutex<BlockingBreaker>>> = OnceLock::new();
 
@@ -3345,11 +3351,13 @@ async fn serve_connection<S, E, P>(
             };
             let menu_bytes = maknae_proto::forms::menu_bytes(&menu);
             let egress_breaker = egress_send_breaker();
+            let mut breaker = egress_breaker.lock().await;
             let mut stopped = guard.check().map(|t| t.name());
             let egress_admission = match stopped {
                 Some(_) => None,
-                None => Some(egress_breaker.lock().await.begin_attempt_at(Instant::now())),
+                None => Some(breaker.begin_attempt_at(Instant::now())),
             };
+            drop(breaker);
             let sent = match egress_admission {
                 None => Err(crate::egress::SendOutcome::Failed),
                 // Refused without spawning anything. Delivery did not happen,

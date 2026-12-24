@@ -957,8 +957,11 @@ fn outcome_of(exit: &RunDown, stopped: Option<StopCause>, cause: Option<ReportTe
     }
 }
 
+/// A stop of the run itself is the outcome whatever exit code the member answers it with.
 fn after_stop(answer: Option<RunDown>, cause: StopCause) -> Outcome {
+    let cut = matches!(cause.frame(), RunUp::Cut);
     match answer {
+        Some(RunDown::Exit(WireExit::Code(_))) if cut => Outcome::Stopped(Some(cause)),
         Some(exit) => outcome_of(&exit, Some(cause), None),
         None => Outcome::Unanswered(cause),
     }
@@ -1153,11 +1156,11 @@ fn undelivered(outcome: Outcome) -> Ended {
     }
 }
 
-/// The launch's output to the front end, then its exit; `Stop` on a task stop, the front end
-/// closing, the deadline or the relay ending early, and `Delivered` only after the relay's `End`
-/// and the exit both reached the front end. Once `Stop` is sent the member has `grace` to end
-/// the launch. A stopping kernel closes the order connection without `Stop`, and a launch whose
-/// exit is known is never sent one.
+/// The launch's output to the front end, then its exit, and `Delivered` only after the relay's
+/// `End` and the exit both reached the front end. `Stop` on the front end closing, the deadline or
+/// the relay ending early, and the member has `grace` to end the launch. A tripped guard drops the
+/// relay at once, sends `Cut` and forwards nothing more. A stopping kernel closes the order
+/// connection without either, and a launch whose exit is known is never sent one.
 pub(crate) async fn relay_launch<S>(
     stream: &mut S,
     session: &mut OrderSession,
@@ -1187,22 +1190,18 @@ where
     let mut stop_by: Option<tokio::time::Instant> = None;
     let mut front_gone = false;
     let deliver_by = ended.then(|| tokio::time::Instant::now() + watch.deliver_within);
-    let relayed = {
+    let through = {
         let relaying = relay_output(relay, &mut front_w, watch.release, watch.front_within);
         tokio::pin!(relaying);
         loop {
             let cause = tokio::select! {
-                relayed = &mut relaying => break relayed,
+                biased;
+                tripped = watch.guard.ended() => break Err(tripped),
+                relayed = &mut relaying => break Ok(relayed),
                 () = until(deliver_by) => return undelivered(known_outcome(known_exit.as_ref())),
                 _ = front_closed(&mut front_r), if !front_gone => {
                     front_gone = true;
                     StopCause::FrontGone
-                }
-                tripped = watch.guard.ended(), if stopped.is_none() => {
-                    if ended {
-                        return undelivered(known_outcome(known_exit.as_ref()));
-                    }
-                    StopCause::of(tripped)
                 }
                 _ = past(watch.deadline), if !ended && stopped.is_none() => StopCause::Deadline,
                 () = until(stop_by) => {
@@ -1221,6 +1220,22 @@ where
                 stop_by = Some(tokio::time::Instant::now() + watch.grace);
                 let _ = session.up(cause.frame()).await;
             }
+        }
+    };
+    let relayed = match through {
+        Ok(relayed) => relayed,
+        Err(tripped) => {
+            let cause = StopCause::of(tripped);
+            let outcome = match ended {
+                true => Outcome::Stopped(Some(cause)),
+                false => {
+                    let by = tokio::time::Instant::now() + watch.grace;
+                    let send = Some(cause.frame());
+                    let answer = stop_answered(session, send, &mut watch.kernel, None, by).await;
+                    after_stop(answer, cause)
+                }
+            };
+            return undelivered(outcome);
         }
     };
     let (diagnostic, cut, gone) = match relayed {
@@ -1264,6 +1279,9 @@ where
             }
         },
     };
+    if let Some(tripped) = watch.guard.check() {
+        return undelivered(Outcome::Stopped(Some(StopCause::of(tripped))));
+    }
     let outcome = outcome_of(&exit, stopped, diagnostic);
     if front_gone || !written(&mut front_w, &exit, watch.front_within).await {
         return undelivered(outcome);
@@ -1414,7 +1432,7 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     }
     if decided_for
         .as_ref()
-        .is_some_and(|e| ledger_task(e) != cited.map(|c| c.signed.task.task_id))
+        .is_some_and(|e| ledger_task(e) != cited.map(|c| (c.signed.task.task_id, c.run)))
     {
         let rec = refuse(None, NOT_TASK, Posture::Unauthorized, None);
         return trail.unauthorized(stream, &rec).await;
@@ -1623,11 +1641,13 @@ pub(crate) fn signed_for_task(ob: &WireObligation, cited: Option<&CitedTask>) ->
     str_param(ob, key::TASK) == cited.as_deref()
 }
 
-/// The task the ledger recorded a launch's decision under.
-fn ledger_task(entry: &crate::launch_ledger::Entry) -> Option<maknae_proto::TaskId> {
+/// The task and run the ledger recorded a launch's decision under.
+fn ledger_task(entry: &crate::launch_ledger::Entry) -> Option<(maknae_proto::TaskId, u64)> {
     match &entry.stamp {
         crate::proxy_identity::GrantStamp::Client => None,
-        crate::proxy_identity::GrantStamp::Agent { task, .. } => task.as_ref().map(|t| t.id),
+        crate::proxy_identity::GrantStamp::Agent { task, .. } => {
+            task.as_ref().map(|t| (t.id, t.run))
+        }
     }
 }
 
