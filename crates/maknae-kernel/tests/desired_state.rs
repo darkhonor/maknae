@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -388,8 +388,8 @@ impl MemberDial for RunnerSockets {
 /// when it exits 0 having written [`AFTER_STOP`].
 #[derive(Default)]
 struct Launches {
+    ordered: AtomicUsize,
     started: AtomicUsize,
-    killed: AtomicUsize,
     exit: tokio::sync::Notify,
     finished: AtomicUsize,
     proxy_identities: Mutex<Vec<String>>,
@@ -400,8 +400,9 @@ impl Launches {
         self.started.load(Ordering::SeqCst)
     }
 
-    fn killed(&self) -> usize {
-        self.killed.load(Ordering::SeqCst)
+    /// Every order that reached the runner, started or refused.
+    fn ordered(&self) -> usize {
+        self.ordered.load(Ordering::SeqCst)
     }
 
     /// Every launch started so far exits with its output, as a tool that finishes would.
@@ -441,7 +442,6 @@ impl Started for Run {
     }
 
     fn kill(&mut self) -> maknae_launch_gate::ordered::BoxFuture<'_, ()> {
-        self.0.killed.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
     }
 }
@@ -499,6 +499,7 @@ impl Orders for Subjects {
     }
 
     fn serves(&self) -> Serves {
+        self.launches.ordered.fetch_add(1, Ordering::SeqCst);
         self.serves.clone()
     }
 }
@@ -3020,4 +3021,326 @@ async fn three_hundred_stops_while_the_proxy_never_started_leave_the_agent_worki
             .is_none_or(|o| !o.contains(&Component::Proxy))
     }));
     assert_eq!(host.control().lost(&Component::Proxy), Some(false));
+}
+
+/// A launch the kernel approved for the person's own helper: its signed launch and the two
+/// bearers the front end hands the helper.
+struct Approved {
+    signed: WireObligation,
+    identity: String,
+    pull: String,
+}
+
+impl Approved {
+    fn credentials(&self) -> maknae_io::credential::LaunchCredentials {
+        let invocation = maknae_launch_gate::invocation_of(&self.signed).unwrap();
+        let mut lc = maknae_io::credential::LaunchCredentials::new(invocation.0);
+        let bearer = |hex: &str| {
+            maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(hex.as_bytes().to_vec()))
+                .unwrap()
+                .into_delivered()
+        };
+        bearer(&self.pull).deliver_as_pull_identity(&mut lc);
+        bearer(&self.identity).deliver_as_proxy_identity(&mut lc);
+        lc
+    }
+}
+
+impl Host {
+    /// The person's configured call, approved for their own helper.
+    async fn approve(&self) -> Approved {
+        let verb = Verb::ToolInvoke {
+            call: maknae_proto::ToolCall {
+                entry: ENTRY.into(),
+                program: Some("sentinel".into()),
+                shape: "run".into(),
+                slots: Default::default(),
+            },
+            conversation: None,
+        };
+        let mut front = self
+            .request(self.person_session(me()), verb, None, &self.trail)
+            .await;
+        let frame = tokio::time::timeout(WITHIN, common::read_frame(&mut front.client, 1 << 20))
+            .await
+            .expect("an answer")
+            .unwrap();
+        let answer = maknae_proto::decode_response(&frame).unwrap();
+        let (identity, pull) = match &answer.result {
+            RespResult::Ok(Payload::ToolPermittedProxy { identity, pull }) => {
+                (identity.as_str().to_owned(), pull.as_str().to_owned())
+            }
+            other => panic!("not approved: {other:?} {:?}", reasons(&self.trail)),
+        };
+        let [signed] = answer
+            .obligations
+            .expect("the signed launch")
+            .try_into()
+            .unwrap();
+        Approved {
+            signed,
+            identity,
+            pull,
+        }
+    }
+}
+
+/// The person's own launch helper: the real gate, fed the kernel's stop state by the real
+/// reporter over the kernel's component socket.
+/// A host whose launches run at each person's own helper.
+async fn rootless() -> Host {
+    Host::start_with(&[], |h| {
+        *h.admission.pulls.launch.write().unwrap() = Arc::new(maknae_config::LaunchFile {
+            mode: maknae_config::RuntimeMode::Rootless,
+            ..maknae_config::LaunchFile::default()
+        });
+    })
+    .await
+}
+
+/// The helper's path to the kernel's component socket, which the test can sever: while down,
+/// every connection on it is cut and a new one is closed at once.
+struct ComponentPath {
+    down: tokio::sync::watch::Sender<bool>,
+    live: Arc<AtomicUsize>,
+    _relay: AbortOnDrop,
+}
+
+impl ComponentPath {
+    fn open(host: &Host, at: &std::path::Path) -> ComponentPath {
+        let kernel = host.dir.path().join("component.sock");
+        let listener = tokio::net::UnixListener::bind(at).unwrap();
+        let down = tokio::sync::watch::channel(false).0;
+        let (watch, live) = (down.clone(), Arc::new(AtomicUsize::new(0)));
+        let counted = Arc::clone(&live);
+        let relay = AbortOnDrop::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                if *watch.borrow() {
+                    continue;
+                }
+                let (mut cut, kernel, live) =
+                    (watch.subscribe(), kernel.clone(), Arc::clone(&counted));
+                live.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Ok(mut far) = tokio::net::UnixStream::connect(&kernel).await {
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                            _ = cut.wait_for(|d| *d) => {}
+                        }
+                    }
+                    live.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        ComponentPath {
+            down,
+            live,
+            _relay: relay,
+        }
+    }
+
+    async fn sever(&self) {
+        self.down.send_replace(true);
+        until("the helper's connection is cut", || {
+            self.live.load(Ordering::SeqCst) == 0
+        })
+        .await;
+    }
+
+    fn restore(&self) {
+        self.down.send_replace(false);
+    }
+}
+
+struct PersonsHelper {
+    gate: Arc<Gate>,
+    _reporter: maknae_launch_gate::report::Reporter,
+    path: ComponentPath,
+    seq: AtomicU64,
+}
+
+impl PersonsHelper {
+    fn start(host: &Host, name: &str) -> PersonsHelper {
+        let state = host.dir.path().join(format!("helper-{name}"));
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (gate, feed) =
+            Gate::open_fed(&state, host.pki.root.trust(), TD, me(), wall_ms()).unwrap();
+        let at = host.dir.path().join(format!("helper-{name}.sock"));
+        let path = ComponentPath::open(host, &at);
+        let reporter = maknae_launch_gate::report::Reporter::connect(
+            at,
+            Arc::new(|l: &str| eprintln!("helper: {l}")),
+            Arc::new(feed),
+        );
+        PersonsHelper {
+            gate,
+            _reporter: reporter,
+            path,
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    /// The cut launch's process is gone, and its place given back, as the helper's run loop
+    /// does once it has killed it.
+    fn ended(&self, admitted: maknae_launch_gate::Admitted) {
+        self.gate
+            .finished(admitted.invocation, maknae_launch_gate::LaunchExit::Stopped);
+    }
+
+    /// `approved`, handed to the helper as the person's front end hands it: admitted once the
+    /// helper has the kernel's first state, or refused.
+    async fn launch(&self, approved: &Approved) -> Result<maknae_launch_gate::Admitted, String> {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let reg = self
+            .gate
+            .register(
+                maknae_proto::launch::LauncherId([8; 16]),
+                maknae_proto::launch::LaunchSeq(seq),
+            )
+            .map_err(|r| format!("{r:?}"))?;
+        tokio::time::timeout(WITHIN, self.gate.first_state())
+            .await
+            .expect("the helper has the kernel's first state");
+        self.gate
+            .admit(
+                &reg,
+                &approved.signed,
+                &approved.credentials(),
+                &maknae_launch_gate::LaunchInputs::default(),
+                None,
+            )
+            .map_err(|r| format!("{r:?}"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_contained_after_their_launch_was_approved_cannot_start_it_at_a_freshly_started_helper(
+) {
+    let host = rootless().await;
+    let first = host.approve().await;
+    let fresh = PersonsHelper::start(&host, "first");
+    let running = fresh
+        .launch(&first)
+        .await
+        .expect("an uncontained person's first launch runs");
+    assert_eq!(running.cut.now(), None);
+
+    let approved = host.approve().await;
+    host.contain(me());
+    let started = PersonsHelper::start(&host, "after");
+
+    let refused = started.launch(&approved).await;
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("Stopped"),
+        "the contained person's launch"
+    );
+    until("the running launch is cut", || running.cut.now().is_some()).await;
+    fresh.ended(running);
+    for c in [Component::PersonHelper(me())] {
+        host.applied_past(&c, 0, &Resource::User(me())).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_helper_that_reconnects_after_a_containment_kills_its_launch() {
+    let host = rootless().await;
+    let helper = PersonsHelper::start(&host, "one");
+    let approved = host.approve().await;
+    let running = helper.launch(&approved).await.expect("the launch runs");
+
+    let helper_member = Component::PersonHelper(me());
+    let before = host.applied(&helper_member).map_or(0, |(g, _)| g);
+    helper.path.sever().await;
+    host.contain(me());
+    host.applied_past(
+        &Component::Runner(Audience::People),
+        0,
+        &Resource::User(me()),
+    )
+    .await;
+    assert_eq!(running.cut.now(), None, "the severed helper has not heard");
+    helper.path.restore();
+
+    until("the reconnected helper kills the launch", || {
+        running.cut.now().is_some()
+    })
+    .await;
+    helper.ended(running);
+    host.applied_past(&helper_member, before, &Resource::User(me()))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_applied_and_retired_while_work_is_on_its_way_starts_none_of_it() {
+    let host = Host::start(&["hobi", "suga"]).await;
+    let task = host.submit("hobi", "a").await;
+    let run = host.claimed("hobi").await;
+    let queued = host.sub_task("hobi", task, "suga").await;
+    let launched = host
+        .launch(host.agent_session("hobi"), Some(task), &host.agents)
+        .await;
+    let identity = host.agents.launches.identity(0);
+    let mut held = host
+        .request(
+            host.agent_session("hobi"),
+            tool_run(),
+            Some(task),
+            &host.trail,
+        )
+        .await;
+    match held.answer().await {
+        Some(RespResult::Ok(Payload::RunCredentials { .. })) => {}
+        other => panic!("no credentials asked: {other:?} {:?}", reasons(&host.trail)),
+    }
+
+    host.agents.exit_held(1).await;
+    host.stop_task(&task).await;
+    host.agents.release_output();
+    host.cut_applied(&run, &host.agents_members()).await;
+    assert!(agent_stopped(&host.agent_applies("hobi").await, &run));
+    until("the cut is retired", || {
+        host.control().owed(&task).is_none() && host.admission.desired.kernel().borrow().is_empty()
+    })
+    .await;
+    launched.cut(&host.agents).await;
+
+    let (orders, turns) = (
+        host.agents.launches.ordered(),
+        host.provider.seen.load(Ordering::SeqCst),
+    );
+    held.client.write_all(&run_trailer().await).await.unwrap();
+    assert!(
+        !matches!(
+            held.answer().await,
+            Some(RespResult::Ok(Payload::RunStarted { .. }))
+        ),
+        "the held launch starts"
+    );
+    let mut prompted = host
+        .request(
+            host.agent_session("hobi"),
+            prompt(),
+            Some(task),
+            &host.trail,
+        )
+        .await;
+    assert!(
+        !matches!(prompted.answer().await, Some(RespResult::Ok(_))),
+        "the prompt is answered"
+    );
+    assert_eq!(host.claim("suga").await, None, "{queued} is delivered");
+    let tunnel = host.proxy.tunnel(host.target, &identity).await;
+    assert!(tunnel.is_err(), "a tunnel opens under the cut run");
+    assert_eq!(
+        host.agents.launches.ordered(),
+        orders,
+        "an order reaches the runner"
+    );
+    assert_eq!(
+        host.provider.seen.load(Ordering::SeqCst),
+        turns,
+        "a turn reaches the provider"
+    );
 }
