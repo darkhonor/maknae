@@ -158,8 +158,10 @@ pub enum EgressSocketReply {
     AtCapacity,
     /// Refused before any provider or forge I/O.
     RefusedBeforeSend,
-    /// The frame's scope is held stopped.
+    /// The frame's scope is held stopped: refused before any provider or forge I/O.
     Stopped,
+    /// A stop cut the frame's work after provider or forge I/O may have begun.
+    StoppedInFlight,
 }
 
 pub const MINT_MAX_SETS: usize = 8;
@@ -1374,6 +1376,17 @@ mod tests {
         let mut tag_only = Vec::new();
         ciborium::into_writer(&"stopped", &mut tag_only).unwrap();
         assert_eq!(&buf[..], &tag_only[..]);
+    }
+
+    #[test]
+    fn a_stop_in_flight_round_trips_as_its_own_tag() {
+        let r = EgressSocketReply::StoppedInFlight;
+        let buf = crate::encode_egress_socket_reply(&r, EGRESS_REPLY_FRAME_ENCODE_BYTES).unwrap();
+        assert_eq!(crate::decode_egress_socket_reply(&buf).unwrap(), r);
+        let mut tag_only = Vec::new();
+        ciborium::into_writer(&"stopped_in_flight", &mut tag_only).unwrap();
+        assert_eq!(&buf[..], &tag_only[..]);
+        assert_ne!(r, EgressSocketReply::Stopped);
     }
 
     /// Every field of the shape check earns its place: drop any one and a
