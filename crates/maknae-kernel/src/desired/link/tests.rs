@@ -100,7 +100,12 @@ impl StandingDial for Dial {
 /// The member's side of one session.
 struct Member {
     io: DuplexStream,
+    read: usize,
 }
+
+/// More frames than any test here reads: a wait for a frame that never comes ends at it, since
+/// beats go on arriving on paused time.
+const FRAMES_MAX: usize = 1_000;
 
 impl Member {
     /// The next connection, its opening frame checked.
@@ -120,10 +125,12 @@ impl Member {
             ),
             Component::Proxy | Component::Agent { .. } | Component::PersonHelper(_) => {}
         }
-        Member { io }
+        Member { io, read: 0 }
     }
 
     async fn down(&mut self) -> StandingDown {
+        self.read += 1;
+        assert!(self.read <= FRAMES_MAX, "no awaited frame in {FRAMES_MAX}");
         timeout(WAIT, read_framed::<StandingDown, _>(&mut self.io))
             .await
             .expect("a frame in time")
@@ -1415,8 +1422,12 @@ impl Recorded {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_member_passed_ahead_that_returns_at_the_number_it_finished_applies_what_it_is_sent() {
+#[test]
+fn a_member_passed_ahead_that_returns_at_the_number_it_finished_applies_what_it_is_sent() {
+    crate::test_fixtures::within_wait_paused(passed_ahead_returns_at_its_number);
+}
+
+async fn passed_ahead_returns_at_its_number() {
     use maknae_vault::standing::{serve_standing, Apply, Seat};
     let seat = Arc::new(Seat::new());
     let recorded = Arc::new(Recorded::default());
@@ -1426,7 +1437,10 @@ async fn a_member_passed_ahead_that_returns_at_the_number_it_finished_applies_wh
         let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
         async move { serve_standing(member, &seat, apply, LINK_IO_WITHIN).await }
     });
-    let mut earlier_kernel = Member { io: kernel };
+    let mut earlier_kernel = Member {
+        io: kernel,
+        read: 0,
+    };
     let ahead = State {
         epoch: EPOCH,
         generation: 2,
@@ -1556,7 +1570,12 @@ fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
         let links = Arc::clone(&links);
         move || links.follow()
     });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while racing.calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first follow never read the facts"
+        );
         std::thread::yield_now();
     }
     let later = std::thread::spawn({
