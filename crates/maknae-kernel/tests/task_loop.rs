@@ -3871,6 +3871,50 @@ async fn a_claim_names_its_run_and_a_released_task_a_higher_one() {
 }
 
 #[tokio::test]
+async fn a_claim_whose_run_is_stopped_before_its_delivery_is_written_is_refused() {
+    let w = world("claim-stopped", "user", true);
+    let id = w.submit("hobi", "a").await;
+    let records = Records::new(0);
+    let (store, desired) = (Arc::clone(&w.agents.tasks), Arc::clone(&w.agents.desired));
+    let (view, me) = (Arc::clone(&w.agents.view), w.me);
+    let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&retired);
+    records.during("delivered", move || {
+        store.stop(&id, &Tasker::Uid(me)).unwrap();
+        desired.refresh(&store, &*view);
+        let hobi = maknae_kernel::desired::Component::Agent {
+            agent: hobi(),
+            uid: HOBI_UID,
+        };
+        let generation = desired.member(&hobi).borrow().generation;
+        desired.acknowledged(
+            &hobi,
+            &maknae_proto::desired::Ack {
+                epoch: desired.epoch(),
+                received: generation,
+                applied: maknae_proto::desired::Applied::Through(generation),
+            },
+        );
+        desired.refresh(&store, &*view);
+        seen.store(
+            desired.kernel().borrow().is_empty(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    });
+    let got = w.agent_with("hobi", CLAIM, None, &records).await;
+    assert!(
+        retired.load(std::sync::atomic::Ordering::SeqCst),
+        "the stop's cut has retired before the delivery"
+    );
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    let said = reasons(&records);
+    assert!(
+        said.iter().any(|r| r == "deny stopped (task-closed)"),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_claim_or_report_whose_record_fails_is_refused_and_recorded() {
     let w = world("claim-audit", "user", true);
     let id = w.submit("hobi", "a").await;

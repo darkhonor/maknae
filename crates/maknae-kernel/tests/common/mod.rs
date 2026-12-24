@@ -198,19 +198,27 @@ impl Authorizer for PanickingName {
 /// An `AuditEmit` that records every append and fails exactly the Nth one
 /// (`fail == 0` never fails). The failure is injected AFTER the push, so the
 /// failed record is still visible in `snapshot()`.
+type During = Box<dyn FnOnce() + Send>;
+
 pub struct Records {
     records: Mutex<Vec<maknae_audit_append::AuditRecord>>,
     fail: usize,
+    during: Mutex<Option<(String, During)>>,
 }
 impl Records {
     pub fn new(fail: usize) -> Arc<Self> {
         Arc::new(Self {
             records: Mutex::new(Vec::new()),
             fail,
+            during: Mutex::new(None),
         })
     }
     pub fn snapshot(&self) -> Vec<maknae_audit_append::AuditRecord> {
         self.records.lock().unwrap().clone()
+    }
+    /// Runs `then` while the first record whose reason is `reason` is being appended.
+    pub fn during(&self, reason: &str, then: impl FnOnce() + Send + 'static) {
+        *self.during.lock().unwrap() = Some((reason.to_owned(), Box::new(then)));
     }
 }
 impl AuditEmit for Records {
@@ -218,6 +226,16 @@ impl AuditEmit for Records {
         &self,
         record: &maknae_audit_append::AuditRecord,
     ) -> impl std::future::Future<Output = Result<(), AuditError>> + Send {
+        let due = {
+            let mut during = self.during.lock().unwrap();
+            match &*during {
+                Some((reason, _)) if *reason == record.outcome.reason => during.take(),
+                Some(_) | None => None,
+            }
+        };
+        if let Some((_, then)) = due {
+            then();
+        }
         let mut records = self.records.lock().unwrap();
         records.push(record.clone());
         let fail = records.len() == self.fail;

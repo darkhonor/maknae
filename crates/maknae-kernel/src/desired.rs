@@ -17,6 +17,7 @@ use crate::task_store::{StoreError, TaskBlobs};
 
 #[cfg(any(test, feature = "test-support"))]
 mod for_test;
+pub(crate) mod guard;
 pub(crate) mod link;
 mod project;
 pub(crate) mod status;

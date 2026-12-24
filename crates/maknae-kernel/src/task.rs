@@ -293,8 +293,18 @@ pub enum Claimed {
         partition: String,
         fresh: bool,
         run: u64,
+        start: u64,
     },
     Idle,
+}
+
+/// Where one cited run stands now: still `Working` under the start it was cited at, ended
+/// by a close, or cut by a hold or a later start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunNow {
+    Working,
+    Closed,
+    Cut,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2341,9 +2351,10 @@ impl TaskStore {
         self.resign_if_stale(&id, agent, uid, signer)?;
         let moved = || TaskRefusal::Unavailable(MOVED.into());
         let lease = self.clock.now_secs() + CLAIM_LEASE.as_secs() as i64;
-        let delivered = |rec: &TaskRecord, fresh: bool| Claimed::Delivered {
+        let delivered = |rec: &TaskRecord, fresh: bool, start: u64| Claimed::Delivered {
             fresh,
             run: rec.starts,
+            start,
             signed: rec.signed.clone(),
             partition: format!(
                 "{}/{}",
@@ -2359,7 +2370,7 @@ impl TaskStore {
                     .filter(|r| r.state == TaskState::Working)
                     .ok_or_else(moved)?;
                 let cited = held.hot.get(&id).is_some_and(|h| h.cited);
-                let handed = delivered(rec, rec.unseen && !cited);
+                let handed = delivered(rec, rec.unseen && !cited, run_of(&held, &id));
                 held.hot.entry(id).or_default().lease_until = lease;
                 Ok(handed)
             }
@@ -2378,9 +2389,9 @@ impl TaskStore {
                 next.unseen = true;
                 next.starts = prior.starts + 1;
                 self.write(&next, Some(&prior))?;
-                let handed = delivered(&next, true);
                 let mut held = self.held();
                 held.start(id, lease);
+                let handed = delivered(&next, true, run_of(&held, &id));
                 held.tasks.insert(id, next);
                 let marked = match (held.holding.get(&id), held.closing.get(&id)) {
                     (Some(who), _) => Some(CutCause::Hold(*who)),
@@ -2723,9 +2734,13 @@ impl TaskStore {
         read: impl FnOnce() -> T,
     ) -> Option<T> {
         let held = self.held();
-        let id = &cited.signed.task.task_id;
-        let working = held.working_unclosed(id).is_some();
-        (working && run_of(&held, id) == cited.start).then(read)
+        let now = run_now(&held, &cited.signed.task.task_id, cited.start);
+        (now == RunNow::Working).then(read)
+    }
+
+    /// Where the run `id` was cited at, under `start`, stands now, read in one section.
+    pub(crate) fn run_now(&self, id: &TaskId, start: u64) -> RunNow {
+        run_now(&self.held(), id, start)
     }
 
     /// The task's state when `by` reaches it; any other task, foreign or unknown, reads
@@ -3375,6 +3390,22 @@ fn root_of(
 
 fn run_of(held: &Held, id: &TaskId) -> u64 {
     held.hot.get(id).map_or(0, |h| h.start)
+}
+
+fn run_now(held: &Held, id: &TaskId, start: u64) -> RunNow {
+    let Some(r) = held.live(id) else {
+        return RunNow::Closed;
+    };
+    if held.closing.contains_key(id) || held.parent_ended(r) {
+        return RunNow::Closed;
+    }
+    match r.state {
+        TaskState::Closed | TaskState::Reported => RunNow::Closed,
+        TaskState::Working if !held.holding.contains_key(id) && run_of(held, id) == start => {
+            RunNow::Working
+        }
+        TaskState::Working | TaskState::Held | TaskState::Queued => RunNow::Cut,
+    }
 }
 
 fn working_parent<'h>(held: &'h Held, parent: &TaskId) -> Result<&'h TaskRecord, TaskRefusal> {
@@ -8249,6 +8280,7 @@ mod tests {
                     partition,
                     fresh,
                     run,
+                    start: _,
                 } => {
                     assert_eq!(run, 1);
                     assert_eq!(signed.task.task_id, first);

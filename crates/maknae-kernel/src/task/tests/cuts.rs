@@ -1049,3 +1049,70 @@ fn only_a_task_held_while_working_is_a_held_run() {
     let held: Vec<TaskId> = f.store.stop_facts(&bob).held.into_keys().collect();
     assert_eq!(held, [working]);
 }
+
+#[test]
+fn run_now_names_every_state_of_a_run() {
+    let f = fx();
+    let start_of = |t: &TaskId| f.store.working(t, &id("hobi"), HOBI).unwrap().start;
+    let now = |t: &TaskId, start: u64| f.store.run_now(t, start);
+
+    let working = working_task(&f.store, Tasker::Uid(BOB));
+    let start = start_of(&working);
+    assert_eq!(now(&working, start), RunNow::Working);
+    assert_eq!(now(&working, start + 1), RunNow::Cut, "another start");
+
+    let marked = working_task(&f.store, Tasker::Uid(BOB));
+    let start = start_of(&marked);
+    f.log.refuse(true);
+    assert!(f.store.stop(&marked, &Tasker::Uid(BOB)).is_err());
+    f.log.refuse(false);
+    assert_eq!(f.store.record(&marked).unwrap().state, TaskState::Working);
+    assert_eq!(now(&marked, start), RunNow::Closed, "a closing mark");
+
+    let closed = working_task(&f.store, Tasker::Uid(BOB));
+    let start = start_of(&closed);
+    f.store.stop(&closed, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(f.store.record(&closed).unwrap().state, TaskState::Closed);
+    assert_eq!(now(&closed, start), RunNow::Closed);
+
+    let reported = working_task(&f.store, Tasker::Uid(BOB));
+    let start = start_of(&reported);
+    f.store
+        .report(&reported, &id("hobi"), HOBI, text("r"), None)
+        .unwrap();
+    assert_eq!(
+        f.store.record(&reported).unwrap().state,
+        TaskState::Reported
+    );
+    assert_eq!(now(&reported, start), RunNow::Closed);
+
+    let removed = held_by(&TaskStore::new(), Tasker::Uid(BOB));
+    assert_eq!(now(&removed, 1), RunNow::Closed, "no live record");
+
+    let held = working_task(&f.store, Tasker::Uid(1501));
+    let start = start_of(&held);
+    f.store.mark_unenrolled(&containing(&[1501]));
+    assert_eq!(f.store.record(&held).unwrap().state, TaskState::Working);
+    assert!(f.store.hold_mark(&held).is_some());
+    assert_eq!(now(&held, start), RunNow::Cut, "a holding mark");
+    f.store.close_all_due();
+    assert_eq!(f.store.record(&held).unwrap().state, TaskState::Held);
+    assert_eq!(now(&held, start), RunNow::Cut, "held");
+    f.store.release(&held, &containing(&[])).unwrap();
+    assert_eq!(f.store.record(&held).unwrap().state, TaskState::Queued);
+    assert_eq!(now(&held, start), RunNow::Cut, "queued after a release");
+}
+
+#[test]
+fn run_now_reads_an_ended_parent_with_no_mark_as_closed() {
+    let f = fx();
+    let t1 = working_task(&f.store, Tasker::Uid(BOB));
+    let t2 = sub_task(&f.store, ("hobi", HOBI), t1, ("jin", JIN));
+    f.store.start_for_test(&t2);
+    f.store.stop(&t1, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(on_disk(&f.blobs, &t2), Some(TaskState::Working));
+    let again = TaskStore::open(Box::new(f.blobs.clone()), f.clock.clone()).unwrap();
+    assert_eq!(again.record(&t2).unwrap().state, TaskState::Working);
+    assert_eq!(again.hold_mark(&t2), None);
+    assert_eq!(again.run_now(&t2, 0), RunNow::Closed);
+}

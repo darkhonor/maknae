@@ -122,6 +122,9 @@ files = [
   # drops a link that still owes a cut, or reports a silent member as answering.
   "crates/maknae-kernel/src/desired/link.rs",
   "crates/maknae-kernel/src/desired/status.rs",
+  # #875: the check every kernel start makes on an earlier decision; a wrong arm starts work
+  # under a stopped run, containment or site stop, or names the wrong cause.
+  "crates/maknae-kernel/src/desired/guard.rs",
   # #695: the board store's write-through and cursor rules; a wrong arm loses a post or
   # moves a reader's cursor past a post it was never sent.
   "crates/maknae-kernel/src/board.rs",
@@ -1239,6 +1242,10 @@ why = "#875: the desired state's unit tests, a #[cfg(test)] module in its own fi
 [[t3]]
 path = "crates/maknae-kernel/src/desired/link/tests.rs"
 why = "#875: the standing links' unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/guard/tests.rs"
+why = "#875: the kernel's start guard's unit tests, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
 path = "crates/maknae-kernel/src/desired/status/tests.rs"

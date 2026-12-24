@@ -5935,6 +5935,7 @@ async fn serve_task_verb<S, E, P>(
                 Arc::clone(&tasks.agents.view),
                 trail.uid,
             );
+            let agent_named = agent.clone();
             let claimed = crate::task::offload(uid, deadline, move || {
                 match s.claim(&agent, uid, &*signer, &*view, decided_on.as_ref())? {
                     crate::task::Claimed::Idle => Ok(None),
@@ -5943,6 +5944,7 @@ async fn serve_task_verb<S, E, P>(
                         partition,
                         fresh,
                         run,
+                        start,
                     } => {
                         let wire = crate::task_store::encode(&*signed)
                             .map_err(|e| crate::task::TaskRefusal::Store(e.to_string()))?;
@@ -5951,7 +5953,7 @@ async fn serve_task_verb<S, E, P>(
                             maknae_proto::Bytes::new(wire),
                             partition,
                             fresh,
-                            run,
+                            (run, start),
                         )))
                     }
                 }
@@ -5972,12 +5974,33 @@ async fn serve_task_verb<S, E, P>(
                         )
                         .await;
                 }
-                Ok(Some((task, signed, partition, fresh, run))) => {
+                Ok(Some((task, signed, partition, fresh, (run, start)))) => {
+                    let id = task.task.task_id;
+                    let scope = maknae_proto::desired::WorkScope {
+                        uid: trail.uid,
+                        agent: Some(agent_named.as_str().to_owned()),
+                        task: Some(maknae_proto::desired::TaskRun { task: id, run }),
+                    };
+                    let mut guard = tasks.agents.guards().scoped(scope, Some((id, start)));
                     let outcome = of(
                         trail.outcome(&intent, "delivered", "authorized"),
-                        &task.task.task_id,
+                        &id,
                         &task.task.tasker,
                     );
+                    if !may_respond(trail.record_bounded(&outcome).await) {
+                        return;
+                    }
+                    if let Some(tripped) = guard.check() {
+                        let reason = format!("stopped ({})", tripped.name());
+                        let mut rec = of(
+                            trail.outcome(&intent, &reason, "unauthorized"),
+                            &id,
+                            &task.task.tasker,
+                        );
+                        rec.outcome.result = "deny".into();
+                        trail.unauthorized(stream, &rec).await;
+                        return;
+                    }
                     let payload = Payload::TaskDelivered(maknae_proto::TaskDelivery {
                         signed,
                         partition,
@@ -5985,15 +6008,7 @@ async fn serve_task_verb<S, E, P>(
                         run,
                     });
                     trail
-                        .deliver_stamped(
-                            stream,
-                            &outcome,
-                            payload,
-                            role,
-                            rule.as_ref(),
-                            action,
-                            stamp(),
-                        )
+                        .reply(stream, payload, role, rule.as_ref(), action, stamp(), None)
                         .await;
                 }
                 Err(r) => trail.unauthorized(stream, &refused(&intent, &r)).await,
@@ -7166,6 +7181,15 @@ impl Pulls {
 }
 
 impl AgentAdmission {
+    /// The kernel's guards, over its desired state, task store and live view.
+    pub(crate) fn guards(&self) -> crate::desired::guard::Guards {
+        crate::desired::guard::Guards::new(
+            Arc::clone(&self.desired),
+            Arc::clone(&self.tasks),
+            Arc::clone(&self.view),
+        )
+    }
+
     #[cfg(any(test, feature = "hermetic-test-seam"))]
     pub fn none() -> Self {
         AgentAdmission {
