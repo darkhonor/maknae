@@ -1176,10 +1176,13 @@ async fn hobi_and_egress(
     k.links.follow();
     let mut m = Member::accept(rx, &Component::Egress).await;
     m.state().await;
-    while !k.desired.is_open(&Component::Egress) {
+    for _ in 0..10_000 {
+        if k.desired.is_open(&Component::Egress) {
+            return (k, live, m);
+        }
         tokio::task::yield_now().await;
     }
-    (k, live, m)
+    panic!("the egress session never opened");
 }
 
 /// The removal of hobi at 2001, run beside the test: how long it took, and its guard.
