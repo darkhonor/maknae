@@ -920,20 +920,21 @@ impl Desired {
         &self.status
     }
 
-    /// What a request from `agent` other than its poll, read at `arrived`, acts under: a stop
-    /// of the whole site or agent it acknowledged by then while that stop is still in force,
-    /// else the acknowledged run of the task it cites, unless that task's record, or a cut of
-    /// it not yet applied, is now at a higher run.
+    /// What a request from `agent` other than its poll, on a connection opened at `opened`,
+    /// acts under: a stop of the whole site or agent it acknowledged by then while that stop is
+    /// still in force, else the acknowledged run of the task it cites, unless that task's
+    /// record, or a cut of it not yet applied, is now at a higher run. A request on a connection
+    /// opened before the acknowledgement acts under none, and is refused as any other.
     pub fn acted_under(
         &self,
         agent: &AgentId,
         cited: Option<TaskId>,
         current_run: Option<u64>,
-        arrived: Instant,
+        opened: Instant,
     ) -> Option<AgentResource> {
         let inner = self.lock();
         let acked = inner.acked.get(agent)?;
-        let by_then = |at: &Instant| *at <= arrived;
+        let by_then = |at: &Instant| *at <= opened;
         if acked.site.as_ref().is_some_and(by_then) {
             return Some(AgentResource::Site);
         }
