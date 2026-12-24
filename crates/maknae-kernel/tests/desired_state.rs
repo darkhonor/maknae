@@ -1376,6 +1376,17 @@ impl Host {
         self.refresh();
     }
 
+    /// What `c`, which must be held, is told to stop.
+    fn held(&self, c: &Component) -> Vec<Resource> {
+        let state = self
+            .admission
+            .desired
+            .member(c)
+            .expect("the member is held");
+        let stopped = state.borrow().stopped.clone();
+        stopped
+    }
+
     /// The generation published to `c` and whether its member has applied it.
     fn applied(&self, c: &Component) -> Option<(u64, u64)> {
         self.control().applied(c)
@@ -1399,9 +1410,12 @@ impl Host {
         what: &str,
         holds: impl Fn(&[Resource]) -> bool,
     ) -> u64 {
-        let state = self.admission.desired.member(c);
         until(&format!("{c:?} applies past {above} {what}"), || {
-            let meets = holds(&state.borrow().stopped);
+            let meets = self
+                .admission
+                .desired
+                .member(c)
+                .is_some_and(|state| holds(&state.borrow().stopped));
             self.applied(c)
                 .is_some_and(|(g, a)| meets && g > above && a == g)
         })
@@ -2071,11 +2085,7 @@ async fn unenrolling_an_agent_stops_its_launch_turn_and_tunnel_before_it_is_remo
                     .iter()
                     .zip(&before)
                     .map(|(c, above)| {
-                        let state = host.admission.desired.member(c);
-                        let stopped = state
-                            .borrow()
-                            .stopped
-                            .contains(&Resource::Agent("hobi".into()));
+                        let stopped = host.held(c).contains(&Resource::Agent("hobi".into()));
                         host.applied(c)
                             .is_some_and(|(g, a)| stopped && g > *above && a == g)
                     })
@@ -2316,9 +2326,8 @@ async fn lifting_a_containment_resumes_the_persons_work_and_their_held_tasks_wai
         .await;
     }
     for c in host.agents_members() {
-        let state = host.admission.desired.member(&c);
         assert!(
-            state.borrow().stopped.contains(&Resource::Task(run)),
+            host.held(&c).contains(&Resource::Task(run)),
             "{c:?} still stops the held run"
         );
     }
@@ -2969,6 +2978,7 @@ async fn three_hundred_stops_while_the_proxy_never_started_leave_the_agent_worki
         .admission
         .desired
         .member(&Component::Proxy)
+        .expect("the proxy is held")
         .borrow()
         .clone();
     assert!(
@@ -2980,6 +2990,7 @@ async fn three_hundred_stops_while_the_proxy_never_started_leave_the_agent_worki
             .admission
             .desired
             .member(&c)
+            .expect("the member is held")
             .borrow()
             .stopped
             .contains(&hobi));

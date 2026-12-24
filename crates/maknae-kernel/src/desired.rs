@@ -750,8 +750,7 @@ impl Desired {
             .collect()
     }
 
-    /// `c`'s state; one that is not held is told nothing and gets no entry.
-    /// `None` when `c` is not held.
+    /// `c`'s state, or `None` when `c` is not held, which is told nothing and gets no entry.
     pub fn member(&self, c: &Component) -> Option<watch::Receiver<Arc<State<Resource>>>> {
         let mut inner = self.lock();
         if !inner.held.contains(c) {
