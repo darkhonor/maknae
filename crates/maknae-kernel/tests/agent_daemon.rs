@@ -1744,10 +1744,10 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
         !closed(&w).is_empty() || d.close_failures() > 0
     })
     .await;
-    let endings = d.endings();
+    let ending = ended_once(&w, &d, &id, &stop_race_endings(true, false));
+    assert_eq!(d.endings().len(), 1);
     let close_failures = d.close_failures();
     d.stop().await;
-    assert_eq!(endings, vec![(Some(id), Ending::Held)]);
     assert_eq!(w.state(&id), TaskState::Held);
     assert!(!reported(&w, &id));
     assert!(
@@ -1755,8 +1755,15 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
         "no file request is made under a held task"
     );
     let beats: Vec<_> = records(&w, "session.task", "the task is held");
-    assert_eq!(beats.len(), 1, "{beats:?}");
-    assert_eq!(beats[0].outcome.result, "permit");
+    assert_eq!(
+        beats.len(),
+        usize::from(ending == Ending::Held),
+        "{beats:?}"
+    );
+    assert!(
+        beats.iter().all(|b| b.outcome.result == "permit"),
+        "{beats:?}"
+    );
     assert_eq!(close_failures, 0);
     assert_eq!(
         closed(&w).len(),
@@ -2323,6 +2330,61 @@ fn after(w: &World, from: usize) -> Vec<maknae_audit_append::AuditRecord> {
     w.snapshot().into_iter().skip(from).collect()
 }
 
+/// The endings a step can have when the kernel ends its prompt in flight on the refresh that
+/// publishes its stop. The stop reaching the agent first cuts the step: `Cut(Task)`. The ended
+/// prompt reaching it first has it read the task: `Held` while held, `Gone` once closed or no
+/// longer delivered to it.
+fn stop_race_endings(held: bool, polled: bool) -> Vec<Ending> {
+    let mut endings = vec![Ending::Gone];
+    if held {
+        endings.push(Ending::Held);
+    }
+    if polled {
+        endings.push(Ending::Cut(ResourceKind::Task));
+    }
+    endings
+}
+
+/// The task's one ending, which `allowed` holds; the agent reported nothing for the task.
+fn ended_once(w: &World, d: &Daemon, id: &TaskId, allowed: &[Ending]) -> Ending {
+    let endings: Vec<_> = d
+        .endings()
+        .into_iter()
+        .filter(|(t, _)| t.as_ref() == Some(id))
+        .map(|(_, e)| e)
+        .collect();
+    assert!(
+        matches!(endings[..], [e] if allowed.contains(&e)),
+        "{endings:?} is not one of {allowed:?}"
+    );
+    let reports: Vec<_> = cited(w, id, "session.task")
+        .into_iter()
+        .filter(|r| r.subject.agent.is_some() && r.outcome.reason == "done")
+        .collect();
+    assert!(reports.is_empty(), "{reports:?}");
+    endings[0]
+}
+
+/// Waits until the agent has applied a state newer than `before`; returns how many frames it
+/// had sent by then.
+async fn applied_past(w: &World, d: &Daemon, before: u64) -> usize {
+    d.until("the stop is applied", |d| {
+        let ack = d.stops.ack();
+        ack.received > before
+            && ack.applied == maknae_proto::desired::Applied::Through(ack.received)
+    })
+    .await;
+    w.tap.sent().await.len()
+}
+
+async fn nothing_cites(w: &World, id: &TaskId, from: usize) {
+    let sent = w.tap.sent().await;
+    assert!(
+        !sent[from..].iter().any(|(_, task)| task == &Some(*id)),
+        "{sent:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_tick() {
     let _one = ONE_DAEMON.lock().await;
@@ -2336,6 +2398,7 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
     let p = &d.poller;
     assert_eq!(p.polls(), [Duration::ZERO]);
     assert!(d.endings().is_empty());
+    let before = d.stops.ack().received;
     let asked = std::time::Instant::now();
     let stopped = w
         .ask(Verb::TaskStop {
@@ -2349,18 +2412,16 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
     d.until("the stop ends the task", |d| !d.endings().is_empty())
         .await;
     assert!(rung(&w, asked), "the stop waited {:?}", asked.elapsed());
-    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
+    let ending = ended_once(&w, &d, &id, &stop_race_endings(false, true));
     p.until_polls(2).await;
     assert_eq!(p.polls()[..2], [Duration::ZERO, Duration::ZERO]);
+    let from = applied_past(&w, &d, before).await;
     drop(release);
     let next = w.submit("sentinel-746-next-prompt").await;
     d.until("the next task's report", |d| d.ended(&next)).await;
     assert_eq!(
         d.endings(),
-        [
-            (Some(id), Ending::Cut(ResourceKind::Task)),
-            (Some(next), Ending::Answered)
-        ]
+        [(Some(id), ending), (Some(next), Ending::Answered)]
     );
     assert_eq!(
         w.collected().await,
@@ -2381,10 +2442,7 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
         sent[..poll_2].contains(&(ChannelPlane::Data, Some(id))),
         "{sent:?}"
     );
-    assert!(
-        !sent[poll_2..].iter().any(|(_, task)| *task == Some(id)),
-        "{sent:?}"
-    );
+    nothing_cites(&w, &id, from).await;
     assert!(p.failures.lock().unwrap().is_empty());
     assert_eq!(violations(&w), Vec::<String>::new());
     d.stop().await;
@@ -2480,6 +2538,7 @@ async fn a_stalled_loop_lapses_agent_lost_while_state_polls_continue() {
     let (model, release) = holding(vec![answer("sentinel-746-answer")]);
     let d = working_and_polled(&w, &model).await;
     let p = &d.poller;
+    let before = d.stops.ack().received;
     let third = (CLAIM_LEASE + SWEEP_EVERY) / 3;
     for polled in [true, true, false] {
         assert_eq!(w.state(&id), TaskState::Working);
@@ -2505,7 +2564,10 @@ async fn a_stalled_loop_lapses_agent_lost_while_state_polls_continue() {
         !d.endings().is_empty()
     })
     .await;
-    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
+    ended_once(&w, &d, &id, &stop_race_endings(false, true));
+    let from = applied_past(&w, &d, before).await;
+    p.poll_once().await;
+    nothing_cites(&w, &id, from).await;
     drop(release);
     d.stop().await;
 }
@@ -2518,6 +2580,7 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     let (model, release) = holding(vec![answer("sentinel-746-answer")]);
     let d = working_and_polled(&w, &model).await;
     let p = &d.poller;
+    let received = d.stops.ack().received;
     let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
     common::write_0640(
         &bindings,
@@ -2536,15 +2599,30 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     d.until("the hold's stop ends the task", |d| !d.endings().is_empty())
         .await;
     assert!(rung(&w, held), "{:?}", held.elapsed());
-    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
+    let ending = ended_once(&w, &d, &id, &stop_race_endings(true, true));
     p.until_polls(2).await;
+    let sent = applied_past(&w, &d, received).await;
+    p.poll_once().await;
+    nothing_cites(&w, &id, sent).await;
     assert_eq!(format!("{:?}", w.store().record(&id)), before);
     let named = id.to_string();
     let naming: Vec<_> = after(&w, from)
         .into_iter()
         .filter(|r| r.subject.task_id.as_deref() == Some(named.as_str()))
+        .map(|r| (r.action, r.outcome.result, r.outcome.reason))
         .collect();
-    assert!(naming.is_empty(), "{naming:?}");
+    let read = (
+        "session.task".to_string(),
+        "permit".to_string(),
+        "heartbeat: the task is held".to_string(),
+    );
+    assert_eq!(
+        naming,
+        match ending {
+            Ending::Held => vec![read],
+            _ => Vec::new(),
+        }
+    );
     assert!(!reported(&w, &id));
     drop(release);
     d.stop().await;
@@ -2581,6 +2659,7 @@ async fn a_contained_agent_receives_its_stop_and_halts_without_reconnecting() {
         ack.applied == maknae_proto::desired::Applied::Through(ack.received)
     })
     .await;
+    let applied = w.snapshot().len();
     let acked = d.poller.polls().len() + 1;
     d.poller.step();
     d.poller.until_polls(acked).await;
@@ -2599,11 +2678,17 @@ async fn a_contained_agent_receives_its_stop_and_halts_without_reconnecting() {
         !polled.is_empty() && polled.iter().all(|r| r == "deny"),
         "{polled:?}"
     );
+    let claims: Vec<_> = after(&w, contained)
+        .into_iter()
+        .filter(|r| r.action == "session.task")
+        .map(|r| (r.outcome.result, r.outcome.reason))
+        .collect();
+    assert!(claims.iter().all(|(r, _)| r == "deny"), "{claims:?}");
     assert!(
-        !after(&w, contained)
+        !after(&w, applied)
             .iter()
             .any(|r| r.action == "session.task"),
-        "a contained agent asked for a task"
+        "a contained agent asked for a task after applying its stop"
     );
     assert!(d.poller.failures.lock().unwrap().is_empty());
     assert_eq!(w.tap.opened(ChannelPlane::Control), sessions);
@@ -2678,9 +2763,12 @@ async fn after_the_kernel_restarts_the_agent_reconnects_and_takes_its_state_whol
         answer("sentinel-875-answer"),
     ]);
     let d = working_and_polled(&w, &model).await;
+    let received = d.stops.ack().received;
     stop_task(&w, &first).await;
     d.until("the first stop ends its task", |d| d.ended(&first))
         .await;
+    let first_ended = ended_once(&w, &d, &first, &stop_race_endings(false, true));
+    let first_sent = applied_past(&w, &d, received).await;
     release.send(()).unwrap();
     let second = w.submit("sentinel-875-second-prompt").await;
     d.until("prompt 2 is held", |_| model.prompts().len() == 2)
@@ -2701,18 +2789,21 @@ async fn after_the_kernel_restarts_the_agent_reconnects_and_takes_its_state_whol
         "the restarted kernel moves past what the agent received: {before:?} {after:?}"
     );
     assert!(!d.ended(&second));
+    let received = d.stops.ack().received;
     stop_task(&w, &second).await;
     d.until("the restarted kernel's stop ends the second task", |d| {
         d.ended(&second)
     })
     .await;
+    let second_ended = ended_once(&w, &d, &second, &stop_race_endings(false, true));
+    let second_sent = applied_past(&w, &d, received).await;
     assert_eq!(
         d.endings(),
-        [
-            (Some(first), Ending::Cut(ResourceKind::Task)),
-            (Some(second), Ending::Cut(ResourceKind::Task))
-        ]
+        [(Some(first), first_ended), (Some(second), second_ended)]
     );
+    d.poller.poll_once().await;
+    nothing_cites(&w, &first, first_sent).await;
+    nothing_cites(&w, &second, second_sent).await;
     assert_eq!(violations(&w), Vec::<String>::new());
     w.kernel.lock().unwrap().down = 0;
     drop(release);
@@ -2784,20 +2875,24 @@ async fn each_task_stopped_in_a_row_gets_one_close_and_the_agent_goes_on_opening
             .collect(),
     );
     let d = start(&w, &model);
+    let mut stopped = Vec::new();
     for n in 1..=STOPS_IN_A_ROW {
         let id = w.submit(&format!("sentinel-875-row-{n}")).await;
         d.until(&format!("task {n} opens a conversation"), |_| {
             model.prompts().len() == n
         })
         .await;
+        let received = d.stops.ack().received;
         stop_task(&w, &id).await;
         d.until(&format!("task {n} is cut"), |d| d.ended(&id)).await;
+        ended_once(&w, &d, &id, &stop_race_endings(false, true));
+        stopped.push((id, applied_past(&w, &d, received).await));
         release.send(()).unwrap();
     }
-    assert!(d
-        .endings()
-        .iter()
-        .all(|(_, e)| *e == Ending::Cut(ResourceKind::Task)));
+    assert_eq!(d.endings().len(), STOPS_IN_A_ROW);
+    for (id, sent) in &stopped {
+        nothing_cites(&w, id, *sent).await;
+    }
     d.until("each cut conversation is closed once", |d| {
         closed(&w).len() + d.close_failures() == STOPS_IN_A_ROW
     })
