@@ -1740,7 +1740,12 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
     *poller.lock().unwrap() = Some(d.poller.running.abort_handle());
     d.until("the hold ends the task", |d| !d.endings().is_empty())
         .await;
+    d.until("its conversation is closed", |d| {
+        !closed(&w).is_empty() || d.close_failures() > 0
+    })
+    .await;
     let endings = d.endings();
+    let close_failures = d.close_failures();
     d.stop().await;
     assert_eq!(endings, vec![(Some(id), Ending::Held)]);
     assert_eq!(w.state(&id), TaskState::Held);
@@ -1752,7 +1757,12 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
     let beats: Vec<_> = records(&w, "session.task", "the task is held");
     assert_eq!(beats.len(), 1, "{beats:?}");
     assert_eq!(beats[0].outcome.result, "permit");
-    assert!(closed(&w).is_empty(), "a held task's conversation is kept");
+    assert_eq!(close_failures, 0);
+    assert_eq!(
+        closed(&w).len(),
+        1,
+        "nothing could close a held task's conversation later"
+    );
     assert_eq!(model.prompts().len(), 1);
 }
 
@@ -1986,10 +1996,12 @@ async fn the_uncited_close_after_a_report_is_permitted_and_a_role_refused_close_
     let d = start(&w, &model);
     d.until("both reports", |d| d.ended(&first) && d.ended(&second))
         .await;
-    d.until("both closes", |d| d.close_failures() == 2).await;
+    let refusals = 2 * usize::from(maknae_agent::task_driver::CLOSE_REFUSALS_MAX);
+    d.until("every close refused", |d| d.close_failures() == refusals)
+        .await;
     d.stop().await;
     let refused = records(&w, "session.close", "denied by role grant session.close");
-    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_eq!(refused.len(), refusals, "{refused:?}");
     assert!(refused
         .iter()
         .all(|r| r.outcome.result == "deny" && r.subject.task_id.is_none()));
