@@ -279,10 +279,6 @@ impl Session {
         }
     }
 
-    pub(crate) fn kernel_conversation(&self) -> Option<&ConversationId> {
-        self.kernel.as_ref()
-    }
-
     pub(crate) fn share_stop(&mut self, stop: Arc<AtomicBool>) {
         self.stop = stop;
     }
