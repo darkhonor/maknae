@@ -29,8 +29,8 @@ pub(crate) const CUTS: &str = "cuts";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum StoredComponent {
-    Agent(String),
-    Helper(String),
+    Agent(String, u32),
+    Helper(String, u32),
     RunnerPeople,
     RunnerAgents,
     PersonHelper(u32),
@@ -45,8 +45,12 @@ fn agent(raw: String) -> Result<AgentId, String> {
 impl StoredComponent {
     fn of(c: &Component) -> StoredComponent {
         match c {
-            Component::Agent(a) => StoredComponent::Agent(a.as_str().to_owned()),
-            Component::Helper(a) => StoredComponent::Helper(a.as_str().to_owned()),
+            Component::Agent { agent, uid } => {
+                StoredComponent::Agent(agent.as_str().to_owned(), *uid)
+            }
+            Component::Helper { agent, uid } => {
+                StoredComponent::Helper(agent.as_str().to_owned(), *uid)
+            }
             Component::Runner(Audience::People) => StoredComponent::RunnerPeople,
             Component::Runner(Audience::Agents) => StoredComponent::RunnerAgents,
             Component::PersonHelper(uid) => StoredComponent::PersonHelper(*uid),
@@ -57,8 +61,14 @@ impl StoredComponent {
 
     fn component(self) -> Result<Component, String> {
         Ok(match self {
-            StoredComponent::Agent(a) => Component::Agent(agent(a)?),
-            StoredComponent::Helper(a) => Component::Helper(agent(a)?),
+            StoredComponent::Agent(a, uid) => Component::Agent {
+                agent: agent(a)?,
+                uid,
+            },
+            StoredComponent::Helper(a, uid) => Component::Helper {
+                agent: agent(a)?,
+                uid,
+            },
             StoredComponent::RunnerPeople => Component::Runner(Audience::People),
             StoredComponent::RunnerAgents => Component::Runner(Audience::Agents),
             StoredComponent::PersonHelper(uid) => Component::PersonHelper(uid),
@@ -141,11 +151,11 @@ pub(crate) fn load(blobs: &dyn TaskBlobs) -> Result<Loaded, StoreError> {
             return Err(refused(&name, "it names another component"));
         }
         let content = match (&component, rec.content) {
-            (Component::Agent(_), StoredContent::Agent(set)) => {
+            (Component::Agent { .. }, StoredContent::Agent(set)) => {
                 Projection::Agent(set.into_iter().collect())
             }
             (
-                Component::Helper(_)
+                Component::Helper { .. }
                 | Component::Runner(_)
                 | Component::PersonHelper(_)
                 | Component::Egress

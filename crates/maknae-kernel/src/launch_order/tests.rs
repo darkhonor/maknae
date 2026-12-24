@@ -6,7 +6,7 @@ use maknae_proto::desired::WorkScope;
 use maknae_proto::launch_wire::OutputStream;
 use maknae_proto::run_order::RunOutput;
 use maknae_proto::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 const ID: InvocationId = InvocationId([0x87; 16]);
@@ -346,6 +346,133 @@ async fn a_task_stop_stops_the_ordered_launch() {
                 cut: false,
             }
         );
+    })
+    .await;
+}
+
+/// What is left once hobi, with a tool running under his working task, is unenrolled at
+/// the reconcile site: the cut's owers, the links and the components held.
+async fn unenrolled_while_a_tool_runs(
+    mode: maknae_config::RuntimeMode,
+) -> (
+    BTreeSet<crate::desired::Component>,
+    BTreeSet<crate::desired::Component>,
+    BTreeSet<crate::desired::Component>,
+) {
+    use crate::desired::link::{Links, Members};
+    let desired = Arc::new(
+        crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+            .unwrap(),
+    );
+    let tasks = Arc::new(
+        TaskStore::open(
+            Box::new(crate::task_store::MemTaskBlobs::default()),
+            Arc::new(crate::task_store::SystemClock),
+        )
+        .unwrap()
+        .with_cut_log(Arc::clone(&desired) as Arc<dyn crate::task::CutLog>),
+    );
+    let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+    let view = Arc::new(crate::test_fixtures::Swap::over(FixedEnrollment(
+        [(hobi.clone(), 2001)].into(),
+    )));
+    let launch = maknae_config::LaunchFile {
+        mode,
+        ..maknae_config::LaunchFile::default()
+    };
+    let links = Links::new(
+        Arc::clone(&desired),
+        Arc::clone(&tasks),
+        Arc::clone(&view) as Arc<dyn crate::enrollment::EnrollmentView>,
+        Arc::new(Members::new(
+            true,
+            true,
+            Arc::new(std::sync::RwLock::new(Arc::new(launch))),
+            None,
+            false,
+            None,
+        )),
+        crate::desired::status::Notes::channel().0,
+    );
+    links.follow();
+    let cited = crate::test_fixtures::cited_task_in(&tasks, "hobi", 2001, Vec::new());
+    let id = cited.signed.task.task_id;
+    let (mut session, mut far) = session();
+    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let watch = Watch {
+        task: Some((Arc::clone(&tasks), cited)),
+        ..unwatched()
+    };
+    let relaying = tokio::spawn(async move {
+        relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    view.set(FixedEnrollment(BTreeMap::new()));
+    tasks.mark_unenrolled(&*view);
+    links.follow();
+    let stopped =
+        tokio::time::timeout(TASK_TICK * 2, read_framed::<RunUp, _>(&mut far.order)).await;
+    assert!(matches!(stopped, Ok(Ok(RunUp::Stop))), "{stopped:?}");
+    write_framed(&mut far.relay, &RunOutput::End { cut: false })
+        .await
+        .unwrap();
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+        .await
+        .unwrap();
+    let (_, exit) = front_frames(&mut front).await;
+    assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
+    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
+    assert_eq!(
+        relaying.await.unwrap().outcome,
+        Outcome::Stopped(Some(StopCause::TaskClosed))
+    );
+    (
+        desired.owed_of(&id).unwrap_or_default(),
+        links.running(),
+        desired.held(),
+    )
+}
+
+fn of_hobi(c: &crate::desired::Component) -> bool {
+    use crate::desired::Component;
+    match c {
+        Component::Agent { agent, .. } | Component::Helper { agent, .. } => {
+            agent.as_str() == "hobi"
+        }
+        Component::Runner(_)
+        | Component::PersonHelper(_)
+        | Component::Egress
+        | Component::Proxy => false,
+    }
+}
+
+#[tokio::test]
+async fn an_unenrolled_agents_running_tool_is_stopped_and_nothing_is_left_for_the_agent() {
+    bounded(async move {
+        let (owed, running, held) =
+            unenrolled_while_a_tool_runs(maknae_config::RuntimeMode::Rootless).await;
+        assert!(running.is_empty(), "{running:?}");
+        assert!(!held.iter().any(of_hobi), "{held:?}");
+        assert!(owed.is_empty(), "{owed:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn in_rootful_mode_the_agents_runner_is_owed_an_unenrolled_agents_cut() {
+    use crate::desired::Component;
+    use maknae_vault::Audience;
+    bounded(async move {
+        let (owed, running, held) =
+            unenrolled_while_a_tool_runs(maknae_config::RuntimeMode::Rootful).await;
+        let runners: BTreeSet<Component> = [
+            Component::Runner(Audience::People),
+            Component::Runner(Audience::Agents),
+        ]
+        .into();
+        assert_eq!(running, runners);
+        assert!(!held.iter().any(of_hobi), "{held:?}");
+        assert_eq!(owed, [Component::Runner(Audience::Agents)].into());
     })
     .await;
 }

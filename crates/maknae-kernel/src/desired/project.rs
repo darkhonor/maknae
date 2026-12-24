@@ -20,8 +20,8 @@ pub enum Projection {
 impl Projection {
     pub(crate) fn empty(to: &Component) -> Projection {
         match to {
-            Component::Agent(_) => Projection::Agent(BTreeSet::new()),
-            Component::Helper(_)
+            Component::Agent { .. } => Projection::Agent(BTreeSet::new()),
+            Component::Helper { .. }
             | Component::Runner(_)
             | Component::PersonHelper(_)
             | Component::Egress
@@ -32,7 +32,7 @@ impl Projection {
     /// As a member would hold it; an agent's own entry names the agent.
     pub(crate) fn resources(&self, to: &Component) -> Vec<Resource> {
         match (self, to) {
-            (Projection::Agent(set), Component::Agent(agent)) => {
+            (Projection::Agent(set), Component::Agent { agent, .. }) => {
                 set.iter().map(|r| r.for_member(agent.as_str())).collect()
             }
             (Projection::Agent(set), _) => set.iter().map(|r| r.for_member("")).collect(),
@@ -72,7 +72,7 @@ impl Projection {
 /// runner, egress and the proxy.
 pub(crate) fn routes_agent(to: &Component, agent: &AgentId) -> bool {
     match to {
-        Component::Agent(a) | Component::Helper(a) => a == agent,
+        Component::Agent { agent: a, .. } | Component::Helper { agent: a, .. } => a == agent,
         Component::Runner(Audience::Agents) | Component::Egress | Component::Proxy => true,
         Component::Runner(Audience::People) | Component::PersonHelper(_) => false,
     }
@@ -84,16 +84,18 @@ fn routes_person(to: &Component, uid: u32) -> bool {
     match to {
         Component::PersonHelper(u) => *u == uid,
         Component::Runner(Audience::People) | Component::Egress | Component::Proxy => true,
-        Component::Agent(_) | Component::Helper(_) | Component::Runner(Audience::Agents) => false,
+        Component::Agent { .. }
+        | Component::Helper { .. }
+        | Component::Runner(Audience::Agents) => false,
     }
 }
 
 pub fn project(facts: &StopFacts, cuts: &[Cut], backlog: &Backlog, to: &Component) -> Projection {
     match to {
-        Component::Agent(agent) => {
+        Component::Agent { agent, .. } => {
             Projection::Agent(agent_projection(facts, cuts, backlog, to, agent))
         }
-        Component::Helper(_)
+        Component::Helper { .. }
         | Component::Runner(_)
         | Component::PersonHelper(_)
         | Component::Egress
@@ -214,6 +216,8 @@ fn member_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const UID: u32 = 2001;
     use crate::task::HeldRun;
     use maknae_proto::TaskId;
 
@@ -243,8 +247,14 @@ mod tests {
 
     fn every_component() -> Vec<Component> {
         vec![
-            Component::Agent(id("hobi")),
-            Component::Helper(id("hobi")),
+            Component::Agent {
+                agent: id("hobi"),
+                uid: UID,
+            },
+            Component::Helper {
+                agent: id("hobi"),
+                uid: UID,
+            },
             Component::Runner(Audience::People),
             Component::Runner(Audience::Agents),
             Component::PersonHelper(1000),
@@ -273,7 +283,7 @@ mod tests {
         for to in every_component() {
             let got = project(&facts, &[], &Backlog::default(), &to);
             let told = match (&to, &got) {
-                (Component::Agent(_), Projection::Agent(set)) => {
+                (Component::Agent { .. }, Projection::Agent(set)) => {
                     set.contains(&AgentResource::Task(run))
                 }
                 (_, Projection::Member(set)) => set.contains(&Resource::Task(run)),
@@ -281,8 +291,8 @@ mod tests {
             };
             let want = matches!(
                 to,
-                Component::Agent(_)
-                    | Component::Helper(_)
+                Component::Agent { .. }
+                    | Component::Helper { .. }
                     | Component::Runner(Audience::Agents)
                     | Component::Egress
                     | Component::Proxy
@@ -293,7 +303,10 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
-            &Component::Helper(id("jin")),
+            &Component::Helper {
+                agent: id("jin"),
+                uid: UID,
+            },
         );
         assert_eq!(member(other), BTreeSet::new(), "another agent's helper");
     }
@@ -341,18 +354,27 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
-            &Component::Agent(id("hobi")),
+            &Component::Agent {
+                agent: id("hobi"),
+                uid: UID,
+            },
         );
         assert_eq!(own, Projection::Agent([AgentResource::Agent].into()));
         let jin = project(
             &facts,
             &[],
             &Backlog::default(),
-            &Component::Agent(id("jin")),
+            &Component::Agent {
+                agent: id("jin"),
+                uid: UID,
+            },
         );
         assert_eq!(jin, Projection::Agent(BTreeSet::new()));
         for to in [
-            Component::Helper(id("hobi")),
+            Component::Helper {
+                agent: id("hobi"),
+                uid: UID,
+            },
             Component::Runner(Audience::Agents),
             Component::Egress,
             Component::Proxy,
@@ -363,7 +385,10 @@ mod tests {
         for to in [
             Component::Runner(Audience::People),
             Component::PersonHelper(1000),
-            Component::Helper(id("jin")),
+            Component::Helper {
+                agent: id("jin"),
+                uid: UID,
+            },
         ] {
             assert_eq!(
                 member(project(&facts, &[], &Backlog::default(), &to)),
@@ -381,7 +406,7 @@ mod tests {
         };
         for to in every_component() {
             let want = match &to {
-                Component::Agent(_) => Projection::Agent([AgentResource::Site].into()),
+                Component::Agent { .. } => Projection::Agent([AgentResource::Site].into()),
                 _ => Projection::Member([Resource::Site].into()),
             };
             assert_eq!(
@@ -427,14 +452,28 @@ mod tests {
         let backlog = Backlog(
             [
                 (Component::Proxy, id("hobi")),
-                (Component::Agent(id("hobi")), id("hobi")),
+                (
+                    Component::Agent {
+                        agent: id("hobi"),
+                        uid: UID,
+                    },
+                    id("hobi"),
+                ),
             ]
             .into(),
         );
         let facts = StopFacts::default();
         let proxy = member(project(&facts, &[], &backlog, &Component::Proxy));
         assert_eq!(proxy, [Resource::Agent("hobi".into())].into());
-        let own = project(&facts, &[], &backlog, &Component::Agent(id("hobi")));
+        let own = project(
+            &facts,
+            &[],
+            &backlog,
+            &Component::Agent {
+                agent: id("hobi"),
+                uid: UID,
+            },
+        );
         assert_eq!(own, Projection::Agent([AgentResource::Agent].into()));
         let egress = member(project(&facts, &[], &backlog, &Component::Egress));
         assert_eq!(egress, BTreeSet::new());
@@ -446,7 +485,10 @@ mod tests {
             held: held("hobi", 0..AGENT_STOPPED_MAX as u32),
             ..StopFacts::default()
         };
-        let to = Component::Agent(id("hobi"));
+        let to = Component::Agent {
+            agent: id("hobi"),
+            uid: UID,
+        };
         match project(&at_cap, &[], &Backlog::default(), &to) {
             Projection::Agent(set) => assert_eq!(set.len(), AGENT_STOPPED_MAX),
             other => panic!("{other:?}"),
@@ -552,7 +594,10 @@ mod tests {
             &people,
             &[],
             &Backlog::default(),
-            &Component::Helper(id("hobi")),
+            &Component::Helper {
+                agent: id("hobi"),
+                uid: UID,
+            },
         ));
         assert!(
             elsewhere.is_empty(),

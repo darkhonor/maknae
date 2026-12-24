@@ -1438,7 +1438,7 @@ pub struct StatusView {
     /// `subjects=<n>` and `kernel_refused=<n>`: counts only, never a uid or name (#165).
     #[serde(default)]
     pub containment: Vec<String>,
-    /// The standing links (#875): `members=<n>`, `absent=<n>`, `lost=<n>` and
+    /// The standing links (#875): `members=<n>`, `lost=<n>` and
     /// `kernel_channel=<ok|lost>`; counts only, never a member's name.
     #[serde(default)]
     pub control: Vec<String>,

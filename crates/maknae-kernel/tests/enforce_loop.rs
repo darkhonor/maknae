@@ -2173,10 +2173,9 @@ async fn status_reports_the_control_counts() {
     .await
     .expect("a frame");
     match maknae_proto::decode_response(&frame).unwrap().result {
-        RespResult::Ok(maknae_proto::Payload::Status(s)) => assert_eq!(
-            s.control,
-            ["members=0", "absent=0", "lost=0", "kernel_channel=ok"]
-        ),
+        RespResult::Ok(maknae_proto::Payload::Status(s)) => {
+            assert_eq!(s.control, ["members=0", "lost=0", "kernel_channel=ok"])
+        }
         other => panic!("expected a Status payload, got {other:?}"),
     }
 }

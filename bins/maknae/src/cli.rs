@@ -4701,12 +4701,12 @@ mod tests {
 
     #[test]
     fn the_status_control_line_is_printed() {
-        let control: Vec<String> = ["members=3", "absent=1", "lost=0", "kernel_channel=ok"]
+        let control: Vec<String> = ["members=3", "lost=1", "kernel_channel=ok"]
             .map(String::from)
             .into();
         assert_eq!(
             control_status_line(&control).as_deref(),
-            Some("control: members=3, absent=1, lost=0, kernel_channel=ok")
+            Some("control: members=3, lost=1, kernel_channel=ok")
         );
         assert_eq!(control_status_line(&[]), None);
         assert_eq!(
@@ -4734,7 +4734,7 @@ mod tests {
         assert_eq!(&lines[..base.len()], &base[..]);
         assert_eq!(
             lines[base.len()..],
-            ["control: members=3, absent=1, lost=0, kernel_channel=ok"]
+            ["control: members=3, lost=1, kernel_channel=ok"]
         );
     }
 

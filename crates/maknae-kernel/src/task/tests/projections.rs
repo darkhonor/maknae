@@ -41,10 +41,10 @@ fn task_of(t: TaskId, r: u64) -> Resource {
 
 fn components() -> Vec<Component> {
     vec![
-        Component::Agent(id("hobi")),
-        Component::Agent(id("jin")),
-        Component::Helper(id("hobi")),
-        Component::Helper(id("jin")),
+        Component::agent_named("hobi"),
+        Component::agent_named("jin"),
+        Component::helper_named("hobi"),
+        Component::helper_named("jin"),
         Component::Runner(maknae_vault::Audience::People),
         Component::Runner(maknae_vault::Audience::Agents),
         Component::PersonHelper(BOB),
@@ -74,11 +74,11 @@ fn containing_a_person_projects_their_working_tasks_as_tasker_and_as_root() {
         [task_of(t1, 1), task_of(t2, 1), Resource::User(BOB)].into()
     );
     assert_eq!(
-        stopped_of(&w.desired, &Component::Helper(id("hobi"))),
+        stopped_of(&w.desired, &Component::helper_named("hobi")),
         [task_of(t1, 1)].into()
     );
     assert_eq!(
-        stopped_of(&w.desired, &Component::Helper(id("jin"))),
+        stopped_of(&w.desired, &Component::helper_named("jin")),
         [task_of(t2, 1)].into()
     );
 }
@@ -101,11 +101,15 @@ fn containing_an_agent_projects_its_open_tasks_and_its_tasks_as_tasker() {
         .into()
     );
     assert_eq!(
-        *w.desired.agent(&id("hobi")).stopped,
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .stopped,
         [AgentResource::Task(run(t1, 1)), AgentResource::Agent]
     );
     assert_eq!(
-        *w.desired.agent(&id("jin")).stopped,
+        *w.desired
+            .agent(&id("jin"), Component::test_uid("jin"))
+            .stopped,
         [AgentResource::Task(run(t2, 1))]
     );
     assert_eq!(w.store.hold_mark(&queued), Some(Contained::Agent));
@@ -133,7 +137,9 @@ fn containing_the_agent_of_a_closed_task_projects_nothing_for_it() {
         [Resource::Agent("hobi".into())].into()
     );
     assert_eq!(
-        *w.desired.agent(&id("hobi")).stopped,
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .stopped,
         [AgentResource::Agent]
     );
 }
@@ -146,7 +152,9 @@ fn an_agents_projection_never_holds_a_user() {
     w.store.mark_unenrolled(&v);
     w.desired.refresh(&w.store, &v);
     assert_eq!(
-        *w.desired.agent(&id("hobi")).stopped,
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .stopped,
         [AgentResource::Task(run(t, 1))]
     );
     for c in [
@@ -171,7 +179,7 @@ fn a_helpers_projection_is_its_agents_and_names_no_person() {
     w.desired.refresh(&w.store, &v);
     for (helper, t) in [("hobi", t1), ("jin", t2)] {
         assert_eq!(
-            stopped_of(&w.desired, &Component::Helper(id(helper))),
+            stopped_of(&w.desired, &Component::helper_named(helper)),
             [task_of(t, 1)].into(),
             "{helper}"
         );
@@ -263,8 +271,8 @@ fn a_release_while_a_component_is_owed_keeps_the_cut_and_does_not_cover_the_resu
 #[test]
 fn a_held_task_stays_in_every_projection_while_it_is_held_even_once_applied() {
     let held = [
-        Component::Agent(id("hobi")),
-        Component::Helper(id("hobi")),
+        Component::agent_named("hobi"),
+        Component::helper_named("hobi"),
         Component::Runner(maknae_vault::Audience::Agents),
         Component::Egress,
         Component::Proxy,
@@ -284,11 +292,16 @@ fn a_held_task_stays_in_every_projection_while_it_is_held_even_once_applied() {
     }
     w.desired.refresh(&w.store, &containing(&[BOB]));
     assert_eq!(w.store.record(&t).unwrap().state, TaskState::Held);
-    for c in held.iter().filter(|c| !matches!(c, Component::Agent(_))) {
+    for c in held
+        .iter()
+        .filter(|c| !matches!(c, Component::Agent { .. }))
+    {
         assert!(stopped_of(&w.desired, c).contains(&task_of(t, 1)), "{c:?}");
     }
     assert_eq!(
-        *w.desired.agent(&id("hobi")).stopped,
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .stopped,
         [AgentResource::Task(run(t, 1))]
     );
     assert!(
@@ -419,14 +432,19 @@ fn a_component_added_after_a_stop_is_owed_its_cut_and_one_dropped_is_not() {
     let t = working_task(&w.store, Tasker::Uid(BOB));
     w.store.stop(&t, &Tasker::Uid(BOB)).unwrap();
     w.desired.refresh(&w.store, &three());
-    w.desired
-        .reconcile([Component::Helper(id("hobi")), Component::Helper(id("jin"))].into());
+    w.desired.reconcile(
+        [
+            Component::helper_named("hobi"),
+            Component::helper_named("jin"),
+        ]
+        .into(),
+    );
     assert_eq!(
-        stopped_of(&w.desired, &Component::Helper(id("hobi"))),
+        stopped_of(&w.desired, &Component::helper_named("hobi")),
         [task_of(t, 1)].into()
     );
-    assert!(stopped_of(&w.desired, &Component::Helper(id("jin"))).is_empty());
-    apply_all(&w.desired, &Component::Helper(id("hobi")), 1);
+    assert!(stopped_of(&w.desired, &Component::helper_named("jin")).is_empty());
+    apply_all(&w.desired, &Component::helper_named("hobi"), 1);
     w.desired.refresh(&w.store, &three());
     assert!(
         w.desired.stored_cuts().is_empty(),

@@ -5,14 +5,19 @@ use super::*;
 use crate::desired::{Component, Desired, ACKED_RUNS_MAX};
 use crate::enrollment::Containing;
 use crate::task_store::{ManualClock, MemTaskBlobs};
+use crate::test_fixtures::Swap;
 use maknae_proto::desired::{Ack, AgentResource, Applied};
 
 fn agent(a: &str) -> Component {
-    Component::Agent(id(a))
+    Component::agent_named(a)
 }
 
 fn agent_state(d: &Desired, a: &str) -> BTreeSet<AgentResource> {
-    d.agent(&id(a)).stopped.iter().copied().collect()
+    d.agent(&id(a), Component::test_uid(a))
+        .stopped
+        .iter()
+        .copied()
+        .collect()
 }
 
 fn without_hobi() -> FixedEnrollment {
@@ -143,7 +148,9 @@ async fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
     desired.refresh(&store, &three());
     applied(&desired, "hobi", 1);
     assert_eq!(desired.owed_of(&t), Some([Component::Egress].into()));
-    let generation = desired.agent(&id("hobi")).generation;
+    let generation = desired
+        .agent(&id("hobi"), Component::test_uid("hobi"))
+        .generation;
     desired.save().unwrap();
     drop(desired);
     let again = Arc::new(Desired::open(Box::new(cuts.clone()), 2).unwrap());
@@ -151,7 +158,12 @@ async fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
     follow_with_egress(&again, &reopened, three());
     assert_eq!(again.owed_of(&t), Some([Component::Egress].into()));
     assert!(agent_state(&again, "hobi").is_empty());
-    assert_eq!(again.agent(&id("hobi")).generation, generation);
+    assert_eq!(
+        again
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .generation,
+        generation
+    );
 }
 
 #[test]
@@ -249,7 +261,7 @@ fn a_tasker_stop_rings_its_agent_once_queued_even_when_its_folded_state_is_uncha
 }
 
 fn ack(d: &Desired, a: &str, epoch: u64) -> Ack {
-    let generation = d.agent(&id(a)).generation;
+    let generation = d.agent(&id(a), Component::test_uid(a)).generation;
     Ack {
         epoch,
         received: generation,
@@ -417,70 +429,16 @@ impl crate::desired::link::Wanting for Helpers {
     ) -> std::collections::BTreeMap<Component, Arc<dyn crate::desired::link::StandingDial>> {
         view.agents()
             .into_iter()
-            .map(|(a, _)| {
+            .map(|(agent, uid)| {
                 let dial: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Silent);
-                (Component::Helper(a), dial)
+                (Component::Helper { agent, uid }, dial)
             })
             .collect()
-    }
-
-    fn dial(
-        &self,
-        c: &Component,
-        view: &dyn EnrollmentView,
-    ) -> Option<Arc<dyn crate::desired::link::StandingDial>> {
-        match c {
-            Component::Helper(a) if view.agent_uid(a).is_some() => Some(Arc::new(Silent)),
-            _ => None,
-        }
-    }
-}
-
-/// A view the test replaces, as a reload replaces the live one.
-struct Swap(std::sync::RwLock<Arc<dyn EnrollmentView>>);
-
-impl Swap {
-    fn now(&self) -> Arc<dyn EnrollmentView> {
-        Arc::clone(&self.0.read().unwrap())
-    }
-
-    fn set(&self, v: impl EnrollmentView + 'static) {
-        *self.0.write().unwrap() = Arc::new(v);
-    }
-}
-
-impl EnrollmentView for Swap {
-    fn agent_uid(&self, a: &AgentId) -> Option<u32> {
-        self.now().agent_uid(a)
-    }
-
-    fn agents(&self) -> Vec<(AgentId, u32)> {
-        self.now().agents()
-    }
-
-    fn is_enrolled(&self, uid: u32) -> bool {
-        self.now().is_enrolled(uid)
-    }
-
-    fn contained(&self, uid: u32) -> bool {
-        self.now().contained(uid)
-    }
-
-    fn contained_uids(&self) -> BTreeSet<u32> {
-        self.now().contained_uids()
-    }
-
-    fn unresolved(&self, uid: u32) -> bool {
-        self.now().unresolved(uid)
-    }
-
-    fn board(&self, a: &AgentId) -> bool {
-        self.now().board(a)
     }
 }
 
 fn helper(a: &str) -> Component {
-    Component::Helper(id(a))
+    Component::helper_named(a)
 }
 
 /// Hobi's helper linked with a working task of his, then hobi unenrolled at the reconcile
@@ -495,7 +453,7 @@ fn unenrolled_with_a_working_run() -> (
     let (_cuts, desired) = control();
     let store = Arc::new(over_control(&tasks, &desired));
     let t = working_task(&store, Tasker::Uid(BOB));
-    let view = Arc::new(Swap(std::sync::RwLock::new(Arc::new(three()))));
+    let view = Arc::new(Swap::over(three()));
     let links = crate::desired::link::Links::new(
         Arc::clone(&desired),
         Arc::clone(&store),
@@ -512,50 +470,14 @@ fn unenrolled_with_a_working_run() -> (
 }
 
 #[tokio::test]
-async fn an_unenrolled_agents_helper_owes_the_cut_of_its_working_run_before_it_is_judged() {
+async fn an_unenrolled_agent_and_its_helper_are_gone_at_once_with_nothing_held_for_them() {
     let (desired, _store, t, links) = unenrolled_with_a_working_run();
-    assert!(desired.owed_of(&t).unwrap().contains(&helper("hobi")));
-    let projected = desired.member(&helper("hobi")).borrow().stopped.clone();
-    assert_eq!(
-        projected,
-        [maknae_proto::desired::Resource::Task(run(t, 1))]
-    );
-    assert_eq!(links.retiring(), [helper("hobi")].into());
-    assert!(links.running().contains(&helper("hobi")));
-    assert!(
-        !desired.held().contains(&agent("hobi")),
-        "its session has ended"
-    );
-}
-
-#[tokio::test]
-async fn an_unenrolled_agent_loses_its_helper_link_once_its_cuts_are_applied() {
-    let (desired, _store, t, links) = unenrolled_with_a_working_run();
-    apply_all(&desired, &helper("hobi"), desired.epoch());
-    assert!(!desired
-        .owed_of(&t)
-        .unwrap_or_default()
-        .contains(&helper("hobi")));
-    links.tick();
-    assert!(links.retiring().is_empty());
     assert!(!links.running().contains(&helper("hobi")));
-    assert!(!desired.held().contains(&helper("hobi")));
-}
-
-#[tokio::test]
-async fn an_unenrolled_agents_silent_helper_is_retired_at_the_missed_bound() {
-    let (desired, _store, t, links) = unenrolled_with_a_working_run();
-    for _ in 1..maknae_proto::desired::CONTROL_MISSED_MAX {
-        links.tick();
-    }
-    assert_eq!(links.retiring(), [helper("hobi")].into());
-    links.tick();
-    assert!(links.retiring().is_empty());
-    assert!(!desired.held().contains(&helper("hobi")));
-    assert!(!desired
-        .owed_of(&t)
-        .unwrap_or_default()
-        .contains(&helper("hobi")));
+    let held = desired.held();
+    assert!(!held.contains(&helper("hobi")));
+    assert!(!held.contains(&agent("hobi")));
+    let owed = desired.owed_of(&t).unwrap_or_default();
+    assert!(!owed.contains(&helper("hobi")) && !owed.contains(&agent("hobi")));
 }
 
 #[test]

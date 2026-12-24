@@ -34604,7 +34604,7 @@ mod agent_listener_tests {
         /// The control block of a state poll sent with `ack` and answered at `generation`.
         fn delivered(generation: u64, ack: Ack) -> Option<maknae_audit_append::ControlAudit> {
             Some(maknae_audit_append::ControlAudit {
-                component: "agent-hobi".into(),
+                component: "agent-hobi-2001".into(),
                 generation,
                 received: Some(ack.received),
                 applied: match ack.applied {
@@ -34905,7 +34905,7 @@ mod agent_listener_tests {
             let emit = Arc::new(Recorder::default());
             let agents = admission(&fx);
             stopped_for_hobi(&fx);
-            let state = fx.reloader.desired.agent(&hobi());
+            let state = fx.reloader.desired.agent(&hobi(), HOBI_UID);
             let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
                 .with_lifetime(Duration::from_millis(1));
             std::thread::sleep(Duration::from_millis(5));
@@ -34981,7 +34981,11 @@ mod agent_listener_tests {
             assert_eq!(down(&mut hobi).await, None);
             until("the session has ended", || endings(&emit).len() == 1).await;
             stop_listening(run).await;
-            let generation = fx.reloader.desired.agent(&super::hobi()).generation;
+            let generation = fx
+                .reloader
+                .desired
+                .agent(&super::hobi(), HOBI_UID)
+                .generation;
             assert_eq!(
                 state_polls(&emit),
                 [
@@ -36741,7 +36745,6 @@ mod task_sweep_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_close_the_boot_sweep_makes_is_owed_by_every_member_that_routes_it() {
         use crate::desired::Component;
-        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
         let (tx, _members) = tokio::sync::mpsc::unbounded_channel();
         let dial: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Duplexes(tx));
         let clock = Arc::new(ManualClock::at(1_000));
@@ -36750,7 +36753,7 @@ mod task_sweep_tests {
             Arc::new(hobi_enrolled()),
             vec![
                 (Component::Egress, Arc::clone(&dial)),
-                (Component::Helper(hobi.clone()), dial),
+                (Component::helper_named("hobi"), dial),
             ],
         );
         let lost = working(&b.tasks, "hobi", Tasker::Uid(1000));
@@ -36764,8 +36767,8 @@ mod task_sweep_tests {
             b.desired.owed_of(&lost),
             Some(
                 [
-                    Component::Agent(hobi.clone()),
-                    Component::Helper(hobi),
+                    Component::agent_named("hobi"),
+                    Component::helper_named("hobi"),
                     Component::Egress
                 ]
                 .into()
@@ -36829,7 +36832,7 @@ mod task_sweep_tests {
         b.boot(&Trail::new(0)).await;
         assert!(b
             .desired
-            .agent(&hobi)
+            .agent(&hobi, 2001)
             .stopped
             .contains(&AgentResource::Agent));
         let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())

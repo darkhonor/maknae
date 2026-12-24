@@ -1,7 +1,7 @@
 //! `Desired`: cuts, retirement, generations and the control store.
 use super::*;
 use crate::task::Contained;
-use crate::task_store::{Fail, MemTaskBlobs};
+use crate::task_store::{Fail, MemTaskBlobs, TaskBlobs};
 use maknae_proto::{TaskClose, TaskId};
 use std::time::Duration;
 
@@ -90,8 +90,8 @@ fn one_cut() -> (MemTaskBlobs, Desired) {
 #[test]
 fn a_component_is_named_and_ordered_by_its_kind() {
     let named = [
-        (Component::Agent(id("hobi")), "agent-hobi"),
-        (Component::Helper(id("hobi")), "helper-hobi"),
+        (Component::agent_named("hobi"), "agent-hobi-2001"),
+        (Component::helper_named("hobi"), "helper-hobi-2001"),
         (Component::Runner(Audience::People), "runner-people"),
         (Component::Runner(Audience::Agents), "runner-agents"),
         (Component::PersonHelper(1000), "person-1000"),
@@ -106,10 +106,17 @@ fn a_component_is_named_and_ordered_by_its_kind() {
     shuffled.reverse();
     shuffled.sort();
     assert_eq!(shuffled, sorted);
-    assert!(Component::Agent(id("hobi")) < Component::Agent(id("jin")));
+    assert!(Component::agent_named("hobi") < Component::agent_named("jin"));
+    let moved = Component::Agent {
+        agent: AgentId::parse("hobi").unwrap(),
+        uid: 2009,
+    };
+    assert_ne!(moved, Component::agent_named("hobi"));
+    assert_eq!(moved.name(), "agent-hobi-2009");
+    assert!(Component::agent_named("hobi") < moved);
     assert!(Component::PersonHelper(1000) < Component::PersonHelper(1001));
     assert_eq!(
-        Component::Helper(id("hobi")).cmp(&Component::Helper(id("hobi"))),
+        Component::helper_named("hobi").cmp(&Component::helper_named("hobi")),
         std::cmp::Ordering::Equal
     );
 }
@@ -330,18 +337,18 @@ fn a_component_added_later_is_owed_every_stored_cut_routed_to_it() {
     let changes = d.reconcile(
         [
             Component::Egress,
-            Component::Helper(id("hobi")),
+            Component::helper_named("hobi"),
             Component::PersonHelper(1000),
         ]
         .into(),
     );
     assert_eq!(
         owed(&d, 1),
-        [Component::Helper(id("hobi")), Component::Egress].into()
+        [Component::helper_named("hobi"), Component::Egress].into()
     );
     assert_eq!(owed(&d, 2), [Component::Egress].into());
     assert_eq!(
-        state(&d, &Component::Helper(id("hobi"))),
+        state(&d, &Component::helper_named("hobi")),
         (1, vec![Resource::Task(run(1, 1))])
     );
     assert_eq!(changes.len(), 1, "{changes:?}");
@@ -349,30 +356,39 @@ fn a_component_added_later_is_owed_every_stored_cut_routed_to_it() {
 }
 
 #[test]
-fn a_component_that_is_dropped_owes_nothing_and_keeps_its_generation() {
+fn a_component_that_is_dropped_has_nothing_kept_for_it_and_returns_owing_afresh() {
     let (blobs, d) = one_cut();
+    d.save().unwrap();
+    assert!(blobs.names().unwrap().contains(&"egress".to_owned()));
     d.reconcile([Component::Proxy].into());
     assert_eq!(owed(&d, 1), [Component::Proxy].into());
+    assert!(!d.published_for_test().contains(&Component::Egress));
     d.publish(
         &working(&[run(1, 1), run(2, 1)]),
         vec![cut_of("hobi", 2, 1)],
     );
     assert_eq!(owed(&d, 2), [Component::Proxy].into());
-    assert_eq!(state(&d, &Component::Egress).0, 1, "not published to");
     d.save().unwrap();
+    assert!(!blobs.names().unwrap().contains(&"egress".to_owned()));
     let again = open(&blobs, EPOCH + 1);
+    assert!(!again.published_for_test().contains(&Component::Egress));
     again.reconcile(egress_proxy());
+    assert_eq!(owed(&again, 1), egress_proxy());
+    assert_eq!(owed(&again, 2), egress_proxy());
     assert_eq!(
-        state(&again, &Component::Egress).0,
-        2,
-        "counts on from its own"
+        state(&again, &Component::Egress),
+        (
+            1,
+            vec![Resource::Task(run(1, 1)), Resource::Task(run(2, 1))]
+        ),
+        "it starts from nothing and is sent what it owes"
     );
 }
 
 #[test]
 fn three_hundred_stops_with_one_member_never_up_fold_for_that_member_alone() {
     let (_blobs, d) = fresh();
-    let hobi = Component::Helper(id("hobi"));
+    let hobi = Component::helper_named("hobi");
     d.reconcile([hobi.clone(), Component::Egress, Component::Proxy].into());
     let runs: Vec<TaskRun> = (0..300).map(|n| run(n, 1)).chain([run(999, 1)]).collect();
     for n in 0..300 {
@@ -413,7 +429,7 @@ fn three_hundred_stops_with_one_member_never_up_fold_for_that_member_alone() {
 #[test]
 fn a_backlog_takes_the_later_cuts_of_its_agent_in_place_of_owed() {
     let (_blobs, d) = fresh();
-    let hobi = Component::Helper(id("hobi"));
+    let hobi = Component::helper_named("hobi");
     d.reconcile([hobi.clone()].into());
     let cuts: Vec<NewCut> = (0..=OWED_FOLD_AT as u32)
         .map(|n| cut_of("hobi", n, 1))
@@ -437,7 +453,7 @@ fn a_backlog_takes_the_later_cuts_of_its_agent_in_place_of_owed() {
 fn a_projection_past_its_cap_is_coarsened_and_shrinks_on_acknowledgement() {
     use maknae_proto::desired::{AGENT_STOPPED_MAX, MEMBER_STOPPED_MAX};
     let (_blobs, d) = fresh();
-    let own = Component::Agent(id("hobi"));
+    let own = Component::agent_named("hobi");
     d.reconcile([own.clone(), Component::Egress].into());
     let held: BTreeMap<TaskId, crate::task::HeldRun> = (10_000
         ..10_000 + MEMBER_STOPPED_MAX as u32 - 300)
@@ -467,7 +483,10 @@ fn a_projection_past_its_cap_is_coarsened_and_shrinks_on_acknowledgement() {
         ..StopFacts::default()
     };
     d.publish(&facts, cuts);
-    assert_eq!(*d.agent(&id("hobi")).stopped, [AgentResource::Agent]);
+    assert_eq!(
+        *d.agent(&id("hobi"), Component::test_uid("hobi")).stopped,
+        [AgentResource::Agent]
+    );
     let member = state(&d, &Component::Egress).1;
     assert!(
         member.contains(&Resource::Agent("jin".into())),
@@ -480,8 +499,16 @@ fn a_projection_past_its_cap_is_coarsened_and_shrinks_on_acknowledgement() {
             "{c:?}"
         );
     }
-    assert_eq!(d.agent(&id("hobi")).stopped.len(), AGENT_STOPPED_MAX - 100);
-    assert!(!d.agent(&id("hobi")).stopped.contains(&AgentResource::Agent));
+    assert_eq!(
+        d.agent(&id("hobi"), Component::test_uid("hobi"))
+            .stopped
+            .len(),
+        AGENT_STOPPED_MAX - 100
+    );
+    assert!(!d
+        .agent(&id("hobi"), Component::test_uid("hobi"))
+        .stopped
+        .contains(&AgentResource::Agent));
     let member = state(&d, &Component::Egress).1;
     assert_eq!(
         member.len(),
@@ -500,7 +527,7 @@ fn an_unchanged_projection_keeps_its_generation() {
 #[test]
 fn each_component_counts_its_own_generations() {
     let (_blobs, d) = fresh();
-    let hobi = Component::Helper(id("hobi"));
+    let hobi = Component::helper_named("hobi");
     d.reconcile(
         [
             hobi.clone(),
@@ -717,8 +744,8 @@ fn publish_holds_no_lock_across_a_store_write() {
 fn site_reaches_every_component_by_injection() {
     let (_blobs, d) = fresh();
     let all: BTreeSet<Component> = [
-        Component::Agent(id("hobi")),
-        Component::Helper(id("hobi")),
+        Component::agent_named("hobi"),
+        Component::helper_named("hobi"),
         Component::Runner(Audience::People),
         Component::Runner(Audience::Agents),
         Component::PersonHelper(1000),
@@ -732,8 +759,11 @@ fn site_reaches_every_component_by_injection() {
         d.publish(&StopFacts::default(), Vec::new()).len(),
         all.len()
     );
-    assert_eq!(*d.agent(&id("hobi")).stopped, [AgentResource::Site]);
-    for c in all.iter().filter(|c| !matches!(c, Component::Agent(_))) {
+    assert_eq!(
+        *d.agent(&id("hobi"), Component::test_uid("hobi")).stopped,
+        [AgentResource::Site]
+    );
+    for c in all.iter().filter(|c| !matches!(c, Component::Agent { .. })) {
         assert_eq!(state(&d, c).1, [Resource::Site], "{c:?}");
     }
     assert_eq!(*d.kernel().borrow().clone(), [Resource::Site]);
@@ -850,7 +880,7 @@ fn a_restart_owes_nothing_again_to_the_components_it_held() {
 #[test]
 fn a_replacement_cut_keeps_what_the_lower_run_was_still_owed_unless_a_backlog_covers_it() {
     let (_blobs, d) = fresh();
-    let helper = Component::Helper(id("hobi"));
+    let helper = Component::helper_named("hobi");
     let mut held = egress_proxy();
     held.insert(helper.clone());
     d.reconcile(held);
@@ -916,7 +946,7 @@ fn one_taskers_stop_and_resubmit_loop_never_makes_the_site() {
 #[test]
 fn a_higher_run_of_an_acknowledged_task_replaces_the_lower_in_the_agents_memory() {
     let (_blobs, d) = fresh();
-    let hobi = Component::Agent(id("hobi"));
+    let hobi = Component::agent_named("hobi");
     d.reconcile([hobi.clone()].into());
     for r in [1, 2] {
         d.publish(&working(&[run(1, r)]), vec![cut_of("hobi", 1, r)]);
@@ -934,7 +964,7 @@ fn a_higher_run_of_an_acknowledged_task_replaces_the_lower_in_the_agents_memory(
     );
     assert_eq!(d.lock().acked[&hobi].runs.len(), 1);
     d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
-    let own = Component::Agent(hobi.clone());
+    let own = Component::agent_named("hobi");
     assert_eq!(state(&d, &own).1, [Resource::Task(run(1, 1))].to_vec());
     d.acknowledged(&own, &through(&d, &own));
     assert_eq!(
@@ -987,7 +1017,7 @@ fn folded(components: &[Component], agents: &[&str]) -> (MemTaskBlobs, Desired) 
 
 #[test]
 fn a_folded_backlog_is_stored_and_still_sends_that_agent_whole_after_a_restart() {
-    let hobi = Component::Helper(id("hobi"));
+    let hobi = Component::helper_named("hobi");
     let (blobs, d) = folded(std::slice::from_ref(&hobi), &["hobi"]);
     d.save().unwrap();
     let again = open(&blobs, EPOCH + 1);
@@ -998,7 +1028,7 @@ fn a_folded_backlog_is_stored_and_still_sends_that_agent_whole_after_a_restart()
 
 #[test]
 fn dropping_one_component_clears_its_backlog_entries_and_keeps_the_others() {
-    let hobi = Component::Helper(id("hobi"));
+    let hobi = Component::helper_named("hobi");
     let (_blobs, d) = folded(&[hobi.clone(), Component::Egress], &["hobi"]);
     d.reconcile([hobi.clone()].into());
     assert_eq!(d.lock().backlog, Backlog([(hobi, id("hobi"))].into()));
@@ -1015,7 +1045,7 @@ fn a_reconcile_saves_the_cuts_when_it_adds_or_drops_a_component_and_only_then() 
         [
             Component::Egress,
             Component::Proxy,
-            Component::Helper(id("hobi")),
+            Component::helper_named("hobi"),
         ]
         .into(),
     );

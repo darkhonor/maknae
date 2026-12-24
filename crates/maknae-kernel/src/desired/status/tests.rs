@@ -27,7 +27,7 @@ fn ticks(s: &Status, n: u32) -> Vec<Transition> {
 /// Egress and the proxy tracked, both having answered once and then missed nothing.
 fn both_answered() -> Status {
     let s = Status::default();
-    s.track(&egress_proxy(), &BTreeSet::new());
+    s.track(&egress_proxy());
     s.exchanged(&Component::Egress);
     s.exchanged(&Component::Proxy);
     assert!(s.tick().is_empty());
@@ -43,11 +43,11 @@ fn six_missed_exchanges_mark_the_channel_lost_once_and_one_exchange_recovers_it_
         got.extend(s.tick());
     }
     assert_eq!(got, [Transition::Lost(Component::Egress)]);
-    assert_eq!(s.channel(&Component::Egress), Some(Channel::Lost));
+    assert_eq!(s.lost(&Component::Egress), Some(true));
     s.exchanged(&Component::Proxy);
     assert!(s.tick().is_empty(), "lost once");
     s.exchanged(&Component::Egress);
-    assert_eq!(s.channel(&Component::Egress), Some(Channel::Ok));
+    assert_eq!(s.lost(&Component::Egress), Some(false));
     assert_eq!(s.drain(), [Transition::Recovered(Component::Egress)]);
     s.exchanged(&Component::Egress);
     assert!(s.drain().is_empty(), "recovered once");
@@ -60,8 +60,7 @@ fn five_do_not() {
         s.exchanged(&Component::Proxy);
         assert!(s.tick().is_empty());
     }
-    assert_eq!(s.misses(&Component::Egress), CONTROL_MISSED_MAX - 1);
-    assert_eq!(s.channel(&Component::Egress), Some(Channel::Ok));
+    assert_eq!(s.lost(&Component::Egress), Some(false));
     s.exchanged(&Component::Egress);
     assert!(
         s.drain().is_empty(),
@@ -77,11 +76,11 @@ fn every_member_silent_at_once_is_reported_as_the_kernels_channel_once() {
         [Transition::KernelLost],
         "the losses of that tick are replaced"
     );
-    assert_eq!(s.view()[3], "kernel_channel=lost");
+    assert_eq!(s.view()[2], "kernel_channel=lost");
     assert!(ticks(&s, 3).is_empty());
     s.exchanged(&Component::Proxy);
     assert_eq!(s.drain(), [Transition::KernelRecovered]);
-    assert_eq!(s.view()[3], "kernel_channel=ok");
+    assert_eq!(s.view()[2], "kernel_channel=ok");
     s.exchanged(&Component::Egress);
     assert!(
         s.drain().is_empty(),
@@ -112,95 +111,69 @@ fn a_member_lost_before_the_rest_is_reported_alone_and_the_kernel_after() {
 }
 
 #[test]
-fn a_member_never_reached_is_absent_and_never_lost() {
+fn a_member_that_never_answered_is_lost_at_the_sixth_miss() {
     let s = Status::default();
-    s.track(&set(&[Component::Proxy]), &BTreeSet::new());
-    assert_eq!(s.channel(&Component::Proxy), Some(Channel::Absent));
-    assert!(ticks(&s, CONTROL_MISSED_MAX * 3).is_empty());
-    assert_eq!(s.channel(&Component::Proxy), Some(Channel::Absent));
-    assert_eq!(
-        s.view(),
-        ["members=1", "absent=1", "lost=0", "kernel_channel=ok"]
-    );
-}
-
-#[test]
-fn an_absent_member_takes_no_part_in_the_kernel_channel_verdict() {
-    let s = Status::default();
-    s.track(&egress_proxy(), &BTreeSet::new());
-    s.exchanged(&Component::Egress);
-    assert!(s.tick().is_empty());
-    assert_eq!(ticks(&s, CONTROL_MISSED_MAX), [Transition::KernelLost]);
-    assert_eq!(s.channel(&Component::Proxy), Some(Channel::Absent));
-}
-
-#[test]
-fn a_retiring_component_is_counted_nowhere_and_judged_by_no_verdict() {
-    let s = Status::default();
-    s.track(&set(&[Component::Proxy]), &set(&[Component::Egress]));
-    s.exchanged(&Component::Proxy);
-    s.exchanged(&Component::Egress);
-    assert_eq!(
-        s.view(),
-        ["members=1", "absent=0", "lost=0", "kernel_channel=ok"]
-    );
-    s.exchanged(&Component::Proxy);
-    let mut got = s.tick();
-    for _ in 0..CONTROL_MISSED_MAX {
+    s.track(&egress_proxy());
+    for _ in 1..CONTROL_MISSED_MAX {
         s.exchanged(&Component::Proxy);
-        got.extend(s.tick());
+        assert!(s.tick().is_empty());
     }
-    assert!(got.is_empty(), "{got:?}");
-    assert_eq!(s.misses(&Component::Egress), CONTROL_MISSED_MAX);
-    s.exchanged(&Component::Egress);
-    assert!(s.drain().is_empty());
+    s.exchanged(&Component::Proxy);
+    assert_eq!(s.tick(), [Transition::Lost(Component::Egress)]);
+    assert_eq!(s.lost(&Component::Egress), Some(true));
 }
 
 #[test]
 fn a_component_no_longer_tracked_is_forgotten_and_an_untracked_answer_ignored() {
     let s = both_answered();
-    s.track(&set(&[Component::Proxy]), &BTreeSet::new());
-    assert_eq!(s.channel(&Component::Egress), None);
+    for _ in 0..CONTROL_MISSED_MAX {
+        s.exchanged(&Component::Proxy);
+        s.tick();
+    }
+    assert_eq!(s.lost(&Component::Egress), Some(true));
+    s.track(&set(&[Component::Proxy]));
+    assert_eq!(s.lost(&Component::Egress), None);
     s.exchanged(&Component::Egress);
-    assert_eq!(s.channel(&Component::Egress), None);
-    assert_eq!(s.misses(&Component::Egress), 0);
-    s.track(&egress_proxy(), &BTreeSet::new());
-    assert_eq!(s.channel(&Component::Egress), Some(Channel::Absent));
+    assert_eq!(s.lost(&Component::Egress), None);
+    assert!(s.drain().is_empty(), "an untracked answer recovers nothing");
+    s.track(&egress_proxy());
     assert_eq!(
-        s.channel(&Component::Proxy),
-        Some(Channel::Ok),
-        "one already judged keeps its standing"
+        s.lost(&Component::Egress),
+        Some(false),
+        "tracked again, it starts over"
     );
+    for _ in 1..CONTROL_MISSED_MAX {
+        s.exchanged(&Component::Proxy);
+        assert!(s.tick().is_empty(), "its old misses are gone");
+    }
 }
 
 #[test]
 fn status_shows_counts_and_never_a_members_name() {
     let s = Status::default();
-    let hobi = Component::Helper(id("hobi"));
+    let hobi = Component::Helper {
+        agent: id("hobi"),
+        uid: 2001,
+    };
     let answering = [
-        Component::Helper(id("jin")),
+        Component::Helper {
+            agent: id("jin"),
+            uid: 2002,
+        },
         Component::Egress,
         Component::Proxy,
     ];
     let mut tracked = set(&answering);
-    tracked.extend([
-        hobi.clone(),
-        Component::Runner(Audience::People),
-        Component::Runner(Audience::Agents),
-    ]);
-    s.track(&tracked, &BTreeSet::new());
-    s.exchanged(&hobi);
-    for _ in 0..=CONTROL_MISSED_MAX {
+    tracked.extend([hobi.clone(), Component::Runner(Audience::People)]);
+    s.track(&tracked);
+    for _ in 0..CONTROL_MISSED_MAX {
         for c in &answering {
             s.exchanged(c);
         }
         s.tick();
     }
     let view = s.view();
-    assert_eq!(
-        view,
-        ["members=6", "absent=2", "lost=1", "kernel_channel=ok"]
-    );
+    assert_eq!(view, ["members=5", "lost=2", "kernel_channel=ok"]);
     assert!(view
         .iter()
         .all(|l| !l.contains("hobi") && !l.contains("jin") && !l.contains("egress")));
@@ -350,7 +323,10 @@ async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled(
     let _recorder =
         maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
     notes.send(Note::Apply {
-        component: Component::Helper(id("hobi")),
+        component: Component::Helper {
+            agent: id("hobi"),
+            uid: 2001,
+        },
         generation: 4,
         reason: "failed: still-running".into(),
         code: None,
@@ -369,13 +345,12 @@ async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled(
     for t in [
         Transition::Lost(Component::Proxy),
         Transition::Recovered(Component::Proxy),
-        Transition::Retired(Component::Egress),
         Transition::KernelLost,
         Transition::KernelRecovered,
     ] {
         notes.send(Note::Channel(t));
     }
-    let recs = until_records(&kept, 6).await;
+    let recs = until_records(&kept, 5).await;
     let got: Vec<(&str, &str, &str, &str)> = recs.iter().map(recorded).collect();
     assert_eq!(
         got,
@@ -388,7 +363,6 @@ async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled(
             ),
             (CHANNEL_ACTION, "recorded", "lost", "recorded"),
             (CHANNEL_ACTION, "recorded", "recovered", "recorded"),
-            (CHANNEL_ACTION, "recorded", "retired", "recorded"),
             (CHANNEL_ACTION, "recorded", "lost", "recorded"),
             (CHANNEL_ACTION, "recorded", "recovered", "recorded"),
         ]
@@ -403,10 +377,9 @@ async fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled(
     assert_eq!(
         components,
         [
-            ("helper-hobi".into(), 4, None),
+            ("helper-hobi-2001".into(), 4, None),
             ("proxy".into(), 0, None),
             ("proxy".into(), 0, None),
-            ("egress".into(), 0, None),
             ("kernel".into(), 0, None),
             ("kernel".into(), 0, None),
         ]

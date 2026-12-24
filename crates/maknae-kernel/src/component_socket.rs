@@ -1563,7 +1563,7 @@ mod tests {
         }
         assert_eq!(
             f.links.desired().status().view(),
-            ["members=0", "absent=0", "lost=0", "kernel_channel=ok"]
+            ["members=0", "lost=0", "kernel_channel=ok"]
         );
     }
 

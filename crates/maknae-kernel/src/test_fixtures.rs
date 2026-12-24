@@ -13,6 +13,7 @@ use maknae_security::{
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::enrollment::EnrollmentView;
 use crate::workspace::{DecidesPinned, MountDecision, MountMode, PinnedPolicy, SubjectFacts};
 
 const US: &BasicPolicy = &BasicPolicy;
@@ -773,4 +774,51 @@ pub(crate) fn serve_once(
                 .await;
         }
     })
+}
+
+/// A view the test replaces, as a reload replaces the live one.
+pub(crate) struct Swap(std::sync::RwLock<std::sync::Arc<dyn EnrollmentView>>);
+
+impl Swap {
+    pub(crate) fn over(v: impl EnrollmentView + 'static) -> Self {
+        Self(std::sync::RwLock::new(std::sync::Arc::new(v)))
+    }
+
+    fn now(&self) -> std::sync::Arc<dyn EnrollmentView> {
+        std::sync::Arc::clone(&self.0.read().unwrap())
+    }
+
+    pub(crate) fn set(&self, v: impl EnrollmentView + 'static) {
+        *self.0.write().unwrap() = std::sync::Arc::new(v);
+    }
+}
+
+impl EnrollmentView for Swap {
+    fn agent_uid(&self, a: &maknae_config::AgentId) -> Option<u32> {
+        self.now().agent_uid(a)
+    }
+
+    fn agents(&self) -> Vec<(maknae_config::AgentId, u32)> {
+        self.now().agents()
+    }
+
+    fn is_enrolled(&self, uid: u32) -> bool {
+        self.now().is_enrolled(uid)
+    }
+
+    fn contained(&self, uid: u32) -> bool {
+        self.now().contained(uid)
+    }
+
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.now().contained_uids()
+    }
+
+    fn unresolved(&self, uid: u32) -> bool {
+        self.now().unresolved(uid)
+    }
+
+    fn board(&self, a: &maknae_config::AgentId) -> bool {
+        self.now().board(a)
+    }
 }

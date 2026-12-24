@@ -43,8 +43,8 @@ const EPOCH_DRAWS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Component {
-    Agent(AgentId),
-    Helper(AgentId),
+    Agent { agent: AgentId, uid: u32 },
+    Helper { agent: AgentId, uid: u32 },
     Runner(Audience),
     PersonHelper(u32),
     Egress,
@@ -54,8 +54,8 @@ pub enum Component {
 impl Component {
     pub fn name(&self) -> String {
         match self {
-            Component::Agent(a) => format!("agent-{}", a.as_str()),
-            Component::Helper(a) => format!("helper-{}", a.as_str()),
+            Component::Agent { agent, uid } => format!("agent-{}-{uid}", agent.as_str()),
+            Component::Helper { agent, uid } => format!("helper-{}-{uid}", agent.as_str()),
             Component::Runner(audience) => format!("runner-{}", audience.as_str()),
             Component::PersonHelper(uid) => format!("person-{uid}"),
             Component::Egress => "egress".into(),
@@ -63,10 +63,37 @@ impl Component {
         }
     }
 
+    /// The test agents' components, at the uids the test views enroll them at.
+    #[cfg(test)]
+    pub(crate) fn agent_named(name: &str) -> Component {
+        Component::Agent {
+            agent: AgentId::parse(name).unwrap(),
+            uid: Self::test_uid(name),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn helper_named(name: &str) -> Component {
+        Component::Helper {
+            agent: AgentId::parse(name).unwrap(),
+            uid: Self::test_uid(name),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_uid(name: &str) -> u32 {
+        match name {
+            "hobi" => 2001,
+            "jin" => 2002,
+            "suga" => 2003,
+            other => panic!("no test uid for {other}"),
+        }
+    }
+
     fn rank(&self) -> (u8, &str, u32) {
         match self {
-            Component::Agent(a) => (0, a.as_str(), 0),
-            Component::Helper(a) => (1, a.as_str(), 0),
+            Component::Agent { agent, uid } => (0, agent.as_str(), *uid),
+            Component::Helper { agent, uid } => (1, agent.as_str(), *uid),
             Component::Runner(Audience::People) => (2, "", 0),
             Component::Runner(Audience::Agents) => (2, "", 1),
             Component::PersonHelper(uid) => (3, "", *uid),
@@ -358,7 +385,7 @@ impl Inner {
 
     fn publish_to(&mut self, epoch: u64, c: &Component, cuts: &[Cut]) -> Option<Change> {
         let next = project(&self.facts, cuts, &self.backlog, c);
-        if let (Component::Agent(a), Projection::Agent(set)) = (c, &next) {
+        if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &next) {
             if let Some(acked) = self.acked.get_mut(a) {
                 acked.lifted(set);
             }
@@ -515,7 +542,7 @@ impl Desired {
                     cut.owed.remove(c);
                 }
                 inner.backlog.0.retain(|(b, _)| b != c);
-                if let Component::Agent(a) = c {
+                if let Component::Agent { agent: a, .. } = c {
                     inner.acked.remove(a);
                 }
             }
@@ -528,6 +555,19 @@ impl Desired {
             }
             if !dropped.is_empty() || !added.is_empty() {
                 inner.changed_cuts();
+            }
+            let gone: Vec<Component> = inner
+                .published
+                .keys()
+                .chain(inner.stored.keys())
+                .filter(|c| !held.contains(c))
+                .cloned()
+                .collect();
+            for c in gone {
+                inner.published.remove(&c);
+                inner.stored.remove(&c);
+                inner.unrecorded.remove(&c);
+                inner.dirty.insert(c);
             }
             inner.held = held;
             inner.fold();
@@ -629,8 +669,11 @@ impl Desired {
         self.lock().published(self.epoch, c).generation
     }
 
-    pub fn agent(&self, a: &AgentId) -> Arc<State<AgentResource>> {
-        let c = Component::Agent(a.clone());
+    pub fn agent(&self, a: &AgentId, uid: u32) -> Arc<State<AgentResource>> {
+        let c = Component::Agent {
+            agent: a.clone(),
+            uid,
+        };
         Arc::clone(&self.lock().published(self.epoch, &c).agent)
     }
 
@@ -660,7 +703,7 @@ impl Desired {
                 Acked::Passed { to }
             } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
                 let content = p.content.clone();
-                if let (Component::Agent(a), Projection::Agent(set)) = (c, &content) {
+                if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &content) {
                     if inner.held.contains(c) {
                         let at = Instant::now();
                         inner.acked.entry(a.clone()).or_default().remember(set, at);
@@ -741,24 +784,6 @@ impl Desired {
         &self.status
     }
 
-    /// Whether `c` still owes a cut or a backlog entry.
-    pub(crate) fn owes(&self, c: &Component) -> bool {
-        let inner = self.lock();
-        inner.cuts.values().any(|cut| cut.owed.contains(c))
-            || inner.backlog.0.iter().any(|(b, _)| b == c)
-    }
-
-    /// Every component a stored cut or backlog entry is owed by.
-    pub(crate) fn owing(&self) -> BTreeSet<Component> {
-        let inner = self.lock();
-        inner
-            .cuts
-            .values()
-            .flat_map(|cut| cut.owed.iter().cloned())
-            .chain(inner.backlog.0.iter().map(|(c, _)| c.clone()))
-            .collect()
-    }
-
     /// What a request from `agent` other than its poll, read at `arrived`, acts under: a stop
     /// of the whole site or agent it acknowledged by then while that stop is still in force,
     /// else the acknowledged run of the task it cites, unless that task now works at a higher run.
@@ -789,6 +814,25 @@ impl Desired {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn owes(&self, c: &Component) -> bool {
+        let inner = self.lock();
+        inner.cuts.values().any(|cut| cut.owed.contains(c))
+            || inner.backlog.0.iter().any(|(b, _)| b == c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_for_test(&self) -> BTreeSet<Component> {
+        let inner = self.lock();
+        inner
+            .published
+            .keys()
+            .chain(inner.stored.keys())
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn held(&self) -> BTreeSet<Component> {
         self.lock().held.clone()
     }
@@ -850,18 +894,27 @@ impl Desired {
             .component_writer
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let dirty: Vec<(Component, u64, Projection)> = {
+        let (dirty, gone): (Vec<(Component, u64, Projection)>, Vec<Component>) = {
             let mut inner = self.lock();
-            let dirty = std::mem::take(&mut inner.dirty);
-            dirty
+            let (kept, gone): (Vec<Component>, Vec<Component>) = std::mem::take(&mut inner.dirty)
+                .into_iter()
+                .partition(|c| inner.published.contains_key(c));
+            let dirty = kept
                 .into_iter()
                 .filter_map(|c| {
                     let p = inner.published.get(&c)?;
                     Some((c, p.generation, p.content.clone()))
                 })
-                .collect()
+                .collect();
+            (dirty, gone)
         };
         let mut failed = None;
+        for c in gone {
+            if let Err(e) = self.blobs.delete(&c.name()) {
+                self.lock().dirty.insert(c);
+                failed.get_or_insert(e);
+            }
+        }
         for (c, generation, content) in dirty {
             let written = store::encode_component(&c, generation, &content)
                 .and_then(|plain| self.blobs.save(&c.name(), &plain));
@@ -919,7 +972,7 @@ impl Desired {
 
 pub(crate) fn ring(tasks: &TaskStore, changes: &[Change]) {
     for change in changes {
-        if let Component::Agent(a) = &change.component {
+        if let Component::Agent { agent: a, .. } = &change.component {
             tasks.ring(a);
         }
     }

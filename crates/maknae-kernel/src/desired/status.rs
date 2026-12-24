@@ -1,6 +1,6 @@
-//! Which linked components still answer (#875): a component that has answered and then misses
-//! `CONTROL_MISSED_MAX` exchanges is lost; when every one that has answered is lost, the kernel's
-//! own channel is. Counts only reach `admin.status`; the records and the journal name the member.
+//! Which linked components still answer (#875): a component that misses `CONTROL_MISSED_MAX`
+//! exchanges is lost; when every one is lost, the kernel's own channel is. Counts only reach
+//! `admin.status`; the records and the journal name the member.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -11,19 +11,10 @@ use tokio::sync::{mpsc, Notify};
 
 use super::{Change, Component, Desired};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Channel {
-    /// No answer since this kernel started.
-    Absent,
-    Ok,
-    Lost,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transition {
     Lost(Component),
     Recovered(Component),
-    Retired(Component),
     KernelLost,
     KernelRecovered,
 }
@@ -33,7 +24,6 @@ impl Transition {
         match self {
             Transition::Lost(c) => (c.name(), "lost"),
             Transition::Recovered(c) => (c.name(), "recovered"),
-            Transition::Retired(c) => (c.name(), "retired"),
             Transition::KernelLost => ("kernel".into(), "lost"),
             Transition::KernelRecovered => ("kernel".into(), "recovered"),
         }
@@ -42,24 +32,11 @@ impl Transition {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Entry {
-    answered: bool,
     heard: bool,
     misses: u32,
     lost: bool,
     /// Its loss was recorded under its own name, not as the kernel's channel.
     reported: bool,
-    /// Kept only to deliver what it still owes: counted nowhere, judged by no verdict.
-    retiring: bool,
-}
-
-impl Entry {
-    fn channel(&self) -> Channel {
-        match (self.answered, self.lost) {
-            (false, _) => Channel::Absent,
-            (true, false) => Channel::Ok,
-            (true, true) => Channel::Lost,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -81,16 +58,13 @@ impl Status {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The components judged: `wanted` as members, `retiring` only for its miss count. One
-    /// already judged keeps its standing; one no longer named is forgotten.
-    pub(crate) fn track(&self, wanted: &BTreeSet<Component>, retiring: &BTreeSet<Component>) {
+    /// The members judged. One already judged keeps its standing; one no longer named is
+    /// forgotten.
+    pub(crate) fn track(&self, members: &BTreeSet<Component>) {
         let mut inner = self.lock();
-        inner
-            .entries
-            .retain(|c, _| wanted.contains(c) || retiring.contains(c));
-        for c in wanted.iter().chain(retiring) {
-            let entry = inner.entries.entry(c.clone()).or_default();
-            entry.retiring = !wanted.contains(c);
+        inner.entries.retain(|c, _| members.contains(c));
+        for c in members {
+            inner.entries.entry(c.clone()).or_default();
         }
     }
 
@@ -102,14 +76,10 @@ impl Status {
             return;
         };
         let was = *entry;
-        entry.answered = true;
-        entry.heard = true;
-        entry.misses = 0;
-        entry.lost = false;
-        entry.reported = false;
-        if was.retiring {
-            return;
-        }
+        *entry = Entry {
+            heard: true,
+            ..Entry::default()
+        };
         let transition = match (kernel_lost, was.lost && was.reported) {
             (true, _) => {
                 inner.kernel_lost = false;
@@ -132,15 +102,12 @@ impl Status {
                 continue;
             }
             entry.misses = entry.misses.saturating_add(1);
-            if entry.answered && !entry.lost && entry.misses >= CONTROL_MISSED_MAX {
+            if !entry.lost && entry.misses >= CONTROL_MISSED_MAX {
                 entry.lost = true;
-                if !entry.retiring {
-                    lost.push(c.clone());
-                }
+                lost.push(c.clone());
             }
         }
-        let judged = inner.entries.values().filter(|e| !e.retiring && e.answered);
-        let all_lost = judged.clone().count() > 0 && judged.clone().all(|e| e.lost);
+        let all_lost = !inner.entries.is_empty() && inner.entries.values().all(|e| e.lost);
         let mut transitions = std::mem::take(&mut inner.pending);
         if all_lost && !inner.kernel_lost && !lost.is_empty() {
             inner.kernel_lost = true;
@@ -165,24 +132,17 @@ impl Status {
         self.woken.notified().await;
     }
 
-    pub(crate) fn misses(&self, c: &Component) -> u32 {
-        self.lock().entries.get(c).map_or(0, |e| e.misses)
-    }
-
     #[cfg(test)]
-    pub(crate) fn channel(&self, c: &Component) -> Option<Channel> {
-        self.lock().entries.get(c).map(Entry::channel)
+    pub(crate) fn lost(&self, c: &Component) -> Option<bool> {
+        self.lock().entries.get(c).map(|e| e.lost)
     }
 
     /// `admin.status`'s control lines; counts only.
     pub fn view(&self) -> Vec<String> {
         let inner = self.lock();
-        let members = inner.entries.values().filter(|e| !e.retiring);
-        let count = |want: Channel| members.clone().filter(|e| e.channel() == want).count();
         vec![
-            format!("members={}", members.clone().count()),
-            format!("absent={}", count(Channel::Absent)),
-            format!("lost={}", count(Channel::Lost)),
+            format!("members={}", inner.entries.len()),
+            format!("lost={}", inner.entries.values().filter(|e| e.lost).count()),
             format!(
                 "kernel_channel={}",
                 if inner.kernel_lost { "lost" } else { "ok" }

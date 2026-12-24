@@ -598,7 +598,7 @@ fn a_close_that_cannot_be_stored_keeps_its_cut() {
 #[test]
 fn a_stop_ends_a_three_level_chain_at_once() {
     let (_cuts, desired) = control();
-    let suga = Component::Agent(id("suga"));
+    let suga = Component::agent_named("suga");
     desired.reconcile([suga.clone()].into());
     let tasks = MemTaskBlobs::default();
     let store = over_control(&tasks, &desired);
@@ -617,7 +617,7 @@ fn a_stop_ends_a_three_level_chain_at_once() {
     assert!(store.working(&t3, &id("suga"), SUGA).is_err());
     desired.refresh(&store, &three());
     assert!(desired
-        .agent(&id("suga"))
+        .agent(&id("suga"), Component::test_uid("suga"))
         .stopped
         .contains(&maknae_proto::desired::AgentResource::Task(run(t3, 1))));
     apply_all(&desired, &suga, 1);

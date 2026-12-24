@@ -9,7 +9,6 @@ use maknae_audit_append::AuditEmit;
 use maknae_config::RuntimeMode;
 use maknae_proto::desired::{
     Ack, Applied, ApplyFailure, Resource, StandingDown, StandingUp, State, APPLY_LATE_AFTER,
-    CONTROL_MISSED_MAX,
 };
 use maknae_proto::launch_wire::encode_frame;
 use maknae_proto::run_order::RunUp;
@@ -18,7 +17,7 @@ use maknae_vault::framed::{read_framed, write_framed};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::Instant;
 
-use super::status::{ControlTrail, Note, Notes, Transition};
+use super::status::{ControlTrail, Note, Notes};
 use super::{Acked, Component, Desired};
 use crate::enrollment::EnrollmentView;
 use crate::launch_order::{BoxFuture, Launching, MemberDial, OrderIo};
@@ -75,11 +74,11 @@ impl StandingDial for PlaneEndpoint {
 /// The frame a member reads first, or `None` where the endpoint serves only the session.
 fn opening(c: &Component) -> Option<Vec<u8>> {
     match c {
-        Component::Runner(_) | Component::Helper(_) => {
+        Component::Runner(_) | Component::Helper { .. } => {
             encode_frame(&RunUp::Control).ok().map(|f| f.to_vec())
         }
         Component::Egress => encode_frame(&EgressOrder::Control).ok().map(|f| f.to_vec()),
-        Component::Proxy | Component::Agent(_) | Component::PersonHelper(_) => None,
+        Component::Proxy | Component::Agent { .. } | Component::PersonHelper(_) => None,
     }
 }
 
@@ -105,7 +104,11 @@ pub(crate) fn wanted(
                 wanted.insert(Component::Runner(maknae_vault::Audience::Agents));
             }
             RuntimeMode::Rootless => {
-                wanted.extend(view.agents().into_iter().map(|(a, _)| Component::Helper(a)));
+                wanted.extend(
+                    view.agents()
+                        .into_iter()
+                        .map(|(agent, uid)| Component::Helper { agent, uid }),
+                );
             }
         }
     }
@@ -138,11 +141,9 @@ fn helper_dial(
     Some(Arc::new(OrderEndpoint(target.dial()?)))
 }
 
-/// What the links follow: the members wanted now, and a dial for one no longer wanted that
-/// still owes a cut.
+/// What the links follow: the members wanted now, each with its dial.
 pub(crate) trait Wanting: Send + Sync {
     fn wanted(&self, view: &dyn EnrollmentView) -> BTreeMap<Component, Arc<dyn StandingDial>>;
-    fn dial(&self, c: &Component, view: &dyn EnrollmentView) -> Option<Arc<dyn StandingDial>>;
 }
 
 /// The dials to the daemon's members, which exist once the control plane's client does.
@@ -153,13 +154,13 @@ pub(crate) struct Dials {
 }
 
 impl Dials {
-    fn of(&self, c: &Component, uid: Option<u32>) -> Option<Arc<dyn StandingDial>> {
+    fn of(&self, c: &Component) -> Option<Arc<dyn StandingDial>> {
         match c {
             Component::Runner(audience) => runner_dial(&self.launching, *audience),
-            Component::Helper(agent) => helper_dial(&self.launching, agent, uid?),
+            Component::Helper { agent, uid } => helper_dial(&self.launching, agent, *uid),
             Component::Egress => self.egress.clone(),
             Component::Proxy => self.proxy.clone(),
-            Component::Agent(_) | Component::PersonHelper(_) => None,
+            Component::Agent { .. } | Component::PersonHelper(_) => None,
         }
     }
 }
@@ -168,7 +169,6 @@ impl Dials {
 struct Late {
     dials: Arc<OnceLock<Dials>>,
     c: Component,
-    uid: Option<u32>,
 }
 
 impl StandingDial for Late {
@@ -177,7 +177,7 @@ impl StandingDial for Late {
             let dial = self
                 .dials
                 .get()
-                .and_then(|d| d.of(&self.c, self.uid))
+                .and_then(|d| d.of(&self.c))
                 .ok_or("no dial to the member yet")?;
             dial.open().await
         })
@@ -231,11 +231,10 @@ impl Members {
             .mode
     }
 
-    fn late(&self, c: Component, uid: Option<u32>) -> Arc<dyn StandingDial> {
+    fn late(&self, c: Component) -> Arc<dyn StandingDial> {
         Arc::new(Late {
             dials: Arc::clone(&self.dials),
             c,
-            uid,
         })
     }
 }
@@ -251,26 +250,11 @@ impl Wanting for Members {
             self.proxy.is_some() && served,
         )
         .into_iter()
-        .filter_map(|c| {
-            let dial = self.dial(&c, view)?;
-            Some((c, dial))
+        .map(|c| {
+            let dial = self.late(c.clone());
+            (c, dial)
         })
         .collect()
-    }
-
-    fn dial(&self, c: &Component, view: &dyn EnrollmentView) -> Option<Arc<dyn StandingDial>> {
-        let uid = match c {
-            Component::Runner(_) => self.launcher.then_some(None),
-            Component::Helper(agent) => self
-                .launcher
-                .then(|| view.agent_uid(agent))
-                .flatten()
-                .map(Some),
-            Component::Egress => self.egress.map(|_| None),
-            Component::Proxy => self.proxy.map(|_| None),
-            Component::Agent(_) | Component::PersonHelper(_) => None,
-        }?;
-        Some(self.late(c.clone(), uid))
     }
 }
 
@@ -282,10 +266,6 @@ pub(crate) struct Fixed(pub(crate) BTreeMap<Component, Arc<dyn StandingDial>>);
 impl Wanting for Fixed {
     fn wanted(&self, _: &dyn EnrollmentView) -> BTreeMap<Component, Arc<dyn StandingDial>> {
         self.0.clone()
-    }
-
-    fn dial(&self, c: &Component, _: &dyn EnrollmentView) -> Option<Arc<dyn StandingDial>> {
-        self.0.get(c).cloned()
     }
 }
 
@@ -542,7 +522,6 @@ async fn link(c: Component, dial: Arc<dyn StandingDial>, desired: Arc<Desired>, 
 struct Held {
     running: BTreeMap<Component, AbortOnDrop>,
     wanted: BTreeSet<Component>,
-    retiring: BTreeSet<Component>,
     seated: BTreeMap<u32, (u64, Arc<tokio::sync::Notify>)>,
     seats: u64,
 }
@@ -600,48 +579,17 @@ impl Links {
     }
 
     /// Publishes inline what the stores say, then starts a link for each new component, keeps
-    /// an unchanged one, keeps one no longer wanted while it owes a cut, and passes the held
-    /// set, with each enrolled agent's own session and each seated person's helper, to
-    /// `Desired::reconcile`.
+    /// an unchanged one, ends one no longer wanted, and passes the held set, with each enrolled
+    /// agent's own session and each seated person's helper, to `Desired::reconcile`.
     pub(crate) fn reconcile(&self, wanted: BTreeMap<Component, Arc<dyn StandingDial>>) {
         self.desired.refresh(&self.tasks, &*self.view);
-        let agents: BTreeSet<Component> = self
+        let agents = self
             .view
             .agents()
             .into_iter()
-            .map(|(a, _)| Component::Agent(a))
-            .collect();
+            .map(|(agent, uid)| Component::Agent { agent, uid });
         let mut held = self.lock();
-        let next: BTreeSet<Component> = wanted.keys().cloned().chain(agents).collect();
-        let earlier: BTreeSet<Component> = self
-            .desired
-            .held()
-            .into_iter()
-            .chain(self.desired.owing())
-            .chain(held.retiring.iter().cloned())
-            .collect();
-        let mut retired = Vec::new();
-        for c in earlier.difference(&next) {
-            let kept = match c {
-                Component::Agent(_) | Component::PersonHelper(_) => false,
-                Component::Helper(_)
-                | Component::Runner(_)
-                | Component::Egress
-                | Component::Proxy => self.desired.owes(c),
-            };
-            match kept {
-                true => {
-                    held.retiring.insert(c.clone());
-                }
-                false => {
-                    if held.retiring.remove(c) || held.wanted.contains(c) {
-                        retired.push(c.clone());
-                    }
-                }
-            }
-        }
-        held.retiring.retain(|c| !next.contains(c));
-        held.wanted = next;
+        held.wanted = wanted.keys().cloned().chain(agents).collect();
         for (c, dial) in &wanted {
             if !held.running.contains_key(c) {
                 let task = link(
@@ -653,42 +601,21 @@ impl Links {
                 held.running.insert(c.clone(), AbortOnDrop::spawn(task));
             }
         }
-        let retiring: Vec<Component> = held.retiring.iter().cloned().collect();
-        for c in retiring {
-            if held.running.contains_key(&c) {
-                continue;
-            }
-            if let Some(dial) = self.wanting.dial(&c, &*self.view) {
-                let task = link(
-                    c.clone(),
-                    dial,
-                    Arc::clone(&self.desired),
-                    self.notes.clone(),
-                );
-                held.running.insert(c, AbortOnDrop::spawn(task));
-            }
-        }
         self.settle(&mut held);
-        drop(held);
-        for c in retired {
-            self.notes.send(Note::Channel(Transition::Retired(c)));
-        }
     }
 
-    /// Ends every link for a component neither wanted nor retiring, and passes the held set.
+    /// Ends every link for a component no longer wanted, and passes the held set.
     fn settle(&self, held: &mut Held) {
         let Held {
             running,
             wanted,
-            retiring,
             seated,
             ..
         } = held;
-        running.retain(|c, _| wanted.contains(c) || retiring.contains(c));
-        self.desired.status().track(wanted, retiring);
+        running.retain(|c, _| wanted.contains(c));
+        self.desired.status().track(wanted);
         let all: BTreeSet<Component> = wanted
             .iter()
-            .chain(retiring.iter())
             .cloned()
             .chain(seated.keys().map(|uid| Component::PersonHelper(*uid)))
             .collect();
@@ -696,28 +623,9 @@ impl Links {
         super::ring(&self.tasks, &changes);
     }
 
-    /// One `CONTROL_POLL_EVERY`: the misses counted, and each retiring component that owes
-    /// nothing or has missed `CONTROL_MISSED_MAX` exchanges let go.
+    /// One `CONTROL_POLL_EVERY`: the misses counted, and each channel transition noted.
     pub(crate) fn tick(&self) {
-        let mut transitions = self.desired.status().tick();
-        let mut held = self.lock();
-        let gone: Vec<Component> = held
-            .retiring
-            .iter()
-            .filter(|c| {
-                !self.desired.owes(c) || self.desired.status().misses(c) >= CONTROL_MISSED_MAX
-            })
-            .cloned()
-            .collect();
-        if !gone.is_empty() {
-            for c in &gone {
-                held.retiring.remove(c);
-            }
-            self.settle(&mut held);
-        }
-        drop(held);
-        transitions.extend(gone.into_iter().map(Transition::Retired));
-        for t in transitions {
+        for t in self.desired.status().tick() {
             self.notes.send(Note::Channel(t));
         }
     }
@@ -753,11 +661,6 @@ impl Links {
     #[cfg(test)]
     pub(crate) fn running(&self) -> BTreeSet<Component> {
         self.lock().running.keys().cloned().collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retiring(&self) -> BTreeSet<Component> {
-        self.lock().retiring.clone()
     }
 }
 
