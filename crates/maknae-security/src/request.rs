@@ -47,7 +47,6 @@ pub const PLANE_CONTROL: &str = "control";
 
 /// Which `agent.control` operation the request is, stamped by the kernel from the control verb.
 pub const CONTEXT_CONTROL_OP: &str = "control_op";
-pub const CONTROL_OP_NOTICE_POLL: &str = "notice_poll";
 pub const CONTROL_OP_STATE_POLL: &str = "state_poll";
 
 /// The one action the control plane decides.

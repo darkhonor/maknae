@@ -29,8 +29,8 @@ pub use record::{
     ConnectionStatus, ControlAudit, EgressAudit, EgressStatus, GraphAudit, Integrity, LabelAudit,
     LaunchReportAudit, LaunchResultAudit, LineSpanAudit, MutationAudit, MutationEffectKind,
     MutationEffectRecord, MutationOperation, MutationOrigin, MutationPhase, MutationStatus,
-    NoticeAudit, Outcome, PageAudit, ProvenanceAudit, RefusedToolCall, RuleAudit, Source, Subject,
-    TierAudit, WebAudit, Where, NO_PEER_UID,
+    Outcome, PageAudit, ProvenanceAudit, RefusedToolCall, RuleAudit, Source, Subject, TierAudit,
+    WebAudit, Where, NO_PEER_UID,
 };
 pub use record::{BindingKind, ReachBasis, ReachWhy, RecordAgentReach, RecordBinding, RecordReach};
 pub use scan::ScanResult;

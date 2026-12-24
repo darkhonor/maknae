@@ -109,8 +109,6 @@ files = [
   # #609: the task store's binding of each task to its agent and uid, and the
   # submission order (PDP before store); a wrong arm hands an agent another's task.
   "crates/maknae-kernel/src/task.rs",
-  # #746: the agent notice queue's bounds; a wrong arm evicts a queued Stop or floods an agent.
-  "crates/maknae-kernel/src/notice.rs",
   # #628: the task store at rest; a wrong arm resets a counter or loads an unaudited task.
   "crates/maknae-kernel/src/task_store.rs",
   # #875: what each component must hold stopped, its generation and the cuts it owes; a
@@ -304,7 +302,7 @@ files = [
   "crates/maknae-proto/src/reach.rs",
   # #695: the board wire types; their decode-time bounds are the refusal control.
   "crates/maknae-proto/src/board.rs",
-  # #746: the agent control channel wire types; the reply cap and the notice bound are the controls.
+  # #746: the agent control channel wire types; the state reply's cap is the control.
   "crates/maknae-proto/src/control.rs",
   # #875: the desired-state wire; a wrong arm in `covering` runs a stopped unit of work, and the
   # list bounds are the refusal control.
@@ -1048,7 +1046,7 @@ why = "#470: RealPlane moved from bins/maknae/src/agent.rs as LoopPlane, unchang
 
 [[t3]]
 path = "crates/maknae-loop/src/control.rs"
-why = "#746, #875: the agent's control-channel client: it holds one session over a Dial to control.sock and sends each state poll on it, with no decision of its own. The reply is mapped by maknae_agent::notice::read_reply (T1); the one Control frame it writes, the state cap, the class check, the handshake bound and the reply wait are pinned against an in-process fake by a_poll_sends_one_control_frame_with_its_ack_and_no_task_and_reads_the_state, a_full_state_is_read_and_an_oversized_reply_is_undecodable, a_reply_of_another_class_is_undecodable, an_undecodable_control_frame_is_undecodable, notices_answering_a_state_poll_are_undecodable, a_connection_closed_before_or_within_its_reply_is_closed_not_undecodable, a_dial_failure_is_a_dial_failure, a_stalled_write_times_out_at_the_read_timeout, a_failed_write_is_a_write_failure, a_handshake_that_never_completes_fails_at_the_handshake_timeout and a_stalled_reply_times_out_within_the_control_wait; against the real kernel by maknae-kernel's tests/agent_daemon.rs"
+why = "#746, #875: the agent's control-channel client: it holds one session over a Dial to control.sock and sends each state poll on it, with no decision of its own. The reply is mapped by maknae_agent::notice::read_reply (T1); the one Control frame it writes, the state cap, the class check, the handshake bound and the reply wait are pinned against an in-process fake by a_poll_sends_one_control_frame_with_its_ack_and_no_task_and_reads_the_state, a_full_state_is_read_and_an_oversized_reply_is_undecodable, a_reply_of_another_class_is_undecodable, an_undecodable_control_frame_is_undecodable, a_connection_closed_before_or_within_its_reply_is_closed_not_undecodable, a_dial_failure_is_a_dial_failure, a_stalled_write_times_out_at_the_read_timeout, a_failed_write_is_a_write_failure, a_handshake_that_never_completes_fails_at_the_handshake_timeout and a_stalled_reply_times_out_within_the_control_wait; against the real kernel by maknae-kernel's tests/agent_daemon.rs"
 
 [[t3]]
 path = "crates/maknae-loop/src/task.rs"

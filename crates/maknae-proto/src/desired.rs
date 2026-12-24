@@ -241,8 +241,8 @@ mod tests {
     use crate::component::ComponentReply;
     use crate::launch_wire::{decode_frame, encode_frame, frame_len};
     use crate::{
-        control_state_cap, decode_control_down, encode_control_down, AgentNotice, ControlDown,
-        ProtoCodecError, StateResponse, PROTOCOL_VERSION,
+        control_state_cap, decode_control_down, encode_control_down, ControlDown, ProtoCodecError,
+        StateResponse, PROTOCOL_VERSION,
     };
     use ciborium::Value;
 
@@ -394,7 +394,7 @@ mod tests {
         out
     }
 
-    fn agent_down(state: State<AgentResource>) -> ControlDown<AgentNotice> {
+    fn agent_down(state: State<AgentResource>) -> ControlDown {
         ControlDown::State(StateResponse {
             protocol_version: PROTOCOL_VERSION,
             result: Ok(state),
@@ -416,13 +416,13 @@ mod tests {
         let full = agent_down(widest_state(entry, AGENT_STOPPED_MAX));
         let body = encode_control_down(&full).unwrap();
         assert!(body.len() <= control_state_cap(), "{}", body.len());
-        assert_eq!(decode_control_down::<AgentNotice>(&body).unwrap(), full);
+        assert_eq!(decode_control_down(&body).unwrap(), full);
 
         for extra in [entry, AgentResource::Site] {
             let over = agent_down(widest_state(extra, AGENT_STOPPED_MAX + 1));
             refused(encode_control_down(&over), "too many stopped entries");
             refused(
-                decode_control_down::<AgentNotice>(&encoded(&over)),
+                decode_control_down(&encoded(&over)),
                 "259 stopped entries are too many",
             );
         }
