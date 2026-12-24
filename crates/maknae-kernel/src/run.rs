@@ -37243,13 +37243,21 @@ mod task_sweep_tests {
             .await
             .expect("egress is dialled")
             .unwrap();
-        let opening: maknae_proto::EgressOrder = maknae_vault::framed::read_framed(&mut egress)
-            .await
-            .unwrap();
+        let opening: maknae_proto::EgressOrder = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_vault::framed::read_framed(&mut egress),
+        )
+        .await
+        .expect("egress's opening frame within 10 s")
+        .unwrap();
         assert_eq!(opening, maknae_proto::EgressOrder::Control);
-        let first: StandingDown = maknae_vault::framed::read_framed(&mut egress)
-            .await
-            .unwrap();
+        let first: StandingDown = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_vault::framed::read_framed(&mut egress),
+        )
+        .await
+        .expect("egress's first state within 10 s")
+        .unwrap();
         match first {
             StandingDown::State(s) => {
                 assert_eq!(s.stopped, [Resource::Agent("hobi".into())]);

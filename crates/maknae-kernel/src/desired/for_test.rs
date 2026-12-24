@@ -36,16 +36,9 @@ pub struct ControlForTest {
     pub desired: Arc<Desired>,
     pub status: Arc<Status>,
     pub records: Arc<Kept>,
-    links: Arc<Links>,
+    _links: Arc<Links>,
     _running: link::Running,
     _refresher: maknae_launch_gate::AbortOnDrop,
-}
-
-impl ControlForTest {
-    /// Reconciles the links again, as a reload does.
-    pub fn follow(&self) {
-        self.links.follow();
-    }
 }
 
 /// The links followed once over no dials: each enrolled agent's own session held, as boot
@@ -97,7 +90,7 @@ pub fn control_for_test(
         status: Arc::clone(desired.status()),
         desired,
         records,
-        links,
+        _links: links,
         _running: running,
         _refresher: refresher,
     }

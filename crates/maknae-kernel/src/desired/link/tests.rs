@@ -680,6 +680,35 @@ async fn an_ack_from_another_epoch_has_the_state_sent_again_and_retires_nothing(
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_this_runs_answer_for_the_generation_last_received_can_be_late() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let earlier = s.generation;
+    m.ack(earlier, Applied::Nothing).await;
+    k.cut(2);
+    let s = loop {
+        match m.down().await {
+            StandingDown::State(s) if s.stopped.contains(&Resource::Task(run(2))) => break s,
+            StandingDown::State(_) | StandingDown::Beat { .. } => {}
+        }
+    };
+    let g = s.generation;
+    m.ack(g, Applied::Nothing).await;
+    while let StandingDown::State(_) = m.down().await {}
+    tokio::time::sleep(APPLY_LATE_AFTER + Duration::from_millis(1_500)).await;
+    m.ack_in(EPOCH + 1, g, Applied::Through(g)).await;
+    m.ack(earlier, Applied::Through(earlier)).await;
+    while let StandingDown::Beat { .. } = m.down().await {}
+    assert!(k.applies().is_empty(), "{:?}", k.applies());
+    m.ack(g, Applied::Through(g)).await;
+    while let StandingDown::Beat { .. } = m.down().await {}
+    let applies = k.applies();
+    assert!(
+        matches!(&applies[..], [(at, why)] if *at == g && why.starts_with("late: applied ")),
+        "{applies:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_applied_later_than_thirty_seconds_is_recorded_once() {
     let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
     let g = s.generation;
