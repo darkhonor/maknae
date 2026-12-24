@@ -41,6 +41,16 @@ pub struct ControlForTest {
     _refresher: maknae_launch_gate::AbortOnDrop,
 }
 
+/// The socket's own peer uid, in a person's helper domain: under SELinux a test process is not.
+fn helper_peer() -> crate::component_socket::PeerOf {
+    let real = crate::component_socket::peer_of_socket();
+    Arc::new(move |stream| {
+        let (uid, _) = real(stream)?;
+        let domain = crate::component_socket::HELPER_DOMAIN;
+        Ok((uid, Ok(Some(format!("system_u:system_r:{domain}:s0")))))
+    })
+}
+
 impl ControlForTest {
     /// Serves `listener` as the kernel's component socket over these links.
     pub fn serve_components<B: maknae_authz_basic::Baseline + Send + Sync + 'static>(
@@ -66,7 +76,7 @@ impl ControlForTest {
             listener,
             channel,
             trail,
-            crate::component_socket::peer_of_socket(),
+            helper_peer(),
             crate::component_socket::Bounds {
                 idle: crate::component_socket::IDLE,
                 io: Duration::from_secs(5),

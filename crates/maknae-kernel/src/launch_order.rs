@@ -894,12 +894,12 @@ pub(crate) enum Outcome {
         code: LaunchRefusalCode,
         step: NotStartedStep,
         cause: Option<ReportText>,
-        /// The kernel's stop the member answered, if it sent one.
+        /// Why the kernel stopped the launch, if it did.
         stop: Option<StopCause>,
     },
     Exit {
         code: i32,
-        /// The kernel's stop the member answered, if it sent one.
+        /// Why the kernel stopped the launch, if it did.
         stop: Option<StopCause>,
     },
     /// By the kernel for its cause, or by the member when there is none.

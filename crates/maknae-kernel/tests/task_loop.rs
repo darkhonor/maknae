@@ -4822,7 +4822,11 @@ fn prompt(subpath: &str) -> Verb {
 }
 
 impl World {
-    async fn prompt_as_hobi(&self, wiring: Wiring, records: &Arc<Records>) -> Option<RespResult> {
+    async fn prompt_as_hobi<E: maknae_audit_append::AuditEmit + Send + Sync + 'static>(
+        &self,
+        wiring: Wiring,
+        records: &Arc<E>,
+    ) -> Option<RespResult> {
         let _shared = STORE.read().await;
         let mut session = maknae_kernel::SessionRecord::for_test(HOBI_UID, Some("hobi-svc".into()))
             .with_session_id(473);
@@ -13194,5 +13198,73 @@ async fn a_prompt_in_flight_when_a_reload_removes_its_agent_ends_before_the_inst
             "control-stop-agent",
             "stopped"
         )
+    );
+}
+
+/// Runs hobi's whole removal, its reload installed, as the prompt's write-ahead intent is
+/// appended: after the prompt was decided, before its guard is first read.
+struct RemovesHobiAtTheIntent {
+    inner: Arc<Records>,
+    w: Arc<World>,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl maknae_audit_append::AuditEmit for RemovesHobiAtTheIntent {
+    fn emit(
+        &self,
+        record: &maknae_audit_append::AuditRecord,
+    ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
+        let remove = record.egress.as_ref().is_some_and(|e| e.is_intent())
+            && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if remove {
+                let w = &self.w;
+                w.agents
+                    .while_removing([(hobi(), HOBI_UID)].into(), async {
+                        std::fs::remove_file(
+                            w.root
+                                .join(maknae_config::AGENTS_DIR)
+                                .join("hobi")
+                                .join(maknae_config::ENROLLMENT_FILE),
+                        )
+                        .unwrap();
+                        w.pdp.baseline().reload_from_file().unwrap();
+                    })
+                    .await;
+                w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
+                assert!(w.agents.desired.kernel().borrow().is_empty());
+                assert_eq!(w.agents.view.agent_uid(&hobi()), None);
+            }
+            self.inner.emit(record).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_with_no_task_whose_agent_is_removed_before_its_send_gets_nothing() {
+    let w = Arc::new(prompting("prompt-removed-unseen"));
+    let egress = Arc::new(KeyPaths::default());
+    let records = Records::new(0);
+    let emit = Arc::new(RemovesHobiAtTheIntent {
+        inner: Arc::clone(&records),
+        w: Arc::clone(&w),
+        done: Default::default(),
+    });
+    let got = w
+        .prompt_as_hobi(prompt_wiring(HOBI_UID, Some(AGENT_PREFIX), &egress), &emit)
+        .await;
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    assert_eq!(egress.seen(), Vec::<String>::new(), "nothing was sent");
+    let outcome = records
+        .snapshot()
+        .into_iter()
+        .find(|r| r.egress.as_ref().is_some_and(|e| !e.is_intent()))
+        .expect("an outcome record");
+    assert_eq!(
+        (
+            outcome.outcome.reason.as_str(),
+            outcome.outcome.posture.as_str()
+        ),
+        ("control-stop-agent", "stopped")
     );
 }

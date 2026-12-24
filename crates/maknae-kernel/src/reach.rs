@@ -1014,6 +1014,16 @@ mod tests {
             .unwrap()
         }
 
+        /// The agents these tests reach for and on behalf of, each at its uid.
+        fn reach_enrolled() -> crate::enrollment::FixedEnrollment {
+            crate::enrollment::FixedEnrollment(
+                [("coder", TARGET), ("lead", SUBMITTER), ("hobi", SUBMITTER)]
+                    .into_iter()
+                    .map(|(a, uid)| (AgentId::parse(a).unwrap(), uid))
+                    .collect(),
+            )
+        }
+
         struct World {
             settings: ReachSettings,
             reply: Reply,
@@ -1031,7 +1041,7 @@ mod tests {
                     submitter: Vec::new(),
                     target: vec![app("deploy")],
                     ok_for: usize::MAX,
-                    guards: Guards::unstopped(),
+                    guards: Guards::unstopped_over(reach_enrolled()),
                 }
             }
         }
@@ -1197,14 +1207,12 @@ mod tests {
 
         #[tokio::test]
         async fn a_person_contained_after_their_frame_has_no_frame_sent_to_the_agent_side() {
-            let view = Arc::new(crate::test_fixtures::Swap::over(
-                crate::enrollment::FixedEnrollment(Default::default()),
-            ));
+            let view = Arc::new(crate::test_fixtures::Swap::over(reach_enrolled()));
             let containing = Arc::clone(&view);
             let mut bindings = [git(GH, "o/r", None)];
             let mut w = World::new(Box::new(move |req| {
                 containing.set(crate::enrollment::Containing(
-                    crate::enrollment::FixedEnrollment(Default::default()),
+                    reach_enrolled(),
                     [SUBMITTER].into(),
                 ));
                 observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
@@ -1236,14 +1244,12 @@ mod tests {
         #[tokio::test]
         async fn an_agent_contained_after_its_frame_has_no_frame_sent_to_the_target_side() {
             let hobi = AgentId::parse("hobi").unwrap();
-            let view = Arc::new(crate::test_fixtures::Swap::over(
-                crate::enrollment::FixedEnrollment(Default::default()),
-            ));
+            let view = Arc::new(crate::test_fixtures::Swap::over(reach_enrolled()));
             let containing = Arc::clone(&view);
             let mut bindings = [git(GH, "o/r", None)];
             let mut w = World::new(Box::new(move |req| {
                 containing.set(crate::enrollment::Containing(
-                    crate::enrollment::FixedEnrollment(Default::default()),
+                    reach_enrolled(),
                     [SUBMITTER].into(),
                 ));
                 observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())

@@ -169,6 +169,22 @@ pub struct Change {
     pub removed: Vec<Resource>,
 }
 
+/// The generation the recorder last read for a component, and everything each publish since
+/// gained and lost, so a stop added and retired between two reads is named in both.
+struct Unrecorded {
+    read: u64,
+    added: Vec<Resource>,
+    removed: Vec<Resource>,
+}
+
+fn gather(into: &mut Vec<Resource>, from: &[Resource]) {
+    for r in from {
+        if !into.contains(r) {
+            into.push(r.clone());
+        }
+    }
+}
+
 struct Published {
     generation: u64,
     content: Projection,
@@ -329,8 +345,8 @@ struct Inner {
     cuts_saved: u64,
     dirty: BTreeSet<Component>,
     acked: BTreeMap<AgentId, AckedStops>,
-    /// Each component published since the recorder last read, with what it held before.
-    unrecorded: BTreeMap<Component, (u64, Vec<Resource>)>,
+    /// Each component published since the recorder last read it.
+    unrecorded: BTreeMap<Component, Unrecorded>,
     /// Agents a reload is removing, each at the uid it leaves, stopped whole until it installs.
     removing: BTreeSet<(AgentId, u32)>,
 }
@@ -434,22 +450,29 @@ impl Inner {
             .offer(epoch, c, next, &mut self.generations);
         if let Some(change) = &change {
             self.dirty.insert(c.clone());
-            if !self.unrecorded.contains_key(c) {
-                let mut before = self.published(epoch, c).content.resources(c);
-                before.retain(|r| !change.added.contains(r));
-                before.extend(change.removed.iter().cloned());
-                let was = change.generation.saturating_sub(1);
-                self.unrecorded.insert(c.clone(), (was, before));
-            }
+            let read = change.generation.saturating_sub(1);
+            let u = self.unrecorded.entry(c.clone()).or_insert(Unrecorded {
+                read,
+                added: Vec::new(),
+                removed: Vec::new(),
+            });
+            gather(&mut u.added, &change.added);
+            gather(&mut u.removed, &change.removed);
         }
         change
     }
 
     fn unrecorded_as_is(&mut self, epoch: u64, c: &Component) {
         if !self.unrecorded.contains_key(c) {
-            let p = self.published(epoch, c);
-            let before = (p.generation, p.content.resources(c));
-            self.unrecorded.insert(c.clone(), before);
+            let read = self.published(epoch, c).generation;
+            self.unrecorded.insert(
+                c.clone(),
+                Unrecorded {
+                    read,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                },
+            );
         }
     }
 
@@ -862,29 +885,20 @@ impl Desired {
         acked
     }
 
-    /// Every generation published since the last call, latest wins per component, with what
-    /// it gained and lost against the one last read.
+    /// Every generation published since the last call, latest wins per component, with all
+    /// it gained and lost since the one last read.
     pub(crate) fn take_changes(&self) -> Vec<Change> {
         let mut inner = self.lock();
         let unrecorded = std::mem::take(&mut inner.unrecorded);
         let epoch = self.epoch;
         unrecorded
             .into_iter()
-            .filter_map(|(c, (was, before))| {
-                let p = inner.published(epoch, &c);
-                let after = p.content.resources(&c);
-                (p.generation != was).then(|| Change {
-                    generation: p.generation,
-                    added: after
-                        .iter()
-                        .filter(|r| !before.contains(r))
-                        .cloned()
-                        .collect(),
-                    removed: before
-                        .iter()
-                        .filter(|r| !after.contains(r))
-                        .cloned()
-                        .collect(),
+            .filter_map(|(c, u)| {
+                let generation = inner.published(epoch, &c).generation;
+                (generation != u.read).then_some(Change {
+                    generation,
+                    added: u.added,
+                    removed: u.removed,
                     component: c,
                 })
             })
@@ -901,12 +915,13 @@ impl Desired {
 
     /// What a request from `agent` other than its poll, read at `arrived`, acts under: a stop
     /// of the whole site or agent it acknowledged by then while that stop is still in force,
-    /// else the acknowledged run of the task it cites, unless that task now works at a higher run.
+    /// else the acknowledged run of the task it cites, unless that task's record is now at a
+    /// higher run.
     pub fn acted_under(
         &self,
         agent: &AgentId,
         cited: Option<TaskId>,
-        working_run: Option<u64>,
+        current_run: Option<u64>,
         arrived: Instant,
     ) -> Option<AgentResource> {
         let inner = self.lock();
@@ -923,8 +938,8 @@ impl Desired {
             .runs
             .iter()
             .find(|(r, at)| r.task == cited && by_then(at))?;
-        match working_run {
-            Some(working) if working > run.run => None,
+        match current_run {
+            Some(current) if current > run.run => None,
             Some(_) | None => Some(AgentResource::Task(*run)),
         }
     }

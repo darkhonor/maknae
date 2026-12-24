@@ -146,6 +146,7 @@ for line in "Sockets=maknae-proxy-control.socket" "Requires=maknae-proxy-control
 done
 grep -q '^\[Install\]' "$ct/maknae-proxy-control.socket" && bad "maknae-proxy-control.socket can be enabled on its own" \
   || ok "maknae-proxy-control.socket starts only with maknae-proxy.service"
+key "$ct/maknae-proxy-control.socket" PartOf=maknae-proxy.service
 starts_proxy() { # $1=script: any line that enables, starts or restarts the proxy's units outright
   grep -nE '(^|[^-])\b(systemctl|deb-systemd-invoke|deb-systemd-helper)\b.*[[:space:]](enable|start|restart|reenable|reload-or-restart)[[:space:]].*maknae-proxy|%systemd_post .*maknae-proxy-control' "$1" || :
 }

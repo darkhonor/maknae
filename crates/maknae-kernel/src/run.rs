@@ -7115,8 +7115,8 @@ fn acted_under(
     arrived: tokio::time::Instant,
 ) -> Option<maknae_proto::desired::AgentResource> {
     let agent = session.agent()?;
-    let working = cited.and_then(|t| agents.tasks.working_run(&t));
-    agents.desired.acted_under(agent, cited, working, arrived)
+    let current = cited.and_then(|t| agents.tasks.current_run(&t));
+    agents.desired.acted_under(agent, cited, current, arrived)
 }
 
 /// The deny record of a session ending before its request is decided; whether it landed.
@@ -35689,6 +35689,50 @@ mod agent_listener_tests {
                 outcomes(&data)
             );
             no_violation(&data);
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_request_under_a_later_runs_stop_the_agent_has_not_seen_is_an_ordinary_denial() {
+            let fx = enrolled_hobi("state-later-run").await;
+            let mut p = polling(&fx).await;
+            let id = fx
+                .reloader
+                .tasks
+                .insert_for_test(signed_for_hobi(), HOBI_UID)
+                .task
+                .task_id;
+            fx.reloader.tasks.start_for_test(&id);
+            contain_hobi(&fx).await;
+            fx.reloader.tasks.close_all_due();
+            let told = settled(&mut p.hobi, seen(&p.first), |s| tasks_of(s) == [id]).await;
+            settled(&mut p.hobi, applying(&told), |_| true).await;
+            release_hobi(&fx).await;
+            let free = crate::enrollment::SnapshotEnrollment(Arc::clone(&fx.reloader.authorizer));
+            fx.reloader.tasks.release(&id, &free).unwrap();
+            fx.reloader.tasks.start_for_test(&id);
+            fx.reloader
+                .tasks
+                .stop(&id, &maknae_proto::Tasker::Uid(1002))
+                .unwrap();
+            published(&fx);
+            assert_eq!(fx.reloader.tasks.record(&id).unwrap().starts, 2);
+            let mut data = connect(&fx).expect("hobi is admitted");
+            assert!(matches!(
+                ping_citing(&mut data, Some(id)).await,
+                maknae_proto::RespResult::Err(_)
+            ));
+            no_violation(&data);
+            assert_eq!(
+                outcomes(&data),
+                [(
+                    "request".into(),
+                    "deny".into(),
+                    format!("task-not-working:{id}"),
+                    "unauthorized".into()
+                )],
+                "the refusal of any request citing a task that is not working"
+            );
             stop_listening(p.run).await;
         }
 

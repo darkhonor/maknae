@@ -357,6 +357,55 @@ async fn a_passed_generation_is_recorded() {
 }
 
 #[test]
+fn a_stop_added_and_retired_between_two_reads_is_named_in_both() {
+    let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
+    d.reconcile(set(&[Component::Egress]));
+    assert!(d.take_changes().is_empty());
+    cut(&d, 1);
+    let ack = maknae_proto::desired::Ack {
+        epoch: 7,
+        received: 1,
+        applied: maknae_proto::desired::Applied::Through(1),
+    };
+    d.acknowledged(&Component::Egress, &ack);
+    let member = d.member(&Component::Egress).unwrap();
+    assert!(member.borrow().stopped.is_empty(), "the stop retired");
+    let changes = d.take_changes();
+    let run = maknae_proto::desired::Resource::Task(run(1));
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].generation, 2);
+    assert_eq!(
+        (&changes[0].added, &changes[0].removed),
+        (&vec![run.clone()], &vec![run])
+    );
+    assert!(d.take_changes().is_empty(), "taken once");
+}
+
+#[test]
+fn a_pass_is_recorded_once_and_the_polls_after_it_write_nothing() {
+    let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
+    d.reconcile(set(&[Component::Proxy]));
+    let ack = |received, applied| maknae_proto::desired::Ack {
+        epoch: 7,
+        received,
+        applied,
+    };
+    d.acknowledged(
+        &Component::Proxy,
+        &ack(9, maknae_proto::desired::Applied::Nothing),
+    );
+    assert_eq!(d.take_changes().len(), 1);
+    for applied in [
+        maknae_proto::desired::Applied::Nothing,
+        maknae_proto::desired::Applied::Through(10),
+        maknae_proto::desired::Applied::Through(10),
+    ] {
+        d.acknowledged(&Component::Proxy, &ack(10, applied));
+        assert!(d.take_changes().is_empty(), "{applied:?}");
+    }
+}
+
+#[test]
 fn the_latest_generation_wins_with_what_changed_since_the_last_read() {
     let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
     d.reconcile(set(&[Component::Egress]));

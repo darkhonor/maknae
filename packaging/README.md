@@ -2,7 +2,7 @@
 
 This directory builds Linux packages (checksummed; optionally GPG-signed — the
 default build is UNSIGNED, see [Verifying artifacts](#verifying-artifacts)) that install the `maknaed` trust-plane
-daemon, the `maknae` operator CLI, the `maknae-egress` egress deputy and the `maknae-agentd`
+daemon, the `maknae` operator CLI, the `maknae-egress` egress deputy, the `maknae-proxy` forward proxy and the `maknae-agentd`
 Agent Daemon, their hardened systemd units (`maknaed.service`, `maknae-egress.service`,
 `maknae-egress.socket` with the kernel-only `maknae-egress-control.socket` it starts, `maknae-proxy.service` with the kernel-only `maknae-proxy-control.socket` it requires (neither enabled nor started by the install), and the template `maknae-agent@.service`, of which the package enables
 no instance: `maknae enroll agent` starts one per enrolled agent), the opt-in
