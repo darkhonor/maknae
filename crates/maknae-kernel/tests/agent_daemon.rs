@@ -2606,9 +2606,26 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     nothing_cites(&w, &id, sent).await;
     assert_eq!(format!("{:?}", w.store().record(&id)), before);
     let named = id.to_string();
+    let names =
+        |r: &maknae_audit_append::AuditRecord| r.subject.task_id.as_deref() == Some(named.as_str());
+    let stopped = |r: &maknae_audit_append::AuditRecord| {
+        (
+            r.action.as_str(),
+            r.outcome.reason.as_str(),
+            r.outcome.posture.as_str(),
+        ) == ("session.prompt", "control-stop-task", "stopped")
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !w.snapshot().iter().any(|r| names(r) && stopped(r)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the kernel never recorded the prompt it stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let naming: Vec<_> = after(&w, from)
         .into_iter()
-        .filter(|r| r.subject.task_id.as_deref() == Some(named.as_str()))
+        .filter(|r| names(r) && !stopped(r))
         .map(|r| (r.action, r.outcome.result, r.outcome.reason))
         .collect();
     let read = (
