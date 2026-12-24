@@ -2774,7 +2774,11 @@ async fn a_reply_being_written_when_its_person_is_contained_never_reaches_a_slow
             last.outcome.reason.as_str(),
             last.outcome.posture.as_str()
         ),
-        ("deny", "stopped (control-stop-user)", "stopped")
+        (
+            "deny",
+            "stopped (control-stop-user); delivery unknown",
+            "stopped"
+        )
     );
 }
 
@@ -2831,5 +2835,49 @@ async fn a_file_verb_whose_person_is_contained_is_dropped_unclosed_over_tls() {
         .rev()
         .find(|r| r.action == "fs.stat")
         .expect("an fs.stat record");
+    assert_eq!(last.outcome.reason, "stopped (control-stop-user)");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_whose_person_is_contained_before_its_reply_is_dropped_unclosed_over_tls() {
+    use tokio::io::AsyncReadExt;
+    let (fx, contain) = containable("prompt-contained-close");
+    let records = Records::new(0);
+    records.during("sent", contain);
+    let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (mut client, server, _dir) = common::tls_pair(&ca).await;
+    let serving = fx.serve_on(
+        server,
+        Arc::new(fx.session()),
+        fx.authorizer(),
+        Arc::new(maknae_kernel::LiveConfig::new(
+            Default::default(),
+            common::authority(Some("openai")),
+        )),
+        maknae_io::DelegatedFds::new(4),
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        During::new(|| {}),
+        maknae_kernel::AttemptCaps::default(),
+        false,
+    );
+    let body = maknae_proto::encode_request(&maknae_proto::Request {
+        task: None,
+        protocol_version: maknae_proto::PROTOCOL_VERSION,
+        verb: prompt("hello"),
+    })
+    .unwrap();
+    common::write_frame(&mut client, &body).await.unwrap();
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut got))
+        .await
+        .expect("the kernel ends the connection");
+    assert!(got.is_empty(), "no reply is written");
+    assert!(read.is_err(), "the connection was closed: {read:?}");
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    let last = last_prompt_record(&records);
     assert_eq!(last.outcome.reason, "stopped (control-stop-user)");
 }
