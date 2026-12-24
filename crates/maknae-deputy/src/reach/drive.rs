@@ -199,9 +199,6 @@ async fn exchange<S: Signer, O: ForgeOpener>(
     let mut last = None;
     for _ in 0..=observer.calls_max() {
         let step = observer.next(last.take());
-        if matches!(step, Step::Get { .. } | Step::MintMetadataRead { .. }) && stopped() {
-            return Err(halted(held));
-        }
         last = match step {
             Step::Done(result) => return result,
             Step::Get { path, auth } => {
@@ -829,14 +826,14 @@ mod tests {
     #[tokio::test]
     async fn a_reach_stopped_between_forge_calls_makes_no_more_and_revokes_its_token() {
         let mut rig = Rig::new();
-        rig.stop_after = Some(3);
+        rig.stop_after = Some(2);
         let (reply, seen) = rig.run(&agent(), vec![ok(INSTALLATION)]).await;
         assert_eq!(refused(&reply), Some(ReachRefusal::Unanswered));
         assert_eq!(seen.lines(), ["GET /app/installations/77 HTTP/1.1"]);
         assert_eq!(seen.extra, 0);
 
         let mut rig = Rig::new();
-        rig.stop_after = Some(5);
+        rig.stop_after = Some(3);
         let mut script = app_flow_until_listing();
         script.push(Answer::Reply("204 No Content", String::new()));
         let (reply, seen) = rig.run(&agent(), script).await;

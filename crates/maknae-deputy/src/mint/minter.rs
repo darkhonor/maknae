@@ -528,6 +528,14 @@ mod tests {
     }
 
     async fn stub(script: Vec<Step>) -> (String, tokio::task::JoinHandle<Seen>) {
+        stub_stopping(script, None).await
+    }
+
+    /// Sets `stop` once the first request is read, before its reply is written.
+    async fn stub_stopping(
+        script: Vec<Step>,
+        mut stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> (String, tokio::task::JoinHandle<Seen>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let h = tokio::spawn(async move {
@@ -539,6 +547,9 @@ mod tests {
                 };
                 let (mut s, _) = accepted.unwrap();
                 requests.push(read_request(&mut s).await);
+                if let Some(stop) = stop.take() {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 match step {
                     Step::Reply(r) => {
                         s.write_all(r.as_bytes()).await.unwrap();
@@ -1060,6 +1071,44 @@ mod tests {
                 .iter()
                 .any(|l| l.ends_with("set=1: stopped before this set")),
             "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_once_a_set_is_minted_asks_no_signature_for_the_next_and_revokes_it() {
+        let rig = Rig::new();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (base, h) = stub_stopping(
+            vec![granted("ghs_one", &["a"]), revoked()],
+            Some(stop.clone()),
+        )
+        .await;
+        let github = GithubClient::loopback_for_tests(&base);
+        let req = request(vec![set(&["a"]), set(&["b"])]);
+        let admitted = admit_mint(&req, Some(&rig.minting)).unwrap();
+        let mut journal = |_: &str| {};
+        let mut d = MintDeps {
+            signer: &rig.signer,
+            github: &github,
+            own_pub: rig.own.public_key(),
+            own_key: &rig.own,
+            egress_dir: rig.egress.path(),
+            clock: &|| Some(NOW),
+            journal: &mut journal,
+        };
+        let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
+        let (outcome, live) =
+            mint_with_recipient_owner(&admitted, &mut d, rig.owner, &stopped).await;
+        assert_eq!(outcome, MintOutcome::Stopped);
+        assert!(live.tokens.is_empty());
+        let seen = h.await.unwrap();
+        assert_eq!(seen.mints(), 1);
+        assert_eq!(seen.revoked_tokens(), ["ghs_one"]);
+        assert_eq!(seen.extra, 0);
+        assert_eq!(
+            rig.signer.calls().len(),
+            1,
+            "no App JWT is signed for the set after the stop"
         );
     }
 
