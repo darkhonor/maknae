@@ -4798,3 +4798,158 @@ async fn a_reattach_whose_runner_cannot_be_reached_is_unavailable() {
         )
     );
 }
+
+/// No agent enrolled; the uids it holds are contained.
+#[derive(Default)]
+struct Contains(std::sync::Mutex<std::collections::BTreeSet<u32>>);
+
+impl Contains {
+    fn set(&self, uids: &[u32]) {
+        *self.0.lock().unwrap() = uids.iter().copied().collect();
+    }
+}
+
+impl maknae_kernel::EnrollmentView for Contains {
+    fn agent_uid(&self, _: &maknae_config::AgentId) -> Option<u32> {
+        None
+    }
+    fn agents(&self) -> Vec<(maknae_config::AgentId, u32)> {
+        Vec::new()
+    }
+    fn is_enrolled(&self, _: u32) -> bool {
+        false
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.0.lock().unwrap().contains(&uid)
+    }
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.0.lock().unwrap().clone()
+    }
+    fn unresolved(&self, _: u32) -> bool {
+        false
+    }
+    fn board(&self, _: &maknae_config::AgentId) -> bool {
+        false
+    }
+}
+
+/// A person's `ToolRun`, its request sent and the kernel's ask for its credentials read.
+async fn asked_run(
+    fx: &Fixture,
+    records: &Arc<Records>,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    let (mut client, task, body) = fx.start(
+        run("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    let ask = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_frame(&mut client, 1 << 20),
+    )
+    .await
+    .expect("asked within the bound")
+    .unwrap();
+    assert!(
+        matches!(
+            maknae_proto::decode_response(&ask).unwrap().result,
+            RespResult::Ok(Payload::RunCredentials { .. })
+        ),
+        "{:?}",
+        request_records(records)
+    );
+    (client, task)
+}
+
+/// A rootful person's fixture over `view`, launching through `runner`.
+fn contained_fixture(tag: &str, view: &Arc<Contains>) -> (Fixture, TestCa, Runner) {
+    let (fx, ca) = run_fixture(tag);
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx
+        .with_launching(launching(&runner, &ca, (4, 4)))
+        .with_view(Arc::clone(view) as Arc<dyn maknae_kernel::EnrollmentView>);
+    (fx, ca, runner)
+}
+
+#[tokio::test]
+async fn a_contained_persons_delayed_launch_is_not_ordered() {
+    let view = Arc::new(Contains::default());
+    let (fx, _ca, runner) = contained_fixture("ti875-contained-run", &view);
+    let records = Records::new(0);
+    let (mut client, task) = asked_run(&fx, &records).await;
+    view.set(&[fx.peer_uid]);
+    send_run(
+        &mut client,
+        &[],
+        &front_credentials(),
+        b"sentinel-875-stdin",
+    )
+    .await;
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    let recs = request_records(&records);
+    assert_eq!(
+        recs.last().map(|r| r.outcome.reason.as_str()),
+        Some("tool.invoke: stopped (user)"),
+        "{recs:?}"
+    );
+    assert!(runner.seen(|s| s.orders.is_empty()));
+}
+
+#[tokio::test]
+async fn a_person_released_before_their_delayed_launch_starts_is_ordered() {
+    let view = Arc::new(Contains::default());
+    let (fx, _ca, runner) = contained_fixture("ti875-released-run", &view);
+    let records = Records::new(0);
+    let (mut client, task) = asked_run(&fx, &records).await;
+    view.set(&[fx.peer_uid]);
+    view.set(&[]);
+    send_run(
+        &mut client,
+        &[],
+        &front_credentials(),
+        b"sentinel-875-stdin",
+    )
+    .await;
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let invocation = started(&ran.answer);
+    assert_eq!(runner.seen(|s| s.orders[0].invocation), invocation);
+    assert_eq!(ran.exit, Some(RunDown::Exit(WireExit::Code(0))));
+}
+
+#[tokio::test]
+async fn a_sealed_order_is_not_released_to_a_contained_person() {
+    let view = Arc::new(Contains::default());
+    let (_ca, signer) = ca_signer();
+    let fx = tools_fixture("ti875-contained-invoke", true)
+        .with_signer(signer)
+        .with_view(Arc::clone(&view) as Arc<dyn maknae_kernel::EnrollmentView>);
+    let records = Records::new(0);
+    let (uid, seen) = (fx.peer_uid, Arc::clone(&view));
+    records.during("authorized", move || seen.set(&[uid]));
+    let (client, task, raw) = fx.start(
+        argv_call("sentinel-771-open", &["build", "--x"]),
+        None,
+        Arc::clone(&records),
+    );
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    let answer = decoded(&bytes).await;
+    assert!(not_authorized(&answer), "{answer:?}");
+    assert_eq!(answer.obligations, None, "no order is released");
+    let recs = request_records(&records);
+    let reasons: Vec<_> = recs.iter().map(|r| r.outcome.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        ["authorized", "tool.invoke: stopped (user)"],
+        "{recs:?}"
+    );
+}

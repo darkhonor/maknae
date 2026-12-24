@@ -622,6 +622,10 @@ impl Fixture {
         *self.daemon.pulls.launch.write().unwrap() = Arc::new(file);
         self
     }
+    pub fn with_view(mut self, view: Arc<dyn maknae_kernel::EnrollmentView>) -> Self {
+        self.daemon.view = view;
+        self
+    }
     pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
         self.signer = Some(signer);
         self

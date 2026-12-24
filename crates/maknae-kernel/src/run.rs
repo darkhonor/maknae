@@ -1374,6 +1374,9 @@ async fn serve_connection<S, E, P>(
     if let Some(t) = &task {
         session.cite(t);
     }
+    let guard = agents
+        .guards()
+        .guard(peer_uid, session.agent(), task.as_ref());
 
     // 2½. THE PDP (spec D2, #77): every request is decided through the seam
     // before the audit-then-respond step. For a Read, the lexical pre-gate
@@ -1573,6 +1576,7 @@ async fn serve_connection<S, E, P>(
                 conversation,
                 delegated.take(),
                 deciding,
+                guard,
             )
             .await;
             close_bounded(&mut stream).await;
@@ -1619,6 +1623,7 @@ async fn serve_connection<S, E, P>(
                     context: session.context.clone(),
                     kernel: lifeline.stop.clone(),
                     read_timeout: Duration::from_millis(cfg.read_timeout_ms),
+                    guard,
                 };
                 crate::launch_order::serve_tool_run(
                     &mut stream,
@@ -1646,7 +1651,7 @@ async fn serve_connection<S, E, P>(
                     conversations: Arc::clone(&conversations),
                     launches: Arc::clone(&agents.launches),
                     cited,
-                    tasks: Arc::clone(&agents.tasks),
+                    guard,
                 };
                 crate::launch_order::serve_tool_reattach(
                     &mut stream,

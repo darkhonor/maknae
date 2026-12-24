@@ -1,7 +1,6 @@
 //! The check every kernel start makes on an earlier decision (#875, D5): the cited run in the
 //! task store, the containment of the unit's uid, then the kernel's own stopped set, read in
 //! that order so the cause named never depends on which wake came first.
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,6 +73,19 @@ impl Guards {
             }),
         };
         self.scoped(scope, task.map(|t| (t.id, t.start)))
+    }
+
+    /// Guards over an empty store, desired state and view, which nothing trips.
+    #[cfg(test)]
+    pub(crate) fn unstopped() -> Self {
+        let desired = Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+            .expect("an empty control store opens");
+        let view = crate::enrollment::FixedEnrollment(Default::default());
+        Self::new(
+            Arc::new(desired),
+            Arc::new(TaskStore::new()),
+            Arc::new(view),
+        )
     }
 
     /// A guard for `scope`, reading `cited`'s run in the store only when one is given.
@@ -155,18 +167,16 @@ impl Guard {
 
     /// Resolves once `check` trips, read again on every change of the kernel's set, every
     /// store stop and every `TASK_TICK`.
-    pub(crate) fn ended(&mut self) -> impl Future<Output = Tripped> + Send + '_ {
-        async move {
-            loop {
-                self.stops.borrow_and_update();
-                if let Some(tripped) = self.check() {
-                    return tripped;
-                }
-                tokio::select! {
-                    () = changed(&mut self.kernel) => {}
-                    () = changed(&mut self.stops) => {}
-                    () = tokio::time::sleep(TASK_TICK) => {}
-                }
+    pub(crate) async fn ended(&mut self) -> Tripped {
+        loop {
+            self.stops.borrow_and_update();
+            if let Some(tripped) = self.check() {
+                return tripped;
+            }
+            tokio::select! {
+                () = changed(&mut self.kernel) => {}
+                () = changed(&mut self.stops) => {}
+                () = tokio::time::sleep(TASK_TICK) => {}
             }
         }
     }

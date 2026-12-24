@@ -3,12 +3,13 @@
 //! its credentials and inputs go to the member's relay socket; the front end gets `RunStarted`,
 //! the output frames and the exit. `ToolReattach` re-asks for a launch the member still runs or
 //! holds, on behalf of its own subject only.
+use crate::desired::guard::{Guard, Tripped};
 use crate::handler::{lane_context, stamp_subject, Stamp, TaskStamp};
 use crate::relay::{
     read_framed, relay_output, write_framed, written, RelayBudget, RelayHold, Relayed,
 };
 use crate::run::Trail;
-use crate::task::{CitedTask, TaskStore};
+use crate::task::CitedTask;
 use crate::tool_invoke::{decide_configured, refuse_tool_invoke, Deciding, Extra, Posture};
 use crate::workspace::Citation;
 use maknae_audit_append::{AuditEmit, LaunchReportAudit};
@@ -16,6 +17,7 @@ use maknae_config::{AgentId, RuntimeMode};
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::RamLocks;
 use maknae_proto::component::ReportText;
+use maknae_proto::desired::ResourceKind;
 use maknae_proto::launch::LAUNCH_FRAME_MAX;
 use maknae_proto::launch::{SUBJECT_UID, WORKSPACE_ROOT};
 use maknae_proto::launch_wire::{LaunchInputsWire, LaunchRefusalCode, WireExit};
@@ -32,6 +34,7 @@ use maknae_security::{
     RESOURCE_TOOL_PROGRAM, RESOURCE_TOOL_SHAPE,
 };
 use maknae_vault::{AuthenticatedStream, ControlTrust, MemberEnd, PlaneClient};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -55,7 +58,6 @@ pub const STOP_GRACE: Duration = Duration::from_secs(30);
 pub const DELIVER_WITHIN: Duration = Duration::from_secs(60);
 /// The record of how a kernel-ordered launch ended.
 pub(crate) const OUTCOME_ACTION: &str = "launch.outcome";
-const TASK_TICK: Duration = Duration::from_secs(1);
 const ACTION: &str = "tool.invoke";
 
 #[derive(Debug)]
@@ -560,7 +562,7 @@ pub(crate) fn verifier(trust: Arc<maknae_vault::TrustBundle>, domain: String) ->
 
 /// What ends a relay from outside its own connection.
 pub(crate) struct Watch {
-    pub(crate) task: Option<(Arc<TaskStore>, CitedTask)>,
+    pub(crate) guard: Guard,
     pub(crate) deadline: std::time::SystemTime,
     pub(crate) kernel: watch::Receiver<bool>,
     pub(crate) release: Release,
@@ -578,6 +580,7 @@ pub(crate) struct Running {
     pub(crate) context: Option<String>,
     pub(crate) kernel: watch::Receiver<bool>,
     pub(crate) read_timeout: Duration,
+    pub(crate) guard: Guard,
 }
 
 const NO_TARGET: &str = "tool.invoke: no runner takes this launch in this runtime mode";
@@ -669,10 +672,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         deciding.lane,
         crate::tool_invoke::grant_stamp(&deciding.stamped),
     );
-    let watched = deciding
-        .cited
-        .clone()
-        .map(|cited| (Arc::clone(&deciding.tasks), cited));
+    let mut guard = running.guard;
     let extra = Extra {
         context: running.context.clone(),
         budget: Some(Arc::clone(&running.launching.budget)),
@@ -728,7 +728,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         pull,
         proxy,
         ticket,
-        scope: stamp.scope(trail.uid),
+        scope: guard.scope().clone(),
     };
     let mut kernel = running.kernel;
     let rec = decided.permit(trail);
@@ -737,6 +737,10 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     }
     decided.hold(trail, &launches, stamp, lane);
     locked.bind_to(invocation.0);
+    if let Some(tripped) = guard.check() {
+        drop((locked, inputs));
+        return refuse_after(stream, trail, &decided, &stopped_reason(tripped)).await;
+    }
     let mut session = match target.order(order, workspace).await {
         Ok(session) => session,
         Err(e) => {
@@ -744,8 +748,6 @@ pub(crate) async fn serve_tool_run<S, E, P>(
             return refuse_decided(stream, trail, &decided, &e).await;
         }
     };
-    let delivered = session.deliver(locked.credentials(), &inputs).await;
-    drop((locked, inputs));
     let (role, rule) = (decided.cited.role, decided.cited.rule.clone());
     let ended = Ending {
         trail,
@@ -754,8 +756,19 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         obligation: &decided.sealed.obligation,
         role,
     };
+    if let Some(tripped) = guard.check() {
+        drop((locked, inputs));
+        let cause = StopCause::of(tripped);
+        let send = Some(cause.frame());
+        let answer = stop_answered(&mut session, send, &mut kernel, None, grace()).await;
+        ended.record(&after_stop(answer, cause)).await;
+        return refuse_after(stream, trail, &decided, &stopped_reason(tripped)).await;
+    }
+    let delivered = session.deliver(locked.credentials(), &inputs).await;
+    drop((locked, inputs));
     if let Err(e) = delivered {
-        let answer = stop_answered(&mut session, false, &mut kernel, None, grace()).await;
+        let send = Some(StopCause::OrderFailed.frame());
+        let answer = stop_answered(&mut session, send, &mut kernel, None, grace()).await;
         if !matches!(e, LaunchError::Refused(_)) {
             ended
                 .record(&after_stop(answer, StopCause::OrderFailed))
@@ -771,13 +784,14 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         .reply_recorded(stream, started, role, rule.as_ref(), ACTION)
         .await
     {
-        let answer = stop_answered(&mut session, false, &mut kernel, hold, grace()).await;
+        let send = Some(StopCause::FrontGone.frame());
+        let answer = stop_answered(&mut session, send, &mut kernel, hold, grace()).await;
         return ended
             .record(&after_stop(answer, StopCause::FrontGone))
             .await;
     }
     let watch = Watch {
-        task: watched,
+        guard,
         deadline: std::time::UNIX_EPOCH + Duration::from_millis(decided.sealed.deadline_ms),
         kernel,
         release,
@@ -797,6 +811,7 @@ fn grace() -> tokio::time::Instant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopCause {
     TaskClosed,
+    Control(ResourceKind),
     Deadline,
     FrontGone,
     OrderFailed,
@@ -806,12 +821,39 @@ pub(crate) enum StopCause {
 impl StopCause {
     fn as_str(self) -> &'static str {
         match self {
-            StopCause::TaskClosed => "task-closed",
+            StopCause::TaskClosed => Tripped::Closed.name(),
+            StopCause::Control(kind) => Tripped::Stopped(kind).name(),
             StopCause::Deadline => "deadline",
             StopCause::FrontGone => "front-end-gone",
             StopCause::OrderFailed => "order-failed",
             StopCause::RunnerGone => "runner-gone",
         }
+    }
+
+    fn of(tripped: Tripped) -> Self {
+        match tripped {
+            Tripped::Closed => StopCause::TaskClosed,
+            Tripped::Stopped(kind) => StopCause::Control(kind),
+        }
+    }
+
+    /// A stop of the run itself ends the launch at once; an ordinary ending has its grace.
+    fn frame(self) -> &'static RunUp {
+        match self {
+            StopCause::TaskClosed | StopCause::Control(_) => &RunUp::Cut,
+            StopCause::Deadline
+            | StopCause::FrontGone
+            | StopCause::OrderFailed
+            | StopCause::RunnerGone => &RunUp::Stop,
+        }
+    }
+}
+
+/// Why a launch stopped by its guard is refused.
+pub(crate) fn stopped_reason(tripped: Tripped) -> Cow<'static, str> {
+    match tripped {
+        Tripped::Closed => Cow::Borrowed(crate::tool_invoke::NOT_WORKING),
+        Tripped::Stopped(kind) => Cow::Owned(format!("tool.invoke: stopped ({})", kind.as_str())),
     }
 }
 
@@ -1030,22 +1072,6 @@ async fn front_closed<R: AsyncRead + Unpin>(front: &mut R) {
     while matches!(front.read(&mut sink).await, Ok(n) if n > 0) {}
 }
 
-async fn task_closed(task: Option<&(Arc<TaskStore>, CitedTask)>) {
-    let Some((tasks, cited)) = task else {
-        return std::future::pending().await;
-    };
-    let mut changed = tasks.closes();
-    loop {
-        if tasks.while_working(cited, || ()).is_none() {
-            return;
-        }
-        tokio::select! {
-            _ = changed.changed() => {}
-            _ = tokio::time::sleep(TASK_TICK) => {}
-        }
-    }
-}
-
 /// Ends when the kernel stops; a watch with no sender never does.
 async fn stopping(kernel: &mut watch::Receiver<bool>) {
     if kernel.wait_for(|s| *s).await.is_err() {
@@ -1060,20 +1086,22 @@ async fn past(deadline: std::time::SystemTime) {
     tokio::time::sleep(left).await;
 }
 
-/// `Stop` unless it was sent, then the runner's answer to it by `by`: the launch's exit, or
-/// `None` for the order connection closing, the bound passing or the kernel stopping. `hold` is
-/// released only after that.
+/// `send` unless the stop was already sent, then the runner's answer to it by `by`: the
+/// launch's exit, or `None` for the order connection closing, the bound passing or the kernel
+/// stopping. `hold` is released only after that.
 async fn stop_answered(
     session: &mut OrderSession,
-    sent: bool,
+    send: Option<&RunUp>,
     kernel: &mut watch::Receiver<bool>,
     hold: Option<RelayHold>,
     by: tokio::time::Instant,
 ) -> Option<RunDown> {
     let _hold = hold;
     drop(session.relay.take());
-    if !sent && session.up(&RunUp::Stop).await.is_err() {
-        return None;
+    if let Some(frame) = send {
+        if session.up(frame).await.is_err() {
+            return None;
+        }
     }
     let answer = async {
         loop {
@@ -1147,7 +1175,8 @@ where
             Some(exit) => outcome_of(exit, None, None),
             None => {
                 let by = tokio::time::Instant::now() + watch.grace;
-                let answer = stop_answered(session, false, &mut watch.kernel, None, by).await;
+                let send = Some(StopCause::RunnerGone.frame());
+                let answer = stop_answered(session, send, &mut watch.kernel, None, by).await;
                 after_stop(answer, StopCause::RunnerGone)
             }
         };
@@ -1169,8 +1198,11 @@ where
                     front_gone = true;
                     StopCause::FrontGone
                 }
-                _ = task_closed(watch.task.as_ref()), if !ended && stopped.is_none() => {
-                    StopCause::TaskClosed
+                tripped = watch.guard.ended(), if stopped.is_none() => {
+                    if ended {
+                        return undelivered(known_outcome(known_exit.as_ref()));
+                    }
+                    StopCause::of(tripped)
                 }
                 _ = past(watch.deadline), if !ended && stopped.is_none() => StopCause::Deadline,
                 () = until(stop_by) => {
@@ -1187,7 +1219,7 @@ where
             if !ended && stopped.is_none() {
                 stopped = Some(cause);
                 stop_by = Some(tokio::time::Instant::now() + watch.grace);
-                let _ = session.up(&RunUp::Stop).await;
+                let _ = session.up(cause.frame()).await;
             }
         }
     };
@@ -1206,8 +1238,11 @@ where
             Some(exit) => outcome_of(exit, None, None),
             None => {
                 let by = stop_by.unwrap_or_else(|| tokio::time::Instant::now() + watch.grace);
-                let sent = stopped.is_some();
-                let answer = stop_answered(session, sent, &mut watch.kernel, None, by).await;
+                let send = match stopped {
+                    Some(_) => None,
+                    None => Some(gone.frame()),
+                };
+                let answer = stop_answered(session, send, &mut watch.kernel, None, by).await;
                 after_stop(answer, stopped.unwrap_or(gone))
             }
         };
@@ -1259,7 +1294,7 @@ pub(crate) struct Reattaching<P> {
     pub(crate) conversations: Arc<dyn crate::conversation::store::ConversationStore>,
     pub(crate) launches: Arc<crate::launch_ledger::LaunchLedger>,
     pub(crate) cited: Option<CitedTask>,
-    pub(crate) tasks: Arc<TaskStore>,
+    pub(crate) guard: Guard,
 }
 
 fn str_param<'a>(ob: &'a WireObligation, k: &str) -> Option<&'a str> {
@@ -1365,8 +1400,9 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     };
     let agent = reattaching.stamped.as_ref().map(|(a, _)| a.clone());
     let cited = reattaching.cited.as_ref();
-    if let Some(reason) = untasked(agent.is_some(), cited, &reattaching.tasks) {
-        let rec = refuse(None, reason, Posture::Unauthorized, None);
+    let mut guard = reattaching.guard;
+    if let Some(reason) = untasked(agent.is_some(), cited, &mut guard) {
+        let rec = refuse(None, &reason, Posture::Unauthorized, None);
         return trail.unauthorized(stream, &rec).await;
     }
     let decided_for = reattaching
@@ -1539,6 +1575,21 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         role,
     };
     let mut kernel = reattaching.kernel;
+    if let Some(tripped) = guard.check() {
+        if known_exit.is_none() {
+            let cause = StopCause::of(tripped);
+            let send = Some(cause.frame());
+            let answer = stop_answered(&mut session, send, &mut kernel, Some(hold), grace());
+            ended.record(&after_stop(answer.await, cause)).await;
+        }
+        let rec = refuse(
+            Some(&ob),
+            &stopped_reason(tripped),
+            Posture::Unauthorized,
+            role,
+        );
+        return trail.unauthorized(stream, &rec).await;
+    }
     if !trail
         .reply_recorded(stream, started, role, None, ACTION)
         .await
@@ -1546,16 +1597,15 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         let outcome = match &known_exit {
             Some(exit) => outcome_of(exit, None, None),
             None => {
-                let answer = stop_answered(&mut session, false, &mut kernel, Some(hold), grace());
+                let send = Some(StopCause::FrontGone.frame());
+                let answer = stop_answered(&mut session, send, &mut kernel, Some(hold), grace());
                 after_stop(answer.await, StopCause::FrontGone)
             }
         };
         return ended.record(&outcome).await;
     }
     let watch = Watch {
-        task: reattaching
-            .cited
-            .map(|cited| (Arc::clone(&reattaching.tasks), cited)),
+        guard,
         deadline: deadline_of(&ob),
         kernel,
         release,
@@ -1581,19 +1631,16 @@ fn ledger_task(entry: &crate::launch_ledger::Entry) -> Option<maknae_proto::Task
     }
 }
 
-/// Why an agent's reattach is refused for its task: it must cite one that is still working.
+/// Why an agent's reattach is refused for its task: it must cite one its guard has not stopped.
 pub(crate) fn untasked(
     agent: bool,
     cited: Option<&CitedTask>,
-    tasks: &TaskStore,
-) -> Option<&'static str> {
+    guard: &mut Guard,
+) -> Option<Cow<'static, str>> {
     match (agent, cited) {
         (false, _) => None,
-        (true, None) => Some(crate::tool_invoke::NO_TASK),
-        (true, Some(cited)) => tasks
-            .while_working(cited, || ())
-            .is_none()
-            .then_some(crate::tool_invoke::NOT_WORKING),
+        (true, None) => Some(Cow::Borrowed(crate::tool_invoke::NO_TASK)),
+        (true, Some(_)) => guard.check().map(stopped_reason),
     }
 }
 

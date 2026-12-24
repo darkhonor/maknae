@@ -2907,7 +2907,8 @@ impl maknae_kernel::CatalogNow for HoldsTheFirstPin {
 }
 
 /// A second call cites the task while the first holds hobi's decision slot; the task stops
-/// before the second is decided, so only the first, decided before the stop, is sealed.
+/// before either is ordered, so the first, though decided, is refused before its order and
+/// the second is refused at its decision.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
     let mut w = tool_world("tool771-stopped-waiting");
@@ -2953,12 +2954,18 @@ async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
     w.store().stop(&id, &Tasker::Uid(w.me)).unwrap();
     release.send(()).unwrap();
     let first = first.await.unwrap();
-    assert!(
-        matches!(first, Some(RespResult::Ok(Payload::RunStarted { .. }))),
-        "{first:?} {:?}",
-        reasons(&first_records)
+    assert!(first.as_ref().is_some_and(unauthorized), "{first:?}");
+    let decided: Vec<_> = tool_records(&first_records)
+        .iter()
+        .map(|r| (r.outcome.result.clone(), r.outcome.reason.clone()))
+        .collect();
+    assert_eq!(
+        decided.last().map(|(r, why)| (r.as_str(), why.as_str())),
+        Some(("deny", "tool.invoke: the cited task is no longer working")),
+        "{decided:?}"
     );
-    assert_eq!(runner.seen(|s| s.orders.len()), 1);
+    assert_eq!(decided[0].0, "permit", "{decided:?}");
+    assert_eq!(runner.seen(|s| s.orders.len()), 0);
     let second = second.await.unwrap();
     assert!(second.as_ref().is_some_and(unauthorized), "{second:?}");
     let recs = tool_records(&second_records);
@@ -12353,9 +12360,7 @@ mod reattach_874 {
             .raw_alone(Verb::TaskStop { task: r(&id) }, &Records::new(0))
             .await;
         assert!(!stopped.is_empty());
-        runner
-            .until(|s| s.ups.contains(&Up::Stop(invocation)))
-            .await;
+        runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
         let mut output = Vec::new();
         while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
             let end = matches!(frame, RunOutput::End { .. });
@@ -12463,9 +12468,7 @@ mod reattach_874 {
 
         w.raw_alone(Verb::TaskStop { task: r(&mine) }, &Records::new(0))
             .await;
-        runner
-            .until(|s| s.ups.contains(&Up::Stop(invocation)))
-            .await;
+        runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
         let mut output = Vec::new();
         while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
             let end = matches!(frame, RunOutput::End { .. });
@@ -12596,5 +12599,301 @@ mod reattach_874 {
         }
         assert!(runner.seen(|s| !s.credentials.iter().any(|c| c.carries_identity())));
         let _ = tokio::time::timeout(Duration::from_secs(10), serving).await;
+    }
+
+    /// Acknowledges every cut hobi's agent owes, so the kernel's set retires what it can.
+    fn retire(w: &World) {
+        let (store, desired, view) = (&w.agents.tasks, &w.agents.desired, &w.agents.view);
+        desired.refresh(store, &**view);
+        let hobi = maknae_kernel::desired::Component::Agent {
+            agent: super::hobi(),
+            uid: HOBI_UID,
+        };
+        let generation = desired.member(&hobi).borrow().generation;
+        desired.acknowledged(
+            &hobi,
+            &maknae_proto::desired::Ack {
+                epoch: desired.epoch(),
+                received: generation,
+                applied: maknae_proto::desired::Applied::Through(generation),
+            },
+        );
+        desired.refresh(store, &**view);
+    }
+
+    fn kernel_set_is_empty(w: &World) -> bool {
+        w.agents.desired.kernel().borrow().is_empty()
+    }
+
+    /// An agent's launch citing `task`, its request sent and the kernel's ask for its
+    /// credentials read; nothing more is sent.
+    async fn asked(
+        w: &World,
+        task: TaskId,
+        records: &Arc<Records>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let ask = tokio::time::timeout(
+            Duration::from_secs(10),
+            common::read_frame(&mut client, 1 << 20),
+        )
+        .await
+        .expect("asked within the bound")
+        .unwrap();
+        let ask = maknae_proto::decode_response(&ask).unwrap();
+        assert!(
+            matches!(ask.result, RespResult::Ok(Payload::RunCredentials { .. })),
+            "{ask:?} {:?}",
+            tool_records(records)
+        );
+        (client, serving)
+    }
+
+    /// The credentials and inputs the kernel asked for.
+    async fn frames(client: &mut tokio::io::DuplexStream) {
+        maknae_launch_gate::credential_frame::write_credentials(
+            client,
+            &maknae_io::credential::LaunchCredentials::new([0; 16]),
+        )
+        .await
+        .unwrap();
+        let inputs = LaunchInputsWire {
+            stdin: None,
+            files: Vec::new(),
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&inputs, &mut cbor).unwrap();
+        maknae_proto::write_frame(client, maknae_proto::FrameClass::LaunchInput, &cbor)
+            .await
+            .unwrap();
+    }
+
+    /// The last tool record's result and reason.
+    fn last(records: &Records) -> (String, String) {
+        let recs = tool_records(records);
+        let last = recs.last().expect("a tool record");
+        (last.outcome.result.clone(), last.outcome.reason.clone())
+    }
+
+    fn deny(reason: &str) -> (String, String) {
+        ("deny".to_owned(), reason.to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_launch_whose_front_end_delays_its_frames_is_not_ordered_once_its_runs_cut_has_retired(
+    ) {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-delayed");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, serving) = asked(&w, id, &records).await;
+        w.store().stop(&id, &Tasker::Uid(w.me)).unwrap();
+        retire(&w);
+        assert!(kernel_set_is_empty(&w), "the stop's cut has retired");
+        frames(&mut client).await;
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert_eq!(
+            last(&records),
+            deny("tool.invoke: the cited task is no longer working")
+        );
+        assert!(runner.seen(|s| s.orders.is_empty()));
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_launch_decided_at_a_held_run_is_not_ordered_after_the_release_and_the_next_claim() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-held-run");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, serving) = asked(&w, id, &records).await;
+        w.store().mark_unenrolled(&containing(&w, &[w.me]));
+        w.store().sweep();
+        assert_eq!(w.store().record(&id).unwrap().state, TaskState::Held);
+        w.store().release(&id, &everyone()).unwrap();
+        assert_eq!(w.claimed("hobi").await, id);
+        retire(&w);
+        assert!(kernel_set_is_empty(&w), "the hold's cut has retired");
+        frames(&mut client).await;
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert_eq!(last(&records), deny("tool.invoke: stopped (task)"));
+        assert!(runner.seen(|s| s.orders.is_empty()));
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A dial to a runner that runs `then` once, as the kernel first dials its order socket.
+    struct Tripping {
+        inner: Arc<dyn maknae_kernel::launch_order::MemberDial>,
+        then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl maknae_kernel::launch_order::MemberDial for Tripping {
+        fn order(
+            &self,
+        ) -> maknae_kernel::launch_order::BoxFuture<
+            '_,
+            Result<maknae_vault::AuthenticatedStream, maknae_kernel::launch_order::LaunchError>,
+        > {
+            if let Some(then) = self.then.lock().unwrap().take() {
+                then();
+            }
+            self.inner.order()
+        }
+
+        fn relay(
+            &self,
+        ) -> maknae_kernel::launch_order::BoxFuture<
+            '_,
+            Result<tokio::net::UnixStream, maknae_kernel::launch_order::LaunchError>,
+        > {
+            self.inner.relay()
+        }
+    }
+
+    /// `w`'s agents launch through `runner`, the task `id` stopped and its cut retired as the
+    /// kernel first dials.
+    fn stopped_on_dial(w: &mut World, runner: &Runner, id: TaskId) {
+        let (store, desired, view) = (
+            Arc::clone(&w.agents.tasks),
+            Arc::clone(&w.agents.desired),
+            Arc::clone(&w.agents.view),
+        );
+        let me = w.me;
+        let then = move || {
+            store.stop(&id, &Tasker::Uid(me)).unwrap();
+            desired.refresh(&store, &*view);
+            let hobi = maknae_kernel::desired::Component::Agent {
+                agent: super::hobi(),
+                uid: HOBI_UID,
+            };
+            let generation = desired.member(&hobi).borrow().generation;
+            desired.acknowledged(
+                &hobi,
+                &maknae_proto::desired::Ack {
+                    epoch: desired.epoch(),
+                    received: generation,
+                    applied: maknae_proto::desired::Applied::Through(generation),
+                },
+            );
+            desired.refresh(&store, &*view);
+            assert!(
+                desired.kernel().borrow().is_empty(),
+                "the stop's cut has retired"
+            );
+        };
+        let dial = Tripping {
+            inner: runner.dial(),
+            then: std::sync::Mutex::new(Some(Box::new(then))),
+        };
+        w.agents.launching.agents = Some(Arc::new(maknae_kernel::launch_order::RunnerTarget::new(
+            maknae_vault::Audience::Agents,
+            Arc::new(dial),
+        )));
+    }
+
+    #[tokio::test]
+    async fn credentials_are_not_delivered_to_a_launch_stopped_between_the_order_and_the_delivery()
+    {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-ordered");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        stopped_on_dial(&mut w, &runner, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, serving) = sent(&w, id, &records).await;
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert_eq!(
+            last(&records),
+            deny("tool.invoke: the cited task is no longer working")
+        );
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(runner.seen(|s| s.orders.len()), 1, "it was ordered");
+        assert!(
+            runner.seen(|s| s.credentials.is_empty() && s.stdin.is_empty()),
+            "the runner received no credentials and no inputs"
+        );
+        let outcomes: Vec<_> = records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.action == "launch.outcome")
+            .map(|r| r.outcome.reason)
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reattach_is_not_relayed_once_its_runs_cut_has_retired() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-reattach-retired");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+        stopped_on_dial(&mut w, &runner, id);
+
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let refused = common::read_answer(&mut seen.as_slice(), 1 << 20)
+            .await
+            .unwrap();
+        let refused = maknae_proto::decode_response(&refused).unwrap();
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert!(
+            !seen.windows(16).any(|w| w == b"sentinel-874-out"),
+            "no held output reaches the front end"
+        );
+        assert_eq!(
+            last(&records),
+            deny("tool.invoke: the cited task is no longer working")
+        );
+        assert_eq!(runner.seen(|s| s.reattaches.clone()), vec![invocation]);
+        assert!(
+            runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))),
+            "the runner still holds the output"
+        );
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

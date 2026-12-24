@@ -3001,6 +3001,12 @@ async fn until_stopped(w: &World, invocation: maknae_proto::InvocationId) {
         .await;
 }
 
+async fn until_cut(w: &World, invocation: maknae_proto::InvocationId) {
+    runner_of(w)
+        .until(|s| s.ups.contains(&runner::Up::Cut(invocation)))
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agentd_runs_a_tool_through_the_kernel() {
     let _one = ONE_DAEMON.lock().await;
@@ -3266,7 +3272,7 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
         .await;
     assert!(rung(&w, asked), "{:?}", asked.elapsed());
     assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
-    until_stopped(&w, invocation).await;
+    until_cut(&w, invocation).await;
     d.stop().await;
 }
 
@@ -3301,7 +3307,7 @@ async fn a_contained_task_released_and_reclaimed_launches_on_a_fresh_obligation(
         "{:?}",
         d.endings()
     );
-    until_stopped(&w, first).await;
+    until_cut(&w, first).await;
     common::write_0640(&bindings, &bound);
     w.reload();
     w.store()
