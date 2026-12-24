@@ -3588,29 +3588,32 @@ async fn serve_connection<S, E, P>(
             }
             let appended =
                 emit_or_report(&emit, &outcome, "egress outcome", peer_uid, session_id).await;
+            let record_stopped = async |tripped: crate::desired::guard::Tripped| {
+                emit_request_outcome(
+                    &emit,
+                    &host,
+                    &socket,
+                    peer_uid,
+                    peer_uri.as_deref(),
+                    peer_user.as_deref(),
+                    decided_role,
+                    decided_rule.as_ref(),
+                    session_id,
+                    seq.next(),
+                    "session.prompt",
+                    Some(destination.as_str()),
+                    None,
+                    "deny",
+                    &format!("stopped ({})", tripped.name()),
+                    "stopped",
+                    &au3_1,
+                )
+                .await;
+            };
             if may_respond(appended) {
                 match (send_outcome, reply) {
                     (_, Some(_)) if let Some(tripped) = guard.check() => {
-                        emit_request_outcome(
-                            &emit,
-                            &host,
-                            &socket,
-                            peer_uid,
-                            peer_uri.as_deref(),
-                            peer_user.as_deref(),
-                            decided_role,
-                            decided_rule.as_ref(),
-                            session_id,
-                            seq.next(),
-                            "session.prompt",
-                            Some(destination.as_str()),
-                            None,
-                            "deny",
-                            &format!("stopped ({})", tripped.name()),
-                            "stopped",
-                            &au3_1,
-                        )
-                        .await;
+                        record_stopped(tripped).await;
                     }
                     (_, Some(reply)) => {
                         // 5. within-cap: encode into a buffer that never grows
@@ -3623,7 +3626,7 @@ async fn serve_connection<S, E, P>(
                         );
                         match encode_response_zeroizing(&response, cap) {
                             Ok(bytes) => {
-                                write_frame_bounded(
+                                let written = write_frame_bounded(
                                     &mut stream,
                                     &cfg,
                                     class,
@@ -3640,8 +3643,14 @@ async fn serve_connection<S, E, P>(
                                     seq,
                                     "session.prompt",
                                     &au3_1,
-                                )
-                                .await;
+                                );
+                                let written =
+                                    crate::desired::unless_tripped(&mut guard, written).await;
+                                if let Err(tripped) = written {
+                                    record_stopped(tripped).await;
+                                    // Dropped unclosed: a TLS close would flush the withheld reply.
+                                    return;
+                                }
                             }
                             Err(_) => {
                                 refuse_unencodable_bounded(

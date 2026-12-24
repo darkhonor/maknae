@@ -2671,3 +2671,109 @@ async fn a_person_contained_once_their_outcome_is_recorded_is_written_no_reply()
         ("deny", "stopped (control-stop-user)", "stopped")
     );
 }
+
+const REPLY_END: &str = "sentinel-875-reply-end";
+
+/// A backend whose reply is that many text bytes, then `REPLY_END`.
+struct Long(usize);
+
+impl maknae_kernel::Egress for Long {
+    fn ready(&self) -> Result<(), maknae_kernel::EgressFailure> {
+        Ok(())
+    }
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+    fn send(
+        &self,
+        _: &maknae_kernel::DurableEgressIntent,
+        _: maknae_kernel::EgressRequest,
+    ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
+        Ok(maknae_kernel::EgressReply {
+            reply: maknae_proto::PromptReply {
+                menu_bytes: 0,
+                reasoning: None,
+                tool_calls: Vec::new(),
+                blocks: vec![text(&format!("{}{REPLY_END}", "z".repeat(self.0)))],
+                usage: None,
+            },
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_being_written_when_its_person_is_contained_never_reaches_a_slow_front_end_over_tls(
+) {
+    use tokio::io::AsyncReadExt;
+    let (fx, contain) = containable("prompt-contained-writing");
+    let records = Records::new(0);
+    records.during("sent", move || {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            contain();
+        });
+    });
+    let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (mut client, server, _dir) = common::tls_pair(&ca).await;
+    let serving = fx.serve_on(
+        server,
+        Arc::new(fx.session()),
+        fx.authorizer(),
+        Arc::new(maknae_kernel::LiveConfig::new(
+            Default::default(),
+            common::authority(Some("openai")),
+        )),
+        maknae_io::DelegatedFds::new(4),
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        Arc::new(Long(768 * 1024)),
+        maknae_kernel::AttemptCaps::default(),
+        false,
+    );
+    let body = maknae_proto::encode_request(&maknae_proto::Request {
+        task: None,
+        protocol_version: maknae_proto::PROTOCOL_VERSION,
+        verb: prompt("hello"),
+    })
+    .unwrap();
+    common::write_frame(&mut client, &body).await.unwrap();
+    let stopped = |r: &maknae_audit_append::AuditRecord| r.outcome.posture == "stopped";
+    let at = tokio::time::Instant::now();
+    while !records.snapshot().iter().any(stopped) && at.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (mut got, mut buf) = (Vec::new(), vec![0u8; 65536]);
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(10), client.read(&mut buf))
+            .await
+            .expect("the kernel ends the connection")
+        {
+            Ok(0) => break true,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(_) => break false,
+        }
+    };
+    let end = REPLY_END.as_bytes();
+    assert!(
+        !got.windows(end.len()).any(|w| w == end),
+        "the whole reply reached the front end after the stop ({} bytes)",
+        got.len()
+    );
+    assert!(
+        !closed,
+        "the connection was closed, so its TLS session was flushed"
+    );
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    let last = last_prompt_record(&records);
+    assert_eq!(
+        (
+            last.outcome.result.as_str(),
+            last.outcome.reason.as_str(),
+            last.outcome.posture.as_str()
+        ),
+        ("deny", "stopped (control-stop-user)", "stopped")
+    );
+}
