@@ -765,6 +765,32 @@ async fn a_generation_applied_on_time_and_standing_past_the_bound_is_never_late(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stop_applied_on_time_and_standing_past_the_bound_is_never_late() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    k.site();
+    let s = m.state().await;
+    assert_eq!(s.stopped, vec![Resource::Site]);
+    let g = s.generation;
+    m.ack(g, Applied::Through(g)).await;
+    let began = Instant::now();
+    while began.elapsed() < APPLY_LATE_AFTER + CONTROL_POLL_EVERY * 2 {
+        m.beat().await;
+        m.ack(g, Applied::Through(g)).await;
+    }
+    m.beat().await;
+    assert_eq!(
+        k.desired.generation(&Component::Egress),
+        g,
+        "the stop stands"
+    );
+    assert_eq!(k.applies(), Vec::<(u64, String)>::new());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unchanged_exchange_writes_no_record() {
     let (dial, mut rx) = Dial::new();
     let mut k = kit(&[(Component::Egress, dial)]);
