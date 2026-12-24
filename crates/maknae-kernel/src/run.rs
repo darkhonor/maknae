@@ -13460,8 +13460,7 @@ where
         eprintln!("maknaed: {warning}");
     }
     let proxy = serve_proxy_socket(
-        &proxy_cfg,
-        proxy_account,
+        (&proxy_cfg, proxy_account),
         &authorizer,
         &agents,
         sink,
@@ -13638,8 +13637,10 @@ fn serve_component_socket<B: maknae_authz_basic::Baseline>(
 
 /// The proxy socket's serve task, or `None` with the reason journaled when it is not bound.
 fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
-    cfg: &maknae_config::ProxyConfig,
-    account: Result<maknae_config::ReaderAccount, String>,
+    (cfg, account): (
+        &maknae_config::ProxyConfig,
+        Result<maknae_config::ReaderAccount, String>,
+    ),
     authorizer: &Arc<crate::composition::Composition<B>>,
     agents: &AgentAdmission,
     sink: &Arc<maknae_audit_append::AuditSink>,
