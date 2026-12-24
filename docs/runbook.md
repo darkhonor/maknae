@@ -1911,7 +1911,6 @@ Some things can still happen after a stop:
 
 - A prompt cut while it is being uploaded stops, but what the operating system already holds still goes to the provider.
 - One file change that was already granted can finish.
-- A plain HTTP request whose upstream connection `maknae-proxy` was opening when the stop landed can still be sent.
 - A request already sent to a forge runs to its own deadline.
 
 `maknae status` shows `control: members=<n>, lost=<n>, kernel_channel=<ok|lost>`. A member is an agent's daemon, an agent's launch helper, a tool runner, the Egress Daemon or the proxy. A member with no exchange for 30 seconds is `lost`; when all are, the kernel's channel is `lost`. A lost member keeps what it was last told, and is sent everything when it returns. A person's launch helper is not counted. The journal names the member, as `maknaed: control: <name> lost` or `recovered`:

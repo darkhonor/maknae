@@ -420,7 +420,19 @@ mod tests {
         }
     }
 
-    struct NeverResolves;
+    /// Resolves nothing, and counts the lookups the engine has dropped.
+    #[derive(Clone, Default)]
+    struct NeverResolves {
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct CountsItsDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for CountsItsDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     impl Resolver for NeverResolves {
         fn resolve<'a>(
@@ -428,7 +440,11 @@ mod tests {
             _host: &'a str,
             _port: u16,
         ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
-            Box::pin(std::future::pending())
+            let counted = CountsItsDrop(Arc::clone(&self.dropped));
+            Box::pin(async move {
+                let _counted = counted;
+                std::future::pending().await
+            })
         }
     }
 
@@ -849,7 +865,14 @@ mod tests {
         f.bounds.drain_ms = 300;
         let (journal, _lines) = capture::journal();
         let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
-        let p = proxy_resolving(&f, me(), lookup, journal, Arc::new(NeverResolves)).unwrap();
+        let p = proxy_resolving(
+            &f,
+            me(),
+            lookup,
+            journal,
+            Arc::new(NeverResolves::default()),
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let engine = p.engine.clone();
@@ -1462,13 +1485,18 @@ mod tests {
 
     /// A CONNECT for a name that never resolves, whose client then goes away; the engine never
     /// reports it.
-    async fn deserted(addr: SocketAddr, identity: &str) {
+    async fn deserted(addr: SocketAddr, identity: &str, resolver: &NeverResolves) {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let request = "CONNECT stalled.example:443 HTTP/1.1\r\nHost: stalled.example:443\r\n";
         s.write_all(format!("{request}{}\r\n", basic(identity)).as_bytes())
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(s);
+        eventually("the engine dropped the lookup", || {
+            resolver.dropped.load(std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1476,10 +1504,11 @@ mod tests {
         let fake = admitting_tasks();
         let mut f = file(fake.path(), 2_000);
         abandoning_soon(&mut f);
-        let mut c = controlled_resolving(f, Arc::new(NeverResolves)).await;
+        let resolver = NeverResolves::default();
+        let mut c = controlled_resolving(f, Arc::new(resolver.clone())).await;
         let target = echo().await;
         let mut open = tunnel(c.running.addr, target, SENTINEL).await;
-        deserted(c.running.addr, OTHER).await;
+        deserted(c.running.addr, OTHER, &resolver).await;
         assert_eq!(c.running.tickets.held(), 2);
         let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
         c.session
@@ -1507,6 +1536,7 @@ mod tests {
             "applied once the unreported ticket is abandoned"
         );
         assert_eq!(c.running.tickets.held(), 0);
+        eventually("both closes are reported", || closes_seen(&fake) == 2).await;
         assert_eq!(
             closed_with(&fake),
             [
@@ -1640,12 +1670,13 @@ mod tests {
         abandoning_soon(&mut f);
         let (journal, _lines) = capture::journal();
         let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
-        let p = proxy_resolving(&f, me(), lookup, journal, Arc::new(NeverResolves)).unwrap();
+        let resolver = NeverResolves::default();
+        let p = proxy_resolving(&f, me(), lookup, journal, Arc::new(resolver.clone())).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let engine = p.engine.clone();
         tokio::spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
-        deserted(addr, SENTINEL).await;
+        deserted(addr, SENTINEL, &resolver).await;
         assert_eq!(p.tickets.held(), 1);
         let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
         assert_eq!(p.tickets.replace_stops(hobi), 1);
@@ -1749,5 +1780,179 @@ mod tests {
         retire.send(()).unwrap();
         assert_eq!(ran.await.unwrap(), 1);
         assert_eq!(tickets.held(), 0);
+    }
+
+    /// A listener whose accept queue is full, so a connect to it waits for a retransmitted SYN,
+    /// and the connections that fill it.
+    fn jammed() -> (std::net::TcpListener, SocketAddr, Vec<std::net::TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap().into_std().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut filled = Vec::new();
+        while let Ok(s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            filled.push(s);
+            assert!(filled.len() < 16, "the accept queue never filled");
+        }
+        (listener, addr, filled)
+    }
+
+    /// Accepts every connection on `listener` and counts the bytes each sends.
+    fn counting(listener: std::net::TcpListener) -> Arc<std::sync::atomic::AtomicUsize> {
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&got);
+        listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 {
+                            break;
+                        }
+                        seen.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        got
+    }
+
+    /// A forward whose connect the stop lands in; the bytes the next hop then received.
+    async fn stopped_in_the_connect(chained: bool) -> usize {
+        let fake = admitting_tasks();
+        let (listener, hop, _filled) = jammed();
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.connect_ms = 5_000;
+        let target = match chained {
+            true => {
+                f.upstream = Some(upstream(hop.port(), None));
+                "origin.example".to_owned()
+            }
+            false => hop.to_string(),
+        };
+        let p = run_with(f, Arc::new(|_, _, _| Ok(PEER_UID))).await;
+        let mut s = TcpStream::connect(p.addr).await.unwrap();
+        let request = format!(
+            "GET http://{target}/x HTTP/1.1\r\nHost: {target}\r\n{}Connection: close\r\n\r\n",
+            basic(SENTINEL)
+        );
+        s.write_all(request.as_bytes()).await.unwrap();
+        eventually("the ticket is admitted", || p.tickets.held() == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
+        assert_eq!(p.tickets.replace_stops(hobi), 1);
+        let got = counting(listener);
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        got.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_the_connect_leaves_the_origin_with_zero_bytes() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        assert_eq!(stopped_in_the_connect(false).await, 0, "direct");
+        assert_eq!(stopped_in_the_connect(true).await, 0, "chained");
+    }
+
+    /// An upstream proxy that reads a CONNECT head and never answers it; the heads it read.
+    async fn silent_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&heads);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let h = head(&mut s).await;
+                    seen.lock().unwrap().push(h);
+                    let mut rest = Vec::new();
+                    let _ = s.read_to_end(&mut rest).await;
+                });
+            }
+        });
+        (addr, heads)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_the_connect_is_applied_at_once_and_reported_revoked_once() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let fake = admitting_tasks();
+        let (listener, origin, _filled) = jammed();
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.connect_ms = 5_000;
+        let mut c = controlled_resolving(f, Arc::new(SystemResolver)).await;
+        let mut s = TcpStream::connect(c.running.addr).await.unwrap();
+        let request = format!(
+            "GET http://{origin}/x HTTP/1.1\r\nHost: {origin}\r\n{}Connection: close\r\n\r\n",
+            basic(SENTINEL)
+        );
+        s.write_all(request.as_bytes()).await.unwrap();
+        eventually("the ticket is admitted", || c.running.tickets.held() == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
+        let ack = c.session.applied(capture::state(1, hobi)).await;
+        let took = started.elapsed();
+        assert!(ack.is_some(), "applied");
+        assert!(
+            took < Duration::from_secs(1),
+            "applied in {took:?}, well inside the grace"
+        );
+        assert_eq!(c.running.tickets.held(), 0);
+        let h = head(&mut s).await;
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        let got = counting(listener);
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        assert_eq!(
+            got.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the origin got nothing"
+        );
+        assert_eq!(
+            closed_with(&fake),
+            [("ticket-1".to_owned(), "revoked at connect".to_owned())],
+            "one outcome"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chained_tunnel_stopped_awaiting_the_upstream_says_its_head_may_have_gone() {
+        let fake = admitting_tasks();
+        let (up, heads) = silent_upstream().await;
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.chain_ms = 5_000;
+        f.upstream = Some(upstream(up.port(), None));
+        let mut c = controlled_resolving(f, Arc::new(SystemResolver)).await;
+        let mut s = TcpStream::connect(c.running.addr).await.unwrap();
+        let request = format!(
+            "CONNECT origin.example:443 HTTP/1.1\r\nHost: origin.example:443\r\n{}\r\nping",
+            basic(SENTINEL)
+        );
+        s.write_all(request.as_bytes()).await.unwrap();
+        eventually("the upstream has the head", || {
+            heads.lock().unwrap().len() == 1
+        })
+        .await;
+        let started = Instant::now();
+        let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
+        assert!(c.session.applied(capture::state(1, hobi)).await.is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let h = head(&mut s).await;
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(
+            closed_with(&fake),
+            [(
+                "ticket-1".to_owned(),
+                "revoked at chain; the CONNECT head may have been sent".to_owned()
+            )]
+        );
     }
 }
