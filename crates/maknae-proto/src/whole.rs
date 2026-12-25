@@ -4,7 +4,8 @@
 ///
 /// Each implementation is a pattern over `Self` that names every field and asserts each field's
 /// type through a second reference, with every nested view passed to [`released`], so a nested
-/// view type must implement `Whole` too. There is no per-field decision to record.
+/// view type must implement `Whole` too. There is no per-field decision to record. The compiler
+/// checks the pattern against the type; that an implementation has the pattern is review's job.
 pub trait Whole {
     const FIELDS: ();
 }
