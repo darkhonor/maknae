@@ -1,5 +1,6 @@
 //! Correlated subject-side mutation reports. All outcomes are client claims,
 //! never attestations of operating-system effects.
+use crate::{Decision, Disclose, Field};
 use serde::{Deserialize, Serialize};
 
 mod disclosure;
@@ -20,6 +21,21 @@ pub const LIST_CURSOR_MAX_BYTES: usize = 1024;
 pub struct ListEntry {
     pub name: String,
     pub dir: bool,
+}
+
+impl Disclose for ListEntry {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { name, dir }: &Self| {
+            let _: &String = name;
+            let _: &bool = dir;
+        };
+        &[
+            // The bare name of an entry whose own Read the caller is permitted.
+            Field::Leaf("name", Decision::Always),
+            // Whether that permitted entry is a directory, from the subject's own enumeration.
+            Field::Leaf("dir", Decision::Always),
+        ]
+    };
 }
 
 /// Subject to kernel, after an `fs.list` grant: names in strictly increasing byte order,
@@ -44,6 +60,23 @@ pub struct ListChunk {
 pub struct ListGrant {
     pub entries: Vec<ListEntry>,
     pub truncated: bool,
+}
+
+impl Disclose for ListGrant {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { entries, truncated }: &Self| {
+            let _: &Vec<ListEntry> = entries;
+            let _: &bool = truncated;
+        };
+        &[
+            // The entries whose own Read the caller is permitted; withheld entries are absent
+            // (#161).
+            Field::Nested("entries", Decision::Always, ListEntry::FIELDS),
+            // Whether a further permitted entry exists past this page; carries no total and no
+            // count of withheld entries.
+            Field::Leaf("truncated", Decision::Always),
+        ]
+    };
 }
 
 /// Correlation within a live authenticated connection, never a bearer capability.

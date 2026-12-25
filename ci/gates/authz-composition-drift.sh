@@ -196,6 +196,9 @@ for p in all_rs:
     # rename of these names exists), and a selection mechanism written as
     # `#[cfg(feature = "backend")]` is exactly what this net is for.
     for mm in re.finditer(r'"(authz_backend|authz\.backend|backend|baseline|authorizer|pdp)"', text):
+        # maknae-proto holds wire views, never configuration; a Disclose row there names a view field.
+        if p.relative_to(root).parts[:2] == ("crates", "maknae-proto") and text[: mm.start()].endswith("Field::Leaf("):
+            continue
         fail(f"{p.relative_to(root)}: production vocabulary names the PDP/baseline ({mm.group(0)}) -- configuration expresses extensions only (ADR-0008 decision 1)")
 
 # 5. The boot-time evidence record is emitted.

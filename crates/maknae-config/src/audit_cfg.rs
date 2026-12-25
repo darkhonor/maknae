@@ -5,6 +5,7 @@
 //! matches `AuditRecord.au3_1` end-to-end with no run-loop conversion glue.
 
 use crate::{ConfigError, Value};
+use maknae_proto::{Decision, Disclose, Field};
 use std::path::{Path, PathBuf};
 
 /// The registered section name for `audit` (spec/task-brief §Interfaces).
@@ -20,6 +21,35 @@ pub struct AuditConfig {
     pub siem: Option<String>,
     pub au3_1: serde_json::Value,
     pub readers: Vec<String>,
+}
+
+impl Disclose for AuditConfig {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     jsonl_path,
+                     siem,
+                     au3_1,
+                     readers,
+                 }: &Self| {
+            let _: &PathBuf = jsonl_path;
+            let _: &Option<String> = siem;
+            let _: &serde_json::Value = au3_1;
+            let _: &Vec<String> = readers;
+        };
+        &[
+            // The log the operator is trying to find.
+            Field::Leaf("jsonl_path", Decision::Disclose),
+            // An offload endpoint with no schema, no validator and no consumer; common shapes
+            // embed a credential in the URL.
+            Field::Leaf("siem", Decision::Mask),
+            // Deployer-authored sub-key names with no schema; a path allowlist cannot classify
+            // what it cannot enumerate.
+            Field::Leaf("au3_1", Decision::Omit),
+            // The accounts granted read access to the trail; naming them names who to target for
+            // it (#500).
+            Field::Leaf("readers", Decision::Mask),
+        ]
+    };
 }
 
 impl std::fmt::Debug for AuditConfig {

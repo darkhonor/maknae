@@ -16,6 +16,7 @@
 //! refused by name.
 
 use crate::{ConfigError, Value};
+use maknae_proto::{Decision, Disclose, Field};
 use std::path::PathBuf;
 
 /// The registered section name.
@@ -77,6 +78,28 @@ pub struct EgressConfig {
     pub socket_path: PathBuf,
     pub deadline_ms: u64,
     pub reach_deadline_ms: u64,
+}
+
+impl Disclose for EgressConfig {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     socket_path,
+                     deadline_ms,
+                     reach_deadline_ms,
+                 }: &Self| {
+            let _: &PathBuf = socket_path;
+            let _: &u64 = deadline_ms;
+            let _: &u64 = reach_deadline_ms;
+        };
+        &[
+            // The socket the daemon connects to for egress (#240).
+            Field::Leaf("socket_path", Decision::Disclose),
+            // The outer bound on one provider call; deployment shape (#240).
+            Field::Leaf("deadline_ms", Decision::Disclose),
+            // The bound on one reach exchange; deployment shape (#168).
+            Field::Leaf("reach_deadline_ms", Decision::Disclose),
+        ]
+    };
 }
 
 impl Default for EgressConfig {

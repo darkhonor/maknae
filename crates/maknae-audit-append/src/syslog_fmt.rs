@@ -286,8 +286,8 @@ impl Mirrored {
 static DEGRADED_MIRRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Read the counter. `#[cfg(test)]` for now: this slice deliberately does not
-/// disclose it on the wire (no `admin.status` field, no disclosure-manifest
-/// row), and a `[t1]` file needs an observer or the `fetch_add` mutant is
+/// disclose it on the wire (no `admin.status` field), and a `[t1]` file needs
+/// an observer or the `fetch_add` mutant is
 /// unkillable. Wiring it to an operator surface is a follow-on.
 #[allow(dead_code)]
 pub(crate) fn degraded_mirror_count() -> u64 {

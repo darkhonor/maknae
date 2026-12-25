@@ -3,6 +3,7 @@
 //! the host.
 
 use crate::{ConfigError, Value};
+use maknae_proto::{Decision, Disclose, Field};
 
 pub const DEPLOYMENT_SECTION: &str = "deployment";
 
@@ -39,6 +40,25 @@ pub enum AccountSource {
 pub struct Deployment {
     pub mode: DeploymentMode,
     pub account_source: AccountSource,
+}
+
+impl Disclose for Deployment {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     mode,
+                     account_source,
+                 }: &Self| {
+            let _: &DeploymentMode = mode;
+            let _: &AccountSource = account_source;
+        };
+        &[
+            // Which kind of host the daemon runs on (#115); boot verifies it against the host.
+            Field::Leaf("mode", Decision::Disclose),
+            // Whether this host checks account state (#115); a declared gap the operator must be
+            // able to see.
+            Field::Leaf("account_source", Decision::Disclose),
+        ]
+    };
 }
 
 fn invalid_mode(found: &str) -> ConfigError {

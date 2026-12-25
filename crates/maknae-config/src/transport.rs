@@ -3,6 +3,7 @@
 //! documented default; present-and-out-of-range → [`ConfigError::InvalidTransport`].
 
 use crate::{ConfigError, Value};
+use maknae_proto::{Decision, Disclose, Field};
 use std::path::PathBuf;
 
 /// The registered section name for `transport` (spec/task-brief §Interfaces).
@@ -115,6 +116,43 @@ pub struct TransportConfig {
     pub read_timeout_ms: u64,
     pub relay_max_launches: u32,
     pub relay_max_per_uid: u32,
+}
+
+impl Disclose for TransportConfig {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     socket_path,
+                     agent_socket_path,
+                     max_connections,
+                     prompt_max_bytes,
+                     handshake_timeout_ms,
+                     read_timeout_ms,
+                     relay_max_launches,
+                     relay_max_per_uid,
+                 }: &Self| {
+            let _: &PathBuf = socket_path;
+            let _: &PathBuf = agent_socket_path;
+            let _: &u32 = max_connections;
+            let _: &usize = prompt_max_bytes;
+            let _: &u64 = handshake_timeout_ms;
+            let _: &u64 = read_timeout_ms;
+            let _: &u32 = relay_max_launches;
+            let _: &u32 = relay_max_per_uid;
+        };
+        &[
+            // The socket the daemon is listening on.
+            Field::Leaf("socket_path", Decision::Disclose),
+            // The socket the daemon accepts agents on.
+            Field::Leaf("agent_socket_path", Decision::Disclose),
+            // Transport shape.
+            Field::Leaf("max_connections", Decision::Disclose),
+            Field::Leaf("prompt_max_bytes", Decision::Disclose),
+            Field::Leaf("handshake_timeout_ms", Decision::Disclose),
+            Field::Leaf("read_timeout_ms", Decision::Disclose),
+            Field::Leaf("relay_max_launches", Decision::Disclose),
+            Field::Leaf("relay_max_per_uid", Decision::Disclose),
+        ]
+    };
 }
 
 impl Default for TransportConfig {
