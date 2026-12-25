@@ -120,7 +120,7 @@ The decision implements or strengthens these control implementations. It does no
 
 **Decided by the maintainer** ([ADR-0016](ADR-0016-risk-tiered-test-coverage.md), amendment 2026-12-25). The rules of this ADR are unchanged. What runs them is not what decisions 4, 6 and 8, the Consequences and the control mapping say.
 
-- A pull request's `check` job, under the required check `build-and-gate`, runs `unsafe-confinement.sh` and `cargo clippy --workspace --all-targets --locked -- -D warnings`, which lints `maknae-sys` at decision 2's levels on Linux. `clippy-all.sh` is deleted, and with it the lane that pinned `RUSTUP_TOOLCHAIN`.
+- A pull request's `gate (unsafe-confinement)` and `clippy` jobs, under the required check `build-and-gate`, run `unsafe-confinement.sh` and `cargo clippy --workspace --all-targets --locked -- -D warnings`, which lints `maknae-sys` at decision 2's levels on Linux. `clippy-all.sh` is deleted, and with it the lane that pinned `RUSTUP_TOOLCHAIN`.
 - The `macos` job replaces `darwin-native`. It runs on `main` after a merge and is not a required check, so a broken test or a lint failure in macOS-only code is reported after the merge.
 - `negative-control.sh` is deleted, so nothing now shows that the gate or the lint levels fire.
 - No gate mutates any crate. Mutation testing is a developer tool over changed lines, in place of the zero-missed `mutants_crates` obligation. The Darwin exclusion decision 8 names went with `mutation-platform.sh`.

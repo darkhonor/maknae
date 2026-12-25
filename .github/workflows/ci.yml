@@ -50,7 +50,18 @@ jobs:
           fi
           echo "build=$build" | tee -a "$GITHUB_OUTPUT"
 
-  check:
+  fmt:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
+      - run: cargo fmt --all --check
+
+  clippy:
     needs: changes
     if: ${{ needs.changes.outputs.build == 'true' }}
     runs-on: ubuntu-latest
@@ -69,6 +80,22 @@ jobs:
             target
           key: check-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: check-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: clippy
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
+          # A clippy.toml ban whose path no longer resolves is only a warning.
+          test "$(grep -cE -- '--> .*clippy\.toml:[0-9]+' "$RUNNER_TEMP/clippy.log" || true)" = 0
+
+  deny:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
       - name: Cache cargo-deny
         id: deny-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -78,34 +105,59 @@ jobs:
       - name: Install cargo-deny
         if: steps.deny-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
-        run: |
-          set -o pipefail
-          cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
-          # A clippy.toml ban whose path no longer resolves is only a warning.
-          test "$(grep -cE -- '--> .*clippy\.toml:[0-9]+' "$RUNNER_TEMP/clippy.log" || true)" = 0
       - name: cargo-deny (advisories run nightly)
         run: cargo deny --locked check bans licenses sources
-      - name: Unsafe confinement (ADR-0027)
-        run: ci/gates/unsafe-confinement.sh
-      - name: Panic strategy stays unwind (#544)
-        run: ci/gates/panic-strategy.sh
-      - name: P1 manifest lint
-        run: ci/gates/p1-manifest-lint.sh
-      - name: P2 invert-tree witness
-        run: ci/gates/p2-invert-tree.sh
-      - name: Feature-resolution pin
-        run: ci/gates/feature-resolution-pin.sh
+
+  gate:
+    name: gate (${{ matrix.gate.name }})
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        gate:
+          - name: unsafe-confinement
+            run: ci/gates/unsafe-confinement.sh
+          - name: panic-strategy
+            run: ci/gates/panic-strategy.sh
+          - name: p1-manifest-lint
+            run: ci/gates/p1-manifest-lint.sh
+          - name: p2-invert-tree
+            run: ci/gates/p2-invert-tree.sh
+          - name: feature-resolution-pin
+            run: ci/gates/feature-resolution-pin.sh
+          - name: std-fs-drift
+            run: ci/gates/std-fs-drift.sh .
+          - name: verb-vocabulary-drift
+            run: ci/gates/verb-vocabulary-drift.sh
+          - name: config-disclosure-drift
+            run: ci/gates/config-disclosure-drift.sh
+          - name: authz-composition-drift
+            run: ci/gates/authz-composition-drift.sh
+          - name: containment-ordering
+            run: ci/gates/containment-ordering.sh
+          - name: build-invocation-lint
+            run: ci/gates/build-invocation-lint.sh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
+      - run: ${{ matrix.gate.run }}
 
   test:
+    name: test (${{ matrix.part }} of 4)
     needs: changes
     if: ${{ needs.changes.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       MAKNAE_EXPECT_LANDLOCK: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain (pinned)
@@ -127,15 +179,10 @@ jobs:
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/$tarball"
           (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$NEXTEST_SHA256" "$tarball" | sha256sum -c -)
           tar -xzf "$RUNNER_TEMP/$tarball" -C ~/.cargo/bin cargo-nextest
-      - name: Tests
-        run: cargo nextest run --workspace --locked
-      # nextest runs no doctests, and lists a harness = false target as all-ignored.
-      - name: Doctests
-        run: cargo test --locked --workspace --doc
-      - name: maknae-confine sandbox tests
-        run: cargo test --locked -p maknae-confine --test confine
+      - run: cargo nextest run --workspace --locked --partition hash:${{ matrix.part }}/4
 
-  gates:
+  # nextest runs no doctests, and lists a harness = false target as all-ignored.
+  doctests:
     needs: changes
     if: ${{ needs.changes.outputs.build == 'true' }}
     runs-on: ubuntu-latest
@@ -144,21 +191,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain (pinned)
         run: rustup show
-      - name: Direct std::fs production drift is forbidden
-        run: ci/gates/std-fs-drift.sh .
-      - name: Verb-vocabulary drift (#67)
-        run: ci/gates/verb-vocabulary-drift.sh
-      - name: Config-disclosure drift (#162)
-        run: ci/gates/config-disclosure-drift.sh
-      - name: Authz composition drift (ADR-0008 decision 1)
-        run: ci/gates/authz-composition-drift.sh
-      - name: Containment ordering (#165)
-        run: ci/gates/containment-ordering.sh
-      - name: Packaging builds stay single-package
-        run: ci/gates/build-invocation-lint.sh
+      - name: Cache the cargo registry and compiled dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: test-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - run: cargo test --locked --workspace --doc
+
+  confine:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MAKNAE_EXPECT_LANDLOCK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
+      - run: cargo test --locked -p maknae-confine --test confine
 
   build-and-gate:
-    needs: [changes, check, test, gates]
+    needs: [changes, fmt, clippy, deny, gate, test, doctests, confine]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -167,15 +226,14 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.changes.outputs.build }}
-          CHECK: ${{ needs.check.result }}
-          TEST: ${{ needs.test.result }}
-          GATES: ${{ needs.gates.result }}
+          RESULTS: ${{ needs.fmt.result }} ${{ needs.clippy.result }} ${{ needs.deny.result }} ${{ needs.gate.result }} ${{ needs.test.result }} ${{ needs.doctests.result }} ${{ needs.confine.result }}
         run: |
-          echo "changes=$CHANGES build=$BUILD check=$CHECK test=$TEST gates=$GATES"
+          echo "changes=$CHANGES build=$BUILD results=$RESULTS"
           test "$CHANGES" = success
           want=success
           [ "$BUILD" = false ] && want=skipped
-          for result in "$CHECK" "$TEST" "$GATES"; do test "$result" = "$want"; done
+          for result in $RESULTS; do test "$result" = "$want"; done
+          test "$(echo $RESULTS | wc -w)" = 7
 
   macos:
     needs: changes

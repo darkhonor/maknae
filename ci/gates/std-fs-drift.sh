@@ -52,6 +52,8 @@ char_literal_pattern = re.compile(
 # coupled gates is #224.
 found = []
 
+raw_string_pattern = re.compile(r'r(#+)?"')
+
 def mask_noncode(source):
     """Blank comments and literals while preserving byte offsets and newlines."""
     out = list(source)
@@ -71,10 +73,10 @@ def mask_noncode(source):
                         out[pos] = " "
                 i = end
             else:
-                raw = re.match(r'r(#+)?"', source[i:])
+                raw = raw_string_pattern.match(source, i)
                 if raw:
                     raw_hashes = len(raw.group(1) or "")
-                    width = raw.end(); out[i:i+width] = " " * width
+                    width = raw.end() - i; out[i:i+width] = " " * width
                     i += width; state = "raw"
                 else:
                     i += 1

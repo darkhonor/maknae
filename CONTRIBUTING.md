@@ -78,13 +78,14 @@ On macOS a debug binary links the FIPS dylib by `@rpath` with no `LC_RPATH`, so 
 
 ## The pre-push gate
 
-A pull request runs three jobs in parallel under one required check, `build-and-gate` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+A pull request runs one job per check, in parallel, under one required check, `build-and-gate` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
-- `check`: formatting, clippy, `cargo deny` (bans, licenses, sources), unsafe confinement, the panic strategy, the P1/P2 manifest and tree witnesses, and the feature-resolution pin;
-- `test`: `cargo nextest`, the doctests, and the `maknae-confine` sandbox tests;
-- `gates`: the drift gates, containment ordering, and single-package packaging builds.
+- `fmt`, `clippy` and `deny` (`cargo deny`: bans, licenses, sources);
+- `gate (<name>)`, one job for each script: unsafe confinement, the panic strategy, the P1/P2 manifest and tree witnesses, the feature-resolution pin, the drift gates, containment ordering, and single-package packaging builds;
+- `test (1 of 4)` to `test (4 of 4)`: `cargo nextest`, split into four parts;
+- `doctests` and `confine` (the `maknae-confine` sandbox tests).
 
-A documentation-only change skips all three. The macOS tests (job `macos`), the release builds and the package script tests (job `release`) run after a merge to `main`, so CI first builds macOS-only code after the merge. Coverage and security advisories run nightly ([`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)) and block no merge.
+A documentation-only change skips them all. The macOS tests (job `macos`), the release builds and the package script tests (job `release`) run after a merge to `main`, so CI first builds macOS-only code after the merge. Coverage and security advisories run nightly ([`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)) and block no merge.
 
 For Rust changes, before committing:
 
