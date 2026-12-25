@@ -43,6 +43,7 @@ pub fn full_path(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::ffi::OsStr;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};

@@ -5,6 +5,7 @@
 //! config/verifier constructors. Uses tokio duplex (no socket/peer-creds — those are unit
 //! tested in socket.rs and maknae-io's peercred.rs). rcgen mints a test CA + kernel/cli leaves. This is
 //! ADR-0005's negative suite: happy path + each negative fails closed.
+#![allow(clippy::disallowed_methods)]
 use crate::test_pki::TestCa;
 use crate::{CaBundle, ChannelPeer, ControlTrust, PeerAuth, Plane, SanRule, TrustBundle};
 use maknae_crypto::plane_key::PlaneKey;
@@ -1357,7 +1358,6 @@ fn peer_client(
     peer_client_over(&cab(&p.ca), &p.cli, groups)
 }
 
-#[expect(clippy::disallowed_methods)]
 fn peer_client_over(
     pin: &CaBundle,
     cli: &(Vec<CertificateDer<'static>>, Vec<u8>),
@@ -1375,7 +1375,6 @@ fn peer_client_over(
     )
 }
 
-#[expect(clippy::disallowed_methods)]
 fn peer_server(
     p: &Pki,
     groups: &[maknae_crypto::KxGroup],

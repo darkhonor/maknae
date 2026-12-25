@@ -750,6 +750,7 @@ pub(crate) fn remove_at<F: AsFd>(fd: &F, leaf: &str, directory: bool) -> nix::Re
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     //! Every open verb must set `FD_CLOEXEC`.
     //!
     //! This file composes the flags that ARE the crate's security model. Before

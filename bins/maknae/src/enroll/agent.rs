@@ -2283,6 +2283,7 @@ mod named_account_tests {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::HashSet;

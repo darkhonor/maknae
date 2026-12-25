@@ -301,6 +301,7 @@ pub fn load_proxy_plane(path: &Path) -> Result<ProxyPlane, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     const BOUNDS: [(&str, u64); 16] = [

@@ -23,11 +23,6 @@ pub(crate) fn io_err(e: impl std::fmt::Display) -> ConfigError {
 /// The floor every scanned `maknae.yaml` / `config.d` member carries: a regular file
 /// with NO other-class access (`mode & 0o007 == 0`). [`load_config_root_owned`] then
 /// holds every source and both directories to [`ROOT_ARTIFACT`].
-///
-/// A named const, not a positional pair, per issue #132: `read_secure_required(path,
-/// None, Some(0o007))` passed a requirement the `std-fs-drift` inventory could not see,
-/// because a positional `None` carries no field name to match on. The requirement is
-/// now one reviewed line that the gate inventories.
 #[cfg(unix)]
 pub(crate) const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
     owner: None,
@@ -38,8 +33,7 @@ pub(crate) const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetR
 };
 
 /// The requirement a root-controlled host artifact carries ([`crate::load_root_file`]):
-/// root-owned, regular, and not writable by group or other. Owner is named here rather
-/// than passed positionally for the same reason as [`CONFIG_ARTIFACT`].
+/// root-owned, regular, and not writable by group or other.
 #[cfg(unix)]
 pub(crate) const ROOT_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
     owner: Some(0),
@@ -586,6 +580,7 @@ pub(crate) fn verify_root_source(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     #[cfg(unix)]
     use std::io::Write;

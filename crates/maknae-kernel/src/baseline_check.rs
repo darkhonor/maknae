@@ -293,6 +293,7 @@ pub fn audit_of(doc: &Document, config_dir: &Path) -> Result<maknae_config::Audi
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::test_fixtures::{doc, minimal, FakeEnv, PROVIDERS};
     use maknae_config::{BaselineSections, ReaderAccount};

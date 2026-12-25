@@ -1,5 +1,6 @@
 //! Cycle ②a end-to-end golden vectors (spec §7). Unix-only filesystem vectors
 //! behind `#[cfg(unix)]`; the non-unix refusal has its own assert.
+#![allow(clippy::disallowed_methods)]
 
 use maknae_config::{load_config, ConfigError, SectionSpec, Value};
 

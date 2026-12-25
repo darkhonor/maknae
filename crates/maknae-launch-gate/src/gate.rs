@@ -895,6 +895,7 @@ fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     use crate::records::SEEN_FILE;

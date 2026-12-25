@@ -354,6 +354,10 @@ impl Drop for PlaneListener {
         // Remove the pathname socket so a retired listener leaves no stale endpoint behind
         // (best-effort — bind_listener's stale-socket detection would also reclaim it).
         if let Some(path) = &self.path {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
+            )]
             let _ = std::fs::remove_file(path);
         }
     }

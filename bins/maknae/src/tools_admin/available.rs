@@ -65,6 +65,7 @@ pub(crate) fn available(p: &Paths, o: &Owners, out: &mut dyn Write) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
 
     use crate::tools_admin::test_support::{
         err, req, write, FakeReload, Fx, GRAMMAR, HOMELAB, SITE, TEMPLATE,

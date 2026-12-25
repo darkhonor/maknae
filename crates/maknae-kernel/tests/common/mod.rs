@@ -2,6 +2,7 @@
 //! own crate and uses a subset of these — hence the allow (`-D warnings`
 //! clippy would otherwise red on unused-in-one-crate items).
 #![allow(dead_code)]
+#![allow(clippy::disallowed_methods)]
 
 use std::future::Future;
 use std::os::fd::OwnedFd;

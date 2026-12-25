@@ -68,6 +68,7 @@ fn set_attr(attr: &std::path::Path, value: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

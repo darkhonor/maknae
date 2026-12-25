@@ -170,6 +170,7 @@ impl KeyOpener for SealedOpener {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_deputy::reach::open::tasker_open_request;
     use std::sync::{Mutex, Once};

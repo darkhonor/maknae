@@ -1207,6 +1207,7 @@ pub fn delegated_plan() -> maknae_io::DelegatedRequired {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::test_fixtures::build_tool_request;
     use maknae_proto::ContainTarget;

@@ -361,6 +361,7 @@ fn kind_spelling(kind: TrustPlaneKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::super::admit::admit_mint;
     use super::super::signer::FakeSigner;
     use super::super::testutil::{coder, euid, EgressDir};

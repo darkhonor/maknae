@@ -2289,6 +2289,7 @@ pub static PRIVILEGED_MARKER: &[u8] = b"PRIVILEGED_MAKNAE_AUTHZ_BASIC";
 // matrix proof rides decide.rs's golden vectors; (c) containment e2e below.
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
 
     /// The re-export is pinned IN THIS CRATE: the kernel's cross-crate
     /// tripwire cannot kill a `-basic` mutant (per-package mutation runs only

@@ -549,6 +549,7 @@ pub(crate) fn decide_tool_call(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::composition::Composition;
     use crate::handler::{Stamp, TaskStamp};

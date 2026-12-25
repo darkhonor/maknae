@@ -239,6 +239,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
 
     /// The deputy's and the Agent Daemon's units each carry EVERY `[Service]`
     /// line maknaed's unit carries, except a NAMED set that differs by design,

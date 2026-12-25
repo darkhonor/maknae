@@ -1,6 +1,7 @@
 //! #770: a `ToolInvoke` naming a kernel tool is answered and recorded as that tool's own
 //! verb; a malformed one is closed unanswered. #771: a configured entry is decided, and
 //! answered with a signed launch or the one uniform refusal.
+#![allow(clippy::disallowed_methods)]
 mod common;
 use common::{Fixture, Records};
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};

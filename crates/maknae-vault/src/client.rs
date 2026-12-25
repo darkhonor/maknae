@@ -1604,6 +1604,7 @@ impl SupervisorCtx {
 // module to unix so the crate still compiles + tests on non-Unix targets.
 #[cfg(all(test, unix))]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_crypto::rcgen;
     use std::os::unix::fs::PermissionsExt;

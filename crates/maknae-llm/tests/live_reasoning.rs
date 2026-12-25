@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods)]
 
 use maknae_llm::{ChatMessage, ChatRequest, ReplyError};
 use std::time::Duration;

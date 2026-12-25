@@ -248,6 +248,7 @@ impl<B: Blobs> ConversationStore for BlobStore<B> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::conversation::chain::ChainHead;
     use crate::conversation::dir_store::DirStore;

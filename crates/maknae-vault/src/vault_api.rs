@@ -177,6 +177,7 @@ impl UnwrapOps for VaultApi {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::wrap::{kv_secret, FORGE_TOKEN_FIELD};
     use maknae_crypto::rcgen;

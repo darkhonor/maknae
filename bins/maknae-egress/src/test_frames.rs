@@ -1,4 +1,5 @@
 #![cfg(test)]
+#![allow(clippy::disallowed_methods)]
 
 use crate::serve::{serve_one, FrameRefs, MintFrames, ReachFrames, ServeError, FRAME_IO_TIMEOUT};
 use crate::turns::{Turn, Turns};

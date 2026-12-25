@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 const LIVE: [(&str, &str); 6] = [
     ("installed_live.rs", include_str!("installed_live.rs")),
     ("live_podman.rs", include_str!("live_podman.rs")),
@@ -173,7 +174,6 @@ fn every_live_suite_is_scanned() {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::disallowed_methods)]
 fn watched(base: &std::path::Path, pause: u32) {
     let pid_file = base.join("xdg/libpod/tmp/pause.pid");
     std::fs::create_dir_all(pid_file.parent().unwrap()).unwrap();
@@ -191,7 +191,6 @@ fn watched(base: &std::path::Path, pause: u32) {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[allow(clippy::disallowed_methods)]
 fn the_watcher_ends_only_a_catatonit() {
     use std::os::unix::fs::PermissionsExt;
     let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))

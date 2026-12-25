@@ -2,6 +2,7 @@
 //! a person's scope.
 
 #![cfg(test)]
+#![allow(clippy::disallowed_methods)]
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

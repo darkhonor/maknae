@@ -1436,6 +1436,7 @@ pub(crate) async fn incomplete<E: AuditEmit>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     fn unstopped() -> crate::desired::guard::Guard {
         crate::desired::guard::Guards::unstopped().guard(0, None, None)
     }

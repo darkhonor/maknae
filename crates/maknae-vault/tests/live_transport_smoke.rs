@@ -7,6 +7,7 @@
 //!   MAKNAE_KERNEL_CONFIG_DIR=/etc/maknae MAKNAE_CLI_CONFIG_DIR=~/.maknae \
 //!     cargo test -p maknae-vault --test live_transport_smoke -- --ignored --nocapture
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods)]
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

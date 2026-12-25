@@ -61,6 +61,7 @@ pub fn load_personal_forges(cli_dir: &Path) -> Result<ForgeSet, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[cfg(unix)]

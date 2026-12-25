@@ -944,6 +944,7 @@ fn read_persona_required(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::authz::{ActionPattern, ModelRef};
     use std::os::unix::fs::PermissionsExt;

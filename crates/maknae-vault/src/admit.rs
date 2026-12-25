@@ -304,6 +304,7 @@ fn member_end_holds(role: &Role, uid: u32, served: Option<Role>, creds: &PeerCre
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::agent_enroll::AgentId;
     use crate::Audience;

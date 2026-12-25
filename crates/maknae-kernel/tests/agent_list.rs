@@ -1,5 +1,6 @@
 //! #630: the agents a person may task, listed through the real `handle()` and decided per
 //! agent by the real composed PDP, over a task store with a manual clock.
+#![allow(clippy::disallowed_methods)]
 mod common;
 use common::Records;
 use maknae_io::Zeroizing;

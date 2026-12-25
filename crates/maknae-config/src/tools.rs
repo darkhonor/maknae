@@ -1755,6 +1755,7 @@ fn resolve_shapes(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     use crate::first_denied;

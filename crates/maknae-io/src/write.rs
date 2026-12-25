@@ -422,6 +422,7 @@ fn append_raw(fd: &OwnedFd, bytes: &[u8]) -> nix::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use nix::errno::Errno;
 

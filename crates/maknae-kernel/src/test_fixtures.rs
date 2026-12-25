@@ -1,5 +1,6 @@
 //! Test-only fixtures shared by the kernel's module test suites.
 #![cfg(test)]
+#![allow(clippy::disallowed_methods)]
 
 use crate::baseline_check::Env;
 use maknae_authz_basic::HermeticAuthorizer;

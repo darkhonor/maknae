@@ -548,6 +548,7 @@ pub(crate) async fn admitted_home(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_proto::SignedTask;
     use std::sync::Arc;

@@ -97,6 +97,7 @@ fn mode_name(site: Option<&maknae_config::LaunchFile>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     pub(crate) mod fixture;
 
     use super::*;

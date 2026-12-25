@@ -268,6 +268,7 @@ impl<'de> Deserialize<'de> for MaknaeSecret<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     const SENTINEL: &str = "SENTINEL-752";

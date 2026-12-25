@@ -43,6 +43,7 @@ fn trust_in(etc: &Path, document: &Document) -> Result<HostTrust, String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

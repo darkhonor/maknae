@@ -324,6 +324,7 @@ async fn read_acks<R: AsyncRead + Unpin>(mut from_session: R, acks: mpsc::Sender
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
     use maknae_proto::desired::{self, Applied, ApplyFailure, State, APPLY_WITHIN};

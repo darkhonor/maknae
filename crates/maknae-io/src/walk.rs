@@ -68,6 +68,7 @@ fn open_child<F: AsFd>(dirfd: &F, name: &str, sofar: &Path) -> Result<OwnedFd, I
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;

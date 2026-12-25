@@ -727,6 +727,7 @@ pub fn held_store(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
     use maknae_launch::podman::layout::LAUNCH_LIMITS;

@@ -89,6 +89,7 @@ fn context_of(mut raw: Vec<u8>) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[test]

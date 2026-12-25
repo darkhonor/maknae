@@ -262,6 +262,7 @@ pub(crate) fn delete_table(r: &dyn Run, agent: &AgentId, uid: u32) -> Result<(),
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::super::agent_access::Ran;
     use super::*;
     use std::cell::RefCell;

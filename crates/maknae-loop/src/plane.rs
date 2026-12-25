@@ -1177,6 +1177,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_proto::SealedKey;
 

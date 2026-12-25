@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use maknae_graph::baseline::BaselineLayer;
 use maknae_graph::format;
 use maknae_graph::graph::{Graph, GraphBuilder};

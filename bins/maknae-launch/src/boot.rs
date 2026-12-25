@@ -875,6 +875,7 @@ pub fn system_clock() -> Clock {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_config::{AgentEnrollment, AgentRole};
     use std::os::unix::fs::PermissionsExt;

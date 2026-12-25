@@ -1,5 +1,6 @@
 //! #628: submitting, the tasker verbs, and the agent's claim and report, driven through
 //! the real `handle()`, the real composed PDP, and a store with a manual clock.
+#![allow(clippy::disallowed_methods)]
 mod common;
 mod runner;
 use common::Records;

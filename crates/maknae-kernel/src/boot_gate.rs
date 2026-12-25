@@ -346,6 +346,7 @@ pub fn root_vault_boot_gate(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     fn launch_tmp(tag: &str) -> std::path::PathBuf {
         let d =
             std::env::temp_dir().join(format!("maknae_launch_gate_{tag}_{}", std::process::id()));

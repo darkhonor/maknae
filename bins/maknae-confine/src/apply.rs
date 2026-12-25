@@ -406,11 +406,11 @@ fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
     ))
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "execs the signed tool argv inside the container; ADR-0036 amendment 2026-12-15"
-)]
 fn exec(argv: &[CString]) -> ConfineRefusal {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "execs the signed tool argv inside the container; ADR-0036 amendment 2026-12-15"
+    )]
     let Err(e) = nix::unistd::execvp(&argv[0], argv);
     spec_err(format!("cannot exec {:?}: {e}", argv[0]))
 }

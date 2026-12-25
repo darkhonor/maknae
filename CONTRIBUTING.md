@@ -182,7 +182,7 @@ A choice that constrains future work — an interface, a security property, a vo
 
   The precedence order, and the deliberate exceptions (poisoned-lock recovery, the panic boundaries, exhaustive security enums), are in `AGENTS.md`. Where the guides and the points below disagree, the points below win.
 - **`cargo fmt`** — strict; the CI gate rejects unformatted code.
-- **`cargo clippy --all-targets -- -D warnings`** — clippy lints are errors. If you must silence one, do it inline with `#[allow(...)]` and a comment saying why.
+- **`cargo clippy --all-targets -- -D warnings`** — clippy lints are errors. If you must silence one, do it inline on the one statement with `#[expect(..., reason = "...")]`.
 - **Small, focused files** — if a file grows past a couple hundred lines, that's usually a signal to split by responsibility.
 - **Doc comments on public items**, and reference the STIG ID or NIST control inline where code implements a specific control — the code is its own evidence.
 

@@ -864,6 +864,7 @@ pub fn finish(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     struct Home(std::path::PathBuf);
 
     impl Home {

@@ -528,6 +528,7 @@ pub(crate) fn embedded_requirement_is_strong(display: &str, identifier: &str, te
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     const UUID: &str = "4f3c2a10-9b7e-4d21-8c55-0a1b2c3d4e5f";
@@ -1037,6 +1038,7 @@ mod tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod darwin_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;

@@ -1513,6 +1513,7 @@ async fn run_attempt<S: AsyncRead + AsyncWrite + Unpin + Send>(
 }
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     #[test]
     fn a_stale_refusal_prints_nothing_and_other_stops_still_do() {

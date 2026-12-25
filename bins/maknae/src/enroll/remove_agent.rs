@@ -497,6 +497,7 @@ pub(crate) async fn run_remove_agent(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::super::agent::tests::{
         entity_facts, strings, Fake, ENTITY_MOUNT, MOUNT, ROLE, ROLE_ID,
     };

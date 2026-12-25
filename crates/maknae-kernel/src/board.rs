@@ -1628,6 +1628,7 @@ impl BoardSeam for BoardStore {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::board_store::{HeldFor, LabelValue, Report, BOARD, BOARD_RECORD_MAX};
     use crate::conversation::dir_store::DirBlobs;

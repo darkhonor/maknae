@@ -138,6 +138,7 @@ fn read_frame_by<S: Read + AsFd>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::collections::VecDeque;
     use std::os::fd::BorrowedFd;

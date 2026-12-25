@@ -312,6 +312,7 @@ impl Gates {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::tests::fixture::{runner, sign, Fake, Runner, ANN, BOB, DOMAIN, KEY};
     use maknae_io::IoError;

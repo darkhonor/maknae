@@ -717,6 +717,7 @@ pub(crate) async fn run_logout() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[test]

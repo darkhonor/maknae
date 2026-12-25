@@ -47,6 +47,7 @@ pub fn load_ca_pin_in(tls: &Path) -> Result<CaBundle, VaultError> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_crypto::rcgen;
 

@@ -870,6 +870,7 @@ pub fn write_request(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[tokio::test]
