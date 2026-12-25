@@ -3,7 +3,7 @@
 //! the host.
 
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 
 pub const DEPLOYMENT_SECTION: &str = "deployment";
 
@@ -48,8 +48,8 @@ impl Disclose for Deployment {
                      mode,
                      account_source,
                  }: &Self| {
-            let _: &DeploymentMode = mode;
-            let _: &AccountSource = account_source;
+            let _: &&DeploymentMode = &mode;
+            let _: &&AccountSource = &account_source;
         };
         &[
             // Which kind of host the daemon runs on (#115); boot verifies it against the host.

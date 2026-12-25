@@ -1,8 +1,9 @@
 //! Versioned CBOR request/response contract (spec §3).
 use crate::error::ProtoCodecError;
 use crate::frame::FrameClass;
+use crate::whole::released;
 use crate::SealedKey;
-use crate::{Decision, Disclose, Field};
+use crate::Whole;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // PROTOCOL_VERSION STAYS 1 (#77): adding `Verb::Read`/
@@ -929,21 +930,17 @@ pub struct WhoamiView {
     pub peer_uid: u32,
 }
 
-impl Disclose for WhoamiView {
-    const FIELDS: &'static [Field] = {
+impl Whole for WhoamiView {
+    const FIELDS: () = {
         let _ = |Self {
                      peer_plane_uri_san,
                      peer_uid,
                  }: &Self| {
-            let _: &Option<String> = peer_plane_uri_san;
-            let _: &u32 = peer_uid;
-        };
-        &[
             // The caller's own verified plane identity; it is who they already are.
-            Field::Leaf("peer_plane_uri_san", Decision::Always),
+            let _: &&Option<String> = &peer_plane_uri_san;
             // The caller's own uid, which they can read with getuid().
-            Field::Leaf("peer_uid", Decision::Always),
-        ]
+            let _: &&u32 = &peer_uid;
+        };
     };
 }
 
@@ -1127,28 +1124,23 @@ pub struct StatView {
     pub kind: StatKind,
 }
 
-impl Disclose for StatView {
-    const FIELDS: &'static [Field] = {
+impl Whole for StatView {
+    const FIELDS: () = {
         let _ = |Self {
                      size,
                      mtime_secs,
                      kind,
                  }: &Self| {
-            let _: &u64 = size;
-            let _: &i64 = mtime_secs;
-            let _: &StatKind = kind;
-        };
-        &[
             // The byte size of an object whose Read the caller is permitted (ADR-0034 releases
             // size, mtime and kind only).
-            Field::Leaf("size", Decision::Always),
+            let _: &&u64 = &size;
             // The modification time, epoch seconds, of an object whose Read the caller is
             // permitted.
-            Field::Leaf("mtime_secs", Decision::Always),
+            let _: &&i64 = &mtime_secs;
             // One fixed token, file, directory, symlink or other; never uid, gid, mode, inode or
             // link count.
-            Field::Leaf("kind", Decision::Always),
-        ]
+            let _: &&StatKind = &kind;
+        };
     };
 }
 
@@ -1420,26 +1412,21 @@ pub struct ContainmentView {
     pub revision: Option<u64>,
 }
 
-impl Disclose for ContainmentView {
-    const FIELDS: &'static [Field] = {
+impl Whole for ContainmentView {
+    const FIELDS: () = {
         let _ = |Self {
                      outcome,
                      target_uid,
                      revision,
                  }: &Self| {
-            let _: &ContainmentOutcome = outcome;
-            let _: &Option<u32> = target_uid;
-            let _: &Option<u64> = revision;
-        };
-        &[
             // One fixed code (#165); the caller holds the verb, so the code discloses nothing it
             // may not know.
-            Field::Leaf("outcome", Decision::Always),
+            let _: &&ContainmentOutcome = &outcome;
             // The uid the caller named or whose name it gave.
-            Field::Leaf("target_uid", Decision::Always),
+            let _: &&Option<u32> = &target_uid;
             // The store revision of the change, which correlates the trail.
-            Field::Leaf("revision", Decision::Always),
-        ]
+            let _: &&Option<u64> = &revision;
+        };
     };
 }
 
@@ -1457,8 +1444,8 @@ pub struct BaselineView {
     pub changes: Vec<String>,
 }
 
-impl Disclose for BaselineView {
-    const FIELDS: &'static [Field] = {
+impl Whole for BaselineView {
+    const FIELDS: () = {
         let _ = |Self {
                      source,
                      hash,
@@ -1466,26 +1453,19 @@ impl Disclose for BaselineView {
                      apply,
                      changes,
                  }: &Self| {
-            let _: &String = source;
-            let _: &String = hash;
-            let _: &String = state;
-            let _: &String = apply;
-            let _: &Vec<String> = changes;
-        };
-        &[
             // Which source proposed the change set (#490): a fixed token.
-            Field::Leaf("source", Decision::Always),
+            let _: &&String = &source;
             // The change set's sha256 (#490): what an accept must name; derived from the values,
             // discloses none of them.
-            Field::Leaf("hash", Decision::Always),
+            let _: &&String = &hash;
             // None, pending, invalid, accepted or stale (#490): fixed kernel vocabulary.
-            Field::Leaf("state", Decision::Always),
+            let _: &&String = &state;
             // Live or restart (#490): fixed kernel vocabulary.
-            Field::Leaf("apply", Decision::Always),
+            let _: &&String = &apply;
             // One line per changed leaf rendered through effective_view's classifier; never a raw
             // value the classifier did not clear.
-            Field::Each("changes", Decision::Always),
-        ]
+            let _: &&Vec<String> = &changes;
+        };
     };
 }
 
@@ -1543,8 +1523,8 @@ pub struct StatusView {
     pub control: Vec<String>,
 }
 
-impl Disclose for StatusView {
-    const FIELDS: &'static [Field] = {
+impl Whole for StatusView {
+    const FIELDS: () = {
         let _ = |Self {
                      version,
                      protocol_version,
@@ -1560,56 +1540,41 @@ impl Disclose for StatusView {
                      containment,
                      control,
                  }: &Self| {
-            let _: &String = version;
-            let _: &u16 = protocol_version;
-            let _: &String = listener;
-            let _: &String = authz_backend;
-            let _: &String = classification_policy;
-            let _: &Option<String> = plane_key;
-            let _: &Option<u64> = kernel_graph_revision;
-            let _: &Option<String> = kernel_graph_anchor;
-            let _: &Vec<String> = identity_problem_counts;
-            let _: &Vec<String> = baseline_pending;
-            let _: &Vec<String> = identity_sync;
-            let _: &Vec<String> = containment;
-            let _: &Vec<String> = control;
-        };
-        &[
             // The daemon's own version; an operator debugging needs it and any peer that
             // handshook knows the protocol already.
-            Field::Leaf("version", Decision::Always),
+            let _: &&String = &version;
             // Every peer that completed a handshake already has it.
-            Field::Leaf("protocol_version", Decision::Always),
+            let _: &&u16 = &protocol_version;
             // The socket the caller is already connected to.
-            Field::Leaf("listener", Decision::Always),
+            let _: &&String = &listener;
             // Which PDP produced a verdict; the point of the field.
-            Field::Leaf("authz_backend", Decision::Always),
+            let _: &&String = &authz_backend;
             // Which classification SYSTEM ranked a ceiling (ADR-0022); a name from the build's
             // registry, never a level or a marking.
-            Field::Leaf("classification_policy", Decision::Always),
+            let _: &&String = &classification_policy;
             // The plane identity key algorithm name (#573); the same value vault.plane_key
             // discloses.
-            Field::Leaf("plane_key", Decision::Always),
+            let _: &&Option<String> = &plane_key;
             // The kernel graph store's revision counter; no key, digest or content.
-            Field::Leaf("kernel_graph_revision", Decision::Always),
+            let _: &&Option<u64> = &kernel_graph_revision;
             // The rollback-anchor state at boot.
-            Field::Leaf("kernel_graph_anchor", Decision::Always),
+            let _: &&Option<String> = &kernel_graph_anchor;
             // How many identity events of each kind the last applied load produced (#496), as
             // "<kind>=<count>" entries: counts only, never a name, uid or role.
-            Field::Each("identity_problem_counts", Decision::Always),
+            let _: &&Vec<String> = &identity_problem_counts;
             // How many baseline change sets are pending and their class (#490): never a section
             // name, a hash or a value.
-            Field::Each("baseline_pending", Decision::Always),
+            let _: &&Vec<String> = &baseline_pending;
             // Counts of bindings entries not yet in bindings.yaml or in conflict, and whether
             // bindings.yaml is lost or the mirror stale (#491): never a name, uid, entry or hash.
-            Field::Each("identity_sync", Decision::Always),
+            let _: &&Vec<String> = &identity_sync;
             // How many subjects are contained and how many kernel containments were refused
             // (#165): counts only, never a uid, name or reason.
-            Field::Each("containment", Decision::Always),
+            let _: &&Vec<String> = &containment;
             // How many members the kernel links, how many have not answered, how many are lost,
             // and whether its own channel is (#875): counts only, never a member's name.
-            Field::Each("control", Decision::Always),
-        ]
+            let _: &&Vec<String> = &control;
+        };
     };
 }
 
@@ -1638,8 +1603,8 @@ pub struct RoleBindingView {
     pub principal: bool,
 }
 
-impl Disclose for RoleBindingView {
-    const FIELDS: &'static [Field] = {
+impl Whole for RoleBindingView {
+    const FIELDS: () = {
         let _ = |Self {
                      role,
                      members,
@@ -1649,33 +1614,24 @@ impl Disclose for RoleBindingView {
                      agent,
                      principal,
                  }: &Self| {
-            let _: &String = role;
-            let _: &Vec<String> = members;
-            let _: &Option<u32> = uid;
-            let _: &String = label;
-            let _: &String = state;
-            let _: &Option<String> = agent;
-            let _: &bool = principal;
-        };
-        &[
             // The policy-file role token an operator would grep for.
-            Field::Leaf("role", Decision::Always),
+            let _: &&String = &role;
             // The identities bound to it; the answer admin.subject.list exists to give.
-            Field::Each("members", Decision::Always),
+            let _: &&Vec<String> = &members;
             // The subject's uid when the last applied load knew one (#496).
-            Field::Leaf("uid", Decision::Always),
+            let _: &&Option<u32> = &uid;
             // The subject's name as bindings.yaml spelled it, escaped, from the last applied load,
             // never a live account lookup (#496).
-            Field::Leaf("label", Decision::Always),
+            let _: &&String = &label;
             // What the last applied load made of the subject (#496): fixed kernel vocabulary plus
             // role keys.
-            Field::Leaf("state", Decision::Always),
+            let _: &&String = &state;
             // The enrolled agent id of a subject an agent runs as (#609).
-            Field::Leaf("agent", Decision::Always),
+            let _: &&Option<String> = &agent;
             // Whether the row is the enrolled principal (#609), so the listing never hides the
             // only admin.
-            Field::Leaf("principal", Decision::Always),
-        ]
+            let _: &&bool = &principal;
+        };
     };
 }
 
@@ -2001,7 +1957,7 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
         match payload {
             Payload::Whoami(v) => released(v),
             Payload::Status(v) => released(v),
-            Payload::SubjectList(v) => v.iter().for_each(released),
+            Payload::SubjectList(v) => released(v),
             Payload::Baseline(v) => released(v),
             Payload::Containment(v) => released(v),
             Payload::ConversationOpened(v) | Payload::ConversationClosed(v) => released(v),
@@ -2024,7 +1980,9 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
             // Already rendered through maknae_config::effective_view's classifier.
             Payload::ConfigView(_) => {}
             // The id the caller named on session.delete (#170).
-            Payload::ConversationDeleted { .. } => {}
+            Payload::ConversationDeleted { conversation } => {
+                let _: &&crate::ConversationId = &conversation;
+            }
             // Per-request grant scope, outside this trait (#291).
             Payload::MutationAttempt(_) => {}
             // Content whose release is decided by its own verb's Permit.
@@ -2033,19 +1991,42 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
             | Payload::ToolForms(_)
             | Payload::BoardPosted(_)
             | Payload::BoardPage(_)
-            | Payload::BoardListing(_)
-            | Payload::ToolPermitted { .. }
-            | Payload::ToolPermittedProxy { .. }
-            | Payload::RunCredentials { .. }
-            | Payload::RunStarted { .. }
-            | Payload::WebPermitted { .. } => {}
+            | Payload::BoardListing(_) => {}
+            Payload::ToolPermitted { pull } => {
+                let _: &&Option<crate::ProxyIdentityHex> = &pull;
+            }
+            Payload::ToolPermittedProxy { identity, pull } => {
+                let _: &&crate::ProxyIdentityHex = &identity;
+                let _: &&crate::ProxyIdentityHex = &pull;
+            }
+            Payload::RunCredentials { own_forge } => {
+                let _: &&Option<crate::run_order::OwnForge> = &own_forge;
+            }
+            Payload::RunStarted {
+                invocation,
+                release,
+            } => {
+                let _: &&crate::InvocationId = &invocation;
+                let _: &&crate::run_order::Release = &release;
+            }
+            Payload::WebPermitted {
+                identity,
+                proxy,
+                url,
+                max_bytes,
+                deadline_ms,
+            } => {
+                let _: &&crate::ProxyIdentityHex = &identity;
+                let _: &&std::net::SocketAddr = &proxy;
+                let _: &&SecretText = &url;
+                let _: &&u64 = &max_bytes;
+                let _: &&u64 = &deadline_ms;
+            }
         }
     }
     enc(r)
 }
 
-/// A view encoded whole, whose type must carry a [`Disclose`] table.
-fn released<T: Disclose>(_: &T) {}
 pub fn encode_mutation_report(r: &crate::MutationReport) -> Result<Vec<u8>, ProtoCodecError> {
     enc(r)
 }

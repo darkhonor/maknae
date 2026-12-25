@@ -1,5 +1,5 @@
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 
 pub const PROVIDERS_SECTION: &str = "providers";
 
@@ -48,11 +48,11 @@ impl Disclose for AuthorizedProvider {
                      reasoning_effort,
                      output_tokens_field,
                  }: &Self| {
-            let _: &String = name;
-            let _: &String = endpoint;
-            let _: &Vec<String> = models;
-            let _: &Option<String> = reasoning_effort;
-            let _: &Option<String> = output_tokens_field;
+            let _: &&String = &name;
+            let _: &&String = &endpoint;
+            let _: &&Vec<String> = &models;
+            let _: &&Option<String> = &reasoning_effort;
+            let _: &&Option<String> = &output_tokens_field;
         };
         &[
             // The operator's label for an authorized provider; its destination id is

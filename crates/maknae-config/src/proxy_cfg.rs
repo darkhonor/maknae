@@ -4,7 +4,7 @@
 //! non-positive bound, or an address other than `127.0.0.1:<port>` is refused.
 
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -52,10 +52,10 @@ impl Disclose for ProxyConfig {
                      max_identities,
                      max_identities_per_subject,
                  }: &Self| {
-            let _: &PathBuf = socket_path;
-            let _: &Option<SocketAddr> = address;
-            let _: &usize = max_identities;
-            let _: &usize = max_identities_per_subject;
+            let _: &&PathBuf = &socket_path;
+            let _: &&Option<SocketAddr> = &address;
+            let _: &&usize = &max_identities;
+            let _: &&usize = &max_identities_per_subject;
         };
         &[
             // The socket the daemon binds for maknae-proxy's decisions; deployment shape, never a

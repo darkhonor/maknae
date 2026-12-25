@@ -48,6 +48,7 @@ mod bounds_io;
 mod builder;
 mod ceiling;
 mod deployment;
+mod disclose;
 mod document;
 mod egress_cfg;
 mod egress_mint;
@@ -139,6 +140,7 @@ pub use ceiling::{ceiling_from_core, policy_name_from_core, Ceiling, IngestPostu
 pub use deployment::{
     deployment_from_section, AccountSource, Deployment, DeploymentMode, DEPLOYMENT_SECTION,
 };
+pub use disclose::{Decision, Disclose, Field};
 pub use document::{
     baseline_change_lines, effective_view, Document, Override, ResolvedSettings, SectionSpec,
     Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED, USER_AUTH_FIELDS, VAULT_FIELDS,

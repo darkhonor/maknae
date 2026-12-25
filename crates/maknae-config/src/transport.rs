@@ -3,7 +3,7 @@
 //! documented default; present-and-out-of-range → [`ConfigError::InvalidTransport`].
 
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 use std::path::PathBuf;
 
 /// The registered section name for `transport` (spec/task-brief §Interfaces).
@@ -130,14 +130,14 @@ impl Disclose for TransportConfig {
                      relay_max_launches,
                      relay_max_per_uid,
                  }: &Self| {
-            let _: &PathBuf = socket_path;
-            let _: &PathBuf = agent_socket_path;
-            let _: &u32 = max_connections;
-            let _: &usize = prompt_max_bytes;
-            let _: &u64 = handshake_timeout_ms;
-            let _: &u64 = read_timeout_ms;
-            let _: &u32 = relay_max_launches;
-            let _: &u32 = relay_max_per_uid;
+            let _: &&PathBuf = &socket_path;
+            let _: &&PathBuf = &agent_socket_path;
+            let _: &&u32 = &max_connections;
+            let _: &&usize = &prompt_max_bytes;
+            let _: &&u64 = &handshake_timeout_ms;
+            let _: &&u64 = &read_timeout_ms;
+            let _: &&u32 = &relay_max_launches;
+            let _: &&u32 = &relay_max_per_uid;
         };
         &[
             // The socket the daemon is listening on.

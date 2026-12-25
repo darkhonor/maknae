@@ -12,7 +12,7 @@
 //! malformed section must never be silently treated as "no principal enrolled".
 
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 
 /// The registered section name for `principal` (spec §7/§5.5).
 pub const PRINCIPAL_SECTION: &str = "principal";
@@ -30,8 +30,8 @@ pub struct Principal {
 impl Disclose for Principal {
     const FIELDS: &'static [Field] = {
         let _ = |Self { name, uid }: &Self| {
-            let _: &String = name;
-            let _: &u32 = uid;
+            let _: &&String = &name;
+            let _: &&u32 = &uid;
         };
         &[
             // Readable by any local process via getpwuid.

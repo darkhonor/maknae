@@ -2,7 +2,7 @@
 //! and the byte and time bounds on one call. Absent means the web tools are off.
 
 use crate::{ConfigError, Site, SiteHost, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 use std::net::SocketAddr;
 use url::{Host, Url};
 
@@ -29,11 +29,11 @@ impl Disclose for WebConfig {
                      timeout_ms,
                      search,
                  }: &Self| {
-            let _: &SocketAddr = proxy;
-            let _: &Vec<Site> = sites;
-            let _: &u64 = max_bytes;
-            let _: &u64 = timeout_ms;
-            let _: &Option<SearchBackend> = search;
+            let _: &&SocketAddr = &proxy;
+            let _: &&Vec<Site> = &sites;
+            let _: &&u64 = &max_bytes;
+            let _: &&u64 = &timeout_ms;
+            let _: &&Option<SearchBackend> = &search;
         };
         &[
             // The loopback address of the proxy the web tools go through; deployment shape (#566).

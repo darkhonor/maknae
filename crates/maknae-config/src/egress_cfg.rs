@@ -16,7 +16,7 @@
 //! refused by name.
 
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 use std::path::PathBuf;
 
 /// The registered section name.
@@ -87,9 +87,9 @@ impl Disclose for EgressConfig {
                      deadline_ms,
                      reach_deadline_ms,
                  }: &Self| {
-            let _: &PathBuf = socket_path;
-            let _: &u64 = deadline_ms;
-            let _: &u64 = reach_deadline_ms;
+            let _: &&PathBuf = &socket_path;
+            let _: &&u64 = &deadline_ms;
+            let _: &&u64 = &reach_deadline_ms;
         };
         &[
             // The socket the daemon connects to for egress (#240).

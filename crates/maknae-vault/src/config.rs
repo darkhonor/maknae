@@ -3,9 +3,10 @@
 //! charset-guarded to match the PKI role's own guard (a glob/slash would corrupt
 //! the plane URI-SAN or be rejected by Vault). All pure/fixture-testable (T1).
 use crate::VaultError;
-use maknae_config::{load_config, Document, SectionSpec, Value, USER_AUTH_FIELDS, VAULT_FIELDS};
+use maknae_config::{
+    load_config, Disclose, Document, Field, SectionSpec, Value, USER_AUTH_FIELDS, VAULT_FIELDS,
+};
 use maknae_crypto::plane_key::PlaneKey;
-use maknae_proto::{Disclose, Field};
 use std::path::{Path, PathBuf};
 
 /// The config section this client reads (the Terraform `vault` block: addr + mounts).
@@ -239,16 +240,16 @@ impl Disclose for VaultConfig {
                      user_prefix,
                      plane_key,
                  }: &Self| {
-            let _: &String = addr;
-            let _: &String = deployment_id;
-            let _: &String = approle_mount;
-            let _: &String = pki_int_mount;
-            let _: &String = runner_approle_path;
-            let _: &Option<PathBuf> = insecure_plaintext_secret_path;
-            let _: &UserAuthConfig = user_auth;
-            let _: &Option<String> = kv_mount;
-            let _: &Option<String> = user_prefix;
-            let _: &PlaneKey = plane_key;
+            let _: &&String = &addr;
+            let _: &&String = &deployment_id;
+            let _: &&String = &approle_mount;
+            let _: &&String = &pki_int_mount;
+            let _: &&String = &runner_approle_path;
+            let _: &&Option<PathBuf> = &insecure_plaintext_secret_path;
+            let _: &&UserAuthConfig = &user_auth;
+            let _: &&Option<String> = &kv_mount;
+            let _: &&Option<String> = &user_prefix;
+            let _: &&PlaneKey = &plane_key;
         };
         VAULT_FIELDS
     };
@@ -264,8 +265,8 @@ impl Disclose for UserAuthConfig {
     // The decisions are maknae_config::USER_AUTH_FIELDS, nested in VAULT_FIELDS.
     const FIELDS: &'static [Field] = {
         let _ = |Self { r#type, mount }: &Self| {
-            let _: &String = r#type;
-            let _: &String = mount;
+            let _: &&String = &r#type;
+            let _: &&String = &mount;
         };
         USER_AUTH_FIELDS
     };

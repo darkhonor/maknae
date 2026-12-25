@@ -5,7 +5,6 @@ pub mod component;
 mod control;
 mod conversation;
 pub mod desired;
-mod disclose;
 mod egress_frame;
 mod egress_order;
 mod error;
@@ -21,12 +20,12 @@ pub mod run_order;
 mod sealed;
 mod task;
 pub mod tool;
+mod whole;
 mod wire;
 pub use board::*;
 pub use bytes::Bytes;
 pub use control::*;
 pub use conversation::*;
-pub use disclose::{Decision, Disclose, Field};
 pub use egress_frame::*;
 pub use egress_order::*;
 pub use error::*;
@@ -42,6 +41,7 @@ pub use sealed::{
 };
 pub use task::*;
 pub use tool::{Argv, KernelTool, SlotValue, ToolCall};
+pub use whole::Whole;
 pub use wire::*;
 
 #[cfg(test)]
