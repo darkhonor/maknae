@@ -352,9 +352,8 @@ pub(crate) fn write_all(fd: &OwnedFd, bytes: &[u8]) -> nix::Result<()> {
     // Advance a SLICE rather than an index. The index form (`n += k`, loop on
     // `n != bytes.len()`) carries an arithmetic operator that cargo-mutants
     // rewrites to `n *= k`; that pins n at zero, the write keeps succeeding, and
-    // the loop cannot terminate -- reported as a TIMEOUT, on which cargo-mutants
-    // exits 3 and the mutation gate goes red. Re-slicing has no arithmetic to
-    // mutate and is the idiom std::io::Write::write_all itself uses.
+    // the loop cannot terminate -- reported as a TIMEOUT. Re-slicing has no
+    // arithmetic to mutate and is the idiom std::io::Write::write_all itself uses.
     let mut rest = bytes;
     while !rest.is_empty() {
         match nix::unistd::write(fd, rest) {

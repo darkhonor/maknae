@@ -35,8 +35,8 @@ trap 'rm -rf "$STAGE"' EXIT
 [ "$(uname -m)" = "arm64" ] || { echo "ERROR: Apple Silicon host required" >&2; exit 1; }
 
 # REFUSE on missing tooling; never skip silently. The embedded SBOM is an SCRM
-# control and CONTRIBUTING.md names rust-audit-info as pre-push tooling, so its
-# absence means the control cannot be attested — a stop, not a shrug.
+# control, so a missing rust-audit-info means it cannot be attested — a stop,
+# not a shrug.
 command -v rust-audit-info >/dev/null 2>&1 || {
     echo "REFUSED: rust-audit-info not installed; the embedded-SBOM control cannot be attested." >&2
     exit 2
@@ -44,15 +44,14 @@ command -v rust-audit-info >/dev/null 2>&1 || {
 
 # --- build, one package at a time -------------------------------------------
 # Built through `cargo auditable`, never a plain unaudited invocation: CI ships
-# release binaries that way (ci.yml:145) and the embedded dependency SBOM is an
+# release binaries that way and the embedded dependency SBOM is an
 # SCRM control.
 #
 # NOTE for whoever edits this comment: ci/gates/build-invocation-lint.sh scans
 # EVERY logical line, comments included, for the build-family pattern
 # `cargo (build|rustc|auditable build|deb|generate-rpm)` and requires exactly one
-# `-p`. Writing that pattern in prose here fails the gate (and POS-FAILs
-# negative-control's clean-fixture probe). Describe the invocation without
-# spelling it out.
+# `-p`. Writing that pattern in prose here fails the gate. Describe the
+# invocation without spelling it out.
 # build-invocation-lint accepts either spelling, so the gate will not catch a
 # regression here — this comment is the guard.
 #

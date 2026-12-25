@@ -93,11 +93,7 @@ if [ -s "$tmp/grantable" ] && ! orphans=$(comm -23 "$tmp/grantable" "$tmp/action
   exit 1
 fi
 
-# --- #181: the RECORD is checkable, not just present. Both checks run LAST,
-# deliberately: the inventory diff and the subset check above fire first, so
-# their negative-control fixtures keep their short rationales and reject for
-# their OWN reasons. Order is load-bearing — moving these earlier makes five
-# probes reject on clause text instead of the checks they exist to prove.
+# --- #181: the RECORD is checkable, not just present.
 
 # ARITY first: exactly four non-empty TAB-separated fields per data row. New
 # coverage in itself — before this, a row with no disposition and no rationale

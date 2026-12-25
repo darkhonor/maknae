@@ -88,7 +88,7 @@ Two capabilities are first-class *by design* from the start (design intent, not 
 ├── deny.toml                # supply-chain gate (cargo-deny)
 ├── bins/                    # maknae (CLI), maknaed (daemon), maknae-spifc (SPIF compiler)
 ├── crates/                  # trust-plane kernel, authz, audit, secure I/O, SPIF, MCP, vault, subject-context
-├── ci/gates/                # fail-closed CI gates (coverage, negative-control, isolation-contract)
+├── ci/gates/                # CI gate scripts (unsafe confinement, drift, coverage, package tests)
 ├── packaging/               # STIG-baselined deb / rpm / macos / oci packaging
 ├── deploy/                  # deployment assets (Vault PKI, …)
 ├── docs/                    # configuration, operator runbook, first-provider walkthrough, verification walkthrough
@@ -112,7 +112,7 @@ cargo test --locked --workspace
 
 `--locked` is not optional here: CI refuses a manifest that drifts from `Cargo.lock`, and so should your shell.
 
-By default the pre-push hook runs the coverage-tier and drift gates; formatting and clippy are checks [`CONTRIBUTING.md`](CONTRIBUTING.md#the-pre-push-gate) asks you to run yourself before pushing, and CI enforces for everyone. Opt in with `MAKNAE_PRE_PUSH_LINUX_CLIPPY=1` and the hook additionally runs the Linux clippy lane in a container. *(Corrected 2026-09-11: this said the pre-push gate covers "formatting, clippy as errors". Before this change `ci/hooks/pre-push` ran neither and had never contained a clippy invocation in any revision — a reader who enabled the hook on the strength of this sentence got neither check. It still runs no `fmt`, and runs clippy only on that opt-in.)* Packaging for deb, rpm and macOS lives under [`packaging/`](packaging/).
+The opt-in pre-push hook ([`ci/hooks/`](ci/hooks/README.md)) checks dependencies with `cargo deny`, then unsafe confinement and the workspace tests. Formatting and clippy are checks [`CONTRIBUTING.md`](CONTRIBUTING.md#the-pre-push-gate) asks you to run yourself before pushing, and CI enforces on every pull request. Packaging for deb, rpm and macOS lives under [`packaging/`](packaging/).
 
 ## Contributing, security, conduct
 

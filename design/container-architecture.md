@@ -110,7 +110,7 @@ Per-language toolchain calls:
 Two standards on top of volume:
 
 1. **KLC §15 invariants become executable property tests** in every container that touches labels — the machine-readable block is the shared acceptance suite, implemented once per language and run in CI. A contract change without a corresponding test change fails review by definition.
-2. **Mutation testing is the gate on the tests themselves.** A metric ton of tests proves nothing if the tests are slop too; mutation runs verify the suite actually kills behavior changes (cadence per [ADR-0016](adr/ADR-0016-risk-tiered-test-coverage.md): change-gated per-PR for security-critical crates + unconditional on merge to main). Surviving mutants in trust-plane code are release blockers; in runtime-plane code they are backlog items.
+2. **Mutation testing checks the tests themselves.** A metric ton of tests proves nothing if the tests are slop too; mutation runs show whether the suite actually kills behavior changes. It is a developer tool, not a CI job, run over the changed lines of security decision code ([ADR-0016](adr/ADR-0016-risk-tiered-test-coverage.md)). A surviving mutant means improving the test that should have caught it.
 
 ## 6. Shared DCS capability strategy — one engine, not eight
 

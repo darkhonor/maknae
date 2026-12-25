@@ -76,15 +76,15 @@ name = "Reflection / Critic"
 flow = "Generate → evaluate → revise until the output passes"
 source = "Anthropic: evaluator-optimiser · the reel's Reflection / Critic"
 status = "decided differently"
-delta = "The field lets the model grade itself. Maknae's critic is an ORACLE the model cannot influence — a gate that must be observed FAILING before it is trusted to pass."
-evidence = "ADR-0016; ci/gates/negative-control.sh; coverage-tiers.toml"
+delta = "The field lets the model grade itself. Maknae's critic is an ORACLE the model cannot influence — a test that must be observed FAILING before it is trusted to pass."
+evidence = "ADR-0016; coverage-tiers.toml"
 crossings = 0
 records = 0
 nodes = [
   { id = "dr",  title = "Draft",          caption = "first attempt",        lane = "loop",  col = 0, origin = "published" },
   { id = "cr",  title = "Critic",         caption = "same model, no oracle",lane = "loop",  col = 1, origin = "published" },
   { id = "gt",  title = "Gates",          caption = "tests · mutation",     lane = "plane", col = 2, origin = "maknae" },
-  { id = "nc",  title = "Negative control",caption = "proves the gate fails",lane = "plane", col = 3, origin = "maknae" },
+  { id = "nc",  title = "Negative control",caption = "proves the test fails",lane = "plane", col = 3, origin = "maknae" },
   { id = "out", title = "Final output",   caption = "threshold met",        lane = "loop",  col = 4, origin = "published" },
 ]
 edges = [

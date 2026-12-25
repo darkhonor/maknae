@@ -51,9 +51,6 @@ set -euo pipefail
 #     PackageInfo; the BOM is byte-identical with and without it.
 #
 # Usage: payload-xattr-clean.sh <dir>
-# Target override in argv, matching isolation-contract-lint / p1-manifest-lint /
-# build-invocation-lint, so negative-control.sh can point it at a fixture. A
-# floor nobody can probe is not a control.
 
 target="${1:-}"
 [ -n "$target" ] || { echo "FAIL: no target directory given (usage: payload-xattr-clean.sh <dir>)"; exit 2; }

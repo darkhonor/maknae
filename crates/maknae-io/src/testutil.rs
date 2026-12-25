@@ -19,11 +19,11 @@ fn opted_out() -> bool {
 
 /// Skips in this crate are FAIL-CLOSED, and that is not pedantry.
 ///
-/// libtest CAPTURES `eprintln!` from a test that PASSES, and CI runs plain
-/// `cargo test` -- so a printed "SKIP" is invisible in exactly the situation it
-/// exists for. Measured: a marker printed from a passing test appears 0 times
-/// under `cargo test` and 1 time under `cargo test -- --nocapture`. That also
-/// means "no SKIP lines in the CI log" proves nothing either way.
+/// libtest CAPTURES `eprintln!` from a test that PASSES, so a printed "SKIP" is
+/// invisible in exactly the situation it exists for. Measured: a marker printed
+/// from a passing test appears 0 times under `cargo test` and 1 time under
+/// `cargo test -- --nocapture`. That also means "no SKIP lines in the CI log"
+/// proves nothing either way.
 ///
 /// What is at stake: `execute_only_descendant_separates_the_two_lanes` is the ONLY
 /// test that discriminates the two lanes, and the non-UTF-8 fixture is the only

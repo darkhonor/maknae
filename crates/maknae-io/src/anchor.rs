@@ -2496,7 +2496,7 @@ mod tests {
     /// closed. The exclusion is what made the absence invisible.
     ///
     /// Run in a bounded child process: a broken open must fail this witness and
-    /// release its resources, rather than consuming the mutation job timeout.
+    /// release its resources.
     #[test]
     fn anchor_parent_that_is_a_fifo_is_refused_and_does_not_block() {
         crate::testutil::isolated(

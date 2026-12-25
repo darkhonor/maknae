@@ -5,8 +5,8 @@
 #   smoke.sh phase2   # REQUIRES root; installs, boots, observes, uninstalls
 #
 # phase2 REFUSES without root rather than skipping. A check that reports success on
-# nothing is the ok-on-nothing class (#219) that negative-control.sh exists to make
-# impossible; a skipped install check that prints ok is the same defect.
+# nothing is the ok-on-nothing class (#219); a skipped install check that prints
+# ok is the same defect.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

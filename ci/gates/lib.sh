@@ -13,7 +13,7 @@ TRUST_CONSUMER_ALLOW=("maknaed=maknae-kernel" "maknae-spifc=maknae-spif-compile"
 SYS_CRATE="maknae-sys"
 SYS_CONSUMER_ALLOW=(maknae-io maknae-confine)
 
-# The build entry points build-invocation-lint scans; extra `find` terms widen the set for a
+# The build entry points; extra `find` terms widen the set for a
 # caller. A non-zero status is a scan error, never an empty result (#219).
 build_surface_files() {
   local root="$1" out="$2"; shift 2

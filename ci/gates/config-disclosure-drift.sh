@@ -873,8 +873,7 @@ while IFS=$'\t' read -r fpath fty fkind; do
   # construction and no negative control can reach it without first deleting
   # that validation. It refuses rather than defaulting so the two cannot drift
   # apart -- which is exactly how the empty-type guard and the `''` skip arm got
-  # out of step. Removing it does not change negative-control's count; that is a
-  # property of unreachable defence, not evidence the arm is unnecessary.
+  # out of step.
   case "$fkind" in
     wire)   wrappers='(Option|Box|Arc|Vec)' ;;
     config) wrappers='(Option|Box|Arc)' ;;
