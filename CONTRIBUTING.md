@@ -101,7 +101,7 @@ Every dependency-resolving Cargo command carries `--locked`, as in CI: a manifes
 
 ### The push hook
 
-Enable it with `git config core.hooksPath ci/hooks` ([`ci/hooks/README.md`](ci/hooks/README.md)). A documentation-only push to an existing remote branch runs nothing. Any other push runs `cargo deny --locked check`, advisories included, then `ci/gates/unsafe-confinement.sh`, then `cargo test --locked --workspace`. A push of a ref other than the current checkout is refused.
+Enable it with `git config core.hooksPath ci/hooks` ([`ci/hooks/README.md`](ci/hooks/README.md)). Before a push, run `ci/hooks/check` on the committed work: it runs `cargo deny --locked check`, advisories included, then `ci/gates/unsafe-confinement.sh`, then `cargo test --locked --workspace`, and records the commit it passed on. The hook runs nothing itself; it refuses a push of a commit the check has not passed. A documentation-only push to an existing remote branch needs no check.
 
 ### Mutation testing
 
@@ -112,7 +112,7 @@ git diff origin/main... -- '*.rs' > target/task.diff
 cargo mutants --all-features --in-diff target/task.diff
 ```
 
-`MAKNAE_PRE_PUSH_MUTANTS=1 git push` runs the same over the pushed `.rs` diff. Its base is `MAKNAE_PRE_PUSH_MUTANTS_BASE` if set, else the remote branch's old tip, else `<remote>/HEAD`. Exclusions are in [`.cargo/mutants.toml`](.cargo/mutants.toml). Run it on the operating system that compiles the changed code: a survivor in code gated to another OS means nothing. A surviving mutant means: improve the test that should have caught it.
+`MAKNAE_PRE_PUSH_MUTANTS=1 ci/hooks/check` runs the same after the tests, over the `.rs` changes since the base. The base is `MAKNAE_PRE_PUSH_MUTANTS_BASE` if set, else the upstream branch, else `origin/HEAD`. Exclusions are in [`.cargo/mutants.toml`](.cargo/mutants.toml). Run it on the operating system that compiles the changed code: a survivor in code gated to another OS means nothing. A surviving mutant means: improve the test that should have caught it.
 
 ### Coverage
 
