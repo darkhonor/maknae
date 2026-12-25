@@ -23,11 +23,6 @@ pub(crate) fn io_err(e: impl std::fmt::Display) -> ConfigError {
 /// The floor every scanned `maknae.yaml` / `config.d` member carries: a regular file
 /// with NO other-class access (`mode & 0o007 == 0`). [`load_config_root_owned`] then
 /// holds every source and both directories to [`ROOT_ARTIFACT`].
-///
-/// A named const, not a positional pair, per issue #132: `read_secure_required(path,
-/// None, Some(0o007))` passed a requirement the `std-fs-drift` inventory could not see,
-/// because a positional `None` carries no field name to match on. The requirement is
-/// now one reviewed line that the gate inventories.
 #[cfg(unix)]
 pub(crate) const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
     owner: None,

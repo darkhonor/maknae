@@ -47,7 +47,7 @@ The baseline is **structurally** present. Four layers, in order of strength:
 
 - **Configuration vocabulary.** There is **no config key that names the baseline.** Configuration expresses *extensions*; it has no way to refer to, replace, or omit `maknae-authz-basic`. **Adding such a key in future is the regression this ADR exists to prevent.**
 
-- **A drift gate** over the composition root, in the family of `std-fs-drift`, asserting the baseline is constructed unconditionally — so the refactor that introduces a selection key fails CI rather than shipping.
+- **A drift gate** over the composition root, in the family of the exact-inventory drift gates, asserting the baseline is constructed unconditionally — so the refactor that introduces a selection key fails CI rather than shipping. *(Corrected 2026-12-25, #245: this named `std-fs-drift` as the family; that gate is deleted, replaced by clippy's `disallowed-methods`.)*
 
 - **Boot-time evidence.** The daemon records in the audit trail that its composition included the baseline, and which extensions were loaded. The property becomes auditable **at runtime**, not only at build time.
 

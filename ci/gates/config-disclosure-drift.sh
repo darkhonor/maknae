@@ -552,8 +552,8 @@ done
 # --- The SURFACE inventory itself must cover every registered section. A new
 # `maknae.yaml` section with a new config struct was previously invisible: the
 # gate exited 0 and both its field names shipped on the wire with nobody ever
-# asked the omit-vs-mask question. `std-fs-drift` sets the precedent -- an
-# exact-inventory gate rejects stale exemptions as well as new calls.
+# asked the omit-vs-mask question. An exact-inventory gate rejects stale
+# exemptions as well as new calls.
 # EVERY EXTRACTION IS COUNTED AGAINST AN INDEPENDENT TALLY. That is the rule
 # this gate kept failing: an anchor a legitimate declaration form can omit
 # yields no rows, no count change, and a green build. Keying on `[A-Z_]+_SECTION`

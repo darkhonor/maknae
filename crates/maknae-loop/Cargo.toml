@@ -24,8 +24,7 @@ maknae-launch-gate = { path = "../maknae-launch-gate" }
 # The catalog the kernel releases is a maknae-graph graph, decoded here.
 maknae-graph = { path = "../maknae-graph" }
 maknae-config = { path = "../maknae-config" }
-# ADR-0009: the subject's open and the delegated attempt run through maknae-io,
-# so the std-fs-drift gate needs no client-side exemption.
+# ADR-0009: the subject's open and the delegated attempt run through maknae-io.
 maknae-io = { path = "../maknae-io" }
 # The plane client and its TLS connector.
 maknae-vault = { path = "../maknae-vault" }

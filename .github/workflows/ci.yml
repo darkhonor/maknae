@@ -128,8 +128,6 @@ jobs:
             run: ci/gates/p2-invert-tree.sh
           - name: feature-resolution-pin
             run: ci/gates/feature-resolution-pin.sh
-          - name: std-fs-drift
-            run: ci/gates/std-fs-drift.sh .
           - name: verb-vocabulary-drift
             run: ci/gates/verb-vocabulary-drift.sh
           - name: config-disclosure-drift

@@ -458,11 +458,8 @@ pub fn take_capped(buf: &mut zeroize::Zeroizing<Vec<u8>>, chunk: &[u8], cap: usi
 // `crates/maknae-llm/prompt/`, so a change to either is visible in
 // `git log crates/maknae-llm/prompt/` and reviewed like code. There is no
 // runtime read: `include_str!` resolves at compile time, this crate performs
-// no I/O, and a direct `std::fs` call here would appear in the
-// `std-fs-drift` exact inventory (which scans `std::fs` / `File::` /
-// `OpenOptions::`, so it is that class it refuses, not every conceivable
-// backend -- `tokio` is a dependency of this crate with the `time` feature
-// alone, and no `fs`; corrected 2026-09-28, #372: this said dev-only).
+// no I/O, and `clippy.toml` refuses a direct `std::fs` call here (`tokio` is a
+// dependency of this crate with the `time` feature alone, and no `fs`).
 //
 // They live HERE because this crate is linked into `bins/maknae-egress` and
 // nothing else in the workspace -- so the prompt can never reach a client

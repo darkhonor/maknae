@@ -27,15 +27,8 @@ pub struct AnchorRequired {
 /// mode requirement of its own, and relies on the process's OS DAC rights (plus,
 /// where it matters, a stronger requirement named separately at another scope).
 ///
-/// They exist to be **greppable and inventoried**, which is the whole point (AGENTS.md:
-/// `None` is a named value, never a silent absence; issue #132). The `std-fs-drift`
-/// gate's exact-inventory arm matched only the struct-literal spelling `owner: None` /
-/// `mode_mask: None`, so the same requirement handed over positionally or through a
-/// variable — `read_secure_required(path, None, Some(0o007))` was the live example —
-/// went uninventoried and could be added without review. The gate now inventories
-/// `OS_DAC` / `OS_DAC_REGULAR` as well, so every requirement-free read appears in
-/// `ci/gates/std-fs-allowlist.txt` beside the justification for it, whichever spelling
-/// it uses. Adding a use is therefore an allowlist edit, i.e. a reviewed decision.
+/// They exist to be greppable (AGENTS.md: `None` is a named value, never a silent
+/// absence; #132).
 impl AnchorRequired {
     /// OS DAC is sufficient for the anchor DIRECTORY: traversal and replacement
     /// authority come from the process's own rights. Any requirement on the artifact
