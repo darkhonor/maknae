@@ -200,16 +200,13 @@ impl DestinationGrants {
 
 /// The terms `roles:` may grant or deny; a term absent here is refused at load. Only
 /// [`crate::USER_GRANTABLE`] may be granted to `user`; `admin.baseline.accept` changes state.
-// One line: the drift gate's extractor reads only the matched line.
-#[rustfmt::skip]
-pub(crate) const GRANTABLE_ACTIONS: [&str; 20] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "web.fetch", "web.search"];
+pub(crate) const GRANTABLE_ACTIONS: [&str; 20] = maknae_config::View::Grantable.names();
 
 /// The terms a `subjects:` action list or a family wildcard can name.
-#[rustfmt::skip]
-pub(crate) const ACTION_VOCABULARY: [&str; 25] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "web.fetch", "web.search", "fs.read", "fs.write", "fs.delete", "fs.mkdir", "net.connect"];
+pub(crate) const ACTION_VOCABULARY: [&str; 25] = maknae_config::View::Listed.names();
 
 /// Decided as `fs.read` wherever an action is limited, and never named by a list (#161 M15).
-pub(crate) const DECIDED_AS_READ: [&str; 2] = ["fs.stat", "fs.list"];
+pub(crate) const DECIDED_AS_READ: [&str; 2] = maknae_config::View::AsRead.names();
 
 /// An action entry as compiled against [`ACTION_VOCABULARY`]: `(term, entry as written)`.
 pub(crate) fn expand(
@@ -3300,7 +3297,7 @@ mod tests {
     /// alone, but the arm also requires `class_of(action) == Some(Class::Admin)`
     /// to be reached at all. Add `session.list` to the constant and everything
     /// passes -- the const pin (it only excludes `admin.whoami`), validation,
-    /// the drift gate with a manifest row, boot -- and the request routes to
+    /// boot -- and the request routes to
     /// `Some(Class::Session) => NotApplicable`. The grant parses, passes, and
     /// does nothing: exactly the "accepted but inert" outcome the spec claims
     /// is impossible by construction. It was impossible by one check, not two.

@@ -4,6 +4,7 @@
 //! non-positive bound, or an address other than `127.0.0.1:<port>` is refused.
 
 use crate::{ConfigError, Value};
+use crate::{Decision, Disclose, Field};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -41,6 +42,34 @@ pub struct ProxyConfig {
     pub address: Option<SocketAddr>,
     pub max_identities: usize,
     pub max_identities_per_subject: usize,
+}
+
+impl Disclose for ProxyConfig {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     socket_path,
+                     address,
+                     max_identities,
+                     max_identities_per_subject,
+                 }: &Self| {
+            let _: &&PathBuf = &socket_path;
+            let _: &&Option<SocketAddr> = &address;
+            let _: &&usize = &max_identities;
+            let _: &&usize = &max_identities_per_subject;
+        };
+        &[
+            // The socket the daemon binds for maknae-proxy's decisions; deployment shape, never a
+            // credential (#566).
+            Field::Leaf("socket_path", Decision::Disclose),
+            // The loopback listener the launch helper sends pulls through, signed into every local
+            // launch; deployment shape, never a credential (#808).
+            Field::Leaf("address", Decision::Disclose),
+            // The bound on the proxy identity map; deployment shape, never a credential (#784).
+            Field::Leaf("max_identities", Decision::Disclose),
+            // The bound on one subject's proxy identities; deployment shape, never a credential (#784).
+            Field::Leaf("max_identities_per_subject", Decision::Disclose),
+        ]
+    };
 }
 
 /// The platform's packaged proxy socket path, used when `proxy.socket_path` is absent.

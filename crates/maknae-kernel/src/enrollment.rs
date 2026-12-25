@@ -304,6 +304,7 @@ impl<V: EnrollmentView> EnrollmentView for Boarding<V> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn id(s: &str) -> AgentId {

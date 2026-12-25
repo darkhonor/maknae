@@ -12,6 +12,7 @@
 //! malformed section must never be silently treated as "no principal enrolled".
 
 use crate::{ConfigError, Value};
+use crate::{Decision, Disclose, Field};
 
 /// The registered section name for `principal` (spec §7/§5.5).
 pub const PRINCIPAL_SECTION: &str = "principal";
@@ -24,6 +25,21 @@ pub(crate) const PRINCIPAL_KEYS: [&str; 2] = ["name", "uid"];
 pub struct Principal {
     pub name: String,
     pub uid: u32,
+}
+
+impl Disclose for Principal {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { name, uid }: &Self| {
+            let _: &&String = &name;
+            let _: &&u32 = &uid;
+        };
+        &[
+            // Readable by any local process via getpwuid.
+            Field::Leaf("name", Decision::Disclose),
+            // Readable by any local process via getpwuid.
+            Field::Leaf("uid", Decision::Disclose),
+        ]
+    };
 }
 
 fn get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {

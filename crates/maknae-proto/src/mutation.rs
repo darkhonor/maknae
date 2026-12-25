@@ -1,5 +1,7 @@
 //! Correlated subject-side mutation reports. All outcomes are client claims,
 //! never attestations of operating-system effects.
+use crate::whole::released;
+use crate::Whole;
 use serde::{Deserialize, Serialize};
 
 mod disclosure;
@@ -20,6 +22,17 @@ pub const LIST_CURSOR_MAX_BYTES: usize = 1024;
 pub struct ListEntry {
     pub name: String,
     pub dir: bool,
+}
+
+impl Whole for ListEntry {
+    const FIELDS: () = {
+        let _ = |Self { name, dir }: &Self| {
+            // The bare name of an entry whose own Read the caller is permitted.
+            let _: &&String = &name;
+            // Whether that permitted entry is a directory, from the subject's own enumeration.
+            let _: &&bool = &dir;
+        };
+    };
 }
 
 /// Subject to kernel, after an `fs.list` grant: names in strictly increasing byte order,
@@ -44,6 +57,20 @@ pub struct ListChunk {
 pub struct ListGrant {
     pub entries: Vec<ListEntry>,
     pub truncated: bool,
+}
+
+impl Whole for ListGrant {
+    const FIELDS: () = {
+        let _ = |Self { entries, truncated }: &Self| {
+            // The entries whose own Read the caller is permitted; withheld entries are absent
+            // (#161).
+            let _: &&Vec<ListEntry> = &entries;
+            released(entries);
+            // Whether a further permitted entry exists past this page; carries no total and no
+            // count of withheld entries.
+            let _: &&bool = &truncated;
+        };
+    };
 }
 
 /// Correlation within a live authenticated connection, never a bearer capability.

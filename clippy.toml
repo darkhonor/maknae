@@ -64,4 +64,7 @@ disallowed-methods = [
   { path = "std::os::unix::fs::chown", reason = "file and directory I/O goes through maknae_io (#245)" },
   { path = "std::os::unix::fs::lchown", reason = "file and directory I/O goes through maknae_io (#245)" },
   { path = "std::os::unix::fs::chroot", reason = "file and directory I/O goes through maknae_io (#245)" },
+  { path = "maknae_kernel::composition::Composition::new", reason = "a composition is built only by build_pdp (ADR-0008 decision 1)" },
+  { path = "maknae_kernel::ceiling_authz::CeilingAuthorizer::new", reason = "a composition is built only by build_pdp (ADR-0008 decision 1)" },
+  { path = "maknae_kernel::sensitive_authz::SensitiveAuthorizer::new", reason = "a composition is built only by build_pdp (ADR-0008 decision 1)" },
 ]

@@ -20,6 +20,7 @@ pub mod run_order;
 mod sealed;
 mod task;
 pub mod tool;
+mod whole;
 mod wire;
 pub use board::*;
 pub use bytes::Bytes;
@@ -40,6 +41,7 @@ pub use sealed::{
 };
 pub use task::*;
 pub use tool::{Argv, KernelTool, SlotValue, ToolCall};
+pub use whole::Whole;
 pub use wire::*;
 
 #[cfg(test)]

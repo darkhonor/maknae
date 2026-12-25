@@ -610,102 +610,102 @@ pub fn may_stop(drain: Drain) -> bool {
 
 use std::time::Duration;
 
+/// The actions the kernel initiates on its own behalf, PDP-decided and audited but
+/// with no `Verb` variant (#67 D2).
+pub const KERNEL_ACTIONS: [&str; 2] = maknae_config::View::Kernel.names();
+
+/// Actions decided on a channel of their own rather than for a `Verb`.
+#[cfg(test)]
+pub const CHANNEL_ACTIONS: &[&str] = &maknae_config::View::Channel.names::<2>();
+
 /// Verb → PDP action-class name (#85 spec §5; the audit record's `action`
 /// field carries the same vocabulary — decision and record share one).
 /// `Whoami → admin.whoami` is the ruled deliberate narrowing.
-/// The actions the KERNEL initiates on its own behalf, which have no client
-/// request and therefore no `Verb` variant (#67 D2). They are still PDP-decided
-/// and audited, so they need action strings — and the drift gate needs a source
-/// to diff the manifest against, or two of the vocabulary's 61 terms would carry
-/// no recorded disposition (spec R7).
-pub const KERNEL_ACTIONS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
-
-/// Actions decided on a channel of their own rather than for a `Verb`; the drift gate reads it.
-pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "launch.report"];
-
 pub fn verb_to_action(verb: &Verb) -> &'static str {
-    match verb {
-        Verb::Ping => "liveness.ping",
-        Verb::Whoami => "admin.whoami",
-        Verb::ToolCatalog {} => "tool.catalog",
-        Verb::AdminStatus => "admin.status",
-        Verb::AdminConfigShow => "admin.config.show",
-        Verb::AdminAuditTail => "admin.audit.tail",
-        Verb::AdminPolicyReload => "admin.policy.reload",
-        Verb::AdminSubjectList => "admin.subject.list",
-        Verb::AdminBaselineShow => "admin.baseline.show",
-        Verb::AdminBaselineAccept { .. } => "admin.baseline.accept",
-        Verb::AdminSubjectBind => "admin.subject.bind",
-        Verb::AdminSubjectUnbind => "admin.subject.unbind",
-        Verb::AdminContain { .. } => "admin.contain",
-        Verb::AdminRelease { .. } => "admin.release",
-        Verb::AdminHeldList { .. } => "admin.release",
-        Verb::AdminHeldRelease { .. } => "admin.release",
-        Verb::AdminCredentialRotate => "admin.credential.rotate",
-        Verb::AdminProviderList => "admin.provider.list",
-        Verb::AdminProviderSet => "admin.provider.set",
-        Verb::AdminProviderDisable => "admin.provider.disable",
-        Verb::AdminSessionList => "admin.session.list",
-        Verb::AdminSessionTerminate => "admin.session.terminate",
-        Verb::SessionNew { .. } => "session.new",
-        Verb::SessionResume => "session.resume",
-        Verb::SessionClose { .. } => "session.close",
-        Verb::SessionDelete { .. } => "session.delete",
-        Verb::SessionList { .. } => "session.list",
-        Verb::SessionFork => "session.fork",
-        Verb::SessionPrompt { .. } => "session.prompt",
-        Verb::SessionCancel => "session.cancel",
-        Verb::SessionSetconfigoption => "session.set_config_option",
-        Verb::SessionSetmode => "session.set_mode",
-        Verb::SessionLoad => "session.load",
-        Verb::SessionUpdate => "session.update",
-        Verb::SessionRequestpermission => "session.request_permission",
-        Verb::SessionElicitCreate => "session.elicit.create",
-        Verb::SessionElicitComplete => "session.elicit.complete",
-        Verb::SessionCompact => "session.compact",
-        Verb::Read { .. } => "fs.read",
-        Verb::FsWrite { .. } => "fs.write",
-        Verb::FsDelete { .. } => "fs.delete",
-        Verb::FsMove => "fs.move",
-        Verb::FsList { .. } => "fs.list",
-        Verb::FsStat { .. } => "fs.stat",
-        Verb::FsMkdir { .. } => "fs.mkdir",
-        Verb::FsLink => "fs.link",
-        Verb::FsChmod => "fs.chmod",
-        Verb::FsChown => "fs.chown",
-        Verb::TerminalCreate => "terminal.create",
-        Verb::TerminalOutput => "terminal.output",
-        Verb::TerminalWaitforexit => "terminal.wait_for_exit",
-        Verb::TerminalKill => "terminal.kill",
-        Verb::TerminalRelease => "terminal.release",
-        Verb::TerminalInput => "terminal.input",
-        Verb::McpConnect => "mcp.connect",
-        Verb::McpDisconnect => "mcp.disconnect",
-        Verb::McpMessage => "mcp.message",
-        Verb::McpToolCall => "mcp.tool.call",
-        Verb::McpResourceRead => "mcp.resource.read",
-        Verb::McpPromptGet => "mcp.prompt.get",
-        Verb::McpSamplingCreate => "mcp.sampling.create",
-        Verb::TaskSubmit { .. } => "session.task",
-        Verb::TaskAdd { .. } => "session.task",
-        Verb::TaskStatus { .. } => "session.task",
-        Verb::TaskList { .. } => "session.task",
-        Verb::TaskStop { .. } => "session.task",
-        Verb::TaskDrop { .. } => "session.task",
-        Verb::TaskCollect { .. } => "session.task",
-        Verb::TaskClaim { .. } => "session.task",
-        Verb::TaskReport { .. } => "session.task",
-        Verb::AgentList { .. } => "session.task",
-        Verb::BoardPost { .. } => "board.post",
-        Verb::BoardRead { .. } => "board.read",
-        Verb::BoardManage { .. } => "board.manage",
-        Verb::BoardList { .. } => "board.read",
-        Verb::ToolInvoke { .. } => "tool.invoke",
-        Verb::WebFetch { .. } => "web.fetch",
-        Verb::WebSearch { .. } => "web.search",
-        Verb::ToolForms { .. } => "tool.catalog",
-        Verb::ToolRun { .. } | Verb::ToolReattach { .. } => "tool.invoke",
-    }
+    use maknae_config::Action;
+    let action = match verb {
+        Verb::Ping => Action::LivenessPing,
+        Verb::Whoami => Action::AdminWhoami,
+        Verb::ToolCatalog {} => Action::ToolCatalog,
+        Verb::AdminStatus => Action::AdminStatus,
+        Verb::AdminConfigShow => Action::AdminConfigShow,
+        Verb::AdminAuditTail => Action::AdminAuditTail,
+        Verb::AdminPolicyReload => Action::AdminPolicyReload,
+        Verb::AdminSubjectList => Action::AdminSubjectList,
+        Verb::AdminBaselineShow => Action::AdminBaselineShow,
+        Verb::AdminBaselineAccept { .. } => Action::AdminBaselineAccept,
+        Verb::AdminSubjectBind => Action::AdminSubjectBind,
+        Verb::AdminSubjectUnbind => Action::AdminSubjectUnbind,
+        Verb::AdminContain { .. } => Action::AdminContain,
+        Verb::AdminRelease { .. } => Action::AdminRelease,
+        Verb::AdminHeldList { .. } => Action::AdminRelease,
+        Verb::AdminHeldRelease { .. } => Action::AdminRelease,
+        Verb::AdminCredentialRotate => Action::AdminCredentialRotate,
+        Verb::AdminProviderList => Action::AdminProviderList,
+        Verb::AdminProviderSet => Action::AdminProviderSet,
+        Verb::AdminProviderDisable => Action::AdminProviderDisable,
+        Verb::AdminSessionList => Action::AdminSessionList,
+        Verb::AdminSessionTerminate => Action::AdminSessionTerminate,
+        Verb::SessionNew { .. } => Action::SessionNew,
+        Verb::SessionResume => Action::SessionResume,
+        Verb::SessionClose { .. } => Action::SessionClose,
+        Verb::SessionDelete { .. } => Action::SessionDelete,
+        Verb::SessionList { .. } => Action::SessionList,
+        Verb::SessionFork => Action::SessionFork,
+        Verb::SessionPrompt { .. } => Action::SessionPrompt,
+        Verb::SessionCancel => Action::SessionCancel,
+        Verb::SessionSetconfigoption => Action::SessionSetConfigOption,
+        Verb::SessionSetmode => Action::SessionSetMode,
+        Verb::SessionLoad => Action::SessionLoad,
+        Verb::SessionUpdate => Action::SessionUpdate,
+        Verb::SessionRequestpermission => Action::SessionRequestPermission,
+        Verb::SessionElicitCreate => Action::SessionElicitCreate,
+        Verb::SessionElicitComplete => Action::SessionElicitComplete,
+        Verb::SessionCompact => Action::SessionCompact,
+        Verb::Read { .. } => Action::FsRead,
+        Verb::FsWrite { .. } => Action::FsWrite,
+        Verb::FsDelete { .. } => Action::FsDelete,
+        Verb::FsMove => Action::FsMove,
+        Verb::FsList { .. } => Action::FsList,
+        Verb::FsStat { .. } => Action::FsStat,
+        Verb::FsMkdir { .. } => Action::FsMkdir,
+        Verb::FsLink => Action::FsLink,
+        Verb::FsChmod => Action::FsChmod,
+        Verb::FsChown => Action::FsChown,
+        Verb::TerminalCreate => Action::TerminalCreate,
+        Verb::TerminalOutput => Action::TerminalOutput,
+        Verb::TerminalWaitforexit => Action::TerminalWaitForExit,
+        Verb::TerminalKill => Action::TerminalKill,
+        Verb::TerminalRelease => Action::TerminalRelease,
+        Verb::TerminalInput => Action::TerminalInput,
+        Verb::McpConnect => Action::McpConnect,
+        Verb::McpDisconnect => Action::McpDisconnect,
+        Verb::McpMessage => Action::McpMessage,
+        Verb::McpToolCall => Action::McpToolCall,
+        Verb::McpResourceRead => Action::McpResourceRead,
+        Verb::McpPromptGet => Action::McpPromptGet,
+        Verb::McpSamplingCreate => Action::McpSamplingCreate,
+        Verb::TaskSubmit { .. } => Action::SessionTask,
+        Verb::TaskAdd { .. } => Action::SessionTask,
+        Verb::TaskStatus { .. } => Action::SessionTask,
+        Verb::TaskList { .. } => Action::SessionTask,
+        Verb::TaskStop { .. } => Action::SessionTask,
+        Verb::TaskDrop { .. } => Action::SessionTask,
+        Verb::TaskCollect { .. } => Action::SessionTask,
+        Verb::TaskClaim { .. } => Action::SessionTask,
+        Verb::TaskReport { .. } => Action::SessionTask,
+        Verb::AgentList { .. } => Action::SessionTask,
+        Verb::BoardPost { .. } => Action::BoardPost,
+        Verb::BoardRead { .. } => Action::BoardRead,
+        Verb::BoardManage { .. } => Action::BoardManage,
+        Verb::BoardList { .. } => Action::BoardRead,
+        Verb::ToolInvoke { .. } => Action::ToolInvoke,
+        Verb::WebFetch { .. } => Action::WebFetch,
+        Verb::WebSearch { .. } => Action::WebSearch,
+        Verb::ToolForms { .. } => Action::ToolCatalog,
+        Verb::ToolRun { .. } | Verb::ToolReattach { .. } => Action::ToolInvoke,
+    };
+    action.as_str()
 }
 
 /// Bound on one PDP decision (the seam permits a backend that blocks, so the
@@ -3338,36 +3338,19 @@ mod tests {
         maknae_proto::TaskRef::from_id(&maknae_proto::TaskId([0; 16]))
     }
 
-    /// #148: every term is EXACTLY one of control plane or content-bearing, and
-    /// the split is what the vocabulary says it is. Pinned over `all_verbs()`
-    /// (64 client action terms) + the two `kernel.*` pseudo-actions, AND
-    /// `all_verbs()` is cross-checked against `ci/gates/verb-manifest.txt`'s
-    /// `action` rows (critical-review round 1 of PR B: the manifest is
-    /// extracted from `verb_to_action`, which the compiler forces a new
-    /// variant into; `all_verbs()` is hand-written and was not) -- so a new
-    /// verb cannot land unpartitioned: an `admin.*` term is control plane;
-    /// every `fs.*`/`session.*`/`terminal.*`/`mcp.*` term moves content and is
-    /// evaluated against the ceiling.
+    /// #148: every term is exactly one of control plane or content-bearing. `all_verbs()` is
+    /// hand-written, so it is cross-checked against the vocabulary's `Verb` terms.
     #[test]
     fn every_verb_partitions_into_control_plane_or_content() {
         use crate::ceiling_authz::is_control_plane;
-        let manifest = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../ci/gates/verb-manifest.txt"),
-        )
-        .expect("the verb manifest is readable from the crate root");
-        let mut manifest_actions: Vec<&str> = manifest
-            .lines()
-            .filter(|l| l.starts_with("action\t"))
-            .map(|l| l.split('\t').nth(1).unwrap())
-            .collect();
-        manifest_actions.sort_unstable();
+        let mut vocabulary: Vec<&str> = maknae_authz_basic::ACTION_TERMS.to_vec();
+        vocabulary.sort_unstable();
         let mut ours: Vec<&str> = all_verbs().iter().map(|v| verb_to_action(v)).collect();
         ours.sort_unstable();
         ours.dedup();
         assert_eq!(
-            ours, manifest_actions,
-            "all_verbs() and verb-manifest.txt disagree -- a verb landed in one and not the other"
+            ours, vocabulary,
+            "all_verbs() and the vocabulary disagree -- a verb landed in one and not the other"
         );
         let mut control = 0usize;
         let mut content = 0usize;

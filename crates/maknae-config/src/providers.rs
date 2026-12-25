@@ -1,4 +1,5 @@
 use crate::{ConfigError, Value};
+use crate::{Decision, Disclose, Field};
 
 pub const PROVIDERS_SECTION: &str = "providers";
 
@@ -36,6 +37,37 @@ pub struct AuthorizedProvider {
     pub models: Vec<String>,
     pub reasoning_effort: Option<String>,
     pub output_tokens_field: Option<String>,
+}
+
+impl Disclose for AuthorizedProvider {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     name,
+                     endpoint,
+                     models,
+                     reasoning_effort,
+                     output_tokens_field,
+                 }: &Self| {
+            let _: &&String = &name;
+            let _: &&String = &endpoint;
+            let _: &&Vec<String> = &models;
+            let _: &&Option<String> = &reasoning_effort;
+            let _: &&Option<String> = &output_tokens_field;
+        };
+        &[
+            // The operator's label for an authorized provider; its destination id is
+            // provider:<name>.
+            Field::Leaf("name", Decision::Disclose),
+            // Where a user's content goes when they choose this provider.
+            Field::Leaf("endpoint", Decision::Disclose),
+            // The admin-pinned model list, and each model identifier.
+            Field::Each("models", Decision::Disclose),
+            // The reasoning level sent with the model, when the operator sets one (#242).
+            Field::Leaf("reasoning_effort", Decision::Disclose),
+            // The request field that carries the reply cap for this endpoint (#372).
+            Field::Leaf("output_tokens_field", Decision::Disclose),
+        ]
+    };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

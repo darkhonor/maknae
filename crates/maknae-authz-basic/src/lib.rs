@@ -15,13 +15,7 @@ mod binding;
 pub mod catalog;
 mod decide;
 
-/// The grantable term set, re-exported for CROSS-CRATE tripwires (#181).
-///
-/// The constant itself stays `pub(crate)` in `decide.rs` deliberately: the
-/// `verb-vocabulary-drift` gate's awk anchor matches that exact spelling
-/// (`pub(crate) const GRANTABLE_ACTIONS`) and `mod decide` is private — so a
-/// re-exporting fn is the only shape that adds reachability without moving the
-/// anchor the gate stands on.
+/// The grantable term set, re-exported for cross-crate tripwires (#181).
 pub fn grantable_actions() -> &'static [&'static str] {
     &decide::GRANTABLE_ACTIONS
 }
@@ -37,21 +31,7 @@ use snapshot::Snapshot;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
-pub(crate) const USER_GRANTABLE: [&str; 13] = [
-    "session.prompt",
-    "session.new",
-    "session.close",
-    "session.list",
-    "session.delete",
-    "session.task",
-    "tool.catalog",
-    "tool.invoke",
-    "board.post",
-    "board.read",
-    "board.manage",
-    "web.fetch",
-    "web.search",
-];
+pub(crate) const USER_GRANTABLE: [&str; 13] = maknae_config::View::UserGrantable.names();
 
 /// Subject attribute key for the authenticated uid (pinned for #77; ADR-0018:
 /// the per-request authorization principal is the uid, from peer-cred).
@@ -3706,6 +3686,36 @@ mod tests {
                 reason: "denied by role grant tool.catalog".into()
             }
         );
+    }
+
+    #[test]
+    fn the_shipped_file_grants_exactly_what_each_disposition_records() {
+        use maknae_config::{Action, Grant, Shipped};
+        let policy = maknae_config::parse_authz(SHIPPED).expect("shipped authz.yaml parses");
+        let allowed = |role: &str| -> std::collections::BTreeSet<String> {
+            policy.action_grants[role]
+                .allow
+                .iter()
+                .map(maknae_config::ActionPattern::source)
+                .collect()
+        };
+        let recorded = |user: bool| -> std::collections::BTreeSet<String> {
+            Action::ALL
+                .iter()
+                .filter(|a| match a.disposition().grant {
+                    Grant::Grantable(Shipped::AdminAndUser) => true,
+                    Grant::Grantable(Shipped::Admin) => !user,
+                    Grant::Grantable(Shipped::Nobody)
+                    | Grant::Granted
+                    | Grant::NotGranted
+                    | Grant::Kernel
+                    | Grant::Channel => false,
+                })
+                .map(|a| a.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(allowed("admin"), recorded(false));
+        assert_eq!(allowed("user"), recorded(true));
     }
 
     #[test]

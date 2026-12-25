@@ -1,7 +1,9 @@
 //! Versioned CBOR request/response contract (spec §3).
 use crate::error::ProtoCodecError;
 use crate::frame::FrameClass;
+use crate::whole::released;
 use crate::SealedKey;
+use crate::Whole;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // PROTOCOL_VERSION STAYS 1 (#77): adding `Verb::Read`/
@@ -928,6 +930,20 @@ pub struct WhoamiView {
     pub peer_uid: u32,
 }
 
+impl Whole for WhoamiView {
+    const FIELDS: () = {
+        let _ = |Self {
+                     peer_plane_uri_san,
+                     peer_uid,
+                 }: &Self| {
+            // The caller's own verified plane identity; it is who they already are.
+            let _: &&Option<String> = &peer_plane_uri_san;
+            // The caller's own uid, which they can read with getuid().
+            let _: &&u32 = &peer_uid;
+        };
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Payload {
     Pong,
@@ -1106,6 +1122,26 @@ pub struct StatView {
     pub size: u64,
     pub mtime_secs: i64,
     pub kind: StatKind,
+}
+
+impl Whole for StatView {
+    const FIELDS: () = {
+        let _ = |Self {
+                     size,
+                     mtime_secs,
+                     kind,
+                 }: &Self| {
+            // The byte size of an object whose Read the caller is permitted (ADR-0034 releases
+            // size, mtime and kind only).
+            let _: &&u64 = &size;
+            // The modification time, epoch seconds, of an object whose Read the caller is
+            // permitted.
+            let _: &&i64 = &mtime_secs;
+            // One fixed token, file, directory, symlink or other; never uid, gid, mode, inode or
+            // link count.
+            let _: &&StatKind = &kind;
+        };
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1376,6 +1412,24 @@ pub struct ContainmentView {
     pub revision: Option<u64>,
 }
 
+impl Whole for ContainmentView {
+    const FIELDS: () = {
+        let _ = |Self {
+                     outcome,
+                     target_uid,
+                     revision,
+                 }: &Self| {
+            // One fixed code (#165); the caller holds the verb, so the code discloses nothing it
+            // may not know.
+            let _: &&ContainmentOutcome = &outcome;
+            // The uid the caller named or whose name it gave.
+            let _: &&Option<u32> = &target_uid;
+            // The store revision of the change, which correlates the trail.
+            let _: &&Option<u64> = &revision;
+        };
+    };
+}
+
 /// The pending baseline change set (#490), or the outcome of accepting it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineView {
@@ -1388,6 +1442,31 @@ pub struct BaselineView {
     /// `live`, `restart`, or empty.
     pub apply: String,
     pub changes: Vec<String>,
+}
+
+impl Whole for BaselineView {
+    const FIELDS: () = {
+        let _ = |Self {
+                     source,
+                     hash,
+                     state,
+                     apply,
+                     changes,
+                 }: &Self| {
+            // Which source proposed the change set (#490): a fixed token.
+            let _: &&String = &source;
+            // The change set's sha256 (#490): what an accept must name; derived from the values,
+            // discloses none of them.
+            let _: &&String = &hash;
+            // None, pending, invalid, accepted or stale (#490): fixed kernel vocabulary.
+            let _: &&String = &state;
+            // Live or restart (#490): fixed kernel vocabulary.
+            let _: &&String = &apply;
+            // One line per changed leaf rendered through effective_view's classifier; never a raw
+            // value the classifier did not clear.
+            let _: &&Vec<String> = &changes;
+        };
+    };
 }
 
 /// What `admin.status` discloses: deployment shape an operator debugs with, never a
@@ -1444,6 +1523,61 @@ pub struct StatusView {
     pub control: Vec<String>,
 }
 
+impl Whole for StatusView {
+    const FIELDS: () = {
+        let _ = |Self {
+                     version,
+                     protocol_version,
+                     listener,
+                     authz_backend,
+                     classification_policy,
+                     plane_key,
+                     kernel_graph_revision,
+                     kernel_graph_anchor,
+                     identity_problem_counts,
+                     baseline_pending,
+                     identity_sync,
+                     containment,
+                     control,
+                 }: &Self| {
+            // The daemon's own version; an operator debugging needs it and any peer that
+            // handshook knows the protocol already.
+            let _: &&String = &version;
+            // Every peer that completed a handshake already has it.
+            let _: &&u16 = &protocol_version;
+            // The socket the caller is already connected to.
+            let _: &&String = &listener;
+            // Which PDP produced a verdict; the point of the field.
+            let _: &&String = &authz_backend;
+            // Which classification SYSTEM ranked a ceiling (ADR-0022); a name from the build's
+            // registry, never a level or a marking.
+            let _: &&String = &classification_policy;
+            // The plane identity key algorithm name (#573); the same value vault.plane_key
+            // discloses.
+            let _: &&Option<String> = &plane_key;
+            // The kernel graph store's revision counter; no key, digest or content.
+            let _: &&Option<u64> = &kernel_graph_revision;
+            // The rollback-anchor state at boot.
+            let _: &&Option<String> = &kernel_graph_anchor;
+            // How many identity events of each kind the last applied load produced (#496), as
+            // "<kind>=<count>" entries: counts only, never a name, uid or role.
+            let _: &&Vec<String> = &identity_problem_counts;
+            // How many baseline change sets are pending and their class (#490): never a section
+            // name, a hash or a value.
+            let _: &&Vec<String> = &baseline_pending;
+            // Counts of bindings entries not yet in bindings.yaml or in conflict, and whether
+            // bindings.yaml is lost or the mirror stale (#491): never a name, uid, entry or hash.
+            let _: &&Vec<String> = &identity_sync;
+            // How many subjects are contained and how many kernel containments were refused
+            // (#165): counts only, never a uid, name or reason.
+            let _: &&Vec<String> = &containment;
+            // How many members the kernel links, how many have not answered, how many are lost,
+            // and whether its own channel is (#875): counts only, never a member's name.
+            let _: &&Vec<String> = &control;
+        };
+    };
+}
+
 /// One subject `bindings.yaml` names (#496). `members` holds its binding (`uid:N`),
 /// empty for a subject that holds none; a daemon that predates #496 sent one entry
 /// per role and none of the defaulted fields.
@@ -1467,6 +1601,38 @@ pub struct RoleBindingView {
     /// The enrolled principal, admin because `bindings.yaml` has no `bindings:` key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub principal: bool,
+}
+
+impl Whole for RoleBindingView {
+    const FIELDS: () = {
+        let _ = |Self {
+                     role,
+                     members,
+                     uid,
+                     label,
+                     state,
+                     agent,
+                     principal,
+                 }: &Self| {
+            // The policy-file role token an operator would grep for.
+            let _: &&String = &role;
+            // The identities bound to it; the answer admin.subject.list exists to give.
+            let _: &&Vec<String> = &members;
+            // The subject's uid when the last applied load knew one (#496).
+            let _: &&Option<u32> = &uid;
+            // The subject's name as bindings.yaml spelled it, escaped, from the last applied load,
+            // never a live account lookup (#496).
+            let _: &&String = &label;
+            // What the last applied load made of the subject (#496): fixed kernel vocabulary plus
+            // role keys.
+            let _: &&String = &state;
+            // The enrolled agent id of a subject an agent runs as (#609).
+            let _: &&Option<String> = &agent;
+            // Whether the row is the enrolled principal (#609), so the listing never hides the
+            // only admin.
+            let _: &&bool = &principal;
+        };
+    };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1787,8 +1953,80 @@ pub fn encode_request_zeroizing(
     Ok(buf)
 }
 pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
+    if let RespResult::Ok(payload) = &r.result {
+        match payload {
+            Payload::Whoami(v) => released(v),
+            Payload::Status(v) => released(v),
+            Payload::SubjectList(v) => released(v),
+            Payload::Baseline(v) => released(v),
+            Payload::Containment(v) => released(v),
+            Payload::ConversationOpened(v) | Payload::ConversationClosed(v) => released(v),
+            Payload::ConversationList(v) => released(v),
+            Payload::Stat(v) => released(v),
+            Payload::ListGrant(v) => released(v),
+            Payload::TaskAccepted(v) | Payload::TaskState(v) | Payload::TaskAcknowledged(v) => {
+                released(v)
+            }
+            Payload::TaskList(v) => released(v),
+            Payload::TaskReports(v) => released(v),
+            Payload::TaskDelivered(v) => released(v),
+            Payload::TaskFollowUps(v) => released(v),
+            Payload::Agents(v) => released(v),
+            Payload::HeldTasks(v) => released(v),
+            Payload::HeldReleased(v) => released(v),
+            Payload::BoardSettings(v) => released(v),
+            Payload::BoardCleared(v) => released(v),
+            Payload::Pong | Payload::ListContinue | Payload::TaskIdle | Payload::BoardSeen => {}
+            // Already rendered through maknae_config::effective_view's classifier.
+            Payload::ConfigView(_) => {}
+            // The id the caller named on session.delete (#170).
+            Payload::ConversationDeleted { conversation } => {
+                let _: &&crate::ConversationId = &conversation;
+            }
+            // Per-request grant scope, outside this trait (#291).
+            Payload::MutationAttempt(_) => {}
+            // Content whose release is decided by its own verb's Permit.
+            Payload::PromptReply(_)
+            | Payload::ToolCatalog(_)
+            | Payload::ToolForms(_)
+            | Payload::BoardPosted(_)
+            | Payload::BoardPage(_)
+            | Payload::BoardListing(_) => {}
+            Payload::ToolPermitted { pull } => {
+                let _: &&Option<crate::ProxyIdentityHex> = &pull;
+            }
+            Payload::ToolPermittedProxy { identity, pull } => {
+                let _: &&crate::ProxyIdentityHex = &identity;
+                let _: &&crate::ProxyIdentityHex = &pull;
+            }
+            Payload::RunCredentials { own_forge } => {
+                let _: &&Option<crate::run_order::OwnForge> = &own_forge;
+            }
+            Payload::RunStarted {
+                invocation,
+                release,
+            } => {
+                let _: &&crate::InvocationId = &invocation;
+                let _: &&crate::run_order::Release = &release;
+            }
+            Payload::WebPermitted {
+                identity,
+                proxy,
+                url,
+                max_bytes,
+                deadline_ms,
+            } => {
+                let _: &&crate::ProxyIdentityHex = &identity;
+                let _: &&std::net::SocketAddr = &proxy;
+                let _: &&SecretText = &url;
+                let _: &&u64 = &max_bytes;
+                let _: &&u64 = &deadline_ms;
+            }
+        }
+    }
     enc(r)
 }
+
 pub fn encode_mutation_report(r: &crate::MutationReport) -> Result<Vec<u8>, ProtoCodecError> {
     enc(r)
 }

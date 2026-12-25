@@ -3,26 +3,8 @@ use maknae_graph::kernel::{persisted_compiled_set, CLASS, TERM};
 use maknae_graph::record::{AttrValue, Attrs};
 use maknae_graph::schema::{CompiledNode, CompiledSet};
 
-#[rustfmt::skip]
-pub const ACTION_TERMS: [&str; 66] = [
-    "liveness.ping",
-    "admin.whoami", "admin.status", "admin.config.show", "admin.audit.tail", "admin.policy.reload",
-    "admin.subject.list", "admin.subject.bind", "admin.subject.unbind", "admin.contain", "admin.release",
-    "admin.credential.rotate", "admin.provider.list", "admin.provider.set", "admin.provider.disable",
-    "admin.session.list", "admin.session.terminate",
-    "admin.baseline.show", "admin.baseline.accept",
-    "session.new", "session.resume", "session.close", "session.delete", "session.list", "session.fork",
-    "session.prompt", "session.cancel", "session.set_config_option", "session.set_mode", "session.load",
-    "session.update", "session.request_permission", "session.elicit.create", "session.elicit.complete",
-    "session.compact", "session.task",
-    "fs.read", "fs.write", "fs.delete", "fs.move", "fs.list", "fs.stat", "fs.mkdir", "fs.link", "fs.chmod", "fs.chown",
-    "terminal.create", "terminal.output", "terminal.wait_for_exit", "terminal.kill", "terminal.release", "terminal.input",
-    "mcp.connect", "mcp.disconnect", "mcp.message", "mcp.tool.call", "mcp.resource.read", "mcp.prompt.get", "mcp.sampling.create",
-    "tool.catalog", "tool.invoke",
-    "board.post", "board.read", "board.manage",
-    "web.fetch", "web.search",
-];
-pub const KERNEL_TERMS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
+pub const ACTION_TERMS: [&str; 66] = maknae_config::View::Verb.names();
+pub const KERNEL_TERMS: [&str; 2] = maknae_config::View::Kernel.names();
 pub const CLASSES: [&str; 12] = [
     "liveness", "admin", "session", "fs", "terminal", "mcp", "kernel", "tool", "board", "net",
     "web", "launch",
@@ -77,33 +59,6 @@ pub fn compiled_set(label: &str) -> CompiledSet {
 mod tests {
     use super::*;
     use maknae_graph::schema::CompiledSet;
-
-    #[test]
-    fn every_term_in_the_manifest_is_enumerated_and_nothing_else() {
-        let manifest = include_str!("../../../ci/gates/verb-manifest.txt");
-        let mut expected: Vec<(&str, &str)> = manifest
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
-            .filter_map(|l| {
-                let mut f = l.split('\t');
-                match (f.next(), f.next()) {
-                    (Some(k @ ("action" | "kernel-action")), Some(name)) => Some((k, name)),
-                    _ => None,
-                }
-            })
-            .collect();
-        expected.sort();
-        let mut got: Vec<(&str, &str)> = ACTION_TERMS
-            .iter()
-            .map(|t| ("action", *t))
-            .chain(KERNEL_TERMS.iter().map(|t| ("kernel-action", *t)))
-            .collect();
-        got.sort();
-        assert_eq!(
-            got, expected,
-            "the vocabulary must equal the manifest exactly (both directions)"
-        );
-    }
 
     #[test]
     fn every_term_has_a_class_and_the_grantable_terms_are_terms() {

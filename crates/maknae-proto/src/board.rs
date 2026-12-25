@@ -1,4 +1,5 @@
 //! The agent message board's wire types (#695, ADR-0040).
+use crate::Whole;
 use crate::{Labels, ProtoCodecError, SecretText, TaskId};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -472,6 +473,18 @@ pub struct BoardSettings {
     pub report: BoardReport,
 }
 
+impl Whole for BoardSettings {
+    const FIELDS: () = {
+        let _ = |Self { enabled, report }: &Self| {
+            // Whether the caller's own board is on for the tasks the caller gives (#698).
+            let _: &&bool = &enabled;
+            // One fixed token, off, summary or every: what the caller's own board reports to the
+            // caller (#698).
+            let _: &&BoardReport = &report;
+        };
+    };
+}
+
 /// A `board.manage` operation on the caller's own board; `set: None` reads the settings, and
 /// `Seen` moves the caller's seen mark forward to `through`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +534,18 @@ impl TryFrom<BoardUnseenWire> for BoardUnseen {
 pub struct BoardCleared {
     pub removed: u32,
     pub more: bool,
+}
+
+impl Whole for BoardCleared {
+    const FIELDS: () = {
+        let _ = |Self { removed, more }: &Self| {
+            // How many posts the caller's own clear removed from the caller's own board; a count,
+            // never a post's id or content (#698).
+            let _: &&u32 = &removed;
+            // Whether posts that are not held remain on the caller's own board after the clear.
+            let _: &&bool = &more;
+        };
+    };
 }
 
 pub fn board_refused_message(d: BoardDefect) -> &'static str {

@@ -30,6 +30,7 @@
 //! ships the US system ([`BasicPolicy`]) and orders nothing itself.
 #![forbid(unsafe_code)]
 
+mod action;
 #[cfg(unix)]
 mod agent_fence;
 #[cfg(unix)]
@@ -47,6 +48,7 @@ mod bounds_io;
 mod builder;
 mod ceiling;
 mod deployment;
+mod disclose;
 mod document;
 mod egress_cfg;
 mod egress_mint;
@@ -116,6 +118,7 @@ pub use bindings_sync::{
 // Re-exported so downstream seam constructors (maknae-authz-basic's
 // HermeticAuthorizer, #77) can NAME the requirement type without a maknae-io
 // dependency of their own; unix-gated like the fn whose signature carries it.
+pub use action::{Action, Allowed, Disposition, Grant, Limit, Shipped, View};
 pub use authz::{
     destination_entry_is_acceptable, load_authz, parse_authz, parse_subject_entry, ActionPattern,
     AgentMatch, AuthzError, AuthzPolicy, EffectiveLists, HomeUnbound, Match3, ModelRef, MountSide,
@@ -137,9 +140,10 @@ pub use ceiling::{ceiling_from_core, policy_name_from_core, Ceiling, IngestPostu
 pub use deployment::{
     deployment_from_section, AccountSource, Deployment, DeploymentMode, DEPLOYMENT_SECTION,
 };
+pub use disclose::{Decision, Disclose, Field};
 pub use document::{
     baseline_change_lines, effective_view, Document, Override, ResolvedSettings, SectionSpec,
-    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED,
+    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED, USER_AUTH_FIELDS, VAULT_FIELDS,
 };
 pub use egress_cfg::{
     egress_from_section, task_reach_reply_ms, EgressConfig, CALL_TIMEOUT_MS_MAX,

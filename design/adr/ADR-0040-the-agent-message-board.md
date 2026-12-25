@@ -31,7 +31,7 @@ The maintainer's direction, 2026-11-22: a message board agents can monitor for p
    **Amended 2026-11-26 ([#714](https://github.com/darkhonor/maknae/issues/714), maintainer, 2026-11-26):** built for a person's reading. The maintainer decided, 2026-11-26: a person's listing is a new request, not the agent's `board.read` request reused, and it is authorized as the action `board.read`. A person lists their board with `BoardList` (decision 5, amendment of this date). It carries no key: the kernel keys it from the caller's uid, `users/<uid>`, and a `board` field added to the request body is not read, so the listing is the caller's own board whatever the body says.
 
 3. **Three switches, all default off** (maintainer, 2026-11-22). An agent's board request proceeds only when all three are on:
-   - **site:** `maknae.yaml` `board: { enabled: <bool> }`. Absent means off. Restart-only, as `forges:` is. `admin.config.show` discloses it under the disclosure manifest;
+   - **site:** `maknae.yaml` `board: { enabled: <bool> }`. Absent means off. Restart-only, as `forges:` is. `admin.config.show` discloses it under the disclosure manifest *(corrected 2026-12-25, #290: the manifest is deleted; the decision is `BoardSite`'s `Disclose` table in `crates/maknae-config/src/board.rs`)*;
    - **agent:** the agent's `policy.yaml` `board: <bool>`. Absent means off. It is compiled into the snapshot and covered by the agent's change detection (`agents.<id>`), so a `SIGHUP` reload applies it;
    - **tasker:** the root tasker's `enabled` setting (decision 4).
 

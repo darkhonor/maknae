@@ -81,8 +81,7 @@ use maknae_security::{
 
 /// The action classes that are CONTROL PLANE: no content crosses the boundary,
 /// so the ceiling makes no demand and the operand abstains. Everything else is
-/// content-bearing. No gate extracts this constant (unlike `GRANTABLE_ACTIONS`);
-/// the whole-vocabulary partition test in `handler.rs` is its control.
+/// content-bearing. The whole-vocabulary partition test in `handler.rs` is its control.
 pub const CONTROL_PLANE_CLASSES: [&str; 3] = ["liveness", "admin", "kernel"];
 
 /// The name this operand reports through `admin.status`.
@@ -233,6 +232,7 @@ impl Authorizer for CeilingAuthorizer {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_classification_aus::AusPspf;
     use maknae_config::{BasicPolicy, Level};

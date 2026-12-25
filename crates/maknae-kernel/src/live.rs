@@ -146,6 +146,7 @@ pub fn providers_of(v: &Validated) -> Option<ProviderAuthority> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn install<B: maknae_authz_basic::Baseline>(

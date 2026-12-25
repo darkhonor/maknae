@@ -128,14 +128,6 @@ jobs:
             run: ci/gates/p2-invert-tree.sh
           - name: feature-resolution-pin
             run: ci/gates/feature-resolution-pin.sh
-          - name: verb-vocabulary-drift
-            run: ci/gates/verb-vocabulary-drift.sh
-          - name: config-disclosure-drift
-            run: ci/gates/config-disclosure-drift.sh
-          - name: authz-composition-drift
-            run: ci/gates/authz-composition-drift.sh
-          - name: containment-ordering
-            run: ci/gates/containment-ordering.sh
           - name: build-invocation-lint
             run: ci/gates/build-invocation-lint.sh
     steps:

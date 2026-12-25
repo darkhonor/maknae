@@ -2,8 +2,10 @@
 //! Schema-agnostic: sections are opaque `Value`s; each subsystem parses its own.
 
 use crate::Value;
+use crate::{Decision, Disclose, Field};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 /// A section the caller registers (extensions only — `core` is reserved and
 /// injected by the loader, spec §5).
@@ -129,8 +131,8 @@ impl Document {
     /// `*password*`) -- defaults every future field to DISCLOSED and depends on
     /// whoever adds one remembering to classify it. A rule that depends on
     /// someone remembering is not a control. Here a field added five minutes
-    /// ago is masked until a human puts it on [`DISCLOSABLE`], which is a code
-    /// change, reviewed, in this file.
+    /// ago is masked until a human decides it in its type's [`Disclose`] table,
+    /// which is a code change, reviewed.
     ///
     /// Keys are flattened to dotted paths within a section, so nesting cannot
     /// hide a field from the classifier by depth.
@@ -138,7 +140,7 @@ impl Document {
         let mut out = BTreeMap::new();
         for (name, value, _) in &self.sections {
             let mut flat = BTreeMap::new();
-            flatten(DISCLOSABLE, name, "", value, &mut flat);
+            flatten(&DISCLOSABLE, name, "", value, &mut flat);
             // An all-suppressed section emits NOTHING, not an empty map. An
             // empty `core: {}` is distinguishable on the wire from both a
             // populated one and an absent one, and today the only suppressible
@@ -189,7 +191,7 @@ impl Document {
             // every correctly-enrolled host, and omitted it on a
             // plaintext-enrolled one. That is round 2's leak with the polarity
             // inverted: the posture disclosed by absence instead of presence.
-            if classify(section, path, DISCLOSABLE) == Disclosure::Omit {
+            if classify(section, path, &DISCLOSABLE) == Disclosure::Omit {
                 continue;
             }
             //
@@ -209,7 +211,7 @@ impl Document {
             };
             // The SAME classifier the file walk uses — a resolved default is
             // not privileged for having come from code.
-            match classify(section, path, DISCLOSABLE) {
+            match classify(section, path, &DISCLOSABLE) {
                 Disclosure::Omit => unreachable!("filtered above"),
                 Disclosure::Clear => local.insert((*path).to_string(), value.clone()),
                 Disclosure::Mask => local.insert((*path).to_string(), MASK.to_string()),
@@ -245,230 +247,125 @@ pub const MASK: &str = "<value set>";
 /// makes the disclosure useless for the case it exists to serve.
 pub const NOT_SET: &str = "<not set>";
 
-/// Fields whose VALUES `admin.config.show` may disclose in the clear, as
-/// `<section>.<dotted path>`.
+/// Every section `admin.config.show` walks, with the table that decides each of its fields.
 ///
-/// Everything absent from this list is masked. Adding an entry is a deliberate
-/// disclosure decision: it publishes that value to any subject holding a grant
-/// for `admin.config.show`. The bar is that the value is deployment SHAPE an
-/// operator cannot debug without, and is not itself a credential, a secret
-/// location, or a fact that materially helps an attacker choose a target.
-/// **Deny-by-default is the MECHANISM; the operator's ruling is the OUTCOME,
-/// and they are not in tension once the classification work is actually done.**
-/// The ruling was "the full effective set of configuration settings, with
-/// secrets masked". Shipping a one-entry list would have honoured the mechanism
-/// and quietly failed the ruling -- an operator would see almost nothing. So
-/// every field the schema defines today is classified here, deliberately, one
-/// at a time; what deny-by-default still buys is that a field added TOMORROW is
-/// masked until someone does the same for it.
-///
-/// None of these carry secret material. Maknae's secrets are not in
-/// `maknae.yaml` at all -- they arrive via `$CREDENTIALS_DIRECTORY` and sealed
-/// files under `private/`, which this view never reads.
-const DISCLOSABLE: &[&str] = &[
-    // Deployment identity. Already baked into every plane leaf's URI SAN, so
-    // any peer completing a handshake has it; withholding it here would hide
-    // it from the operator and from nobody else.
-    "core.deployment_id",
-    // The rest of `core`, per `docs/configuration.md` §4.
-    //
-    // THE AUTHORITY IS THE UNION, and getting that wrong is what produced two
-    // separate misses. Reading only the parsers missed these: §4 says
-    // `schema_version` and `identity.*` are "carried as-is" for their
-    // consumers, so no parser in this crate names them. Then reading only
-    // `docs/configuration.md` would miss fourteen of the entries below --
-    // it documents `core` (§4) and `lake` (§5) and nothing else -- and not even all of `core`, since `deployment_id` appears in neither -- while
-    // `boot.rs` registers `vault`, `transport`, `audit` and `principal` too,
-    // and §6 still calls extension sections "not yet supported".
-    //
-    // So the surface to classify is: `docs/configuration.md` §4/§5, PLUS
-    // `transport.rs`, `audit_cfg.rs`, `principal.rs` and
-    // `maknae-vault/src/config.rs`, PLUS `boot.rs`'s SectionSpec list. The
-    // `config-disclosure-drift` gate enumerates it so this comment is not the
-    // control -- prose telling an author where to look has now been wrong
-    // twice.
-    // Same class of deployment-shape fact as `deployment_id`, and the
-    // documented minimal config consists of little else -- masking them
-    // reproduces "the operator sees almost nothing" on the shape the docs
-    // actually tell operators to write.
-    "core.schema_version",
-    "core.identity.instance_id",
-    "core.identity.name",
-    "core.identity.domain",
-    "core.identity.urn_root",
-    // Vault WHERE and WHICH MOUNT -- never a credential. `vault_config_from_
-    // document` accepts `vault.deployment_id` as a fallback spelling for the
-    // `core` one, so it is classified identically; omitting it would make the
-    // term's usefulness depend on which supported spelling a site chose.
-    "vault.addr",
-    "vault.approle_mount",
-    "vault.pki_int_mount",
-    "vault.runner_approle_path",
-    "vault.deployment_id",
-    "vault.user_auth",
-    "vault.user_auth.type",
-    "vault.user_auth.mount",
-    "vault.kv_mount",
-    "vault.user_prefix",
-    "vault.plane_key",
-    // Audit destination. A path, and the operator already needs it to find the
-    // log they are debugging.
-    "audit.jsonl_path",
-    // The enrolled principal.
-    //
-    // The reason is NOT "the operator is reading their own record" -- that was
-    // the recorded rationale and it names the wrong audience. The reader is
-    // whoever holds an `admin` binding, and `bindings:` maps ANY resolvable
-    // local identity into that role -- so the audience is every such identity,
-    // not just the enrolled operator.
-    //
-    // (Corrected 2026-09-10, #276: this said "the reserved `agent` token
-    // included, so the audience can be the untrusted agent runtime." ADR-0024
-    // struck that token. The CONCLUSION is unchanged and so is the audience's
-    // breadth -- an operator may still bind an account they run agent work
-    // under, which is their call to make -- but the mechanism named here no
-    // longer exists.)
-    //
-    // Disclosed anyway, deliberately: a uid and a login name are facts any
-    // local process can read from `/etc/passwd`. Withholding them
-    // from a subject that can call `getpwuid` buys nothing. That argument is
-    // about the FACTS, not about who is asking, which is why it survives the
-    // audience being wrong.
-    "principal.name",
-    "principal.uid",
-    // Transport shape, as resolved -- see `merge_resolved_defaults`.
-    "providers[].name",
-    "providers[].endpoint",
-    "providers[].models",
-    "providers[].models[]",
-    "providers[].reasoning_effort",
-    "providers[].output_tokens_field",
-    "forges[].name",
-    "forges[].kind",
-    "forges[].host",
-    "forges[].provider",
-    // The `egress` section (#240): where the daemon finds the deputy and how
-    // long one send may take — deployment shape, never a credential.
-    "egress.socket_path",
-    "egress.deadline_ms",
-    "egress.reach_deadline_ms",
-    // The `proxy` section (#566, #784): where the daemon binds the socket the proxy asks,
-    // and the bounds on the proxy identity map.
-    "proxy.socket_path",
-    "proxy.address",
-    "proxy.max_identities",
-    "proxy.max_identities_per_subject",
-    "transport.socket_path",
-    "transport.agent_socket_path",
-    "transport.max_connections",
-    "transport.prompt_max_bytes",
-    "transport.handshake_timeout_ms",
-    "transport.read_timeout_ms",
-    "transport.relay_max_launches",
-    "transport.relay_max_per_uid",
-    "deployment.mode",
-    "deployment.account_source",
-    "board.enabled",
-    // The `web` section (#566): where the web tools may reach and the bounds on a call.
-    "web.proxy",
-    "web.sites",
-    "web.sites[]",
-    "web.max_bytes",
-    "web.timeout_ms",
-    // NOT classified, deliberately. Each carries its reason, because "absent
-    // from the list" and "considered and withheld" are different states and
-    // only one of them survives a review:
-    //
-    //   audit.au3_1 -- SUPPRESSED, not masked; see the list above. Masking was
-    //     the first decision and it was wrong for the reason `MASK`'s doc now
-    //     records: the sub-key NAMES are deployer-authored and a path allowlist
-    //     cannot classify what it cannot enumerate.
-    //
-    //   audit.siem -- an offload ENDPOINT, not a path, with no schema, no
-    //     validator, and today no consumer at all. The dominant real-world
-    //     shapes for one embed a credential IN the URL: `?token=...`,
-    //     `user:pass@host`, or a path segment that IS the secret.
-    //     `audit_from_section` rejects none of those. A field whose format is
-    //     undecided is exactly the case deny-by-default exists for. Reclassify
-    //     when the offload path lands and the format is pinned.
-    //
-    //   core.handling.* -- classification, sci, releasable_to, cui_permitted,
-    //     cui_categories_permitted, dissemination_permitted, accreditation_ref
-    //     (see `ceiling.rs`). A deployment's classification CEILING. An
-    //     operator debugging a Gated ingest wants it; it is also the single
-    //     fact that most helps an attacker choose a target, and on a DoD
-    //     deployment the ceiling is frequently itself classified. Deny-by-
-    //     default breaks the tie: masked until the operator rules otherwise.
-    //
-    //   lake -- SUPPRESSED, not masked; see the list above. "No parser reads
-    //     it" was offered as a reason to mask, and it is the premise of the
-    //     opposite conclusion: unread means unvalidated means unenumerable.
-    //
-    //   every future field, in every future section.
+/// A path no table discloses is masked. Disclosing one publishes that value to any subject holding
+/// a grant for `admin.config.show`: the bar is that the value is deployment SHAPE an operator
+/// cannot debug without, and is not itself a credential, a secret location, or a fact that
+/// materially helps an attacker choose a target. A path whose KEY must not appear is omitted, and
+/// omission covers every path beneath it.
+const SURFACE: &[Field] = &[
+    Field::Nested("core", Decision::Mask, CORE_FIELDS),
+    Field::Nested("vault", Decision::Mask, VAULT_FIELDS),
+    Field::Nested("audit", Decision::Mask, crate::AuditConfig::FIELDS),
+    Field::Nested("principal", Decision::Mask, crate::Principal::FIELDS),
+    Field::Nested(
+        "providers[]",
+        Decision::Mask,
+        crate::AuthorizedProvider::FIELDS,
+    ),
+    Field::Nested("forges[]", Decision::Mask, crate::AuthorizedForge::FIELDS),
+    Field::Nested("egress", Decision::Mask, crate::EgressConfig::FIELDS),
+    Field::Nested("proxy", Decision::Mask, crate::ProxyConfig::FIELDS),
+    Field::Nested("transport", Decision::Mask, crate::TransportConfig::FIELDS),
+    Field::Nested("deployment", Decision::Mask, crate::Deployment::FIELDS),
+    Field::Nested("board", Decision::Mask, crate::BoardSite::FIELDS),
+    Field::Nested("web", Decision::Mask, crate::WebConfig::FIELDS),
+    // Registered but inert (docs/configuration.md §5): keys and shape unvalidated,
+    // deployer-authored, unenumerable, the same condition as audit.au3_1.
+    Field::Leaf("lake", Decision::Omit),
 ];
 
-/// Paths whose **KEY ITSELF** must not be disclosed — omitted from the view
-/// entirely, not masked.
-///
-/// The failure that motivated it: [`MASK`] was documented as universally benign
-/// ("says THAT the setting is configured, never what it is"), and for a VALUE it
-/// is. For a KEY it is not. `sudo maknae enroll --insecure-plaintext-secret`
-/// writes `vault.insecure_plaintext_secret_path` into `maknae.yaml`; masking its
-/// value while showing its key discloses that **this host holds an AppRole
-/// SecretID in plaintext on disk** — exactly the "secret location, or a fact
-/// that materially helps an attacker choose a target" that [`DISCLOSABLE`]'s own
-/// bar forbids. Values had a classifier; key names had none.
-///
-/// Suppression beats disclosure: a path here is omitted even if a later edit
-/// also lists it on [`DISCLOSABLE`].
-const SUPPRESSED: &[&str] = &[
-    // A SearXNG URL's path can be a deployment secret, and the backend is an enum the disclosure
-    // inventory cannot walk.
-    "web.search",
-    // Its PRESENCE is the finding. Absent on a correctly-enrolled host, so its
-    // absence from the view is not itself a signal.
-    "vault.insecure_plaintext_secret_path",
-    // The deployer's AU-3(1) extension object, and everything under it.
-    //
-    // Masking was the recorded decision and it applied the VALUE rule to a KEY
-    // problem -- the same confusion `MASK`'s own corrected doc warns about. The
-    // paths under `au3_1` are deployer-authored strings with NO schema
-    // (`audit_cfg::to_json` accepts an arbitrary map), so a code-declared path
-    // allowlist is structurally incapable of classifying them: "unclassified
-    // therefore withheld" silently degrades to "unclassified therefore the key
-    // name ships". `lake` is the other subtree in that condition -- see above;
-    // an earlier version of this comment said "for exactly this subtree" and
-    // that wording is what let the sibling case sit unfixed. `audit: { au3_1: { enclave:
-    // "SCIF-B7" } }` put `au3_1.enclave` on the wire. Prefix-suppressed.
-    "audit.au3_1",
-    // The `lake` section, and everything under it.
-    //
-    // The SAME structural condition as `audit.au3_1`, and it was carried as a
-    // mask while the comment three lines below claimed the key-name leak
-    // applied to that subtree "alone". `docs/configuration.md` §5: `lake` is
-    // registered but INERT -- "neither the keys nor the shape are validated,
-    // and nothing is forwarded anywhere". Unvalidated, deployer-authored,
-    // unenumerable: a code-declared path allowlist cannot classify it, so
-    // masking put `corpus_topology.<whatever-they-named-it>` on the wire.
-    // Reclassify per-key when the memory subsystem lands and the shape is
-    // pinned -- the same condition set for `audit.siem`.
-    "lake",
-    // The classification ceiling, and everything under it (prefix match).
-    //
-    // Masking these was not enough, and the reason is the same one that earned
-    // this list its first entry. `ceiling_from_core` returns the PUBLIC
-    // baseline when `handling` is absent and only parses a ceiling when it is
-    // present; neither the shipped skeleton nor `maknae enroll` writes one. So
-    // `core.handling.ceiling.classification: <value set>` in the view says,
-    // unambiguously: *this deployment has an explicitly configured,
-    // above-baseline ceiling*. That is a presence signal, on the field this
-    // module's own comments call the single fact that most helps an attacker
-    // choose a target and which is frequently itself classified.
-    //
-    // The asymmetry is the point: for a VALUE, deny-by-default masking is
-    // enough. For a field whose mere EXISTENCE is the disclosure, it is not.
-    "core.handling",
+/// The `core` section, which no config struct holds: its keys are carried as-is for their
+/// consumers (docs/configuration.md §4).
+const CORE_FIELDS: &[Field] = &[
+    // Baked into every plane leaf's URI SAN; any peer completing a handshake already has it.
+    Field::Leaf("deployment_id", Decision::Disclose),
+    // Deployment shape; carried verbatim, named by no parser.
+    Field::Leaf("schema_version", Decision::Disclose),
+    // Deployment shape.
+    Field::Nested(
+        "identity",
+        Decision::Mask,
+        &[
+            Field::Leaf("instance_id", Decision::Disclose),
+            Field::Leaf("name", Decision::Disclose),
+            Field::Leaf("domain", Decision::Disclose),
+            Field::Leaf("urn_root", Decision::Disclose),
+        ],
+    ),
+    // Presence says this deployment configured an above-baseline classification ceiling.
+    Field::Leaf("handling", Decision::Omit),
 ];
+
+/// The `vault` section's table. `maknae-vault` depends on this crate, so its `VaultConfig` holds
+/// the pattern over its fields and points here.
+pub const VAULT_FIELDS: &[Field] = &[
+    // Where vault is, never a credential.
+    Field::Leaf("addr", Decision::Disclose),
+    // The supported fallback spelling of core.deployment_id.
+    Field::Leaf("deployment_id", Decision::Disclose),
+    // Mount names, never a credential.
+    Field::Leaf("approle_mount", Decision::Disclose),
+    Field::Leaf("pki_int_mount", Decision::Disclose),
+    Field::Leaf("runner_approle_path", Decision::Disclose),
+    // Presence says this host keeps an AppRole SecretID in plaintext on disk.
+    Field::Leaf("insecure_plaintext_secret_path", Decision::Omit),
+    // The user authentication block: a method type and a mount name, never a credential.
+    Field::Nested("user_auth", Decision::Disclose, USER_AUTH_FIELDS),
+    // The KV mount user keys live in; a mount name, never a credential, and already
+    // world-readable in egress-bounds.yaml.
+    Field::Leaf("kv_mount", Decision::Disclose),
+    // Where each user's keys sit below the mount; a layout prefix, never a credential, and
+    // already world-readable in egress-bounds.yaml.
+    Field::Leaf("user_prefix", Decision::Disclose),
+    // The plane identity key algorithm name, never a credential.
+    Field::Leaf("plane_key", Decision::Disclose),
+];
+
+/// The `vault.user_auth` block's table, for `maknae-vault`'s `UserAuthConfig`.
+pub const USER_AUTH_FIELDS: &[Field] = &[
+    // The user authentication method; only userpass is accepted.
+    Field::Leaf("type", Decision::Disclose),
+    // Mount name, never a credential.
+    Field::Leaf("mount", Decision::Disclose),
+];
+
+/// Every path [`SURFACE`] gives `want`, as `<section>.<dotted path>`.
+fn decided(want: Decision) -> Vec<String> {
+    fn walk(prefix: &str, fields: &[Field], want: Decision, out: &mut Vec<String>) {
+        for field in fields {
+            let (Field::Leaf(key, decision)
+            | Field::Each(key, decision)
+            | Field::Nested(key, decision, _)) = *field;
+            let path = join_path(prefix, key);
+            if decision == want {
+                if let Field::Each(..) = field {
+                    out.push(format!("{path}[]"));
+                }
+                out.push(path.clone());
+            }
+            if let Field::Nested(_, _, sub) = field {
+                walk(&path, sub, want, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk("", SURFACE, want, &mut out);
+    out
+}
+
+static DISCLOSED: LazyLock<Vec<String>> = LazyLock::new(|| decided(Decision::Disclose));
+static OMITTED: LazyLock<Vec<String>> = LazyLock::new(|| decided(Decision::Omit));
+
+/// The paths whose VALUES `admin.config.show` discloses in the clear.
+static DISCLOSABLE: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| DISCLOSED.iter().map(String::as_str).collect());
+
+/// Paths whose **KEY ITSELF** must not be disclosed: omitted from the view entirely, not masked.
+/// Suppression beats disclosure, and it covers every path beneath a suppressed one.
+static SUPPRESSED: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| OMITTED.iter().map(String::as_str).collect());
 
 #[derive(PartialEq, Debug)]
 enum Disclosure {
@@ -522,6 +419,7 @@ fn classify(section: &str, path: &str, disclosable: &[&str]) -> Disclosure {
     if disclosable.contains(&full.as_str()) {
         return Disclosure::Clear;
     }
+    // An undecided path, including a field in a `Disclose` pattern with no table row, is masked.
     Disclosure::Mask
 }
 
@@ -567,7 +465,7 @@ struct Leaf<'a> {
 
 impl Leaf<'_> {
     fn is_suppressed(&self, section: &str) -> bool {
-        classify(section, self.paths(section).0, DISCLOSABLE) == Disclosure::Omit
+        classify(section, self.paths(section).0, &DISCLOSABLE) == Disclosure::Omit
     }
 
     fn is_container(&self) -> bool {
@@ -708,7 +606,7 @@ fn descendants<'m, 'a>(side: &'m BTreeMap<String, Leaf<'a>>, id: &str) -> Vec<&'
 
 fn leaves_by_id<'a>(d: &'a Document, section: &str) -> BTreeMap<String, Leaf<'a>> {
     d.section(section)
-        .map(|v| leaves(DISCLOSABLE, section, v))
+        .map(|v| leaves(&DISCLOSABLE, section, v))
         .unwrap_or_default()
         .into_iter()
         .map(|l| (l.id.clone(), l))
@@ -718,7 +616,7 @@ fn leaves_by_id<'a>(d: &'a Document, section: &str) -> BTreeMap<String, Leaf<'a>
 fn render_change_side(section: &str, l: &Leaf<'_>) -> String {
     match l.value {
         Value::Map(_) => MASK.to_string(),
-        v => render(DISCLOSABLE, section, l.paths(section).0, v),
+        v => render(&DISCLOSABLE, section, l.paths(section).0, v),
     }
 }
 
@@ -1298,7 +1196,7 @@ mod tests {
         assert_eq!(v["vault"]["user_auth.type"], "userpass");
         assert_eq!(v["vault"]["user_auth.mount"], "maknae-userpass");
         // #240: the egress fold is asserted, not just passed — deleting the
-        // merge passed every other test and the disclosure gate.
+        // merge passed every other test.
         assert_eq!(v["egress"]["socket_path"], "/run/maknae-egress/egress.sock");
         assert_eq!(v["egress"]["deadline_ms"], "280000");
         assert_eq!(
@@ -1621,8 +1519,8 @@ mod tests {
     /// #210's derived cross-check, and its SCOPE is stated because a partial
     /// check that reads as complete is worse than none.
     ///
-    /// `DISCLOSABLE`/`SUPPRESSED` are an inventory of dotted config paths kept
-    /// by hand for the disclosure gate, INDEPENDENTLY of the section parsers.
+    /// `DISCLOSABLE`/`SUPPRESSED` are an inventory of dotted config paths built
+    /// from the `Disclose` tables, INDEPENDENTLY of the section parsers.
     /// So every path they name must be a key its parser actually accepts —
     /// otherwise disclosure promises to show or mask a key that can never be
     /// set. Computed from a different source than the code under test, per the
@@ -1696,9 +1594,7 @@ mod tests {
     /// Derived by a DIFFERENT MECHANISM than the code under test, per the
     /// standing no-baked-numbers rule: the expected set is parsed out of each
     /// config struct's source at run time and compared for EQUALITY — not a
-    /// floor, not a count. `ci/gates/config-disclosure-drift.sh` already
-    /// inventories the same `file|struct|section|count|kind` rows for its own
-    /// purpose, which is why these structs are the right authority. Covered
+    /// floor, not a count. Covered
     /// here: the seven whose allow-lists live beside them in this crate. `Ceiling`
     /// is deliberately outside — its seven fields span TWO YAML levels
     /// (`accreditation_ref` is a sibling of `ceiling`, not a field under it), so

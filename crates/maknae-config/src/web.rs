@@ -2,6 +2,7 @@
 //! and the byte and time bounds on one call. Absent means the web tools are off.
 
 use crate::{ConfigError, Site, SiteHost, Value};
+use crate::{Decision, Disclose, Field};
 use std::net::SocketAddr;
 use url::{Host, Url};
 
@@ -17,6 +18,37 @@ pub struct WebConfig {
     pub max_bytes: u64,
     pub timeout_ms: u64,
     pub search: Option<SearchBackend>,
+}
+
+impl Disclose for WebConfig {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     proxy,
+                     sites,
+                     max_bytes,
+                     timeout_ms,
+                     search,
+                 }: &Self| {
+            let _: &&SocketAddr = &proxy;
+            let _: &&Vec<Site> = &sites;
+            let _: &&u64 = &max_bytes;
+            let _: &&u64 = &timeout_ms;
+            let _: &&Option<SearchBackend> = &search;
+        };
+        &[
+            // The loopback address of the proxy the web tools go through; deployment shape (#566).
+            Field::Leaf("proxy", Decision::Disclose),
+            // The sites the web tools may reach, each a host, optionally with a port (#566).
+            Field::Each("sites", Decision::Disclose),
+            // The most bytes one web call reads (#566).
+            Field::Leaf("max_bytes", Decision::Disclose),
+            // The bound on one web call (#566).
+            Field::Leaf("timeout_ms", Decision::Disclose),
+            // The search engine is an enum, not a leaf set; a SearXNG URL path can itself be a
+            // deployment secret, so deny-by-default holds it back.
+            Field::Leaf("search", Decision::Omit),
+        ]
+    };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

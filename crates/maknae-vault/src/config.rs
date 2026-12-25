@@ -3,7 +3,9 @@
 //! charset-guarded to match the PKI role's own guard (a glob/slash would corrupt
 //! the plane URI-SAN or be rejected by Vault). All pure/fixture-testable (T1).
 use crate::VaultError;
-use maknae_config::{load_config, Document, SectionSpec, Value};
+use maknae_config::{
+    load_config, Disclose, Document, Field, SectionSpec, Value, USER_AUTH_FIELDS, VAULT_FIELDS,
+};
 use maknae_crypto::plane_key::PlaneKey;
 use std::path::{Path, PathBuf};
 
@@ -223,13 +225,51 @@ pub struct VaultConfig {
     pub plane_key: PlaneKey,
 }
 
-const _: fn(&VaultConfig) -> ::maknae_crypto::plane_key::PlaneKey = |c| c.plane_key;
-const _: fn(&VaultConfig) -> isize = |c| c.plane_key as isize;
+impl Disclose for VaultConfig {
+    // The decisions are maknae_config::VAULT_FIELDS, beside the `core` rows.
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     addr,
+                     deployment_id,
+                     approle_mount,
+                     pki_int_mount,
+                     runner_approle_path,
+                     insecure_plaintext_secret_path,
+                     user_auth,
+                     kv_mount,
+                     user_prefix,
+                     plane_key,
+                 }: &Self| {
+            let _: &&String = &addr;
+            let _: &&String = &deployment_id;
+            let _: &&String = &approle_mount;
+            let _: &&String = &pki_int_mount;
+            let _: &&String = &runner_approle_path;
+            let _: &&Option<PathBuf> = &insecure_plaintext_secret_path;
+            let _: &&UserAuthConfig = &user_auth;
+            let _: &&Option<String> = &kv_mount;
+            let _: &&Option<String> = &user_prefix;
+            let _: &&PlaneKey = &plane_key;
+        };
+        VAULT_FIELDS
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserAuthConfig {
     pub r#type: String,
     pub mount: String,
+}
+
+impl Disclose for UserAuthConfig {
+    // The decisions are maknae_config::USER_AUTH_FIELDS, nested in VAULT_FIELDS.
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { r#type, mount }: &Self| {
+            let _: &&String = &r#type;
+            let _: &&String = &mount;
+        };
+        USER_AUTH_FIELDS
+    };
 }
 
 impl UserAuthConfig {
