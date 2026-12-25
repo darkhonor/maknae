@@ -19,10 +19,9 @@ mod decide;
 ///
 /// The constant itself stays `pub(crate)` in `decide.rs` deliberately: the
 /// `verb-vocabulary-drift` gate's awk anchor matches that exact spelling
-/// (`pub(crate) const GRANTABLE_ACTIONS`), four negative-control fixture
-/// literals hard-code it, and `mod decide` is private — so a re-exporting fn
-/// is the only shape that adds reachability without moving the anchor the
-/// gate and its controls stand on.
+/// (`pub(crate) const GRANTABLE_ACTIONS`) and `mod decide` is private — so a
+/// re-exporting fn is the only shape that adds reachability without moving the
+/// anchor the gate stands on.
 pub fn grantable_actions() -> &'static [&'static str] {
     &decide::GRANTABLE_ACTIONS
 }
@@ -6477,7 +6476,7 @@ mod tests {
 
     /// In-crate killers for the feature-gated wrapper (`cargo mutants -p` runs
     /// only in-package tests, so these — not the kernel e2e — are what kill the
-    /// wrapper's mutants when the mutation lane enables the feature).
+    /// wrapper's mutants).
     #[cfg(all(unix, feature = "hermetic-test-seam"))]
     mod hermetic {
         use super::super::*;

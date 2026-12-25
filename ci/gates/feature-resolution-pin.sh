@@ -12,8 +12,7 @@
 # endpoints over a caller's sockets, with the kernel at the caller's uid).
 #
 # Soundness precondition (documented, load-bearing): per-package `-e normal`
-# resolution is authoritative ONLY because build-invocation-lint.sh forbids
-# --workspace/--all release builds and requires exactly one -p — a
+# resolution is authoritative ONLY for release builds of exactly one -p — a
 # workspace-unified build could compile the feature in (dev-dep unification)
 # despite a clean per-package tree.
 #

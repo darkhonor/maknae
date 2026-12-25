@@ -1425,8 +1425,7 @@ mod tests {
     /// 15s ceiling exists to let the log store settle, but under mutation a
     /// broken formatter would simply never emit the needle and this would burn
     /// the whole ceiling — cargo-mutants' auto timeout is 20s, so the mutant
-    /// reports TIMEOUT rather than CAUGHT, and `coverage-tiers.sh` fails on
-    /// timeouts exactly as it fails on misses. Checking the LOCAL formatting
+    /// reports TIMEOUT rather than CAUGHT. Checking the LOCAL formatting
     /// first turns that into an immediate, honest failure. Same reasoning as
     /// `syslog_fmt::tests::record_formatting_to_exactly`'s bounded loop.
     #[cfg(target_os = "macos")]

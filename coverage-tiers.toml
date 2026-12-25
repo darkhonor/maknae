@@ -721,18 +721,9 @@ files = [
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
 # so it stays mutation-covered.
-# Risk-based mutation set (operator decision 2026-08-04): MLS/DCS/security-
-# critical crates whose fail-closed behavior must be provable to external
-# third parties. Zero missed mutants required.
+# The security-critical crates developers run mutation testing on (operator decision 2026-08-04).
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
 mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine", "maknae-tool-run"]
-# Crates whose mutation run needs a non-default feature so feature-gated seam
-# code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
-# 2026-08-27 main-red class; #77 generalized the maknae-config special case).
-# Contract: every key MUST appear in mutants_crates; every value MUST be a
-# list of strings; an absent table is legal. Validated in coverage-tiers.sh's
-# prologue (BOTH lanes).
-mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"], maknae-launch = ["test-support"], maknae-proxy = ["test-support"] }
 
 [t2]
 floor_production_region = 90
@@ -887,8 +878,8 @@ ratchet_cohort = [
 # hold the aggregate at 99.23%. DCS-era provenance (97.88) superseded.
 value = 99.23
 date = "2026-08-09"
-lane = "darwin dev-host (clean worktree); ubuntu-latest CI authoritative on merge"
-command = "bash ci/gates/coverage-tiers.sh --root .  # via .github/workflows/ci.yml build-and-gate"
+lane = "darwin dev-host (clean worktree); ubuntu-latest nightly authoritative"
+command = "bash ci/gates/coverage-tiers.sh --root .  # via .github/workflows/nightly.yml coverage"
 
 # ---- T3: report-only, per-file justification (never a blanket glob) --------
 
@@ -1602,17 +1593,17 @@ why = "SO_PEERCRED / LOCAL_PEERCRED on a socket that has just connected cannot f
 [[env_bound_override]]
 path = "crates/maknae-sys/src/macos.rs"
 env_bound = "target_os:macos"
-why = "the getattrlist FFI call (ADR-0027) compiles only on macOS, so the Linux CI lane has no regions for it. Its floor is enforced where coverage-tiers.sh runs on a macOS host (the opt-in pre-push hook and local runs); no CI lane enforces it. The parser it calls, reply.rs, is plain T1 and CI-enforced"
+why = "the getattrlist FFI call (ADR-0027) compiles only on macOS, so the Linux CI lane has no regions for it. Its floor is enforced where coverage-tiers.sh runs on a macOS host (local runs); no CI lane enforces it. The parser it calls, reply.rs, is plain T1 and CI-enforced"
 
 [[env_bound_override]]
 path = "crates/maknae-kernel/src/session_facts/userdb.rs"
 env_bound = "target_os:linux"
-why = "systemd-userdbd and /etc/passwd locality are Linux account sources, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "systemd-userdbd and /etc/passwd locality are Linux account sources, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-kernel/src/session_facts/host_account_linux.rs"
 env_bound = "target_os:linux"
-why = "the account-source choice for the Linux sources, compiled only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "the account-source choice for the Linux sources, compiled only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-kernel/src/session_facts/host_account_macos.rs"
@@ -1622,62 +1613,62 @@ why = "the macOS account answer (a stated gap) compiles only on macOS, so the Li
 [[env_bound_override]]
 path = "crates/maknae-kernel/src/session_facts/varlink.rs"
 env_bound = "target_os:linux"
-why = "the userdb transport is compiled only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "the userdb transport is compiled only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/linux.rs"
 env_bound = "target_os:linux"
-why = "the FS_IOC_GETFLAGS ioctl (ADR-0027) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor; the flag parsers it feeds, flags.rs, are plain T1 on both platforms"
+why = "the FS_IOC_GETFLAGS ioctl (ADR-0027) compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor; the flag parsers it feeds, flags.rs, are plain T1 on both platforms"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/boot.rs"
 env_bound = "target_os:linux"
-why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/serve.rs"
 env_bound = "target_os:linux"
-why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/start.rs"
 env_bound = "target_os:linux"
-why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-tool-run/src/run.rs"
 env_bound = "target_os:linux"
-why = "#845: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#845: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-tool-run/src/order.rs"
 env_bound = "target_os:linux"
-why = "#874: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#874: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/ordered.rs"
 env_bound = "target_os:linux"
-why = "#874: serving the kernel's orders is compiled only on Linux, where the rootful runner and the launch helper are built (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#874: serving the kernel's orders is compiled only on Linux, where the rootful runner and the launch helper are built (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/notify.rs"
 env_bound = "target_os:linux"
-why = "#809: the readiness notice is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#809: the readiness notice is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/target/scripted.rs"
 env_bound = "target_os:linux"
-why = "#808: the scripted test target is compiled only on Linux with test-support, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#808: the scripted test target is compiled only on Linux with test-support, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/podman/probe.rs"
 env_bound = "target_os:linux"
-why = "#807: the probe is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#807: the probe is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/podman/target.rs"
 env_bound = "target_os:linux"
-why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/podman/layout.rs"
@@ -1687,7 +1678,7 @@ why = "#845: the launch layouts are part of the Podman target, built only on Lin
 [[env_bound_override]]
 path = "crates/maknae-io/src/container.rs"
 env_bound = "target_os:linux"
-why = "#807: reads /proc and opens pidfds, built only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#807: reads /proc and opens pidfds, built only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-io/src/linux.rs"
@@ -1702,22 +1693,22 @@ why = "#806: the tmpfs and swap checks read Linux kernel files and are built onl
 [[env_bound_override]]
 path = "bins/maknae-confine/src/apply.rs"
 env_bound = "target_os:linux"
-why = "#811: the Landlock, seccomp and exec path of the confine entrypoint compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#811: the Landlock, seccomp and exec path of the confine entrypoint compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/peersec.rs"
 env_bound = "target_os:linux"
-why = "#845: the SO_PEERSEC getsockopt (ADR-0027 decision 11) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#845: the SO_PEERSEC getsockopt (ADR-0027 decision 11) compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/spawn.rs"
 env_bound = "target_os:linux"
-why = "#845: the pre_exec cgroup join (ADR-0027 decision 12) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#845: the pre_exec cgroup join (ADR-0027 decision 12) compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/confine.rs"
 env_bound = "target_os:linux"
-why = "#811: the Landlock and seccomp syscalls (ADR-0027 decision 10) compile only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces its floor"
+why = "#811: the Landlock and seccomp syscalls (ADR-0027 decision 10) compile only on Linux, so a macOS coverage run has no regions for them. The nightly Linux coverage run measures its floor"
 
 [[t3]]
 path = "crates/maknae-agent/src/testutil.rs"

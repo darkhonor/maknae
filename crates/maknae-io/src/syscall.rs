@@ -13,8 +13,7 @@ use nix::sys::stat::{FileStat, Mode as NixMode};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
-// Unique implementation names let the mutation gate exclude only code absent
-// from the native build. Aliases preserve the callers' platform-neutral API.
+// Aliases preserve the callers' platform-neutral API.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) use unsupported_fd_path as fd_path;
 #[cfg(target_os = "linux")]

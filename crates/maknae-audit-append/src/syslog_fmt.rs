@@ -19,9 +19,9 @@
 //! an uncontaminated prefix and a trustworthy extraction anchor — not the
 //! absence of those bytes from the line.
 //!
-//! Compiles on every platform (it is pure), so both CI lanes keep full coverage
-//! and no mutants exclusion is needed. Only the production CALLER is
-//! platform-selected, which is what the file-level attribute below records.
+//! Compiles on every platform (it is pure), so no mutants exclusion is needed.
+//! Only the production CALLER is platform-selected, which is what the file-level
+//! attribute below records.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use crate::error::AuditError;
@@ -996,9 +996,7 @@ mod tests {
         // BOUNDED, deliberately. An unbounded `loop` here produces TIMEOUT
         // mutants: cargo-mutants replaces `format_line_unchecked`'s body with a
         // constant-length string, the loop never reaches `len == n`, and the
-        // test binary hangs. `coverage-tiers.sh:400-401` fails on missed OR
-        // TIMEOUT, and the pre-push gate would NOT catch it — it runs
-        // coverage-tiers without --mutants-all. (Measured against cargo-mutants
+        // test binary hangs. (Measured against cargo-mutants
         // 27.1.0: unbounded -> 6 caught / 2 timeouts, exit 3; bounded -> 8/8
         // caught, exit 0.)
         for pad in 0..=n {

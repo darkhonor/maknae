@@ -2209,7 +2209,7 @@ mod tests {
         // ASSERTED equal to the constant rather than trusted — and THIS list
         // is not a copy at all any more: it reads the re-export. Two hand-pins
         // remain, BOTH asserted against the constant: the tripwire test below
-        // (cross-crate) and `-basic`'s in-crate pin for the mutation lane.)
+        // (cross-crate) and `-basic`'s in-crate pin.)
         let grantable = maknae_authz_basic::grantable_actions();
         let admin_terms = all_verbs()
             .iter()

@@ -12,7 +12,7 @@ Cargo.lock.orig
 .fseventsd/
 Icon?
 
-# cargo-mutants output (regenerable; results of record live in PR bodies / CI)
+# cargo-mutants output (regenerable; results of record live in PR bodies)
 /mutants.out*
 
 # Python bytecode (the gate helper is source-of-record only)

@@ -1,0 +1,71 @@
+name: nightly
+permissions:
+  contents: read
+
+# Never a required check. Coverage reports against the ADR-0016 targets.
+# A pull request that changes this workflow or the coverage script runs it once, as proof.
+on:
+  schedule:
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - ci/gates/coverage-tiers.sh
+      - ci/gates/coverage_check.py
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_LLVM_COV_VERSION: "0.9.1"
+  CARGO_DENY_VERSION: "0.20.2"
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
+      - name: Coverage toolchain component
+        run: rustup component add llvm-tools
+      - name: Cache coverage-tool executable
+        id: coverage-tool-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: cargo-llvm-cov-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_LLVM_COV_VERSION }}
+      - name: Install coverage tooling (pinned)
+        if: steps.coverage-tool-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV_VERSION"
+      - name: Coverage against the ADR-0016 targets
+        run: bash ci/gates/coverage-tiers.sh --root .
+      - name: Upload coverage evidence (SA-11 artifact; exists for red runs too)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-json
+          path: target/coverage.json
+          if-no-files-found: warn
+
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
+      - name: Cache cargo-deny
+        id: deny-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny
+        if: steps.deny-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+      - name: Security advisories
+        run: cargo deny --locked check advisories

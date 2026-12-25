@@ -1006,10 +1006,8 @@ mod tests {
 
     /// A real file to delegate, CREATED rather than borrowed from the host.
     ///
-    /// This was `/etc/hostname`, which does not exist on macOS — caught by the
-    /// darwin-native CI job on its first run, after the whole delegated suite had
-    /// been green on three Linux distributions. A fixture that depends on a system
-    /// file is testing the distribution, not the code.
+    /// This was `/etc/hostname`, which does not exist on macOS. A fixture that
+    /// depends on a system file is testing the distribution, not the code.
     fn a_file(dir: &std::path::Path, name: &str, body: &[u8]) -> std::path::PathBuf {
         let p = dir.join(name);
         std::fs::write(&p, body).expect("write fixture");

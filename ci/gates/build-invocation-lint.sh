@@ -4,7 +4,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR G
   GIT_LITERAL_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS GIT_GRAFT_FILE
 export GIT_NO_REPLACE_OBJECTS=1
 here="$(cd "$(dirname "$0")" && pwd)"; source "$here/lib.sh"
-root="${1:-$(git rev-parse --show-toplevel)}"; fail=0   # arg override for the negative-control
+root="${1:-$(git rev-parse --show-toplevel)}"; fail=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/maknae-build-invocation-lint.XXXXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 
 # THE SCAN'S OWN SOUNDNESS, established before its result is trusted (#219).
@@ -18,12 +18,10 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/maknae-build-invocation-lint.XXXXXXXX")"; trap
 #
 # Comprehensive scan of build/release entry points: all workflows, Dockerfiles, Makefiles,
 # justfiles, and every shell script — anywhere in the tree. Prune `target/` and, deliberately,
-# `ci/gates/` itself: the capability-separation harness is the ENFORCEMENT + its negative-control
-# fixtures legitimately embed `cargo build --workspace` strings; it is not a build entry point and
-# scanning it would self-false-positive. The filter covers the file CLASSES named above --
+# `ci/gates/` itself: it is not a build entry point. The filter covers the file CLASSES named above --
 # workflows, Dockerfiles, Makefiles/justfiles/`*.mk`, and `*.sh`. It does NOT cover
 # `packaging/rpm/maknae.spec`'s `%build`, `ci/hooks/pre-push`, or the extension-less deb
-# maintainer scripts; none carries a cargo invocation today, so the gap is latent rather than
+# maintainer scripts; none carries a cargo build today, so the gap is latent rather than
 # live, and the sentence says what is matched rather than claiming every build path.
 #
 # `.claude/` is pruned because it holds NESTED CHECKOUTS. The project's own
@@ -43,9 +41,7 @@ fi
 
 # FLOOR. Zero scanned files is not a clean tree, it is no tree: a wrong `$root`,
 # an over-matching prune, or a filter that stopped matching anything. Every real
-# checkout carries workflows, and every negative-control fixture EXPECTED to
-# reach the scan holds one workflow file (two fixtures deliberately hold none --
-# they exist to prove this floor and the scan-error branch fire), so one is the
+# checkout carries workflows, so one is the
 # legitimate minimum on every input this gate is meant to pass.
 scanned=$(grep -c . < "$tmp/files" || true)
 if [ "$scanned" -eq 0 ]; then

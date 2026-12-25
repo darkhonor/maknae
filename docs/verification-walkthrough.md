@@ -166,7 +166,7 @@ cargo test -p maknae-kernel an_admitted_choice_carries_the_sets_entry_the_choice
 
 **Expected, part 2.** Both tests pass. The first gives the kernel subpaths such as `../bob/openai` and `openai/../../bob` and expects `MalformedSubpath` for each. The second passes the username `alice` to `admit_choice` directly, standing in for the peer's name, and expects the admitted path `maknae/users/alice/openai/personal`.
 
-**Measured.** By the named tests, which CI runs on every pull request (`cargo test --locked --workspace`, `.github/workflows/ci.yml`). The live CLI refusal: not yet measured. As two real users on one host: not yet measured.
+**Measured.** By the named tests, which CI runs on every pull request that changes code (`cargo nextest run --workspace --locked`, `.github/workflows/ci.yml`). The live CLI refusal: not yet measured. As two real users on one host: not yet measured.
 
 ## C5. A wrapping token for A's path is refused when carried in B's turn
 
@@ -183,7 +183,7 @@ cargo test -p maknae-seal a_blob_retargeted_to_another_request_fails_to_open
 
 **Expected.** Both tests pass. The first (`crates/maknae-vault/src/wrap.rs`) runs the real lookup check on a token created at `bob`'s path against a request for `alice`'s. It expects `WrapMismatch::CreationPath`, after one call, `lookup`, and no `unwrap`. The second (`crates/maknae-seal/src/seal.rs`) seals a token for one request, then changes each AAD part in turn: the conversation, provider, model, path (to `bob`'s) and field. The blob opens under none of them.
 
-**Measured.** By the named tests, which CI runs on every pull request (`cargo test --locked --workspace`, `.github/workflows/ci.yml`).
+**Measured.** By the named tests, which CI runs on every pull request that changes code (`cargo nextest run --workspace --locked`, `.github/workflows/ci.yml`).
 
 ## C6. Only the Egress Daemon holds the seal private key
 
@@ -218,7 +218,7 @@ cargo test -p maknae-vault a_pointer_reaches_the_keychain_read_only_as_the_egres
 
 **Expected, macOS.** Both tests pass. The first reads an item whose ACL does not trust the test binary and expects the keychain's refusal (status `-25293`). The second reads the egress item as an account other than `_maknae-egress` and expects `WrongAccount`.
 
-**Measured.** The macOS tests run on every pull request (`cargo test --locked --workspace` on the `darwin-native` job, `.github/workflows/ci.yml`). The Linux commands on a host: not yet measured.
+**Measured.** The macOS tests run after a merge to `main`, not on pull requests (`cargo test --locked --workspace` on the `macos` job, `.github/workflows/ci.yml`). The Linux commands on a host: not yet measured.
 
 ## C7. An unlisted model is refused before any egress
 
