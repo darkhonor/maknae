@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -323,6 +324,9 @@ class AffectedTests(unittest.TestCase):
         self.write('ci/gates/coverage-tiers.sh',
                    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$RECORD"\n'
                    'case " $* " in *" --in-diff "*) cat >> "$RECORD.stdin";; esac\n')
+        self.write('bin/cargo', '#!/bin/sh\n[ "$1" = test ] || exec "$REAL_CARGO" "$@"\n'
+                                'printf "cargo %s\\n" "$*" >> "$RECORD"\n')
+        (self.root / 'bin/cargo').chmod(0o755)
         self.write('ci/gates/unsafe-confinement.sh',
                    '#!/bin/sh\nprintf "unsafe-confinement %s\\n" "$*" >> "$RECORD"\n')
         for name in ('external-authority-lint.sh', 'isolation-contract-lint.sh'):
@@ -343,6 +347,8 @@ class AffectedTests(unittest.TestCase):
                               cwd=self.root,
                               input=''.join(f'{ref} {head} {ref} {base}\n' for ref in refs),
                               env={**os.environ, 'RECORD': str(record),
+                                   'REAL_CARGO': shutil.which('cargo'),
+                                   'PATH': f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                                    'MAKNAE_PRE_PUSH_MUTANTS': '1' if mutations else '0',
                                    **(env or {})},
                               capture_output=True, text=True)
@@ -394,13 +400,13 @@ class AffectedTests(unittest.TestCase):
         self.commit()
         self.hook(self.base, mutations=True, invalid_contract=True)
 
-    def test_hook_runs_coverage_and_optional_selected_mutation(self):
+    def test_hook_runs_tests_and_optional_selected_mutation(self):
         self.write('crates/a/src/lib.rs', '// changed\n')
         self.commit()
         invocations = self.hook(self.base, mutations=True)
         self.assertEqual(len(invocations), 3)
         self.assertEqual(invocations[0], 'unsafe-confinement --root ' + self.git('rev-parse', '--show-toplevel'))
-        self.assertNotIn('--mutants', invocations[1])
+        self.assertEqual(invocations[1], 'cargo test --locked --workspace')
         self.assertTrue(invocations[2].endswith('--mutants a b c --in-diff ' + self.base), invocations)
 
     def test_hook_default_does_not_force_mutation(self):
