@@ -286,6 +286,8 @@ files = [
   # #240's own declaration; its Debug redaction is what keeps prompt content
   # and the provider key path out of operator-visible error strings.
   "crates/maknae-proto/src/egress_frame.rs",
+  # #291: the disclosure decision for every field and variant a mutation grant reaches.
+  "crates/maknae-proto/src/mutation/disclosure.rs",
   # #874: the kernel's orders to the Egress Daemon; their caps and decode refusals are the control.
   "crates/maknae-proto/src/egress_order.rs",
   # #764: the menu frame's caps, admitted at the egress frame.
