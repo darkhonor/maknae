@@ -783,7 +783,7 @@ pub(crate) async fn hold<S, E, P>(
     let (out_tx, out_rx) = mpsc::channel::<Outgoing>(1);
     let (reading, writing) = (lifeline.watch(), lifeline.watch());
     tokio::join!(
-        read_frames(&mut rd, frames_tx, (&phase, reading)),
+        read_frames(&mut rd, frames_tx, session, (&phase, reading)),
         conduct(
             session,
             ctx,
@@ -883,6 +883,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Partial<R> {
 async fn read_frames<R: AsyncRead + Unpin>(
     r: &mut Partial<R>,
     frames: mpsc::Sender<Framed>,
+    session: &SessionRecord,
     (phase, mut ends): (&watch::Sender<Phase>, Lifeline),
 ) {
     let mut phase = phase.subscribe();
@@ -890,7 +891,10 @@ async fn read_frames<R: AsyncRead + Unpin>(
     loop {
         let next = tokio::select! {
             biased;
-            _ = halted(&mut phase, |p| p != Phase::Open, &mut ends) => return,
+            stopped = halted(&mut phase, |p| p != Phase::Open, &mut ends) => {
+                halt(session, stopped);
+                return;
+            }
             next = maknae_proto::read_next_frame_zeroizing(r, &caps) => next,
         };
         r.mid.store(false, Ordering::SeqCst);
@@ -1166,6 +1170,27 @@ mod tests {
     use super::*;
     use maknae_security::Verdict;
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn a_reader_the_lifeline_stops_records_the_shutdown() {
+        let session = SessionRecord::for_test(1, None);
+        let (_draining, drain) = watch::channel(Drain::Begun);
+        let (_stopping, stop) = watch::channel(false);
+        let lifeline = Lifeline {
+            stop,
+            drain,
+            permit: None,
+        };
+        let phase = watch::channel(Phase::Open).0;
+        let (frames, _conductor) = mpsc::channel::<Framed>(1);
+        let (_peer, stream) = tokio::io::duplex(64);
+        let mut rd = Partial {
+            inner: stream,
+            mid: Arc::new(AtomicBool::new(false)),
+        };
+        read_frames(&mut rd, frames, &session, (&phase, lifeline)).await;
+        assert_eq!(session.ending(), Ending::Shutdown);
+    }
 
     #[test]
     fn only_the_session_holding_the_seat_acts_while_seated() {
