@@ -38,7 +38,7 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           build=true
-          if [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$HEAD")" && [ -n "$files" ]; then
+          if [ -n "$BASE" ] && files="$(git diff --no-renames --name-only "$BASE...$HEAD")" && [ -n "$files" ]; then
             build=false
             while IFS= read -r f; do
               case "$f" in
@@ -156,6 +156,8 @@ jobs:
         run: ci/gates/authz-composition-drift.sh
       - name: Containment ordering (#165)
         run: ci/gates/containment-ordering.sh
+      - name: Packaging builds stay single-package
+        run: ci/gates/build-invocation-lint.sh
 
   build-and-gate:
     needs: [changes, check, test, gates]

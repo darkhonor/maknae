@@ -1,5 +1,5 @@
 # cargo-mutants exclusions are scoped to the file or replacement whose
-# documented limitation requires them. All other discovered mutants stay gated.
+# documented limitation requires them.
 #
 # Corrected 2026-09-06 (#126): syscall.rs is no longer whole-file excluded.
 # The old disjoint-bitflag argument justified XOR replacements, not the file.

@@ -20,7 +20,7 @@ while read -r local_ref local_oid _remote_ref remote_oid; do
   # The docs-only rule of .github/workflows/ci.yml job `changes`.
   docs_only=0
   if ! [[ "$remote_oid" =~ ^0+$ ]] &&
-     files="$(git -C "$root" diff --name-only "$remote_oid...$local_oid")" && [ -n "$files" ]; then
+     files="$(git -C "$root" diff --no-renames --name-only "$remote_oid...$local_oid")" && [ -n "$files" ]; then
     docs_only=1
     while IFS= read -r f; do
       case "$f" in
