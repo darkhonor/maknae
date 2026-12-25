@@ -2,6 +2,7 @@
 //! default; every value that is not the boolean `true` is refused or off.
 
 use crate::{ConfigError, Value};
+use maknae_proto::{Decision, Disclose, Field};
 
 pub const BOARD_SECTION: &str = "board";
 
@@ -10,6 +11,16 @@ pub(crate) const BOARD_KEYS: [&str; 1] = ["enabled"];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoardSite {
     pub enabled: bool,
+}
+
+impl Disclose for BoardSite {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { enabled }: &Self| {
+            let _: &bool = enabled;
+        };
+        // Whether the agent message board is on for this site (#698); a boolean, off by default.
+        &[Field::Leaf("enabled", Decision::Disclose)]
+    };
 }
 
 fn invalid(reason: &str) -> ConfigError {

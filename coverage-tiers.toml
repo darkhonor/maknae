@@ -1056,6 +1056,10 @@ path = "crates/maknae-proto/src/lib.rs"
 why = "scaffold stub — re-tier at body landing"
 
 [[t3]]
+path = "crates/maknae-proto/src/disclose.rs"
+why = "#290: the Disclose trait and its decision types + derives; no hand-written executable logic. The table walk is document.rs (T1)"
+
+[[t3]]
 path = "crates/maknae-spif-compile/src/lib.rs"
 why = "scaffold stub — re-tier at body landing (T1 candidate: Tier-0 SPIF compiler)"
 

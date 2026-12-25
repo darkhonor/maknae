@@ -1,4 +1,5 @@
 //! The agent message board's wire types (#695, ADR-0040).
+use crate::{Decision, Disclose, Field};
 use crate::{Labels, ProtoCodecError, SecretText, TaskId};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -472,6 +473,22 @@ pub struct BoardSettings {
     pub report: BoardReport,
 }
 
+impl Disclose for BoardSettings {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { enabled, report }: &Self| {
+            let _: &bool = enabled;
+            let _: &BoardReport = report;
+        };
+        &[
+            // Whether the caller's own board is on for the tasks the caller gives (#698).
+            Field::Leaf("enabled", Decision::Always),
+            // One fixed token, off, summary or every: what the caller's own board reports to the
+            // caller (#698).
+            Field::Leaf("report", Decision::Always),
+        ]
+    };
+}
+
 /// A `board.manage` operation on the caller's own board; `set: None` reads the settings, and
 /// `Seen` moves the caller's seen mark forward to `through`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +538,22 @@ impl TryFrom<BoardUnseenWire> for BoardUnseen {
 pub struct BoardCleared {
     pub removed: u32,
     pub more: bool,
+}
+
+impl Disclose for BoardCleared {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { removed, more }: &Self| {
+            let _: &u32 = removed;
+            let _: &bool = more;
+        };
+        &[
+            // How many posts the caller's own clear removed from the caller's own board; a count,
+            // never a post's id or content (#698).
+            Field::Leaf("removed", Decision::Always),
+            // Whether posts that are not held remain on the caller's own board after the clear.
+            Field::Leaf("more", Decision::Always),
+        ]
+    };
 }
 
 pub fn board_refused_message(d: BoardDefect) -> &'static str {

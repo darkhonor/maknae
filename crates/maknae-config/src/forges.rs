@@ -1,4 +1,5 @@
 use crate::{ConfigError, Value};
+use maknae_proto::{Decision, Disclose, Field};
 
 pub const FORGES_SECTION: &str = "forges";
 
@@ -55,6 +56,34 @@ pub struct AuthorizedForge {
     pub kind: ForgeKind,
     pub host: String,
     pub provider: ForgeProvider,
+}
+
+impl Disclose for AuthorizedForge {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     name,
+                     kind,
+                     host,
+                     provider,
+                 }: &Self| {
+            let _: &String = name;
+            let _: &ForgeKind = kind;
+            let _: &String = host;
+            let _: &ForgeProvider = provider;
+        };
+        &[
+            // The operator's label for an authorized forge (#674).
+            Field::Leaf("name", Decision::Disclose),
+            // The binding kind the forge serves; git only (#674).
+            Field::Leaf("kind", Decision::Disclose),
+            // The forge's link server, host and optional port; a link server, not a fenced network
+            // site (#674).
+            Field::Leaf("host", Decision::Disclose),
+            // Which link forms the client recognizes for this forge: github, gitlab, gitea or
+            // forgejo (#674).
+            Field::Leaf("provider", Decision::Disclose),
+        ]
+    };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

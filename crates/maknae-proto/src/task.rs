@@ -1,5 +1,6 @@
 //! The task object (#609): a fixed, versioned CBOR record of one task given to an agent.
 use crate::{BindingReach, Bytes, ReachSummary, SecretText};
+use crate::{Decision, Disclose, Field};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 pub const TASK_SCHEMA: &str = "maknae.task";
@@ -179,6 +180,34 @@ pub struct GitBinding {
     pub change: Option<u64>,
 }
 
+impl Disclose for GitBinding {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     server,
+                     base,
+                     head,
+                     change,
+                 }: &Self| {
+            let _: &String = server;
+            let _: &String = base;
+            let _: &Option<String> = head;
+            let _: &Option<u64> = change;
+        };
+        // Repository coordinates, grammar-validated, not secret-class (ADR-0037 decision 2,
+        // amendment 2026-11-22).
+        &[
+            // The forge server the binding names.
+            Field::Leaf("server", Decision::Always),
+            // The base repository on that server.
+            Field::Leaf("base", Decision::Always),
+            // The repository the change head lives in, absent when not known.
+            Field::Leaf("head", Decision::Always),
+            // The change number on the base repository, absent when the binding names none.
+            Field::Leaf("change", Decision::Always),
+        ]
+    };
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GitBindingWire {
@@ -209,6 +238,18 @@ pub enum BindingRequest {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Binding {
     Git(GitBinding),
+}
+
+impl Disclose for Binding {
+    const FIELDS: &'static [Field] = {
+        let _ = |binding: &Self| match binding {
+            Self::Git(git) => {
+                let _: &GitBinding = git;
+            }
+        };
+        // One git binding.
+        &[Field::Nested("Git", Decision::Always, GitBinding::FIELDS)]
+    };
 }
 
 struct EncodedLen(usize);
@@ -805,6 +846,62 @@ pub struct TaskView {
     pub reach: Vec<ReachSummary>,
 }
 
+impl Disclose for TaskView {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     task,
+                     agent,
+                     state,
+                     close,
+                     submitted_secs,
+                     elapsed_secs,
+                     actions,
+                     last_action_secs,
+                     cursor,
+                     bindings,
+                     reach,
+                 }: &Self| {
+            let _: &TaskRef = task;
+            let _: &String = agent;
+            let _: &TaskState = state;
+            let _: &Option<TaskClose> = close;
+            let _: &i64 = submitted_secs;
+            let _: &u64 = elapsed_secs;
+            let _: &u32 = actions;
+            let _: &Option<i64> = last_action_secs;
+            let _: &TaskCursor = cursor;
+            let _: &Vec<Binding> = bindings;
+            let _: &Vec<ReachSummary> = reach;
+        };
+        // One of the caller's own tasks (#628), or one held task to an admin.release holder
+        // (#632).
+        &[
+            // The task's own id, which its tasker cites on later task verbs.
+            Field::Leaf("task", Decision::Always),
+            // The agent the tasker gave the task to, named by the tasker.
+            Field::Leaf("agent", Decision::Always),
+            // One fixed token: queued, working, reported, closed or held.
+            Field::Leaf("state", Decision::Always),
+            // One fixed token naming why the kernel closed it, absent while open.
+            Field::Leaf("close", Decision::Always),
+            // When the task was submitted, epoch seconds.
+            Field::Leaf("submitted_secs", Decision::Always),
+            // Seconds since the task was submitted.
+            Field::Leaf("elapsed_secs", Decision::Always),
+            // How many requests the agent made under the task; a count, never content.
+            Field::Leaf("actions", Decision::Always),
+            // When the agent last made a request under the task, epoch seconds.
+            Field::Leaf("last_action_secs", Decision::Always),
+            // The task's sequence, the value task.list takes as its cursor (#630).
+            Field::Leaf("cursor", Decision::Always),
+            // Its sealed git bindings (#168).
+            Field::Nested("bindings", Decision::Always, Binding::FIELDS),
+            // Each binding's effective reach, sealed at submission (#168).
+            Field::Nested("reach", Decision::Always, ReachSummary::FIELDS),
+        ]
+    };
+}
+
 #[derive(Deserialize)]
 struct TaskViewWire {
     task: TaskRef,
@@ -849,6 +946,22 @@ pub struct TaskPage {
     pub next: Option<TaskCursor>,
 }
 
+impl Disclose for TaskPage {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { entries, next }: &Self| {
+            let _: &Vec<TaskView> = entries;
+            let _: &Option<TaskCursor> = next;
+        };
+        &[
+            // The caller's own tasks (#628).
+            Field::Nested("entries", Decision::Always, TaskView::FIELDS),
+            // The cursor for the next page, the submission sequence of one of the caller's own
+            // tasks.
+            Field::Leaf("next", Decision::Always),
+        ]
+    };
+}
+
 pub const TASK_PAGE_MAX: usize = 32;
 pub const HELD_PAGE_MAX: usize = 32;
 
@@ -882,11 +995,59 @@ pub struct HeldView {
     pub held_secs: Option<i64>,
 }
 
+impl Disclose for HeldView {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     view,
+                     tasker,
+                     held_from,
+                     held_for,
+                     held_secs,
+                 }: &Self| {
+            let _: &TaskView = view;
+            let _: &String = tasker;
+            let _: &TaskState = held_from;
+            let _: &Option<HeldCause> = held_for;
+            let _: &Option<i64> = held_secs;
+        };
+        // One held task (#632).
+        &[
+            // The held task itself.
+            Field::Nested("view", Decision::Always, TaskView::FIELDS),
+            // The tasker's name and uid from the last applied load, or an agent id; never a live
+            // account lookup.
+            Field::Leaf("tasker", Decision::Always),
+            // One fixed token naming the state the task was held from.
+            Field::Leaf("held_from", Decision::Always),
+            // One fixed token naming whose containment holds it, tasker, root or agent; absent
+            // when the store did not record it.
+            Field::Leaf("held_for", Decision::Always),
+            // When the hold was written, epoch seconds.
+            Field::Leaf("held_secs", Decision::Always),
+        ]
+    };
+}
+
 /// `next` is the store sequence to resume after.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct HeldPage {
     pub entries: Vec<HeldView>,
     pub next: Option<TaskCursor>,
+}
+
+impl Disclose for HeldPage {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { entries, next }: &Self| {
+            let _: &Vec<HeldView> = entries;
+            let _: &Option<TaskCursor> = next;
+        };
+        &[
+            // The held tasks an admin.release holder may release (#632).
+            Field::Nested("entries", Decision::Always, HeldView::FIELDS),
+            // The cursor for the next page, the store sequence of the last held task returned.
+            Field::Leaf("next", Decision::Always),
+        ]
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -915,6 +1076,34 @@ pub struct ReleaseOutcome {
     pub parent: Option<TaskRef>,
 }
 
+impl Disclose for ReleaseOutcome {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     task,
+                     result,
+                     state,
+                     parent,
+                 }: &Self| {
+            let _: &TaskRef = task;
+            let _: &ReleaseResult = result;
+            let _: &Option<TaskState> = state;
+            let _: &Option<TaskRef> = parent;
+        };
+        // One release attempt (#632).
+        &[
+            // The id of the held task it names.
+            Field::Leaf("task", Decision::Always),
+            // One fixed token naming its outcome; the reason is the trail's, never the wire's.
+            Field::Leaf("result", Decision::Always),
+            // One fixed token naming the task's state after it, absent when the outcome is
+            // unknown.
+            Field::Leaf("state", Decision::Always),
+            // The id of the held parent task that refused it, present only for that refusal.
+            Field::Leaf("parent", Decision::Always),
+        ]
+    };
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ReleasePage {
     pub outcomes: Vec<ReleaseOutcome>,
@@ -923,6 +1112,35 @@ pub struct ReleasePage {
     pub posts_released: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub posts_held: u32,
+}
+
+impl Disclose for ReleasePage {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     outcomes,
+                     next,
+                     posts_released,
+                     posts_held,
+                 }: &Self| {
+            let _: &Vec<ReleaseOutcome> = outcomes;
+            let _: &Option<TaskCursor> = next;
+            let _: &u32 = posts_released;
+            let _: &u32 = posts_held;
+        };
+        &[
+            // One per release attempt (#632).
+            Field::Nested("outcomes", Decision::Always, ReleaseOutcome::FIELDS),
+            // The cursor to resume after: the store sequence of a task this page attempted, or
+            // the request's own cursor (#632).
+            Field::Leaf("next", Decision::Always),
+            // How many holds on the subject's board posts this page lifted; a count, never a
+            // post's id or content, absent when zero (#695).
+            Field::Leaf("posts_released", Decision::Always),
+            // How many holds on board posts are still written for the subject after this page; a
+            // count, never a post's id or content, absent when zero (#695).
+            Field::Leaf("posts_held", Decision::Always),
+        ]
+    };
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -971,6 +1189,32 @@ pub struct AgentEntry {
     pub board: bool,
 }
 
+impl Disclose for AgentEntry {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     agent,
+                     standing,
+                     waiting,
+                     board,
+                 }: &Self| {
+            let _: &String = agent;
+            let _: &AgentStanding = standing;
+            let _: &u32 = waiting;
+            let _: &bool = board;
+        };
+        &[
+            // The agent's id (#630).
+            Field::Leaf("agent", Decision::Always),
+            // One fixed token: enrolled, contained, withdrawn, removed or undecided (#630).
+            Field::Leaf("standing", Decision::Always),
+            // How many of the caller's own tasks wait on it; a count, never content (#630).
+            Field::Leaf("waiting", Decision::Always),
+            // Whether its own message-board switch is on; one boolean, sent only when on (#698).
+            Field::Leaf("board", Decision::Always),
+        ]
+    };
+}
+
 /// `next` is the last returned entry's id; `undecided` counts the page's unnamed undecided agents.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct AgentPage {
@@ -978,6 +1222,33 @@ pub struct AgentPage {
     pub next: Option<String>,
     pub undecided: u32,
     pub banner: Option<BannerSpec>,
+}
+
+impl Disclose for AgentPage {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     entries,
+                     next,
+                     undecided,
+                     banner,
+                 }: &Self| {
+            let _: &Vec<AgentEntry> = entries;
+            let _: &Option<String> = next;
+            let _: &u32 = undecided;
+            let _: &Option<BannerSpec> = banner;
+        };
+        &[
+            // The agents the caller may task, or with which it holds tasks or reports (#630).
+            Field::Nested("entries", Decision::Always, AgentEntry::FIELDS),
+            // The cursor for the next page, the id of the last agent returned (#630).
+            Field::Leaf("next", Decision::Always),
+            // How many agents on this page the kernel could not decide and with which the caller
+            // holds nothing; a count, never an id (#630).
+            Field::Leaf("undecided", Decision::Always),
+            // The operator's banner (#630).
+            Field::Nested("banner", Decision::Always, BannerSpec::FIELDS),
+        ]
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1044,6 +1315,21 @@ impl BannerColor {
 pub struct BannerSpec {
     pub text: String,
     pub color: Option<BannerColor>,
+}
+
+impl Disclose for BannerSpec {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { text, color }: &Self| {
+            let _: &String = text;
+            let _: &Option<BannerColor> = color;
+        };
+        &[
+            // The operator's banner text, bounded and free of control and format characters.
+            Field::Leaf("text", Decision::Always),
+            // The operator's banner colour: one of eight fixed names or an RGB triple; never text.
+            Field::Leaf("color", Decision::Always),
+        ]
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1123,10 +1409,62 @@ pub struct TaskReportView {
     pub cursor: TaskCursor,
 }
 
+impl Disclose for TaskReportView {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     task,
+                     agent,
+                     close,
+                     text,
+                     at_secs,
+                     cursor,
+                 }: &Self| {
+            let _: &TaskRef = task;
+            let _: &String = agent;
+            let _: &Option<TaskClose> = close;
+            let _: &SecretText = text;
+            let _: &i64 = at_secs;
+            let _: &TaskCursor = cursor;
+        };
+        // A report on one of the caller's own tasks, as task.collect carries it (#628).
+        &[
+            // The task's own id.
+            Field::Leaf("task", Decision::Always),
+            // The agent that reported or was closed.
+            Field::Leaf("agent", Decision::Always),
+            // One fixed token naming why the kernel closed it, absent for a report.
+            Field::Leaf("close", Decision::Always),
+            // The agent's report, released only to the task's own tasker by the session.task
+            // decision.
+            Field::Leaf("text", Decision::Always),
+            // When the report or the close landed, epoch seconds.
+            Field::Leaf("at_secs", Decision::Always),
+            // The report-arrival sequence of this entry.
+            Field::Leaf("cursor", Decision::Always),
+        ]
+    };
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct TaskReportPage {
     pub entries: Vec<TaskReportView>,
     pub next: Option<TaskCursor>,
+}
+
+impl Disclose for TaskReportPage {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self { entries, next }: &Self| {
+            let _: &Vec<TaskReportView> = entries;
+            let _: &Option<TaskCursor> = next;
+        };
+        &[
+            // Reports on the caller's own tasks (#628).
+            Field::Nested("entries", Decision::Always, TaskReportView::FIELDS),
+            // The cursor for the next page, the report-arrival sequence of one of the caller's
+            // own tasks.
+            Field::Leaf("next", Decision::Always),
+        ]
+    };
 }
 
 /// `signed` is the CBOR of a [`SignedTask`]; `partition` is relative to the agent's home.
@@ -1141,6 +1479,33 @@ pub struct TaskDelivery {
     pub run: u64,
 }
 
+impl Disclose for TaskDelivery {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     signed,
+                     partition,
+                     fresh,
+                     run,
+                 }: &Self| {
+            let _: &Bytes = signed;
+            let _: &String = partition;
+            let _: &bool = fresh;
+            let _: &u64 = run;
+        };
+        &[
+            // The kernel-signed task, released only to the agent holding it (#628).
+            Field::Leaf("signed", Decision::Always),
+            // The claimed task's working directory, relative to the agent's own home (#628).
+            Field::Leaf("partition", Decision::Always),
+            // Whether the agent starts the task anew rather than resuming a kept conversation
+            // (#632).
+            Field::Leaf("fresh", Decision::Always),
+            // The count of the task's starts, naming the run handed out (#875).
+            Field::Leaf("run", Decision::Always),
+        ]
+    };
+}
+
 /// `addendum` is the CBOR of the task's [`SignedAddendum`] when the agent has not seen it;
 /// it is taken before `items`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1152,10 +1517,34 @@ pub struct TaskFollowUps {
     pub addendum: Option<Bytes>,
 }
 
-const _: fn(&TaskReportView) -> &crate::wire::SecretText = |c| &c.text;
-const _: fn(&TaskDelivery) -> &crate::bytes::Bytes = |c| &c.signed;
-const _: fn(&TaskFollowUps) -> &Vec<crate::wire::SecretText> = |c| &c.items;
-const _: fn(&TaskFollowUps) -> &Option<crate::bytes::Bytes> = |c| &c.addendum;
+impl Disclose for TaskFollowUps {
+    const FIELDS: &'static [Field] = {
+        let _ = |Self {
+                     task,
+                     from,
+                     items,
+                     addendum,
+                 }: &Self| {
+            let _: &TaskRef = task;
+            let _: &u32 = from;
+            let _: &Vec<SecretText> = items;
+            let _: &Option<Bytes> = addendum;
+        };
+        &[
+            // The id of the claimed task these follow-ups belong to, released only to the agent
+            // holding it (#629).
+            Field::Leaf("task", Decision::Always),
+            // The index of the first follow-up in this answer; a count, never content (#628).
+            Field::Leaf("from", Decision::Always),
+            // The tasker's follow-ups to the claimed task, released only to the agent holding it
+            // (#628).
+            Field::Each("items", Decision::Always),
+            // The kernel-signed addendum of bindings the tasker added, released only to the agent
+            // holding the task (#168).
+            Field::Leaf("addendum", Decision::Always),
+        ]
+    };
+}
 
 /// The one formatter for the audit field and the `tasker` subject attribute.
 pub fn tasker_text(t: &Tasker) -> String {

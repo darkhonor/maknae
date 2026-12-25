@@ -139,7 +139,7 @@ pub use deployment::{
 };
 pub use document::{
     baseline_change_lines, effective_view, Document, Override, ResolvedSettings, SectionSpec,
-    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED,
+    Source, ABSENT, MASK, NOT_SET, SUPPRESSED_CHANGED, USER_AUTH_FIELDS, VAULT_FIELDS,
 };
 pub use egress_cfg::{
     egress_from_section, task_reach_reply_ms, EgressConfig, CALL_TIMEOUT_MS_MAX,
