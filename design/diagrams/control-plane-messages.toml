@@ -1,11 +1,11 @@
-title = "The control plane (#772): maknaed, the PDP, and each component's PEP, out of band — PROPOSED design, NOT authoritative"
+title = "The control plane: maknaed, the PDP, and each component's PEP (built: #875), with open proposals (#772)"
 subtitle = [
   "The control plane is the out-of-band channel between maknaed, the sole PDP (ADR-0005), and each component's PEP: decisions and orders go PDP → PEP; results, reports, acks and liveness go PEP → PDP.",
-  "What is enforced on (the model acting for a person, the agent runtime, the tool) is never a party on it; the person is out of scope (ADR-0036 amendment 2026-12-11, ruling 14). Single node only.",
-  "maknae-egress is a deputy that acts on the PDP's frames, a PEP only under #772/#168 if ruled. sees is what a frame carries, «#772» marks a trust gap or hardening item, and each D entry is an open decision.",
+  "What is enforced on has no part in it, except that the agent holds a session for its own stop state; the person is out of scope (ADR-0036 amendment 2026-12-11, ruling 14). Single node only.",
+  "maknae-egress and maknae-proxy are members that cut what is stopped. sees is what a frame carries, «#772» marks a trust gap or hardening item, and each D entry is an open decision.",
 ]
-svg_title = "Maknae control-plane messages, built and proposed under #772"
-svg_desc = "UML sequence diagram of the control-plane messages: the built launch outcome a kernel-ordered member returns on the order connection and maknaed records, the launch report a person's rootless helper sends on the component socket and its acknowledgement, the confine status file, the agent's notice poll, and the orders, acknowledgements and liveness proposed by #772, #773 and #775, each marked with its build state, what it carries, and the open decisions with a recommendation."
+svg_title = "Maknae control-plane messages, built and proposed"
+svg_desc = "UML sequence diagram of the control-plane messages: the built launch outcome a kernel-ordered member returns on the order connection and maknaed records, the launch report a person's rootless helper sends on the component socket and its acknowledgement, the confine status file, the launch order, the stop state each member holds, its acknowledgement and its liveness, and what #772 and #775 still propose, each marked with its build state, what it carries, and the open decisions with a recommendation."
 pitch = 205
 wrap_cols = 38
 
@@ -54,7 +54,13 @@ kind = "trusted"
 [[participant]]
 id = "egress"
 label = "maknae-egress"
-stereo = "«deputy» a PEP only if ruled · #772/#168"
+stereo = "«PEP» control-plane member"
+kind = "trusted"
+
+[[participant]]
+id = "proxy"
+label = "maknae-proxy"
+stereo = "«PEP» control-plane member"
 kind = "trusted"
 
 # --- built: the normal request path, and the launch decision carried in band ---
@@ -80,25 +86,35 @@ evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/tool
 sees = "the model's tool call, through the agent runtime"
 
 [[step]]
+id = "launch-order"
+from = "kernel"
+to = "helper"
+kind = "call"
+label = "an agent's launch, and every rootful one: the signed obligation on the member's order socket"
+status = "live"
+evidence = "crates/maknae-kernel/src/launch_order.rs · #874"
+sees = "the signed obligation and the task run; the runtime it is enforced on never holds it"
+
+[[step]]
 id = "obligation"
 from = "kernel"
-to = "agentd"
+to = "cli"
 kind = "reply"
-label = "permitted: one signed tool.launch obligation, on the request path"
+label = "a person's rootless launch: one signed tool.launch obligation, on the request path"
 status = "live"
 evidence = "crates/maknae-kernel/src/tool_invoke.rs"
 sees = "invocation, deadline, subject uid, inputs, network, plane signature; beside it, not in it, the pull identity (ToolPermitted { pull }), in band until #772"
 
 [[step]]
 id = "carry"
-from = "agentd"
+from = "cli"
 to = "helper"
 kind = "call"
 label = "launch: the front end hands the signed obligation to its helper"
 status = "live"
 evidence = "crates/maknae-loop/src/launch.rs · #772"
 sees = "a PDP → PEP decision it relays; it can withhold or delay it, not alter or replay it"
-note = "TODAY a PDP → PEP decision crosses the runtime it is enforced on. Its integrity rests on the plane signature and the helper's replay ledger, not on being out of band. A person's maknae carries its launches the same way."
+note = "TODAY a person's PDP → PEP decision crosses the front end the model drives. Its integrity rests on the plane signature and the helper's replay ledger, not on being out of band."
 
 [[step]]
 id = "verify"
@@ -114,7 +130,7 @@ id = "oob-launch"
 from = "kernel"
 to = "helper"
 kind = "reply"
-label = "the launch decision and its pull identity on the helper's own endpoint"
+label = "a person's launch decision and its pull identity on the helper's own session"
 status = "#772"
 evidence = "#772"
 sees = "the signed obligation, out of band; the front end only names the invocation"
@@ -177,9 +193,9 @@ status = "live"
 evidence = "crates/maknae-kernel/src/component_socket.rs"
 note = "A non-zero uid and, where SELinux is on, maknae_launch_user_t. Agents have no component socket, so maknae-agentd cannot report as its helper (#772 gap 1, #874). A person's processes at their uid: their own right. «#772 gap 3» A report that matches no held launch is recorded bound: false, not refused."
 decide = [
-  "Authenticate control-plane peers by mTLS? Today a peer is its socket's peer credential (uid) and, where SELinux is on, its SELinux type (crates/maknae-kernel/src/component_socket.rs). What it adds: a cryptographic peer identity that does not rest on the uid, which speaks to gap 1 where no SELinux domain enforces, and works across hosts (#117, a containerized deployment). The CA source is a seam with at least two backends, chosen by configuration, a real substitution axis under AGENTS.md principle 7 (the authorization engine, ADR-0004, is the worked example): (a) internal, the default and the homelab case: Maknae mints its own control-plane CA when it is initialized with its components and issues each component's leaf then, with no external TLS provider; (b) enterprise-supplied, for a site that must account for every CA: either an intermediate the enterprise issues to Maknae, which then signs the components' leaves itself, or a CSR flow in which each component's key is generated locally and its CSR is signed by the enterprise CA, so no CA key is ever held on the host. Whichever backend is configured, key generation, the CSR and verification go through maknae-crypto (ADR-0030, ADR-0031): rcgen is re-exported only under test-support (crates/maknae-crypto/src/lib.rs), so issuing or requesting a certificate is a new crypto-profile function, never a direct dependency. The hook is maknae enroll, which is Maknae's initialization: run_enroll (bins/maknae/src/enroll/mod.rs) after the daemon credential seal (spec section 4.1 step 5, systemd-creds encrypt --with-key=tpm2), and run_enroll_agent (bins/maknae/src/enroll/agent.rs) for an agent's leaf. Key custody applies to both backends: a leaf key readable at a uid can be presented by anything at that uid, and gap 1 is then unchanged, so each component's key must be readable by one SELinux type, sealed with systemd-creds (as maknaed's secrets already are, packaging/common/maknaed.service), or held in the kernel keyring, which no code uses today. It does not solve gap 2 (report text), gap 3 (unmatched reports) or gap 4 (the status file); those need content rules and binding each report to its launch. Open, and the answers may differ by backend: where the CA key lives after init, or whether it is destroyed (internal: kept sealed or destroyed; enterprise intermediate: held under the enterprise's terms; CSR flow: no CA key on the host); how a leaf is rotated or revoked; how a component added after init (a new agent, a person's first launch helper) gets its leaf. Recommend: decide the seam and its configuration key first, with the internal CA as the default and the enterprise backend kept open, require protected leaf-key custody on every backend, and decide mTLS beside gaps 2 to 4, not instead of them. The maintainer's decision.",
-  "How the control channel is carried, by topology. Built: single node only, over local Unix sockets (crates/maknae-proto/src/component.rs), Linux only, with the peer uid and SELinux as the baseline; mTLS is optional there. Multi-system (#117): the channel crosses the network, SO_PEERCRED and SO_PEERSEC no longer reach, and mTLS with the configurable CA source becomes the authentication; the endpoint is the port assigned to the host (#772). Kubernetes in the cloud (design/container-architecture.md): each component a pod with its service identity, a NetworkPolicy that lets only the PEP pods reach the kernel's control port, as one already limits a tool pod to the proxy's Service (ADR-0036 decision 9), and mTLS with the configurable CA source, the enterprise backend likely. Recommend one transport-independent envelope (the frames are length-prefixed and carry no uid field) with admission chosen by topology in configuration: the local-socket controls are the floor on a single node, and mTLS is required wherever the channel leaves the host. The maintainer's call.",
-  "Gap 3: refuse a report that matches no held launch, recorded as a deny. Recommend refusing, binding each report to its launch by the invocation the kernel signed (the ledger entry) or a per-launch nonce it issues; the cost is that a report sent across a kernel restart is lost (crates/maknae-kernel/src/component_socket.rs), which #772 decision 5 decides.",
+  "Authenticate a person's helper on component.sock by mTLS? The other members use the control plane's mutual TLS (#874); here the peer is its socket's peer credential (uid) and, where SELinux is on, its SELinux type (crates/maknae-kernel/src/component_socket.rs). What it adds: a cryptographic peer identity that does not rest on the uid, which speaks to gap 1 where no SELinux domain enforces, and works across hosts (#117, a containerized deployment). The CA source is a seam with at least two backends, chosen by configuration, a real substitution axis under AGENTS.md principle 7 (the authorization engine, ADR-0004, is the worked example): (a) internal, the default and the homelab case: Maknae mints its own control-plane CA when it is initialized with its components and issues each component's leaf then, with no external TLS provider; (b) enterprise-supplied, for a site that must account for every CA: either an intermediate the enterprise issues to Maknae, which then signs the components' leaves itself, or a CSR flow in which each component's key is generated locally and its CSR is signed by the enterprise CA, so no CA key is ever held on the host. Whichever backend is configured, key generation, the CSR and verification go through maknae-crypto (ADR-0030, ADR-0031): rcgen is re-exported only under test-support (crates/maknae-crypto/src/lib.rs), so issuing or requesting a certificate is a new crypto-profile function, never a direct dependency. The hook is maknae enroll, which is Maknae's initialization: run_enroll (bins/maknae/src/enroll/mod.rs) after the daemon credential seal (spec section 4.1 step 5, systemd-creds encrypt --with-key=tpm2), and run_enroll_agent (bins/maknae/src/enroll/agent.rs) for an agent's leaf. Key custody applies to both backends: a leaf key readable at a uid can be presented by anything at that uid, and gap 1 is then unchanged, so each component's key must be readable by one SELinux type, sealed with systemd-creds (as maknaed's secrets already are, packaging/common/maknaed.service), or held in the kernel keyring, which no code uses today. It does not solve gap 2 (report text), gap 3 (unmatched reports) or gap 4 (the status file); those need content rules and binding each report to its launch. Open, and the answers may differ by backend: where the CA key lives after init, or whether it is destroyed (internal: kept sealed or destroyed; enterprise intermediate: held under the enterprise's terms; CSR flow: no CA key on the host); how a leaf is rotated or revoked; how a component added after init (a new agent, a person's first launch helper) gets its leaf. Recommend: decide the seam and its configuration key first, with the internal CA as the default and the enterprise backend kept open, require protected leaf-key custody on every backend, and decide mTLS beside gaps 2 to 4, not instead of them. The maintainer's decision.",
+  "How the control channel is carried, by topology. Built: single node only, over local Unix sockets: the member endpoints and the agent's control socket on the control plane's mutual TLS, and component.sock, Linux only, on the peer uid and SELinux. Multi-system (#117): the channel crosses the network, SO_PEERCRED and SO_PEERSEC no longer reach, and mTLS with the configurable CA source becomes the authentication; the endpoint is the port assigned to the host (#772). Kubernetes in the cloud (design/container-architecture.md): each component a pod with its service identity, a NetworkPolicy that lets only the PEP pods reach the kernel's control port, as one already limits a tool pod to the proxy's Service (ADR-0036 decision 9), and mTLS with the configurable CA source, the enterprise backend likely. Recommend one transport-independent envelope (the frames are length-prefixed and carry no uid field) with admission chosen by topology in configuration: the local-socket controls are the floor on a single node, and mTLS is required wherever the channel leaves the host. The maintainer's call.",
+  "Gap 3: refuse a report that matches no held launch, recorded as a deny. Recommend refusing, binding each report to its launch by the invocation the kernel signed (the ledger entry) or a per-launch nonce it issues; the cost is that a report sent across a kernel restart is lost (crates/maknae-kernel/src/component_socket.rs) unless the launch ledger persists too.",
 ]
 
 [[step]]
@@ -191,96 +207,63 @@ label = "Received { through } once the record is appended"
 status = "live"
 evidence = "crates/maknae-kernel/src/component_socket.rs · crates/maknae-proto/src/component.rs"
 sees = "the highest seq recorded"
-note = "A stand-in for #772 decision 1: a failed append closes the connection unanswered, and the reporter resends."
+note = "A failed append closes the connection unanswered, and the reporter resends."
 
-# --- built: the agent's notice poll ----------------------------------------
+# --- built: the stop state each component holds (#875) ----------------------
 
 [[step]]
-id = "notice-poll"
+id = "state-poll"
 from = "agentd"
 to = "kernel"
 kind = "call"
-label = "notice poll on control.sock, every 5 s"
+label = "state poll on control.sock: every 5 s, and at once when rung"
 status = "live"
-evidence = "crates/maknae-kernel/src/control.rs · crates/maknae-kernel/src/handler.rs"
-sees = "the agent's plane leaf (mTLS); nothing else"
-decide = ["Is the agent's control.sock part of the control plane? #772 gives every component an endpoint, maknae-agentd included, but the agent runtime is enforced on, and under the PDP → PEP framing it is never a party on the channel. Recommend: treat control.sock as a cooperative notice path on the agent's request chain, outside the control plane, so a cooperative agent stops fast while every Stop holds at the PEPs (the kernel's refusals, the helper, egress, the proxy) whatever the agent does; no PEP endpoint admits an agent identity. The maintainer's call."]
+evidence = "crates/maknae-kernel/src/control.rs · crates/maknae-proto/src/control.rs"
+sees = "the agent's plane leaf (mTLS); the epoch and generation it received, and what it applied or why not"
 
 [[step]]
-id = "notices"
+id = "state-reply"
 from = "kernel"
 to = "agentd"
 kind = "reply"
-label = "the agent's whole notice queue, resent on every poll"
+label = "the agent's whole stop state: epoch, generation, stopped"
 status = "live"
-evidence = "crates/maknae-kernel/src/control.rs · crates/maknae-kernel/src/notice.rs · crates/maknae-proto/src/control.rs"
-sees = "Notice { id, task, body }: AgentNotice::Stop for one task, its only body; forge_auth is #168 PR C"
-note = "What #772 replaces: no acknowledgement, retired only by a claim or unenrollment, and refused past 8 per agent or 2 per tasker."
-
-# --- proposed: desired state and its acknowledgement ------------------------
-
-[[step]]
-id = "poll"
-from = "agentd"
-to = "kernel"
-kind = "call"
-label = "control poll: the generation last received"
-status = "#772"
-evidence = "#772"
-sees = "g, the agent's own generation"
-
-[[step]]
-id = "projection"
-from = "kernel"
-to = "agentd"
-kind = "reply"
-label = "the agent's projection under a new generation, or just the number"
-status = "#772"
-evidence = "#772"
-sees = "g; Stop set of Task(t), Agent(self), Site; a board flag per task; never User"
-decide = ["#772 decision 1, the acknowledgement. Recommend #772's candidate: orders cannot be refused; two numbers come up, received (read) and applied (reconciled), both metrics; a failure comes up with a reason instead of applied, is an alarm, and escalates to #775."]
-
-[[step]]
-id = "ack"
-from = "agentd"
-to = "kernel"
-kind = "call"
-label = "received g, then applied g, or a failure with its reason"
-status = "#773"
-evidence = "#773"
-sees = "two generation numbers; informs, never authorizes"
-note = "An undecodable state stops everything and says so. Acting under a resource it acknowledged as stopped is refused and recorded as a security event."
+evidence = "crates/maknae-kernel/src/desired/project.rs · crates/maknae-proto/src/desired.rs"
+sees = "its tasks at a run, itself, the site; never a person"
+note = "maknaed rings the session when the state changes. A request that cites work the agent said it stopped is refused and recorded as control.violation."
 
 [[step]]
 id = "helper-order"
 from = "kernel"
 to = "helper"
 kind = "reply"
-label = "the helper's projection: stops for what it launched, each launch's pull identity"
-status = "#772"
-evidence = "#772 · #481"
-sees = "g; stops for its launches; pull identities; never the agent's word"
-note = "No production sender or transport exists today. Closes the hole #808 opened: the pull identity no longer reaches the helper through the front end."
+label = "the member's stop state on its standing session: on connect, on each change, and a beat every 5 s"
+status = "live"
+evidence = "crates/maknae-kernel/src/desired/link.rs · crates/maknae-vault/src/standing.rs · crates/maknae-launch-gate/src/ordered.rs · crates/maknae-kernel/src/component_socket.rs"
+sees = "epoch, generation and the entries that cover what it runs"
+note = "An agent's helper and the runners on their order sockets; a person's helper on component.sock."
 
 [[step]]
 id = "helper-ack"
 from = "helper"
 to = "kernel"
 kind = "call"
-label = "received g, then applied g once its containers are stopped"
-status = "#772"
-evidence = "#772"
-sees = "two generation numbers"
+label = "received g, then applied g once its containers are stopped, or why not"
+status = "live"
+evidence = "crates/maknae-vault/src/standing.rs · crates/maknae-proto/src/desired.rs"
+sees = "epoch and generation numbers; informs, never authorizes"
+note = "Only an applied at the published generation retires a cut."
 
 [[step]]
 id = "egress-order"
 from = "kernel"
 to = "egress"
 kind = "reply"
-label = "egress's projection: cut the stopped resources' model turns and outbound access"
-status = "#772"
-evidence = "#772 · #168"
-sees = "g; stopped tasks and agents; credentials to revoke"
+label = "the same on its control socket: cut the covered model turns and forge work"
+status = "live"
+evidence = "crates/maknae-kernel/src/desired/link.rs · crates/maknae-vault/src/standing.rs · bins/maknae-egress/src/control.rs"
+sees = "epoch, generation and everything stopped"
+note = "A revoke the forge refuses is journaled, and that token lives to its expiry."
 
 [[step]]
 id = "egress-ack"
@@ -288,22 +271,41 @@ from = "egress"
 to = "kernel"
 kind = "call"
 label = "received g, then applied g"
-status = "#772"
-evidence = "#772"
-sees = "two generation numbers"
+status = "live"
+evidence = "bins/maknae-egress/src/control.rs · crates/maknae-proto/src/desired.rs"
+sees = "epoch and generation numbers"
 
-# --- proposed: liveness and the heartbeat -----------------------------------
+[[step]]
+id = "proxy-order"
+from = "kernel"
+to = "proxy"
+kind = "reply"
+label = "the same on its control socket: revoke the covered tickets, which closes their tunnels"
+status = "live"
+evidence = "crates/maknae-kernel/src/desired/link.rs · crates/maknae-vault/src/standing.rs · bins/maknae-proxy/src/control.rs · bins/maknae-proxy/src/tickets.rs"
+sees = "epoch, generation and everything stopped"
+
+[[step]]
+id = "proxy-ack"
+from = "proxy"
+to = "kernel"
+kind = "call"
+label = "received g, then applied g"
+status = "live"
+evidence = "bins/maknae-proxy/src/control.rs · crates/maknae-proto/src/desired.rs"
+sees = "epoch and generation numbers"
+
+# --- built: liveness, and the heartbeat ------------------------------------
 
 [[step]]
 id = "liveness"
-from = "helper"
+from = "kernel"
 to = "kernel"
-kind = "call"
-label = "each component's poll is its liveness"
-status = "#772"
-evidence = "#772 · #753"
-sees = "a metric, not an audit record"
-decide = ["#772 decision 2, losing the control plane. Recommend #772's model: fail-static, lost after B = 30 s (six polls), a metric and a status, never a halt; a component past B is given no new work; the staleness bound and a per-deployment B wait for a deployment that needs them."]
+kind = "self"
+label = "six 5 s intervals with no exchange: the member is lost, by name"
+status = "live"
+evidence = "crates/maknae-kernel/src/desired/status.rs"
+note = "Recorded and journaled. Silence withholds nothing: a lost member is still owed its cuts. A person's helper is not counted."
 
 [[step]]
 id = "heartbeat"
@@ -315,9 +317,8 @@ status = "live"
 evidence = "crates/maknae-kernel/src/control.rs · crates/maknae-kernel/src/task.rs"
 sees = "seen_follow_ups; each beat audited today"
 decide = [
-  "#772 decision 3, the heartbeat split. Recommend progress stays in the work loop on the data plane, liveness moves to the control poll as a metric, and an absolute per-task deadline sits beside the lease, with the lease fenced by a generation.",
+  "#772 decision 3, the heartbeat split. Liveness is the control exchange. Recommend progress stays in the work loop on the data plane, and an absolute per-task deadline sits beside the lease, with the lease fenced by a generation.",
   "#772 decision 4, metrics. Recommend renewals exported as metrics (a last-renewed gauge, renewal and lapse counters) and the audit subset limited to claim, lapse, stop, deadline exceeded and stale-holder refusal, with its AU-2 rationale in the ADR (#753).",
-  "#772 decision 5, persistence. Recommend persisting nothing new: derive each component's desired state from the kernel's task state at start-up and send it whole on the first poll; decide separately whether the launch ledger persists, which gap 3's refusal makes visible.",
 ]
 
 # --- proposed: an agent that will not stop ----------------------------------
@@ -330,7 +331,7 @@ kind = "reply"
 label = "end agent a's process tree, and keep it down until released"
 status = "#775"
 evidence = "#775"
-sees = "Agent(a) in the acting component's projection"
+sees = "the agent entry in the acting component's stop state"
 note = "Which trusted component acts (the launch helper, the service manager, a pod delete; launchd on macOS) is #775's to settle. Drawn on the helper as one candidate."
 
 [[step]]
@@ -351,12 +352,18 @@ last = "received"
 
 [[fragment]]
 operator = "loop"
-guard = "every 5 s, never stopped"
-first = "poll"
-last = "ack"
+guard = "every 5 s and when rung"
+first = "state-poll"
+last = "state-reply"
+
+[[fragment]]
+operator = "loop"
+guard = "while the member is present"
+first = "helper-order"
+last = "proxy-ack"
 
 [[fragment]]
 operator = "opt"
-guard = "a tool call is permitted: today, in band"
+guard = "a person's rootless launch: in band"
 first = "obligation"
 last = "verify"

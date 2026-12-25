@@ -269,6 +269,7 @@ pub(crate) async fn run<S, E, P>(
     authz_timeout: Duration,
     deadline: tokio::time::Instant,
     mut permit: tokio::sync::OwnedSemaphorePermit,
+    guard: &mut crate::desired::guard::Guard,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
     E: AuditEmit,
@@ -332,6 +333,11 @@ pub(crate) async fn run<S, E, P>(
             .await;
             return;
         };
+        if let Some(tripped) = guard.check() {
+            let why = crate::mutation::stopped(tripped);
+            incomplete(cfg, emit, &intent, seq, &why).await;
+            return;
+        }
         let Some(claim) = decider.mutating.try_claim(decider.uid) else {
             incomplete(
                 cfg,
@@ -412,6 +418,7 @@ pub(crate) async fn run<S, E, P>(
         Payload::ListGrant(page),
         caps.response,
         deadline,
+        guard,
     )
     .await;
 }

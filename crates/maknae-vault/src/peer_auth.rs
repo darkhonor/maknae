@@ -76,6 +76,7 @@ pub enum Role {
     Helper(AgentId),
     Runner(Audience),
     Egress,
+    Proxy,
 }
 
 impl Role {
@@ -97,6 +98,7 @@ impl Role {
             "kernel" => Some(Role::Kernel),
             "cli" => Some(Role::Cli),
             "egress" => Some(Role::Egress),
+            "proxy" => Some(Role::Proxy),
             "runner/people" => Some(Role::Runner(Audience::People)),
             "runner/agents" => Some(Role::Runner(Audience::Agents)),
             other => {
@@ -332,6 +334,25 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_san_is_never_egress() {
+        let rule = |p| PeerAuth::PlaneLeaf {
+            accept: SanRule::for_plane(p, "d"),
+        };
+        let proxy = leaf(vec![uri("spiffe://d/plane/proxy")]);
+        let egress = leaf(vec![uri("spiffe://d/plane/egress")]);
+        assert_eq!(
+            decide(&rule(Plane::Proxy), Some(std::slice::from_ref(&proxy))),
+            Ok(ChannelPeer::Certified("spiffe://d/plane/proxy".to_string()))
+        );
+        assert!(decide(&rule(Plane::Egress), Some(std::slice::from_ref(&proxy))).is_err());
+        assert!(decide(&rule(Plane::Proxy), Some(&[egress])).is_err());
+        let as_role = |san: &str| Role::of(&ChannelPeer::Certified(san.to_string()));
+        assert_eq!(as_role("spiffe://d/plane/proxy"), Some(Role::Proxy));
+        assert_ne!(as_role("spiffe://d/plane/proxy"), Some(Role::Egress));
+        assert_ne!(as_role("spiffe://d/plane/egress"), Some(Role::Proxy));
+    }
+
+    #[test]
     fn role_of_maps_every_channel_peer() {
         let hobi = AgentId::parse("hobi").unwrap();
         let at = SystemTime::UNIX_EPOCH;
@@ -341,6 +362,8 @@ mod tests {
             (certified("spiffe://d/plane/kernel"), Some(Role::Kernel)),
             (certified("spiffe://d/plane/cli"), Some(Role::Cli)),
             (certified("spiffe://d/plane/egress"), Some(Role::Egress)),
+            (certified("spiffe://d/plane/proxy"), Some(Role::Proxy)),
+            (certified("spiffe://d/plane/proxy/x"), None),
             (
                 certified("spiffe://d/plane/runner/people"),
                 Some(Role::Runner(crate::Audience::People)),

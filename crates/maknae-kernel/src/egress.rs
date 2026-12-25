@@ -31,6 +31,7 @@ pub struct EgressRequest {
     pub output_tokens: Option<u64>,
     pub output_tokens_field: Option<maknae_proto::OutputTokensField>,
     pub conversation: String,
+    pub scope: maknae_proto::desired::WorkScope,
     pub turns: Vec<Turn>,
     pub menu: maknae_proto::forms::MenuFrame,
 }
@@ -42,6 +43,7 @@ impl EgressRequest {
         conversation: String,
         turns: Vec<Turn>,
         output_tokens: Option<u64>,
+        scope: maknae_proto::desired::WorkScope,
     ) -> Self {
         let output_tokens_field =
             output_tokens.map(|_| match c.provider.output_tokens_field.as_deref() {
@@ -59,6 +61,7 @@ impl EgressRequest {
             output_tokens,
             output_tokens_field,
             conversation,
+            scope,
             turns: crate::launch_meta::without_meta(turns),
             menu: maknae_proto::forms::MenuFrame::default(),
         }
@@ -78,6 +81,7 @@ impl std::fmt::Debug for EgressRequest {
             .field("output_tokens", &self.output_tokens)
             .field("output_tokens_field", &self.output_tokens_field)
             .field("conversation", &self.conversation)
+            .field("scope", &self.scope)
             .field("turns", &format_args!("<{} turns>", self.turns.len()))
             .field("menu", &format_args!("<{} forms>", self.menu.forms.len()))
             .finish()
@@ -126,6 +130,10 @@ pub enum EgressFailure {
     CircuitOpen,
     /// The deputy could not be connected to (down or restarting); nothing was written, recorded `Failed`.
     DeputyUnreachable(String),
+    /// The Egress Daemon stopped the call before any provider I/O: recorded `Failed`.
+    Stopped,
+    /// The Egress Daemon stopped the call during provider I/O: recorded `OutcomeUnknown`.
+    StoppedInFlight,
     /// The deputy holds a provider answer it could not use: recorded `LandedUndelivered` (#427).
     ReplyUnusable {
         defect: maknae_proto::ReplyDefect,
@@ -254,14 +262,35 @@ pub fn failure_is_unavailability(f: &EgressFailure) -> bool {
         | EgressFailure::DeadlineExpired
         | EgressFailure::AfterSend(_)
         | EgressFailure::RefusedBeforeSend
+        | EgressFailure::Stopped
+        | EgressFailure::StoppedInFlight
         | EgressFailure::ReplyUnusable { .. } => false,
+    }
+}
+
+/// The cause a stopped call is named by, for a failure that is a stop.
+pub fn stop_cause(f: &EgressFailure) -> Option<&'static str> {
+    match f {
+        EgressFailure::Stopped | EgressFailure::StoppedInFlight => {
+            Some(crate::egress_socket::EGRESS_STOPPED)
+        }
+        EgressFailure::NotConfigured
+        | EgressFailure::Transport(_)
+        | EgressFailure::DeadlineExpired
+        | EgressFailure::AfterSend(_)
+        | EgressFailure::RefusedBeforeSend
+        | EgressFailure::DeputyAtCapacity
+        | EgressFailure::KernelAtCapacity
+        | EgressFailure::CircuitOpen
+        | EgressFailure::DeputyUnreachable(_)
+        | EgressFailure::ReplyUnusable { .. } => None,
     }
 }
 
 pub fn outcome_for_failure(f: &EgressFailure) -> SendOutcome {
     match f {
         EgressFailure::DeadlineExpired => SendOutcome::DeadlineExpired,
-        EgressFailure::AfterSend(_) => SendOutcome::OutcomeUnknown,
+        EgressFailure::AfterSend(_) | EgressFailure::StoppedInFlight => SendOutcome::OutcomeUnknown,
         EgressFailure::ReplyUnusable { defect, usage } => SendOutcome::LandedUndelivered {
             reply_length: None,
             refusal: ReplyRefusal::Unusable(*defect),
@@ -270,6 +299,7 @@ pub fn outcome_for_failure(f: &EgressFailure) -> SendOutcome {
         EgressFailure::NotConfigured
         | EgressFailure::Transport(_)
         | EgressFailure::RefusedBeforeSend
+        | EgressFailure::Stopped
         | EgressFailure::DeputyAtCapacity
         | EgressFailure::KernelAtCapacity
         | EgressFailure::CircuitOpen
@@ -544,6 +574,8 @@ pub enum ReplyRefusal {
     ConversationFull,
     ConversationChanged,
     ConversationOutcomeUnknown,
+    /// The request's guard tripped once the reply had landed.
+    Stopped,
 }
 
 pub fn refusal_answer(r: ReplyRefusal) -> (maknae_proto::ProtoErrCode, &'static str) {
@@ -560,9 +592,9 @@ pub fn refusal_answer(r: ReplyRefusal) -> (maknae_proto::ProtoErrCode, &'static 
             let b = crate::conversation::bounds::BoundRefusal::ConversationFull;
             (b.wire_code(), b.message())
         }
-        ReplyRefusal::ConversationChanged | ReplyRefusal::ConversationOutcomeUnknown => {
-            (C::Unauthorized, "not authorized")
-        }
+        ReplyRefusal::ConversationChanged
+        | ReplyRefusal::ConversationOutcomeUnknown
+        | ReplyRefusal::Stopped => (C::Unauthorized, "not authorized"),
     }
 }
 
@@ -782,6 +814,17 @@ pub fn outcome_for(
             "permit",
             "reply refused: conversation outcome unknown".into(),
             "unavailable",
+        ),
+        SendOutcome::LandedUndelivered {
+            reply_length,
+            refusal: ReplyRefusal::Stopped,
+            ..
+        } => (
+            EgressStatus::LandedUndelivered,
+            reply_length,
+            "permit",
+            "reply refused: stopped".into(),
+            "stopped",
         ),
     };
     r.outcome.result = result.into();
@@ -1325,7 +1368,7 @@ mod tests {
             web: None,
             launch: None,
             launch_result: None,
-            notices: Vec::new(),
+            control: None,
             outcome: Outcome {
                 result: "permit".into(),
                 reason: "intent recorded".into(),
@@ -1360,6 +1403,14 @@ mod tests {
         }
     }
 
+    fn persons_scope() -> maknae_proto::desired::WorkScope {
+        maknae_proto::desired::WorkScope {
+            uid: 1000,
+            agent: None,
+            task: None,
+        }
+    }
+
     fn req() -> EgressRequest {
         EgressRequest {
             destination: "provider:x".into(),
@@ -1376,6 +1427,7 @@ mod tests {
             output_tokens: None,
             output_tokens_field: None,
             conversation: "c".into(),
+            scope: persons_scope(),
             turns: vec![Turn::User {
                 content: vec![text("a")],
             }],
@@ -1443,6 +1495,7 @@ mod tests {
             "c".into(),
             turns.clone(),
             None,
+            persons_scope(),
         );
         assert_eq!(
             r,
@@ -1457,6 +1510,7 @@ mod tests {
                 output_tokens: None,
                 output_tokens_field: None,
                 conversation: "c".into(),
+                scope: persons_scope(),
                 turns,
                 menu: maknae_proto::forms::MenuFrame::default(),
             }
@@ -2184,7 +2238,14 @@ mod tests {
                 None,
             )
             .unwrap();
-            let r = EgressRequest::for_choice(&a, "provider:openai".into(), "c".into(), vec![], o);
+            let r = EgressRequest::for_choice(
+                &a,
+                "provider:openai".into(),
+                "c".into(),
+                vec![],
+                o,
+                persons_scope(),
+            );
             (r.output_tokens, r.output_tokens_field)
         };
         let plain = set();
@@ -2639,7 +2700,7 @@ mod tests {
     fn an_egress_request_debug_omits_the_key_location_and_the_sealed_key() {
         assert_eq!(
             format!("{:?}", req()),
-            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", turns: <1 turns>, menu: <0 forms> }"#
+            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", scope: WorkScope { uid: 1000, agent: None, task: None }, turns: <1 turns>, menu: <0 forms> }"#
         );
     }
 

@@ -88,6 +88,7 @@ always	status.identity_problem_counts	how many identity events of each kind the 
 always	status.baseline_pending	how many baseline change sets are pending and their class (live, restart or invalid) (#490): never a section name, a hash or a value; which sections changed is admin.baseline.show's to disclose
 always	status.identity_sync	how many bindings entries the daemon enforces that bindings.yaml does not hold yet, how many are in conflict, whether bindings.yaml is lost, and whether the mirror is stale (#491): counts only, never a name, uid, entry or hash; which entries is the mirror's to show, to root
 always	status.containment	how many subjects are contained and how many kernel containments were refused since start (#165): counts only, never a uid, name or reason; who is contained is admin.subject.list's to disclose
+always	status.control	how many members the kernel links, how many have not answered since it started, how many are lost, and whether its own channel is (#875): counts only, never a member's name; which member is lost is the journal's to say
 always	baseline.source	which source proposed the change set (#490): a fixed token
 always	baseline.hash	the change set's sha256 (#490): what an accept must name; derived from the values, discloses none of them; this reply is the only place the full hash appears (never status, the journal or the trail)
 always	baseline.state	none, pending, invalid, accepted or stale (#490): fixed kernel vocabulary
@@ -181,6 +182,7 @@ always	task_reports.next	task.collect (#628): the cursor for the next page, the 
 always	task_delivery.signed	task.claim (#628): the kernel-signed task, released only to the agent holding it
 always	task_delivery.partition	task.claim (#628): the claimed task's working directory, relative to the agent's own home
 always	task_delivery.fresh	task.claim (#632): whether the agent starts the task anew rather than resuming a kept conversation
+always	task_delivery.run	task.claim (#875): the count of the task's starts, naming the run handed out
 always	task_follow_ups.task	task.claim (#629): the id of the claimed task these follow-ups belong to, released only to the agent holding it
 always	task_follow_ups.from	task.claim (#628): the index of the first follow-up in this answer; a count, never content
 always	task_follow_ups.items	task.claim (#628): the tasker's follow-ups to the claimed task, released only to the agent holding it

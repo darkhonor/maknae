@@ -11,13 +11,16 @@ use std::time::Duration;
 use maknae_audit_append::{AuditEmit, AuditRecord};
 use maknae_config::{AgentId, CredentialKind, ForgeProvider, ForgeSet};
 use maknae_forge::{AgentSide, CredentialForge};
+use maknae_proto::desired::{TaskRun, WorkScope};
 use maknae_proto::{
     AgentReach, Binding, BindingReach, CredentialRef, EmptyReason, ForgeTokens, GitReach,
     Observations, ReachRefusal, ReachReply, ReachRequest, ReachSide, RepoAsk, SealedForgeToken,
     SideReach, SignedAddendum, TaskAddendum, TaskObject, TaskerBasis, REACH_CREDENTIALS_MAX,
 };
 
+use crate::desired::guard::Guards;
 use crate::egress_socket::{ReachEgress, ReachOutcome, Unanswered};
+use crate::handler::Stamp;
 use crate::task::TaskRefusal;
 
 const KINDS: [CredentialKind; 6] = [
@@ -99,10 +102,6 @@ impl ReachSettings {
         self.deadline_ms
     }
 
-    pub fn observes_reach(&self) -> bool {
-        self.forges.iter().any(|(_, _, t)| t.observes_reach)
-    }
-
     fn forge(&self, server: &str) -> Option<(ForgeProvider, &ForgeTraits)> {
         self.forges
             .iter()
@@ -165,11 +164,12 @@ pub(crate) struct ReachCtx<'a> {
     pub settings: &'a ReachSettings,
     pub permits: &'a tokio::sync::Semaphore,
     pub credentials: &'a (dyn Fn(u32) -> Vec<CredentialRef> + Send + Sync),
+    pub guards: &'a Guards,
 }
 
 /// Who the tasker side is.
 pub(crate) enum Asker<'a> {
-    Person { username: Option<&'a str> },
+    Person { username: Option<&'a str>, uid: u32 },
     Parent(WorkBound<'a>),
     Agent { agent: &'a AgentId, uid: u32 },
 }
@@ -276,6 +276,12 @@ enum Answer {
 }
 
 struct Run<'c, 'a, E> {
+    /// The run every frame is made for.
+    task: Option<TaskRun>,
+    /// That run's start, when the caller cites it.
+    cited: Option<(maknae_proto::TaskId, u64)>,
+    /// The submitter every frame is made on behalf of.
+    submitter: crate::desired::guard::Guard,
     ctx: &'c ReachCtx<'a>,
     trail: &'c FrameTrail<'a, E>,
     end: tokio::time::Instant,
@@ -299,7 +305,7 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
 
     async fn frame(
         &mut self,
-        side: ReachSide,
+        (side, scope): (ReachSide, WorkScope),
         server: &str,
         provider: ForgeProvider,
         asks: Vec<RepoAsk>,
@@ -320,12 +326,18 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
             return Err(unreached("the reach deadline passed"));
         }
         let wanted = asks.len();
+        let scope = WorkScope {
+            task: self.task,
+            ..scope
+        };
+        let mut guard = self.ctx.guards.scoped(scope.clone(), self.cited);
         let req = ReachRequest::new(
             server.to_owned(),
             provider.as_str().to_owned(),
             left,
             side,
             asks,
+            scope,
         )
         .map_err(|e| unreached(format!("reach refused: request ({named}): {e}")))?;
         let tasker = matches!(req.side(), ReachSide::Tasker { .. });
@@ -335,14 +347,19 @@ impl<'a, E: AuditEmit> Run<'_, 'a, E> {
             "authorized",
         )
         .await?;
-        let egress = Arc::clone(self.ctx.egress);
-        let out = tokio::task::spawn_blocking(move || egress.reach(req))
-            .await
-            .unwrap_or_else(|e| {
-                ReachOutcome::Unanswered(Unanswered::Unknown(format!(
-                    "the exchange did not finish: {e}"
-                )))
-            });
+        let out = match guard.check().or_else(|| self.submitter.check()) {
+            Some(tripped) => ReachOutcome::Unanswered(Unanswered::Stopped(tripped.name())),
+            None => {
+                let egress = Arc::clone(self.ctx.egress);
+                tokio::task::spawn_blocking(move || egress.reach(req))
+                    .await
+                    .unwrap_or_else(|e| {
+                        ReachOutcome::Unanswered(Unanswered::Unknown(format!(
+                            "the exchange did not finish: {e}"
+                        )))
+                    })
+            }
+        };
         let (said, answer) = match out {
             ReachOutcome::Reply(ReachReply::Observed(obs)) if obs.as_slice().len() == wanted => {
                 ("reach observed".to_owned(), Ok(Answer::Observed(obs)))
@@ -431,12 +448,15 @@ fn side_of(o: &maknae_proto::RepoObservation) -> Result<SideReach, TaskRefusal> 
 
 /// Observes reach for `bindings`, filling each change's `head` from the tasker side, and
 /// returns their reach index-aligned. `tokens` are consumed here and dropped once sent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn observe<E: AuditEmit>(
     ctx: &ReachCtx<'_>,
     trail: &FrameTrail<'_, E>,
     asker: Asker<'_>,
     tokens: ForgeTokens,
     target: Target<'_>,
+    task: Option<(TaskRun, Option<u64>)>,
+    submitter: crate::desired::guard::Guard,
     bindings: &mut [Binding],
 ) -> Result<Vec<BindingReach>, TaskRefusal> {
     admit_tokens(&asker, &tokens, bindings)?;
@@ -445,6 +465,9 @@ pub(crate) async fn observe<E: AuditEmit>(
     }
     let end = tokio::time::Instant::now() + Duration::from_millis(ctx.settings.deadline_ms);
     let mut run = Run {
+        task: task.map(|(run, _)| run),
+        cited: task.and_then(|(run, start)| start.map(|start| (run.task, start))),
+        submitter,
         ctx,
         trail,
         end,
@@ -475,7 +498,7 @@ pub(crate) async fn observe<E: AuditEmit>(
         Asker::Agent { .. } => TaskerBasis::Submitter,
     };
     match &asker {
-        Asker::Person { username } => {
+        Asker::Person { username, uid } => {
             let mut held: Vec<SealedForgeToken> = tokens.into_vec();
             for (server, provider, traits) in &forges {
                 if !traits.observes_reach {
@@ -498,7 +521,10 @@ pub(crate) async fn observe<E: AuditEmit>(
                         }
                     })
                     .collect();
-                let Answer::Observed(obs) = run.frame(side, server, *provider, asks).await? else {
+                let scope = Stamp::Client.scope(*uid);
+                let Answer::Observed(obs) =
+                    run.frame((side, scope), server, *provider, asks).await?
+                else {
                     return Err(unreached("reach refused: login: no forge credential"));
                 };
                 for (&i, o) in idx.iter().zip(obs.as_slice()) {
@@ -546,8 +572,14 @@ pub(crate) async fn observe<E: AuditEmit>(
                             agent: agent.as_str().to_owned(),
                             credentials,
                         };
+                        let scope = Stamp::Agent { agent, task: None }.scope(*uid);
                         match run
-                            .frame(side, server, *provider, asks_of(bindings, &idx, false))
+                            .frame(
+                                (side, scope),
+                                server,
+                                *provider,
+                                asks_of(bindings, &idx, false),
+                            )
                             .await?
                         {
                             Answer::Observed(obs) => {
@@ -592,8 +624,18 @@ pub(crate) async fn observe<E: AuditEmit>(
                     credentials,
                 };
                 let with_heads = !matches!(asker, Asker::Agent { .. });
+                let scope = Stamp::Agent {
+                    agent: target.agent,
+                    task: None,
+                }
+                .scope(target.uid);
                 match run
-                    .frame(side, server, *provider, asks_of(bindings, &idx, with_heads))
+                    .frame(
+                        (side, scope),
+                        server,
+                        *provider,
+                        asks_of(bindings, &idx, with_heads),
+                    )
                     .await?
                 {
                     Answer::Observed(obs) => {
@@ -863,6 +905,7 @@ mod tests {
         struct Fake {
             reply: Reply,
             asked: Mutex<Vec<String>>,
+            scopes: Mutex<Vec<WorkScope>>,
         }
 
         impl ReachEgress for Fake {
@@ -876,6 +919,7 @@ mod tests {
                     ReachSide::Agent { agent, .. } => agent.clone(),
                 };
                 self.asked.lock().unwrap().push(who);
+                self.scopes.lock().unwrap().push(req.scope().clone());
                 (self.reply)(&req)
             }
         }
@@ -970,12 +1014,23 @@ mod tests {
             .unwrap()
         }
 
+        /// The agents these tests reach for and on behalf of, each at its uid.
+        fn reach_enrolled() -> crate::enrollment::FixedEnrollment {
+            crate::enrollment::FixedEnrollment(
+                [("coder", TARGET), ("lead", SUBMITTER), ("hobi", SUBMITTER)]
+                    .into_iter()
+                    .map(|(a, uid)| (AgentId::parse(a).unwrap(), uid))
+                    .collect(),
+            )
+        }
+
         struct World {
             settings: ReachSettings,
             reply: Reply,
             submitter: Vec<CredentialRef>,
             target: Vec<CredentialRef>,
             ok_for: usize,
+            guards: Guards,
         }
 
         impl World {
@@ -986,6 +1041,7 @@ mod tests {
                     submitter: Vec::new(),
                     target: vec![app("deploy")],
                     ok_for: usize::MAX,
+                    guards: Guards::unstopped_over(reach_enrolled()),
                 }
             }
         }
@@ -993,6 +1049,7 @@ mod tests {
         struct Seen {
             out: Result<Vec<BindingReach>, TaskRefusal>,
             asked: Vec<String>,
+            scopes: Vec<WorkScope>,
             said: Vec<(String, String, String)>,
             emitted: usize,
         }
@@ -1006,6 +1063,7 @@ mod tests {
             let fake = Arc::new(Fake {
                 reply: w.reply,
                 asked: Mutex::default(),
+                scopes: Mutex::default(),
             });
             let egress: Arc<dyn ReachEgress> = fake.clone();
             let permits = tokio::sync::Semaphore::new(1);
@@ -1019,6 +1077,7 @@ mod tests {
                 settings: &w.settings,
                 permits: &permits,
                 credentials: &credentials,
+                guards: &w.guards,
             };
             let said = Mutex::new(Vec::new());
             let rec = |result: &str, reason: &str, posture: &str| {
@@ -1042,11 +1101,21 @@ mod tests {
                 agent: &coder,
                 uid: TARGET,
             };
-            let out = observe(&ctx, &trail, asker, tokens, target, bindings).await;
+            let submitter = match &asker {
+                Asker::Person { uid, .. } => w.guards.guard(*uid, None, None),
+                Asker::Agent { agent, uid } => w.guards.guard(*uid, Some(agent), None),
+                Asker::Parent(_) => w.guards.guard(SUBMITTER, None, None),
+            };
+            let out = observe(
+                &ctx, &trail, asker, tokens, target, None, submitter, bindings,
+            )
+            .await;
             let asked = fake.asked.lock().unwrap().clone();
+            let scopes = fake.scopes.lock().unwrap().clone();
             Seen {
                 out,
                 asked,
+                scopes,
                 said: said.into_inner().unwrap(),
                 emitted: emit.n.load(Ordering::SeqCst),
             }
@@ -1055,7 +1124,182 @@ mod tests {
         fn person() -> Asker<'static> {
             Asker::Person {
                 username: Some("alice"),
+                uid: SUBMITTER,
             }
+        }
+
+        fn reach_scope(uid: u32, agent: Option<&str>) -> WorkScope {
+            WorkScope {
+                uid,
+                agent: agent.map(str::to_owned),
+                task: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_tasker_side_reach_names_the_submitter_and_an_agent_side_reach_names_the_agent() {
+            let both = |req: &ReachRequest| {
+                observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
+            };
+            let mut bindings = [git(GH, "o/r", None)];
+            let w = World::new(Box::new(both));
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            got.out.as_ref().unwrap();
+            assert_eq!(got.asked, ["tasker", "coder"]);
+            assert_eq!(
+                got.scopes,
+                [
+                    reach_scope(SUBMITTER, None),
+                    reach_scope(TARGET, Some("coder"))
+                ]
+            );
+
+            let lead = AgentId::parse("lead").unwrap();
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(both));
+            w.submitter = vec![app("lead-app")];
+            let asker = Asker::Agent {
+                agent: &lead,
+                uid: SUBMITTER,
+            };
+            let got = run(w, asker, ForgeTokens::default(), &mut bindings).await;
+            got.out.as_ref().unwrap();
+            assert_eq!(got.asked, ["lead", "coder"]);
+            assert_eq!(
+                got.scopes,
+                [
+                    reach_scope(SUBMITTER, Some("lead")),
+                    reach_scope(TARGET, Some("coder"))
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reach_frame_for_a_contained_submitter_is_not_sent() {
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(each(|| seen(None, &[], false)));
+            let desired = crate::desired::Desired::open(
+                Box::new(crate::task_store::MemTaskBlobs::default()),
+                1,
+            )
+            .unwrap();
+            let view = crate::enrollment::Containing(
+                crate::enrollment::FixedEnrollment(Default::default()),
+                [SUBMITTER].into(),
+            );
+            w.guards = Guards::new(
+                Arc::new(desired),
+                Arc::new(crate::task::TaskStore::new()),
+                Arc::new(view),
+            );
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            assert!(got.asked.is_empty(), "{:?}", got.asked);
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-user) (tasker "),
+                "{why}"
+            );
+            assert_eq!(
+                got.said.last().map(|(r, _, p)| (r.as_str(), p.as_str())),
+                Some(("deny", "unavailable"))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_person_contained_after_their_frame_has_no_frame_sent_to_the_agent_side() {
+            let view = Arc::new(crate::test_fixtures::Swap::over(reach_enrolled()));
+            let containing = Arc::clone(&view);
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(move |req| {
+                containing.set(crate::enrollment::Containing(
+                    reach_enrolled(),
+                    [SUBMITTER].into(),
+                ));
+                observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
+            }));
+            w.guards = Guards::new(
+                Arc::new(
+                    crate::desired::Desired::open(
+                        Box::new(crate::task_store::MemTaskBlobs::default()),
+                        1,
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(crate::task::TaskStore::new()),
+                view,
+            );
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            assert_eq!(
+                got.asked,
+                ["tasker"],
+                "no frame goes on the person's behalf"
+            );
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-user) (agent coder "),
+                "{why}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_agent_contained_after_its_frame_has_no_frame_sent_to_the_target_side() {
+            let hobi = AgentId::parse("hobi").unwrap();
+            let view = Arc::new(crate::test_fixtures::Swap::over(reach_enrolled()));
+            let containing = Arc::clone(&view);
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(move |req| {
+                containing.set(crate::enrollment::Containing(
+                    reach_enrolled(),
+                    [SUBMITTER].into(),
+                ));
+                observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
+            }));
+            w.submitter = vec![app("submitter")];
+            w.guards = Guards::new(
+                Arc::new(
+                    crate::desired::Desired::open(
+                        Box::new(crate::task_store::MemTaskBlobs::default()),
+                        1,
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(crate::task::TaskStore::new()),
+                view,
+            );
+            let got = run(w, agent_asker(&hobi), ForgeTokens::default(), &mut bindings).await;
+            assert_eq!(got.asked, ["hobi"], "no frame goes on the agent's behalf");
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-agent) (agent coder "),
+                "{why}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reach_answered_stopped_is_recorded_unanswered_and_not_retried() {
+            let mut bindings = [git(GH, "o/r", None)];
+            let w = World::new(Box::new(|_| {
+                ReachOutcome::Unanswered(Unanswered::Stopped(crate::egress_socket::EGRESS_STOPPED))
+            }));
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            assert_eq!(got.asked, ["tasker"], "one frame, never sent again");
+            let why = unreached_why(&got);
+            assert!(
+                why.starts_with("reach not sent: stopped (egress) (tasker "),
+                "{why}"
+            );
+            let said: Vec<_> = got
+                .said
+                .iter()
+                .map(|(r, why, p)| (r.as_str(), why.split(" (").next().unwrap(), p.as_str()))
+                .collect();
+            assert_eq!(
+                said,
+                [
+                    ("permit", "reach intent recorded", "authorized"),
+                    ("deny", "reach not sent: stopped", "unavailable"),
+                ]
+            );
         }
 
         fn unreached_why(s: &Seen) -> &str {
@@ -1079,6 +1323,7 @@ mod tests {
             let egress: Arc<dyn ReachEgress> = Arc::new(Fake {
                 reply: each(|| seen(None, &[], false)),
                 asked: Mutex::default(),
+                scopes: Mutex::default(),
             });
             let permits = tokio::sync::Semaphore::new(1);
             let none = |_| Vec::new();
@@ -1090,6 +1335,7 @@ mod tests {
                     settings: s,
                     permits: &permits,
                     credentials: &none,
+                    guards: &Guards::unstopped(),
                 };
                 let t = token(GH).into_vec().pop().unwrap();
                 match tasker_side(&ctx, user, server, t) {
@@ -1130,7 +1376,10 @@ mod tests {
             let mut b = [git(GH, "o/r", None)];
             let s = run(
                 World::new(each(|| seen(None, &[], false))),
-                Asker::Person { username: None },
+                Asker::Person {
+                    username: None,
+                    uid: SUBMITTER,
+                },
                 token(GH),
                 &mut b,
             )

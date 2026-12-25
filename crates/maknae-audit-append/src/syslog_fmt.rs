@@ -676,7 +676,7 @@ mod tests {
             web: None,
             launch: None,
             launch_result: None,
-            notices: Vec::new(),
+            control: None,
             conversation: None,
             graph: None,
             rule: None,
@@ -773,12 +773,12 @@ mod tests {
     #[test]
     fn the_summary_line_carries_a_control_op() {
         let mut r = rec("no");
-        r.subject.control_op = Some("notice_poll".into());
+        r.subject.control_op = Some("state_poll".into());
         let s = format_record(&r, PrimaryOutcome::Ok)
             .unwrap()
             .into_full()
             .unwrap();
-        assert!(s.contains(" op=notice_poll session=7"), "{s}");
+        assert!(s.contains(" op=state_poll session=7"), "{s}");
     }
 
     #[test]

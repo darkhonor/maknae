@@ -67,6 +67,7 @@ impl Default for Script {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Up {
     Stop(InvocationId),
+    Cut(InvocationId),
     Delivered(InvocationId),
     Closed(InvocationId),
 }
@@ -386,6 +387,8 @@ async fn delivered(
                 Some(RunUp::Stop) => shared.seen.lock().unwrap().ups.push(Up::Stop(invocation)),
                 Some(RunUp::Order(_)) => return Settled::Unexpected("Order"),
                 Some(RunUp::Reattach { .. }) => return Settled::Unexpected("Reattach"),
+                Some(RunUp::Control) => return Settled::Unexpected("Control"),
+                Some(RunUp::Cut) => shared.seen.lock().unwrap().ups.push(Up::Cut(invocation)),
                 None => return Settled::KernelClosed,
             }
         }
@@ -411,7 +414,7 @@ async fn order(mut stream: AuthenticatedStream, shared: Arc<Shared>) {
         RunUp::Reattach { invocation, ticket } => {
             reattach(stream, shared, invocation, ticket).await
         }
-        RunUp::Delivered | RunUp::Stop => {}
+        RunUp::Delivered | RunUp::Stop | RunUp::Control | RunUp::Cut => {}
     }
 }
 
@@ -506,6 +509,10 @@ async fn fresh(
             frame = up.recv(), if attended => match frame {
                 Some(RunUp::Stop) => {
                     shared.seen.lock().unwrap().ups.push(Up::Stop(invocation));
+                    break WireExit::Stopped;
+                }
+                Some(RunUp::Cut) => {
+                    shared.seen.lock().unwrap().ups.push(Up::Cut(invocation));
                     break WireExit::Stopped;
                 }
                 Some(_) => {}
@@ -641,6 +648,10 @@ async fn reattach_running(
             frame = up.recv() => match frame {
                 Some(RunUp::Stop) => {
                     shared.seen.lock().unwrap().ups.push(Up::Stop(invocation));
+                    live.stop.send_replace(true);
+                }
+                Some(RunUp::Cut) => {
+                    shared.seen.lock().unwrap().ups.push(Up::Cut(invocation));
                     live.stop.send_replace(true);
                 }
                 Some(_) => {}

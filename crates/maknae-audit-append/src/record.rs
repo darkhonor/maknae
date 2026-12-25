@@ -51,7 +51,7 @@ pub struct Subject {
     /// `board.manage` record, `release` on an `admin.release` record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_op: Option<String>,
-    /// The control-channel operation: `notice_poll`.
+    /// The control-channel operation: `state_poll`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_op: Option<String>,
     /// `uid:<n>`, `agent:<id>` or `remote:<id>` (`maknae_proto::tasker_text`).
@@ -222,13 +222,30 @@ pub struct EgressAudit {
     pub refused_tool_calls: Vec<RefusedToolCall>,
 }
 
-/// One notice a control poll returned.
+/// The control block (#875): the component, the generation of the state it was given or
+/// reported, what the poll claimed (received, applied through, or failed to apply with a
+/// failure), whether that claim was left untaken as stale, what the state gained and lost,
+/// and the kernel's own failure code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoticeAudit {
-    pub id: String,
-    pub kind: String,
+pub struct ControlAudit {
+    pub component: String,
+    pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task: Option<String>,
+    pub received: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// The board block of a `board.post`, `board.read`, `board.manage` or `admin.release`
@@ -591,9 +608,8 @@ pub struct AuditRecord {
     pub launch: Option<Box<LaunchReportAudit>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_result: Option<Box<LaunchResultAudit>>,
-    /// The notices a control poll returned: id, kind and task only, never a body.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notices: Vec<NoticeAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Box<ControlAudit>>,
     /// The loop's conversation identifier on `fs.write` records (#265) —
     /// client-supplied, informational.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -686,7 +702,7 @@ mod tests {
 
     #[test]
     fn an_audit_record_stays_under_its_stack_ceiling() {
-        const CEILING: usize = 1944;
+        const CEILING: usize = 1952;
         let size = std::mem::size_of::<AuditRecord>();
         assert!(
             size <= CEILING,
@@ -735,7 +751,7 @@ mod tests {
             web: None,
             launch: None,
             launch_result: None,
-            notices: Vec::new(),
+            control: None,
             conversation: None,
             graph: None,
             rule: None,
@@ -771,44 +787,65 @@ mod tests {
     #[test]
     fn a_record_without_control_fields_serializes_as_before() {
         let rec = sample();
-        assert!(rec.notices.is_empty() && rec.subject.control_op.is_none());
+        assert!(rec.subject.control_op.is_none());
+        let json = canonical_json(&rec).unwrap();
+        assert!(!json.contains("control_op"), "{json}");
+    }
+
+    #[test]
+    fn a_poll_record_carries_its_op() {
+        let mut rec = sample();
+        rec.subject.control_op = Some("state_poll".into());
+        let json = canonical_json(&rec).unwrap();
+        assert!(json.contains(r#""control_op":"state_poll""#), "{json}");
+        let back: AuditRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.subject.control_op.as_deref(), Some("state_poll"));
+    }
+
+    #[test]
+    fn a_control_block_is_canonical_round_trips_and_omits_what_is_absent() {
+        let mut rec = sample();
+        assert!(!canonical_json(&rec).unwrap().contains("\"control\""));
+        rec.control = Some(Box::new(ControlAudit {
+            component: "agent-hobi".into(),
+            generation: 7,
+            received: None,
+            applied: None,
+            failed: None,
+            failure: None,
+            stale: false,
+            added: Vec::new(),
+            removed: Vec::new(),
+            code: None,
+        }));
         let json = canonical_json(&rec).unwrap();
         assert!(
-            !json.contains("control_op") && !json.contains("notices"),
+            json.contains(r#""control":{"component":"agent-hobi","generation":7}"#),
             "{json}"
         );
-    }
-
-    #[test]
-    fn a_poll_record_carries_its_op_and_each_notice() {
-        let mut rec = sample();
-        rec.subject.control_op = Some("notice_poll".into());
-        rec.notices = vec![NoticeAudit {
-            id: "ab".repeat(16),
-            kind: "stop".into(),
-            task: Some("cd".repeat(16)),
-        }];
-        let json = canonical_json(&rec).unwrap();
-        assert!(json.contains(r#""control_op":"notice_poll""#), "{json}");
-        let want = format!(
-            r#""notices":[{{"id":"{}","kind":"stop","task":"{}"}}]"#,
-            "ab".repeat(16),
-            "cd".repeat(16)
-        );
-        assert!(json.contains(&want), "{json}");
-        let back: AuditRecord = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.notices, rec.notices);
-        assert_eq!(back.subject.control_op.as_deref(), Some("notice_poll"));
-    }
-
-    #[test]
-    fn a_notice_without_a_task_omits_the_key() {
-        let n = NoticeAudit {
-            id: "ab".repeat(16),
-            kind: "stop".into(),
-            task: None,
+        let full = ControlAudit {
+            component: "egress".into(),
+            generation: u64::MAX,
+            received: Some(5),
+            applied: Some(4),
+            failed: Some(3),
+            failure: Some("still-running".into()),
+            stale: true,
+            added: vec!["task:ab".into()],
+            removed: vec!["agent:hobi".into()],
+            code: Some("generation".into()),
         };
-        assert!(!serde_json::to_string(&n).unwrap().contains("task"));
+        rec.control = Some(Box::new(full.clone()));
+        let json = canonical_json(&rec).unwrap();
+        assert!(
+            json.contains(&format!(
+                r#""control":{{"added":["task:ab"],"applied":4,"code":"generation","component":"egress","failed":3,"failure":"still-running","generation":{},"received":5,"removed":["agent:hobi"],"stale":true}}"#,
+                u64::MAX
+            )),
+            "{json}"
+        );
+        let back: AuditRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.control.as_deref(), Some(&full));
     }
 
     #[test]
@@ -1476,7 +1513,7 @@ mod tests {
                 web: None,
                 launch: None,
                 launch_result: None,
-                notices: Vec::new(),
+                control: None,
                 conversation: None,
                 graph: None,
                 rule: None,

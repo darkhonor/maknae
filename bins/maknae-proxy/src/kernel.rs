@@ -97,6 +97,11 @@ mod tests {
                 expires_at_unix_ms: 9,
                 screen: ScreenRule::Named,
                 attribution: "subject=s; invocation=i".into(),
+                scope: maknae_proto::desired::WorkScope {
+                    uid: me(),
+                    agent: None,
+                    task: None,
+                },
             }
         }
         let fake = start(Duration::ZERO, Arc::new(|_| Some(admit())));

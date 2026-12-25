@@ -225,7 +225,7 @@ variable "transit_mount_path" {
 }
 
 variable "egress_approle_path" {
-  description = "AppRole auth mount for maknae-egress. Must differ from approle_path (maknaed's) and agent_approle_path."
+  description = "AppRole auth mount for maknae-egress. Must differ from approle_path (maknaed's), agent_approle_path, runner_approle_path and proxy_approle_path."
   type        = string
   default     = "maknae-egress-approle"
 
@@ -240,7 +240,7 @@ variable "egress_approle_path" {
 }
 
 variable "runner_approle_path" {
-  description = "AppRole auth mount for the tool runners. Must differ from approle_path (maknaed's), agent_approle_path and egress_approle_path, and equal vault.runner_approle_path in maknae.yaml."
+  description = "AppRole auth mount for the tool runners. Must differ from approle_path (maknaed's), agent_approle_path, egress_approle_path and proxy_approle_path, and equal vault.runner_approle_path in maknae.yaml."
   type        = string
   default     = "maknae-runner-approle"
 
@@ -293,5 +293,52 @@ variable "egress_token_max_ttl" {
   validation {
     condition     = var.egress_token_max_ttl > 0
     error_message = "egress_token_max_ttl must be > 0: an egress token is never unbounded."
+  }
+}
+
+variable "proxy_approle_path" {
+  description = "AppRole auth mount for maknae-proxy. Must differ from approle_path (maknaed's), agent_approle_path, runner_approle_path and egress_approle_path."
+  type        = string
+  default     = "maknae-proxy-approle"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_-]{1,64}$", var.proxy_approle_path))
+    error_message = "proxy_approle_path must be 1-64 bytes of [A-Za-z0-9_-], a bare mount name."
+  }
+  validation {
+    condition     = !contains([var.approle_path, var.agent_approle_path, var.runner_approle_path, var.egress_approle_path], var.proxy_approle_path)
+    error_message = "proxy_approle_path must differ from approle_path, agent_approle_path, runner_approle_path and egress_approle_path: no two login classes share a lease prefix."
+  }
+}
+
+variable "proxy_bind_cidrs" {
+  description = "Addresses maknae-proxy may log in from: binds both its SecretID and its token. Required and never empty: the proxy login is never unbound."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.proxy_bind_cidrs) > 0 && alltrue([for c in var.proxy_bind_cidrs : can(cidrhost(c, 0))])
+    error_message = "proxy_bind_cidrs must name at least one CIDR, each such as 10.0.0.5/32."
+  }
+}
+
+variable "proxy_token_ttl" {
+  description = "maknae-proxy token TTL, in seconds. Default 15m."
+  type        = number
+  default     = 900
+
+  validation {
+    condition     = var.proxy_token_ttl > 0 && var.proxy_token_ttl <= var.proxy_token_max_ttl
+    error_message = "proxy_token_ttl must be > 0 and <= proxy_token_max_ttl."
+  }
+}
+
+variable "proxy_token_max_ttl" {
+  description = "Hard ceiling on a maknae-proxy token's life, in seconds. Never 0. Default 1h."
+  type        = number
+  default     = 3600
+
+  validation {
+    condition     = var.proxy_token_max_ttl > 0
+    error_message = "proxy_token_max_ttl must be > 0: a proxy token is never unbounded."
   }
 }

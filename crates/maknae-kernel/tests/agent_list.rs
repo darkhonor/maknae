@@ -242,6 +242,7 @@ fn world_bound(tag: &str, agents: &[Agent], bindings: &str) -> World {
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
         launching: Default::default(),
+        desired: maknae_kernel::AgentAdmission::none().desired,
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;

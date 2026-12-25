@@ -14,13 +14,14 @@ use maknae_security::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::composition::CatalogNow;
+use crate::desired::guard::{Guard, Tripped};
+use crate::handler::may_respond;
 use crate::handler::{Stamp, TaskStamp};
 use crate::proxy_identity::{
     GrantOrigin, GrantStamp, MintRefusal, ProxyGrant, ProxyIdentities, WebAction,
 };
 use crate::proxy_socket::{host_port, site_host, Stage};
 use crate::run::{rule_audit, Trail};
-use crate::task::{CitedTask, TaskStore};
 
 const NOT_CONFIGURED: &str = "web tools are not configured";
 const NO_SEARCH: &str = "web search is not configured";
@@ -36,7 +37,6 @@ const NOT_MINTED: &str = "web: no identity could be minted";
 const FULL: &str = "web: the proxy identity map is full";
 const UNDECIDED: &str = "web: the decision could not be made";
 const BAD_CONVERSATION: &str = "web: malformed request: conversation id";
-const NOT_WORKING: &str = "web: the cited task is no longer working";
 const NOT_WEB: &str = "web: the verb is not a web verb";
 const DDG_SEARCH: &str = "https://html.duckduckgo.com/html/?q=";
 
@@ -222,7 +222,7 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
     proxies: &ProxyIdentities,
     asker: &Asker,
     ask: WebAsk<'_>,
-    working: &dyn Fn() -> bool,
+    stopped: &mut dyn FnMut() -> Option<Tripped>,
     now: SystemTime,
 ) -> Handled {
     let web_action = ask.web_action();
@@ -268,8 +268,8 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
         let why = format!("unhonorable obligation: {}", u.0);
         return h.refused(Stage::Policy.as_str(), why);
     }
-    if !working() {
-        return h.refused("task", NOT_WORKING);
+    if let Some(tripped) = stopped() {
+        return h.refused("task", stopped_reason(tripped));
     }
     let mut id = [0u8; 16];
     if maknae_crypto::random::fill(&mut id).is_err() {
@@ -306,6 +306,10 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
         invocation,
     };
     h
+}
+
+fn stopped_reason(tripped: Tripped) -> String {
+    format!("stopped ({})", tripped.name())
 }
 
 /// `base` stamped with the outcome, role, rule, target and web block of `h`.
@@ -346,14 +350,8 @@ pub(crate) struct WebDeciding<P> {
     pub(crate) proxies: Arc<ProxyIdentities>,
     pub(crate) lane: Lane,
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
-    pub(crate) cited: Option<CitedTask>,
-    pub(crate) tasks: Arc<TaskStore>,
+    pub(crate) guard: Guard,
     pub(crate) timeout: Duration,
-}
-
-/// Whether the cited task, if any, is still working in the run it was cited in.
-pub(crate) fn still_working(cited: Option<&CitedTask>, tasks: &TaskStore) -> bool {
-    cited.is_none_or(|task| tasks.while_working(task, || ()).is_some())
 }
 
 /// Every refusal is answered `Unauthorized` once its record is durable.
@@ -404,44 +402,56 @@ pub(crate) async fn serve_web_verb<S, E, P>(
         authorizer,
         web,
         proxies,
-        cited,
-        tasks,
+        mut guard,
         timeout,
         ..
     } = deciding;
-    let handled = crate::mutation::blocking(trail.uid, timeout, move || {
+    let decided = crate::mutation::blocking(trail.uid, timeout, move || {
         let ask = match web_action {
             WebAction::Fetch => WebAsk::Fetch(asked.expose()),
             WebAction::Search => WebAsk::Search(asked.expose()),
         };
-        handle(
+        let handled = handle(
             &*authorizer,
             web.as_deref(),
             &proxies,
             &asker,
             ask,
-            &|| still_working(cited.as_ref(), &tasks),
+            &mut || guard.check(),
             SystemTime::now(),
-        )
+        );
+        (handled, guard)
     })
-    .await
-    .unwrap_or_else(|_| Handled::new(action));
-    let rec = recorded(base(conversation), &handled);
-    match handled.outcome {
-        Outcome::Refused { .. } => trail.unauthorized(stream, &rec).await,
-        Outcome::Permitted { payload, .. } => {
-            trail
-                .deliver(
-                    stream,
-                    &rec,
-                    *payload,
-                    handled.role,
-                    handled.rule.as_ref(),
-                    action,
-                )
-                .await;
-        }
+    .await;
+    let Ok((handled, mut guard)) = decided else {
+        let rec = recorded(base(conversation), &Handled::new(action));
+        return trail.unauthorized(stream, &rec).await;
+    };
+    let rec = recorded(base(conversation.clone()), &handled);
+    let (role, rule) = (handled.role, handled.rule.clone());
+    let payload = match handled.outcome {
+        Outcome::Refused { .. } => return trail.unauthorized(stream, &rec).await,
+        Outcome::Permitted { payload, .. } => payload,
+    };
+    if !may_respond(trail.record_bounded(&rec).await) {
+        return;
     }
+    if let Some(tripped) = guard.check() {
+        let stopped = Handled {
+            outcome: Outcome::Refused {
+                stage: "task",
+                reason: stopped_reason(tripped),
+                posture: UNAUTHORIZED,
+            },
+            ..handled
+        };
+        return trail
+            .unauthorized(stream, &recorded(base(conversation), &stopped))
+            .await;
+    }
+    trail
+        .reply_recorded(stream, *payload, role, rule.as_ref(), action)
+        .await;
 }
 
 #[cfg(test)]
@@ -525,7 +535,7 @@ mod tests {
         asker: &Asker,
         ask: WebAsk<'_>,
     ) -> Handled {
-        handle(pdp, web, proxies, asker, ask, &|| true, now())
+        handle(pdp, web, proxies, asker, ask, &mut || None, now())
     }
 
     fn permitted(h: Handled) -> (ProxyIdentityHex, std::net::SocketAddr, String, u64, u64) {
@@ -568,6 +578,7 @@ mod tests {
             Arc::clone(ids),
             Some(Arc::new(web)),
             Duration::from_secs(5),
+            crate::desired::guard::Guards::unstopped(),
         )
     }
 
@@ -647,6 +658,7 @@ mod tests {
             tasker: format!("users/{}", nobody()),
             root: format!("users/{}", nobody()),
             start: 0,
+            run: 1,
         };
         let agent = AgentId::parse("hobi").unwrap();
         let asker = Asker {
@@ -732,6 +744,7 @@ mod tests {
             Arc::clone(&ids),
             None,
             Duration::from_secs(5),
+            crate::desired::guard::Guards::unstopped(),
         );
         assert_eq!(
             refused_at(&unconfigured, &identity, "example.com", 443)
@@ -1117,7 +1130,7 @@ mod tests {
                 &ids,
                 &client(),
                 WebAsk::Fetch("https://example.com/"),
-                &|| true,
+                &mut || None,
                 now(),
             )
         };
@@ -1163,7 +1176,7 @@ mod tests {
             &ids,
             &client(),
             WebAsk::Fetch("https://example.com/"),
-            &|| true,
+            &mut || None,
             UNIX_EPOCH + Duration::from_secs(i64::MAX as u64 - 1),
         );
         assert_eq!(refusal(&h), Some(("unavailable", NO_EXPIRY, "unavailable")));
@@ -1342,34 +1355,47 @@ mod tests {
     fn a_task_stopped_before_the_decision_gets_no_identity() {
         let (_g, pdp) = pdp();
         let ids = ProxyIdentities::new(64, 64);
-        let store = TaskStore::new();
+        let store = Arc::new(crate::task::TaskStore::new());
         let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
+        let hobi = AgentId::parse("hobi").unwrap();
+        let desired =
+            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+                .unwrap();
+        let view = crate::enrollment::FixedEnrollment([(hobi.clone(), 2001)].into());
+        let guards = crate::desired::guard::Guards::new(
+            Arc::new(desired),
+            Arc::clone(&store),
+            Arc::new(view),
+        );
+        let mut guard = guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(&cited)));
         let asker = Asker {
             uid: 2001,
-            stamped: Some((AgentId::parse("hobi").unwrap(), Some(TaskStamp::of(&cited)))),
+            stamped: Some((hobi.clone(), Some(TaskStamp::of(&cited)))),
             ..client()
         };
-        let fetch = |cited: Option<&CitedTask>| {
+        let mut fetch = || {
             handle(
                 &*pdp,
                 Some(&web(None)),
                 &ids,
                 &asker,
                 WebAsk::Fetch("https://example.com/"),
-                &|| still_working(cited, &store),
+                &mut || guard.check(),
                 now(),
             )
         };
-        assert!(refusal(&fetch(Some(&cited))).is_none());
+        assert!(refusal(&fetch()).is_none());
         assert_eq!(ids.len(), 1);
         store
             .stop(&cited.signed.task.task_id, &maknae_proto::Tasker::Uid(1000))
             .unwrap();
-        let h = fetch(Some(&cited));
-        assert_eq!(refusal(&h), Some(("task", NOT_WORKING, "unauthorized")));
+        let h = fetch();
+        assert_eq!(
+            refusal(&h),
+            Some(("task", "stopped (task-closed)", "unauthorized"))
+        );
         assert_eq!(h.role, Some("user"));
         assert_eq!(ids.len(), 1);
-        assert!(still_working(None, &store));
     }
 
     #[derive(Default)]
@@ -1415,8 +1441,7 @@ mod tests {
             proxies: Arc::clone(&ids),
             lane: Lane::Local,
             stamped: None,
-            cited: None,
-            tasks: Arc::new(TaskStore::new()),
+            guard: crate::desired::guard::Guards::unstopped().guard(nobody(), None, None),
             timeout: Duration::from_secs(5),
         };
         let (mut ours, mut theirs) = tokio::io::duplex(1 << 16);
@@ -1436,5 +1461,133 @@ mod tests {
             ("deny", NOT_WEB)
         );
         assert!(ids.is_empty());
+    }
+
+    /// A recorder that runs `then` as it appends the permit record.
+    struct HoldsThePermit {
+        recs: Recorder,
+        then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl AuditEmit for HoldsThePermit {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
+        {
+            if rec.outcome.reason == "authorized" {
+                if let Some(then) = self.then.lock().unwrap().take() {
+                    then();
+                }
+            }
+            self.recs.emit(rec)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_web_identity_is_not_released_once_its_runs_cut_has_retired() {
+        use tokio::io::AsyncReadExt;
+        let (_g, pdp) = pdp();
+        let desired = Arc::new(
+            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+                .unwrap(),
+        );
+        let store = Arc::new(crate::task::TaskStore::new().with_cut_log(desired.clone()));
+        let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
+        let hobi = AgentId::parse("hobi").unwrap();
+        let view = Arc::new(crate::enrollment::FixedEnrollment(
+            [(hobi.clone(), 2001)].into(),
+        ));
+        let guards = crate::desired::guard::Guards::new(
+            Arc::clone(&desired),
+            Arc::clone(&store),
+            view.clone(),
+        );
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let then = {
+            let (store, desired, retired) = (
+                Arc::clone(&store),
+                Arc::clone(&desired),
+                Arc::clone(&retired),
+            );
+            let id = cited.signed.task.task_id;
+            move || {
+                store.stop(&id, &maknae_proto::Tasker::Uid(1000)).unwrap();
+                desired.refresh(&store, &*view);
+                let empty = desired.kernel().borrow().is_empty();
+                retired.store(empty, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let emit = Arc::new(HoldsThePermit {
+            recs: Recorder::default(),
+            then: std::sync::Mutex::new(Some(Box::new(then))),
+        });
+        let cfg = maknae_config::transport_from_section(None).unwrap();
+        let seq = maknae_audit_append::Seq::new();
+        let au = serde_json::json!({});
+        let trail = Trail {
+            emit: &emit,
+            cfg: &cfg,
+            class: maknae_proto::FrameClass::Attempt,
+            host: "h",
+            socket: "s",
+            uid: 2001,
+            peer_uri: None,
+            peer_user: None,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au,
+            unseen: std::sync::Mutex::new(None),
+        };
+        let stamp = TaskStamp::of(&cited);
+        let deciding = WebDeciding {
+            authorizer: Arc::clone(&pdp),
+            web: Some(Arc::new(web(None))),
+            proxies: Arc::new(ProxyIdentities::new(64, 64)),
+            lane: Lane::Local,
+            stamped: Some((hobi.clone(), Some(stamp.clone()))),
+            guard: guards.guard(2001, Some(&hobi), Some(&stamp)),
+            timeout: Duration::from_secs(5),
+        };
+        let verb = Verb::WebFetch {
+            url: SecretText::new("https://example.com/"),
+            conversation: None,
+        };
+        let (mut ours, mut theirs) = tokio::io::duplex(1 << 16);
+        serve_web_verb(&mut ours, &trail, verb, deciding).await;
+        drop(ours);
+        let mut written = Vec::new();
+        theirs.read_to_end(&mut written).await.unwrap();
+        assert!(
+            retired.load(std::sync::atomic::Ordering::SeqCst),
+            "the stop's cut has retired before the release"
+        );
+        let (_, body) = maknae_proto::read_frame_zeroizing(
+            &mut written.as_slice(),
+            &maknae_proto::FrameCaps::responses(1 << 16),
+        )
+        .await
+        .unwrap();
+        let answer = maknae_proto::decode_response(&body).unwrap();
+        assert!(
+            matches!(&answer.result, maknae_proto::RespResult::Err(e)
+                if e.code == maknae_proto::ProtoErrCode::Unauthorized),
+            "{answer:?}"
+        );
+        let said: Vec<_> = emit
+            .recs
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| (r.outcome.result.clone(), r.outcome.reason.clone()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("permit".to_owned(), "authorized".to_owned()),
+                ("deny".to_owned(), "stopped (task-closed)".to_owned())
+            ]
+        );
     }
 }

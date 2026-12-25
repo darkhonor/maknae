@@ -254,8 +254,20 @@ fn world_under(
     ));
     let clock = Arc::new(ManualClock::at(T0));
     let blobs = MemTaskBlobs::default();
-    let tasks =
-        Arc::new(TaskStore::open(Box::new(blobs.clone()), clock.clone()).expect("an empty store"));
+    let desired = Arc::new(
+        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), 1)
+            .expect("an empty control store"),
+    );
+    let tasks = Arc::new(
+        TaskStore::open(Box::new(blobs.clone()), clock.clone())
+            .expect("an empty store")
+            .with_cut_log(Arc::clone(&desired) as Arc<dyn maknae_kernel::CutLog>),
+    );
+    maknae_kernel::desired::follow_once(
+        &desired,
+        &tasks,
+        Arc::new(maknae_kernel::SnapshotEnrollment(Arc::clone(&pdp))),
+    );
     let board_blobs = MemTaskBlobs::default();
     let board = maknae_kernel::BoardStore::open(Box::new(board_blobs.clone()), clock.clone())
         .expect("an empty board");
@@ -276,6 +288,7 @@ fn world_under(
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
         launching: Default::default(),
+        desired,
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -589,6 +602,7 @@ impl World {
                 pulls: maknae_kernel::AgentAdmission::none().pulls,
                 launches: std::sync::Arc::default(),
                 launching: Default::default(),
+                desired: maknae_kernel::AgentAdmission::none().desired,
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -2893,7 +2907,8 @@ impl maknae_kernel::CatalogNow for HoldsTheFirstPin {
 }
 
 /// A second call cites the task while the first holds hobi's decision slot; the task stops
-/// before the second is decided, so only the first, decided before the stop, is sealed.
+/// before either is ordered, so the first, though decided, is refused before its order and
+/// the second is refused at its decision.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
     let mut w = tool_world("tool771-stopped-waiting");
@@ -2939,12 +2954,18 @@ async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
     w.store().stop(&id, &Tasker::Uid(w.me)).unwrap();
     release.send(()).unwrap();
     let first = first.await.unwrap();
-    assert!(
-        matches!(first, Some(RespResult::Ok(Payload::RunStarted { .. }))),
-        "{first:?} {:?}",
-        reasons(&first_records)
+    assert!(first.as_ref().is_some_and(unauthorized), "{first:?}");
+    let decided: Vec<_> = tool_records(&first_records)
+        .iter()
+        .map(|r| (r.outcome.result.clone(), r.outcome.reason.clone()))
+        .collect();
+    assert_eq!(
+        decided.last().map(|(r, why)| (r.as_str(), why.as_str())),
+        Some(("deny", "tool.invoke: the cited task is no longer working")),
+        "{decided:?}"
     );
-    assert_eq!(runner.seen(|s| s.orders.len()), 1);
+    assert_eq!(decided[0].0, "permit", "{decided:?}");
+    assert_eq!(runner.seen(|s| s.orders.len()), 0);
     let second = second.await.unwrap();
     assert!(second.as_ref().is_some_and(unauthorized), "{second:?}");
     let recs = tool_records(&second_records);
@@ -3838,6 +3859,66 @@ async fn a_started_task_is_delivered_fresh_until_a_request_cites_it() {
             ));
         }
     }
+}
+
+#[tokio::test]
+async fn a_claim_names_its_run_and_a_released_task_a_higher_one() {
+    let w = world("claim-run", "user", true);
+    let id = w.submit("hobi", "a").await;
+    let run = |answer| match answer {
+        RespResult::Ok(Payload::TaskDelivered(d)) => d.run,
+        other => panic!("claim: {other:?}"),
+    };
+    assert_eq!(run(w.agent("hobi", CLAIM, None).await), 1);
+    w.store().mark_unenrolled(&containing(&w, &[w.me]));
+    w.store().sweep();
+    assert_eq!(w.store().record(&id).unwrap().state, TaskState::Held);
+    w.store().release(&id, &everyone()).unwrap();
+    assert_eq!(run(w.agent("hobi", CLAIM, None).await), 2);
+}
+
+#[tokio::test]
+async fn a_claim_whose_run_is_stopped_before_its_delivery_is_written_is_refused() {
+    let w = world("claim-stopped", "user", true);
+    let id = w.submit("hobi", "a").await;
+    let records = Records::new(0);
+    let (store, desired) = (Arc::clone(&w.agents.tasks), Arc::clone(&w.agents.desired));
+    let (view, me) = (Arc::clone(&w.agents.view), w.me);
+    let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&retired);
+    records.during("delivered", move || {
+        store.stop(&id, &Tasker::Uid(me)).unwrap();
+        desired.refresh(&store, &*view);
+        let hobi = maknae_kernel::desired::Component::Agent {
+            agent: hobi(),
+            uid: HOBI_UID,
+        };
+        let generation = desired.member(&hobi).unwrap().borrow().generation;
+        desired.acknowledged(
+            &hobi,
+            &maknae_proto::desired::Ack {
+                epoch: desired.epoch(),
+                received: generation,
+                applied: maknae_proto::desired::Applied::Through(generation),
+            },
+        );
+        desired.refresh(&store, &*view);
+        seen.store(
+            desired.kernel().borrow().is_empty(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    });
+    let got = w.agent_with("hobi", CLAIM, None, &records).await;
+    assert!(
+        retired.load(std::sync::atomic::Ordering::SeqCst),
+        "the stop's cut has retired before the delivery"
+    );
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    let said = reasons(&records);
+    assert!(
+        said.iter().any(|r| r == "deny stopped (task-closed)"),
+        "{said:?}"
+    );
 }
 
 #[tokio::test]
@@ -4741,7 +4822,11 @@ fn prompt(subpath: &str) -> Verb {
 }
 
 impl World {
-    async fn prompt_as_hobi(&self, wiring: Wiring, records: &Arc<Records>) -> Option<RespResult> {
+    async fn prompt_as_hobi<E: maknae_audit_append::AuditEmit + Send + Sync + 'static>(
+        &self,
+        wiring: Wiring,
+        records: &Arc<E>,
+    ) -> Option<RespResult> {
         let _shared = STORE.read().await;
         let mut session = maknae_kernel::SessionRecord::for_test(HOBI_UID, Some("hobi-svc".into()))
             .with_session_id(473);
@@ -5735,6 +5820,9 @@ impl maknae_kernel::EnrollmentView for LoadChangesAfter {
     }
     fn contained(&self, uid: u32) -> bool {
         self.inner.contained(uid)
+    }
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.inner.contained_uids()
     }
     fn unresolved(&self, uid: u32) -> bool {
         self.inner.unresolved(uid)
@@ -7709,6 +7797,9 @@ mod board {
         fn contained(&self, uid: u32) -> bool {
             self.inner.contained(uid)
         }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            self.inner.contained_uids()
+        }
         fn contained_among(
             &self,
             uids: &std::collections::BTreeSet<u32>,
@@ -8153,6 +8244,9 @@ mod board {
             }
             fn contained(&self, uid: u32) -> bool {
                 self.inner.contained(uid)
+            }
+            fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+                self.inner.contained_uids()
             }
             fn unresolved(&self, uid: u32) -> bool {
                 self.inner.unresolved(uid)
@@ -10868,109 +10962,37 @@ mod board {
     }
 }
 
-fn stops(w: &World) -> Vec<Option<TaskId>> {
-    w.store()
-        .notices_for(&hobi())
-        .iter()
-        .map(|n| n.task)
-        .collect()
-}
-
-async fn stopped(w: &World, id: &TaskId) {
-    match w.ask(Verb::TaskStop { task: r(id) }).await {
-        RespResult::Ok(Payload::TaskAcknowledged(v)) => {
-            assert_eq!(v.close, Some(TaskClose::Stopped));
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(stops(w), [Some(*id)]);
-}
-
-#[tokio::test]
-async fn a_stop_is_retired_by_the_next_claim() {
-    let w = world("stop-retired-claim", "user", true);
-    let first = w.submit("hobi", "a").await;
-    let next = w.submit("hobi", "b").await;
-    assert_eq!(w.claimed("hobi").await, first);
-    stopped(&w, &first).await;
-    assert_eq!(w.claimed("hobi").await, next);
-    assert!(stops(&w).is_empty());
-}
-
-#[tokio::test]
-async fn a_stop_is_retired_by_the_next_heartbeat() {
-    let w = world("stop-retired-beat", "user", true);
-    let id = w.submit("hobi", "a").await;
-    assert_eq!(w.claimed("hobi").await, id);
-    stopped(&w, &id).await;
-    w.beat("hobi", 0).await;
-    assert!(stops(&w).is_empty());
-}
-
-#[tokio::test]
-async fn a_claim_answered_idle_by_the_standing_check_still_retires() {
-    let w = world("stop-retired-undecided", "user", true);
-    let mine = w.mine("hobi");
-    w.working(&mine);
-    w.store().stop(&mine, &Tasker::Uid(w.me)).unwrap();
-    assert_eq!(stops(&w), [Some(mine)]);
-    w.anothers("hobi");
-    common::write_0640(
-        &maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings,
-        &format!(
-            "schema_version: 1\nbindings:\n  user: [\"{}\", \"sentinel-746-no-such-user\"]\n",
-            w.user
-        ),
-    );
-    w.pdp.baseline().reload_from_file().unwrap();
-    let records = Records::new(0);
-    let resp = w.agent_response_with("hobi", CLAIM, &records).await;
-    assert!(
-        matches!(resp.result, RespResult::Ok(Payload::TaskIdle)),
-        "{resp:?}"
-    );
-    assert!(task_records(&records)
-        .pop()
-        .unwrap()
-        .outcome
-        .reason
-        .starts_with("idle: the tasker's standing could not be decided: "));
-    assert!(stops(&w).is_empty());
-}
-
-#[tokio::test]
-async fn a_stale_stop_is_retired_by_the_first_permitted_claim_after_release() {
-    let w = world("stop-stale-release", "user", true);
-    let id = w.submit("hobi", "a").await;
-    assert_eq!(w.claimed("hobi").await, id);
-    stopped(&w, &id).await;
-    let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
-    let bound = std::fs::read_to_string(&bindings).unwrap();
-    common::write_0640(
-        &bindings,
-        &format!("{bound}  adversary: [{{uid: {HOBI_UID}}}]\n"),
-    );
-    w.pdp.baseline().reload_from_file().unwrap();
-    let records = Records::new(0);
-    let refused = w.agent_with("hobi", CLAIM, None, &records).await;
-    assert!(refused.as_ref().is_none_or(unauthorized), "{refused:?}");
-    assert_eq!(stops(&w), [Some(id)], "a refused claim retires nothing");
-    common::write_0640(&bindings, &bound);
-    w.pdp.baseline().reload_from_file().unwrap();
-    assert!(w.claim("hobi").await.is_none());
-    assert!(stops(&w).is_empty());
-}
-
 mod control_plane {
     use super::*;
-    use maknae_proto::{AgentNotice, ControlResponse, FrameClass, Notice, ProtoError};
+    use maknae_proto::desired::{AgentResource, TaskRun};
+    use maknae_proto::{FrameClass, ProtoError};
 
-    type Polled = Result<Vec<Notice<AgentNotice>>, ProtoError>;
+    /// What a state reply names stopped, or its refusal.
+    type Polled = Result<Vec<AgentResource>, ProtoError>;
+
+    /// A tasker's stop of `id`, and the state it gives published.
+    async fn stopped(w: &World, id: &TaskId) {
+        match w.ask(Verb::TaskStop { task: r(id) }).await {
+            RespResult::Ok(Payload::TaskAcknowledged(v)) => {
+                assert_eq!(v.close, Some(TaskClose::Stopped));
+            }
+            other => panic!("{other:?}"),
+        }
+        published(w);
+    }
+
+    fn published(w: &World) {
+        w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
+    }
 
     fn poll_body() -> Vec<u8> {
         maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
             protocol_version: maknae_proto::PROTOCOL_VERSION,
-            verb: maknae_proto::ControlVerb::NoticePoll {},
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
         })
         .unwrap()
     }
@@ -10979,12 +11001,12 @@ mod control_plane {
         (FrameClass::Control, poll_body())
     }
 
-    async fn reply_of(raw: &[u8]) -> Option<ControlResponse<AgentNotice>> {
+    async fn reply_of(raw: &[u8]) -> Option<maknae_proto::StateResponse> {
         if raw.is_empty() {
             return None;
         }
         let caps = maknae_proto::FrameCaps {
-            control: maknae_proto::control_reply_cap::<AgentNotice>(),
+            control: maknae_proto::control_state_cap(),
             attempt: 0,
             prompt: 0,
             launch_input: 0,
@@ -10996,7 +11018,7 @@ mod control_plane {
         assert_eq!(class, FrameClass::Control);
         assert!(cursor.is_empty(), "one frame only");
         match maknae_proto::decode_control_down(&body).expect("a control frame") {
-            maknae_proto::ControlDown::Reply(reply) => Some(reply),
+            maknae_proto::ControlDown::State(reply) => Some(reply),
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
         }
     }
@@ -11232,7 +11254,7 @@ mod control_plane {
         async fn poll_with(&self, agent: &str, records: &Arc<Records>) -> Option<Polled> {
             reply_of(&self.control_raw(agent, poll_frame(), records).await)
                 .await
-                .map(|r| r.result)
+                .map(|r| r.result.map(|s| s.stopped))
         }
 
         async fn poll(&self, agent: &str) -> Polled {
@@ -11250,16 +11272,12 @@ mod control_plane {
         }
     }
 
-    fn stop_for(id: TaskId) -> Vec<(Option<TaskId>, AgentNotice)> {
-        vec![(Some(id), AgentNotice::Stop)]
+    fn stop_for(id: TaskId) -> Vec<AgentResource> {
+        vec![AgentResource::Task(TaskRun { task: id, run: 1 })]
     }
 
-    fn shape(polled: Polled) -> Vec<(Option<TaskId>, AgentNotice)> {
-        polled
-            .expect("notices")
-            .into_iter()
-            .map(|n| (n.task, n.body))
-            .collect()
+    fn shape(polled: Polled) -> Vec<AgentResource> {
+        polled.expect("a state")
     }
 
     #[tokio::test]
@@ -11269,23 +11287,14 @@ mod control_plane {
         assert_eq!(w.claimed("hobi").await, id);
         assert_eq!(shape(w.poll("hobi").await), []);
         stopped(&w, &id).await;
-        let first = w.poll("hobi").await.unwrap();
-        assert_eq!(
-            first
-                .iter()
-                .map(|n| (n.task, n.body.clone()))
-                .collect::<Vec<_>>(),
-            stop_for(id)
-        );
-        let again = w.poll("hobi").await.unwrap();
-        assert_eq!(again, first, "offered until retired, under the same id");
-        assert!(w.claim("hobi").await.is_none());
-        assert_eq!(shape(w.poll("hobi").await), []);
+        let first = shape(w.poll("hobi").await);
+        assert_eq!(first, stop_for(id));
+        assert_eq!(shape(w.poll("hobi").await), first, "offered until applied");
         assert_eq!(shape(w.poll("suga").await), [], "only its own agent's");
     }
 
     #[tokio::test]
-    async fn a_notice_poll_never_renews_the_lease() {
+    async fn a_state_poll_never_renews_the_lease() {
         let w = world("ctl-no-renew", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
@@ -11303,7 +11312,7 @@ mod control_plane {
     }
 
     #[tokio::test]
-    async fn a_working_task_whose_loop_is_stalled_lapses_agent_lost_while_notice_polls_continue() {
+    async fn a_working_task_whose_loop_is_stalled_lapses_agent_lost_while_state_polls_continue() {
         let w = world("ctl-stalled", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
@@ -11313,6 +11322,7 @@ mod control_plane {
             at += 5;
             w.clock.set(at);
             w.store().sweep();
+            published(&w);
             let polled = w.poll("hobi").await;
             if at <= T0 + lease {
                 assert_eq!(shape(polled), [], "at {at}: the lease still holds");
@@ -11328,22 +11338,25 @@ mod control_plane {
     }
 
     #[tokio::test]
-    async fn a_contained_agents_poll_is_refused_unauthorized_and_recorded() {
+    async fn a_contained_agents_poll_is_never_answered_unauthorized_while_it_is_enrolled() {
         let w = world("ctl-contained", "user", true);
         w.bind_hobi_as(&format!("adversary: [{{uid: {HOBI_UID}}}]"));
-        let records = Records::new(0);
-        assert_eq!(
-            w.poll_with("hobi", &records).await,
-            Some(Err(unauthorized_reply()))
-        );
-        assert_eq!(
-            said(&records),
-            one("agent.control", "deny", "subject contained: role=adversary")
-        );
-        let rec = records.snapshot().pop().unwrap();
-        assert_eq!(rec.subject.role.as_deref(), Some("adversary"));
-        assert_eq!(rec.subject.control_op.as_deref(), Some("notice_poll"));
-        assert!(rec.notices.is_empty());
+        published(&w);
+        for _ in 0..2 {
+            let records = Records::new(0);
+            assert_eq!(
+                w.poll_with("hobi", &records).await,
+                Some(Ok(vec![AgentResource::Agent]))
+            );
+            assert_eq!(
+                said(&records),
+                one("agent.control", "deny", "subject contained: role=adversary")
+            );
+            let rec = records.snapshot().pop().unwrap();
+            assert_eq!(rec.subject.role.as_deref(), Some("adversary"));
+            assert_eq!(rec.subject.control_op.as_deref(), Some("state_poll"));
+            assert!(rec.control.is_some());
+        }
     }
 
     #[tokio::test]
@@ -11453,7 +11466,11 @@ mod control_plane {
         let records = Records::new(0);
         let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
             protocol_version: maknae_proto::PROTOCOL_VERSION + 1,
-            verb: maknae_proto::ControlVerb::NoticePoll {},
+            verb: maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
         })
         .unwrap();
         let raw = w
@@ -11551,7 +11568,7 @@ mod control_plane {
             said(&records),
             one("agent.control", "deny", "unhonorable obligation: notify")
         );
-        assert!(records.snapshot().pop().unwrap().notices.is_empty());
+        assert!(records.snapshot().pop().unwrap().control.is_none());
     }
 
     #[tokio::test]
@@ -11685,7 +11702,6 @@ mod control_plane {
         assert_eq!(w.poll_with("hobi", &records).await, None);
         assert_eq!(said(&records).len(), 1);
         assert_eq!(said(&records)[0].1, "permit");
-        assert_eq!(stops(&w), [Some(id)], "nothing released, nothing retired");
 
         w.bind_hobi_as(&format!("adversary: [{{uid: {HOBI_UID}}}]"));
         let records = Records::new(2);
@@ -11764,13 +11780,13 @@ mod control_plane {
                 ),
             ]
         );
-        assert_eq!(polls[1].subject.control_op.as_deref(), Some("notice_poll"));
-        assert_eq!(polls[1].notices, polls[0].notices);
-        assert_eq!(polls[1].notices.len(), 1);
+        assert_eq!(polls[1].subject.control_op.as_deref(), Some("state_poll"));
+        assert!(polls[1].control.is_some());
+        assert_eq!(polls[1].control, polls[0].control);
         assert_eq!(
-            stops(&w),
-            [Some(id)],
-            "an undelivered Stop is offered again"
+            shape(w.poll("hobi").await),
+            stop_for(id),
+            "an undelivered state is offered again"
         );
     }
 
@@ -11780,7 +11796,11 @@ mod control_plane {
         let req = maknae_kernel::build_control_request(
             HOBI_UID,
             &hobi(),
-            &maknae_proto::ControlVerb::NoticePoll {},
+            &maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
             maknae_security::Lane::Local,
         );
         match maknae_security::Authorizer::decide(&*w.pdp, &req) {
@@ -11800,38 +11820,174 @@ mod control_plane {
         assert_eq!(said(&records), one("agent.control", "permit", "authorized"));
     }
 
+    fn polls(records: &Records) -> Vec<(String, String, String, Option<String>)> {
+        records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .map(|r| {
+                (
+                    r.outcome.result,
+                    r.outcome.reason,
+                    r.outcome.posture,
+                    r.subject.control_op,
+                )
+            })
+            .collect()
+    }
+
+    fn state_poll_record(
+        result: &str,
+        why: &str,
+        posture: &str,
+    ) -> Vec<(String, String, String, Option<String>)> {
+        vec![(
+            result.into(),
+            why.into(),
+            posture.into(),
+            Some("state_poll".into()),
+        )]
+    }
+
+    async fn state_of(raw: &[u8]) -> maknae_proto::StateResponse {
+        let caps = maknae_proto::FrameCaps {
+            control: maknae_proto::control_state_cap(),
+            attempt: 0,
+            prompt: 0,
+            launch_input: 0,
+        };
+        let mut cursor = raw;
+        let (class, body) = maknae_proto::read_frame_zeroizing(&mut cursor, &caps)
+            .await
+            .expect("one control frame");
+        assert_eq!(class, FrameClass::Control);
+        assert!(cursor.is_empty(), "one frame only");
+        match maknae_proto::decode_control_down(&body).expect("a control frame") {
+            maknae_proto::ControlDown::State(state) => state,
+            other => panic!("not a state: {other:?}"),
+        }
+    }
+
+    fn generations(records: &Records) -> Vec<Option<u64>> {
+        records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .map(|r| r.control.map(|c| c.generation))
+            .collect()
+    }
+
     #[tokio::test]
-    async fn a_poll_record_names_each_notice_and_never_more() {
+    async fn an_enrolled_agents_state_poll_is_answered_with_its_state_under_its_own_operation() {
+        let w = world("ctl-state-served", "user", true);
+        let records = Records::new(0);
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
+        assert!(state.stopped.is_empty(), "{state:?}");
+        assert_eq!(
+            polls(&records),
+            state_poll_record("permit", "authorized", "authorized")
+        );
+        assert_eq!(generations(&records), [Some(state.generation)]);
+    }
+
+    #[tokio::test]
+    async fn a_state_poll_names_a_stopped_task() {
+        let w = world("ctl-state-stopped", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        stopped(&w, &id).await;
+        let records = Records::new(0);
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
+        assert_eq!(
+            state.stopped,
+            [maknae_proto::desired::AgentResource::Task(
+                maknae_proto::desired::TaskRun { task: id, run: 1 }
+            )]
+        );
+        assert_eq!(
+            polls(&records),
+            state_poll_record("permit", "authorized", "authorized")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_contained_agents_state_poll_is_denied_and_answered_with_its_stop() {
+        let w = world("ctl-state-contained", "user", true);
+        w.bind_hobi_as(&format!("adversary: [{{uid: {HOBI_UID}}}]"));
+        published(&w);
+        let records = Records::new(0);
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
+        assert_eq!(state.stopped, [maknae_proto::desired::AgentResource::Agent]);
+        assert_eq!(
+            polls(&records),
+            state_poll_record("deny", "subject contained: role=adversary", "unauthorized")
+        );
+        assert_eq!(generations(&records), [Some(state.generation)]);
+        let rec = records.snapshot().pop().unwrap();
+        assert_eq!(rec.subject.role.as_deref(), Some("adversary"));
+    }
+
+    #[tokio::test]
+    async fn an_unenrolled_agents_state_poll_is_refused_unauthorized_and_releases_no_state() {
+        let w = world("ctl-state-unenrolled", "user", true);
+        let (session, gate) = w.control_session("hobi");
+        std::fs::remove_file(
+            w.root
+                .join(maknae_config::AGENTS_DIR)
+                .join("hobi")
+                .join(maknae_config::ENROLLMENT_FILE),
+        )
+        .unwrap();
+        w.pdp.baseline().reload_from_file().unwrap();
+        let records = Records::new(0);
+        let raw = w
+            .frame_as(
+                Arc::clone(&w.pdp),
+                session,
+                gate,
+                Some(poll_frame()),
+                &records,
+            )
+            .await;
+        assert_eq!(
+            reply_of(&raw).await.map(|r| r.result),
+            Some(Err(unauthorized_reply()))
+        );
+        assert_eq!(
+            polls(&records),
+            state_poll_record(
+                "deny",
+                &format!("agent channel: uid {HOBI_UID} is not enrolled agent hobi"),
+                "unauthorized"
+            )
+        );
+        assert_eq!(generations(&records), [None]);
+    }
+
+    #[tokio::test]
+    async fn a_poll_record_names_the_agent_and_the_state_and_no_task() {
         let w = world("ctl-record", "user", true);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
         stopped(&w, &id).await;
         let records = Records::new(0);
-        let notices = w.poll_with("hobi", &records).await.unwrap().unwrap();
+        let raw = w.control_raw("hobi", poll_frame(), &records).await;
+        let state = state_of(&raw).await.result.expect("a state");
         let rec = records
             .snapshot()
             .into_iter()
             .find(|r| r.event == "request")
             .unwrap();
         assert_eq!(rec.action, "agent.control");
-        assert_eq!(rec.subject.control_op.as_deref(), Some("notice_poll"));
+        assert_eq!(rec.subject.control_op.as_deref(), Some("state_poll"));
         assert_eq!(rec.subject.agent.as_deref(), Some("hobi"));
         assert_eq!(rec.subject.task_id, None);
         assert_eq!(rec.subject.tasker, None);
         assert_eq!(rec.object, None);
-        assert_eq!(
-            rec.notices,
-            vec![maknae_audit_append::NoticeAudit {
-                id: notices[0].id.to_string(),
-                kind: "stop".into(),
-                task: Some(id.to_string()),
-            }]
-        );
-        assert_eq!(rec.notices[0].id.len(), 32);
-        assert!(rec.notices[0]
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(rec.control.map(|c| c.generation), Some(state.generation));
     }
 }
 
@@ -11898,7 +12054,7 @@ mod reattach_874 {
     use super::*;
     use crate::runner::{Runner, Script, Up};
     use maknae_proto::launch_wire::{LaunchInputsWire, OutputStream, WireExit};
-    use maknae_proto::run_order::{RunDown, RunOutput};
+    use maknae_proto::run_order::RunOutput;
 
     impl World {
         /// One request on the agent channel as `agent`, its connection left open.
@@ -11913,9 +12069,23 @@ mod reattach_874 {
             tokio::task::JoinHandle<()>,
             Vec<u8>,
         ) {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let serving = self.agent_serve(agent, server, records);
+            (client, serving, request_body(verb, task))
+        }
+
+        /// Serves one agent-channel connection as `agent` on `server`.
+        fn agent_serve<S>(
+            &self,
+            agent: &str,
+            server: S,
+            records: &Arc<Records>,
+        ) -> tokio::task::JoinHandle<()>
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        {
             let (session, gate) = self.agent_session(agent);
             let wiring = self.wiring();
-            let (client, server) = tokio::io::duplex(1 << 20);
             let served = maknae_kernel::handle_with_attempt_caps(
                 server,
                 Some("spiffe://d/plane/cli".into()),
@@ -11938,7 +12108,29 @@ mod reattach_874 {
                 wiring.conversations,
                 self.agents.clone(),
             );
-            (client, tokio::spawn(served), request_body(verb, task))
+            tokio::spawn(served)
+        }
+
+        /// One agent-channel connection as `agent` over plane TLS on a socket, the request
+        /// written and the connection left open.
+        async fn agent_open_tls(
+            &self,
+            ca: &maknae_vault::test_pki::TestCa,
+            agent: &str,
+            verb: Verb,
+            task: Option<TaskId>,
+            records: &Arc<Records>,
+        ) -> (
+            maknae_vault::AuthenticatedStream,
+            tokio::task::JoinHandle<()>,
+            tempfile::TempDir,
+        ) {
+            let (mut client, server, dir) = common::tls_pair(ca).await;
+            let serving = self.agent_serve(agent, server, records);
+            common::write_frame(&mut client, &request_body(verb, task))
+                .await
+                .unwrap();
+            (client, serving, dir)
         }
     }
 
@@ -11946,7 +12138,7 @@ mod reattach_874 {
         cargo_argv("sentinel-771-open", &["build"])
     }
 
-    async fn answer(client: &mut tokio::io::DuplexStream) -> Response {
+    async fn answer<S: tokio::io::AsyncRead + Unpin>(client: &mut S) -> Response {
         let frame = tokio::time::timeout(
             Duration::from_secs(10),
             common::read_answer(client, 1 << 20),
@@ -11978,8 +12170,14 @@ mod reattach_874 {
     ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), records);
         common::write_frame(&mut client, &body).await.unwrap();
+        launch_inputs(&mut client).await;
+        (client, serving)
+    }
+
+    /// A launch's credentials and inputs, after its request.
+    async fn launch_inputs<S: tokio::io::AsyncWrite + Unpin>(client: &mut S) {
         maknae_launch_gate::credential_frame::write_credentials(
-            &mut client,
+            client,
             &maknae_io::credential::LaunchCredentials::new([0; 16]),
         )
         .await
@@ -11990,10 +12188,9 @@ mod reattach_874 {
         };
         let mut cbor = Vec::new();
         ciborium::into_writer(&inputs, &mut cbor).unwrap();
-        maknae_proto::write_frame(&mut client, maknae_proto::FrameClass::LaunchInput, &cbor)
+        maknae_proto::write_frame(client, maknae_proto::FrameClass::LaunchInput, &cbor)
             .await
             .unwrap();
-        (client, serving)
     }
 
     /// An agent's launch citing `task`, started, its front end still reading.
@@ -12105,19 +12302,20 @@ mod reattach_874 {
             .raw_alone(Verb::TaskStop { task: r(&id) }, &Records::new(0))
             .await;
         assert!(!stopped.is_empty());
-        runner
-            .until(|s| s.ups.contains(&Up::Stop(invocation)))
-            .await;
-        let mut output = Vec::new();
-        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
-            let end = matches!(frame, RunOutput::End { .. });
-            output.push(frame);
-            if end {
-                break;
-            }
-        }
-        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
-        assert_eq!(exit, Some(RunDown::Exit(WireExit::Stopped)));
+        runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !seen.windows(16).any(|w| w == b"sentinel-874-out"),
+            "output after the stop reached the agent"
+        );
+        assert!(seen.is_empty(), "nothing follows the stop: {seen:?}");
         tokio::time::timeout(Duration::from_secs(10), serving)
             .await
             .unwrap()
@@ -12215,28 +12413,176 @@ mod reattach_874 {
 
         w.raw_alone(Verb::TaskStop { task: r(&mine) }, &Records::new(0))
             .await;
-        runner
-            .until(|s| s.ups.contains(&Up::Stop(invocation)))
-            .await;
-        let mut output = Vec::new();
-        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
-            let end = matches!(frame, RunOutput::End { .. });
-            output.push(frame);
-            if end {
-                break;
-            }
-        }
-        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
-        assert_eq!(
-            exit,
-            Some(RunDown::Exit(WireExit::Stopped)),
-            "the output went to the launch's own front end, which its task's stop ended"
+        runner.until(|s| s.ups.contains(&Up::Cut(invocation))).await;
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            seen.is_empty(),
+            "the launch's own front end, which its task's stop ended, gets nothing: {seen:?}"
         );
         tokio::time::timeout(Duration::from_secs(10), serving)
             .await
             .unwrap()
             .unwrap();
         release.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn a_reattach_citing_a_later_run_of_the_launchs_task_is_refused() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-reattach-run");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let (_client, _serving, invocation) = launched(&w, id).await;
+        w.store().mark_unenrolled(&containing(&w, &[w.me]));
+        w.store().sweep();
+        w.store().release(&id, &everyone()).unwrap();
+        match w.claim("hobi").await {
+            Some((task, _)) => assert_eq!(task.task.task_id, id),
+            None => panic!("not claimed again"),
+        }
+
+        let recs = refused_reattach(&w, invocation, id).await;
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(
+            recs[0].outcome.reason,
+            "tool.invoke: reattach: the cited task is not the launch's task"
+        );
+        assert!(
+            runner.seen(|s| s.reattaches.is_empty()),
+            "the ledger refuses before the runner is asked"
+        );
+        release.send_replace(true);
+    }
+
+    const BULK: usize = 24;
+
+    fn bulk() -> RunOutput {
+        RunOutput::Chunk {
+            stream: OutputStream::Stdout,
+            bytes: maknae_proto::Bytes::new(Zeroizing::new(vec![b'z'; 60 * 1024])),
+        }
+    }
+
+    /// A launch held running whose output, once released, is more than the sockets and the
+    /// TLS session between the kernel and its front end can hold.
+    fn bulk_script() -> (tokio::sync::watch::Sender<bool>, Script) {
+        let (release, held) = tokio::sync::watch::channel(false);
+        let script = Script {
+            release: Some(held),
+            output: vec![bulk(); BULK],
+            exit: WireExit::Code(0),
+            ..Script::default()
+        };
+        (release, script)
+    }
+
+    /// Releases the launch's output into a front end that reads none of it and stops the task;
+    /// once the outcome is recorded, within the kernel's close bound, reads what reaches the
+    /// front end: only whole chunks, then a partial one at most, and an end with no TLS close.
+    async fn stopped_while_backed_up(
+        w: &World,
+        task: TaskId,
+        release: &tokio::sync::watch::Sender<bool>,
+        mut client: maknae_vault::AuthenticatedStream,
+        records: &Arc<Records>,
+    ) {
+        release.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.raw_alone(Verb::TaskStop { task: r(&task) }, &Records::new(0))
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !records
+                .snapshot()
+                .iter()
+                .any(|r| r.action == "launch.outcome")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the launch's outcome is recorded");
+        let (seen, closed) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut seen = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut client, &mut buf).await {
+                    Ok(0) => return (seen, true),
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(_) => return (seen, false),
+                }
+            }
+        })
+        .await
+        .expect("the front end's connection ended");
+        let mut frame = Vec::new();
+        runner::write_framed(&mut frame, &bulk()).await.unwrap();
+        let whole = seen.len() / frame.len();
+        assert!(whole < BULK, "output pending at the stop arrived");
+        for at in 0..whole {
+            let got = &seen[at * frame.len()..(at + 1) * frame.len()];
+            assert!(got == frame.as_slice(), "frame {at} is not a chunk");
+        }
+        let tail = &seen[whole * frame.len()..];
+        assert!(
+            frame.starts_with(tail),
+            "a frame other than a chunk arrived"
+        );
+        assert!(
+            !closed,
+            "the connection was closed, so its TLS session was flushed"
+        );
+    }
+
+    #[tokio::test]
+    async fn output_pending_at_a_stop_never_reaches_a_slow_front_end_over_tls() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = bulk_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-tls-run");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, _serving, _dir) = w
+            .agent_open_tls(&ca, "hobi", tool_run(), Some(id), &records)
+            .await;
+        launch_inputs(&mut client).await;
+        let reply = answer(&mut client).await;
+        started(&reply);
+        stopped_while_backed_up(&w, id, &release, client, &records).await;
+    }
+
+    #[tokio::test]
+    async fn output_pending_at_a_stop_never_reaches_a_slow_reattached_front_end_over_tls() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = bulk_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-tls-reattach");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, _serving, _dir) = w
+            .agent_open_tls(&ca, "hobi", verb, Some(id), &records)
+            .await;
+        let reply = answer(&mut client).await;
+        assert_eq!(started(&reply), invocation);
+        stopped_while_backed_up(&w, id, &release, client, &records).await;
     }
 
     type Asked = Arc<std::sync::Mutex<Vec<(maknae_config::AgentId, u32)>>>;
@@ -12349,4 +12695,576 @@ mod reattach_874 {
         assert!(runner.seen(|s| !s.credentials.iter().any(|c| c.carries_identity())));
         let _ = tokio::time::timeout(Duration::from_secs(10), serving).await;
     }
+
+    /// Acknowledges every cut hobi's agent owes, so the kernel's set retires what it can.
+    fn retire(w: &World) {
+        let (store, desired, view) = (&w.agents.tasks, &w.agents.desired, &w.agents.view);
+        desired.refresh(store, &**view);
+        let hobi = maknae_kernel::desired::Component::Agent {
+            agent: super::hobi(),
+            uid: HOBI_UID,
+        };
+        let generation = desired.member(&hobi).unwrap().borrow().generation;
+        desired.acknowledged(
+            &hobi,
+            &maknae_proto::desired::Ack {
+                epoch: desired.epoch(),
+                received: generation,
+                applied: maknae_proto::desired::Applied::Through(generation),
+            },
+        );
+        desired.refresh(store, &**view);
+    }
+
+    fn kernel_set_is_empty(w: &World) -> bool {
+        w.agents.desired.kernel().borrow().is_empty()
+    }
+
+    /// An agent's launch citing `task`, its request sent and the kernel's ask for its
+    /// credentials read; nothing more is sent.
+    async fn asked(
+        w: &World,
+        task: TaskId,
+        records: &Arc<Records>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let ask = tokio::time::timeout(
+            Duration::from_secs(10),
+            common::read_frame(&mut client, 1 << 20),
+        )
+        .await
+        .expect("asked within the bound")
+        .unwrap();
+        let ask = maknae_proto::decode_response(&ask).unwrap();
+        assert!(
+            matches!(ask.result, RespResult::Ok(Payload::RunCredentials { .. })),
+            "{ask:?} {:?}",
+            tool_records(records)
+        );
+        (client, serving)
+    }
+
+    /// The credentials and inputs the kernel asked for.
+    async fn frames(client: &mut tokio::io::DuplexStream) {
+        maknae_launch_gate::credential_frame::write_credentials(
+            client,
+            &maknae_io::credential::LaunchCredentials::new([0; 16]),
+        )
+        .await
+        .unwrap();
+        let inputs = LaunchInputsWire {
+            stdin: None,
+            files: Vec::new(),
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&inputs, &mut cbor).unwrap();
+        maknae_proto::write_frame(client, maknae_proto::FrameClass::LaunchInput, &cbor)
+            .await
+            .unwrap();
+    }
+
+    /// The last tool record's result and reason.
+    fn last(records: &Records) -> (String, String) {
+        let recs = tool_records(records);
+        let last = recs.last().expect("a tool record");
+        (last.outcome.result.clone(), last.outcome.reason.clone())
+    }
+
+    fn deny(reason: &str) -> (String, String) {
+        ("deny".to_owned(), reason.to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_launch_whose_front_end_delays_its_frames_is_not_ordered_once_its_runs_cut_has_retired(
+    ) {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-delayed");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, serving) = asked(&w, id, &records).await;
+        w.store().stop(&id, &Tasker::Uid(w.me)).unwrap();
+        retire(&w);
+        assert!(kernel_set_is_empty(&w), "the stop's cut has retired");
+        frames(&mut client).await;
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert_eq!(
+            last(&records),
+            deny("tool.invoke: the cited task is no longer working")
+        );
+        assert!(runner.seen(|s| s.orders.is_empty()));
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_launch_decided_at_a_held_run_is_not_ordered_after_the_release_and_the_next_claim() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-held-run");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, serving) = asked(&w, id, &records).await;
+        w.store().mark_unenrolled(&containing(&w, &[w.me]));
+        w.store().sweep();
+        assert_eq!(w.store().record(&id).unwrap().state, TaskState::Held);
+        w.store().release(&id, &everyone()).unwrap();
+        assert_eq!(w.claimed("hobi").await, id);
+        retire(&w);
+        assert!(kernel_set_is_empty(&w), "the hold's cut has retired");
+        frames(&mut client).await;
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert_eq!(last(&records), deny("tool.invoke: stopped (task)"));
+        assert!(runner.seen(|s| s.orders.is_empty()));
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A dial to a runner that runs `then` once, as the kernel first dials its order socket.
+    struct Tripping {
+        inner: Arc<dyn maknae_kernel::launch_order::MemberDial>,
+        then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl maknae_kernel::launch_order::MemberDial for Tripping {
+        fn order(
+            &self,
+        ) -> maknae_kernel::launch_order::BoxFuture<
+            '_,
+            Result<maknae_vault::AuthenticatedStream, maknae_kernel::launch_order::LaunchError>,
+        > {
+            if let Some(then) = self.then.lock().unwrap().take() {
+                then();
+            }
+            self.inner.order()
+        }
+
+        fn relay(
+            &self,
+        ) -> maknae_kernel::launch_order::BoxFuture<
+            '_,
+            Result<tokio::net::UnixStream, maknae_kernel::launch_order::LaunchError>,
+        > {
+            self.inner.relay()
+        }
+    }
+
+    /// `w`'s agents launch through `runner`, the task `id` stopped and its cut retired as the
+    /// kernel first dials.
+    fn stopped_on_dial(w: &mut World, runner: &Runner, id: TaskId) {
+        let (store, desired, view) = (
+            Arc::clone(&w.agents.tasks),
+            Arc::clone(&w.agents.desired),
+            Arc::clone(&w.agents.view),
+        );
+        let me = w.me;
+        let then = move || {
+            store.stop(&id, &Tasker::Uid(me)).unwrap();
+            desired.refresh(&store, &*view);
+            let hobi = maknae_kernel::desired::Component::Agent {
+                agent: super::hobi(),
+                uid: HOBI_UID,
+            };
+            let generation = desired.member(&hobi).unwrap().borrow().generation;
+            desired.acknowledged(
+                &hobi,
+                &maknae_proto::desired::Ack {
+                    epoch: desired.epoch(),
+                    received: generation,
+                    applied: maknae_proto::desired::Applied::Through(generation),
+                },
+            );
+            desired.refresh(&store, &*view);
+            assert!(
+                desired.kernel().borrow().is_empty(),
+                "the stop's cut has retired"
+            );
+        };
+        let dial = Tripping {
+            inner: runner.dial(),
+            then: std::sync::Mutex::new(Some(Box::new(then))),
+        };
+        w.agents.launching.agents = Some(Arc::new(maknae_kernel::launch_order::RunnerTarget::new(
+            maknae_vault::Audience::Agents,
+            Arc::new(dial),
+        )));
+    }
+
+    #[tokio::test]
+    async fn credentials_are_not_delivered_to_a_launch_stopped_between_the_order_and_the_delivery()
+    {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-ordered");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        stopped_on_dial(&mut w, &runner, id);
+        let _shared = STORE.read().await;
+        let records = Records::new(0);
+        let (mut client, serving) = sent(&w, id, &records).await;
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert_eq!(
+            last(&records),
+            deny("tool.invoke: the cited task is no longer working")
+        );
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(runner.seen(|s| s.orders.len()), 1, "it was ordered");
+        assert!(
+            runner.seen(|s| s.credentials.is_empty() && s.stdin.is_empty()),
+            "the runner received no credentials and no inputs"
+        );
+        let outcomes: Vec<_> = records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.action == "launch.outcome")
+            .map(|r| r.outcome.reason)
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reattach_is_not_relayed_once_its_runs_cut_has_retired() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool875-reattach-retired");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+        stopped_on_dial(&mut w, &runner, id);
+
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let refused = common::read_answer(&mut seen.as_slice(), 1 << 20)
+            .await
+            .unwrap();
+        let refused = maknae_proto::decode_response(&refused).unwrap();
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        assert!(
+            !seen.windows(16).any(|w| w == b"sentinel-874-out"),
+            "no held output reaches the front end"
+        );
+        assert_eq!(
+            last(&records),
+            deny("tool.invoke: the cited task is no longer working")
+        );
+        assert_eq!(runner.seen(|s| s.reattaches.clone()), vec![invocation]);
+        assert!(
+            runner.seen(|s| !s.ups.contains(&Up::Delivered(invocation))),
+            "the runner still holds the output"
+        );
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn every_request_from_a_contained_uid_or_citing_a_held_task_is_refused_at_the_pep() {
+    let sentinel = "sentinel-875-pep";
+    let w = world("pep-held", "user", true);
+    let id = w.submit("hobi", sentinel).await;
+    assert_eq!(w.claimed("hobi").await, id);
+    w.store().mark_unenrolled(&containing(&w, &[w.me]));
+    w.store().sweep();
+    assert_eq!(w.store().record(&id).unwrap().state, TaskState::Held);
+    let path = w.root.join(sentinel);
+    std::fs::write(&path, sentinel).unwrap();
+    let path = path.to_str().unwrap();
+    let web = || Verb::WebFetch {
+        url: maknae_proto::SecretText::new("https://sentinel-875-pep.example/"),
+        conversation: None,
+    };
+    let post = Verb::BoardPost {
+        post: maknae_proto::PostDraft {
+            kind: maknae_proto::PostKind::Note,
+            to: maknae_proto::Addressee::Board,
+            in_reply_to: None,
+            body: secret(sentinel),
+            attachments: vec![],
+        },
+    };
+    let report = Verb::TaskReport {
+        text: secret(sentinel),
+        seen_follow_ups: None,
+    };
+    for verb in [
+        read_page(path),
+        web(),
+        post,
+        submit("suga", sentinel),
+        report,
+    ] {
+        assert!(w.cannot_cite("hobi", verb.clone(), id).await, "{verb:?}");
+    }
+
+    let mut w = world_in("pep-contained", "adversary", PROMPTING, PLAIN, PLAIN);
+    w.agents.web = Some(Arc::new(maknae_config::WebConfig {
+        proxy: "127.0.0.1:8899".parse().unwrap(),
+        sites: vec![maknae_config::Site::parse("sentinel-875-pep.example").unwrap()],
+        max_bytes: 65_536,
+        timeout_ms: 15_000,
+        search: None,
+    }));
+    let file = w.root.join(sentinel);
+    std::fs::write(&file, sentinel).unwrap();
+    let path = file.to_str().unwrap();
+    for (verb, delegated) in [
+        (read_page(path), Some(file.as_path())),
+        (web(), None),
+        (
+            Verb::BoardList {
+                before: None,
+                new: false,
+            },
+            None,
+        ),
+        (submit("hobi", sentinel), None),
+        (
+            Verb::TaskList {
+                agent: "hobi".into(),
+                after: None,
+            },
+            None,
+        ),
+    ] {
+        let records = Records::new(0);
+        let raw = {
+            let _shared = STORE.read().await;
+            let (session, gate) = w.person_session();
+            w.serve(session, gate, verb.clone(), None, &records, delegated)
+                .await
+        };
+        let mut cursor = &raw[..];
+        let frame = common::read_answer(&mut cursor, 1 << 20).await;
+        let answer = frame
+            .ok()
+            .map(|f| maknae_proto::decode_response(&f).unwrap().result);
+        assert!(
+            answer.as_ref().is_none_or(unauthorized),
+            "{verb:?}: {answer:?}"
+        );
+        assert!(
+            !raw.windows(sentinel.len())
+                .any(|b| b == sentinel.as_bytes()),
+            "{verb:?}"
+        );
+        let trail = records.snapshot();
+        assert!(
+            trail
+                .iter()
+                .any(|r| r.outcome.result == "deny" && r.outcome.reason.contains("contained")),
+            "{verb:?}: {:?}",
+            trail.iter().map(|r| &r.outcome.reason).collect::<Vec<_>>()
+        );
+    }
+    let egress = Arc::new(KeyPaths::default());
+    let records = Records::new(0);
+    let got = w
+        .prompt_as_me(prompt_wiring(w.me, None, &egress), &records)
+        .await;
+    assert!(got.as_ref().is_none_or(unauthorized), "{got:?}");
+    assert!(egress.seen().is_empty());
+    assert!(records
+        .snapshot()
+        .iter()
+        .any(|r| r.outcome.result == "deny" && r.outcome.reason.contains("contained")));
+}
+
+/// A backend that says it has been entered and holds its send until released or 5 s pass.
+struct Holding {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl maknae_kernel::Egress for Holding {
+    fn ready(&self) -> Result<(), maknae_kernel::EgressFailure> {
+        Ok(())
+    }
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+    fn send(
+        &self,
+        _: &maknae_kernel::DurableEgressIntent,
+        _: maknae_kernel::EgressRequest,
+    ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+        Ok(maknae_kernel::EgressReply {
+            reply: maknae_proto::PromptReply {
+                menu_bytes: 0,
+                reasoning: None,
+                tool_calls: vec![],
+                blocks: vec![maknae_proto::ContentBlock::Text {
+                    text: secret("sentinel-875-removed"),
+                }],
+                usage: None,
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_in_flight_when_a_reload_removes_its_agent_ends_before_the_install() {
+    let w = Arc::new(prompting("prompt-removed"));
+    let (entered, in_send) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let egress = Arc::new(Holding {
+        entered: std::sync::Mutex::new(Some(entered)),
+        release: std::sync::Mutex::new(released),
+    });
+    let mut authority = common::authority(Some("openai")).unwrap();
+    authority.agent_prefix = Some(AGENT_PREFIX.into());
+    let wiring = Wiring {
+        live: Arc::new(maknae_kernel::LiveConfig::new(
+            Default::default(),
+            Some(authority),
+        )),
+        egress,
+        conversations: common::seeded(HOBI_UID, "/"),
+    };
+    let records = Records::new(0);
+    let prompting = {
+        let (w, records) = (Arc::clone(&w), Arc::clone(&records));
+        tokio::spawn(async move { w.prompt_as_hobi(wiring, &records).await })
+    };
+    in_send.await.unwrap();
+    let began = std::time::Instant::now();
+    let got = w
+        .agents
+        .while_removing([(hobi(), HOBI_UID)].into(), prompting)
+        .await
+        .unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "the prompt ended without waiting for its send"
+    );
+    drop(release);
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    let outcome = records
+        .snapshot()
+        .into_iter()
+        .find(|r| r.egress.as_ref().is_some_and(|e| !e.is_intent()))
+        .expect("an outcome record");
+    assert_eq!(
+        (
+            outcome.egress.as_ref().unwrap().status,
+            outcome.outcome.reason.as_str(),
+            outcome.outcome.posture.as_str()
+        ),
+        (
+            maknae_audit_append::EgressStatus::OutcomeUnknown,
+            "control-stop-agent",
+            "stopped"
+        )
+    );
+}
+
+/// Runs hobi's whole removal, its reload installed, as the prompt's write-ahead intent is
+/// appended: after the prompt was decided, before its guard is first read.
+struct RemovesHobiAtTheIntent {
+    inner: Arc<Records>,
+    w: Arc<World>,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl maknae_audit_append::AuditEmit for RemovesHobiAtTheIntent {
+    fn emit(
+        &self,
+        record: &maknae_audit_append::AuditRecord,
+    ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
+        let remove = record.egress.as_ref().is_some_and(|e| e.is_intent())
+            && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if remove {
+                let w = &self.w;
+                w.agents
+                    .while_removing([(hobi(), HOBI_UID)].into(), async {
+                        std::fs::remove_file(
+                            w.root
+                                .join(maknae_config::AGENTS_DIR)
+                                .join("hobi")
+                                .join(maknae_config::ENROLLMENT_FILE),
+                        )
+                        .unwrap();
+                        w.pdp.baseline().reload_from_file().unwrap();
+                    })
+                    .await;
+                w.agents.desired.refresh(&w.agents.tasks, &*w.agents.view);
+                assert!(w.agents.desired.kernel().borrow().is_empty());
+                assert_eq!(w.agents.view.agent_uid(&hobi()), None);
+            }
+            self.inner.emit(record).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_with_no_task_whose_agent_is_removed_before_its_send_gets_nothing() {
+    let w = Arc::new(prompting("prompt-removed-unseen"));
+    let egress = Arc::new(KeyPaths::default());
+    let records = Records::new(0);
+    let emit = Arc::new(RemovesHobiAtTheIntent {
+        inner: Arc::clone(&records),
+        w: Arc::clone(&w),
+        done: Default::default(),
+    });
+    let got = w
+        .prompt_as_hobi(prompt_wiring(HOBI_UID, Some(AGENT_PREFIX), &egress), &emit)
+        .await;
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    assert_eq!(egress.seen(), Vec::<String>::new(), "nothing was sent");
+    let outcome = records
+        .snapshot()
+        .into_iter()
+        .find(|r| r.egress.as_ref().is_some_and(|e| !e.is_intent()))
+        .expect("an outcome record");
+    assert_eq!(
+        (
+            outcome.outcome.reason.as_str(),
+            outcome.outcome.posture.as_str()
+        ),
+        ("control-stop-agent", "stopped")
+    );
 }

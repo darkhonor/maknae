@@ -20,6 +20,7 @@ mod containment;
 mod control;
 mod conversation;
 mod deployment;
+pub mod desired;
 mod diag;
 mod egress;
 mod egress_socket;
@@ -39,7 +40,6 @@ mod membership;
 mod menu;
 mod mutation;
 mod mutation_exchange;
-mod notice;
 mod partition_authz;
 mod posture;
 mod provider_choice;
@@ -129,24 +129,24 @@ pub use provider_choice::{
 };
 pub use proxy_identity::{GrantOrigin, GrantStamp, MintRefusal, ProxyGrant, ProxyIdentities};
 pub use reach::{kernel_reach_permits, ForgeTraits, ReachSettings};
-#[cfg(feature = "test-support")]
-pub use run::handle_until_stopped;
 pub use run::{
     accept_loop, handle, handle_with_attempt_caps, run, AcceptAnswer, AdminOps, AgentAdmission,
     BaselineOps, BoxFuture, ConfigView, Conn, ContainAnswer, ContainRequest, ContainmentOps,
     ContainmentStatus, Corrective, HeldOp, HeldRequest, KernelGraphStatus, LaunchSite, PlaneAccept,
     Pulls, ReleaseRequest, WhereCtx, MAX_SUBJECT_USER_BYTES,
 };
+#[cfg(feature = "test-support")]
+pub use run::{handle_until_stopped, hold_egress_breaker};
 pub use sensitive_authz::SensitiveNow;
 pub use sensitive_authz::{sensitive_match, SensitiveMatch};
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 pub use session::AllowFacts;
 pub use session::{Facts, FactsGate, SessionChannel, SessionFacts, SessionRecord};
 pub use task::{
-    Claimed, Contained, Due, DueFor, Enrolled, GoodStanding, Heartbeat, HeldSelect, HeldTask,
-    Notice, PlaneSigner, Reach, ReleasePlan, ReleaseRefusal, Released, Submitter, TaskRefusal,
-    TaskSigner, TaskStore, MAX_FOLLOW_UPS_PER_TASK, MAX_HELD_REPORTS_PER_TASKER,
-    MAX_LIVE_TASKS_PER_AGENT, MAX_LIVE_TASKS_PER_TASKER_PER_AGENT,
+    Claimed, Contained, CutCause, CutLog, Due, DueFor, Enrolled, GoodStanding, Heartbeat, HeldRun,
+    HeldSelect, HeldTask, NewCut, Notice, PlaneSigner, Reach, ReleasePlan, ReleaseRefusal,
+    Released, StopFacts, Submitter, TaskRefusal, TaskSigner, TaskStore, MAX_FOLLOW_UPS_PER_TASK,
+    MAX_HELD_REPORTS_PER_TASKER, MAX_LIVE_TASKS_PER_AGENT, MAX_LIVE_TASKS_PER_TASKER_PER_AGENT,
 };
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 pub use task::{TaskObjectForTest, UnverifiedSigner};

@@ -471,6 +471,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         }
     }
 

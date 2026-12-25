@@ -14,6 +14,7 @@
 //! carrier today (ADR-0024) and #241 owns closing that; a slot for an unbuilt
 //! mechanism is the ADR-0023 failure.
 
+use crate::desired::WorkScope;
 use serde::{Deserialize, Serialize};
 
 /// What the kernel hands the egress deputy for one decided `session.prompt`.
@@ -57,6 +58,7 @@ pub struct EgressFrameRequest {
     pub output_tokens_field: Option<OutputTokensField>,
     /// The loop's identifier (#241). Informational, never decided on.
     pub conversation: String,
+    pub scope: WorkScope,
     /// The transcript leaving the trust plane (#241). Roles per `crate::Turn`;
     /// there is no `System` variant, so the trusted preamble the deputy
     /// prepends is the only system message.
@@ -110,6 +112,7 @@ impl std::fmt::Debug for EgressFrameRequest {
             .field("output_tokens", &self.output_tokens)
             .field("output_tokens_field", &self.output_tokens_field)
             .field("conversation", &self.conversation)
+            .field("scope", &self.scope)
             .field("turns", &format_args!("<{} turns>", self.turns.len()))
             .field("web_tools", &self.web_tools)
             .field(
@@ -155,6 +158,10 @@ pub enum EgressSocketReply {
     AtCapacity,
     /// Refused before any provider or forge I/O.
     RefusedBeforeSend,
+    /// The frame's scope is held stopped: refused before any provider or forge I/O.
+    Stopped,
+    /// A stop cut the frame's work after provider or forge I/O may have begun.
+    StoppedInFlight,
 }
 
 pub const MINT_MAX_SETS: usize = 8;
@@ -169,6 +176,7 @@ pub const MINT_MAX_PERMISSIONS_PER_SET: usize = 6;
 pub struct MintRequest {
     pub task: String,
     pub agent: String,
+    pub scope: WorkScope,
     pub class: String,
     pub kind: String,
     pub app: String,
@@ -180,6 +188,7 @@ impl std::fmt::Debug for MintRequest {
         f.debug_struct("MintRequest")
             .field("task", &self.task)
             .field("agent", &self.agent)
+            .field("scope", &self.scope)
             .field("class", &self.class)
             .field("kind", &self.kind)
             .field("app", &self.app)
@@ -384,6 +393,7 @@ pub struct ReachRequest {
     deadline_ms: u64,
     side: ReachSide,
     asks: Vec<RepoAsk>,
+    scope: WorkScope,
 }
 
 #[derive(Deserialize)]
@@ -394,12 +404,13 @@ struct ReachRequestWire {
     deadline_ms: u64,
     side: ReachSide,
     asks: Vec<RepoAsk>,
+    scope: WorkScope,
 }
 
 impl TryFrom<ReachRequestWire> for ReachRequest {
     type Error = crate::ProtoCodecError;
     fn try_from(w: ReachRequestWire) -> Result<Self, crate::ProtoCodecError> {
-        Self::new(w.server, w.provider, w.deadline_ms, w.side, w.asks)
+        Self::new(w.server, w.provider, w.deadline_ms, w.side, w.asks, w.scope)
     }
 }
 
@@ -485,6 +496,7 @@ impl ReachRequest {
         deadline_ms: u64,
         side: ReachSide,
         asks: Vec<RepoAsk>,
+        scope: WorkScope,
     ) -> Result<Self, crate::ProtoCodecError> {
         reach_request_refusal(&server, &provider, deadline_ms, &side, &asks)
             .map_err(|why| crate::ProtoCodecError::Encode(why.into()))?;
@@ -494,6 +506,7 @@ impl ReachRequest {
             deadline_ms,
             side,
             asks,
+            scope,
         })
     }
 
@@ -516,6 +529,10 @@ impl ReachRequest {
     pub fn asks(&self) -> &[RepoAsk] {
         &self.asks
     }
+
+    pub fn scope(&self) -> &WorkScope {
+        &self.scope
+    }
 }
 
 impl std::fmt::Debug for ReachRequest {
@@ -526,6 +543,7 @@ impl std::fmt::Debug for ReachRequest {
             .field("deadline_ms", &self.deadline_ms)
             .field("side", &self.side)
             .field("asks", &self.asks)
+            .field("scope", &self.scope)
             .finish()
     }
 }
@@ -762,6 +780,7 @@ pub fn egress_frame_request_is_acceptable(r: &EgressFrameRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desired::WorkScope;
     use crate::SealedCredentialBytes;
     use std::collections::BTreeMap;
     use zeroize::Zeroizing;
@@ -828,8 +847,24 @@ mod tests {
         }
     }
 
+    fn scope(agent: &str, task: Option<crate::desired::TaskRun>) -> WorkScope {
+        WorkScope {
+            uid: 1000,
+            agent: Some(agent.into()),
+            task,
+        }
+    }
+
+    fn cited() -> Option<crate::desired::TaskRun> {
+        Some(crate::desired::TaskRun {
+            task: crate::TaskId([7; 16]),
+            run: 3,
+        })
+    }
+
     fn req(conversation: &str, turns: Vec<crate::Turn>) -> EgressFrameRequest {
         EgressFrameRequest {
+            scope: scope("coder", cited()),
             deadline_ms: None,
             destination: "provider:openai".into(),
             endpoint: "https://api.example.test/v1".into(),
@@ -877,6 +912,10 @@ mod tests {
             "the sealed key shows only its length: {d}"
         );
         assert!(!d.contains("90, 90"), "sealed bytes leaked: {d}");
+        assert!(
+            d.contains(&format!("scope: {:?}", scope("coder", cited()))),
+            "{d}"
+        );
     }
 
     #[test]
@@ -1329,6 +1368,27 @@ mod tests {
         assert_ne!(r, EgressSocketReply::RefusedBeforeSend);
     }
 
+    #[test]
+    fn a_stopped_refusal_round_trips_as_its_own_tag() {
+        let r = EgressSocketReply::Stopped;
+        let buf = crate::encode_egress_socket_reply(&r, EGRESS_REPLY_FRAME_ENCODE_BYTES).unwrap();
+        assert_eq!(crate::decode_egress_socket_reply(&buf).unwrap(), r);
+        let mut tag_only = Vec::new();
+        ciborium::into_writer(&"stopped", &mut tag_only).unwrap();
+        assert_eq!(&buf[..], &tag_only[..]);
+    }
+
+    #[test]
+    fn a_stop_in_flight_round_trips_as_its_own_tag() {
+        let r = EgressSocketReply::StoppedInFlight;
+        let buf = crate::encode_egress_socket_reply(&r, EGRESS_REPLY_FRAME_ENCODE_BYTES).unwrap();
+        assert_eq!(crate::decode_egress_socket_reply(&buf).unwrap(), r);
+        let mut tag_only = Vec::new();
+        ciborium::into_writer(&"stopped_in_flight", &mut tag_only).unwrap();
+        assert_eq!(&buf[..], &tag_only[..]);
+        assert_ne!(r, EgressSocketReply::Stopped);
+    }
+
     /// Every field of the shape check earns its place: drop any one and a
     /// malformed frame reaches the deputy.
     #[test]
@@ -1455,6 +1515,7 @@ mod tests {
         MintRequest {
             task: "task-1".into(),
             agent: "coder".into(),
+            scope: scope("coder", cited()),
             class: "github".into(),
             kind: "github-app-installation".into(),
             app: "maknae-bot".into(),
@@ -1500,6 +1561,26 @@ mod tests {
             .find(|(k, _)| k.as_text() == Some(name))
             .unwrap_or_else(|| panic!("no {name}"))
             .1
+    }
+
+    #[test]
+    fn a_mint_or_reach_without_a_scope_does_not_decode() {
+        for frame in [
+            prompt_frame(),
+            EgressFrame::Mint(mint()),
+            EgressFrame::Reach(reach(tasker_side(), asks(1)).unwrap()),
+        ] {
+            let mut v: ciborium::Value = ciborium::from_reader(&frame_bytes(&frame)[..]).unwrap();
+            let ciborium::Value::Map(outer) = &mut v else {
+                panic!("not a map: {v:?}");
+            };
+            let ciborium::Value::Map(body) = &mut outer[0].1 else {
+                panic!("not a map: {outer:?}");
+            };
+            body.retain(|(k, _)| k.as_text() != Some("scope"));
+            let decoded = crate::decode_egress_frame(&cbor(&v));
+            assert!(decoded.is_err(), "{frame:?} decoded without a scope");
+        }
     }
 
     #[test]
@@ -1655,7 +1736,7 @@ mod tests {
     fn mint_debug_shows_lengths_and_counts_only() {
         assert_eq!(
             format!("{:?}", mint()),
-            r#"MintRequest { task: "task-1", agent: "coder", class: "github", kind: "github-app-installation", app: "maknae-bot", sets: <2 sets> }"#
+            r#"MintRequest { task: "task-1", agent: "coder", scope: WorkScope { uid: 1000, agent: Some("coder"), task: Some(TaskRun { task: TaskId([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]), run: 3 }) }, class: "github", kind: "github-app-installation", app: "maknae-bot", sets: <2 sets> }"#
         );
         let cred = SealedCredential {
             set: 0,
@@ -1776,8 +1857,28 @@ mod tests {
         }
     }
 
+    /// The scope the kernel stamps for `side`: a person's side names no agent.
+    fn side_scope(side: &ReachSide) -> WorkScope {
+        match side {
+            ReachSide::Tasker { .. } => WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
+            ReachSide::Agent { agent, .. } => scope(agent, None),
+        }
+    }
+
     fn reach(side: ReachSide, asks: Vec<RepoAsk>) -> Result<ReachRequest, crate::ProtoCodecError> {
-        ReachRequest::new("forge.example".into(), "p".into(), 20_000, side, asks)
+        let scope = side_scope(&side);
+        ReachRequest::new(
+            "forge.example".into(),
+            "p".into(),
+            20_000,
+            side,
+            asks,
+            scope,
+        )
     }
 
     fn observation(head: Option<&str>) -> RepoObservation {
@@ -1937,6 +2038,7 @@ mod tests {
                 1,
                 tasker_side(),
                 asks(1),
+                side_scope(&tasker_side()),
             ),
         );
         refused(
@@ -1947,6 +2049,7 @@ mod tests {
                 1,
                 tasker_side(),
                 asks(1),
+                side_scope(&tasker_side()),
             ),
         );
         refused(
@@ -1957,6 +2060,7 @@ mod tests {
                 0,
                 tasker_side(),
                 asks(1),
+                side_scope(&tasker_side()),
             ),
         );
 
@@ -2049,7 +2153,7 @@ mod tests {
         let shown = format!("{f:?}");
         assert_eq!(
             shown,
-            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<127 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }] })"#
+            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<127 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }], scope: WorkScope { uid: 1000, agent: None, task: None } })"#
         );
         for secret in [VAULT_PATH, KEY_FIELD, NONCE, "a7", "167"] {
             assert!(!shown.contains(secret), "{secret} leaked: {shown}");
@@ -2108,6 +2212,9 @@ mod tests {
             .collect();
         let expected = [
             "reach",
+            "scope",
+            "uid",
+            "task",
             "server",
             "provider",
             "deadline_ms",
@@ -2238,8 +2345,10 @@ mod tests {
             12_345,
             agent_side(2),
             wanted.clone(),
+            side_scope(&agent_side(2)),
         )
         .unwrap();
+        assert_eq!(r.scope(), &scope("hobi", None));
         assert_eq!(
             (r.server(), r.provider(), r.deadline_ms(), r.asks()),
             ("forge.example", "prov", 12_345, &wanted[..])

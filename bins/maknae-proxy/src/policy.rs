@@ -23,9 +23,10 @@ pub(crate) const USER: &str = maknae_io::credential::PROXY_USER;
 pub(crate) const REALM: &str = "maknae";
 pub(crate) const UNIDENTIFIED: &str = "the connecting process could not be identified";
 pub(crate) const ABANDONED: &str = "abandoned: the decision timed out";
+/// What a connection the stop state refuses is answered.
+pub(crate) const STOPPED: &str = "stopped";
 
-pub(crate) type PeerLookup =
-    Arc<dyn Fn(SocketAddr, SocketAddr, usize) -> io::Result<u32> + Send + Sync>;
+pub type PeerLookup = Arc<dyn Fn(SocketAddr, SocketAddr, usize) -> io::Result<u32> + Send + Sync>;
 
 pub(crate) struct KernelPolicy {
     pub(crate) kernel: Arc<Kernel>,
@@ -99,7 +100,8 @@ fn since_epoch() -> Duration {
 }
 
 /// `maknaed`'s answer as the engine's decision; an admitted ticket is held before it is
-/// returned, and a challenge revokes every ticket the identity still holds.
+/// returned unless the stop state refuses its scope, and a challenge revokes every ticket the
+/// identity still holds.
 pub(crate) fn settle(
     reply: Result<ProxyReply, String>,
     digest: u64,
@@ -119,16 +121,27 @@ pub(crate) fn settle(
             expires_at_unix_ms,
             screen,
             attribution,
+            scope,
         }) => {
             let expires_in =
                 Duration::from_millis(expires_at_unix_ms).saturating_sub(since_epoch());
-            let revocation = tickets.admit(ticket.clone(), screen, digest, expires_in, attribution);
-            Decision::Admit(Admission {
-                ticket: Ticket::new(ticket),
-                capacity_key: CapacityKey::new(capacity_key),
-                revocation,
-                route,
-            })
+            let held = tickets.admit(
+                ticket.clone(),
+                screen,
+                digest,
+                expires_in,
+                attribution,
+                scope,
+            );
+            match held {
+                Ok(revocation) => Decision::Admit(Admission {
+                    ticket: Ticket::new(ticket),
+                    capacity_key: CapacityKey::new(capacity_key),
+                    revocation,
+                    route,
+                }),
+                Err(_) => refuse(StatusCode::FORBIDDEN, STOPPED),
+            }
         }
         Ok(ProxyReply::Challenge) => {
             tickets.revoke_identity(digest);
@@ -318,6 +331,11 @@ mod tests {
             expires_at_unix_ms,
             screen: ScreenRule::Literal("192.0.2.7".parse().unwrap()),
             attribution: format!("subject=sentinel-566; invocation={ticket}"),
+            scope: maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
         }
     }
 
@@ -507,6 +525,7 @@ mod tests {
             runtime: tokio::runtime::Handle::current(),
             in_flight: Arc::default(),
             report_bound: Duration::from_secs(5),
+            abandoned: Default::default(),
         });
         let policy = KernelPolicy {
             kernel,
@@ -541,6 +560,109 @@ mod tests {
             }
         );
         assert_eq!(tickets.held(), 0);
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    fn policy_on(
+        kernel: std::path::PathBuf,
+        tickets: &Arc<Tickets>,
+    ) -> (KernelPolicy, Arc<Mutex<Vec<String>>>) {
+        let kernel = Arc::new(Kernel {
+            path: kernel,
+            expected_uid: capture::me(),
+            bound: Duration::from_secs(5),
+        });
+        let (journal, lines) = capture::journal();
+        let reporter = Arc::new(Reporter {
+            kernel: Arc::clone(&kernel),
+            tickets: Arc::clone(tickets),
+            journal,
+            runtime: tokio::runtime::Handle::current(),
+            in_flight: Arc::default(),
+            report_bound: Duration::from_secs(5),
+            abandoned: Default::default(),
+        });
+        let policy = KernelPolicy {
+            kernel,
+            tickets: Arc::clone(tickets),
+            reporter,
+            lookup: Arc::new(|_, _, _| Ok(7)),
+            proc_net_max_bytes: 1,
+            route: Route::Direct,
+        };
+        (policy, lines)
+    }
+
+    fn tunnel() -> ProxyRequest {
+        ProxyRequest::new(
+            RequestKind::Tunnel,
+            "example.com".into(),
+            443,
+            http::Method::CONNECT,
+            None,
+            microkosmos_proxy_engine::Peer::new(tcp()),
+            Some(cred("maknae", SENTINEL.as_bytes())),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_admission_without_a_scope_does_not_decode() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bytes = maknae_proto::encode_proxy_reply(&admit("t1", now_ms() + 60_000)).unwrap();
+        let mut v: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let ciborium::Value::Map(outer) = &mut v else {
+            panic!("not a map: {v:?}");
+        };
+        let ciborium::Value::Map(fields) = &mut outer[0].1 else {
+            panic!("not a map: {outer:?}");
+        };
+        fields.retain(|(k, _)| k.as_text() != Some("scope"));
+        let mut without = Vec::new();
+        ciborium::into_writer(&v, &mut without).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("raw.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            s.read_exact(&mut body).await.unwrap();
+            let _ = s.write_all(&(without.len() as u32).to_be_bytes()).await;
+            let _ = s.write_all(&without).await;
+        });
+        let tickets = Arc::new(Tickets::default());
+        let (policy, lines) = policy_on(path, &tickets);
+        let d = policy.decide(&tunnel()).await;
+        assert_eq!(
+            refusal(&d),
+            Some((StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE.into()))
+        );
+        assert_eq!(tickets.held(), 0);
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("maknae-proxy: maknaed unavailable: decode: ")
+                && lines[0].contains("scope"),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admit_the_stop_state_refuses_is_a_403_naming_stopped() {
+        let t = Arc::new(Tickets::default());
+        let (j, lines) = capture::journal();
+        t.replace_stops(vec![maknae_proto::desired::Resource::User(1000)]);
+        let d = settle(Ok(admit("t1", now_ms() + 60_000)), 1, &t, &j, Route::Direct);
+        assert_eq!(refusal(&d), Some((StatusCode::FORBIDDEN, STOPPED.into())));
+        assert_eq!(STOPPED, "stopped");
+        assert_eq!(t.held(), 0);
+        t.replace_stops(vec![maknae_proto::desired::Resource::User(1001)]);
+        let Decision::Admit(_) =
+            settle(Ok(admit("t2", now_ms() + 60_000)), 1, &t, &j, Route::Direct)
+        else {
+            panic!("another uid's stop refuses nothing")
+        };
         assert!(lines.lock().unwrap().is_empty());
     }
 }

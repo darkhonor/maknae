@@ -1,0 +1,1143 @@
+//! Desired state (#875): what each component must hold stopped, under its own generation,
+//! published to a watch per component; the cuts and generations are kept in the control store.
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use maknae_config::AgentId;
+use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
+use maknae_proto::TaskId;
+use maknae_vault::Audience;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::enrollment::EnrollmentView;
+use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
+use crate::task_store::{StoreError, TaskBlobs};
+
+#[cfg(any(test, feature = "test-support"))]
+mod for_test;
+pub(crate) mod guard;
+pub(crate) mod link;
+mod project;
+pub(crate) mod status;
+mod store;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use for_test::{
+    control_for_test, follow_once, order_endpoint, plane_endpoint, ControlForTest, Kept,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use link::{StandingDial, StandingIo};
+pub use project::{project, Projection};
+pub use status::{Status, Transition};
+pub use store::{CONTROL, CONTROL_RECORD_MAX};
+
+/// `effect`'s output, unless `guard` trips first, which drops `effect`.
+pub(crate) async fn unless_tripped<F: std::future::Future>(
+    guard: &mut guard::Guard,
+    effect: F,
+) -> Result<F::Output, guard::Tripped> {
+    tokio::select! {
+        biased;
+        tripped = guard.ended() => Err(tripped),
+        done = effect => Ok(done),
+    }
+}
+
+/// Cuts one component may owe for one agent before they fold into one `Agent` entry.
+pub const OWED_FOLD_AT: usize = 256;
+/// How far a component's reported generation may be ahead of the kernel's.
+pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
+/// Task runs remembered for one agent as acknowledged applied.
+pub const ACKED_RUNS_MAX: usize = 256;
+/// Readings of the facts tried while a reload keeps replacing the view.
+const READINGS: usize = 4;
+const EPOCH_DRAWS: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Component {
+    Agent { agent: AgentId, uid: u32 },
+    Helper { agent: AgentId, uid: u32 },
+    Runner(Audience),
+    PersonHelper(u32),
+    Egress,
+    Proxy,
+}
+
+impl Component {
+    pub fn name(&self) -> String {
+        match self {
+            Component::Agent { agent, uid } => format!("agent-{}-{uid}", agent.as_str()),
+            Component::Helper { agent, uid } => format!("helper-{}-{uid}", agent.as_str()),
+            Component::Runner(audience) => format!("runner-{}", audience.as_str()),
+            Component::PersonHelper(uid) => format!("person-{uid}"),
+            Component::Egress => "egress".into(),
+            Component::Proxy => "proxy".into(),
+        }
+    }
+
+    /// The test agents' components, at the uids the test views enroll them at.
+    #[cfg(test)]
+    pub(crate) fn agent_named(name: &str) -> Component {
+        Component::Agent {
+            agent: AgentId::parse(name).unwrap(),
+            uid: Self::test_uid(name),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn helper_named(name: &str) -> Component {
+        Component::Helper {
+            agent: AgentId::parse(name).unwrap(),
+            uid: Self::test_uid(name),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_uid(name: &str) -> u32 {
+        match name {
+            "hobi" => 2001,
+            "jin" => 2002,
+            "suga" => 2003,
+            other => panic!("no test uid for {other}"),
+        }
+    }
+
+    fn rank(&self) -> (u8, &str, u32) {
+        match self {
+            Component::Agent { agent, uid } => (0, agent.as_str(), *uid),
+            Component::Helper { agent, uid } => (1, agent.as_str(), *uid),
+            Component::Runner(Audience::People) => (2, "", 0),
+            Component::Runner(Audience::Agents) => (2, "", 1),
+            Component::PersonHelper(uid) => (3, "", *uid),
+            Component::Egress => (4, "", 0),
+            Component::Proxy => (5, "", 0),
+        }
+    }
+}
+
+impl Ord for Component {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for Component {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A run the kernel cut, kept until every component in `owed` has applied it and its
+/// record has left `Working`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub ordinal: u64,
+    pub run: TaskRun,
+    pub agent: AgentId,
+    pub cause: CutCause,
+    pub owed: BTreeSet<Component>,
+}
+
+/// A component owed too many cuts for one agent: it is sent that agent whole instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Backlog(pub BTreeSet<(Component, AgentId)>);
+
+/// What a component's answer did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acked {
+    /// Its applied content covered this many cuts and backlog entries, now retired for it.
+    Retired(usize),
+    Resend,
+    /// Its report was ahead; the kernel's generation for it is now `to`.
+    Passed {
+        to: u64,
+    },
+    Kept,
+    Refused,
+}
+
+/// One component's new generation, and what it gained and lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub component: Component,
+    pub generation: u64,
+    pub added: Vec<Resource>,
+    pub removed: Vec<Resource>,
+}
+
+/// The generation the recorder last read for a component, the last one published since, and
+/// everything each publish gained and lost, so a stop added and retired between two reads is
+/// named in both. It outlives the component, so a stop published as it goes is named.
+struct Unrecorded {
+    read: u64,
+    last: u64,
+    added: Vec<Resource>,
+    removed: Vec<Resource>,
+}
+
+fn gather(into: &mut Vec<Resource>, from: &[Resource]) {
+    for r in from {
+        if !into.contains(r) {
+            into.push(r.clone());
+        }
+    }
+}
+
+struct Published {
+    generation: u64,
+    content: Projection,
+    member: watch::Sender<Arc<State<Resource>>>,
+    agent: Arc<State<AgentResource>>,
+    /// A session to the component is open: its link, or an agent's seated control session.
+    open: bool,
+    /// The highest generation the member has said it applied this run.
+    applied: u64,
+}
+
+impl Published {
+    fn new(epoch: u64, c: &Component, (generation, content): (u64, Projection)) -> Published {
+        let mut p = Published {
+            generation,
+            content,
+            member: watch::channel(Arc::new(State {
+                epoch,
+                generation,
+                stopped: Vec::new(),
+            }))
+            .0,
+            agent: Arc::new(State {
+                epoch,
+                generation,
+                stopped: Vec::new(),
+            }),
+            open: false,
+            applied: 0,
+        };
+        p.send(epoch, c);
+        p
+    }
+
+    fn send(&mut self, epoch: u64, c: &Component) {
+        let generation = self.generation;
+        self.member.send_replace(Arc::new(State {
+            epoch,
+            generation,
+            stopped: self.content.resources(c),
+        }));
+        self.agent = Arc::new(State {
+            epoch,
+            generation,
+            stopped: match &self.content {
+                Projection::Agent(set) => set.iter().copied().collect(),
+                Projection::Member(_) => Vec::new(),
+            },
+        });
+    }
+
+    /// Publishes `next` under the next generation of the run, drawn from `shared` unless a
+    /// report has pushed this component past it.
+    fn offer(
+        &mut self,
+        epoch: u64,
+        c: &Component,
+        next: Projection,
+        shared: &mut u64,
+    ) -> Option<Change> {
+        if next == self.content {
+            return None;
+        }
+        let drawn = self.generation <= *shared;
+        let generation = self.generation.max(*shared).saturating_add(1);
+        if drawn {
+            *shared = generation;
+        }
+        let (before, after) = (self.content.resources(c), next.resources(c));
+        let added = after
+            .iter()
+            .filter(|r| !before.contains(r))
+            .cloned()
+            .collect();
+        let removed = before
+            .iter()
+            .filter(|r| !after.contains(r))
+            .cloned()
+            .collect();
+        (self.generation, self.content) = (generation, next);
+        self.send(epoch, c);
+        Some(Change {
+            component: c.clone(),
+            generation,
+            added,
+            removed,
+        })
+    }
+}
+
+/// What an agent has acknowledged applying, in this kernel run, of what is still in force,
+/// each with when the kernel first took its acknowledgement.
+#[derive(Default)]
+struct AckedStops {
+    site: Option<Instant>,
+    agent: Option<Instant>,
+    runs: VecDeque<(TaskRun, Instant)>,
+}
+
+impl AckedStops {
+    fn remember(&mut self, set: &BTreeSet<AgentResource>, at: Instant) {
+        self.site = set
+            .contains(&AgentResource::Site)
+            .then_some(self.site.unwrap_or(at));
+        self.agent = set
+            .contains(&AgentResource::Agent)
+            .then_some(self.agent.unwrap_or(at));
+        for r in set {
+            let AgentResource::Task(run) = r else {
+                continue;
+            };
+            match self.runs.iter().position(|(kept, _)| kept.task == run.task) {
+                Some(i) if self.runs[i].0.run >= run.run => continue,
+                Some(i) => {
+                    self.runs.remove(i);
+                }
+                None => {}
+            }
+            if self.runs.len() == ACKED_RUNS_MAX {
+                self.runs.pop_front();
+            }
+            self.runs.push_back((*run, at));
+        }
+    }
+
+    fn lifted(&mut self, set: &BTreeSet<AgentResource>) {
+        if !set.contains(&AgentResource::Site) {
+            self.site = None;
+        }
+        if !set.contains(&AgentResource::Agent) {
+            self.agent = None;
+        }
+    }
+}
+
+/// A resource as the control records name it.
+pub(crate) fn resource_name(r: &Resource) -> String {
+    match r {
+        Resource::Task(run) => format!("task {} run {}", run.task, run.run),
+        Resource::Agent(a) => format!("agent {a}"),
+        Resource::User(uid) => format!("user {uid}"),
+        Resource::Site => "site".into(),
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    held: BTreeSet<Component>,
+    cuts: BTreeMap<TaskId, Cut>,
+    backlog: Backlog,
+    ordinal: u64,
+    /// The highest generation published this run, or stored; never a reported one.
+    generations: u64,
+    facts: StopFacts,
+    published: BTreeMap<Component, Published>,
+    stored: BTreeMap<Component, store::Stored>,
+    cuts_version: u64,
+    cuts_saved: u64,
+    dirty: BTreeSet<Component>,
+    acked: BTreeMap<AgentId, AckedStops>,
+    /// Each component published since the recorder last read it.
+    unrecorded: BTreeMap<Component, Unrecorded>,
+    /// Agents a reload is removing, each at the uid it leaves, stopped whole until it installs.
+    removing: BTreeSet<(AgentId, u32)>,
+}
+
+impl Inner {
+    fn changed_cuts(&mut self) {
+        self.cuts_version += 1;
+    }
+
+    fn owed_by(&self, agent: &AgentId) -> BTreeSet<Component> {
+        self.held
+            .iter()
+            .filter(|c| project::routes_agent(c, agent))
+            .filter(|c| !self.backlog.0.contains(&((*c).clone(), agent.clone())))
+            .cloned()
+            .collect()
+    }
+
+    /// One cut per task, the highest run's, which is also owed wherever the lower run
+    /// still was and no backlog covers it; `false` when an equal or higher one is kept.
+    fn insert(&mut self, new: &NewCut) -> bool {
+        let lower = match self.cuts.get(&new.run.task) {
+            Some(c) if c.run.run >= new.run.run => return false,
+            Some(c) => c.owed.clone(),
+            None => BTreeSet::new(),
+        };
+        let mut owed = self.owed_by(&new.agent);
+        owed.extend(
+            lower
+                .into_iter()
+                .filter(|c| !self.backlog.0.contains(&(c.clone(), new.agent.clone()))),
+        );
+        self.ordinal += 1;
+        let cut = Cut {
+            ordinal: self.ordinal,
+            run: new.run,
+            agent: new.agent.clone(),
+            cause: new.cause,
+            owed,
+        };
+        self.cuts.insert(new.run.task, cut);
+        self.changed_cuts();
+        true
+    }
+
+    /// A component owed more than `OWED_FOLD_AT` cuts for one agent owes none of them and
+    /// is sent that agent whole.
+    fn fold(&mut self) {
+        let mut owed: BTreeMap<(Component, AgentId), usize> = BTreeMap::new();
+        for cut in self.cuts.values() {
+            for c in &cut.owed {
+                *owed.entry((c.clone(), cut.agent.clone())).or_default() += 1;
+            }
+        }
+        let folded: Vec<(Component, AgentId)> = owed
+            .into_iter()
+            .filter(|(_, n)| *n > OWED_FOLD_AT)
+            .map(|(key, _)| key)
+            .collect();
+        for (c, agent) in folded {
+            for cut in self.cuts.values_mut().filter(|cut| cut.agent == agent) {
+                cut.owed.remove(&c);
+            }
+            self.backlog.0.insert((c, agent));
+            self.changed_cuts();
+        }
+    }
+
+    /// `c`'s published state; one with nothing stored that arrives once this run has drawn a
+    /// generation starts at a fresh one, so no member that kept its seat is ahead of it.
+    fn published(&mut self, epoch: u64, c: &Component) -> &mut Published {
+        if !self.published.contains_key(c) {
+            let start = match self.stored.get(c) {
+                Some(s) => (s.generation, s.content.clone()),
+                None if self.generations > 0 => {
+                    self.generations = self.generations.saturating_add(1);
+                    (self.generations, Projection::empty(c))
+                }
+                None => (0, Projection::empty(c)),
+            };
+            let p = Published::new(epoch, c, start);
+            self.published.insert(c.clone(), p);
+        }
+        self.published
+            .get_mut(c)
+            .expect("the component was published above")
+    }
+
+    fn publish_to(&mut self, epoch: u64, c: &Component, cuts: &[Cut]) -> Option<Change> {
+        let next = project(&self.facts, cuts, &self.backlog, c);
+        if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &next) {
+            if let Some(acked) = self.acked.get_mut(a) {
+                acked.lifted(set);
+            }
+        }
+        self.published(epoch, c);
+        let change = self
+            .published
+            .get_mut(c)
+            .expect("the component was published above")
+            .offer(epoch, c, next, &mut self.generations);
+        if let Some(change) = &change {
+            self.dirty.insert(c.clone());
+            let read = change.generation.saturating_sub(1);
+            let u = self.unrecorded.entry(c.clone()).or_insert(Unrecorded {
+                read,
+                last: read,
+                added: Vec::new(),
+                removed: Vec::new(),
+            });
+            u.last = change.generation;
+            gather(&mut u.added, &change.added);
+            gather(&mut u.removed, &change.removed);
+        }
+        change
+    }
+
+    fn unrecorded_as_is(&mut self, epoch: u64, c: &Component) {
+        if !self.unrecorded.contains_key(c) {
+            let read = self.published(epoch, c).generation;
+            self.unrecorded.insert(
+                c.clone(),
+                Unrecorded {
+                    read,
+                    last: read,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                },
+            );
+        }
+    }
+
+    fn publish_held(&mut self, epoch: u64) -> Vec<Change> {
+        let cuts: Vec<Cut> = self.cuts.values().cloned().collect();
+        let held: Vec<Component> = self.held.iter().cloned().collect();
+        held.iter()
+            .filter_map(|c| self.publish_to(epoch, c, &cuts))
+            .collect()
+    }
+
+    fn kernel(&self) -> Vec<Resource> {
+        let mut set: BTreeSet<Resource> = self
+            .facts
+            .held
+            .iter()
+            .map(|(task, h)| {
+                Resource::Task(TaskRun {
+                    task: *task,
+                    run: h.run,
+                })
+            })
+            .chain(self.cuts.values().map(|c| Resource::Task(c.run)))
+            .collect();
+        set.extend(
+            self.facts
+                .agents
+                .iter()
+                .map(|a| Resource::Agent(a.as_str().to_owned())),
+        );
+        set.extend(self.facts.people.iter().copied().map(Resource::User));
+        if self.facts.site {
+            set.insert(Resource::Site);
+        }
+        set.into_iter().collect()
+    }
+}
+
+/// The kernel's desired state. `state` is the publish lock: held only to compute, compare
+/// and send, never across I/O.
+pub struct Desired {
+    epoch: u64,
+    state: Mutex<Inner>,
+    blobs: Box<dyn TaskBlobs>,
+    refreshing: Mutex<()>,
+    cut_writer: Mutex<()>,
+    component_writer: Mutex<()>,
+    kernel: watch::Sender<Arc<Vec<Resource>>>,
+    wake: tokio::sync::Notify,
+    unsaved: tokio::sync::Notify,
+    changed: tokio::sync::Notify,
+    applied: tokio::sync::Notify,
+    status: Arc<Status>,
+    site: std::sync::atomic::AtomicBool,
+}
+
+impl Desired {
+    /// Loads every stored component and cut; a blob that cannot be read or decoded
+    /// refuses the open.
+    pub fn open(blobs: Box<dyn TaskBlobs>, epoch: u64) -> Result<Self, StoreError> {
+        let loaded = store::load(&*blobs)?;
+        let mut inner = Inner {
+            held: loaded.held,
+            cuts: loaded.cuts,
+            backlog: loaded.backlog,
+            ordinal: loaded.ordinal,
+            generations: loaded.generations,
+            stored: loaded.components,
+            ..Inner::default()
+        };
+        let stored: Vec<Component> = inner.stored.keys().cloned().collect();
+        for c in &stored {
+            inner.published(epoch, c);
+        }
+        let kernel = watch::channel(Arc::new(inner.kernel())).0;
+        Ok(Desired {
+            epoch,
+            state: Mutex::new(inner),
+            blobs,
+            refreshing: Mutex::new(()),
+            cut_writer: Mutex::new(()),
+            component_writer: Mutex::new(()),
+            kernel,
+            wake: tokio::sync::Notify::new(),
+            unsaved: tokio::sync::Notify::new(),
+            changed: tokio::sync::Notify::new(),
+            applied: tokio::sync::Notify::new(),
+            status: Arc::default(),
+            site: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn is_open(&self, c: &Component) -> bool {
+        self.lock().published.get(c).is_some_and(|p| p.open)
+    }
+
+    /// Whether a session to `c` is open.
+    pub(crate) fn opened(&self, c: &Component, open: bool) {
+        if let Some(p) = self.lock().published.get_mut(c) {
+            p.open = open;
+        }
+        self.applied.notify_waiters();
+    }
+
+    /// Stops `agents` whole on every component, each while it is still enrolled at its uid,
+    /// and waits, at most `within`, until each component with an open session that is told
+    /// of them, and not lost, has applied that state. They stay stopped until the returned
+    /// guard is dropped.
+    pub(crate) async fn stop_before_removal(
+        self: &Arc<Self>,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        agents: BTreeSet<(AgentId, u32)>,
+        within: Duration,
+    ) -> Removing {
+        let guard = Removing(Arc::clone(self));
+        self.lock().removing.extend(agents.iter().cloned());
+        self.refresh(tasks, view);
+        let due: BTreeMap<Component, u64> = {
+            let inner = self.lock();
+            inner
+                .held
+                .iter()
+                .filter(|c| agents.iter().any(|(a, _)| project::routes_agent(c, a)))
+                .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
+                .collect()
+        };
+        let settled = || {
+            let inner = self.lock();
+            due.iter().all(|(c, g)| {
+                inner
+                    .published
+                    .get(c)
+                    .is_none_or(|p| !p.open || p.applied >= *g)
+                    || self.status.lost(c) != Some(false)
+            })
+        };
+        let _ = tokio::time::timeout(within, async {
+            loop {
+                let applied = self.applied.notified();
+                if settled() {
+                    return;
+                }
+                applied.await;
+            }
+        })
+        .await;
+        guard
+    }
+
+    /// One per kernel run: never stored, never 0.
+    pub fn draw_epoch() -> Result<u64, StoreError> {
+        for _ in 0..EPOCH_DRAWS {
+            let mut b = [0u8; 8];
+            maknae_crypto::random::fill(&mut b[..])
+                .map_err(|e| StoreError::Io(format!("no epoch could be drawn: {e}")))?;
+            let epoch = u64::from_le_bytes(b);
+            if epoch != 0 {
+                return Ok(epoch);
+            }
+        }
+        Err(StoreError::Io("no epoch could be drawn".into()))
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    // Every change is made whole under the lock and nothing in it panics mid-change, so a
+    // poisoned guard still holds a consistent state.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The components the kernel links. One dropped owes nothing any more and keeps its
+    /// generation; one added owes every stored cut routed to it.
+    pub fn reconcile(&self, held: BTreeSet<Component>) -> Vec<Change> {
+        let changes = {
+            let mut inner = self.lock();
+            let dropped: Vec<Component> = inner.held.difference(&held).cloned().collect();
+            let added: Vec<Component> = held.difference(&inner.held).cloned().collect();
+            for c in &dropped {
+                for cut in inner.cuts.values_mut() {
+                    cut.owed.remove(c);
+                }
+                inner.backlog.0.retain(|(b, _)| b != c);
+                if let Component::Agent { agent: a, .. } = c {
+                    inner.acked.remove(a);
+                }
+            }
+            for c in &added {
+                for cut in inner.cuts.values_mut() {
+                    if project::routes_agent(c, &cut.agent) {
+                        cut.owed.insert(c.clone());
+                    }
+                }
+            }
+            if !dropped.is_empty() || !added.is_empty() {
+                inner.changed_cuts();
+            }
+            let gone: Vec<Component> = inner
+                .published
+                .keys()
+                .chain(inner.stored.keys())
+                .filter(|c| !held.contains(c))
+                .cloned()
+                .collect();
+            for c in gone {
+                inner.published.remove(&c);
+                inner.stored.remove(&c);
+                inner.dirty.insert(c);
+            }
+            inner.held = held;
+            inner.fold();
+            inner.publish_held(self.epoch)
+        };
+        self.unsaved.notify_one();
+        self.changed.notify_one();
+        changes
+    }
+
+    /// One pass: the outbox merged, the landed cuts removed, every linked component's
+    /// projection compared and, where it differs, published under its next generation.
+    pub fn publish(&self, facts: &StopFacts, cuts: Vec<NewCut>) -> Vec<Change> {
+        self.pass(facts, cuts, u64::MAX)
+    }
+
+    /// A pass whose facts were read once every cut up to `read_after` was in; a cut stored
+    /// after that is not removed, whatever the facts say of its run.
+    fn pass(&self, facts: &StopFacts, cuts: Vec<NewCut>, read_after: u64) -> Vec<Change> {
+        let changes = {
+            let mut inner = self.lock();
+            let facts = self.injected(facts);
+            for cut in &cuts {
+                if facts.working.contains(&cut.run) {
+                    inner.insert(cut);
+                }
+            }
+            inner.fold();
+            let landed: Vec<TaskId> = inner
+                .cuts
+                .iter()
+                .filter(|(_, c)| {
+                    c.owed.is_empty() && !facts.working.contains(&c.run) && c.ordinal <= read_after
+                })
+                .map(|(task, _)| *task)
+                .collect();
+            for task in &landed {
+                inner.cuts.remove(task);
+            }
+            if !landed.is_empty() {
+                inner.changed_cuts();
+            }
+            inner.facts = facts;
+            let changes = inner.publish_held(self.epoch);
+            let kernel = inner.kernel();
+            self.kernel.send_if_modified(|k| {
+                let moved = **k != kernel;
+                if moved {
+                    *k = Arc::new(kernel);
+                }
+                moved
+            });
+            changes
+        };
+        self.unsaved.notify_one();
+        if !changes.is_empty() {
+            self.changed.notify_one();
+        }
+        changes
+    }
+
+    /// Takes the outbox and reads the facts; a reload that replaced the view between two
+    /// readings has them read again. Passes run one at a time, and each agent whose state
+    /// changed is rung.
+    pub fn refresh(&self, tasks: &TaskStore, view: &dyn EnrollmentView) -> Vec<Change> {
+        let _one = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cuts = tasks.take_cuts();
+        let read_after = self.lock().ordinal;
+        let mut facts = StopFacts::default();
+        for _ in 0..READINGS {
+            let before = view.load();
+            facts = tasks.stop_facts(view);
+            let removing = self.lock().removing.clone();
+            facts.agents.extend(
+                removing
+                    .into_iter()
+                    .filter(|(a, uid)| view.agent_uid(a) == Some(*uid))
+                    .map(|(a, _)| a),
+            );
+            if view.load().same(&before) {
+                break;
+            }
+        }
+        let changes = self.pass(&facts, cuts, read_after);
+        ring(tasks, &changes);
+        changes
+    }
+
+    pub fn stored_cuts(&self) -> Vec<(TaskRun, CutCause)> {
+        self.lock()
+            .cuts
+            .values()
+            .map(|c| (c.run, c.cause))
+            .collect()
+    }
+
+    /// `c`'s state, or `None` when `c` is not held, which is told nothing and gets no entry.
+    pub fn member(&self, c: &Component) -> Option<watch::Receiver<Arc<State<Resource>>>> {
+        let mut inner = self.lock();
+        if !inner.held.contains(c) {
+            return None;
+        }
+        Some(inner.published(self.epoch, c).member.subscribe())
+    }
+
+    /// The generation `c` was last published at, 0 when it is not held.
+    pub(crate) fn generation(&self, c: &Component) -> u64 {
+        let mut inner = self.lock();
+        if !inner.held.contains(c) {
+            return 0;
+        }
+        inner.published(self.epoch, c).generation
+    }
+
+    /// `None` when the agent's own component is not held.
+    pub fn agent(&self, a: &AgentId, uid: u32) -> Option<Arc<State<AgentResource>>> {
+        let c = Component::Agent {
+            agent: a.clone(),
+            uid,
+        };
+        let mut inner = self.lock();
+        if !inner.held.contains(&c) {
+            return None;
+        }
+        Some(Arc::clone(&inner.published(self.epoch, &c).agent))
+    }
+
+    /// On `Retired` the component's next projection is already published.
+    pub fn acknowledged(&self, c: &Component, ack: &Ack) -> Acked {
+        let acked = {
+            let mut inner = self.lock();
+            let epoch = self.epoch;
+            if !inner.held.contains(c) {
+                return Acked::Kept;
+            }
+            let p = inner.published(epoch, c);
+            let generation = p.generation;
+            if ack.received > generation {
+                if ack.received - generation > RECEIVED_AHEAD_MAX {
+                    return Acked::Refused;
+                }
+                let to = ack.received.saturating_add(1);
+                inner.unrecorded_as_is(epoch, c);
+                let p = inner.published(epoch, c);
+                p.generation = to;
+                p.send(epoch, c);
+                inner.dirty.insert(c.clone());
+                Acked::Passed { to }
+            } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
+                p.applied = generation;
+                self.applied.notify_waiters();
+                let content = p.content.clone();
+                if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &content) {
+                    if inner.held.contains(c) {
+                        let at = Instant::now();
+                        inner.acked.entry(a.clone()).or_default().remember(set, at);
+                    }
+                }
+                let mut n = 0;
+                for cut in inner.cuts.values_mut() {
+                    if cut.owed.contains(c) && content.covers(cut) {
+                        cut.owed.remove(c);
+                        n += 1;
+                    }
+                }
+                let before = inner.backlog.0.len();
+                inner
+                    .backlog
+                    .0
+                    .retain(|(b, agent)| b != c || !content.stops_agent(agent));
+                n += before - inner.backlog.0.len();
+                if n == 0 {
+                    return Acked::Kept;
+                }
+                inner.changed_cuts();
+                let cuts: Vec<Cut> = inner.cuts.values().cloned().collect();
+                inner.publish_to(epoch, c, &cuts);
+                Acked::Retired(n)
+            } else if ack.epoch != epoch || ack.received < generation {
+                return Acked::Resend;
+            } else {
+                return Acked::Kept;
+            }
+        };
+        self.unsaved.notify_one();
+        match acked {
+            Acked::Retired(_) => {
+                self.wake.notify_one();
+                self.changed.notify_one();
+            }
+            Acked::Passed { .. } => self.changed.notify_one(),
+            Acked::Resend | Acked::Kept | Acked::Refused => {}
+        }
+        acked
+    }
+
+    /// Every generation published since the last call, latest wins per component, with all
+    /// it gained and lost since the one last read.
+    pub(crate) fn take_changes(&self) -> Vec<Change> {
+        let mut inner = self.lock();
+        let unrecorded = std::mem::take(&mut inner.unrecorded);
+        let epoch = self.epoch;
+        unrecorded
+            .into_iter()
+            .filter_map(|(c, u)| {
+                let generation = match inner.held.contains(&c) {
+                    true => inner.published(epoch, &c).generation,
+                    false => u.last,
+                };
+                (generation != u.read).then_some(Change {
+                    generation,
+                    added: u.added,
+                    removed: u.removed,
+                    component: c,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    pub fn status(&self) -> &Arc<Status> {
+        &self.status
+    }
+
+    /// What a request from `agent` other than its poll, on a connection opened at `opened`,
+    /// acts under: a stop of the whole site or agent it acknowledged by then while that stop is
+    /// still in force, else the acknowledged run of the task it cites, unless that task's
+    /// record, or a cut of it not yet applied, is now at a higher run. A request on a connection
+    /// opened before the acknowledgement acts under none, and is refused as any other.
+    pub fn acted_under(
+        &self,
+        agent: &AgentId,
+        cited: Option<TaskId>,
+        current_run: Option<u64>,
+        opened: Instant,
+    ) -> Option<AgentResource> {
+        let inner = self.lock();
+        let acked = inner.acked.get(agent)?;
+        let by_then = |at: &Instant| *at <= opened;
+        if acked.site.as_ref().is_some_and(by_then) {
+            return Some(AgentResource::Site);
+        }
+        if acked.agent.as_ref().is_some_and(by_then) {
+            return Some(AgentResource::Agent);
+        }
+        let cited = cited?;
+        let (run, _) = acked
+            .runs
+            .iter()
+            .find(|(r, at)| r.task == cited && by_then(at))?;
+        let cut = inner.cuts.get(&cited).map(|c| c.run.run);
+        match current_run.max(cut) {
+            Some(later) if later > run.run => None,
+            Some(_) | None => Some(AgentResource::Task(*run)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owes(&self, c: &Component) -> bool {
+        let inner = self.lock();
+        inner.cuts.values().any(|cut| cut.owed.contains(c))
+            || inner.backlog.0.iter().any(|(b, _)| b == c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_for_test(&self) -> BTreeSet<Component> {
+        let inner = self.lock();
+        inner
+            .published
+            .keys()
+            .chain(inner.stored.keys())
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> BTreeSet<Component> {
+        self.lock().held.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owed_of(&self, task: &TaskId) -> Option<BTreeSet<Component>> {
+        self.lock().cuts.get(task).map(|c| c.owed.clone())
+    }
+
+    pub fn kernel(&self) -> watch::Receiver<Arc<Vec<Resource>>> {
+        self.kernel.subscribe()
+    }
+
+    /// `facts`, with the site stopped too while a test has injected it.
+    fn injected(&self, facts: &StopFacts) -> StopFacts {
+        let site = self.site.load(std::sync::atomic::Ordering::SeqCst);
+        StopFacts {
+            site: facts.site || site,
+            ..facts.clone()
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inject_site(&self, on: bool) {
+        self.site.store(on, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn save_cuts(&self) -> Result<(), StoreError> {
+        let _w = self
+            .cut_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (version, plain) = {
+            let inner = self.lock();
+            if inner.cuts_saved >= inner.cuts_version {
+                return Ok(());
+            }
+            let plain =
+                store::encode_cuts(inner.ordinal, &inner.cuts, &inner.backlog, &inner.held)?;
+            (inner.cuts_version, plain)
+        };
+        self.blobs.save(store::CUTS, &plain)?;
+        let mut inner = self.lock();
+        inner.cuts_saved = inner.cuts_saved.max(version);
+        Ok(())
+    }
+
+    /// Writes every component published since its last write, and the cuts; what fails
+    /// stays unsaved for the next call.
+    pub fn save(&self) -> Result<(), StoreError> {
+        let cuts = self.save_cuts();
+        let _w = self
+            .component_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (dirty, gone, shared): (Vec<(Component, u64, Projection)>, Vec<Component>, u64) = {
+            let mut inner = self.lock();
+            let (kept, gone): (Vec<Component>, Vec<Component>) = std::mem::take(&mut inner.dirty)
+                .into_iter()
+                .partition(|c| inner.published.contains_key(c));
+            let dirty = kept
+                .into_iter()
+                .filter_map(|c| {
+                    let p = inner.published.get(&c)?;
+                    Some((c, p.generation, p.content.clone()))
+                })
+                .collect();
+            (dirty, gone, inner.generations)
+        };
+        let mut failed = None;
+        for c in gone {
+            if let Err(e) = self.blobs.delete(&c.name()) {
+                self.lock().dirty.insert(c);
+                failed.get_or_insert(e);
+            }
+        }
+        for (c, generation, content) in dirty {
+            let written = store::encode_component(&c, (generation, shared), &content)
+                .and_then(|plain| self.blobs.save(&c.name(), &plain));
+            if let Err(e) = written {
+                self.lock().dirty.insert(c);
+                failed.get_or_insert(e);
+            }
+        }
+        cuts.and(failed.map_or(Ok(()), Err))
+    }
+
+    /// The refresher: a pass on every stop, every retirement and every poll period; the
+    /// writes run beside it, so a stalled disk never delays a publish.
+    pub async fn run(self: Arc<Self>, tasks: Arc<TaskStore>, view: Arc<dyn EnrollmentView>) {
+        let _saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&self).save_loop());
+        let mut stops = tasks.stops();
+        let mut tick = tokio::time::interval(maknae_proto::CONTROL_POLL_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            self.refresh(&tasks, &*view);
+            tokio::select! {
+                changed = stops.changed() => if changed.is_err() { break },
+                _ = self.wake.notified() => {}
+                _ = tick.tick() => {}
+            }
+        }
+    }
+
+    async fn save_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(maknae_proto::CONTROL_POLL_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failing = false;
+        loop {
+            tokio::select! {
+                _ = self.unsaved.notified() => {}
+                _ = tick.tick() => {}
+            }
+            let me = Arc::clone(&self);
+            let saved = tokio::task::spawn_blocking(move || me.save()).await;
+            match (saved, failing) {
+                (Ok(Ok(())), _) => failing = false,
+                (Ok(Err(e)), false) => {
+                    eprintln!("maknaed: control store not written, retried each tick: {e}");
+                    failing = true;
+                }
+                (Err(e), false) => {
+                    eprintln!("maknaed: control store write did not finish: {e}");
+                    failing = true;
+                }
+                (Ok(Err(_)) | Err(_), true) => {}
+            }
+        }
+    }
+}
+
+pub(crate) fn ring(tasks: &TaskStore, changes: &[Change]) {
+    for change in changes {
+        if let Component::Agent { agent: a, .. } = &change.component {
+            tasks.ring(a);
+        }
+    }
+}
+
+impl CutLog for Desired {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        {
+            let mut inner = self.lock();
+            for cut in cuts {
+                inner.insert(cut);
+            }
+        }
+        self.save_cuts()
+    }
+
+    /// A report is taken only while its run works, so every stop of `task` that `agent`
+    /// acknowledged was of an earlier run.
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        if let Some(acked) = self.lock().acked.get_mut(agent) {
+            acked.runs.retain(|(r, _)| r.task != task);
+        }
+    }
+}
+
+/// Keeps a reload's removed agents stopped whole; dropped once it has installed.
+pub(crate) struct Removing(Arc<Desired>);
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        self.0.lock().removing.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests;

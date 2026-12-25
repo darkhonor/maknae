@@ -50,12 +50,17 @@ struct Script {
     release: Mutex<Option<oneshot::Receiver<()>>>,
     started: AtomicUsize,
     killed: AtomicBool,
+    /// The launch's cut as its kill began.
+    killed_by: Mutex<Option<crate::Cut>>,
+    /// Runs as the launch exits, before its exit is returned.
+    on_exit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     stdin: Mutex<Option<Vec<u8>>>,
 }
 
 struct Run {
     script: Arc<Script>,
     release: Option<oneshot::Receiver<()>>,
+    cut: crate::CutHandle,
 }
 
 impl Started for Run {
@@ -66,6 +71,9 @@ impl Started for Run {
             }
             if self.script.hold {
                 std::future::pending::<()>().await;
+            }
+            if let Some(exiting) = self.script.on_exit.lock().unwrap().take() {
+                exiting();
             }
             match &self.script.fail {
                 Some(f) => Err(f.clone()),
@@ -83,6 +91,7 @@ impl Started for Run {
     }
 
     fn kill(&mut self) -> BoxFuture<'_, ()> {
+        *self.script.killed_by.lock().unwrap() = self.cut.now();
         self.script.killed.store(true, Ordering::SeqCst);
         Box::pin(async {})
     }
@@ -99,10 +108,12 @@ impl Launch for ScriptLaunch {
         *self.0.stdin.lock().unwrap() = request.inputs.stdin.as_ref().map(|b| b.to_vec());
         self.0.started.fetch_add(1, Ordering::SeqCst);
         let release = self.0.release.lock().unwrap().take();
+        let cut = request.admitted.cut.clone();
         Box::pin(async move {
             Ok(Box::new(Run {
                 script: Arc::clone(&self.0),
                 release,
+                cut,
             }) as Box<dyn Started>)
         })
     }
@@ -110,22 +121,38 @@ impl Launch for ScriptLaunch {
 
 struct Fake {
     gate: Arc<Gate>,
+    /// The gate of [`other`]'s launches.
+    other: Arc<Gate>,
     script: Arc<Script>,
     refuse: Option<LaunchRefusalCode>,
+    serves: Serves,
     asked: AtomicUsize,
 }
 
+/// A second subject uid, whose launches run on their own gate.
+fn other() -> u32 {
+    me() + 1
+}
+
 impl Orders for Fake {
-    fn subject(&self, _: &WireObligation) -> Result<Subject, LaunchRefusalCode> {
+    fn subject(&self, signed: &WireObligation) -> Result<Subject, LaunchRefusalCode> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         if let Some(code) = self.refuse {
             return Err(code);
         }
+        let (uid, gate) = match signed_uid(signed) {
+            Some(uid) if uid == other() => (uid, &self.other),
+            _ => (me(), &self.gate),
+        };
         Ok(Subject {
-            uid: me(),
-            gate: Arc::clone(&self.gate),
+            uid,
+            gate: Arc::clone(gate),
             launch: Arc::new(ScriptLaunch(Arc::clone(&self.script))),
         })
+    }
+
+    fn serves(&self) -> Serves {
+        self.serves.clone()
     }
 }
 
@@ -148,6 +175,7 @@ struct Options {
     refuse: Option<LaunchRefusalCode>,
     relay_uid: Option<Arc<AtomicU32>>,
     within: Duration,
+    serves: Serves,
 }
 
 impl Default for Options {
@@ -162,6 +190,7 @@ impl Default for Options {
             refuse: None,
             relay_uid: None,
             within: WITHIN,
+            serves: Serves::People,
         }
     }
 }
@@ -170,6 +199,7 @@ struct H {
     rig: Rig,
     pki: Pki,
     _sockets: tempfile::TempDir,
+    _other_state: tempfile::TempDir,
     held_dir: tempfile::TempDir,
     order_path: std::path::PathBuf,
     relay_path: std::path::PathBuf,
@@ -203,10 +233,24 @@ async fn harness(o: Options) -> H {
     let held = held_store(held_dir.path(), &rig);
     let order_path = sockets.path().join("order.sock");
     let relay_path = sockets.path().join("relay.sock");
+    let other_state = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let other_gate = Gate::open(
+        other_state.path(),
+        rig.trust(),
+        rig.trust_domain(),
+        other(),
+        rig.clock(),
+    )
+    .unwrap();
     let fake = Arc::new(Fake {
         gate: Arc::new(rig.open_gate().unwrap()),
+        other: Arc::new(other_gate),
         script: Arc::new(o.script),
         refuse: o.refuse,
+        serves: o.serves,
         asked: AtomicUsize::new(0),
     });
     let said: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -252,6 +296,7 @@ async fn harness(o: Options) -> H {
         rig,
         pki,
         _sockets: sockets,
+        _other_state: other_state,
         held_dir,
         order_path,
         relay_path,
@@ -293,12 +338,27 @@ impl H {
     }
 
     fn run_order(ob: WireObligation, ticket: RelayTicket, proxy: bool) -> RunUp {
+        let scope = WorkScope {
+            uid: me(),
+            agent: None,
+            task: None,
+        };
+        Self::scoped_order(ob, ticket, proxy, scope)
+    }
+
+    fn scoped_order(
+        ob: WireObligation,
+        ticket: RelayTicket,
+        proxy: bool,
+        scope: WorkScope,
+    ) -> RunUp {
         RunUp::Order(RunOrder {
             invocation: invocation_of(&ob).unwrap(),
             obligation: ob,
             pull: Some(hex(PULL)),
             proxy: proxy.then(|| hex(IDENT)),
             ticket,
+            scope,
         })
     }
 
@@ -962,6 +1022,42 @@ async fn a_second_order_or_reattach_on_a_live_connection_is_refused_and_closes_i
 }
 
 #[tokio::test]
+async fn a_standing_session_frame_on_a_live_connection_is_refused_and_closes_it() {
+    let h = harness(Options::default()).await;
+    let release = h.released();
+    let ob = h.rig.signed(45, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut running = h.launch(&ob).await;
+    assert_eq!(running.reply, RunDown::Accepted);
+    write_framed(&mut running.order, &RunUp::Control)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply(&mut running.order).await,
+        RunDown::Refused(LaunchRefusalCode::Frame)
+    );
+    assert!(closed(&mut running.order).await);
+    assert_eq!(h.server.running_ids(), [inv], "the launch runs on");
+
+    release.send(()).unwrap();
+    let ob = h.rig.signed(46, None);
+    let mut ended = h.launch(&ob).await;
+    output_of(&mut ended.relay).await;
+    assert_eq!(
+        reply(&mut ended.order).await,
+        RunDown::Exit(WireExit::Code(3))
+    );
+    write_framed(&mut ended.order, &RunUp::Control)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply(&mut ended.order).await,
+        RunDown::Refused(LaunchRefusalCode::Frame)
+    );
+    assert!(closed(&mut ended.order).await);
+}
+
+#[tokio::test]
 async fn a_launch_that_did_not_start_says_where_on_the_order_and_why_on_the_relay() {
     let h = harness(Options {
         script: Script {
@@ -1036,6 +1132,40 @@ async fn a_stopped_launch_is_not_held() {
     drop(l);
     tokio::time::sleep(WITHIN * 2).await;
     assert!(h.held.held().is_empty());
+}
+
+#[tokio::test]
+async fn the_kernels_cut_ends_the_launch_at_once_and_keeps_its_output() {
+    let h = harness(Options::default()).await;
+    let _release = h.released();
+    let ob = h.rig.signed(23, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    h.until(|h| h.server.running_ids().contains(&inv)).await;
+    write_framed(&mut l.order, &RunUp::Cut).await.unwrap();
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+    assert_eq!(
+        *h.fake.script.killed_by.lock().unwrap(),
+        Some(crate::Cut::Isolated)
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_stop_ends_the_launch_with_its_grace() {
+    let h = harness(Options::default()).await;
+    let _release = h.released();
+    let ob = h.rig.signed(24, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    h.until(|h| h.server.running_ids().contains(&inv)).await;
+    write_framed(&mut l.order, &RunUp::Stop).await.unwrap();
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+    assert_eq!(
+        *h.fake.script.killed_by.lock().unwrap(),
+        Some(crate::Cut::Stopped)
+    );
 }
 
 #[tokio::test]
@@ -1199,7 +1329,7 @@ async fn reattach_answers_running_held_or_unknown_with_the_signed_obligation() {
 #[tokio::test]
 async fn a_first_frame_that_is_not_an_order_or_reattach_is_refused() {
     let h = harness(Options::default()).await;
-    for up in [RunUp::Stop, RunUp::Delivered] {
+    for up in [RunUp::Stop, RunUp::Delivered, RunUp::Cut] {
         let mut k = h.kernel().await;
         write_framed(&mut k, &up).await.unwrap();
         assert_eq!(
@@ -1316,7 +1446,7 @@ async fn a_reattach_answered_running_while_the_output_is_sent_still_gets_it_and_
         }
     );
     let mut relay = h.attach(inv, ticket(10)).await;
-    let live = h.server.running().get(&inv).cloned().unwrap();
+    let live = h.server.running().live.get(&inv).cloned().unwrap();
     h.until(|_| live.delivery().coming == 0).await;
     publish.send(()).unwrap();
     let (out, _, _) = output_of(&mut relay).await;
@@ -1335,6 +1465,7 @@ async fn an_order_connections_reader_goes_with_its_guard() {
 
 #[test]
 fn the_bounds_are_the_rulings() {
+    assert_eq!(OPENING, 8);
     assert_eq!(CONNECTIONS, 64);
     assert_eq!(ORDER_IO_WITHIN, Duration::from_secs(10));
     assert_eq!(HANDSHAKE_WITHIN, Duration::from_secs(10));
@@ -1573,4 +1704,998 @@ async fn a_hold_that_cannot_be_written_still_answers_a_waiting_reattach() {
         "the write failed, not the directory"
     );
     h.until(|h| h.server.running_ids().is_empty()).await;
+}
+
+use maknae_proto::desired::{Ack, Applied, StandingDown, StandingUp, TaskRun};
+
+const LONG: Duration = Duration::from_secs(30);
+
+fn holding() -> Options {
+    Options {
+        script: Script {
+            hold: true,
+            ..Script::default()
+        },
+        ..Options::default()
+    }
+}
+
+fn task_of(n: u8) -> TaskId {
+    TaskId([n; 16])
+}
+
+fn scope(uid: u32, agent: Option<&str>, task: Option<(TaskId, u64)>) -> WorkScope {
+    WorkScope {
+        uid,
+        agent: agent.map(str::to_owned),
+        task: task.map(|(task, run)| TaskRun { task, run }),
+    }
+}
+
+fn run_of(task: TaskId, run: u64) -> Resource {
+    Resource::Task(TaskRun { task, run })
+}
+
+fn state(generation: u64, stopped: Vec<Resource>) -> StandingDown {
+    StandingDown::State(State {
+        epoch: 7,
+        generation,
+        stopped,
+    })
+}
+
+async fn ack<S: AsyncRead + Unpin>(control: &mut S) -> Ack {
+    let up = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_framed::<StandingUp, _>(control),
+    )
+    .await
+    .expect("an ack in time")
+    .expect("an ack frame");
+    match up {
+        StandingUp::Ack(ack) => ack,
+    }
+}
+
+/// Reads acks until one reports `generation` applied; each before it is only received.
+async fn applied<S: AsyncRead + Unpin>(control: &mut S, generation: u64) -> Vec<Ack> {
+    let mut seen = Vec::new();
+    loop {
+        let got = ack(control).await;
+        seen.push(got);
+        match got.applied {
+            Applied::Through(g) if g == generation => return seen,
+            Applied::Nothing | Applied::Through(_) => {}
+            Applied::Failed { .. } => panic!("not applied: {seen:?}"),
+        }
+    }
+}
+
+async fn no_frame<R: AsyncRead + Unpin>(r: &mut R, within: Duration) -> bool {
+    let mut byte = [0u8; 1];
+    tokio::time::timeout(within, r.read(&mut byte))
+        .await
+        .is_err()
+}
+
+impl H {
+    async fn control(&self) -> AuthenticatedStream {
+        let mut k = self.kernel().await;
+        write_framed(&mut k, &RunUp::Control).await.unwrap();
+        k
+    }
+
+    /// Applies `stopped` as `generation` and waits until it is answered applied.
+    async fn stop(
+        &self,
+        control: &mut AuthenticatedStream,
+        generation: u64,
+        stopped: Vec<Resource>,
+    ) {
+        write_framed(control, &state(generation, stopped))
+            .await
+            .unwrap();
+        applied(control, generation).await;
+    }
+
+    /// An obligation for `uid`, citing `task`.
+    fn for_subject(&self, id: u8, uid: u32, task: Option<TaskId>) -> WireObligation {
+        let mut ob = self.rig.unsigned(id, task);
+        ob.params
+            .insert(SUBJECT_UID.into(), WireAttr::Int(i64::from(uid)));
+        self.rig.sign(ob)
+    }
+
+    async fn launch_scoped(&self, ob: &WireObligation, scope: WorkScope) -> Launched {
+        let id = invocation_of(ob).unwrap();
+        let mut order = self.kernel().await;
+        write_framed(
+            &mut order,
+            &Self::scoped_order(ob.clone(), ticket(1), false, scope),
+        )
+        .await
+        .unwrap();
+        let mut relay = self.attach(id, ticket(1)).await;
+        Self::deliver(&mut relay, &LaunchCredentials::new(id.0)).await;
+        let reply = reply(&mut order).await;
+        Launched {
+            order,
+            relay,
+            reply,
+        }
+    }
+
+    /// Orders that wait for their relay, one per order permit, each read before the next.
+    async fn every_permit(&self) -> Vec<AuthenticatedStream> {
+        let asked = self.fake.asked.load(Ordering::SeqCst);
+        let mut held = Vec::new();
+        for n in 0..CONNECTIONS {
+            let ob = self.rig.signed(100 + n as u8, None);
+            held.push(self.send_order(&ob, ticket(2), None).await);
+            self.until(|h| h.fake.asked.load(Ordering::SeqCst) == asked + n + 1)
+                .await;
+        }
+        held
+    }
+}
+
+#[tokio::test]
+async fn a_control_session_is_admitted_while_every_order_permit_is_held() {
+    let h = harness(Options {
+        within: LONG,
+        ..Options::default()
+    })
+    .await;
+    let _held = h.every_permit().await;
+    let mut control = h.control().await;
+    write_framed(&mut control, &state(1, Vec::new()))
+        .await
+        .unwrap();
+    let acks = applied(&mut control, 1).await;
+    assert_eq!(acks[0].epoch, 7);
+    assert_eq!(acks[0].received, 1);
+}
+
+#[tokio::test]
+async fn a_control_session_takes_no_order_permit() {
+    let h = harness(Options {
+        within: LONG,
+        ..Options::default()
+    })
+    .await;
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, Vec::new()).await;
+    let held = h.every_permit().await;
+    assert_eq!(held.len(), CONNECTIONS, "every order took a permit");
+    let ob = h.rig.signed(1, None);
+    let mut busy = h.send_order(&ob, ticket(1), None).await;
+    assert_eq!(
+        reply(&mut busy).await,
+        RunDown::Refused(LaunchRefusalCode::Busy)
+    );
+    write_framed(&mut control, &state(2, Vec::new()))
+        .await
+        .unwrap();
+    applied(&mut control, 2).await;
+}
+
+#[tokio::test]
+async fn an_order_with_no_permit_free_is_refused_busy() {
+    let h = harness(Options {
+        within: LONG,
+        ..Options::default()
+    })
+    .await;
+    let held = h.every_permit().await;
+    let asked = h.fake.asked.load(Ordering::SeqCst);
+    let ob = h.rig.signed(1, None);
+    let mut busy = h.send_order(&ob, ticket(1), None).await;
+    assert_eq!(
+        reply(&mut busy).await,
+        RunDown::Refused(LaunchRefusalCode::Busy)
+    );
+    let mut k = h.reattach(InvocationId([1; 16]), ticket(3)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Refused(LaunchRefusalCode::Busy)
+    );
+    assert_eq!(h.fake.asked.load(Ordering::SeqCst), asked, "never admitted");
+    assert!(h
+        .said()
+        .iter()
+        .any(|l| l == &format!("launch {} refused: busy", InvocationId([1; 16]).to_hex())));
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nine_unopened_connections_do_not_block_a_tenth_for_longer_than_the_handshake_bound() {
+    let h = harness(Options::default()).await;
+    let mut unopened = Vec::new();
+    for _ in 0..OPENING - 1 {
+        unopened.push(UnixStream::connect(&h.order_path).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(h.kernel().await);
+    for _ in 0..2 {
+        unopened.push(UnixStream::connect(&h.order_path).await.unwrap());
+    }
+    let began = std::time::Instant::now();
+    while h.dial_as(&Plane::Kernel.uri_san(TD)).await.is_ok() {
+        assert!(
+            began.elapsed() < HANDSHAKE_WITHIN,
+            "every opening permit was never held"
+        );
+        unopened.push(UnixStream::connect(&h.order_path).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let served = loop {
+        if let Ok(stream) = h.dial_as(&Plane::Kernel.uri_san(TD)).await {
+            break stream;
+        }
+        assert!(
+            began.elapsed() < HANDSHAKE_WITHIN + Duration::from_secs(3),
+            "still blocked at {:?}",
+            began.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let mut control = served;
+    write_framed(&mut control, &RunUp::Control).await.unwrap();
+    write_framed(&mut control, &state(1, Vec::new()))
+        .await
+        .unwrap();
+    applied(&mut control, 1).await;
+    drop(unopened);
+}
+
+#[tokio::test]
+async fn the_runner_admits_only_the_kernel_to_its_control_session() {
+    let h = harness(holding()).await;
+    let ob = h.rig.signed(1, None);
+    let running = h.launch(&ob).await;
+    assert_eq!(running.reply, RunDown::Accepted);
+    let hobi = AgentId::parse("hobi").unwrap();
+    for san in [
+        maknae_vault::agent_uri_san(TD, &hobi),
+        maknae_vault::helper_uri_san(TD, &hobi),
+        Plane::Runner(Audience::Agents).uri_san(TD),
+        Plane::Egress.uri_san(TD),
+    ] {
+        if let Ok(mut stream) = h.dial_as(&san).await {
+            let _ = write_framed(&mut stream, &RunUp::Control).await;
+            let _ = write_framed(&mut stream, &state(1, vec![Resource::Site])).await;
+            assert!(closed(&mut stream).await, "{san} was served");
+        }
+    }
+    assert_eq!(h.server.running_ids(), [invocation_of(&ob).unwrap()]);
+    assert!(!h.fake.script.killed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_second_control_session_displaces_the_first() {
+    let h = harness(Options::default()).await;
+    let mut first = h.control().await;
+    h.stop(&mut first, 1, Vec::new()).await;
+    let mut second = h.control().await;
+    write_framed(
+        &mut second,
+        &StandingDown::Beat {
+            epoch: 7,
+            generation: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ack(&mut second).await,
+        Ack {
+            epoch: 7,
+            received: 1,
+            applied: Applied::Nothing,
+        },
+        "what the first read outlasts it, and what it applied does not"
+    );
+    assert!(closed(&mut first).await, "the first session is closed");
+    assert!(h
+        .said()
+        .iter()
+        .any(|l| l == "the kernel's control session ended: Displaced"));
+}
+
+#[tokio::test]
+async fn each_resource_kind_stops_exactly_its_launches() {
+    let (t1, t2) = (task_of(1), task_of(2));
+    for stop in [
+        run_of(t1, 1),
+        Resource::Agent("hobi".into()),
+        Resource::User(me()),
+        Resource::Site,
+    ] {
+        let h = harness(Options {
+            serves: Serves::Agents,
+            ..holding()
+        })
+        .await;
+        let a = h.for_subject(1, me(), Some(t1));
+        let b = h.for_subject(2, other(), Some(t2));
+        let mut la = h
+            .launch_scoped(&a, scope(me(), Some("hobi"), Some((t1, 1))))
+            .await;
+        let mut lb = h
+            .launch_scoped(&b, scope(other(), Some("jin"), Some((t2, 1))))
+            .await;
+        assert_eq!(
+            (&la.reply, &lb.reply),
+            (&RunDown::Accepted, &RunDown::Accepted)
+        );
+        let mut control = h.control().await;
+        h.stop(&mut control, 1, vec![stop.clone()]).await;
+        assert_eq!(
+            reply(&mut la.order).await,
+            RunDown::Exit(WireExit::Stopped),
+            "{stop:?}"
+        );
+        let both = matches!(stop, Resource::Site);
+        match both {
+            true => assert_eq!(reply(&mut lb.order).await, RunDown::Exit(WireExit::Stopped)),
+            false => {
+                assert!(
+                    no_frame(&mut lb.order, Duration::from_millis(200)).await,
+                    "{stop:?}"
+                );
+                assert!(h.server.running_ids().contains(&invocation_of(&b).unwrap()));
+            }
+        }
+        output_of(&mut la.relay).await;
+    }
+}
+
+#[tokio::test]
+async fn an_order_read_after_its_runs_entry_left_the_state_is_refused_stopped() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..Options::default()
+    })
+    .await;
+    let t = task_of(3);
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![run_of(t, 3)]).await;
+    h.stop(&mut control, 2, Vec::new()).await;
+    let ob = h.rig.signed(1, Some(t));
+    let l = h
+        .launch_scoped(&ob, scope(me(), Some("hobi"), Some((t, 3))))
+        .await;
+    assert_eq!(l.reply, RunDown::Refused(LaunchRefusalCode::Stopped));
+    assert_eq!(h.fake.script.started.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        h.fake.asked.load(Ordering::SeqCst),
+        0,
+        "refused before its subject"
+    );
+}
+
+#[tokio::test]
+async fn a_new_order_for_a_stopped_resource_is_refused_and_never_answered_accepted() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..Options::default()
+    })
+    .await;
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![Resource::Agent("hobi".into())])
+        .await;
+    let ob = h.rig.signed(1, None);
+    let mut l = h.launch_scoped(&ob, scope(me(), Some("hobi"), None)).await;
+    assert_eq!(l.reply, RunDown::Refused(LaunchRefusalCode::Stopped));
+    assert!(closed(&mut l.order).await, "nothing follows the refusal");
+    assert!(
+        h.fake.gate.observe().launches.is_empty(),
+        "the gate admitted nothing"
+    );
+    assert_eq!(h.fake.script.started.load(Ordering::SeqCst), 0);
+    assert!(h.said().iter().any(|line| line
+        == &format!(
+            "launch {} refused: stopped",
+            invocation_of(&ob).unwrap().to_hex()
+        )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_admitted_as_the_state_arrives_is_cut_or_refused_and_never_runs_on() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..holding()
+    })
+    .await;
+    let t = task_of(4);
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, Vec::new()).await;
+
+    let crate::Pause {
+        reached: paused_at,
+        release,
+    } = h.fake.gate.pause_next_admit();
+    let ob = h.rig.signed(1, Some(t));
+    let launching = h.launch_scoped(&ob, scope(me(), Some("hobi"), Some((t, 1))));
+    let (hr, ctl) = (&h, &mut control);
+    let stopping = async move {
+        tokio::task::spawn_blocking(move || paused_at.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the admission is paused");
+        hr.stop(ctl, 2, vec![run_of(t, 1)]).await;
+        release.send(()).unwrap();
+    };
+    let (refused, ()) = tokio::join!(launching, stopping);
+    assert_eq!(refused.reply, RunDown::Refused(LaunchRefusalCode::Stopped));
+    assert!(h.server.running_ids().is_empty());
+    assert_eq!(
+        h.fake.asked.load(Ordering::SeqCst),
+        1,
+        "refused after its admission"
+    );
+
+    let ob = h.rig.signed(2, Some(task_of(5)));
+    let (at, go) = h.server.hook("fresh.registered");
+    let launching = h.launch_scoped(&ob, scope(me(), Some("hobi"), Some((task_of(5), 1))));
+    let ctl = &mut control;
+    let stopping = async move {
+        reached(at).await;
+        write_framed(ctl, &state(3, vec![run_of(task_of(5), 1)]))
+            .await
+            .unwrap();
+        let first = ack(ctl).await;
+        assert_eq!(first.received, 3);
+        assert_eq!(
+            first.applied,
+            Applied::Through(2),
+            "not applied while it runs"
+        );
+        go.send(()).unwrap();
+    };
+    let (mut cut, ()) = tokio::join!(launching, stopping);
+    assert_eq!(cut.reply, RunDown::Accepted);
+    assert_eq!(
+        reply(&mut cut.order).await,
+        RunDown::Exit(WireExit::Stopped)
+    );
+    applied(&mut control, 3).await;
+    assert_eq!(
+        h.fake.script.started.load(Ordering::SeqCst),
+        0,
+        "never started"
+    );
+}
+
+#[tokio::test]
+async fn applied_is_answered_only_after_the_launch_has_ended() {
+    let h = harness(holding()).await;
+    let ob = h.rig.signed(1, None);
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    let mut control = h.control().await;
+    let (at, go) = h.server.hook("run.sent");
+    write_framed(&mut control, &state(1, vec![Resource::User(me())]))
+        .await
+        .unwrap();
+    let first = ack(&mut control).await;
+    assert_eq!((first.received, first.applied), (1, Applied::Nothing));
+    reached(at).await;
+    assert!(h.fake.script.killed.load(Ordering::SeqCst));
+    assert_eq!(
+        *h.fake.script.killed_by.lock().unwrap(),
+        Some(crate::Cut::Isolated),
+        "a state's cut allows no grace"
+    );
+    assert!(
+        no_frame(&mut control, Duration::from_millis(300)).await,
+        "no applied while the launch has not ended"
+    );
+    go.send(()).unwrap();
+    assert_eq!(ack(&mut control).await.applied, Applied::Through(1));
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+}
+
+#[tokio::test]
+async fn a_launch_that_will_not_end_is_reported_still_running() {
+    let h = harness(holding()).await;
+    let ob = h.rig.signed(1, None);
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    let (at, go) = h.server.hook("run.sent");
+    let (mut kernel, member) = tokio::io::duplex(4096);
+    let server = Arc::clone(&h.server);
+    let serving = tokio::spawn(async move { server.control(member).await });
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
+    write_framed(&mut kernel, &state(1, vec![Resource::Site]))
+        .await
+        .unwrap();
+    assert_eq!(ack(&mut kernel).await.applied, Applied::Nothing);
+    reached(at).await;
+    let beat = StandingDown::Beat {
+        epoch: 7,
+        generation: 1,
+    };
+    let between = Duration::from_secs(7);
+    for _ in 0..4 {
+        tokio::time::sleep(between).await;
+        write_framed(&mut kernel, &beat).await.unwrap();
+        assert_eq!(ack(&mut kernel).await.applied, Applied::Nothing);
+    }
+    tokio::time::sleep(between).await;
+    write_framed(&mut kernel, &beat).await.unwrap();
+    let still = Applied::Failed {
+        generation: 1,
+        code: ApplyFailure::StillRunning,
+    };
+    assert_eq!(ack(&mut kernel).await.applied, still, "at its bound");
+    assert!(began.elapsed() >= APPLY_WITHIN, "{:?}", began.elapsed());
+    assert_eq!(
+        ack(&mut kernel).await.applied,
+        still,
+        "asked again on the beat"
+    );
+    go.send(()).unwrap();
+    tokio::time::resume();
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+    write_framed(&mut kernel, &beat).await.unwrap();
+    assert_eq!(ack(&mut kernel).await.applied, Applied::Through(1));
+    drop(kernel);
+    assert_eq!(serving.await.unwrap(), StandingEnd::Closed);
+}
+
+#[tokio::test]
+async fn a_release_lets_the_resource_launch_again() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..Options::default()
+    })
+    .await;
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![Resource::Agent("hobi".into())])
+        .await;
+    let ob = h.rig.signed(1, None);
+    let l = h.launch_scoped(&ob, scope(me(), Some("hobi"), None)).await;
+    assert_eq!(l.reply, RunDown::Refused(LaunchRefusalCode::Stopped));
+    h.stop(&mut control, 2, Vec::new()).await;
+    let ob = h.rig.signed(2, None);
+    let l = h.launch_scoped(&ob, scope(me(), Some("hobi"), None)).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+}
+
+#[tokio::test]
+async fn an_order_whose_scope_disagrees_with_its_obligation_is_refused() {
+    let h = harness(Options::default()).await;
+    let (t1, t2) = (task_of(1), task_of(2));
+    let cases = [
+        (h.rig.signed(1, None), scope(other(), None, None)),
+        (h.rig.signed(2, Some(t1)), scope(me(), None, Some((t2, 1)))),
+        (h.rig.signed(3, Some(t1)), scope(me(), None, None)),
+        (h.rig.signed(4, None), scope(me(), None, Some((t1, 1)))),
+    ];
+    for (ob, scope) in cases {
+        let l = h.launch_scoped(&ob, scope.clone()).await;
+        assert_eq!(
+            l.reply,
+            RunDown::Refused(LaunchRefusalCode::Frame),
+            "{scope:?}"
+        );
+    }
+    let mut bad = h.rig.unsigned(5, None);
+    bad.params
+        .insert(TASK.into(), WireAttr::Str("sentinel-875-no-task".into()));
+    let l = h
+        .launch_scoped(&h.rig.sign(bad), scope(me(), None, None))
+        .await;
+    assert_eq!(l.reply, RunDown::Refused(LaunchRefusalCode::Frame));
+    assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0);
+    let ob = h.rig.signed(6, Some(t1));
+    let l = h.launch_scoped(&ob, scope(me(), None, Some((t1, 9)))).await;
+    assert_eq!(l.reply, RunDown::Accepted, "the run is not signed");
+}
+
+#[tokio::test]
+async fn a_helper_refuses_an_order_scoped_to_another_agent() {
+    let h = harness(Options {
+        serves: Serves::Agent("hobi".into()),
+        ..Options::default()
+    })
+    .await;
+    for (id, agent) in [(1, Some("jin")), (2, None)] {
+        let ob = h.rig.signed(id, None);
+        let l = h.launch_scoped(&ob, scope(me(), agent, None)).await;
+        assert_eq!(
+            l.reply,
+            RunDown::Refused(LaunchRefusalCode::Frame),
+            "{agent:?}"
+        );
+    }
+    let ob = h.rig.signed(3, None);
+    let l = h.launch_scoped(&ob, scope(me(), Some("hobi"), None)).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+}
+
+#[tokio::test]
+async fn the_peoples_runner_refuses_an_order_that_names_an_agent() {
+    let h = harness(Options::default()).await;
+    let ob = h.rig.signed(1, None);
+    let l = h.launch_scoped(&ob, scope(me(), Some("hobi"), None)).await;
+    assert_eq!(l.reply, RunDown::Refused(LaunchRefusalCode::Frame));
+    let ob = h.rig.signed(2, None);
+    assert_eq!(h.launch(&ob).await.reply, RunDown::Accepted);
+}
+
+#[tokio::test]
+async fn the_agents_runner_refuses_an_order_that_names_none() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(1, None);
+    assert_eq!(
+        h.launch(&ob).await.reply,
+        RunDown::Refused(LaunchRefusalCode::Frame)
+    );
+    for (id, agent) in [(2, "hobi"), (3, "jin")] {
+        let ob = h.rig.signed(id, None);
+        let l = h.launch_scoped(&ob, scope(me(), Some(agent), None)).await;
+        assert_eq!(l.reply, RunDown::Accepted, "{agent}");
+    }
+}
+
+#[tokio::test]
+async fn an_order_for_the_resumed_run_is_admitted_while_the_earlier_run_is_stopped() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..Options::default()
+    })
+    .await;
+    let t = task_of(6);
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![run_of(t, 2)]).await;
+    for (id, run, want) in [
+        (1, 1, RunDown::Refused(LaunchRefusalCode::Stopped)),
+        (2, 2, RunDown::Refused(LaunchRefusalCode::Stopped)),
+        (3, 3, RunDown::Accepted),
+    ] {
+        let ob = h.rig.signed(id, Some(t));
+        let l = h
+            .launch_scoped(&ob, scope(me(), Some("hobi"), Some((t, run))))
+            .await;
+        assert_eq!(l.reply, want, "run {run}");
+    }
+    h.stop(&mut control, 2, Vec::new()).await;
+    for (id, run, want) in [
+        (4, 2, RunDown::Refused(LaunchRefusalCode::Stopped)),
+        (5, 3, RunDown::Accepted),
+    ] {
+        let ob = h.rig.signed(id, Some(t));
+        let l = h
+            .launch_scoped(&ob, scope(me(), Some("hobi"), Some((t, run))))
+            .await;
+        assert_eq!(l.reply, want, "run {run} once its entry left");
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_launchs_held_output_is_kept() {
+    let h = harness(holding()).await;
+    let ob = h.rig.signed(1, None);
+    let inv = invocation_of(&ob).unwrap();
+    let l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    drop(l);
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![Resource::User(me())]).await;
+    h.until(|h| h.on_disk() == 1).await;
+    h.stop(&mut control, 2, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(5)).await;
+    let mut relay = h.attach(inv, ticket(5)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Held {
+            exit: WireExit::Stopped,
+            step: NotStartedStep::Other,
+            obligation: ob,
+        }
+    );
+    let (out, err, cut) = output_of(&mut relay).await;
+    assert!(out.is_empty() && err.is_empty() && !cut);
+    assert_eq!(h.on_disk(), 1, "kept until the kernel takes it");
+}
+
+#[tokio::test]
+async fn a_launch_that_outlived_the_kernel_is_stopped_by_the_state_sent_on_reconnect() {
+    let h = harness(holding()).await;
+    let t = task_of(7);
+    let ob = h.rig.signed(1, Some(t));
+    let inv = invocation_of(&ob).unwrap();
+    let l = h.launch_scoped(&ob, scope(me(), None, Some((t, 1)))).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    drop(l);
+    tokio::time::sleep(WITHIN).await;
+    assert_eq!(h.server.running_ids(), [inv], "it runs on with no kernel");
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![run_of(t, 1)]).await;
+    assert!(h.fake.script.killed.load(Ordering::SeqCst));
+    h.until(|h| h.server.running_ids().is_empty()).await;
+    assert!(matches!(
+        h.held.get(inv),
+        Some(HeldLaunch {
+            exit: WireExit::Stopped,
+            ..
+        })
+    ));
+}
+
+async fn held_on_disk(h: &H, id: u8) -> (WireObligation, InvocationId) {
+    let ob = h.rig.signed(id, None);
+    let inv = invocation_of(&ob).unwrap();
+    drop(h.launch(&ob).await);
+    h.until(|h| h.held.held().contains(&inv)).await;
+    h.until(|h| h.server.running_ids().is_empty()).await;
+    (ob, inv)
+}
+
+fn held_as(ob: &WireObligation) -> RunDown {
+    RunDown::Held {
+        exit: WireExit::Code(3),
+        step: NotStartedStep::Other,
+        obligation: ob.clone(),
+    }
+}
+
+#[tokio::test]
+async fn held_output_is_withheld_while_its_scope_is_stopped_and_read_again_after_a_release() {
+    let h = harness(Options::default()).await;
+    let (ob, inv) = held_on_disk(&h, 25).await;
+    assert_eq!(
+        h.held.get(inv).unwrap().scope,
+        Some(scope(me(), None, None))
+    );
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![Resource::User(other())]).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(9)).await).await,
+        held_as(&ob)
+    );
+    h.stop(&mut control, 2, vec![Resource::User(me())]).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(10)).await).await,
+        RunDown::Refused(LaunchRefusalCode::Stopped)
+    );
+    assert!(h.held.held().contains(&inv), "the output is kept");
+    h.stop(&mut control, 3, Vec::new()).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(11)).await).await,
+        held_as(&ob)
+    );
+}
+
+#[tokio::test]
+async fn a_stop_that_lands_while_the_relay_is_awaited_withholds_held_output() {
+    let h = harness(Options::default()).await;
+    let (ob, inv) = held_on_disk(&h, 27).await;
+    let mut control = h.control().await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    h.stop(&mut control, 1, vec![Resource::User(me())]).await;
+    let mut relay = h.attach(inv, ticket(9)).await;
+    assert!(closed(&mut relay).await, "no output byte is sent");
+    assert!(h.held.held().contains(&inv), "the output is kept");
+    h.stop(&mut control, 2, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(10)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(10)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn a_stop_that_lands_while_the_relay_is_awaited_withholds_output_in_memory() {
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(28, None);
+    let inv = invocation_of(&ob).unwrap();
+    let Launched {
+        mut order,
+        mut relay,
+        ..
+    } = h.launch(&ob).await;
+    output_of(&mut relay).await;
+    assert_eq!(reply(&mut order).await, RunDown::Exit(WireExit::Code(3)));
+    let mut control = h.control().await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    h.stop(&mut control, 1, vec![Resource::User(me())]).await;
+    let mut again = h.attach(inv, ticket(9)).await;
+    assert!(closed(&mut again).await, "no output byte is sent");
+    drop((order, relay, k));
+    h.until(|h| h.held.held().contains(&inv)).await;
+    h.stop(&mut control, 2, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(10)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(10)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn a_stop_that_lands_after_the_launch_exits_withholds_its_output() {
+    let h = harness(Options::default()).await;
+    let (at, go) = h.server.hook("run.relay");
+    let ob = h.rig.signed(29, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    reached(at).await;
+    let mut control = h.control().await;
+    write_framed(&mut control, &state(1, vec![Resource::User(me())]))
+        .await
+        .unwrap();
+    h.until(|h| !h.server.settled()).await;
+    go.send(()).unwrap();
+    assert!(closed(&mut l.relay).await, "no output byte is sent");
+    applied(&mut control, 1).await;
+    h.until(|h| h.held.held().contains(&inv)).await;
+    h.stop(&mut control, 2, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(reply(&mut k).await, held_as(&ob));
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(9)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn output_taken_before_a_cut_is_withheld_while_the_stop_is_in_force() {
+    let h = harness(Options::default()).await;
+    let server = Arc::clone(&h.server);
+    *h.fake.script.on_exit.lock().unwrap() = Some(Box::new(move || {
+        drop(server.apply(State {
+            epoch: 9,
+            generation: 1,
+            stopped: vec![Resource::User(me())],
+        }));
+    }));
+    let ob = h.rig.signed(31, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    assert!(closed(&mut l.relay).await, "no output byte is sent");
+    h.until(|h| h.held.held().contains(&inv)).await;
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, Vec::new()).await;
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Held {
+            exit: WireExit::Stopped,
+            step: NotStartedStep::Other,
+            obligation: ob,
+        }
+    );
+    let (out, _, _) = output_of(&mut h.attach(inv, ticket(9)).await).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn an_accepted_the_kernel_cannot_read_is_journalled_and_one_it_reads_is_not() {
+    let h = harness(Options::default()).await;
+    let ob = h.rig.signed(32, None);
+    let inv = invocation_of(&ob).unwrap();
+    let gone = inv.to_hex();
+    let journalled = |h: &H| {
+        h.said()
+            .iter()
+            .any(|l| l.contains(&gone) && l.contains("accepted with its kernel gone"))
+    };
+    let (at, go) = h.server.hook("fresh.registered");
+    let order = h.send_order(&ob, ticket(1), None).await;
+    let mut relay = h.attach(inv, ticket(1)).await;
+    H::deliver(&mut relay, &LaunchCredentials::new(inv.0)).await;
+    reached(at).await;
+    drop(order);
+    go.send(()).unwrap();
+    h.until(journalled).await;
+
+    let ob = h.rig.signed(33, None);
+    let read = invocation_of(&ob).unwrap().to_hex();
+    let l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    assert!(
+        !h.said().iter().any(|l| l.contains(&read)),
+        "{:?}",
+        h.said()
+    );
+}
+
+#[tokio::test]
+async fn held_output_with_no_scope_is_withheld_while_any_stop_is_in_force() {
+    let h = harness(Options::default()).await;
+    let (ob, inv) = held_on_disk(&h, 26).await;
+    let mut earlier = h.held.get(inv).unwrap();
+    earlier.scope = None;
+    h.held.hold(inv, &earlier).unwrap();
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, vec![Resource::User(other())]).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(9)).await).await,
+        RunDown::Refused(LaunchRefusalCode::Stopped)
+    );
+    h.stop(&mut control, 2, Vec::new()).await;
+    assert_eq!(
+        reply(&mut h.reattach(inv, ticket(10)).await).await,
+        held_as(&ob)
+    );
+}
+
+#[tokio::test]
+async fn a_reattach_to_a_covered_launch_is_refused_stopped() {
+    let h = harness(holding()).await;
+    let ob = h.rig.signed(1, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    let (at, go) = h.server.hook("run.sent");
+    let mut control = h.control().await;
+    write_framed(&mut control, &state(1, vec![Resource::Site]))
+        .await
+        .unwrap();
+    reached(at).await;
+    let mut k = h.reattach(inv, ticket(4)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Refused(LaunchRefusalCode::Stopped)
+    );
+    go.send(()).unwrap();
+    applied(&mut control, 1).await;
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+}
+
+#[tokio::test]
+async fn an_undecodable_frame_stops_every_launch_until_the_next_state() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..holding()
+    })
+    .await;
+    let ob = h.rig.signed(1, None);
+    let mut l = h.launch_scoped(&ob, scope(me(), Some("hobi"), None)).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, Vec::new()).await;
+    tokio::io::AsyncWriteExt::write_all(&mut control, &[0, 0, 0, 1, 0xff])
+        .await
+        .unwrap();
+    let failed = ack(&mut control).await;
+    assert!(matches!(
+        failed.applied,
+        Applied::Failed {
+            code: ApplyFailure::Undecodable,
+            ..
+        }
+    ));
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+    let ob = h.rig.signed(2, None);
+    let refused = h.launch_scoped(&ob, scope(me(), Some("jin"), None)).await;
+    assert_eq!(refused.reply, RunDown::Refused(LaunchRefusalCode::Stopped));
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, Vec::new()).await;
+    let ob = h.rig.signed(3, None);
+    let l = h.launch_scoped(&ob, scope(me(), Some("jin"), None)).await;
+    assert_eq!(l.reply, RunDown::Accepted, "the next state lifts it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_the_kernel_never_reads_is_given_up_within_the_bound() {
+    let (mut unread, _kept) = tokio::io::duplex(1);
+    let before = tokio::time::Instant::now();
+    assert!(!down(&mut unread, &RunDown::Accepted, WITHIN).await);
+    assert_eq!(before.elapsed(), WITHIN);
+    let (mut read, mut kernel) = tokio::io::duplex(1);
+    let reading = tokio::spawn(async move { read_framed::<RunDown, _>(&mut kernel).await });
+    assert!(down(&mut read, &RunDown::Accepted, WITHIN).await);
+    assert_eq!(reading.await.unwrap().unwrap(), RunDown::Accepted);
 }

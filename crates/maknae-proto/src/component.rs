@@ -1,5 +1,6 @@
-//! What a TCB component reports about a launch it ran (#831, #848), on the component socket
-//! (#772).
+//! The component socket's frames (#772): what a TCB component reports about a launch it ran
+//! (#831, #848) and its standing state (#875).
+use crate::desired::{self, Ack, State};
 use crate::launch_wire::{Framed, LaunchRefusalCode};
 use crate::InvocationId;
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -149,10 +150,20 @@ impl NotStartedCause {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ComponentReply {
     Received { through: u64 },
+    State(State<desired::Resource>),
+    Beat { epoch: u64, generation: u64 },
+}
+
+/// What a member sends up the component socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ComponentUp {
+    Report(ComponentReport),
+    Ack(Ack),
 }
 
 impl Framed for ComponentReport {
@@ -160,14 +171,26 @@ impl Framed for ComponentReport {
     const MAX: usize = COMPONENT_FRAME_MAX;
 }
 
+impl Framed for ComponentUp {
+    const NAME: &'static str = "component up";
+    const MAX: usize = COMPONENT_FRAME_MAX;
+}
+
 impl Framed for ComponentReply {
     const NAME: &'static str = "component reply";
     const MAX: usize = COMPONENT_FRAME_MAX;
+    fn over_bound(&self) -> Option<&'static str> {
+        match self {
+            ComponentReply::State(state) => state.over_bound(),
+            ComponentReply::Received { .. } | ComponentReply::Beat { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desired::{Applied, ApplyFailure};
     use crate::launch_wire::{decode_frame, encode_frame, frame_len};
 
     fn widest() -> ComponentReport {
@@ -207,6 +230,46 @@ mod tests {
         let reply = ComponentReply::Received { through: u64::MAX };
         let frame = encode_frame(&reply).unwrap();
         assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), reply);
+    }
+
+    #[test]
+    fn a_report_and_an_ack_go_up_within_the_component_cap() {
+        for up in [
+            ComponentUp::Report(widest()),
+            ComponentUp::Ack(Ack {
+                epoch: u64::MAX,
+                received: u64::MAX,
+                applied: Applied::Failed {
+                    generation: u64::MAX,
+                    code: ApplyFailure::StillRunning,
+                },
+            }),
+        ] {
+            let frame = encode_frame(&up).unwrap();
+            assert!(frame.len() - 4 <= COMPONENT_FRAME_MAX, "{}", frame.len());
+            assert_eq!(decode_frame::<ComponentUp>(&frame).unwrap(), up);
+        }
+        let over = u32::try_from(COMPONENT_FRAME_MAX + 1)
+            .unwrap()
+            .to_be_bytes();
+        assert!(frame_len::<ComponentUp>(over).is_err());
+    }
+
+    #[test]
+    fn a_persons_whole_state_and_its_beat_fit_the_reply_cap() {
+        let state = ComponentReply::State(State {
+            epoch: u64::MAX,
+            generation: u64::MAX,
+            stopped: vec![desired::Resource::User(u32::MAX), desired::Resource::Site],
+        });
+        let beat = ComponentReply::Beat {
+            epoch: u64::MAX,
+            generation: u64::MAX,
+        };
+        for reply in [state, beat] {
+            let frame = encode_frame(&reply).unwrap();
+            assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), reply);
+        }
     }
 
     #[test]

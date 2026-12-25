@@ -207,6 +207,10 @@ pub trait Store {
 
 pub trait Swap {
     type Candidate;
+    /// Runs after the commit and before the install, holding the turn.
+    fn before_install(&self, _candidate: &Self::Candidate) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     fn install(&self, candidate: Self::Candidate);
 }
 
@@ -272,6 +276,7 @@ where
             }
         }
     };
+    swap.before_install(&candidate).await;
     swap.install(candidate);
     Ok(applied)
 }

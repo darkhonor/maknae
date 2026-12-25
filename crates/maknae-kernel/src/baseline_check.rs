@@ -141,9 +141,6 @@ pub fn validate(
         crate::deployment::Platform::of_build(),
     )
     .map_err(Invalid::Environment)?;
-    let reach_reads_bounds =
-        crate::reach::ReachSettings::of(boot.forges(), None, egress.reach_deadline_ms)
-            .observes_reach();
     let egress_bounds = if !boot.providers().is_empty() {
         let bounds = env
             .egress_bounds()
@@ -163,7 +160,7 @@ pub fn validate(
             Err(e) => return Err(environment(crate::egress::EgressBootRefusal::Resolve(e))),
         }
         Some(bounds)
-    } else if reach_reads_bounds {
+    } else if boot.egress_used() {
         let refused = |e: &dyn std::fmt::Display| {
             environment(format!(
                 "a forge observes reach but {} was refused: {e}",

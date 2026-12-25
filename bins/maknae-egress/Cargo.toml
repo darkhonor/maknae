@@ -11,6 +11,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "maknae-egress"
+path = "src/main.rs"
+
 [dependencies]
 maknae-config = { path = "../../crates/maknae-config" }
 maknae-deputy = { path = "../../crates/maknae-deputy" }
@@ -43,3 +47,4 @@ maknae-deputy = { path = "../../crates/maknae-deputy", features = ["test-support
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
 tempfile = "3"
+tokio = { version = "1", default-features = false, features = ["test-util"] }

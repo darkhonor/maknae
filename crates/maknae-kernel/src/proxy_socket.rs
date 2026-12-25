@@ -22,6 +22,7 @@ use maknae_security::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::blocking_guard::{admit_blocking, BlockingBreaker};
+use crate::desired::guard::{Guard, Guards};
 use crate::handler::{Stamp, CHANNEL_ACTIONS};
 use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
 use crate::workspace::DecidesPinned;
@@ -177,6 +178,7 @@ pub(crate) enum Stage {
     Grant,
     Site,
     Policy,
+    Stopped,
     Unavailable,
     Frame,
 }
@@ -188,6 +190,7 @@ impl Stage {
             Stage::Grant => "grant",
             Stage::Site => "site",
             Stage::Policy => "policy",
+            Stage::Stopped => "stopped",
             Stage::Unavailable => "unavailable",
             Stage::Frame => "frame",
         }
@@ -197,9 +200,12 @@ impl Stage {
     fn shown(self) -> &'static str {
         match self {
             Stage::Unavailable => "unavailable",
-            Stage::Peer | Stage::Grant | Stage::Site | Stage::Policy | Stage::Frame => {
-                "not permitted"
-            }
+            Stage::Peer
+            | Stage::Grant
+            | Stage::Site
+            | Stage::Policy
+            | Stage::Stopped
+            | Stage::Frame => "not permitted",
         }
     }
 
@@ -304,11 +310,11 @@ pub(crate) struct Recorded {
     pub(crate) cited: Cited,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Answered {
     pub(crate) reply: ProxyReply,
     pub(crate) record: Option<Recorded>,
-    admitted: Option<(String, Ticket)>,
+    admitted: Option<(String, Ticket, Guard)>,
     taken: Option<(String, Ticket)>,
     swept: Vec<(String, Ticket)>,
 }
@@ -363,7 +369,7 @@ fn refused(
     let status = match stage {
         Stage::Unavailable => UNAVAILABLE,
         Stage::Frame => MALFORMED,
-        Stage::Peer | Stage::Grant | Stage::Site | Stage::Policy => FORBIDDEN,
+        Stage::Peer | Stage::Grant | Stage::Site | Stage::Policy | Stage::Stopped => FORBIDDEN,
     };
     Answered {
         reply: ProxyReply::Refuse {
@@ -387,9 +393,12 @@ fn refused(
             },
             posture: match stage {
                 Stage::Unavailable => "unavailable",
-                Stage::Peer | Stage::Grant | Stage::Site | Stage::Policy | Stage::Frame => {
-                    "unauthorized"
-                }
+                Stage::Peer
+                | Stage::Grant
+                | Stage::Site
+                | Stage::Policy
+                | Stage::Stopped
+                | Stage::Frame => "unauthorized",
             },
             cited,
         }),
@@ -424,6 +433,7 @@ pub(crate) struct ProxyChannel<P> {
     challenge_lines: maknae_launch_gate::throttle::PerUid,
     decide_timeout: Duration,
     deciding: Arc<tokio::sync::Mutex<BlockingBreaker>>,
+    guards: Guards,
 }
 
 impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
@@ -432,11 +442,13 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         identities: Arc<ProxyIdentities>,
         web: Option<Arc<WebConfig>>,
         decide_timeout: Duration,
+        guards: Guards,
     ) -> Self {
         Self {
             authorizer,
             identities,
             web,
+            guards,
             tickets: Mutex::default(),
             stopped: AtomicBool::new(false),
             dropped_at_stop: AtomicUsize::new(0),
@@ -579,6 +591,13 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             let why = "the grant names no role".to_owned();
             return refused(&grant, target, Stage::Grant, why, Cited::default());
         }
+        let guard = match &grant.stamp {
+            GrantStamp::Client => self.guards.guard(grant.run_as_uid, None, None),
+            GrantStamp::Agent { agent, task } => {
+                self.guards
+                    .guard(grant.run_as_uid, Some(agent), task.as_ref())
+            }
+        };
         let authorizer = Arc::clone(&self.authorizer);
         let web = self.web.clone();
         let (asked, net) = (grant.clone(), host_port(host, port));
@@ -612,7 +631,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             Decision::Deny { reason } => (Stage::denied_at(&reason), reason),
             Decision::Permit { obligations } => {
                 match crate::handler::discharge_plan(&obligations) {
-                    Ok(()) => return self.admit(&grant, &sites, target, cited),
+                    Ok(()) => return self.admit(&grant, &sites, target, cited, guard),
                     Err(u) => (Stage::Policy, format!("unhonorable obligation: {}", u.0)),
                 }
             }
@@ -626,6 +645,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         sites: &[Site],
         (host, port): (&str, u16),
         cited: Cited,
+        mut guard: Guard,
     ) -> Answered {
         let screen = match (&grant.origin, self.web.as_deref()) {
             (GrantOrigin::Web(WebAction::Fetch), Some(web)) => {
@@ -641,6 +661,10 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             let why = "no ticket could be drawn".to_owned();
             return refused(grant, (host, port), Stage::Unavailable, why, cited);
         };
+        if let Some(tripped) = guard.check() {
+            let why = format!("stopped ({})", tripped.name());
+            return refused(grant, (host, port), Stage::Stopped, why, cited);
+        }
         let held = Ticket {
             invocation: grant.invocation,
             uid: grant.run_as_uid,
@@ -668,9 +692,10 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                     grant.subject,
                     grant.invocation.to_hex()
                 ),
+                scope: guard.scope().clone(),
             },
             record: Some(record),
-            admitted: Some((ticket, held)),
+            admitted: Some((ticket, held, guard)),
             taken: None,
             swept: Vec::new(),
         }
@@ -760,7 +785,19 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                 };
             }
         }
-        if let Some((ticket, held)) = admitted {
+        if let Some((ticket, held, mut guard)) = admitted {
+            if let Some(tripped) = guard.check() {
+                let recorded =
+                    held.closed(&ticket, format!("stopped ({})", tripped.name()), (0, 0, 0));
+                if let Err(e) = trail.record(recorded).await {
+                    self.dropped_at_stop.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
+                }
+                return ProxyReply::Refuse {
+                    status: FORBIDDEN,
+                    reason: Stage::Stopped.shown().into(),
+                };
+            }
             {
                 let mut tickets = self.tickets();
                 if !self.stopped.load(Ordering::Relaxed) {
@@ -936,6 +973,7 @@ mod tests {
     use crate::test_fixtures::{shipped_composition_with, DirGuard};
     use maknae_audit_append::AuditRecord;
     use maknae_authz_basic::HermeticAuthorizer;
+    use maknae_proto::desired::WorkScope;
     use maknae_security::{guarded_decide_cited, Authorizer, Decided, Verdict};
     use std::time::UNIX_EPOCH;
 
@@ -1001,6 +1039,31 @@ mod tests {
         pdp: Arc<Pdp>,
         identities: Arc<ProxyIdentities>,
         channel: ProxyChannel<Pdp>,
+        desired: Arc<crate::desired::Desired>,
+        tasks: Arc<crate::task::TaskStore>,
+        view: Arc<crate::test_fixtures::Swap>,
+    }
+
+    fn hobi() -> maknae_config::AgentId {
+        maknae_config::AgentId::parse("hobi").unwrap()
+    }
+
+    fn enrolled() -> crate::enrollment::FixedEnrollment {
+        crate::enrollment::FixedEnrollment([(hobi(), 2001)].into())
+    }
+
+    impl Fixture {
+        /// A grant for hobi at uid 2001, citing a task working in the fixture's store.
+        fn agents_grant(&self) -> (ProxyGrant, crate::task::CitedTask) {
+            let cited = crate::test_fixtures::cited_task_in(&self.tasks, "hobi", 2001, Vec::new());
+            let mut g = grant();
+            g.run_as_uid = 2001;
+            g.stamp = GrantStamp::Agent {
+                agent: hobi(),
+                task: Some(crate::handler::TaskStamp::of(&cited)),
+            };
+            (g, cited)
+        }
     }
 
     fn install_tools(f: &Fixture, body: &str) {
@@ -1024,17 +1087,27 @@ mod tests {
         }
         let pdp = Arc::new(pdp);
         let identities = Arc::new(ProxyIdentities::new(64, 64));
+        let desired = Arc::new(
+            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
+                .unwrap(),
+        );
+        let tasks = Arc::new(crate::task::TaskStore::new().with_cut_log(desired.clone()));
+        let view = Arc::new(crate::test_fixtures::Swap::over(enrolled()));
         let channel = ProxyChannel::new(
             Arc::clone(&pdp),
             Arc::clone(&identities),
             web.map(Arc::new),
             Duration::from_secs(5),
+            Guards::new(Arc::clone(&desired), Arc::clone(&tasks), view.clone()),
         );
         Fixture {
             _guard: guard,
             pdp,
             identities,
             channel,
+            desired,
+            tasks,
+            view,
         }
     }
 
@@ -1546,6 +1619,7 @@ mod tests {
             tasker: "users/1001".into(),
             root: "users/1001".into(),
             start: 0,
+            run: 1,
         };
         let mut g = grant();
         g.run_as_uid = 2001;
@@ -1689,6 +1763,187 @@ mod tests {
             );
             assert_eq!(a.record.unwrap().posture, "unauthorized");
         }
+    }
+
+    async fn admitted_scope(f: &Fixture, g: ProxyGrant, peer: u32) -> WorkScope {
+        let identity = f.identities.mint(g, now()).unwrap();
+        let frame = decide(
+            &identity,
+            "example.com",
+            443,
+            Some(peer),
+            ProxyMethod::Connect,
+        );
+        let a = f.channel.answer(frame, now()).await;
+        let ProxyReply::Admit { scope, .. } = &a.reply else {
+            panic!("not admitted: {a:?}");
+        };
+        scope.clone()
+    }
+
+    #[tokio::test]
+    async fn an_admission_names_the_grants_uid_agent_task_and_run() {
+        let f = fixture(USER_BINDINGS);
+        let (g, cited) = f.agents_grant();
+        assert_eq!(
+            admitted_scope(&f, g, 2001).await,
+            WorkScope {
+                uid: 2001,
+                agent: Some("hobi".into()),
+                task: Some(maknae_proto::desired::TaskRun {
+                    task: cited.signed.task.task_id,
+                    run: cited.run,
+                }),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_connection_under_a_working_runs_grant_is_admitted() {
+        let f = fixture(USER_BINDINGS);
+        let (g, _cited) = f.agents_grant();
+        let identity = f.identities.mint(g, now()).unwrap();
+        let frame = decide(
+            &identity,
+            "example.com",
+            443,
+            Some(2001),
+            ProxyMethod::Connect,
+        );
+        let a = f.channel.answer(frame, now()).await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_connection_under_a_grant_whose_run_was_cut_and_retired_is_refused_at_stopped()
+    {
+        let f = fixture(USER_BINDINGS);
+        let (g, cited) = f.agents_grant();
+        let identity = f.identities.mint(g, now()).unwrap();
+        f.tasks
+            .stop(&cited.signed.task.task_id, &maknae_proto::Tasker::Uid(1000))
+            .unwrap();
+        f.desired.refresh(&f.tasks, &enrolled());
+        assert!(
+            f.desired.kernel().borrow().is_empty(),
+            "the cut has retired"
+        );
+        let frame = decide(
+            &identity,
+            "example.com",
+            443,
+            Some(2001),
+            ProxyMethod::Connect,
+        );
+        let a = f.channel.answer(frame, now()).await;
+        assert_eq!(refusal(&a), (403, "stopped", "stopped (task-closed)"));
+        assert_eq!(a.record.unwrap().posture, "unauthorized");
+        assert!(a.admitted.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_connection_under_a_contained_persons_grant_is_refused() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        f.view
+            .set(crate::enrollment::Containing(enrolled(), [nobody()].into()));
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert_eq!(refusal(&a), (403, "stopped", "stopped (control-stop-user)"));
+        f.view.set(enrolled());
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[test]
+    fn each_proxy_stage_has_its_name() {
+        let g = grant();
+        for (stage, name, shown, status, posture) in [
+            (
+                Stage::Peer,
+                "peer",
+                "not permitted",
+                FORBIDDEN,
+                "unauthorized",
+            ),
+            (
+                Stage::Grant,
+                "grant",
+                "not permitted",
+                FORBIDDEN,
+                "unauthorized",
+            ),
+            (
+                Stage::Site,
+                "site",
+                "not permitted",
+                FORBIDDEN,
+                "unauthorized",
+            ),
+            (
+                Stage::Policy,
+                "policy",
+                "not permitted",
+                FORBIDDEN,
+                "unauthorized",
+            ),
+            (
+                Stage::Stopped,
+                "stopped",
+                "not permitted",
+                FORBIDDEN,
+                "unauthorized",
+            ),
+            (
+                Stage::Unavailable,
+                "unavailable",
+                "unavailable",
+                UNAVAILABLE,
+                "unavailable",
+            ),
+            (
+                Stage::Frame,
+                "frame",
+                "not permitted",
+                MALFORMED,
+                "unauthorized",
+            ),
+        ] {
+            assert_eq!((stage.as_str(), stage.shown()), (name, shown));
+            let a = refused(
+                &g,
+                ("example.com", 443),
+                stage,
+                String::new(),
+                Cited::default(),
+            );
+            let ProxyReply::Refuse { status: got, .. } = a.reply else {
+                panic!("not a refusal");
+            };
+            assert_eq!(
+                (got, a.record.unwrap().posture),
+                (status, posture),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_grants_admission_names_no_agent() {
+        let f = fixture(USER_BINDINGS);
+        assert_eq!(
+            admitted_scope(&f, grant(), nobody()).await,
+            WorkScope {
+                uid: nobody(),
+                agent: None,
+                task: None,
+            }
+        );
     }
 
     #[tokio::test]
@@ -2331,7 +2586,7 @@ mod tests {
             .channel
             .answer(connect(&identity, "example.com", 443), now())
             .await;
-        let (key, held) = a.admitted.unwrap();
+        let (key, held, _) = a.admitted.unwrap();
         assert_eq!(f.channel.hold_again(key.clone(), held.clone()), None);
         assert_eq!(f.channel.tickets_held(), 1);
         f.channel.stop(&trail(Recorder::default(), 0)).await;
@@ -2465,6 +2720,7 @@ mod tests {
             Arc::clone(&f.identities),
             None,
             Duration::from_secs(2),
+            Guards::unstopped(),
         );
         let identity = f.identities.mint(grant(), now()).unwrap();
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
@@ -2658,7 +2914,13 @@ mod tests {
         let pdp = Arc::new(Stubbed(Permits(
             obligations.iter().map(|o| obligation(o)).collect(),
         )));
-        let channel = ProxyChannel::new(pdp, Arc::clone(&identities), None, timeout);
+        let channel = ProxyChannel::new(
+            pdp,
+            Arc::clone(&identities),
+            None,
+            timeout,
+            Guards::unstopped(),
+        );
         (identities, channel)
     }
 
@@ -2715,6 +2977,7 @@ mod tests {
             Arc::clone(&identities),
             None,
             Duration::from_millis(50),
+            Guards::unstopped(),
         );
         let identity = identities.mint(grant(), now()).unwrap();
         let a = channel
@@ -2870,6 +3133,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_admission_whose_person_is_contained_before_its_ticket_is_held_is_refused() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let shared = Shared::default();
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+        f.view
+            .set(crate::enrollment::Containing(enrolled(), [nobody()].into()));
+        assert_eq!(
+            settled(&f.channel, a, &trail(shared.clone(), 0)).await,
+            ProxyReply::Refuse {
+                status: FORBIDDEN,
+                reason: "not permitted".into()
+            }
+        );
+        assert_eq!(f.channel.tickets_held(), 0);
+        let recorded: Vec<_> = shared
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let reason = r.connection.as_ref().and_then(|c| c.reason.clone());
+                (r.action.clone(), reason)
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("proxy.connection.admitted".to_owned(), None),
+                (
+                    "proxy.connection.closed".to_owned(),
+                    Some("stopped (control-stop-user)".to_owned())
+                )
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn an_unconfirmed_close_is_set_aside_and_its_late_record_is_the_only_one() {
         let f = fixture(USER_BINDINGS);
         let identity = f.identities.mint(grant(), now()).unwrap();
@@ -3013,7 +3318,7 @@ mod tests {
             .channel
             .answer(connect(&identity, "example.com", 443), now())
             .await;
-        let (key, held) = a.admitted.unwrap();
+        let (key, held, _) = a.admitted.unwrap();
         let drop_one = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             f.channel.hold_again_or_journal(key, held);
@@ -3063,6 +3368,27 @@ mod tests {
             }
         );
         assert_eq!(f.channel.stop(&rec).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_tripped_admit_whose_close_is_not_recorded_is_counted() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let tripped = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        f.view
+            .set(crate::enrollment::Containing(enrolled(), [nobody()].into()));
+        let refusing = trail(RefusesClosed(Recorder::default()), 0);
+        assert_eq!(
+            f.channel.settle(tripped, &refusing).await,
+            ProxyReply::Refuse {
+                status: FORBIDDEN,
+                reason: "not permitted".into()
+            }
+        );
+        assert_eq!(f.channel.stop(&trail(Recorder::default(), 0)).await, 1);
     }
 
     #[tokio::test]
@@ -3439,6 +3765,7 @@ mod tests {
                 tasker: "users/1001".into(),
                 root: "users/1001".into(),
                 start: 0,
+                run: 1,
             };
             let on_agent = |action: &str| {
                 let mut r = asked(2001, action, "example.com:443", &["example.com"]);

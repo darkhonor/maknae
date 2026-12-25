@@ -1094,6 +1094,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         }
     }
 
@@ -1347,6 +1348,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
         let jin = maknae_config::AgentId::parse("jin").unwrap();
@@ -1859,6 +1861,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
         let tasked = Stamp::Agent {
@@ -2071,6 +2074,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let agent = maknae_config::AgentId::parse("hobi").unwrap();
         let call = maknae_config::ToolCall {
@@ -2991,20 +2995,24 @@ mod tests {
         ));
     }
 
-    fn notice_poll(uid: u32) -> Request {
+    fn state_poll(uid: u32) -> Request {
         crate::handler::build_control_request(
             uid,
             &maknae_config::AgentId::parse("hobi").unwrap(),
-            &maknae_proto::ControlVerb::NoticePoll {},
+            &maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
             maknae_security::Lane::Local,
         )
     }
 
     #[test]
-    fn the_composition_permits_an_enrolled_agents_notice_poll_and_every_mandatory_operand_abstains()
+    fn the_composition_permits_an_enrolled_agents_state_poll_and_every_mandatory_operand_abstains()
     {
-        let (_g, c) = hobi_composition("notice-poll");
-        let r = notice_poll(2001);
+        let (_g, c) = hobi_composition("state-poll");
+        let r = state_poll(2001);
         assert!(matches!(c.decide(&r), Verdict::Permit { .. }));
         let snap = c.baseline().snapshot();
         let base = maknae_authz_basic::Candidate::new(&snap, c.baseline().principal());
@@ -3026,9 +3034,9 @@ mod tests {
     }
 
     #[test]
-    fn the_composition_denies_a_contained_agents_notice_poll() {
+    fn the_composition_denies_a_contained_agents_state_poll() {
         let (g, basic) = fixture(
-            "notice-poll-contained",
+            "state-poll-contained",
             READ_POLICY,
             Some("schema_version: 1\nbindings:\n  adversary:\n    - uid: 2001\n"),
         );
@@ -3036,7 +3044,7 @@ mod tests {
         crate::test_fixtures::write_agent(&g.0, "hobi", "hobi-svc", 2001, "user");
         basic.install(basic.compile_from_file().unwrap());
         let c = Composition::new(basic, ceiling(Ceiling::baseline_for(US)));
-        let d = c.decide_cited(&notice_poll(2001));
+        let d = c.decide_cited(&state_poll(2001));
         assert_eq!(
             d.verdict,
             Verdict::Deny {

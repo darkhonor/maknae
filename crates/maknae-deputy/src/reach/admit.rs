@@ -339,6 +339,11 @@ mod tests {
                     }],
                 },
                 vec![ask("o/r")],
+                maknae_proto::desired::WorkScope {
+                    uid: 1000,
+                    agent: Some("Not An Agent".into()),
+                    task: None,
+                },
             )
             .unwrap(),
         ] {

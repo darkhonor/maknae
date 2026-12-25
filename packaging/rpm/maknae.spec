@@ -60,6 +60,7 @@ Source43:       maknae-tool-run-agent-relay.socket
 Source44:       maknae-launch-order@.socket
 Source45:       maknae-launch-relay@.socket
 Source46:       maknae-egress-control.socket
+Source47:       maknae-proxy-control.socket
 
 ExclusiveArch:  x86_64
 
@@ -154,6 +155,7 @@ install -D -m 0644 %{SOURCE11} %{buildroot}%{_unitdir}/maknae-egress.service
 install -D -m 0644 %{SOURCE12} %{buildroot}%{_unitdir}/maknae-egress.socket
 install -D -m 0644 %{SOURCE46} %{buildroot}%{_unitdir}/maknae-egress-control.socket
 install -D -m 0644 %{SOURCE24} %{buildroot}%{_unitdir}/maknae-proxy.service
+install -D -m 0644 %{SOURCE47} %{buildroot}%{_unitdir}/maknae-proxy-control.socket
 install -D -m 0644 %{SOURCE14} %{buildroot}%{_unitdir}/maknae-policy-sync.path
 install -D -m 0644 %{SOURCE15} %{buildroot}%{_unitdir}/maknae-policy-sync.service
 install -D -m 0644 %{SOURCE19} %{buildroot}%{_unitdir}/maknae-agent@.service
@@ -360,14 +362,14 @@ if [ $1 -eq 0 ]; then
     done
     systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
 fi
-%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service
+%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-proxy-control.socket maknae-policy-sync.path maknae-policy-sync.service
 
 %postun
 # /run/maknae-egress is the socket unit's RuntimeDirectory= (#240); an existing
 # directory keeps the old (0750) mode until re-created, so the mode is asserted
 # in %post too. One transaction: systemd orders the socket before its service
 # from maknae-egress.service's Requires=/After=, not from this argv.
-%systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress-control.socket maknae-egress.service maknae-proxy.service
+%systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress-control.socket maknae-egress.service maknae-proxy-control.socket maknae-proxy.service
 %systemd_postun maknae-policy-sync.path maknae-policy-sync.service
 if [ $1 -eq 0 ]; then
     fapolicyd-cli --update 2>/dev/null || :
@@ -430,6 +432,7 @@ fi
 %{_unitdir}/maknae-egress.socket
 %{_unitdir}/maknae-egress-control.socket
 %{_unitdir}/maknae-proxy.service
+%{_unitdir}/maknae-proxy-control.socket
 %{_unitdir}/maknae-policy-sync.path
 %{_unitdir}/maknae-policy-sync.service
 %{_unitdir}/maknae-agent@.service

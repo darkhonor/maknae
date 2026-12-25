@@ -234,6 +234,7 @@ STATE="/usr/local/var/db/maknae/state"
 CONV="$STATE/conversations"
 TASKS="$STATE/tasks"
 BOARD="$STATE/board"
+CONTROL="$STATE/control"
 install -d -m 0700 -o "$MUID" -g "$MGID" "$STATE"
 hold_dir "$STATE" || { echo "maknae: cannot hold $STATE as root 0700 with no ACL; it is left root-owned" >&2; exit 1; }
 find "$STATE" -xdev -mindepth 1 -maxdepth 1 -type f -links 1 -nouser \
@@ -268,6 +269,16 @@ find "$BOARD" -xdev -mindepth 1 -maxdepth 1 -type f -links 1 -nouser \
     -exec chown -h "$MUID:$MGID" {} +
 chown -h "$MUID:$MGID" "$BOARD"
 verify "$BOARD ownership/mode" "$MUID $MGID 700" "$(stat -f '%u %g %Lp' "$BOARD")"
+if [ -L "$CONTROL" ] || { [ -e "$CONTROL" ] && [ ! -d "$CONTROL" ]; }; then
+    echo "maknae: $CONTROL is not a directory; $STATE is left root-owned" >&2
+    exit 1
+fi
+[ -d "$CONTROL" ] || mkdir -m 0700 "$CONTROL"
+hold_dir "$CONTROL" || { echo "maknae: cannot hold $CONTROL as root 0700 with no ACL; it is left root-owned" >&2; exit 1; }
+find "$CONTROL" -xdev -mindepth 1 -maxdepth 1 -type f -links 1 -nouser \
+    -exec chown -h "$MUID:$MGID" {} +
+chown -h "$MUID:$MGID" "$CONTROL"
+verify "$CONTROL ownership/mode" "$MUID $MGID 700" "$(stat -f '%u %g %Lp' "$CONTROL")"
 chown -h "$MUID:$MGID" "$STATE"
 verify "$STATE ownership/mode" "$MUID $MGID 700" "$(stat -f '%u %g %Lp' "$STATE")"
 

@@ -110,6 +110,8 @@ install -D -m 0644 "$COMMON/maknae-egress-control.socket" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-egress-control.socket"
 install -D -m 0644 "$COMMON/maknae-proxy.service" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-proxy.service"
+install -D -m 0644 "$COMMON/maknae-proxy-control.socket" \
+    "$PKG_ROOT/usr/lib/systemd/system/maknae-proxy-control.socket"
 install -D -m 0644 "$COMMON/maknae-policy-sync.path" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-policy-sync.path"
 install -D -m 0644 "$COMMON/maknae-policy-sync.service" \

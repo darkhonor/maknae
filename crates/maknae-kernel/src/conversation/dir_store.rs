@@ -171,7 +171,7 @@ mod tests {
         let unit = include_str!("../../../../packaging/common/maknaed.service");
         let lines: Vec<&str> = unit.lines().map(str::trim).collect();
         for want in [
-            "StateDirectory=maknae maknae/conversations maknae/tasks maknae/board",
+            "StateDirectory=maknae maknae/conversations maknae/tasks maknae/board maknae/control",
             "StateDirectoryMode=0700",
         ] {
             assert_eq!(lines.iter().filter(|l| **l == want).count(), 1, "{want}");
@@ -259,6 +259,26 @@ mod tests {
         fs::write(&path, vec![0u8; RECORD_MAX_BYTES as usize + 1]).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(matches!(store.blobs.load("big"), Err(StoreError::Io(_))));
+    }
+
+    #[test]
+    fn a_control_record_at_its_bound_is_read_and_one_byte_over_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        let blobs = DirBlobs::open(tmp.path(), owner, key(), crate::desired::CONTROL).unwrap();
+        let max: u64 = 64 << 20;
+        for (name, len) in [("at", max), ("over", max + 1)] {
+            let path = tmp.path().join(format!("{name}.control"));
+            fs::File::create(&path).unwrap().set_len(len).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            blobs.load("at").unwrap_err(),
+            StoreError::Corrupt,
+            "read whole, then refused only as no sealed record"
+        );
+        assert!(matches!(blobs.load("over"), Err(StoreError::Io(_))));
     }
 
     #[test]

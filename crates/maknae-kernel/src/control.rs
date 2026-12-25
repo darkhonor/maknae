@@ -1,6 +1,6 @@
-//! The agent control channel (#746, #772): one held session per agent, which serves each
-//! notice poll like any request, answers only as `crate::handler::control_reply` allows,
-//! and rings the agent when a stop is queued for it.
+//! The agent control channel (#746, #772, #875): one held session per agent, which serves
+//! each state poll like any request, answers only as `crate::handler::control_reply`
+//! allows, and rings the agent when its state changes.
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use maknae_audit_append::{AuditEmit, AuditRecord, NoticeAudit};
+use maknae_audit_append::{AuditEmit, AuditRecord, ControlAudit};
 use maknae_config::{AgentId, TransportConfig};
+use maknae_proto::desired::{Ack, AgentResource, Applied, State};
 use maknae_proto::{
-    AgentNotice, ControlDown, ControlResponse, FrameCaps, FrameClass, Notice, NoticeBody,
-    ProtoErrCode, ProtoError, ProtoFrameError, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
+    ControlDown, FrameCaps, FrameClass, ProtoErrCode, ProtoError, ProtoFrameError, StateResponse,
+    CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
 use maknae_security::{finalize, Authorizer, Decision};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -20,8 +21,9 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::authz::{admission_facts, ending_reason, revalidate, DenyCause, Ending, Revalidation};
 use crate::blocking_guard::BlockingBreaker;
+use crate::desired::{Acked, Component};
 use crate::handler::{
-    build_control_request, control_reply, discharge_plan, may_respond, ControlOutcome,
+    build_control_request, control_op, control_reply, discharge_plan, may_respond, ControlOutcome,
     ControlReply, Drain,
 };
 use crate::run::{
@@ -59,9 +61,14 @@ impl ControlSessions {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Seats `session_id` for `agent`; the session it displaces sees its receiver resolve
-    /// and keeps sharing the agent's turn until it ends.
-    fn seat(&self, agent: &AgentId, session_id: u64) -> (oneshot::Receiver<()>, Arc<Semaphore>) {
+    /// Seats `session_id` for `agent`, calling `seated` while the seat is taken; the session
+    /// it displaces sees its receiver resolve and keeps sharing the agent's turn until it ends.
+    fn seat(
+        &self,
+        agent: &AgentId,
+        session_id: u64,
+        seated: impl FnOnce(),
+    ) -> (oneshot::Receiver<()>, Arc<Semaphore>) {
         let (closer, closed) = oneshot::channel();
         let mut seats = self.seats();
         let seat = seats.entry(agent.clone()).or_insert_with(|| Seat {
@@ -70,13 +77,21 @@ impl ControlSessions {
         });
         let displaced = seat.holder.replace((session_id, closer));
         let turn = Arc::clone(&seat.turn);
+        seated();
         drop(seats);
         drop(displaced);
         (closed, turn)
     }
 
     // The entry outlives its holder while a displaced session still shares its turn.
-    fn unseat(&self, agent: &AgentId, session_id: u64, turn: Arc<Semaphore>) {
+    /// Calls `vacated` if `session_id` still held the seat.
+    fn unseat(
+        &self,
+        agent: &AgentId,
+        session_id: u64,
+        turn: Arc<Semaphore>,
+        vacated: impl FnOnce(),
+    ) {
         let mut seats = self.seats();
         drop(turn);
         let Some(seat) = seats.get_mut(agent) else {
@@ -88,9 +103,22 @@ impl ControlSessions {
             .is_some_and(|(id, _)| *id == session_id)
         {
             seat.holder = None;
+            vacated();
         }
         if seat.holder.is_none() && Arc::strong_count(&seat.turn) == 1 {
             seats.remove(agent);
+        }
+    }
+
+    /// Calls `holding` under the seats lock if `session_id` still holds `agent`'s seat.
+    fn while_seated(&self, agent: &AgentId, session_id: u64, holding: impl FnOnce()) {
+        let seats = self.seats();
+        if seats
+            .get(agent)
+            .and_then(|seat| seat.holder.as_ref())
+            .is_some_and(|(id, _)| *id == session_id)
+        {
+            holding();
         }
     }
 
@@ -177,19 +205,26 @@ where
     E: AuditEmit + Send + Sync,
     P: Authorizer + Send + Sync + 'static,
 {
-    /// A seated session's writer handed `notices` as one reply, until its queue is empty.
+    /// A seated session's writer handed `state` as one state reply, until its queue is empty.
     #[cfg(test)]
-    pub(crate) async fn write_reply_for_test<W: AsyncWrite + Unpin>(
+    pub(crate) async fn write_state_for_test<W: AsyncWrite + Unpin>(
         &self,
         w: &mut W,
         session: &SessionRecord,
-        notices: Vec<Notice<AgentNotice>>,
+        state: Arc<State<AgentResource>>,
+        control: ControlAudit,
     ) {
         let (out_tx, out_rx) = mpsc::channel(1);
         out_tx
             .send(Outgoing {
-                result: Ok(notices),
-                undelivered: Some((session.user.clone(), Some("user"))),
+                result: Ok(state),
+                undelivered: Some(Undelivered {
+                    user: session.user.clone(),
+                    op: maknae_security::CONTROL_OP_STATE_POLL,
+                    role: Some("user"),
+                    result: "permit",
+                    control: Some(control),
+                }),
             })
             .await
             .unwrap_or_else(|_| unreachable!("the receiver is held"));
@@ -268,17 +303,17 @@ fn outcome_reason(outcome: &ControlOutcome) -> String {
     }
 }
 
-/// A poll's request record: its operation, and each notice by id, kind and task only.
+/// A poll's request record: its operation and the state it was answered with.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn poll_record(
     (host, socket): (&str, &str),
     uid: u32,
     peer_uri: Option<&str>,
     user: Option<&str>,
-    role: Option<&'static str>,
+    (op, role): (&'static str, Option<&'static str>),
     (session_id, seq): (u64, u64),
     (result, reason, posture): (&str, &str, &str),
-    notices: &[Notice<AgentNotice>],
+    control: Option<ControlAudit>,
     au3_1: &serde_json::Value,
 ) -> AuditRecord {
     let mut rec = request_outcome_record(
@@ -295,16 +330,81 @@ pub(crate) fn poll_record(
         (result, reason, posture),
         au3_1,
     );
-    rec.subject.control_op = Some(maknae_security::CONTROL_OP_NOTICE_POLL.into());
-    rec.notices = notices
-        .iter()
-        .map(|n| NoticeAudit {
-            id: n.id.to_string(),
-            kind: n.body.kind().into(),
-            task: n.task.map(|t| t.to_string()),
-        })
-        .collect();
+    rec.subject.control_op = Some(op.into());
+    rec.control = control.map(Box::new);
     rec
+}
+
+/// Why a state poll is refused, and the audit code that names it.
+type Refusal = (String, Option<&'static str>);
+
+/// The agent's state once its acknowledgement is taken, and whether a claim of what it
+/// applied was left untaken as stale: a retirement or a pass has already published the
+/// state it is answered with, and a report too far ahead is refused.
+fn acknowledged_state(
+    desired: &crate::desired::Desired,
+    (agent, uid, seat): (&AgentId, u32, Option<(&ControlSessions, u64)>),
+    ack: &Ack,
+) -> Result<(Arc<State<AgentResource>>, bool), Refusal> {
+    let c = Component::Agent {
+        agent: agent.clone(),
+        uid,
+    };
+    if let Some((seats, session_id)) = seat {
+        seats.while_seated(agent, session_id, || desired.opened(&c, true));
+    }
+    desired.status().exchanged(&c);
+    let acked = desired.acknowledged(&c, ack);
+    let Some(state) = desired.agent(agent, uid) else {
+        let why = format!(
+            "state poll: agent {} on uid {uid} is not held",
+            agent.as_str()
+        );
+        return Err((why, None));
+    };
+    match acked {
+        Acked::Refused => Err((
+            format!(
+                "state poll refused: generation {} is beyond the kernel's {} by more than {}",
+                ack.received,
+                state.generation,
+                crate::desired::RECEIVED_AHEAD_MAX
+            ),
+            Some("generation"),
+        )),
+        Acked::Resend => Ok((state, ack.applied != Applied::Nothing)),
+        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => Ok((state, false)),
+    }
+}
+
+/// A contained agent's state is released on a recorded `deny`: the order is never refused.
+fn state_outcome(reply: ControlReply) -> (&'static str, &'static str) {
+    match reply {
+        ControlReply::Contained(_) => ("deny", "unauthorized"),
+        ControlReply::State(_) | ControlReply::Unauthorized | ControlReply::None => {
+            ("permit", "authorized")
+        }
+    }
+}
+
+/// The control block of a state poll's record: the state's generation, with no failure, or
+/// the generation the agent reported with the code that refused it; and what `ack` claimed,
+/// `stale` when that claim was not taken.
+fn state_audit(
+    (agent, uid): (&AgentId, u32),
+    generation: u64,
+    (ack, stale): (&Ack, bool),
+    code: Option<&str>,
+) -> ControlAudit {
+    crate::desired::status::claimed(
+        &Component::Agent {
+            agent: agent.clone(),
+            uid,
+        },
+        generation,
+        Some((ack, stale)),
+        code,
+    )
 }
 
 /// The session checks the data plane makes before a decision, and the agent its leaf names.
@@ -346,11 +446,20 @@ async fn seated_on<'s>(
     }
 }
 
-/// A reply handed to the session's writer; `undelivered` names who the permit record
-/// was written for, so a reply that is never written is recorded as such.
+/// Who, what operation, what result and what state a release's record was written for, so
+/// a reply that is never written is recorded as such.
+pub(crate) struct Undelivered {
+    user: Option<String>,
+    op: &'static str,
+    role: Option<&'static str>,
+    result: &'static str,
+    control: Option<ControlAudit>,
+}
+
+/// A reply handed to the session's writer.
 pub(crate) struct Outgoing {
-    result: Result<Vec<Notice<AgentNotice>>, ProtoError>,
-    undelivered: Option<(Option<String>, Option<&'static str>)>,
+    result: Result<Arc<State<AgentResource>>, ProtoError>,
+    undelivered: Option<Undelivered>,
 }
 
 /// Whether the session reads another frame after this one.
@@ -377,18 +486,18 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
     out: Outgoing,
     why: &str,
 ) {
-    let (Ok(notices), Some((user, role))) = (out.result, out.undelivered) else {
+    let (Ok(_), Some(u)) = (out.result, out.undelivered) else {
         return;
     };
     let rec = poll_record(
         (ctx.host, ctx.socket),
         session.uid,
         ctx.peer_uri,
-        user.as_deref(),
-        role,
+        u.user.as_deref(),
+        (u.op, u.role),
         (session.session_id, session.seq.next()),
-        ("permit", why, "undelivered"),
-        &notices,
+        (u.result, why, "undelivered"),
+        u.control,
         ctx.au3_1,
     );
     emit_or_report(
@@ -404,7 +513,7 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
 async fn write_down<W: AsyncWrite + Unpin>(
     w: &mut W,
     cfg: &TransportConfig,
-    down: &ControlDown<AgentNotice>,
+    down: &ControlDown,
 ) -> bool {
     let Ok(bytes) = maknae_proto::encode_control_down(down) else {
         return false;
@@ -418,8 +527,9 @@ async fn write_down<W: AsyncWrite + Unpin>(
 }
 
 /// Serves one control frame on a held session: decides and audits a poll and hands its
-/// reply to the writer. Nothing is handed over except a notice list after its record
-/// lands, or `Unauthorized` per `control_reply`; every refusal ends the session.
+/// reply to the writer. Nothing is handed over except the agent's state after its record
+/// lands, or `Unauthorized` per `control_reply`; every refusal but a
+/// contained agent's state poll ends the session.
 pub(crate) async fn serve_control<E, P>(
     (session, seated): (&SessionRecord, bool),
     (class, body): (FrameClass, &[u8]),
@@ -505,7 +615,8 @@ where
         return Flow::End;
     }
     let enrolled_now = agents.view.agent_uid(agent) == Some(uid);
-    let reply = control_reply(&outcome, enrolled_now);
+    let op = control_op(&request.verb);
+    let reply = control_reply(&outcome, enrolled_now, &request.verb);
     let role = outcome_role(&outcome);
     let moved = !enrolled_now && permitted(&outcome);
     let reason = if moved {
@@ -517,63 +628,80 @@ where
     } else {
         outcome_reason(&outcome)
     };
-    let record = |result, posture, notices: &[Notice<AgentNotice>]| {
+    let record = |(result, reason, posture): (&str, &str, &str), control: Option<ControlAudit>| {
         poll_record(
             (host, socket),
             uid,
             ctx.peer_uri,
             user.as_deref(),
-            role,
+            (op, role),
             (session_id, session.seq.next()),
-            (result, &reason, posture),
-            notices,
+            (result, reason, posture),
+            control,
             au3_1,
         )
     };
-    let handed = match reply {
-        ControlReply::Notices => {
-            let notices = agents.tasks.notices_for(agent);
-            let rec = record("permit", "authorized", &notices);
-            if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
-                return Flow::End;
-            }
-            let handed = Outgoing {
-                result: Ok(notices),
-                undelivered: Some((user.clone(), role)),
+    let (rec, payload, result) = match reply {
+        ControlReply::State(ack) | ControlReply::Contained(ack) => {
+            let seat = seated.then_some((&*agents.control.sessions, session_id));
+            let (state, stale) = match acknowledged_state(&agents.desired, (agent, uid, seat), &ack)
+            {
+                Ok(taken) => taken,
+                Err((refused, code)) => {
+                    let control = state_audit((agent, uid), ack.received, (&ack, false), code);
+                    let rec = record(("deny", &refused, "unauthorized"), Some(control));
+                    emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
+                    return Flow::End;
+                }
             };
-            if let Some(ending) = session.expiry() {
-                let why = format!("delivery withheld: {}", ending_reason(&ending));
-                undelivered(session, ctx, handed, &why).await;
-                session.end(end_as(seated, ending));
-                return Flow::End;
-            }
-            handed
+            let (result, posture) = state_outcome(reply);
+            let control = state_audit((agent, uid), state.generation, (&ack, stale), None);
+            let rec = record((result, &reason, posture), Some(control));
+            (rec, state, result)
         }
         ControlReply::Unauthorized => {
-            let rec = record("deny", "unauthorized", &[]);
+            let rec = record(("deny", &reason, "unauthorized"), None);
             if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
                 return Flow::End;
             }
-            Outgoing {
+            let refused = Outgoing {
                 result: Err(ProtoError {
                     code: ProtoErrCode::Unauthorized,
                     message: "not authorized".into(),
                 }),
                 undelivered: None,
-            }
+            };
+            return match out.send(refused).await {
+                Ok(()) | Err(_) => Flow::End,
+            };
         }
         ControlReply::None => {
-            let rec = record("deny", refusal_posture(&outcome), &[]);
+            let rec = record(("deny", &reason, refusal_posture(&outcome)), None);
             emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
             return Flow::End;
         }
     };
-    let flow = match &handed.result {
-        Ok(_) => Flow::Continue,
-        Err(_) => Flow::End,
+    if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
+        return Flow::End;
+    }
+    let handed = Outgoing {
+        result: Ok(payload),
+        undelivered: Some(Undelivered {
+            user: user.clone(),
+            op,
+            role,
+            result,
+            control: rec.control.map(|c| *c),
+        }),
     };
+    if let Some(ending) = session.expiry() {
+        let why = format!("delivery withheld: {}", ending_reason(&ending));
+        undelivered(session, ctx, handed, &why).await;
+        session.end(end_as(seated, ending));
+        return Flow::End;
+    }
     match out.send(handed).await {
-        Ok(()) => flow,
+        Ok(()) => Flow::Continue,
         Err(mpsc::error::SendError(handed)) => {
             undelivered(session, ctx, handed, NOT_WRITTEN).await;
             Flow::End
@@ -631,8 +759,15 @@ pub(crate) async fn hold<S, E, P>(
     let (_unseated, mut displaced) = oneshot::channel();
     let (_unrung, mut rung) = watch::channel(0);
     let mut turn = None;
+    let own = Component::Agent {
+        agent: agent.clone(),
+        uid: session.uid,
+    };
+    let desired = &ctx.agents.desired;
     if let Some(rings) = rings {
-        let (closed, shared) = seats.seat(agent, session.session_id);
+        let (closed, shared) = seats.seat(agent, session.session_id, || {
+            desired.opened(&own, true);
+        });
         (displaced, turn, rung) = (closed, Some(shared), rings);
         drop(lifeline.permit.take());
     }
@@ -668,7 +803,9 @@ pub(crate) async fn hold<S, E, P>(
     let mut stream = rd.inner.unsplit(wr);
     close_bounded(&mut stream).await;
     if let Some(turn) = turn {
-        seats.unseat(agent, session.session_id, turn);
+        seats.unseat(agent, session.session_id, turn, || {
+            desired.opened(&own, false);
+        });
     }
 }
 
@@ -926,6 +1063,16 @@ async fn read_failed<E: AuditEmit + Send + Sync, P>(
     .await;
 }
 
+fn down_of(result: &Result<Arc<State<AgentResource>>, ProtoError>) -> ControlDown {
+    ControlDown::State(StateResponse {
+        protocol_version: PROTOCOL_VERSION,
+        result: match result {
+            Ok(state) => Ok((**state).clone()),
+            Err(e) => Err(e.clone()),
+        },
+    })
+}
+
 /// The session's one writer: at most one pending `Ring`, written ahead of any queued
 /// reply and only to a session still seated on its agent.
 async fn write_frames<W, E, P>(
@@ -989,10 +1136,7 @@ async fn write_frames<W, E, P>(
                         session.end(end_as(seated, ending));
                         break;
                     }
-                    let down = ControlDown::Reply(ControlResponse {
-                        protocol_version: PROTOCOL_VERSION,
-                        result: next.result.clone(),
-                    });
+                    let down = down_of(&next.result);
                     let written = tokio::select! {
                         biased;
                         stopped = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => {
@@ -1022,6 +1166,27 @@ mod tests {
     use super::*;
     use maknae_security::Verdict;
     use std::time::Instant;
+
+    #[test]
+    fn only_the_session_holding_the_seat_acts_while_seated() {
+        let sessions = ControlSessions::default();
+        let hobi = AgentId::parse("hobi").unwrap();
+        let acted = |id| {
+            let mut acted = false;
+            sessions.while_seated(&hobi, id, || acted = true);
+            acted
+        };
+        assert!(!acted(1), "no seat yet");
+        let (_first, first_turn) = sessions.seat(&hobi, 1, || {});
+        assert!(acted(1));
+        let (_second, second_turn) = sessions.seat(&hobi, 2, || {});
+        assert!(!acted(1), "displaced");
+        assert!(acted(2));
+        sessions.unseat(&hobi, 1, first_turn, || {});
+        assert!(acted(2), "a displaced session leaving vacates nothing");
+        sessions.unseat(&hobi, 2, second_turn, || {});
+        assert!(!acted(2), "left");
+    }
 
     struct Fixed(Verdict, Option<&'static str>);
 
@@ -1076,7 +1241,11 @@ mod tests {
         build_control_request(
             2001,
             &maknae_config::AgentId::parse("hobi").unwrap(),
-            &maknae_proto::ControlVerb::NoticePoll {},
+            &maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
             maknae_security::Lane::Local,
         )
     }

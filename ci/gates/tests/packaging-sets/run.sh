@@ -135,6 +135,34 @@ key "$ct/maknae-egress-control.socket" BindsTo=maknae-egress.socket
 key "$ct/maknae-egress.socket" Wants=maknae-egress-control.socket
 grep -q '^WantedBy=' "$ct/maknae-egress-control.socket" && bad "maknae-egress-control.socket is enabled on its own" \
   || ok "maknae-egress-control.socket starts with maknae-egress.socket"
+member "$ct/maknae-proxy-control.socket" /run/maknae-proxy/control.sock control maknae-proxy.service 0751
+for u in "$ct/maknae-egress.service" "$ct/maknae-proxy.service" "$lt/maknae-launch@.service" "$lt/maknae-tool-run.service" "$lt/maknae-tool-run-agent.service"; do
+  key "$u" RestartSec=5s
+done
+for line in "Sockets=maknae-proxy-control.socket" "Requires=maknae-proxy-control.socket" User=_maknae-proxy \
+    "LoadCredentialEncrypted=maknae-proxy-secret-id:/etc/maknae/private/maknae-proxy-secret-id.cred" \
+    MemoryDenyWriteExecute=yes "SystemCallFilter=~@privileged @resources"; do
+  [ "$(grep -cxF -- "$line" "$ct/maknae-proxy.service")" = 1 ] && ok "maknae-proxy.service: $line" || bad "maknae-proxy.service: not exactly one '$line'"
+done
+grep -q '^\[Install\]' "$ct/maknae-proxy-control.socket" && bad "maknae-proxy-control.socket can be enabled on its own" \
+  || ok "maknae-proxy-control.socket starts only with maknae-proxy.service"
+key "$ct/maknae-proxy-control.socket" PartOf=maknae-proxy.service
+starts_proxy() { # $1=script: any line that enables, starts or restarts the proxy's units outright
+  grep -nE '(^|[^-])\b(systemctl|deb-systemd-invoke|deb-systemd-helper)\b.*[[:space:]](enable|start|restart|reenable|reload-or-restart)[[:space:]].*maknae-proxy|%systemd_post .*maknae-proxy-control' "$1" || :
+}
+for f in "$repo/packaging/deb/postinst" "$spec"; do
+  got="$(starts_proxy "$f")"
+  [ -z "$got" ] && ok "${f##*/} neither enables nor starts the proxy's socket or service" || bad "${f##*/} starts the proxy: $got"
+done
+printf '%s\n' 'systemctl enable --now maknae-proxy.service' >"$scratch/starts.proxy"
+[ -n "$(starts_proxy "$scratch/starts.proxy")" ] && ok "a script that enables the proxy fails the check" || bad "a script that enables the proxy passes the check"
+printf '%s\n' 'systemctl try-restart maknae-proxy-control.socket maknae-proxy.service' >"$scratch/restarts.proxy"
+[ -z "$(starts_proxy "$scratch/restarts.proxy")" ] && ok "a try-restart of the proxy passes the check" || bad "a try-restart of the proxy fails the check"
+for f in "$repo/packaging/deb/postinst" "$repo/packaging/deb/prerm" "$spec"; do
+  grep -q 'maknae-proxy-control\.socket' "$f" && ok "${f##*/} names the proxy's control socket" || bad "${f##*/} never names maknae-proxy-control.socket"
+done
+grep -qx '%{_unitdir}/maknae-proxy-control.socket' "$spec" && ok "the main RPM ships maknae-proxy-control.socket" || bad "the main RPM does not ship maknae-proxy-control.socket"
+grep -qF '"$COMMON/maknae-proxy-control.socket"' "$repo/packaging/deb/build-deb.sh" && ok "the DEB ships maknae-proxy-control.socket" || bad "build-deb.sh does not ship maknae-proxy-control.socket"
 gone="$(grep -rlE '/run/maknae-tool/agent\.sock|/run/maknae-agent/component\.sock|maknae-agent/component\\\.sock' "$repo/packaging" || :)"
 [ -z "$gone" ] && ok "no unit, script or policy names /run/maknae-tool/agent.sock or the agents' component socket" \
   || bad "still named in: $gone"
@@ -174,10 +202,14 @@ sed 's/`MemorySwapMax=0`/`MemorySwapMax=1G`/' "$repo/docs/requirements.md" >"$sc
 requirements "$scratch/requirements.md" >/dev/null && bad "a requirements page with another swap bound passes" || ok "a requirements page with another swap bound fails"
 [ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
 px="$repo/packaging/deb/apparmor/usr.bin.maknae-proxy"
-for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6'; do
+for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6' \
+    '/etc/maknae/proxy/' '/etc/maknae/proxy/**' '@{run}/credentials/maknae-proxy.service/' '@{run}/credentials/maknae-proxy.service/**'; do
   awk '{$1=$1};1' "$px" | grep -qxF "$line r," \
     && ok "the proxy's profile reads $line" || bad "$px does not grant '$line r'"
 done
+awk '{$1=$1};1' "$px" | grep -qxF 'deny /etc/maknae/proxy/** rwklx,' && bad "the proxy's profile denies its own login files" || ok "the proxy's profile does not deny /etc/maknae/proxy"
+awk '{$1=$1};1' "$repo/packaging/deb/apparmor/usr.bin.maknaed" | grep -qxF '/run/maknae-proxy/control.sock rw,' \
+  && ok "the kernel's profile reaches the proxy's control socket" || bad "usr.bin.maknaed does not grant '/run/maknae-proxy/control.sock rw'"
 aa="$lt/deb/apparmor/usr.libexec.maknae.maknae-tool-run"
 grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" \
   && ok "the runner's profile attaches to the runner in unconfined mode" || bad "$aa does not attach maknae-tool-run in flags=(unconfined)"

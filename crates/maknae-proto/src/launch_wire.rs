@@ -21,6 +21,10 @@ const SCRATCH: usize = 4096;
 pub trait Framed: Serialize + DeserializeOwned {
     const NAME: &'static str;
     const MAX: usize;
+    /// Why the reader would refuse this value on a bound `MAX` does not enforce.
+    fn over_bound(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +108,8 @@ pub enum LaunchRefusalCode {
     Runtime,
     Confine,
     Unhardened,
+    /// The member holds the order's resource stopped.
+    Stopped,
 }
 
 impl LaunchRefusalCode {
@@ -133,6 +139,7 @@ impl LaunchRefusalCode {
             LaunchRefusalCode::Runtime => "runtime",
             LaunchRefusalCode::Confine => "confine",
             LaunchRefusalCode::Unhardened => "unhardened",
+            LaunchRefusalCode::Stopped => "stopped",
         }
     }
 }
@@ -181,6 +188,9 @@ pub fn frame_len<T: Framed>(prefix: [u8; 4]) -> Result<usize, ProtoCodecError> {
 
 /// A big-endian `u32` length, then the CBOR, in one buffer of exactly that size.
 pub fn encode_frame<T: Framed>(v: &T) -> Result<Zeroizing<Vec<u8>>, ProtoCodecError> {
+    if let Some(why) = v.over_bound() {
+        return Err(ProtoCodecError::Encode(why.into()));
+    }
     let len =
         crate::task::try_encoded_len(v).map_err(|e| ProtoCodecError::Encode(e.to_string()))?;
     let prefix = u32::try_from(len)
@@ -250,7 +260,8 @@ mod tests {
             Mount => Some(Runtime),
             Runtime => Some(Confine),
             Confine => Some(Unhardened),
-            Unhardened => None,
+            Unhardened => Some(Stopped),
+            Stopped => None,
         }
     }
 
@@ -261,7 +272,7 @@ mod tests {
     #[test]
     fn every_refusal_code_is_listed_once() {
         let all = codes();
-        assert_eq!(all.len(), 23);
+        assert_eq!(all.len(), 24);
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{a:?}");
         }
@@ -296,6 +307,7 @@ mod tests {
                 "runtime",
                 "confine",
                 "unhardened",
+                "stopped",
             ]
         );
     }

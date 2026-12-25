@@ -23,7 +23,7 @@ normative statement; this directory holds the packaging that follows from it.
 | Install/boot/uninstall verification | `smoke.sh phase1` (no root) / `phase2` (root) | phase 1 **green** on the `macos-26` runner (release.yml run 36358466995 on `main`, an ad-hoc signature); phase 2 **green** on a notarized Developer ID package (0.0.81, macOS 26 on Apple Silicon: 0 failures) |
 | Signature + notarization | Developer ID Application (code + dylib) → Developer ID Installer (`productsign`) → `notarytool` → `stapler` | **built** — a notarized Developer ID package (0.0.81) was built locally with `build-pkg.sh` and installed; no release was published (`build-pkg.sh`, declared via `MAKNAE_SIGN_IDENTITY` / `MAKNAE_INSTALLER_IDENTITY` / `MAKNAE_NOTARY_PROFILE`; unset = ad-hoc); every packaged Mach-O and the FIPS dylib is read back after signing — Hardened Runtime present, entitlements empty — and the build refuses otherwise (`build-pkg.sh`, `signing-lib.sh`) |
 
-> **`maknae-spifc` is deliberately not packaged.** One manifest, `packaging/common/packaged-binaries.txt`, names the three binaries every package ships (`maknaed`, `maknae`, `maknae-egress`) and drives both the Linux build lanes (`build-deb.sh:72-75`, `ci/gates/packaged-binaries.sh`) and `build-pkg.sh:70-72`; `maknae-spifc`, a setup-only tool, is deliberately not in it (`packaged-binaries.txt:13`).
+> **`maknae-spifc` is deliberately not packaged.** One manifest, `packaging/common/packaged-binaries.txt`, names the five binaries every package ships (`maknaed`, `maknae`, `maknae-egress`, `maknae-agentd`, `maknae-proxy`) and drives both the Linux build lanes (`build-deb.sh:72-75`, `ci/gates/packaged-binaries.sh`) and `build-pkg.sh:70-72`; `maknae-spifc`, a setup-only tool, is deliberately not in it (`packaged-binaries.txt:13`).
 >
 > **Install is not enable, and on macOS that takes an explicit step.** `/Library/LaunchDaemons` is scanned at boot (`man launchd`), so `scripts/postinstall` runs `launchctl disable` on every job on a fresh install, and on the deputy or the sync-back job on an upgrade from a package that did not ship it (`scripts/postinstall:100-118`). The flow is: install → `sudo maknae enroll` (which writes `/etc/maknae/egress-bounds.yaml`) → start both jobs → each user runs `maknae login`.
 >
@@ -42,7 +42,9 @@ files `private/maknaed-secret-id.keychain` and `egress/maknae-egress-secret-id.k
 `/etc/maknae`. The daemon's item holds its AppRole SecretID; the Egress Daemon's holds the
 lower-case hex of its P-384 seal key's PKCS#8 DER
 ([ADR-0028](../../design/adr/ADR-0028-per-user-model-providers-and-kernel-blind-credentials.md)
-decision 6). Each process checks it runs as its own account before reading; the posture this
+decision 6). The forward proxy's Vault SecretID is the item `io.maknae.maknae-proxy.secret-id`
+(account `secret-id`), ACL'd to `maknae-proxy`'s designated requirement and named by
+`proxy/maknae-proxy-secret-id.keychain`. Each process checks it runs as its own account before reading; the posture this
 gives is `code_bound` — no Secure Enclave route reaches a launchd daemon
 ([ADR-0018](../../design/adr/ADR-0018-local-plane-authorization-deployment-model.md) decision 6).
 Enroll checks, in `bins/maknae/src/enroll/keychain_write.rs`: root-install (`check_install_path`),
@@ -57,7 +59,8 @@ write it.
 
 The CLI holds no SecretID. `maknae login` keeps the user's Vault token in that user's default
 keychain (usually login: service `maknae-cli`, account `maknae-vault-token`), and `maknae logout`
-revokes and erases it. `uninstall.sh` deletes the two plane items (the `kc_left` keychain loop)
+revokes and erases it. `uninstall.sh` deletes every plane item but the graph key (the `kc_left` keychain loop:
+`maknaed`'s SecretID, the Egress Daemon's seal key and SecretID, and the proxy's SecretID)
 and the published `seal.pub` (the `seal_left` block after it), and its closing `FAILED:` report
 exits non-zero if any remains; smoke phase 2 runs it as root. A user's token item is that user's: run `maknae logout` as each user before
 uninstalling.

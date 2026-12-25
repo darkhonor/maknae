@@ -5,7 +5,7 @@
 mod plane_impl;
 mod shutdown;
 
-use maknae_agent::notice::poll_notices;
+use maknae_agent::notice::poll_state;
 use maknae_agent::task_driver::TaskDriver;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -121,14 +121,14 @@ async fn serve(
         driver_config,
     );
     let handle = driver.shutdown_handle();
-    let halt = driver.halt_handle();
+    let stops = driver.stops_handle();
     let stop_p = stop.clone();
     let poller = shutdown::spawn_poller(
         async move {
-            poll_notices(
+            poll_state(
                 &mut control,
                 &mut shutdown::TokioClock::new(stop_p),
-                &halt,
+                &stops,
                 &mut |line: String| eprintln!("maknae-agentd: {line}"),
             )
             .await

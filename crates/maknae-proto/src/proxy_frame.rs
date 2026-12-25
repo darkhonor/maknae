@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::desired::WorkScope;
 use crate::ProtoCodecError;
 
 pub const PROXY_FRAME_MAX: usize = 4096;
@@ -130,6 +131,7 @@ pub enum ProxyReply {
         expires_at_unix_ms: u64,
         screen: ScreenRule,
         attribution: String,
+        scope: WorkScope,
     },
     Challenge,
     Refuse {
@@ -193,6 +195,17 @@ mod tests {
         ProxyIdentityHex::new(Zeroizing::new(s.to_string())).unwrap()
     }
 
+    fn scope() -> WorkScope {
+        WorkScope {
+            uid: 501,
+            agent: Some("hobi".into()),
+            task: Some(crate::desired::TaskRun {
+                task: crate::TaskId([7; 16]),
+                run: 2,
+            }),
+        }
+    }
+
     fn decide(host: &str) -> ProxyFrame {
         ProxyFrame::Decide {
             identity: ident(SENTINEL),
@@ -252,6 +265,7 @@ mod tests {
                 expires_at_unix_ms: 1_700_000_000_000,
                 screen,
                 attribution: "subject=alice; invocation=56".into(),
+                scope: scope(),
             };
             let bytes = encode_proxy_reply(&r).unwrap();
             assert_eq!(decode_proxy_reply(&bytes).unwrap(), r);
@@ -277,6 +291,7 @@ mod tests {
             expires_at_unix_ms: 1,
             screen: ScreenRule::Named,
             attribution: "subject=bob; invocation=0a".into(),
+            scope: scope(),
         };
         let bytes = encode_proxy_reply(&r).unwrap();
         let ProxyReply::Admit { attribution, .. } = decode_proxy_reply(&bytes).unwrap() else {
@@ -309,6 +324,31 @@ mod tests {
         let mut rb = encode_proxy_reply(&ProxyReply::Challenge).unwrap().to_vec();
         rb.resize(PROXY_FRAME_MAX + 1, 0);
         assert!(decode_proxy_reply(&rb).is_err());
+    }
+
+    #[test]
+    fn an_admission_without_a_scope_does_not_decode() {
+        let r = ProxyReply::Admit {
+            ticket: "t".into(),
+            capacity_key: "k".into(),
+            expires_at_unix_ms: 1,
+            screen: ScreenRule::Named,
+            attribution: "subject=bob; invocation=0a".into(),
+            scope: scope(),
+        };
+        let bytes = encode_proxy_reply(&r).unwrap();
+        let mut v: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let ciborium::Value::Map(outer) = &mut v else {
+            panic!("not a map: {v:?}");
+        };
+        let ciborium::Value::Map(fields) = &mut outer[0].1 else {
+            panic!("not a map: {outer:?}");
+        };
+        fields.retain(|(k, _)| k.as_text() != Some("scope"));
+        let mut without = Vec::new();
+        ciborium::into_writer(&v, &mut without).unwrap();
+        let refused = decode_proxy_reply(&without).unwrap_err().to_string();
+        assert!(refused.contains("scope"), "{refused}");
     }
 
     fn reason_of_len(n: usize) -> ProxyReply {

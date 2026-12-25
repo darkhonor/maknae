@@ -8,7 +8,8 @@
 # (the `rcgen` re-export, ADR-0030), since #629 of maknae-loop (`LoopPlane::with_dial`), and since
 # #771 of maknae-io (`LaunchCredentials::receive_for_test`, which leaves the process dumpable), and
 # since #807 of maknae-kernel (`sealed_launch_for_test`) and maknae-launch (a registries.conf that
-# trusts a plain-HTTP registry).
+# trusts a plain-HTTP registry), and since #875 of maknae-egress and maknae-proxy (each one's real
+# endpoints over a caller's sockets, with the kernel at the caller's uid).
 #
 # Soundness precondition (documented, load-bearing): per-package `-e normal`
 # resolution is authoritative ONLY for release builds of exactly one -p — a
@@ -35,7 +36,7 @@ for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc 
     echo "FAIL: $bin's normal resolution enables hermetic-test-seam (production must never select the weaker authz-load requirement)"
     fail=1
   fi
-  for crate in maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io maknae-kernel maknae-launch maknae-launch-gate; do
+  for crate in maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io maknae-kernel maknae-launch maknae-launch-gate maknae-egress maknae-proxy; do
     if printf '%s\n' "$out" | grep -E "(^|[^a-z-])$crate v[0-9]" | grep -q 'test-support'; then
       echo "FAIL: $bin's normal resolution enables $crate/test-support (a test-only feature)"
       fail=1

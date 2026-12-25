@@ -43,7 +43,7 @@ fn sample_record() -> AuditRecord {
         web: None,
         launch: None,
         launch_result: None,
-        notices: Vec::new(),
+        control: None,
         conversation: None,
         graph: None,
         rule: None,

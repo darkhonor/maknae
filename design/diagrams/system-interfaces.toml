@@ -286,9 +286,9 @@ n = "I11"
 from = "daemon"
 to = "egress"
 status = "built"
-mechanism = "AF_UNIX stream at egress.socket_path (default /run/maknae-egress/egress.sock); one connection per decided request; the peer's uid is checked before the first write. The Egress Daemon serves the kernel's orders (a credential revoke) on its own control endpoint, /run/maknae-egress/control.sock (on macOS /usr/local/var/run/maknae-egress/control.sock, which the daemon binds itself), over the control plane's Cnsa2 mutual TLS: the Egress Daemon admits only the kernel's leaf at maknaed's uid, and the kernel admits only a plane/egress leaf (#874). Nothing in the kernel sends an order yet (#875)"
+mechanism = "AF_UNIX stream at egress.socket_path (default /run/maknae-egress/egress.sock); one connection per decided request; the peer's uid is checked before the first write. The Egress Daemon serves the kernel on its own control endpoint, /run/maknae-egress/control.sock (on macOS /usr/local/var/run/maknae-egress/control.sock, which the daemon binds itself), over the control plane's Cnsa2 mutual TLS: the Egress Daemon admits only the kernel's leaf at maknaed's uid, and the kernel admits only a plane/egress leaf (#874). The kernel holds a standing session there: it sends what is stopped, and the Egress Daemon answers what it received and applied (#875). The endpoint also takes a credential revoke, which the kernel does not send"
 identity = "the Egress Daemon's uid, from the socket's peer credentials"
-evidence = "crates/maknae-kernel/src/egress_socket.rs · crates/maknae-config/src/egress_cfg.rs:27"
+evidence = "crates/maknae-kernel/src/egress_socket.rs · crates/maknae-config/src/egress_cfg.rs:27 · crates/maknae-kernel/src/desired/link.rs · bins/maknae-egress/src/control.rs"
 
 [[iface]]
 n = "I12"
@@ -305,16 +305,16 @@ from = "proxy"
 to = "daemon"
 status = "built"
 route = { leave = 0.2, via = 38, arrive = 0.85, label_up = 30 }
-mechanism = "AF_UNIX stream at /run/maknae/proxy.sock (macOS /usr/local/var/run/maknae-proxy/proxy.sock; proxy.yaml `kernel_socket:`); one connection and one length-prefixed CBOR frame per exchange, capped at 4096 bytes. `Decide` (identity, host, port, peer uid, method) is answered `Admit`, `Challenge` or `Refuse`; `Closed` (ticket, reason, byte counts, duration) is answered `Recorded`, or `Refuse` for an unknown ticket. maknaed reads the peer's uid before the first byte and answers only `_maknae-proxy`; the proxy checks that the socket's listener is `_maknae` or root before it writes."
-identity = "kernel-attested peer uid `_maknae-proxy` on maknaed's side; the listener's uid on the proxy's side"
-evidence = "crates/maknae-proto/src/proxy_frame.rs:106 · crates/maknae-kernel/src/proxy_socket.rs:28 · crates/maknae-kernel/src/proxy_socket.rs:460 · bins/maknae-proxy/src/kernel.rs:34 · crates/maknae-io/src/peer_identity.rs:8 · crates/maknae-io/src/peer_identity.rs:32 · crates/maknae-config/src/proxy_cfg.rs:12"
+mechanism = "AF_UNIX stream at /run/maknae/proxy.sock (macOS /usr/local/var/run/maknae-proxy/proxy.sock; proxy.yaml `kernel_socket:`); one connection and one length-prefixed CBOR frame per exchange, capped at 4096 bytes. `Decide` (identity, host, port, peer uid, method) is answered `Admit`, `Challenge` or `Refuse`; `Closed` (ticket, reason, byte counts, duration) is answered `Recorded`, or `Refuse` for an unknown ticket. maknaed reads the peer's uid before the first byte and answers only `_maknae-proxy`; the proxy checks that the socket's listener is `_maknae` or root before it writes. The other way, maknaed dials the proxy's control socket, /run/maknae-proxy/control.sock (on macOS /usr/local/var/run/maknae-proxy-control/control.sock), over the control plane's Cnsa2 mutual TLS and holds a standing session that sends what is stopped; the proxy admits only the kernel and answers what it received and applied (#875)."
+identity = "kernel-attested peer uid `_maknae-proxy` on maknaed's side; the listener's uid on the proxy's side; on the control socket, the two plane leaves, peer uid and, with SELinux, domain"
+evidence = "crates/maknae-proto/src/proxy_frame.rs:106 · crates/maknae-kernel/src/proxy_socket.rs:28 · crates/maknae-kernel/src/proxy_socket.rs:460 · bins/maknae-proxy/src/kernel.rs:34 · crates/maknae-io/src/peer_identity.rs:8 · crates/maknae-io/src/peer_identity.rs:32 · crates/maknae-config/src/proxy_cfg.rs:12 · bins/maknae-proxy/src/control.rs · crates/maknae-kernel/src/desired/link.rs"
 
 [[iface]]
 n = "I14"
 from = "proxy"
 to = "site"
 status = "built"
-mechanism = "TCP, opened only after maknaed answers a `net.connect` request with `Admit`, when proxy.yaml names no `upstream`; the proxy resolves the host itself, checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds no credential and no policy. With an `upstream`, the site is reached through it instead (I18)."
+mechanism = "TCP, opened only after maknaed answers a `net.connect` request with `Admit`, when proxy.yaml names no `upstream`; the proxy resolves the host itself, checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds no site credential and no policy; its own AppRole credential is for its plane leaf (I23). With an `upstream`, the site is reached through it instead (I18)."
 identity = "none presented by the proxy; the admitted site and port come from maknaed's decision"
 evidence = "bins/maknae-proxy/src/policy.rs:116 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23"
 
@@ -333,7 +333,7 @@ from = "agentd"
 to = "daemon"
 status = "built"
 route = { leave = 0.3, via = 10, arrive = 0.2, label_up = 30 }
-mechanism = "AF_UNIX stream at transport.agent_socket_path (default /run/maknae-agent/maknaed.sock; macOS /usr/local/var/run/maknae-agent/maknaed.sock), group-gated on bind to `maknae-agents`, with TLS whose peer is verified as a plane leaf with an agent SAN; a control socket named beside it carries the control plane. Every configured tool call is a ToolRun on this socket: the kernel orders the launch and relays its output and exit, and agentd never holds the obligation. The listener exists only in the host deployment modes."
+mechanism = "AF_UNIX stream at transport.agent_socket_path (default /run/maknae-agent/maknaed.sock; macOS /usr/local/var/run/maknae-agent/maknaed.sock), group-gated on bind to `maknae-agents`, with TLS whose peer is verified as a plane leaf with an agent SAN; a control socket named beside it carries the control plane: the agent polls it for its stop state, says what it has received and applied, and is rung when the state changes (#875). Every configured tool call is a ToolRun on this socket: the kernel orders the launch and relays its output and exit, and agentd never holds the obligation. The listener exists only in the host deployment modes."
 identity = "the agent's plane leaf, minted from its AppRole login (I17); admission is EnrolledAgent"
 evidence = "crates/maknae-config/src/transport.rs:26 · crates/maknae-kernel/src/run.rs:12330 · crates/maknae-kernel/src/handler.rs:43 · crates/maknae-kernel/src/deployment.rs:43 · bins/maknae-agentd/src/plane_impl.rs:109"
 
@@ -376,7 +376,7 @@ n = "I19"
 from = "daemon"
 to = "launch"
 status = "built"
-mechanism = "Linux only, rootless mode. The kernel orders an agent's launch from the agent's helper, the systemd unit maknae-launch@<uid> running as the agent's uid in maknae_launch_t, over the control plane's mutual TLS on the order socket its unit passes it, and attaches the launch's relay on the relay socket beside it. The helper admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), takes an order only for its own uid, and starts nothing the kernel did not sign. It returns the launch's outcome on the order connection, and logs in to Vault with its agent's AppRole for its plane/helper leaf."
+mechanism = "Linux only, rootless mode. The kernel orders an agent's launch from the agent's helper, the systemd unit maknae-launch@<uid> running as the agent's uid in maknae_launch_t, over the control plane's mutual TLS on the order socket its unit passes it, and attaches the launch's relay on the relay socket beside it. The helper admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), takes an order only for its own uid, and starts nothing the kernel did not sign. It returns the launch's outcome on the order connection, and logs in to Vault with its agent's AppRole for its plane/helper leaf. A standing session on the order socket sends it what is stopped for its agent, and it answers what it received and applied (#875)."
 identity = "the kernel's plane leaf, maknaed's uid and SELinux domain; the kernel's signature on the obligation"
 evidence = "crates/maknae-kernel/src/launch_order.rs · crates/maknae-launch-gate/src/lib.rs · bins/maknae-launch/src/ordered.rs · packaging/launch/maknae_launch.fc · packaging/launch/maknae_launch.te"
 
@@ -386,7 +386,7 @@ from = "daemon"
 to = "toolrun"
 status = "built"
 route = { leave = 0.5, via = 28, arrive = 0.25, label_up = 8 }
-mechanism = "Rootful mode only (`runtime.mode: rootful` in /etc/maknae-launch/launch.yaml, for a host without user namespaces). The kernel orders each launch over the control plane's mutual TLS on the runner's socket-activated order socket, and attaches the launch's relay on its relay socket. The runner admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), refuses a root, service or out-of-group subject, checks the kernel's signature for the subject uid, and starts the container as that uid. It returns the launch's outcome on the order connection, and logs in to Vault with its own AppRole for its plane/runner leaf."
+mechanism = "Rootful mode only (`runtime.mode: rootful` in /etc/maknae-launch/launch.yaml, for a host without user namespaces). The kernel orders each launch over the control plane's mutual TLS on the runner's socket-activated order socket, and attaches the launch's relay on its relay socket. The runner admits only the kernel's leaf at maknaed's uid (and maknaed_t wherever SELinux is present), refuses a root, service or out-of-group subject, checks the kernel's signature for the subject uid, and starts the container as that uid. It returns the launch's outcome on the order connection, and logs in to Vault with its own AppRole for its plane/runner leaf. A standing session on the order socket sends it what is stopped, and it answers what it received and applied (#875)."
 identity = "the kernel's plane leaf, maknaed's uid and SELinux domain; the kernel's signature on the obligation"
 evidence = "packaging/launch/maknae-tool-run.socket · packaging/launch/maknae-tool-run-agent.socket · crates/maknae-kernel/src/launch_order.rs · crates/maknae-launch-gate/src/ordered.rs · bins/maknae-tool-run/src/admit.rs"
 
@@ -396,7 +396,7 @@ from = "launch"
 to = "daemon"
 status = "built"
 route = { leave = 0.2, via = -208, arrive = 0.65, label_up = -40 }
-mechanism = "Linux only; the component control interface. AF_UNIX stream at /run/maknae/component.sock, group-gated to maknae, bound by maknaed, for a person's rootless helper alone. The helper reports a launch it accepted that did not start, with a confine or Podman cause, in frames of at most 1024 bytes whose text is scrubbed and cut to 512 bytes. maknaed binds each report to a launch it signed, decides it as the channel action launch.report on that launch's subject, records it and acknowledges it; nothing acts on a report. A launch maknaed orders (I20) returns its outcome on the order connection, and agents have no component socket (#874). «#772»: only the person's own processes could report in their helper's place, which is out of scope (ADR-0036 ruling 14); the report text comes from Podman and the tool; a report that matches no launch is recorded unbound, not refused."
+mechanism = "Linux only; the component control interface. AF_UNIX stream at /run/maknae/component.sock, group-gated to maknae, bound by maknaed, for a person's rootless helper alone. The helper reports a launch it accepted that did not start, with a confine or Podman cause, in frames of at most 1024 bytes whose text is scrubbed and cut to 512 bytes. maknaed binds each report to a launch it signed, decides it as the channel action launch.report on that launch's subject, records it and acknowledges it; nothing acts on a report. The connection stays open as the helper's standing session: maknaed sends what is stopped for that person and a beat, and the helper answers what it received and applied (#875). A launch maknaed orders (I20) returns its outcome on the order connection, and agents have no component socket (#874). «#772»: only the person's own processes could report in their helper's place, which is out of scope (ADR-0036 ruling 14); the report text comes from Podman and the tool; a report that matches no launch is recorded unbound, not refused."
 identity = "the peer's uid (any uid but 0) and, on an SELinux host, its domain maknae_launch_user_t"
 evidence = "crates/maknae-proto/src/component.rs · crates/maknae-kernel/src/component_socket.rs · bins/maknae-launch/src/boot.rs · packaging/common/maknae.fc · packaging/launch/maknae_launch.te"
 
@@ -408,6 +408,16 @@ status = "built"
 mechanism = "A file, not a socket: the confine status file. The helper, or the root runner in rootful mode, places an empty /.maknae/status in each container, bound writable and labelled maknae_launch_status_t. maknae-confine, the container's entrypoint, appends its refusal there when it cannot apply its Landlock and seccomp ruleset. After the tool exits, a non-empty file becomes a not-started confine cause, scrubbed and cut to 512 bytes, which the reader reports on I21. «#772», hardening, not an exploitable gap: no process the model drives can write the file. The tool runs only after maknae-confine applies Landlock, which never grants the path, and below Landlock ABI 3 the file is not placed; maknae-agentd cannot (ProtectSystem=strict on RPM, AppArmor on Debian); a model file request is refused by sensitive.yaml (/run/maknae-launch/**, /run/user/*/**, /run/maknae-tool-run/**). A person's own processes are out of scope."
 identity = "none on the file itself: maknae-confine appends before exec; the tool after exec is held off by Landlock (ABI 3 or later); SELinux lets maknae_tool_t only append"
 evidence = "crates/maknae-proto/src/launch/confine.rs · bins/maknae-confine/src/apply.rs · bins/maknae-launch/src/podman/layout.rs · packaging/launch/maknae_launch.te · packaging/common/sensitive.yaml"
+
+[[iface]]
+n = "I23"
+from = "proxy"
+to = "vault"
+status = "built"
+route = { leave = 0.75, via = 268, arrive = 0.9, label_up = 150 }
+mechanism = "HTTPS; the proxy's own AppRole login and the signing of its plane/proxy leaf, which it presents on its control socket (I13). SELinux allows the connect to maknae_vault_port_t for maknae_proxy_t."
+identity = "the maknae-proxy AppRole, its SecretID sealed to the unit"
+evidence = "bins/maknae-proxy/src/control.rs · crates/maknae-vault/src/client.rs:945 · packaging/common/maknae-proxy.service · packaging/common/maknae.te:457"
 
 [[iface]]
 n = "P1"
@@ -492,8 +502,8 @@ consequence = "There is nothing to ingress-filter, which is why no firewalld or 
 evidence = "crates/maknae-kernel/src/run.rs:12361 (AF_UNIX bind) · crates/maknae-config/src/proxy_file.rs:150 · crates/maknae-config/src/agent_fence.rs · bins/maknae-launch/src/podman/network.rs"
 
 [[negative]]
-claim = "Every off-host network flow is EGRESS; I12 and I15 are host-local loopback. The daemons' flows — I3, I10 and I17 to Vault, I8 from the Egress Daemon to the provider, I14 from maknae-proxy to the decided sites, and I18 from maknae-proxy to the upstream proxy — are each constrained by something narrower than a firewall rule. I4, the CLI to Vault, is not: it is the user's own process."
-consequence = "SELinux authorizes each daemon connect per DOMAIN, where a host firewall rule would authorize it per HOST: name_connect on maknae_vault_port_t for maknaed_t, maknae_egress_t and maknae_agentd_t, name_connect on maknae_proxy_port_t for maknae_agentd_t (I15, the web tools) and for the launch helpers, the root runner and the rootful relay (image pulls and tool traffic), and the provider leg (http_port_t) for maknae_egress_t alone among the domains that dial a named port. maknae_proxy_t connects to any TCP port, because maknaed's per-connection decision (I13), not the port, bounds I14 and I18. A packet filter cannot express 'this process and no other'. The policy's domains are maknaed_t, maknae_egress_t, maknae_agentd_t, maknae_proxy_t and maknae_tool_t, which the maknae_launch module gives every tool container beside its own maknae_launch_t, maknae_launch_user_t, maknae_tool_run_people_t, maknae_tool_run_agents_t and maknae_tool_relay_t; none is the CLI's, and its executable is not labelled, so I4 runs in the user's own domain, usually unconfined, and SELinux does not confine it."
+claim = "Every off-host network flow is EGRESS; I12 and I15 are host-local loopback. The daemons' flows — I3, I10, I17 and I23 to Vault, I8 from the Egress Daemon to the provider, I14 from maknae-proxy to the decided sites, and I18 from maknae-proxy to the upstream proxy — are each constrained by something narrower than a firewall rule. I4, the CLI to Vault, is not: it is the user's own process."
+consequence = "SELinux authorizes each daemon connect per DOMAIN, where a host firewall rule would authorize it per HOST: name_connect on maknae_vault_port_t for maknaed_t, maknae_egress_t, maknae_agentd_t and maknae_proxy_t, name_connect on maknae_proxy_port_t for maknae_agentd_t (I15, the web tools) and for the launch helpers, the root runner and the rootful relay (image pulls and tool traffic), and the provider leg (http_port_t) for maknae_egress_t alone among the domains that dial a named port. maknae_proxy_t connects to any TCP port, because maknaed's per-connection decision (I13), not the port, bounds I14 and I18. A packet filter cannot express 'this process and no other'. The policy's domains are maknaed_t, maknae_egress_t, maknae_agentd_t, maknae_proxy_t and maknae_tool_t, which the maknae_launch module gives every tool container beside its own maknae_launch_t, maknae_launch_user_t, maknae_tool_run_people_t, maknae_tool_run_agents_t and maknae_tool_relay_t; none is the CLI's, and its executable is not labelled, so I4 runs in the user's own domain, usually unconfined, and SELinux does not confine it."
 evidence = "packaging/common/maknae-selinux-ports.sh · packaging/common/maknae.te:8 · packaging/common/maknae.te:26 · packaging/common/maknae.te:95 · packaging/common/maknae.te:367 · packaging/common/maknae.te:398 · packaging/common/maknae.te:424 · packaging/common/maknae.te:425 · packaging/common/maknae.fc · packaging/launch/maknae_launch.te"
 
 [[negative]]

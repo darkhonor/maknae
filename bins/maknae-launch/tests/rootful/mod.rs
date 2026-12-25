@@ -2116,6 +2116,11 @@ async fn intake_reach(port: u16, opened_to: &str) -> maknae_proto::ReachReply {
             change: None,
             head: None,
         }],
+        maknae_proto::desired::WorkScope {
+            uid: maknae_io::effective_uid(),
+            agent: None,
+            task: None,
+        },
     )
     .unwrap();
     let minting = maknae_config::minting_from_document(

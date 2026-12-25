@@ -114,6 +114,11 @@ mod tests {
                 change: None,
                 head: None,
             }],
+            maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
         )
         .unwrap()
     }
@@ -232,6 +237,11 @@ mod tests {
                 change: None,
                 head: None,
             }],
+            maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: Some("coder".into()),
+                task: None,
+            },
         )
         .unwrap();
         assert_eq!(

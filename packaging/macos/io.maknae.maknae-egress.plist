@@ -14,6 +14,16 @@
   <string>_maknae-egress</string>
   <key>GroupName</key>
   <string>_maknae-egress</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
   <key>KeepAlive</key>
   <dict>
     <key>SuccessfulExit</key>

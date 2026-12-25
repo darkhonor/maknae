@@ -172,6 +172,14 @@ mod tests {
         MintRequest {
             task: "task-1".into(),
             agent: "coder".into(),
+            scope: maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: Some("coder".into()),
+                task: Some(maknae_proto::desired::TaskRun {
+                    task: maknae_proto::TaskId([1; 16]),
+                    run: 1,
+                }),
+            },
             class: "github".into(),
             kind: KIND.into(),
             app: "deploy".into(),

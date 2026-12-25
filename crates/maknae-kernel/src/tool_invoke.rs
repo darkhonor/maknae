@@ -424,6 +424,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     conversation: Option<String>,
     delegated: Option<std::os::fd::OwnedFd>,
     deciding: Deciding<P>,
+    mut guard: crate::desired::guard::Guard,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync,
@@ -464,6 +465,22 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         return;
     }
     decided.hold(trail, &launches, stamp, lane);
+    if let Some(tripped) = guard.check() {
+        let reason = crate::launch_order::stopped_reason(tripped);
+        let (recorded, named) = (decided.conversation.as_deref(), Some(&decided.named));
+        let posture = Posture::Unauthorized;
+        refuse_tool_invoke(
+            stream,
+            trail,
+            recorded,
+            named,
+            &decided.cited,
+            &reason,
+            posture,
+        )
+        .await;
+        return;
+    }
     let bearers = std::mem::replace(&mut decided.bearers, Bearers::Remote);
     trail
         .reply_launch(

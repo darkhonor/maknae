@@ -114,6 +114,9 @@ pub enum MsgId {
     EnrollAgentReload,
     /// A control-plane member's SecretID is sealed. Carries `{member}`, `{mount}` and `{count}`.
     EnrollMintingEnrolled,
+    /// macOS: a member's launchd job may still hold the SecretID enroll replaced. Carries
+    /// `{member}` and `{restart}`.
+    EnrollMemberRestartMacos,
     /// An enrolled agent's read access was granted again. Carries `{agent}` and `{account}`.
     EnrollAgentAccessRefreshed,
     /// `maknae enroll remove-agent` started. Carries `{agent}`.
@@ -183,6 +186,7 @@ pub const ALL: &[MsgId] = &[
     MsgId::EnrollAgentRetired,
     MsgId::EnrollAgentReload,
     MsgId::EnrollMintingEnrolled,
+    MsgId::EnrollMemberRestartMacos,
     MsgId::EnrollAgentAccessRefreshed,
     MsgId::EnrollAgentRemoveStarted,
     MsgId::EnrollAgentRemoved,
@@ -376,6 +380,7 @@ mod tests {
                 | MsgId::EnrollAgentRetired
                 | MsgId::EnrollAgentReload
                 | MsgId::EnrollMintingEnrolled
+                | MsgId::EnrollMemberRestartMacos
                 | MsgId::EnrollAgentAccessRefreshed
                 | MsgId::EnrollAgentRemoveStarted
                 | MsgId::EnrollAgentRemoved
@@ -386,7 +391,7 @@ mod tests {
                 | MsgId::CryptoPolicyDrift => {}
             }
         }
-        const VARIANT_COUNT: usize = 55;
+        const VARIANT_COUNT: usize = 56;
         assert_eq!(ALL.len(), VARIANT_COUNT);
         for &id in ALL {
             assert_covered(id);
@@ -441,6 +446,19 @@ mod tests {
             let m = msg(locale, MsgId::EnrollAccountSourceNone);
             assert!(
                 m.contains("deployment.account_source: none") && m.contains("systemd-userdbd"),
+                "{locale:?}: {m}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_member_restart_note_carries_the_member_and_the_command() {
+        for locale in [Locale::EnUs, Locale::KoKr] {
+            let m = msg(locale, MsgId::EnrollMemberRestartMacos);
+            assert_eq!(placeholders(m), vec!["member", "restart"], "{locale:?}");
+            assert!(m.contains("`sudo {restart}`"), "{locale:?}: {m}");
+            assert!(
+                m.contains("SecretID") && m.contains("Vault"),
                 "{locale:?}: {m}"
             );
         }

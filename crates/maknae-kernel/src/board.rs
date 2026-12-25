@@ -3259,6 +3259,10 @@ mod tests {
             self.0.lock().unwrap().contains(&uid)
         }
 
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            self.0.lock().unwrap().clone()
+        }
+
         fn unresolved(&self, _: u32) -> bool {
             false
         }
@@ -3298,6 +3302,10 @@ mod tests {
 
         fn contained(&self, uid: u32) -> bool {
             self.next().contains(&uid)
+        }
+
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
         }
 
         fn contained_among(&self, uids: &BTreeSet<u32>) -> BTreeSet<u32> {
@@ -4174,6 +4182,9 @@ mod tests {
         }
         fn contained(&self, _: u32) -> bool {
             self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+        }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
         }
         fn unresolved(&self, _: u32) -> bool {
             false
@@ -5260,6 +5271,10 @@ mod tests {
                 .contains(&uid)
         }
 
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
+        }
+
         fn contained_among(&self, uids: &BTreeSet<u32>) -> BTreeSet<u32> {
             let mut calls = self.calls.lock().unwrap();
             *calls += 1;
@@ -5354,6 +5369,10 @@ mod tests {
         fn contained(&self, uid: u32) -> bool {
             self.contained_among(&[uid].into_iter().collect())
                 .contains(&uid)
+        }
+
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            std::collections::BTreeSet::new()
         }
 
         fn contained_among(&self, uids: &BTreeSet<u32>) -> BTreeSet<u32> {

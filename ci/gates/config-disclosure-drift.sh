@@ -73,7 +73,7 @@ SURFACE=(
   # discloses it anyway" does not cover this path. Adding `au3_1`,
   # `vault.addr` or `principal.home` to this struct later would otherwise pass
   # every gate here. Prefix `status.` so its fields carry their own decisions.
-  "crates/maknae-proto/src/wire.rs|StatusView|status|12|wire"
+  "crates/maknae-proto/src/wire.rs|StatusView|status|13|wire"
   # The SIBLING disclosure struct, added in the same commit for the same
   # feature. Inventorying one of a matched pair is how the pair's second member
   # ships unreviewed: adding `home` or `clearance` to this struct changes no
@@ -114,7 +114,7 @@ SURFACE=(
   "crates/maknae-proto/src/task.rs|TaskReportView|task_report|6|wire"
   "crates/maknae-proto/src/task.rs|TaskReportPage|task_reports|2|wire"
   "crates/maknae-proto/src/task.rs|TaskReportView|task_reports.entries|6|wire"
-  "crates/maknae-proto/src/task.rs|TaskDelivery|task_delivery|3|wire"
+  "crates/maknae-proto/src/task.rs|TaskDelivery|task_delivery|4|wire"
   "crates/maknae-proto/src/task.rs|TaskFollowUps|task_follow_ups|4|wire"
   "crates/maknae-proto/src/task.rs|AgentPage|agent_list|4|wire"
   "crates/maknae-proto/src/task.rs|AgentEntry|agent_list.entries|4|wire"

@@ -4,6 +4,7 @@
 use crate::{Clock, ToolOutput};
 use maknae_io::{Anchor, IoError, IoKind, Kind, Mode, TargetRequired};
 use maknae_proto::component::ReportText;
+use maknae_proto::desired::WorkScope;
 use maknae_proto::launch_wire::WireExit;
 use maknae_proto::run_order::NotStartedStep;
 use maknae_proto::{Bytes, InvocationId, WireObligation};
@@ -33,6 +34,9 @@ struct Record {
     stdout: Bytes,
     stderr: Bytes,
     cut: bool,
+    /// Absent from a record an earlier version wrote.
+    #[serde(default)]
+    scope: Option<WorkScope>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,6 +62,7 @@ pub struct HeldLaunch {
     pub diagnostic: Option<ReportText>,
     pub obligation: WireObligation,
     pub output: ToolOutput,
+    pub scope: Option<WorkScope>,
 }
 
 pub struct HeldStore {
@@ -202,6 +207,7 @@ impl HeldStore {
             stdout: Bytes::new(Zeroizing::new(launch.output.stdout.to_vec())),
             stderr: Bytes::new(Zeroizing::new(launch.output.stderr.to_vec())),
             cut: launch.output.cut,
+            scope: launch.scope.clone(),
         };
         let bytes = encoded(&record).ok_or(IoError::Io {
             path: name(invocation).into(),
@@ -251,6 +257,7 @@ impl HeldStore {
                 stderr: record.stderr.0,
                 cut: record.cut,
             },
+            scope: record.scope,
         })
     }
 
@@ -369,6 +376,11 @@ mod tests {
             diagnostic: None,
             obligation: obligation(n),
             output: output(text),
+            scope: Some(WorkScope {
+                uid,
+                agent: None,
+                task: None,
+            }),
         }
     }
 
@@ -437,6 +449,7 @@ mod tests {
             stdout: Bytes::new(Zeroizing::new(vec![0x41; 4096])),
             stderr: Bytes::new(Zeroizing::new(b"sentinel-874".to_vec())),
             cut: false,
+            scope: None,
         };
         let bytes = encoded(&record).unwrap();
         assert_eq!(bytes.capacity(), bytes.len());

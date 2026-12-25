@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use maknae_audit_append::AuditEmit;
 use maknae_config::AgentId;
+use maknae_proto::desired::TaskRun;
 use maknae_proto::{
-    AgentNotice, Binding, NoticeId, SecretText, SignedTask, TaskClose, TaskId, TaskObject,
-    TaskReportPage, TaskState, TaskSubmission, TaskView, Tasker,
+    Binding, SecretText, SignedTask, TaskClose, TaskId, TaskObject, TaskReportPage, TaskState,
+    TaskSubmission, TaskView, Tasker,
 };
 use maknae_security::Authorizer;
 
 use crate::enrollment::{EnrollmentView, Load};
-use crate::notice::NoticeQueue;
 use crate::task_store::{
     encode, name_of, ordinal_key, BootFinding, Clock, Counters, Hot, RootTasker, StoreError,
     TaskBlobs, TaskRecord, CLAIM_LEASE, COUNTERS, REPORT_HOLD,
@@ -116,6 +116,46 @@ pub enum Contained {
     Tasker,
     Root,
     Agent,
+}
+
+/// What ended a run that was working: its close, or who is contained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CutCause {
+    Close(TaskClose),
+    Hold(Contained),
+}
+
+/// A run cut as its record is marked, before the control store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewCut {
+    pub run: TaskRun,
+    pub agent: AgentId,
+    pub cause: CutCause,
+}
+
+/// Where cuts are stored; a record leaves `Working` on disk only once its cut is.
+pub trait CutLog: Send + Sync {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError>;
+
+    /// `agent`'s report of `task` was taken.
+    fn reported(&self, agent: &AgentId, task: TaskId);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRun {
+    pub agent: AgentId,
+    pub run: u64,
+}
+
+/// What the store and the containment layer hold stopped, read in one pass. `working`
+/// is every run a record holds `Working`, in memory or on a disk not yet proven otherwise.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StopFacts {
+    pub held: BTreeMap<TaskId, HeldRun>,
+    pub working: BTreeSet<TaskRun>,
+    pub agents: BTreeSet<AgentId>,
+    pub people: BTreeSet<u32>,
+    pub site: bool,
 }
 
 /// The held tasks an administrator names: every one, or those whose tasker, root or
@@ -240,11 +280,6 @@ pub enum Notice {
         tasker: Tasker,
         failed: Option<String>,
     },
-    StopUnqueued {
-        task: TaskId,
-        agent: AgentId,
-        why: String,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,8 +289,19 @@ pub enum Claimed {
         signed: Arc<SignedTask>,
         partition: String,
         fresh: bool,
+        run: u64,
+        start: u64,
     },
     Idle,
+}
+
+/// Where one cited run stands now: still `Working` under the start it was cited at, ended
+/// by a close, or cut by a hold or a later start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunNow {
+    Working,
+    Closed,
+    Cut,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,7 +521,7 @@ struct Held {
     notices: Vec<Notice>,
     /// Ids a notice has called owed, until one calls them settled.
     owed_said: BTreeSet<TaskId>,
-    stops: NoticeQueue<AgentNotice>,
+    cut_outbox: Vec<NewCut>,
 }
 
 impl Held {
@@ -514,41 +560,122 @@ impl Held {
         self.notices.push(notice);
     }
 
-    fn queue_stop(&mut self, task: TaskId, agent: &AgentId, tasker: &Tasker) {
-        self.queue_drawn(draw_id(), task, agent, tasker);
-    }
-
-    fn queue_drawn(
-        &mut self,
-        drawn: Result<[u8; 16], TaskRefusal>,
-        task: TaskId,
-        agent: &AgentId,
-        tasker: &Tasker,
-    ) {
-        let why = match drawn {
-            Ok(id) => {
-                let stop = maknae_proto::Notice {
-                    id: NoticeId(id),
-                    task: Some(task),
-                    body: AgentNotice::Stop,
-                };
-                match self.stops.offer(agent, tasker, stop) {
-                    Ok(()) => return,
-                    Err(refused) => refused.as_str().to_owned(),
-                }
-            }
-            Err(_) => "no notice id could be drawn".to_owned(),
-        };
-        self.note(Notice::StopUnqueued {
-            task,
-            agent: agent.clone(),
-            why,
-        });
-    }
-
     fn unmark(&mut self, id: &TaskId) {
         self.closing.remove(id);
         self.recorded.remove(id);
+    }
+
+    /// Marks `id` with `cause` and cuts its run if it is `Working` and was not marked; a
+    /// close also ends every open task under that run, to any depth. Returns the cuts, also
+    /// queued in the outbox.
+    fn mark_and_cut(&mut self, id: &TaskId, cause: CutCause) -> Vec<NewCut> {
+        let unmarked = !self.closing.contains_key(id) && !self.holding.contains_key(id);
+        self.mark(id, cause, unmarked)
+    }
+
+    fn mark(&mut self, id: &TaskId, cause: CutCause, cut: bool) -> Vec<NewCut> {
+        let Some(rec) = self.tasks.get(id) else {
+            return Vec::new();
+        };
+        let (run, agent) = (rec.starts, rec.agent.clone());
+        let working = !rec.pending && rec.state == TaskState::Working;
+        let mut cuts = Vec::new();
+        if working && cut {
+            cuts.push(NewCut {
+                run: TaskRun { task: *id, run },
+                agent,
+                cause,
+            });
+        }
+        match cause {
+            CutCause::Close(close) => {
+                self.closing.insert(*id, close);
+                self.cut_outbox.extend(cuts.iter().cloned());
+                cuts.extend(self.end_under(*id, run));
+            }
+            CutCause::Hold(who) => {
+                self.holding.insert(*id, who);
+                self.cut_outbox.extend(cuts.iter().cloned());
+            }
+        }
+        cuts
+    }
+
+    /// Marks each open task given under `id`'s run `run`, and theirs, `ParentEnded`, and
+    /// cuts each `Working` one. Returns the cuts, also queued in the outbox.
+    fn end_under(&mut self, id: TaskId, run: u64) -> Vec<NewCut> {
+        let mut cuts = Vec::new();
+        let mut under = vec![(id, run)];
+        while let Some((parent, start)) = under.pop() {
+            let ended: Vec<(TaskId, u64, AgentId, bool)> = self
+                .tasks
+                .iter()
+                .filter(|(sub, r)| {
+                    open(r)
+                        && r.parent == Some(parent)
+                        && r.parent_start.is_none_or(|s| s == start)
+                        && !self.closing.contains_key(sub)
+                })
+                .map(|(sub, r)| {
+                    let working = !r.pending && r.state == TaskState::Working;
+                    (*sub, r.starts, r.agent.clone(), working)
+                })
+                .collect();
+            for (sub, starts, agent, working) in ended {
+                self.closing.insert(sub, TaskClose::ParentEnded);
+                if working {
+                    cuts.push(NewCut {
+                        run: TaskRun {
+                            task: sub,
+                            run: starts,
+                        },
+                        agent,
+                        cause: CutCause::Close(TaskClose::ParentEnded),
+                    });
+                }
+                under.push((sub, starts));
+            }
+        }
+        self.cut_outbox.extend(cuts.iter().cloned());
+        cuts
+    }
+
+    /// The cut `id`'s run is due, while its record is `Working`.
+    fn working_cut(&self, id: &TaskId, cause: CutCause) -> Option<NewCut> {
+        let rec = self.live(id).filter(|r| r.state == TaskState::Working)?;
+        Some(NewCut {
+            run: TaskRun {
+                task: *id,
+                run: rec.starts,
+            },
+            agent: rec.agent.clone(),
+            cause,
+        })
+    }
+
+    /// What a close of `id` stores before its record leaves `Working`: its own run's cut
+    /// and that of each `Working` task open under the run, to any depth, whoever marked it.
+    fn closing_cuts(&self, id: &TaskId, cause: CutCause) -> Vec<NewCut> {
+        let mut cuts: Vec<NewCut> = self.working_cut(id, cause).into_iter().collect();
+        let Some(rec) = self.live(id) else {
+            return cuts;
+        };
+        let mut seen = BTreeSet::from([*id]);
+        let mut under = vec![(*id, rec.starts)];
+        while let Some((parent, start)) = under.pop() {
+            for (sub, r) in self.tasks.iter().filter(|(_, r)| {
+                open(r) && r.parent == Some(parent) && r.parent_start.is_none_or(|s| s == start)
+            }) {
+                if !seen.insert(*sub) {
+                    continue;
+                }
+                let close = self.closing.get(sub).copied();
+                let cause = CutCause::Close(close.unwrap_or(TaskClose::ParentEnded));
+                cuts.extend(self.working_cut(sub, cause));
+                under.push((*sub, r.starts));
+            }
+        }
+        cuts
     }
 
     fn owe(&mut self, id: &TaskId, why: String) {
@@ -641,7 +768,9 @@ impl Held {
             .filter(|(id, r)| r.state != TaskState::Held && !self.holding.contains_key(id))
             .filter_map(|(id, r)| Some((*id, contained_in(view, r)?)))
             .collect();
-        self.holding.extend(due);
+        for (id, who) in due {
+            self.mark_and_cut(&id, CutCause::Hold(who));
+        }
     }
 
     /// Bumps the agent's generation, so a mint racing it is refused, and owes a close to
@@ -656,7 +785,7 @@ impl Held {
             .map(|(id, _)| *id)
             .collect();
         for id in owed {
-            self.closing.insert(id, TaskClose::AgentGone);
+            self.mark_and_cut(&id, CutCause::Close(TaskClose::AgentGone));
         }
         self.purged.insert(agent.clone());
     }
@@ -775,8 +904,9 @@ pub struct TaskStore {
     scripted: Mutex<Vec<[u8; 16]>>,
     blobs: Box<dyn TaskBlobs>,
     clock: Arc<dyn Clock>,
-    /// Bumped by each published close, so an ordered launch reads a stop at once.
-    closed: tokio::sync::watch::Sender<u64>,
+    /// Bumped by every change that can move a stop fact or fill the cut outbox.
+    stops: tokio::sync::watch::Sender<u64>,
+    cut_log: Option<Arc<dyn CutLog>>,
 }
 
 enum Placed {
@@ -829,7 +959,8 @@ impl TaskStore {
             abandoned: Mutex::new(Vec::new()),
             #[cfg(test)]
             scripted: Mutex::new(Vec::new()),
-            closed: tokio::sync::watch::channel(0).0,
+            stops: tokio::sync::watch::channel(0).0,
+            cut_log: None,
             blobs,
             clock,
         })
@@ -936,9 +1067,10 @@ impl TaskStore {
         self.rings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Advanced for every stop queued for `agent` while `view` enrolls it at `uid`; closed
-    /// when its enrollment ends or moves. `None`, and nothing kept, when `view` does not
-    /// enroll it there. A subscription at a new uid closes the old uid's.
+    /// Advanced for every change to the state published to `agent` while `view` enrolls it at
+    /// `uid`; closed when its enrollment ends or moves.
+    /// `None`, and nothing kept, when `view` does not enroll it there. A subscription at a
+    /// new uid closes the old uid's.
     pub fn subscribe(
         &self,
         agent: &AgentId,
@@ -958,7 +1090,7 @@ impl TaskStore {
         Some(entry.1.subscribe())
     }
 
-    fn ring(&self, agent: &AgentId) {
+    pub(crate) fn ring(&self, agent: &AgentId) {
         if let Some((_, rings)) = self.rings().get(agent) {
             rings.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -1240,18 +1372,17 @@ impl TaskStore {
         let hold = REPORT_HOLD.as_secs() as i64;
         let (mut done, mut disk) = (0, true);
         for d in due {
-            let (still, rings) = {
+            let still = {
                 let mut held = self.held();
                 let lapsed = held.hot.get(&d.task).is_none_or(|h| h.lease_until < now);
                 let rec = held.live(&d.task);
-                let working = rec.is_some_and(|r| r.state == TaskState::Working);
                 let holding = held.holding.contains_key(&d.task);
                 let still = match (d.why, held.closing.get(&d.task)) {
                     (DueFor::Hold(_), _) => holding,
                     (DueFor::Close(_) | DueFor::Expiry | DueFor::Orphaned, _) if holding => false,
-                    (DueFor::Close(TaskClose::ParentEnded), _) => {
-                        rec.is_some_and(|r| open(r) && held.parent_ended(r))
-                    }
+                    (DueFor::Close(TaskClose::ParentEnded), marked) => rec.is_some_and(|r| {
+                        open(r) && (held.parent_ended(r) || marked == Some(&TaskClose::ParentEnded))
+                    }),
                     (DueFor::Orphaned, _) => rec.is_some_and(|r| {
                         !open(r) && r.state != TaskState::Held && held.parent_ended(r)
                     }),
@@ -1274,40 +1405,42 @@ impl TaskStore {
                         .is_some_and(|(_, at)| now.saturating_sub(*at) >= hold),
                 };
                 match (still, d.why) {
-                    (true, DueFor::Close(TaskClose::ParentEnded)) => {}
                     (true, DueFor::Close(close)) => {
-                        held.closing.insert(d.task, close);
-                        held.recorded.insert(d.task, close);
+                        if !held.closing.contains_key(&d.task) {
+                            held.mark_and_cut(&d.task, CutCause::Close(close));
+                        }
+                        if close != TaskClose::ParentEnded {
+                            held.closing.insert(d.task, close);
+                            held.recorded.insert(d.task, close);
+                        }
                     }
                     (true, DueFor::Hold(_)) => {
                         held.hold_said.insert(d.task);
                     }
                     (true, DueFor::Expiry | DueFor::Orphaned) | (false, _) => {}
                 }
-                let stop = match d.why {
-                    DueFor::Close(TaskClose::AgentGone) => held.enrolled.contains_key(&d.agent),
-                    DueFor::Close(
-                        TaskClose::Stopped
-                        | TaskClose::Dropped
-                        | TaskClose::AgentLost
-                        | TaskClose::Withdrawn
-                        | TaskClose::ParentEnded,
-                    )
-                    | DueFor::Hold(Contained::Tasker | Contained::Root) => true,
-                    DueFor::Hold(Contained::Agent) | DueFor::Expiry | DueFor::Orphaned => false,
-                };
-                let rings = still && working && !d.recorded && stop;
-                if rings {
-                    held.queue_stop(d.task, &d.agent, &d.tasker);
-                }
-                (still, rings)
+                still
             };
-            if rings {
-                self.ring(&d.agent);
+            if still {
+                self.bump();
             }
             match (still, d.why, disk) {
                 (false, _, _) => {}
                 (true, DueFor::Close(TaskClose::ParentEnded) | DueFor::Orphaned, on_disk) => {
+                    let cut = self
+                        .held()
+                        .working_cut(&d.task, CutCause::Close(TaskClose::ParentEnded));
+                    if let Some(cut) = cut {
+                        if !on_disk {
+                            continue;
+                        }
+                        if let Err(why) = self.store_cuts(&[cut]) {
+                            self.held()
+                                .owe(&d.task, format!("the cut is not stored: {why}"));
+                            disk = false;
+                            continue;
+                        }
+                    }
                     let mut held = self.held();
                     if held.take_back_unless_held(&d.task) {
                         held.unmark(&d.task);
@@ -1337,6 +1470,7 @@ impl TaskStore {
                 }
             }
         }
+        self.bump();
         done
     }
 
@@ -1352,6 +1486,13 @@ impl TaskStore {
             let hot = held.hot.get(id).copied().unwrap_or_default();
             (prior, *close, hot)
         };
+        let cut = self.held().working_cut(id, CutCause::Close(close));
+        if let Err(why) = self.store_cuts(cut.as_slice()) {
+            let mut held = self.held();
+            held.refused_close = Some(prior.seq);
+            held.owe(id, format!("the cut is not stored: {why}"));
+            return false;
+        }
         let written = self.issue_report(&prior.tasker).and_then(|rseq| {
             let mut next = prior.clone();
             next.state = TaskState::Closed;
@@ -1392,6 +1533,11 @@ impl TaskStore {
             let hot = held.hot.get(id).copied().unwrap_or_default();
             (prior, hot, held.holding.get(id).copied())
         };
+        let cut = cause.and_then(|who| self.held().working_cut(id, CutCause::Hold(who)));
+        if let Err(why) = self.store_cuts(cut.as_slice()) {
+            self.held().owe(id, format!("the cut is not stored: {why}"));
+            return false;
+        }
         let mut next = prior.clone();
         next.held_from = Some(prior.state);
         next.held_for = cause;
@@ -1501,14 +1647,16 @@ impl TaskStore {
             }
         }
         self.write(&next, Some(&prior)).map_err(unreleased)?;
-        {
+        let cuts = {
             let mut held = self.held();
             if let Some(hot) = held.hot.get_mut(id).filter(|_| from == TaskState::Working) {
                 (hot.lease_until, hot.retry_after, hot.retry_secs) = (0, 0, 0);
             }
             held.tasks.insert(*id, next.clone());
-        }
+            held.end_under(*id, prior.starts)
+        };
         self.mark_unenrolled(view);
+        self.store_soon(&cuts);
         Ok(Released {
             task: *id,
             from,
@@ -1569,7 +1717,6 @@ impl TaskStore {
             .enrolled
             .keys()
             .chain(held.tasks.values().filter(|t| open(t)).map(|t| &t.agent))
-            .chain(held.stops.agents())
             .chain(&subscribed)
             .chain(enrolled.iter().map(|(agent, _)| agent))
             .cloned()
@@ -1591,13 +1738,13 @@ impl TaskStore {
                     held.enrolled.insert(agent, uid);
                 }
                 None => {
-                    held.stops.retire_all(&agent);
                     held.enrolled.remove(&agent);
                 }
             }
         }
         held.hold_contained(view);
         drop(held);
+        self.bump();
         self.rings()
             .retain(|agent, (uid, _)| view.agent_uid(agent) == Some(*uid));
     }
@@ -1884,8 +2031,8 @@ impl TaskStore {
         close: Option<TaskClose>,
         check: impl FnOnce(&Held, &TaskRecord) -> Result<(), TaskRefusal>,
     ) -> Result<TaskRecord, TaskRefusal> {
-        let prior = {
-            let held = self.held();
+        let (prior, cuts) = {
+            let mut held = self.held();
             let rec = held.live(id).ok_or(TaskRefusal::Unknown)?;
             check(&held, rec)?;
             match rec.state {
@@ -1896,8 +2043,22 @@ impl TaskStore {
                 | TaskState::Closed
                 | TaskState::Held => return Err(TaskRefusal::Finished),
             }
-            rec.clone()
+            let prior = rec.clone();
+            let mut cuts = Vec::new();
+            if let Some(close) = close {
+                let cause = CutCause::Close(close);
+                cuts = held.mark_and_cut(id, cause);
+                for cut in held.closing_cuts(id, cause) {
+                    if !cuts.iter().any(|c| c.run == cut.run) {
+                        cuts.push(cut);
+                    }
+                }
+            }
+            (prior, cuts)
         };
+        self.bump();
+        self.store_cuts(&cuts)
+            .map_err(|why| TaskRefusal::Store(format!("the cut is not stored: {why}")))?;
         let rseq = self.issue_report(&prior.tasker)?;
         let mut next = prior.clone();
         next.state = match close {
@@ -1911,15 +2072,123 @@ impl TaskStore {
         next.actions = hot.actions;
         next.last_action = hot.last_action;
         self.write(&next, Some(&prior))?;
-        self.held().tasks.insert(*id, next.clone());
-        if close.is_some() {
-            self.closed.send_modify(|n| *n = n.wrapping_add(1));
-        }
+        let ended = {
+            let mut held = self.held();
+            held.tasks.insert(*id, next.clone());
+            match close {
+                Some(_) => {
+                    held.unmark(id);
+                    Vec::new()
+                }
+                None => held.end_under(*id, prior.starts),
+            }
+        };
+        self.store_soon(&ended);
         Ok(next)
     }
 
-    pub(crate) fn closes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.closed.subscribe()
+    pub fn with_cut_log(mut self, log: Arc<dyn CutLog>) -> Self {
+        self.cut_log = Some(log);
+        self
+    }
+
+    pub fn stops(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.stops.subscribe()
+    }
+
+    fn bump(&self) {
+        self.stops.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Durable before any record they name leaves `Working`; without a log there is
+    /// nothing to store them in.
+    fn store_cuts(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        match (&self.cut_log, cuts.is_empty()) {
+            (Some(log), false) => log.store(cuts),
+            (Some(_), true) | (None, _) => Ok(()),
+        }
+    }
+
+    /// Cuts whose records are left `Working` until their own closes are performed, each of
+    /// which stores its cut again first.
+    fn store_soon(&self, cuts: &[NewCut]) {
+        self.bump();
+        if let Err(why) = self.store_cuts(cuts) {
+            let mut held = self.held();
+            for cut in cuts {
+                held.owe(&cut.run.task, format!("the cut is not stored: {why}"));
+            }
+        }
+    }
+
+    /// Drains the cuts made since the last call.
+    pub fn take_cuts(&self) -> Vec<NewCut> {
+        std::mem::take(&mut self.held().cut_outbox)
+    }
+
+    /// Every held run and every working run, with who `view` holds contained.
+    pub fn stop_facts(&self, view: &dyn EnrollmentView) -> StopFacts {
+        let contained = view.contained_uids();
+        let enrolled = view.agents();
+        let agent_uids: BTreeSet<u32> = enrolled.iter().map(|(_, uid)| *uid).collect();
+        let mut facts = StopFacts {
+            agents: enrolled
+                .into_iter()
+                .filter(|(_, uid)| contained.contains(uid))
+                .map(|(agent, _)| agent)
+                .collect(),
+            people: contained.difference(&agent_uids).copied().collect(),
+            ..StopFacts::default()
+        };
+        let held = self.held();
+        for (id, r) in held.tasks.iter().filter(|(_, r)| !r.pending) {
+            let run = TaskRun {
+                task: *id,
+                run: r.starts,
+            };
+            let held_run = || HeldRun {
+                agent: r.agent.clone(),
+                run: r.starts,
+            };
+            match r.state {
+                TaskState::Working => {
+                    facts.working.insert(run);
+                    if held.holding.contains_key(id) {
+                        facts.held.insert(*id, held_run());
+                    }
+                }
+                TaskState::Held if r.held_from == Some(TaskState::Working) => {
+                    facts.held.insert(*id, held_run());
+                }
+                TaskState::Queued | TaskState::Reported | TaskState::Closed | TaskState::Held => {}
+            }
+        }
+        facts.working.extend(
+            held.exposed
+                .iter()
+                .filter(|(_, r)| r.state == TaskState::Working)
+                .map(|(id, r)| TaskRun {
+                    task: *id,
+                    run: r.starts,
+                }),
+        );
+        facts
+    }
+
+    /// Boot: each record still `Working` at a stored cut's run is marked with its cause.
+    pub fn mark_stored_cuts(&self, cuts: &[(TaskRun, CutCause)]) {
+        {
+            let mut held = self.held();
+            for (run, cause) in cuts {
+                let at = held
+                    .live(&run.task)
+                    .is_some_and(|r| r.state == TaskState::Working && r.starts == run.run);
+                if at {
+                    held.mark(&run.task, *cause, false);
+                }
+            }
+        }
+        self.bump();
     }
 
     /// Who gave the stored task `id`, and to which agent.
@@ -2014,8 +2283,10 @@ impl TaskStore {
         self.resign_if_stale(&id, agent, uid, signer)?;
         let moved = || TaskRefusal::Unavailable(MOVED.into());
         let lease = self.clock.now_secs() + CLAIM_LEASE.as_secs() as i64;
-        let delivered = |rec: &TaskRecord, fresh: bool| Claimed::Delivered {
+        let delivered = |rec: &TaskRecord, fresh: bool, start: u64| Claimed::Delivered {
             fresh,
+            run: rec.starts,
+            start,
             signed: rec.signed.clone(),
             partition: format!(
                 "{}/{}",
@@ -2031,7 +2302,7 @@ impl TaskStore {
                     .filter(|r| r.state == TaskState::Working)
                     .ok_or_else(moved)?;
                 let cited = held.hot.get(&id).is_some_and(|h| h.cited);
-                let handed = delivered(rec, rec.unseen && !cited);
+                let handed = delivered(rec, rec.unseen && !cited, run_of(&held, &id));
                 held.hot.entry(id).or_default().lease_until = lease;
                 Ok(handed)
             }
@@ -2050,14 +2321,22 @@ impl TaskStore {
                 next.unseen = true;
                 next.starts = prior.starts + 1;
                 self.write(&next, Some(&prior))?;
-                let handed = delivered(&next, true);
                 let mut held = self.held();
                 held.start(id, lease);
+                let handed = delivered(&next, true, run_of(&held, &id));
                 held.tasks.insert(id, next);
-                match held.closing.contains_key(&id) || held.holding.contains_key(&id) {
-                    true => Err(TaskRefusal::AgentGone),
-                    false => Ok(handed),
-                }
+                let marked = match (held.holding.get(&id), held.closing.get(&id)) {
+                    (Some(who), _) => Some(CutCause::Hold(*who)),
+                    (None, Some(close)) => Some(CutCause::Close(*close)),
+                    (None, None) => None,
+                };
+                let Some(cause) = marked else {
+                    return Ok(handed);
+                };
+                let cuts = held.mark(&id, cause, true);
+                drop(held);
+                self.store_soon(&cuts);
+                Err(TaskRefusal::AgentGone)
             }
             TaskState::Reported | TaskState::Closed | TaskState::Held => Err(moved()),
         }
@@ -2152,6 +2431,9 @@ impl TaskStore {
                 ) => Err(TaskRefusal::NotWorking),
             }
         })?;
+        if let Some(log) = &self.cut_log {
+            log.reported(agent, *id);
+        }
         Ok(self.view_of(&self.held(), &next))
     }
 
@@ -2167,17 +2449,6 @@ impl TaskStore {
             hot.cited |= hot.start == start;
             hot.lease_until = now + CLAIM_LEASE.as_secs() as i64;
         }
-    }
-
-    /// The control notices `agent` has yet to retire, oldest first.
-    pub fn notices_for(&self, agent: &AgentId) -> Vec<maknae_proto::Notice<AgentNotice>> {
-        self.held().stops.pending(agent)
-    }
-
-    pub fn retire_stops(&self, agent: &AgentId) {
-        self.held().stops.retire(agent, |n| match n.body {
-            AgentNotice::Stop => true,
-        });
     }
 
     /// What the kernel has yet to record, oldest first.
@@ -2366,8 +2637,14 @@ impl TaskStore {
             signed,
             root: rec.root.clone(),
             start: run_of(&held, id),
+            run: rec.starts,
             addendum: rec.addendum.clone(),
         })
+    }
+
+    /// The run `id`'s record is at now, in any state; `None` once the record is gone.
+    pub(crate) fn current_run(&self, id: &TaskId) -> Option<u64> {
+        self.held().live(id).map(|r| r.starts)
     }
 
     /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
@@ -2378,9 +2655,13 @@ impl TaskStore {
         read: impl FnOnce() -> T,
     ) -> Option<T> {
         let held = self.held();
-        let id = &cited.signed.task.task_id;
-        let working = held.working_unclosed(id).is_some();
-        (working && run_of(&held, id) == cited.start).then(read)
+        let now = run_now(&held, &cited.signed.task.task_id, cited.start);
+        (now == RunNow::Working).then(read)
+    }
+
+    /// Where the run `id` was cited at, under `start`, stands now, read in one section.
+    pub(crate) fn run_now(&self, id: &TaskId, start: u64) -> RunNow {
+        run_now(&self.held(), id, start)
     }
 
     /// The task's state when `by` reaches it; any other task, foreign or unknown, reads
@@ -2514,12 +2795,7 @@ impl TaskStore {
                 ) => Err(TaskRefusal::NotWorking),
             },
         )?;
-        let view = {
-            let mut held = self.held();
-            held.queue_stop(*id, &next.agent, &next.tasker);
-            self.view_of(&held, &next)
-        };
-        self.ring(&next.agent);
+        let view = self.view_of(&self.held(), &next);
         Ok(view)
     }
 
@@ -2651,6 +2927,7 @@ impl TaskStore {
             .map(|rec| encode(&rec).and_then(|plain| self.blobs.save(&name, &plain)))
             .unwrap_or(Ok(()));
         let unlinked = self.blobs.delete(&name);
+        self.bump();
         let mut held = self.held();
         match (marked, unlinked) {
             (Err(mark), Err(unlink)) => {
@@ -2993,6 +3270,8 @@ pub struct CitedTask {
     pub signed: Arc<SignedTask>,
     pub root: RootTasker,
     pub start: u64,
+    /// The durable count of the task's starts.
+    pub run: u64,
     pub addendum: Option<Arc<maknae_proto::SignedAddendum>>,
 }
 
@@ -3027,6 +3306,22 @@ fn root_of(
 
 fn run_of(held: &Held, id: &TaskId) -> u64 {
     held.hot.get(id).map_or(0, |h| h.start)
+}
+
+fn run_now(held: &Held, id: &TaskId, start: u64) -> RunNow {
+    let Some(r) = held.live(id) else {
+        return RunNow::Closed;
+    };
+    if held.closing.contains_key(id) || held.parent_ended(r) {
+        return RunNow::Closed;
+    }
+    match r.state {
+        TaskState::Closed | TaskState::Reported => RunNow::Closed,
+        TaskState::Working if !held.holding.contains_key(id) && run_of(held, id) == start => {
+            RunNow::Working
+        }
+        TaskState::Working | TaskState::Held | TaskState::Queued => RunNow::Cut,
+    }
 }
 
 fn working_parent<'h>(held: &'h Held, parent: &TaskId) -> Result<&'h TaskRecord, TaskRefusal> {
@@ -3599,8 +3894,19 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
         maknae_security::Decision::Deny { reason } => return Err(TaskRefusal::Denied(reason)),
     };
     let agent_uid = enrolled.ok_or(TaskRefusal::AgentGone)?;
+    let submitter = match by {
+        Submitter::User { .. } => ctx.reach.guards.guard(attempt.uid, None, None),
+        Submitter::Agent { agent, uid, .. } => ctx.reach.guards.guard(
+            *uid,
+            Some(agent),
+            parent.as_ref().map(crate::handler::TaskStamp::of).as_ref(),
+        ),
+    };
     let asker = match by {
-        Submitter::User { .. } => crate::reach::Asker::Person { username: ctx.user },
+        Submitter::User { .. } => crate::reach::Asker::Person {
+            username: ctx.user,
+            uid: attempt.uid,
+        },
         Submitter::Agent { agent, uid, .. } => match &parent {
             Some(p) => crate::reach::Asker::Parent(p.bound()),
             None => crate::reach::Asker::Agent { agent, uid: *uid },
@@ -3622,6 +3928,14 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
             agent: &target,
             uid: agent_uid,
         },
+        parent.as_ref().map(|p| {
+            let run = TaskRun {
+                task: p.signed.task.task_id,
+                run: p.run,
+            };
+            (run, Some(p.start))
+        }),
+        submitter,
         &mut bindings,
     )
     .await?;
@@ -3833,10 +4147,18 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
         }
         Tasker::Uid(_) | Tasker::Remote(_) => None,
     };
+    let on_behalf = ctx.reach.guards.guard(
+        uid,
+        submitter.as_ref(),
+        parent.as_ref().map(crate::handler::TaskStamp::of).as_ref(),
+    );
     let asker = match (&submitter, &parent) {
         (Some(_), Some(p)) => crate::reach::Asker::Parent(p.bound()),
         (Some(agent), None) => crate::reach::Asker::Agent { agent, uid },
-        (None, _) => crate::reach::Asker::Person { username: ctx.user },
+        (None, _) => crate::reach::Asker::Person {
+            username: ctx.user,
+            uid,
+        },
     };
     let reach = crate::reach::observe(
         &ctx.reach,
@@ -3847,6 +4169,14 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
             agent: &rec.agent,
             uid: rec.agent_uid,
         },
+        Some((
+            TaskRun {
+                task: rec.signed.task.task_id,
+                run: rec.starts,
+            },
+            None,
+        )),
+        on_behalf,
         &mut added,
     )
     .await?;
@@ -3903,6 +4233,10 @@ async fn decide_admitted<P: Authorizer + Send + Sync + 'static>(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+
+    mod agents;
+    mod cuts;
+    mod projections;
     use crate::blocking_guard::BlockingBreaker;
     use crate::enrollment::{FixedEnrollment, SnapshotEnrollment};
     use crate::test_fixtures::{fixture, DirGuard};
@@ -5361,11 +5695,14 @@ mod tests {
         static SETTINGS: std::sync::OnceLock<crate::reach::ReachSettings> =
             std::sync::OnceLock::new();
         static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        static GUARDS: std::sync::OnceLock<crate::desired::guard::Guards> =
+            std::sync::OnceLock::new();
         crate::reach::ReachCtx {
             egress: EGRESS.get_or_init(|| crate::egress_socket::no_reach("no socket in this test")),
             settings: SETTINGS.get_or_init(crate::reach::ReachSettings::default),
             permits: &PERMITS,
             credentials: &no_credentials,
+            guards: GUARDS.get_or_init(crate::desired::guard::Guards::unstopped),
         }
     }
 
@@ -6882,6 +7219,9 @@ mod tests {
         fn contained(&self, uid: u32) -> bool {
             self.contained.lock().unwrap().contains(&uid)
         }
+        fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+            self.contained.lock().unwrap().clone()
+        }
         fn unresolved(&self, uid: u32) -> bool {
             self.base.unresolved(uid)
         }
@@ -7017,6 +7357,47 @@ mod tests {
         store.store_counters();
         assert!(!store.record(&task).unwrap().unseen);
         assert!(!fresh(&reopen(&blobs)));
+    }
+
+    fn run_delivered(store: &TaskStore) -> u64 {
+        match claim_head(store, &id("hobi"), HOBI, signer()) {
+            Ok(Claimed::Delivered { run, .. }) => run,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_claim_delivers_the_run_it_started() {
+        let (_blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        assert_eq!(run_delivered(&store), 1);
+        assert_eq!(run_delivered(&store), 1, "handed again, not started again");
+        assert_eq!(store.working(&task, &id("hobi"), HOBI).unwrap().run, 1);
+    }
+
+    #[test]
+    fn a_claim_after_a_release_delivers_a_higher_run() {
+        let (_blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        assert_eq!(run_delivered(&store), 1);
+        hold(&store, &[BOB]);
+        store.release(&task, &containing(&[])).unwrap();
+        assert_eq!(run_delivered(&store), 2);
+        assert_eq!(store.working(&task, &id("hobi"), HOBI).unwrap().run, 2);
+    }
+
+    #[test]
+    fn a_cited_task_names_its_durable_run_after_a_restart() {
+        let (blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        run_delivered(&store);
+        hold(&store, &[BOB]);
+        store.release(&task, &containing(&[])).unwrap();
+        run_delivered(&store);
+        let before = store.working(&task, &id("hobi"), HOBI).unwrap();
+        assert_eq!(before.run, 2);
+        let after = reopen(&blobs).working(&task, &id("hobi"), HOBI).unwrap();
+        assert_eq!((after.run, after.start), (2, 0));
     }
 
     #[test]
@@ -7838,7 +8219,10 @@ mod tests {
                     signed,
                     partition,
                     fresh,
+                    run,
+                    start: _,
                 } => {
+                    assert_eq!(run, 1);
                     assert_eq!(signed.task.task_id, first);
                     assert_eq!(partition, "tasks/users/1000");
                     assert_eq!(fresh, fresh_now);
@@ -8396,16 +8780,32 @@ mod tests {
         )
         .unwrap();
         let me = Tasker::Uid(1000);
-        let task = working(&store, &me);
-        blobs.after_save(|| panic!("sentinel-628-write-panic"));
-        let unwound =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.stop(&task, &me)));
-        assert!(unwound.is_err());
-        assert_eq!(store.record(&task).unwrap().state, TaskState::Working);
+        let (stopped, added) = (working(&store, &me), working(&store, &me));
+        for write in [
+            Box::new(|| store.stop(&stopped, &me)) as Box<dyn Fn() -> _>,
+            Box::new(|| store.follow_up(&added, &me, text("more"), 64)),
+        ] {
+            blobs.after_save(|| panic!("sentinel-628-write-panic"));
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+            assert!(unwound.is_err());
+        }
+        for task in [stopped, added] {
+            assert_eq!(store.record(&task).unwrap().state, TaskState::Working);
+        }
         store.purge_agent(&id("nobody"));
         let reopened =
             TaskStore::open(Box::new(blobs), Arc::new(crate::task_store::SystemClock)).unwrap();
-        assert_eq!(reopened.record(&task).unwrap().state, TaskState::Working);
+        let added_now = reopened.record(&added).unwrap();
+        assert_eq!(
+            (added_now.state, added_now.follow_ups.len()),
+            (TaskState::Working, 0)
+        );
+        assert_eq!(
+            closed(&reopened, &stopped),
+            Some(TaskClose::Stopped),
+            "its mark stood"
+        );
+        assert_eq!(closed(&store, &stopped), Some(TaskClose::Stopped));
     }
 
     struct PurgesThenFails(Recorder, Arc<TaskStore>);
@@ -8481,15 +8881,19 @@ mod tests {
         blobs.crash(1);
         let reopened =
             TaskStore::open(Box::new(blobs), Arc::new(crate::task_store::SystemClock)).unwrap();
-        for task in [stopped, added] {
-            let (now, then) = (
-                store.record(&task).unwrap(),
-                reopened.record(&task).unwrap(),
-            );
-            assert_eq!(then.state, TaskState::Working);
-            assert_eq!(then.follow_ups.len(), 0);
-            assert_eq!((now.state, now.follow_ups.len()), (then.state, 0));
-        }
+        let (now, then) = (
+            store.record(&added).unwrap(),
+            reopened.record(&added).unwrap(),
+        );
+        assert_eq!(then.state, TaskState::Working);
+        assert_eq!(then.follow_ups.len(), 0);
+        assert_eq!((now.state, now.follow_ups.len()), (then.state, 0));
+        assert_eq!(
+            closed(&reopened, &stopped),
+            Some(TaskClose::Stopped),
+            "its mark stood"
+        );
+        assert_eq!(closed(&store, &stopped), Some(TaskClose::Stopped));
     }
 
     #[test]
@@ -10972,6 +11376,11 @@ mod tests {
                 self.seen.lock().unwrap().len()
             }
 
+            fn scopes(&self) -> Vec<maknae_proto::desired::WorkScope> {
+                let seen = self.seen.lock().unwrap();
+                seen.iter().map(|f| f.scope().clone()).collect()
+            }
+
             fn side(&self, at: usize) -> String {
                 match self.seen.lock().unwrap()[at].side() {
                     ReachSide::Tasker { tasker, .. } => format!("tasker {tasker}"),
@@ -11098,6 +11507,20 @@ mod tests {
         }
 
         impl<'a> Reaching<'a> {
+            /// Guards over `store` and the fixture's view, with no stop published.
+            fn guards(&self, store: &Arc<TaskStore>) -> crate::desired::guard::Guards {
+                let desired = crate::desired::Desired::open(
+                    Box::new(crate::task_store::MemTaskBlobs::default()),
+                    1,
+                )
+                .unwrap();
+                crate::desired::guard::Guards::new(
+                    Arc::new(desired),
+                    Arc::clone(store),
+                    Arc::clone(&self.view),
+                )
+            }
+
             fn new(pdp: &'a Pdp, stub: &'a Stub) -> Self {
                 Self {
                     pdp,
@@ -11141,6 +11564,7 @@ mod tests {
                         settings: &settings,
                         permits: &self.permits,
                         credentials: &credentials,
+                        guards: &self.guards(store),
                     },
                 };
                 let pdp = Decider {
@@ -11159,6 +11583,18 @@ mod tests {
                     emit,
                 )
                 .await
+            }
+        }
+
+        fn reach_scope(
+            uid: u32,
+            agent: Option<&str>,
+            run: Option<(TaskId, u64)>,
+        ) -> maknae_proto::desired::WorkScope {
+            maknae_proto::desired::WorkScope {
+                uid,
+                agent: agent.map(str::to_owned),
+                task: run.map(|(task, run)| maknae_proto::desired::TaskRun { task, run }),
             }
         }
 
@@ -11192,6 +11628,7 @@ mod tests {
                         settings: &settings,
                         permits: &self.permits,
                         credentials: &credentials,
+                        guards: &self.guards(store),
                     },
                 };
                 let record = |result: &str, reason: &str, posture: &str| {
@@ -11323,6 +11760,14 @@ mod tests {
                 (2, format!("tasker {ACCOUNT}"))
             );
             assert_eq!(stub.side(1), "agent hobi");
+            let run = Some((id, 1));
+            assert_eq!(
+                stub.scopes(),
+                [
+                    reach_scope(me(), None, run),
+                    reach_scope(HOBI, Some("hobi"), run)
+                ]
+            );
             let (_, more, _) = Reaching::new(&pdp, &stub)
                 .add(
                     &store,
@@ -11338,6 +11783,98 @@ mod tests {
             assert_eq!(addendum.seq(), 2);
             assert_eq!(addendum.bindings(), &[added[0].clone(), more[0].clone()]);
             assert_eq!(*crate::task_store::encode(&*rec.signed).unwrap(), *before);
+        }
+
+        /// `alpha_parent` on its second run, behind another task's start, so that neither a
+        /// first run nor the store's own start counter reads the same.
+        fn second_run(pdp: &Pdp, store: &Arc<TaskStore>) -> TaskId {
+            reached_parent(pdp, store, vec![], vec![]);
+            let id = alpha_parent(pdp, store).task.task_id;
+            store.start_for_test(&id);
+            id
+        }
+
+        #[tokio::test]
+        async fn an_addendums_reach_frames_name_the_tasks_run_on_both_sides() {
+            let (_g, pdp) = reach_pdp("addendum-run");
+            let stub = each_ask(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let id = second_run(&pdp, &store);
+            Reaching::new(&pdp, &stub)
+                .add(
+                    &store,
+                    person(id),
+                    "also beta",
+                    (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                    &Recorder::new(),
+                )
+                .await
+                .unwrap();
+            let run = Some((id, 2));
+            assert_eq!(
+                stub.scopes(),
+                [
+                    reach_scope(me(), None, run),
+                    reach_scope(HOBI, Some("hobi"), run)
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_subtasks_reach_frames_name_its_parents_run_until_it_has_its_own() {
+            let (_g, pdp) = reach_pdp("subtask-run");
+            let stub = each_ask(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let parent = second_run(&pdp, &store);
+            let r = Reaching::new(&pdp, &stub);
+            r.add(
+                &store,
+                person(parent),
+                "also beta",
+                (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                &Recorder::new(),
+            )
+            .await
+            .unwrap();
+            let submitted = stub.frames();
+            let child = r
+                .submit(
+                    &store,
+                    agent("hobi", HOBI, Some(parent)),
+                    (
+                        asking("jin", vec![change(HOST, BASE, Some(7))]),
+                        ForgeTokens::default(),
+                    ),
+                    &Recorder::new(),
+                )
+                .await
+                .unwrap()
+                .task
+                .task_id;
+            assert_eq!(
+                stub.scopes()[submitted..],
+                [reach_scope(JIN, Some("jin"), Some((parent, 2)))]
+            );
+            store.start_for_test(&child);
+            store.start_for_test(&child);
+            let added = stub.frames();
+            let hobi = Tasker::Agent {
+                agent: "hobi".into(),
+                uid: HOBI,
+            };
+            r.add(
+                &store,
+                (child, hobi, Some(parent), HOBI),
+                "and beta",
+                (vec![change(HOST, BETA, Some(9))], ForgeTokens::default()),
+                &Recorder::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                stub.scopes()[added..],
+                [reach_scope(JIN, Some("jin"), Some((child, 2)))]
+            );
         }
 
         #[tokio::test]
@@ -11623,18 +12160,29 @@ mod tests {
         async fn an_addendum_is_refused_when_its_tasker_or_agent_is_contained_during_reach() {
             let (_g, pdp) = reach_pdp("addendum-contained");
             for contained in [me(), HOBI] {
-                let (stub, hook) = hooked(WRITE, READ);
+                let held = Arc::new(Mutex::new(BTreeSet::new()));
+                let during = Arc::clone(&held);
+                let stub = Stub::new(Box::new(move |req| {
+                    let base = match req.side() {
+                        ReachSide::Tasker { .. } => WRITE,
+                        ReachSide::Agent { .. } => {
+                            during.lock().unwrap().insert(contained);
+                            READ
+                        }
+                    };
+                    let list = req.asks().iter().map(|_| seen(base, None, true)).collect();
+                    (
+                        Duration::ZERO,
+                        Some(EgressSocketReply::Reach(observed(list))),
+                    )
+                }));
                 let store = Arc::new(TaskStore::new());
                 let task = alpha_parent(&pdp, &store).task.task_id;
-                let held = Arc::new(Mutex::new(BTreeSet::new()));
                 let mut r = Reaching::new(&pdp, &stub);
                 r.view = Arc::new(Switching {
                     base: view(&[("hobi", HOBI), ("jin", JIN)]),
                     contained: Arc::clone(&held),
                 });
-                *hook.lock().unwrap() = Some(Box::new(move || {
-                    held.lock().unwrap().insert(contained);
-                }));
                 let got = r
                     .add(
                         &store,
@@ -11649,10 +12197,80 @@ mod tests {
                     &TaskRefusal::Denied(CONTAINED.into()),
                     "{contained}"
                 );
-                assert!(stub.frames() > 0);
+                assert_eq!(stub.frames(), 2, "contained during the last frame");
                 let rec = store.record(&task).unwrap();
                 assert!(rec.addendum.is_none() && rec.follow_ups.is_empty());
             }
+        }
+
+        #[tokio::test]
+        async fn an_addendums_agent_frame_is_not_sent_once_its_agent_is_contained() {
+            let (_g, pdp) = reach_pdp("addendum-agent-contained");
+            let (stub, hook) = hooked(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let task = alpha_parent(&pdp, &store).task.task_id;
+            let held = Arc::new(Mutex::new(BTreeSet::new()));
+            let mut r = Reaching::new(&pdp, &stub);
+            r.view = Arc::new(Switching {
+                base: view(&[("hobi", HOBI), ("jin", JIN)]),
+                contained: Arc::clone(&held),
+            });
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                held.lock().unwrap().insert(HOBI);
+            }));
+            let got = r
+                .add(
+                    &store,
+                    person(task),
+                    "also beta",
+                    (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                    &Recorder::new(),
+                )
+                .await;
+            let TaskRefusal::Unreached(why) = added_refusal(&got) else {
+                panic!("{got:?}");
+            };
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-agent) (agent hobi "),
+                "{why}"
+            );
+            assert_eq!(stub.frames(), 1, "only the tasker's frame was sent");
+            let rec = store.record(&task).unwrap();
+            assert!(rec.addendum.is_none() && rec.follow_ups.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_addendums_agent_frame_is_not_sent_once_its_tasker_is_contained() {
+            let (_g, pdp) = reach_pdp("addendum-tasker-contained");
+            let (stub, hook) = hooked(WRITE, READ);
+            let store = Arc::new(TaskStore::new());
+            let task = alpha_parent(&pdp, &store).task.task_id;
+            let held = Arc::new(Mutex::new(BTreeSet::new()));
+            let mut r = Reaching::new(&pdp, &stub);
+            r.view = Arc::new(Switching {
+                base: view(&[("hobi", HOBI), ("jin", JIN)]),
+                contained: Arc::clone(&held),
+            });
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                held.lock().unwrap().insert(me());
+            }));
+            let got = r
+                .add(
+                    &store,
+                    person(task),
+                    "also beta",
+                    (vec![change(HOST, BETA, Some(9))], token(HOST)),
+                    &Recorder::new(),
+                )
+                .await;
+            let TaskRefusal::Unreached(why) = added_refusal(&got) else {
+                panic!("{got:?}");
+            };
+            assert!(
+                why.starts_with("reach not sent: stopped (control-stop-user) (agent hobi "),
+                "{why}"
+            );
+            assert_eq!(stub.frames(), 1, "only the tasker's frame was sent");
         }
 
         #[tokio::test]
@@ -11976,6 +12594,8 @@ mod tests {
             assert_eq!(stub.side(0), format!("tasker {ACCOUNT}"));
             assert_eq!(stub.side(1), "agent hobi");
             let frames = stub.seen.lock().unwrap();
+            assert_eq!(*frames[0].scope(), reach_scope(me(), None, None));
+            assert_eq!(*frames[1].scope(), reach_scope(HOBI, Some("hobi"), None));
             let ReachSide::Tasker {
                 expected_path,
                 key_field,
@@ -12777,168 +13397,6 @@ mod tests {
         }
     }
 
-    fn one_stop(store: &TaskStore, agent: &str, task: TaskId) {
-        let got = store.notices_for(&id(agent));
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(
-            (got[0].task, &got[0].body),
-            (Some(task), &AgentNotice::Stop)
-        );
-    }
-
-    fn unqueued(notices: &[Notice]) -> Vec<(TaskId, AgentId, String)> {
-        notices
-            .iter()
-            .filter_map(|n| {
-                if let Notice::StopUnqueued { task, agent, why } = n {
-                    Some((*task, agent.clone(), why.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    fn working_child(store: &TaskStore, parent: TaskId) -> TaskId {
-        let v = view(&[("hobi", HOBI), ("jin", JIN)]);
-        let child = store
-            .mint_live(
-                signer(),
-                &v,
-                at(0, JIN),
-                Tasker::Agent {
-                    agent: "hobi".into(),
-                    uid: HOBI,
-                },
-                Some(parent),
-                sub("jin"),
-                Vec::new(),
-            )
-            .unwrap()
-            .task
-            .task_id;
-        store.start_for_test(&child);
-        child
-    }
-
-    #[test]
-    fn a_tasker_stop_queues_one_stop_for_the_working_agent() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let task = held_by(&store, me.clone());
-        store.start_for_test(&task);
-        store.stop(&task, &me).unwrap();
-        one_stop(&store, "hobi", task);
-        assert!(store.notices_for(&id("jin")).is_empty());
-        assert!(unqueued(&store.take_notices()).is_empty());
-    }
-
-    #[test]
-    fn a_stop_of_a_queued_task_queues_nothing() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let task = held_by(&store, me.clone());
-        assert_eq!(store.stop(&task, &me), Err(TaskRefusal::NotWorking));
-        assert_eq!(
-            store.stop(&task, &Tasker::Uid(1001)),
-            Err(TaskRefusal::Unknown)
-        );
-        assert!(store.notices_for(&id("hobi")).is_empty());
-    }
-
-    #[test]
-    fn a_lapsed_lease_queues_a_stop_for_agent_lost() {
-        let (_blobs, clock, store) = clocked();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
-        store.sweep();
-        assert_eq!(closed(&store, &task), Some(TaskClose::AgentLost));
-        one_stop(&store, "hobi", task);
-    }
-
-    #[test]
-    fn a_close_no_longer_due_queues_no_stop() {
-        let (_blobs, clock, store) = clocked();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
-        let due = store.due(8);
-        assert_eq!(due[0].why, DueFor::Close(TaskClose::AgentLost));
-        store.heartbeat(&id("hobi"), HOBI, 0, 0);
-        assert_eq!(store.perform(&due), 0);
-        assert!(store.notices_for(&id("hobi")).is_empty());
-    }
-
-    #[test]
-    fn a_withdrawn_queued_task_queues_no_stop() {
-        let (_blobs, store) = mem();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.withdraw_authority(&task);
-        store.close_all_due();
-        assert_eq!(closed(&store, &task), Some(TaskClose::Withdrawn));
-        assert!(store.notices_for(&id("hobi")).is_empty());
-    }
-
-    #[test]
-    fn a_parent_ended_close_queues_a_stop_for_the_working_child() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let parent = held_by(&store, me.clone());
-        store.start_for_test(&parent);
-        let child = working_child(&store, parent);
-        store.stop(&parent, &me).unwrap();
-        assert!(store.notices_for(&id("jin")).is_empty());
-        assert!(store
-            .close_all_due()
-            .iter()
-            .any(|d| d.task == child && d.why == DueFor::Close(TaskClose::ParentEnded)));
-        one_stop(&store, "jin", child);
-        one_stop(&store, "hobi", parent);
-    }
-
-    #[test]
-    fn a_hold_for_a_contained_tasker_or_root_queues_a_stop() {
-        let (_blobs, store) = mem();
-        let parent = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&parent);
-        let child = working_child(&store, parent);
-        store.mark_unenrolled(&containing(&[1000]));
-        let mut held: Vec<_> = store
-            .close_all_due()
-            .iter()
-            .map(|d| (d.task, d.why))
-            .collect();
-        held.sort_by_key(|(task, _)| *task);
-        let mut want = vec![
-            (parent, DueFor::Hold(Contained::Tasker)),
-            (child, DueFor::Hold(Contained::Root)),
-        ];
-        want.sort_by_key(|(task, _)| *task);
-        assert_eq!(held, want);
-        one_stop(&store, "hobi", parent);
-        one_stop(&store, "jin", child);
-    }
-
-    #[test]
-    fn the_agents_own_containment_queues_no_stop() {
-        let (_blobs, store) = mem();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        store.mark_unenrolled(&containing(&[HOBI]));
-        assert_eq!(
-            store
-                .close_all_due()
-                .iter()
-                .map(|d| d.why)
-                .collect::<Vec<_>>(),
-            [DueFor::Hold(Contained::Agent)]
-        );
-        assert_eq!(store.record(&task).unwrap().state, TaskState::Held);
-        assert!(store.notices_for(&id("hobi")).is_empty());
-        assert!(unqueued(&store.take_notices()).is_empty());
-    }
-
     fn rung(rx: &tokio::sync::watch::Receiver<u64>) -> Result<bool, ()> {
         rx.has_changed().map_err(|_| ())
     }
@@ -12952,71 +13410,6 @@ mod tests {
         store
             .subscribe(&id(agent), uid, &view(&[("hobi", HOBI), ("jin", JIN)]))
             .unwrap()
-    }
-
-    #[test]
-    fn a_tasker_stop_rings_its_agent_once_the_stop_is_queued() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let task = held_by(&store, me.clone());
-        let (hobi, jin) = (subscribed(&store, "hobi"), subscribed(&store, "jin"));
-        assert_eq!(store.stop(&task, &me), Err(TaskRefusal::NotWorking));
-        assert_eq!(rung(&hobi), Ok(false), "a refused stop rings no one");
-        store.start_for_test(&task);
-        store.stop(&task, &me).unwrap();
-        assert_eq!(rung(&hobi), Ok(true));
-        assert_eq!(*hobi.borrow(), 1);
-        one_stop(&store, "hobi", task);
-        assert_eq!(rung(&jin), Ok(false));
-    }
-
-    #[test]
-    fn a_stop_queued_before_the_agent_subscribes_rings_nothing_and_waits_for_its_poll() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let task = held_by(&store, me.clone());
-        store.start_for_test(&task);
-        store.stop(&task, &me).unwrap();
-        let hobi = subscribed(&store, "hobi");
-        assert_eq!(rung(&hobi), Ok(false));
-        assert_eq!(*hobi.borrow(), 0);
-        one_stop(&store, "hobi", task);
-    }
-
-    #[test]
-    fn every_stop_the_due_sweep_queues_rings_its_agent() {
-        let (_blobs, store) = mem();
-        let parent = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&parent);
-        let child = working_child(&store, parent);
-        let (hobi, jin) = (subscribed(&store, "hobi"), subscribed(&store, "jin"));
-        store.mark_unenrolled(&containing(&[1000]));
-        assert_eq!((rung(&hobi), rung(&jin)), (Ok(false), Ok(false)));
-        store.close_all_due();
-        assert_eq!((rung(&hobi), rung(&jin)), (Ok(true), Ok(true)));
-        one_stop(&store, "hobi", parent);
-        one_stop(&store, "jin", child);
-
-        let (_blobs, clock, store) = clocked();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        let hobi = subscribed(&store, "hobi");
-        clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
-        store.sweep();
-        assert_eq!(rung(&hobi), Ok(true));
-        one_stop(&store, "hobi", task);
-    }
-
-    #[test]
-    fn a_due_close_that_queues_no_stop_rings_nothing() {
-        let (_blobs, store) = mem();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        let hobi = subscribed(&store, "hobi");
-        store.mark_unenrolled(&containing(&[HOBI]));
-        store.close_all_due();
-        assert_eq!(store.record(&task).unwrap().state, TaskState::Held);
-        assert_eq!(rung(&hobi), Ok(false));
     }
 
     #[test]
@@ -13064,195 +13457,5 @@ mod tests {
         assert!(store.subscribe(&id("suga"), 2003, &enrolled).is_none());
         assert_eq!(store.rings().len(), 1);
         assert_eq!(rung(&seated), Ok(false));
-    }
-
-    #[test]
-    fn a_stop_is_retired_by_retire_stops_not_by_being_offered() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let task = held_by(&store, me.clone());
-        store.start_for_test(&task);
-        store.stop(&task, &me).unwrap();
-        let first = store.notices_for(&id("hobi"));
-        assert_eq!(store.notices_for(&id("hobi")), first);
-        store.retire_stops(&id("jin"));
-        assert_eq!(store.notices_for(&id("hobi")), first);
-        store.retire_stops(&id("hobi"));
-        assert!(store.notices_for(&id("hobi")).is_empty());
-    }
-
-    #[test]
-    fn an_unenrolled_agents_notices_are_retired() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        store.retain_enrolled(&view(&[("hobi", HOBI)]));
-        let task = held_by(&store, me.clone());
-        store.start_for_test(&task);
-        store.stop(&task, &me).unwrap();
-        store.mark_unenrolled(&view(&[("hobi", HOBI)]));
-        one_stop(&store, "hobi", task);
-        store.mark_unenrolled(&view(&[("hobi", HOBI_AGAIN)]));
-        one_stop(&store, "hobi", task);
-        store.mark_unenrolled(&view(&[]));
-        assert!(store.notices_for(&id("hobi")).is_empty());
-    }
-
-    #[test]
-    fn an_unenrolled_agents_agent_gone_close_queues_no_stop() {
-        let (_blobs, store) = mem();
-        store.retain_enrolled(&view(&[("hobi", HOBI)]));
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        store.retain_enrolled(&view(&[]));
-        assert_eq!(closed(&store, &task), Some(TaskClose::AgentGone));
-        assert!(store.notices_for(&id("hobi")).is_empty());
-        assert!(unqueued(&store.take_notices()).is_empty());
-    }
-
-    #[test]
-    fn an_agent_gone_close_under_a_new_uid_queues_a_stop() {
-        let (_blobs, store) = mem();
-        store.retain_enrolled(&view(&[("hobi", HOBI)]));
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        store.retain_enrolled(&view(&[("hobi", HOBI_AGAIN)]));
-        assert_eq!(closed(&store, &task), Some(TaskClose::AgentGone));
-        one_stop(&store, "hobi", task);
-    }
-
-    #[test]
-    fn a_failed_close_write_queues_one_stop_across_sweeps() {
-        let (blobs, clock, store) = clocked();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
-        blobs.fail(Some(crate::task_store::Fail::Records));
-        assert_eq!(store.sweep().len(), 1);
-        assert_eq!(closed(&store, &task), None);
-        one_stop(&store, "hobi", task);
-        store.retire_stops(&id("hobi"));
-        store.sweep();
-        assert_eq!(store.due(8)[0].task, task, "still due, and performed again");
-        assert!(store.notices_for(&id("hobi")).is_empty());
-        blobs.fail(None);
-        store.sweep();
-        assert_eq!(closed(&store, &task), Some(TaskClose::AgentLost));
-        assert!(store.notices_for(&id("hobi")).is_empty());
-        assert!(unqueued(&store.take_notices()).is_empty());
-    }
-
-    #[test]
-    fn a_failed_hold_write_queues_one_stop_across_sweeps() {
-        let (blobs, store) = mem();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        store.mark_unenrolled(&containing(&[1000]));
-        blobs.fail(Some(crate::task_store::Fail::Records));
-        store.close_all_due();
-        one_stop(&store, "hobi", task);
-        store.retire_stops(&id("hobi"));
-        store.close_all_due();
-        assert!(store.notices_for(&id("hobi")).is_empty());
-        blobs.fail(None);
-        store.close_all_due();
-        assert_eq!(store.record(&task).unwrap().state, TaskState::Held);
-        assert!(store.notices_for(&id("hobi")).is_empty());
-    }
-
-    #[test]
-    fn a_stop_queued_after_the_retire_survives_the_claim() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let task = held_by(&store, me.clone());
-        store.start_for_test(&task);
-        store.retire_stops(&id("hobi"));
-        store.stop(&task, &me).unwrap();
-        store.heartbeat(&id("hobi"), HOBI, 0, usize::MAX);
-        claim_head(&store, &id("hobi"), HOBI, signer()).unwrap();
-        one_stop(&store, "hobi", task);
-    }
-
-    #[test]
-    fn a_stop_past_the_bound_is_recorded_and_not_queued() {
-        let (_blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let tasks: Vec<TaskId> = (0..3)
-            .map(|_| {
-                let task = held_by(&store, me.clone());
-                store.start_for_test(&task);
-                task
-            })
-            .collect();
-        for task in &tasks {
-            store.stop(task, &me).unwrap();
-        }
-        let queued: Vec<_> = store
-            .notices_for(&id("hobi"))
-            .iter()
-            .map(|n| n.task)
-            .collect();
-        assert_eq!(queued, [Some(tasks[0]), Some(tasks[1])]);
-        assert_eq!(
-            unqueued(&store.take_notices()),
-            [(
-                tasks[2],
-                id("hobi"),
-                "the tasker has 2 notices outstanding for the agent".to_string()
-            )]
-        );
-    }
-
-    #[test]
-    fn a_stop_whose_id_cannot_be_drawn_is_recorded_and_not_queued() {
-        let (_blobs, store) = mem();
-        let task = TaskId([9; 16]);
-        store.held().queue_drawn(
-            Err(TaskRefusal::Random),
-            task,
-            &id("hobi"),
-            &Tasker::Uid(1000),
-        );
-        assert!(store.notices_for(&id("hobi")).is_empty());
-        assert_eq!(
-            unqueued(&store.take_notices()),
-            [(task, id("hobi"), "no notice id could be drawn".to_string())]
-        );
-    }
-
-    #[test]
-    fn a_stop_past_the_agents_bound_is_recorded_and_not_queued() {
-        let (_blobs, store) = mem();
-        let tasks: Vec<TaskId> = (0..9u32)
-            .map(|n| {
-                let me = Tasker::Uid(1000 + n);
-                let task = held_by(&store, me.clone());
-                store.start_for_test(&task);
-                store.stop(&task, &me).unwrap();
-                task
-            })
-            .collect();
-        assert_eq!(
-            store.notices_for(&id("hobi")).len(),
-            maknae_proto::NOTICES_MAX
-        );
-        assert_eq!(
-            unqueued(&store.take_notices()),
-            [(
-                tasks[8],
-                id("hobi"),
-                "the agent has 8 notices outstanding".to_string()
-            )]
-        );
-    }
-
-    #[test]
-    fn notices_are_not_kept_across_a_store_reopen() {
-        let (blobs, store) = mem();
-        let me = Tasker::Uid(1000);
-        let task = held_by(&store, me.clone());
-        store.start_for_test(&task);
-        store.stop(&task, &me).unwrap();
-        one_stop(&store, "hobi", task);
-        assert!(reopen(&blobs).notices_for(&id("hobi")).is_empty());
     }
 }

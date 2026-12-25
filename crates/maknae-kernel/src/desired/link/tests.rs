@@ -1,0 +1,1591 @@
+//! Standing links over fake members on in-memory duplexes, under paused time.
+use super::*;
+use crate::desired::status::Transition;
+use crate::desired::RECEIVED_AHEAD_MAX;
+use crate::enrollment::{EnrollmentView, FixedEnrollment};
+use crate::launch_order::{HelperTarget, LaunchError, LaunchTarget, RunnerTarget};
+use crate::task::{CutCause, NewCut, StopFacts};
+use crate::task_store::{MemTaskBlobs, TaskBlobs};
+use maknae_config::AgentId;
+use maknae_proto::desired::{TaskRun, CONTROL_MISSED_MAX};
+use maknae_proto::{TaskClose, TaskId};
+use maknae_vault::Audience;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::io::DuplexStream;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const EPOCH: u64 = 7;
+const WAIT: Duration = Duration::from_secs(120);
+
+fn id(s: &str) -> AgentId {
+    AgentId::parse(s).unwrap()
+}
+
+fn run(n: u32) -> TaskRun {
+    let mut b = [0u8; 16];
+    b[..4].copy_from_slice(&n.to_be_bytes());
+    TaskRun {
+        task: TaskId(b),
+        run: 1,
+    }
+}
+
+fn working(n: u32) -> StopFacts {
+    StopFacts {
+        working: [run(n)].into(),
+        ..StopFacts::default()
+    }
+}
+
+fn cut_of(n: u32) -> NewCut {
+    NewCut {
+        run: run(n),
+        agent: id("hobi"),
+        cause: CutCause::Close(TaskClose::Stopped),
+    }
+}
+
+/// A member endpoint: each open hands the member's end of a fresh duplex to the test.
+struct Dial {
+    conns: mpsc::UnboundedSender<DuplexStream>,
+    opened: Mutex<Vec<Instant>>,
+    refuse: AtomicBool,
+    close: AtomicBool,
+    buf: usize,
+}
+
+impl Dial {
+    fn new() -> (Arc<Dial>, mpsc::UnboundedReceiver<DuplexStream>) {
+        Self::sized(1 << 16)
+    }
+
+    fn sized(buf: usize) -> (Arc<Dial>, mpsc::UnboundedReceiver<DuplexStream>) {
+        let (conns, rx) = mpsc::unbounded_channel();
+        let dial = Dial {
+            conns,
+            opened: Mutex::default(),
+            refuse: AtomicBool::new(false),
+            close: AtomicBool::new(false),
+            buf,
+        };
+        (Arc::new(dial), rx)
+    }
+
+    fn opened(&self) -> Vec<Instant> {
+        self.opened.lock().unwrap().clone()
+    }
+
+    fn gaps(&self) -> Vec<Duration> {
+        self.opened().windows(2).map(|w| w[1] - w[0]).collect()
+    }
+}
+
+impl StandingDial for Dial {
+    fn open(&self) -> BoxFuture<'_, Result<StandingIo, String>> {
+        Box::pin(async move {
+            self.opened.lock().unwrap().push(Instant::now());
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err("sentinel-875-refused".into());
+            }
+            let (ours, theirs) = tokio::io::duplex(self.buf);
+            if !self.close.load(Ordering::SeqCst) {
+                let _ = self.conns.send(theirs);
+            }
+            Ok(Box::new(ours) as StandingIo)
+        })
+    }
+}
+
+/// The member's side of one session.
+struct Member {
+    io: DuplexStream,
+    read: usize,
+}
+
+/// More frames than any test here reads: a wait for a frame that never comes ends at it, since
+/// beats go on arriving on paused time.
+const FRAMES_MAX: usize = 1_000;
+
+impl Member {
+    /// The next connection, its opening frame checked.
+    async fn accept(rx: &mut mpsc::UnboundedReceiver<DuplexStream>, c: &Component) -> Member {
+        let mut io = timeout(WAIT, rx.recv())
+            .await
+            .expect("dialled in time")
+            .expect("the dial is open");
+        match c {
+            Component::Egress => assert_eq!(
+                read_framed::<EgressOrder, _>(&mut io).await.unwrap(),
+                EgressOrder::Control
+            ),
+            Component::Runner(_) | Component::Helper { .. } => assert_eq!(
+                read_framed::<RunUp, _>(&mut io).await.unwrap(),
+                RunUp::Control
+            ),
+            Component::Proxy | Component::Agent { .. } | Component::PersonHelper(_) => {}
+        }
+        Member { io, read: 0 }
+    }
+
+    async fn down(&mut self) -> StandingDown {
+        self.read += 1;
+        assert!(self.read <= FRAMES_MAX, "no awaited frame in {FRAMES_MAX}");
+        timeout(WAIT, read_framed::<StandingDown, _>(&mut self.io))
+            .await
+            .expect("a frame in time")
+            .expect("a frame")
+    }
+
+    async fn state(&mut self) -> State<Resource> {
+        match self.down().await {
+            StandingDown::State(s) => s,
+            beat @ StandingDown::Beat { .. } => panic!("{beat:?} where a state was due"),
+        }
+    }
+
+    async fn beat(&mut self) -> (u64, u64) {
+        match self.down().await {
+            StandingDown::Beat { epoch, generation } => (epoch, generation),
+            StandingDown::State(s) => panic!("{s:?} where a beat was due"),
+        }
+    }
+
+    async fn ack_in(&mut self, epoch: u64, received: u64, applied: Applied) {
+        let ack = Ack {
+            epoch,
+            received,
+            applied,
+        };
+        write_framed(&mut self.io, &StandingUp::Ack(ack))
+            .await
+            .unwrap();
+    }
+
+    async fn ack(&mut self, received: u64, applied: Applied) {
+        self.ack_in(EPOCH, received, applied).await;
+    }
+
+    /// Reads until the kernel closes the session.
+    async fn closed(&mut self) {
+        timeout(WAIT, async {
+            while read_framed::<StandingDown, _>(&mut self.io).await.is_ok() {}
+        })
+        .await
+        .expect("the session closed in time");
+    }
+}
+
+fn failed(code: ApplyFailure, generation: u64) -> Applied {
+    Applied::Failed { code, generation }
+}
+
+struct Kit {
+    desired: Arc<Desired>,
+    links: Links,
+    notes: mpsc::Receiver<Note>,
+}
+
+impl Kit {
+    fn over(
+        desired: Desired,
+        view: Arc<dyn EnrollmentView>,
+        wanting: Arc<dyn Wanting>,
+        dialing: Option<Arc<dyn Dialing>>,
+    ) -> Kit {
+        let (tx, notes) = Notes::channel();
+        let desired = Arc::new(desired);
+        let links = Links::new(
+            Arc::clone(&desired),
+            Arc::new(TaskStore::new()),
+            view,
+            wanting,
+            tx,
+        );
+        if let Some(dialing) = dialing {
+            links.dial(dialing);
+        }
+        Kit {
+            desired,
+            links,
+            notes,
+        }
+    }
+
+    /// One cut of hobi's run `n`, owed by every held component that routes him.
+    fn cut(&self, n: u32) {
+        self.desired.publish(&working(n), vec![cut_of(n)]);
+    }
+
+    fn site(&self) {
+        self.desired.inject_site(true);
+        self.desired.publish(&StopFacts::default(), Vec::new());
+    }
+
+    fn notes(&mut self) -> Vec<Note> {
+        let mut out = Vec::new();
+        while let Ok(n) = self.notes.try_recv() {
+            out.push(n);
+        }
+        out
+    }
+
+    fn applies(&mut self) -> Vec<(u64, String)> {
+        self.notes()
+            .into_iter()
+            .filter_map(|n| match n {
+                Note::Apply {
+                    generation, reason, ..
+                } => Some((generation, reason)),
+                Note::Channel(_) => None,
+            })
+            .collect()
+    }
+}
+
+fn fresh() -> Desired {
+    Desired::open(Box::new(MemTaskBlobs::default()), EPOCH).unwrap()
+}
+
+fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<Fixed> {
+    Arc::new(Fixed(
+        dials
+            .iter()
+            .map(|(c, d)| (c.clone(), Arc::clone(d) as Arc<dyn StandingDial>))
+            .collect(),
+    ))
+}
+
+impl Kit {
+    fn fixed(desired: Desired, view: Arc<dyn EnrollmentView>, fixed: Arc<Fixed>) -> Kit {
+        Kit::over(desired, view, Arc::clone(&fixed) as _, Some(fixed))
+    }
+}
+
+fn nobody() -> Arc<dyn EnrollmentView> {
+    Arc::new(FixedEnrollment(BTreeMap::new()))
+}
+
+fn kit(dials: &[(Component, Arc<Dial>)]) -> Kit {
+    Kit::fixed(fresh(), nobody(), fixed(dials))
+}
+
+/// Egress linked, its first state read, and one cut of hobi's published to it.
+async fn egress_with_a_cut() -> (Kit, Arc<Dial>, Member, State<Resource>) {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    k.cut(1);
+    let s = m.state().await;
+    assert_eq!(s.stopped, vec![Resource::Task(run(1))]);
+    (k, dial, m, s)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_reaches_every_member_concurrently_and_a_stalled_one_delays_none() {
+    let (stalled, mut stalled_rx) = Dial::sized(1);
+    let members = [
+        Component::Proxy,
+        Component::Runner(Audience::People),
+        Component::Runner(Audience::Agents),
+    ];
+    let mut dials = vec![(Component::Egress, stalled)];
+    let mut rxs = Vec::new();
+    for c in &members {
+        let (d, rx) = Dial::new();
+        dials.push((c.clone(), d));
+        rxs.push(rx);
+    }
+    let k = kit(&dials);
+    k.links.follow();
+    let _never_read = timeout(WAIT, stalled_rx.recv()).await.unwrap().unwrap();
+    let mut held = Vec::new();
+    for (c, rx) in members.iter().zip(&mut rxs) {
+        let mut m = Member::accept(rx, c).await;
+        assert_eq!(m.state().await.generation, 0);
+        held.push(m);
+    }
+    let at = Instant::now();
+    k.site();
+    for m in &mut held {
+        let s = m.state().await;
+        assert!(s.generation > 0);
+        assert_eq!(s.stopped, vec![Resource::Site]);
+    }
+    assert_eq!(Instant::now(), at, "no member waited on the stalled one");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_was_down_is_sent_its_whole_state_first_on_reconnect() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    drop(m);
+    k.site();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    let s = m.state().await;
+    assert_eq!((s.epoch, s.generation), (EPOCH, 1));
+    assert_eq!(s.stopped, vec![Resource::Site]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_ack_is_recovered_by_the_next_beat() {
+    let (k, _dial, mut m, s) = egress_with_a_cut().await;
+    assert_eq!(m.beat().await, (EPOCH, s.generation));
+    assert!(k.desired.owes(&Component::Egress));
+    m.ack(s.generation, Applied::Through(s.generation)).await;
+    let after = m.state().await;
+    assert_eq!(after.generation, s.generation + 1);
+    assert!(after.stopped.is_empty());
+    assert!(!k.desired.owes(&Component::Egress));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_state_frame_is_resent_when_the_beat_shows_the_member_behind() {
+    let (_k, _dial, mut m, lost) = egress_with_a_cut().await;
+    m.ack(0, Applied::Through(0)).await;
+    let at = Instant::now();
+    assert_eq!(m.state().await, lost);
+    assert!(Instant::now() > at, "the state rides the next beat");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_apply_is_sent_its_state_once() {
+    let (k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    m.ack(g, Applied::Nothing).await;
+    let mut beats = 0;
+    for _ in 0..5 {
+        assert_eq!(m.beat().await, (EPOCH, g));
+        beats += 1;
+        m.ack(g, failed(ApplyFailure::StillRunning, g)).await;
+    }
+    assert_eq!(m.beat().await, (EPOCH, g));
+    beats += 1;
+    m.ack(g, Applied::Through(g)).await;
+    assert_eq!(m.state().await.generation, g + 1);
+    assert_eq!(beats, 6);
+    assert!(!k.desired.owes(&Component::Egress));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_behind_in_received_is_resent_at_most_once_per_beat() {
+    let (_k, _dial, mut m, s) = egress_with_a_cut().await;
+    for _ in 0..3 {
+        m.ack(0, Applied::Through(0)).await;
+    }
+    assert_eq!(m.state().await, s);
+    assert_eq!(m.beat().await, (EPOCH, s.generation));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_failure_is_recorded_once_and_applied_when_the_member_says_so() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    for _ in 0..3 {
+        m.ack(g, failed(ApplyFailure::StillRunning, g)).await;
+        m.beat().await;
+    }
+    assert!(k.desired.owes(&Component::Egress));
+    m.ack(g, Applied::Through(g)).await;
+    assert_eq!(m.state().await.generation, g + 1);
+    assert!(!k.desired.owes(&Component::Egress));
+    assert_eq!(k.applies(), [(g, "failed: still-running".to_owned())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_failure_is_noted_only_above_the_last_and_never_above_the_kernels() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    for reported in [g, g - 1, g, g - 1, g, g + 1, g + 7] {
+        m.ack(g, failed(ApplyFailure::StillRunning, reported)).await;
+        m.beat().await;
+    }
+    k.cut(2);
+    let next = m.state().await.generation;
+    m.ack(next, failed(ApplyFailure::StillRunning, next)).await;
+    m.beat().await;
+    assert_eq!(
+        k.applies(),
+        [
+            (g, "failed: still-running".to_owned()),
+            (next, "failed: still-running".to_owned())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_alternating_recovery_and_an_undecodable_failure_is_noted_once_per_generation() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    m.ack(g, failed(ApplyFailure::Undecodable, g)).await;
+    m.ack(g, Applied::Through(g)).await;
+    let next = m.state().await.generation;
+    for _ in 0..4 {
+        m.ack(next, failed(ApplyFailure::Undecodable, next)).await;
+        m.ack(next, Applied::Through(next)).await;
+    }
+    m.ack(next, failed(ApplyFailure::Undecodable, next + 3))
+        .await;
+    m.beat().await;
+    assert_eq!(
+        k.applies(),
+        [
+            (g, "failed: undecodable".to_owned()),
+            (next, "failed: undecodable".to_owned())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_apply_failure_is_recorded_and_retires_nothing() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    m.ack(g, failed(ApplyFailure::Undecodable, g)).await;
+    m.beat().await;
+    assert!(k.desired.owes(&Component::Egress));
+    assert_eq!(k.applies(), [(g, "failed: undecodable".to_owned())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_apply_note_carries_what_the_member_claimed_and_whether_it_was_taken() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    let stale = Ack {
+        epoch: EPOCH + 1,
+        received: g,
+        applied: failed(ApplyFailure::Undecodable, g),
+    };
+    m.ack_in(stale.epoch, stale.received, stale.applied).await;
+    assert_eq!(m.state().await.generation, g);
+    let taken = Ack {
+        epoch: EPOCH,
+        received: g,
+        applied: failed(ApplyFailure::StillRunning, g),
+    };
+    m.ack(taken.received, taken.applied).await;
+    m.beat().await;
+    let note = |reason: &str, claim| Note::Apply {
+        component: Component::Egress,
+        generation: g,
+        reason: reason.into(),
+        code: None,
+        claim: Some(claim),
+    };
+    assert_eq!(
+        k.notes(),
+        [
+            note("failed: undecodable", (stale, true)),
+            note("failed: still-running", (taken, false)),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_that_cannot_be_passed_closes_the_session_and_is_recorded_once() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    for received in [
+        RECEIVED_AHEAD_MAX + 1,
+        RECEIVED_AHEAD_MAX + 1,
+        u64::MAX,
+        RECEIVED_AHEAD_MAX + 1,
+    ] {
+        let mut m = Member::accept(&mut rx, &Component::Egress).await;
+        assert_eq!(m.state().await.generation, 0);
+        m.ack(received, Applied::Nothing).await;
+        m.closed().await;
+    }
+    assert_eq!(
+        k.applies(),
+        [
+            (RECEIVED_AHEAD_MAX + 1, "failed: generation".to_owned()),
+            (u64::MAX, "failed: generation".to_owned())
+        ],
+        "each refusal once, rising"
+    );
+    assert_eq!(
+        k.desired
+            .member(&Component::Egress)
+            .unwrap()
+            .borrow()
+            .generation,
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_above_the_kernels_generation_is_passed_and_republished() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    m.ack(5, Applied::Nothing).await;
+    assert_eq!(m.state().await.generation, 6);
+    m.ack(6 + RECEIVED_AHEAD_MAX, Applied::Nothing).await;
+    assert_eq!(m.state().await.generation, 7 + RECEIVED_AHEAD_MAX);
+    assert!(k.applies().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_undecodable_failure_is_recorded_once_per_generation_across_sessions_and_recovery() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    for _ in 0..3 {
+        let mut m = Member::accept(&mut rx, &Component::Egress).await;
+        assert_eq!(m.state().await.generation, 0);
+        m.ack(0, failed(ApplyFailure::Undecodable, 0)).await;
+        m.beat().await;
+    }
+    assert_eq!(k.applies().len(), 1);
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    m.ack(0, Applied::Through(0)).await;
+    m.ack(0, failed(ApplyFailure::Undecodable, 0)).await;
+    m.beat().await;
+    assert!(
+        k.applies().is_empty(),
+        "the same generation again, after recovery"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_never_answers_is_lost_and_still_owed_its_cuts_until_it_answers() {
+    let (dial, mut rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let mut k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    k.cut(1);
+    for _ in 0..(CONTROL_MISSED_MAX + 2) {
+        tokio::time::sleep(CONTROL_POLL_EVERY).await;
+        k.links.tick();
+    }
+    let status = Arc::clone(k.desired.status());
+    assert_eq!(status.lost(&Component::Egress), Some(true));
+    assert!(k.desired.owes(&Component::Egress));
+    assert_eq!(
+        k.notes(),
+        [
+            Note::Channel(Transition::Lost(Component::Egress)),
+            Note::Channel(Transition::KernelLost),
+        ]
+    );
+    dial.refuse.store(false, Ordering::SeqCst);
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    let s = m.state().await;
+    assert_eq!(s.stopped, vec![Resource::Task(run(1))]);
+    m.ack(s.generation, Applied::Through(s.generation)).await;
+    assert!(m.state().await.stopped.is_empty());
+    assert!(!k.desired.owes(&Component::Egress));
+    assert_eq!(status.lost(&Component::Egress), Some(false));
+    k.links.tick();
+    let channel: Vec<Note> = k
+        .notes()
+        .into_iter()
+        .filter(|n| matches!(n, Note::Channel(_)))
+        .collect();
+    assert_eq!(
+        channel,
+        [
+            Note::Channel(Transition::KernelRecovered),
+            Note::Channel(Transition::Recovered(Component::Egress)),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn silence_withholds_nothing() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    k.cut(1);
+    let s = m.state().await;
+    m.ack(s.generation, Applied::Nothing).await;
+    m.beat().await;
+    drop(m);
+    for _ in 0..=CONTROL_MISSED_MAX {
+        k.links.tick();
+    }
+    let status = Arc::clone(k.desired.status());
+    assert_eq!(status.lost(&Component::Egress), Some(true));
+    assert!(k.desired.owes(&Component::Egress));
+    let mut again = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(again.state().await, s);
+    assert!(dial.opened().len() >= 2);
+}
+
+#[test]
+fn the_redial_backoff_starts_at_one_second_and_is_bounded_at_five() {
+    crate::test_fixtures::within_wait_paused(redial_backoff);
+}
+
+async fn redial_backoff() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let secs: Vec<u64> = dial.gaps().iter().map(Duration::as_secs).collect();
+    assert_eq!(secs[..6], [1, 2, 4, 5, 5, 5]);
+    assert_eq!(LINK_REDIAL_FIRST, Duration::from_secs(1));
+    assert_eq!(LINK_REDIAL_MAX, Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_closes_at_once_is_never_redialed_sooner_than_the_first_backoff() {
+    let (dial, _rx) = Dial::new();
+    dial.close.store(true, Ordering::SeqCst);
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let gaps = dial.gaps();
+    assert!(gaps.len() >= 4, "{gaps:?}");
+    let secs: Vec<u64> = gaps.iter().map(Duration::as_secs).collect();
+    assert_eq!(secs[..4], [1, 2, 4, 5]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_never_answers_is_bounded_and_redialed() {
+    struct Hangs(AtomicUsize);
+    impl StandingDial for Hangs {
+        fn open(&self) -> BoxFuture<'_, Result<StandingIo, String>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+    let hangs = Arc::new(Hangs(AtomicUsize::new(0)));
+    let wanting = Arc::new(Fixed(
+        [(
+            Component::Egress,
+            Arc::clone(&hangs) as Arc<dyn StandingDial>,
+        )]
+        .into(),
+    ));
+    let k = Kit::fixed(fresh(), nobody(), wanting);
+    k.links.follow();
+    tokio::time::sleep(LINK_IO_WITHIN + LINK_REDIAL_FIRST + Duration::from_millis(1)).await;
+    assert_eq!(hangs.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_never_reads_is_closed_at_the_write_bound() {
+    let (dial, mut rx) = Dial::sized(1);
+    let k = kit(&[(Component::Proxy, Arc::clone(&dial))]);
+    k.links.follow();
+    let _never_read = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+    tokio::time::sleep(LINK_IO_WITHIN - Duration::from_millis(1)).await;
+    assert_eq!(dial.opened().len(), 1);
+    tokio::time::sleep(LINK_REDIAL_FIRST + Duration::from_millis(2)).await;
+    assert_eq!(dial.opened().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ack_from_another_epoch_has_the_state_sent_again_and_retires_nothing() {
+    let (k, _dial, mut m, s) = egress_with_a_cut().await;
+    m.ack_in(EPOCH + 1, s.generation, Applied::Through(s.generation))
+        .await;
+    assert_eq!(m.state().await, s);
+    assert!(k.desired.owes(&Component::Egress));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_this_runs_answer_for_the_generation_last_received_can_be_late() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let earlier = s.generation;
+    m.ack(earlier, Applied::Nothing).await;
+    k.cut(2);
+    let s = loop {
+        match m.down().await {
+            StandingDown::State(s) if s.stopped.contains(&Resource::Task(run(2))) => break s,
+            StandingDown::State(_) | StandingDown::Beat { .. } => {}
+        }
+    };
+    let g = s.generation;
+    m.ack(g, Applied::Nothing).await;
+    while let StandingDown::State(_) = m.down().await {}
+    tokio::time::sleep(APPLY_LATE_AFTER + Duration::from_millis(1_500)).await;
+    m.ack_in(EPOCH + 1, g, Applied::Through(g)).await;
+    m.ack(earlier, Applied::Through(earlier)).await;
+    while let StandingDown::Beat { .. } = m.down().await {}
+    assert!(k.applies().is_empty(), "{:?}", k.applies());
+    m.ack(g, Applied::Through(g)).await;
+    while let StandingDown::Beat { .. } = m.down().await {}
+    let applies = k.applies();
+    assert!(
+        matches!(&applies[..], [(at, why)] if *at == g && why.starts_with("late: applied ")),
+        "{applies:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_applied_later_than_thirty_seconds_is_recorded_once() {
+    let (mut k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    m.ack(g, Applied::Nothing).await;
+    tokio::time::sleep(APPLY_LATE_AFTER - Duration::from_secs(1)).await;
+    m.ack(g, Applied::Through(g)).await;
+    while let StandingDown::Beat { .. } = m.down().await {}
+    assert!(k.applies().is_empty(), "29 seconds is not late");
+    k.cut(2);
+    let s = loop {
+        match m.down().await {
+            StandingDown::State(s) if s.stopped == vec![Resource::Task(run(2))] => break s,
+            StandingDown::State(_) | StandingDown::Beat { .. } => {}
+        }
+    };
+    let g = s.generation;
+    m.ack(g, Applied::Nothing).await;
+    tokio::time::sleep(APPLY_LATE_AFTER + Duration::from_millis(1_500)).await;
+    m.ack(g, Applied::Through(g)).await;
+    while let StandingDown::Beat { .. } = m.down().await {}
+    let late = [(g, "late: applied 31s after received".to_owned())];
+    assert_eq!(k.applies(), late);
+    m.ack(g, Applied::Through(g)).await;
+    assert_eq!(m.state().await.generation, g + 1);
+    assert!(k.applies().is_empty(), "recorded once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_generation_applied_on_time_and_standing_past_the_bound_is_never_late() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    let g = m.state().await.generation;
+    m.ack(g, Applied::Through(g)).await;
+    let began = Instant::now();
+    while began.elapsed() < APPLY_LATE_AFTER + CONTROL_POLL_EVERY * 2 {
+        m.beat().await;
+        m.ack(g, Applied::Through(g)).await;
+    }
+    m.beat().await;
+    assert_eq!(k.applies(), Vec::<(u64, String)>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_applied_on_time_and_standing_past_the_bound_is_never_late() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    k.site();
+    let s = m.state().await;
+    assert_eq!(s.stopped, vec![Resource::Site]);
+    let g = s.generation;
+    m.ack(g, Applied::Through(g)).await;
+    let began = Instant::now();
+    while began.elapsed() < APPLY_LATE_AFTER + CONTROL_POLL_EVERY * 2 {
+        m.beat().await;
+        m.ack(g, Applied::Through(g)).await;
+    }
+    m.beat().await;
+    assert_eq!(
+        k.desired.generation(&Component::Egress),
+        g,
+        "the stop stands"
+    );
+    assert_eq!(k.applies(), Vec::<(u64, String)>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_exchange_writes_no_record() {
+    let (dial, mut rx) = Dial::new();
+    let mut k = kit(&[(Component::Egress, dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    for _ in 0..3 {
+        m.ack(0, Applied::Through(0)).await;
+        m.beat().await;
+    }
+    assert!(k.notes().is_empty());
+    assert!(k.desired.take_changes().is_empty());
+}
+
+/// A launch member whose order endpoint refuses, counting each dial.
+#[derive(Default)]
+struct Orders(AtomicUsize);
+
+impl MemberDial for Orders {
+    fn order(&self) -> BoxFuture<'_, Result<maknae_vault::AuthenticatedStream, LaunchError>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(LaunchError::Dial("sentinel-875-order".into())) })
+    }
+
+    fn relay(&self) -> BoxFuture<'_, Result<tokio::net::UnixStream, LaunchError>> {
+        Box::pin(async { Err(LaunchError::Unknown) })
+    }
+}
+
+fn launching(orders: &Arc<Orders>) -> Launching {
+    let dial = Arc::clone(orders) as Arc<dyn MemberDial>;
+    let helper = Arc::clone(&dial);
+    Launching {
+        people: Some(Arc::new(RunnerTarget::new(
+            Audience::People,
+            Arc::clone(&dial),
+        ))),
+        agents: Some(Arc::new(RunnerTarget::new(Audience::Agents, dial))),
+        helpers: Some(Arc::new(move |agent: &AgentId, uid: u32| {
+            Some(
+                Arc::new(HelperTarget::new(agent.clone(), uid, Arc::clone(&helper)))
+                    as Arc<dyn LaunchTarget>,
+            )
+        })),
+        ..Launching::default()
+    }
+}
+
+fn hobi_view() -> FixedEnrollment {
+    FixedEnrollment([(id("hobi"), 2001)].into())
+}
+
+#[test]
+fn no_runner_or_helper_is_wanted_where_there_is_no_launcher() {
+    let view = hobi_view();
+    for mode in [RuntimeMode::Rootful, RuntimeMode::Rootless] {
+        assert!(wanted(false, mode, &view, false, false).is_empty());
+        assert_eq!(
+            wanted(false, mode, &view, true, true),
+            [Component::Egress, Component::Proxy].into()
+        );
+    }
+    assert_eq!(
+        wanted(true, RuntimeMode::Rootful, &view, false, false),
+        [
+            Component::Runner(Audience::People),
+            Component::Runner(Audience::Agents)
+        ]
+        .into()
+    );
+    assert_eq!(
+        wanted(true, RuntimeMode::Rootless, &view, false, false),
+        [Component::helper_named("hobi")].into()
+    );
+    assert_eq!(launcher_here(), cfg!(target_os = "linux"));
+}
+
+#[test]
+fn no_member_is_wanted_where_no_client_is_served() {
+    let launch = Arc::new(std::sync::RwLock::new(Arc::new(
+        maknae_config::LaunchFile::default(),
+    )));
+    let m = Members::new((true, false, false), launch, Some(1), true, Some(2));
+    assert!(m.wanted(&hobi_view()).is_empty());
+}
+
+#[test]
+fn an_agents_own_session_is_held_only_where_the_agent_listener_is_bound() {
+    let mut m = unready(RuntimeMode::Rootful, None, None);
+    m.launcher = false;
+    assert!(m.wanted(&hobi_view()).is_empty());
+    m.agents = true;
+    assert_eq!(
+        m.wanted(&hobi_view()),
+        [Component::agent_named("hobi")].into()
+    );
+}
+
+/// An enrollment the test changes between reconciles.
+#[derive(Default)]
+struct Live(Mutex<BTreeMap<AgentId, u32>>);
+
+impl Live {
+    fn enroll(&self, agent: &str, uid: u32) {
+        self.0.lock().unwrap().insert(id(agent), uid);
+    }
+
+    fn now(&self) -> FixedEnrollment {
+        FixedEnrollment(self.0.lock().unwrap().clone())
+    }
+}
+
+impl EnrollmentView for Live {
+    fn agent_uid(&self, a: &AgentId) -> Option<u32> {
+        self.now().agent_uid(a)
+    }
+
+    fn agents(&self) -> Vec<(AgentId, u32)> {
+        self.now().agents()
+    }
+
+    fn is_enrolled(&self, uid: u32) -> bool {
+        self.now().is_enrolled(uid)
+    }
+
+    fn contained(&self, _: u32) -> bool {
+        false
+    }
+
+    fn contained_uids(&self) -> BTreeSet<u32> {
+        BTreeSet::new()
+    }
+
+    fn unresolved(&self, _: u32) -> bool {
+        false
+    }
+
+    fn board(&self, _: &AgentId) -> bool {
+        false
+    }
+}
+
+fn members(mode: RuntimeMode) -> Arc<Members> {
+    let mut m = unready(mode, None, None);
+    m.agents = true;
+    Arc::new(m)
+}
+
+fn dials(launching: Launching) -> Option<Arc<dyn Dialing>> {
+    Some(Arc::new(Dials {
+        launching,
+        egress: None,
+        proxy: None,
+    }))
+}
+
+fn unready(mode: RuntimeMode, egress: Option<u32>, proxy: Option<u32>) -> Members {
+    let file = maknae_config::LaunchFile {
+        mode,
+        ..maknae_config::LaunchFile::default()
+    };
+    Members::new(
+        (true, true, false),
+        Arc::new(std::sync::RwLock::new(Arc::new(file))),
+        egress,
+        false,
+        proxy,
+    )
+}
+
+fn set_mode(m: &Members, mode: RuntimeMode) {
+    let file = maknae_config::LaunchFile {
+        mode,
+        ..maknae_config::LaunchFile::default()
+    };
+    *m.launch.write().unwrap() = Arc::new(file);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_enrolled_after_boot_gets_a_helper_link() {
+    let orders = Arc::new(Orders::default());
+    let live = Arc::new(Live::default());
+    let k = Kit::over(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        members(RuntimeMode::Rootless),
+        dials(launching(&orders)),
+    );
+    k.links.follow();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(k.links.running().is_empty());
+    assert_eq!(orders.0.load(Ordering::SeqCst), 0);
+    live.enroll("hobi", 2001);
+    k.links.follow();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(k.links.running(), [Component::helper_named("hobi")].into());
+    assert_eq!(orders.0.load(Ordering::SeqCst), 1, "its helper is dialled");
+    assert!(k.desired.held().contains(&Component::agent_named("hobi")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_moved_to_another_uid_is_one_gone_and_another_present() {
+    let orders = Arc::new(Orders::default());
+    let asked: Arc<Mutex<Vec<(AgentId, u32)>>> = Arc::default();
+    let m = members(RuntimeMode::Rootless);
+    let helper = Arc::clone(&orders) as Arc<dyn MemberDial>;
+    let record = Arc::clone(&asked);
+    let launching = Launching {
+        helpers: Some(Arc::new(move |agent: &AgentId, uid: u32| {
+            record.lock().unwrap().push((agent.clone(), uid));
+            Some(
+                Arc::new(HelperTarget::new(agent.clone(), uid, Arc::clone(&helper)))
+                    as Arc<dyn LaunchTarget>,
+            )
+        })),
+        ..Launching::default()
+    };
+    let live = Arc::new(Live::default());
+    let k = Kit::over(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        m,
+        dials(launching),
+    );
+    live.enroll("hobi", 2001);
+    k.links.follow();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    live.enroll("hobi", 2009);
+    k.links.follow();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let moved = |uid| Component::Helper {
+        agent: id("hobi"),
+        uid,
+    };
+    assert_eq!(k.links.running(), [moved(2009)].into());
+    let held = k.desired.held();
+    assert!(held.contains(&Component::Agent {
+        agent: id("hobi"),
+        uid: 2009
+    }));
+    assert!(!held.contains(&Component::agent_named("hobi")) && !held.contains(&moved(2001)));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(id("hobi"), 2001), (id("hobi"), 2009)],
+        "each helper is dialled at its own uid"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runtime_mode_change_swaps_the_runner_links_for_helper_links_and_back() {
+    let orders = Arc::new(Orders::default());
+    let m = members(RuntimeMode::Rootful);
+    let k = Kit::over(
+        fresh(),
+        Arc::new(hobi_view()),
+        Arc::clone(&m) as Arc<dyn Wanting>,
+        dials(launching(&orders)),
+    );
+    let runners: BTreeSet<Component> = [
+        Component::Runner(Audience::People),
+        Component::Runner(Audience::Agents),
+    ]
+    .into();
+    k.links.follow();
+    assert_eq!(k.links.running(), runners);
+    set_mode(&m, RuntimeMode::Rootless);
+    k.links.follow();
+    assert_eq!(k.links.running(), [Component::helper_named("hobi")].into());
+    assert!(!k
+        .desired
+        .held()
+        .contains(&Component::Runner(Audience::People)));
+    set_mode(&m, RuntimeMode::Rootful);
+    k.links.follow();
+    assert_eq!(k.links.running(), runners);
+}
+
+#[test]
+fn egress_is_linked_only_while_used_and_the_proxy_only_while_served() {
+    let m = unready(RuntimeMode::Rootless, Some(1), Some(2));
+    m.proxy_served.store(false, Ordering::SeqCst);
+    let view = FixedEnrollment(BTreeMap::new());
+    assert!(m.wanted(&view).is_empty());
+    m.proxy_served.store(true, Ordering::SeqCst);
+    assert_eq!(m.wanted(&view), [Component::Proxy].into());
+    let mut m = m;
+    m.egress_used = true;
+    assert_eq!(
+        m.wanted(&view),
+        [Component::Egress, Component::Proxy].into()
+    );
+    assert_eq!(
+        m.wanted(&hobi_view()),
+        [
+            Component::helper_named("hobi"),
+            Component::Egress,
+            Component::Proxy
+        ]
+        .into()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_held_before_its_dials_exist_is_dialled_once_they_do() {
+    let (egress, mut rx) = Dial::new();
+    let mut m = unready(RuntimeMode::Rootful, Some(1), None);
+    m.launcher = false;
+    m.egress_used = true;
+    let k = Kit::over(fresh(), nobody(), Arc::new(m), None);
+    k.links.follow();
+    assert!(k.desired.held().contains(&Component::Egress));
+    assert!(
+        k.links.running().is_empty(),
+        "no link starts before the dials exist"
+    );
+    k.links.dial(Arc::new(Dials {
+        launching: Launching::default(),
+        egress: Some(Arc::clone(&egress) as Arc<dyn StandingDial>),
+        proxy: None,
+    }));
+    assert!(k.links.running().is_empty(), "it starts on the next follow");
+    k.links.follow();
+    assert_eq!(k.links.running(), [Component::Egress].into());
+    let mut member = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(member.state().await.generation, 0);
+    assert_eq!(egress.opened().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_changes_no_component_restarts_no_link() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    for _ in 0..3 {
+        k.links.follow();
+    }
+    m.ack(0, Applied::Through(0)).await;
+    m.beat().await;
+    assert_eq!(dial.opened().len(), 1);
+}
+
+/// A control store left by a kernel that linked `c` and published one cut it still owes.
+fn stored_owed_by(c: &Component) -> MemTaskBlobs {
+    let blobs = MemTaskBlobs::default();
+    let d = Desired::open(Box::new(blobs.clone()), EPOCH).unwrap();
+    d.reconcile([c.clone()].into());
+    d.publish(&working(1), vec![cut_of(1)]);
+    d.save().unwrap();
+    blobs
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_component_not_present_at_boot_has_everything_stored_for_it_dropped() {
+    let runner = Component::Runner(Audience::Agents);
+    let blobs = stored_owed_by(&runner);
+    assert!(blobs.names().unwrap().contains(&runner.name()));
+    let desired = Desired::open(Box::new(blobs.clone()), EPOCH + 1).unwrap();
+    assert!(desired.owes(&runner));
+    let k = Kit::fixed(desired, nobody(), fixed(&[]));
+    k.links.follow();
+    assert!(k.links.running().is_empty());
+    assert!(!k.desired.held().contains(&runner));
+    assert!(!k.desired.owes(&runner));
+    assert!(!k.desired.published_for_test().contains(&runner));
+    k.desired.save().unwrap();
+    assert!(!blobs.names().unwrap().contains(&runner.name()));
+    let again = Desired::open(Box::new(blobs.clone()), EPOCH + 2).unwrap();
+    assert!(!again.held().contains(&runner));
+    assert!(!again.owes(&runner));
+}
+
+const REMOVAL_BOUND: Duration = Duration::from_secs(2);
+
+fn hobi_at(uid: u32) -> BTreeSet<(AgentId, u32)> {
+    [(id("hobi"), uid)].into()
+}
+
+fn stopped_whole(k: &Kit, uid: u32) -> bool {
+    k.desired
+        .agent(&id("hobi"), uid)
+        .unwrap()
+        .stopped
+        .contains(&maknae_proto::desired::AgentResource::Agent)
+}
+
+fn egress_stops_hobi(k: &Kit) -> bool {
+    k.desired
+        .member(&Component::Egress)
+        .unwrap()
+        .borrow()
+        .stopped
+        .contains(&Resource::Agent("hobi".into()))
+}
+
+/// Hobi enrolled at 2001 and egress linked over `dial`, its first state read.
+async fn hobi_and_egress(
+    dial: &Arc<Dial>,
+    rx: &mut mpsc::UnboundedReceiver<DuplexStream>,
+) -> (Kit, Arc<Live>, Member) {
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, Arc::clone(dial))]),
+    );
+    k.links.follow();
+    let mut m = Member::accept(rx, &Component::Egress).await;
+    m.state().await;
+    for _ in 0..10_000 {
+        if k.desired.is_open(&Component::Egress) {
+            return (k, live, m);
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the egress session never opened");
+}
+
+/// The removal of hobi at 2001, run beside the test: how long it took, and its guard.
+fn removing(
+    k: &Kit,
+    live: &Arc<Live>,
+) -> tokio::task::JoinHandle<(Duration, crate::desired::Removing)> {
+    let (desired, live) = (Arc::clone(&k.desired), Arc::clone(live));
+    tokio::spawn(async move {
+        let began = Instant::now();
+        let guard = desired
+            .stop_before_removal(&TaskStore::new(), &*live, hobi_at(2001), REMOVAL_BOUND)
+            .await;
+        (began.elapsed(), guard)
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_waits_until_a_linked_member_applies_the_stop() {
+    let (dial, mut rx) = Dial::new();
+    let (k, live, mut m) = hobi_and_egress(&dial, &mut rx).await;
+    let removal = removing(&k, &live);
+    let s = m.state().await;
+    assert!(s.stopped.contains(&Resource::Agent("hobi".into())));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!removal.is_finished(), "it waits for the member");
+    m.ack(s.generation, Applied::Through(s.generation)).await;
+    let (took, _guard) = removal.await.unwrap();
+    assert!(
+        took >= Duration::from_millis(300) && took < REMOVAL_BOUND,
+        "{took:?}"
+    );
+    assert!(stopped_whole(&k, 2001));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_waits_for_no_member_without_an_open_session() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, dial)]),
+    );
+    k.links.follow();
+    let (took, _guard) = removing(&k, &live).await.unwrap();
+    assert_eq!(took, Duration::ZERO);
+    assert!(egress_stops_hobi(&k), "it is still told");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_ends_its_wait_when_the_session_closes() {
+    let (dial, mut rx) = Dial::new();
+    dial.close.store(true, Ordering::SeqCst);
+    let (k, live, m) = hobi_and_egress_kept(&dial, &mut rx).await;
+    let removal = removing(&k, &live);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!removal.is_finished());
+    drop(m);
+    let (took, _guard) = removal.await.unwrap();
+    assert!(
+        took >= Duration::from_millis(300) && took < REMOVAL_BOUND,
+        "{took:?}"
+    );
+}
+
+/// As `hobi_and_egress`, with every later dial closed at once, so the session is not reopened.
+async fn hobi_and_egress_kept(
+    dial: &Arc<Dial>,
+    rx: &mut mpsc::UnboundedReceiver<DuplexStream>,
+) -> (Kit, Arc<Live>, Member) {
+    dial.close.store(false, Ordering::SeqCst);
+    let kept = hobi_and_egress(dial, rx).await;
+    dial.close.store(true, Ordering::SeqCst);
+    kept
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_waits_for_no_member_that_is_lost() {
+    let (dial, mut rx) = Dial::new();
+    let (k, live, _m) = hobi_and_egress(&dial, &mut rx).await;
+    for _ in 0..CONTROL_MISSED_MAX {
+        k.links.tick();
+    }
+    assert_eq!(k.desired.status().lost(&Component::Egress), Some(true));
+    assert!(k.desired.is_open(&Component::Egress));
+    let (took, _guard) = removing(&k, &live).await.unwrap();
+    assert_eq!(took, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_moved_while_its_removal_holds_is_never_stopped_at_its_new_uid() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, dial)]),
+    );
+    k.links.follow();
+    let (_, guard) = removing(&k, &live).await.unwrap();
+    assert!(stopped_whole(&k, 2001) && egress_stops_hobi(&k));
+    live.enroll("hobi", 2002);
+    k.links.follow();
+    assert!(!stopped_whole(&k, 2002), "the guard still holds");
+    assert!(!egress_stops_hobi(&k));
+    drop(guard);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_still_enrolled_once_its_removal_is_dropped_is_no_longer_stopped() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let live = Arc::new(Live::default());
+    live.enroll("hobi", 2001);
+    let k = Kit::fixed(
+        fresh(),
+        Arc::clone(&live) as Arc<dyn EnrollmentView>,
+        fixed(&[(Component::Egress, dial)]),
+    );
+    k.links.follow();
+    let (_, guard) = removing(&k, &live).await.unwrap();
+    assert!(stopped_whole(&k, 2001));
+    drop(guard);
+    k.links.follow();
+    assert!(!stopped_whole(&k, 2001));
+    assert!(!egress_stops_hobi(&k));
+}
+
+#[test]
+fn a_silent_member_is_lost_at_the_sixth_period_of_the_ticker_and_not_before() {
+    crate::test_fixtures::within_wait_paused(silent_member_lost_on_time);
+}
+
+async fn silent_member_lost_on_time() {
+    let (dial, _rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let ctl = crate::desired::control_for_test(
+        Arc::new(TaskStore::new()),
+        nobody(),
+        Arc::new(fresh()),
+        [(Component::Egress, dial as Arc<dyn StandingDial>)].into(),
+    );
+    let lost_at = CONTROL_POLL_EVERY * CONTROL_MISSED_MAX;
+    tokio::time::sleep(lost_at - Duration::from_millis(1)).await;
+    assert_eq!(ctl.status.lost(&Component::Egress), Some(false));
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!(ctl.status.lost(&Component::Egress), Some(true));
+}
+
+/// Egress only while `on`, and the proxy always, which no dial reaches.
+struct EgressWhile {
+    on: AtomicBool,
+}
+
+impl Wanting for EgressWhile {
+    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+        let mut wanted = BTreeSet::from([Component::Proxy]);
+        if self.on.load(Ordering::SeqCst) {
+            wanted.insert(Component::Egress);
+        }
+        wanted
+    }
+}
+
+/// A member's stop state that records every state it is given.
+#[derive(Default)]
+struct Recorded(Mutex<Vec<(u64, Vec<Resource>)>>);
+
+impl maknae_vault::standing::Apply for Recorded {
+    fn apply(
+        &self,
+        state: State<Resource>,
+    ) -> maknae_vault::standing::BoxFuture<'_, Result<(), ApplyFailure>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((state.generation, state.stopped));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn settled(&self) -> bool {
+        true
+    }
+
+    fn stop_everything(&self) -> maknae_vault::standing::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+impl Recorded {
+    async fn until(&self, what: &str, done: impl Fn(&[(u64, Vec<Resource>)]) -> bool) {
+        timeout(WAIT, async {
+            while !done(&self.0.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: {:?}", self.0.lock().unwrap()));
+    }
+}
+
+#[test]
+fn a_member_passed_ahead_that_returns_at_the_number_it_finished_applies_what_it_is_sent() {
+    crate::test_fixtures::within_wait_paused(passed_ahead_returns_at_its_number);
+}
+
+async fn passed_ahead_returns_at_its_number() {
+    use maknae_vault::standing::{serve_standing, Apply, Seat};
+    let seat = Arc::new(Seat::new());
+    let recorded = Arc::new(Recorded::default());
+    let apply: Arc<dyn Apply> = Arc::clone(&recorded) as _;
+    let (kernel, member) = tokio::io::duplex(1 << 16);
+    let earlier = tokio::spawn({
+        let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
+        async move { serve_standing(member, &seat, apply, LINK_IO_WITHIN).await }
+    });
+    let mut earlier_kernel = Member {
+        io: kernel,
+        read: 0,
+    };
+    let ahead = State {
+        epoch: EPOCH,
+        generation: 2,
+        stopped: Vec::new(),
+    };
+    write_framed(&mut earlier_kernel.io, &StandingDown::State(ahead))
+        .await
+        .unwrap();
+    recorded
+        .until("the earlier state applied", |r| r.len() == 1)
+        .await;
+    drop(earlier_kernel);
+    timeout(WAIT, earlier).await.unwrap().unwrap();
+
+    let (dial, mut rx) = Dial::new();
+    tokio::spawn({
+        let seat = Arc::clone(&seat);
+        async move {
+            while let Some(mut io) = rx.recv().await {
+                let opening: EgressOrder = read_framed(&mut io).await.unwrap();
+                assert_eq!(opening, EgressOrder::Control);
+                let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
+                tokio::spawn(async move { serve_standing(io, &seat, apply, LINK_IO_WITHIN).await });
+            }
+        }
+    });
+    let wanting = Arc::new(EgressWhile {
+        on: AtomicBool::new(true),
+    });
+    let k = Kit::over(
+        fresh(),
+        nobody(),
+        Arc::clone(&wanting) as _,
+        Some(fixed(&[(Component::Egress, dial)])),
+    );
+    k.links.follow();
+    recorded
+        .until("passed ahead to 3 and applied", |r| {
+            r.last().is_some_and(|(g, _)| *g == 3)
+        })
+        .await;
+    wanting.on.store(false, Ordering::SeqCst);
+    k.links.follow();
+    k.cut(1);
+    wanting.on.store(true, Ordering::SeqCst);
+    k.links.follow();
+    recorded
+        .until("the returning state applied", |r| {
+            r.contains(&(3, vec![Resource::Task(run(1))]))
+        })
+        .await;
+}
+
+/// Dials only components `Desired` already holds, and records any it was asked for early.
+struct HeldFirst {
+    desired: Arc<Desired>,
+    dial: Arc<Dial>,
+    early: Mutex<Vec<Component>>,
+}
+
+impl Dialing for HeldFirst {
+    fn dial(&self, c: &Component) -> Option<Arc<dyn StandingDial>> {
+        if !self.desired.published_for_test().contains(c) {
+            self.early.lock().unwrap().push(c.clone());
+        }
+        Some(Arc::clone(&self.dial) as _)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_is_started_only_for_a_component_desired_already_holds() {
+    let (dial, _rx) = Dial::new();
+    let k = Kit::over(
+        fresh(),
+        nobody(),
+        fixed(&[(Component::Egress, Arc::clone(&dial))]),
+        None,
+    );
+    let first = Arc::new(HeldFirst {
+        desired: Arc::clone(&k.desired),
+        dial,
+        early: Mutex::default(),
+    });
+    k.links.dial(Arc::clone(&first) as _);
+    k.links.follow();
+    assert_eq!(k.links.running(), [Component::Egress].into());
+    assert_eq!(*first.early.lock().unwrap(), Vec::<Component>::new());
+}
+
+/// The first call sees egress wanted and waits, at most `HOLD`, for another follow to finish;
+/// every later call sees only the proxy.
+struct Racing {
+    calls: AtomicUsize,
+    other_done: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+const HOLD: Duration = Duration::from_millis(300);
+
+impl Wanting for Racing {
+    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = self.other_done.lock().unwrap().recv_timeout(HOLD);
+            BTreeSet::from([Component::Egress])
+        } else {
+            BTreeSet::from([Component::Proxy])
+        }
+    }
+}
+
+#[test]
+fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
+    let (done, other_done) = std::sync::mpsc::channel();
+    let racing = Arc::new(Racing {
+        calls: AtomicUsize::new(0),
+        other_done: std::sync::Mutex::new(other_done),
+    });
+    let (tx, _notes) = Notes::channel();
+    let desired = Arc::new(fresh());
+    let links = Arc::new(Links::new(
+        Arc::clone(&desired),
+        Arc::new(TaskStore::new()),
+        nobody(),
+        Arc::clone(&racing) as _,
+        tx,
+    ));
+    let earlier = std::thread::spawn({
+        let links = Arc::clone(&links);
+        move || links.follow()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while racing.calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first follow never read the facts"
+        );
+        std::thread::yield_now();
+    }
+    let later = std::thread::spawn({
+        let links = Arc::clone(&links);
+        move || {
+            links.follow();
+            let _ = done.send(());
+        }
+    });
+    earlier.join().unwrap();
+    later.join().unwrap();
+    assert_eq!(desired.published_for_test(), [Component::Proxy].into());
+}

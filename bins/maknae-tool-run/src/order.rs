@@ -4,7 +4,7 @@ use crate::admit::{admit_subject, Bounded, Gates, RunnerRefusal};
 use crate::Audience;
 use maknae_launch::ordered::{subject_uid, OnTarget};
 use maknae_launch::target::Target;
-use maknae_launch_gate::ordered::{Orders, Say, Subject};
+use maknae_launch_gate::ordered::{Orders, Say, Serves, Subject};
 use maknae_proto::launch::SUBJECT_CONTEXT;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{WireAttr, WireObligation};
@@ -104,6 +104,13 @@ impl Orders for Ordered {
             gate,
             launch: Arc::new(OnTarget(target)),
         })
+    }
+
+    fn serves(&self) -> Serves {
+        match self.audience {
+            Audience::People => Serves::People,
+            Audience::Agents => Serves::Agents,
+        }
     }
 }
 
@@ -226,6 +233,15 @@ mod tests {
             ob.params.insert(SUBJECT_UID.into(), bad);
             assert_eq!(subject_uid(&ob), None);
         }
+    }
+
+    #[test]
+    fn each_runner_serves_its_own_audience() {
+        let r = runner();
+        let (people, _) = ordered(Audience::People, Fake::person(ANN), &r);
+        assert_eq!(people.serves(), Serves::People);
+        let (agents, _) = ordered(Audience::Agents, Fake::agent(BOB), &r);
+        assert_eq!(agents.serves(), Serves::Agents);
     }
 
     #[test]

@@ -375,6 +375,8 @@ impl Egress for SocketEgress {
                 Err(EgressFailure::ReplyUnusable { defect, usage })
             }
             EgressSocketReply::RefusedBeforeSend => Err(EgressFailure::RefusedBeforeSend),
+            EgressSocketReply::Stopped => Err(EgressFailure::Stopped),
+            EgressSocketReply::StoppedInFlight => Err(EgressFailure::StoppedInFlight),
             EgressSocketReply::AtCapacity => Err(EgressFailure::DeputyAtCapacity),
             EgressSocketReply::Mint(_) | EgressSocketReply::Reach(_) => Err(Self::after_send(
                 Self::transport(maknae_proto::ProtoCodecError::Decode(
@@ -384,6 +386,9 @@ impl Egress for SocketEgress {
         }
     }
 }
+
+/// The cause a stop by the Egress Daemon itself is named by.
+pub(crate) const EGRESS_STOPPED: &str = "egress";
 
 /// What became of one reach frame: the deputy's reach reply, or no reach reply at all.
 #[derive(Debug, PartialEq, Eq)]
@@ -401,6 +406,9 @@ pub enum Unanswered {
     NotSent(String),
     /// The frame left and no reach reply came back.
     Unknown(String),
+    /// A stop covered the frame before it was sent: the kernel's guard, or the Egress Daemon's
+    /// `Stopped`, named by its cause.
+    Stopped(&'static str),
 }
 
 impl Unanswered {
@@ -413,6 +421,7 @@ impl Unanswered {
             Self::AtCapacity => "reach outcome unknown: at capacity".into(),
             Self::NotSent(why) => format!("reach not sent: {why}"),
             Self::Unknown(why) => format!("reach outcome unknown: {why}"),
+            Self::Stopped(by) => format!("reach not sent: stopped ({by})"),
         }
     }
 
@@ -423,7 +432,9 @@ impl Unanswered {
             EgressFailure::AfterSend(m) => Self::Unknown(m),
             EgressFailure::DeadlineExpired => Self::Unknown("the socket wait expired".into()),
             EgressFailure::DeputyAtCapacity => Self::AtCapacity,
+            EgressFailure::Stopped => Self::Stopped(EGRESS_STOPPED),
             EgressFailure::RefusedBeforeSend
+            | EgressFailure::StoppedInFlight
             | EgressFailure::KernelAtCapacity
             | EgressFailure::CircuitOpen
             | EgressFailure::ReplyUnusable { .. } => Self::Unknown(format!("{e:?}")),
@@ -458,6 +469,12 @@ impl ReachEgress for SocketEgress {
         match self.exchange(&EgressFrame::Reach(req), deadline_at) {
             Ok(EgressSocketReply::Reach(reply)) => ReachOutcome::Reply(reply),
             Ok(EgressSocketReply::AtCapacity) => ReachOutcome::Unanswered(Unanswered::AtCapacity),
+            Ok(EgressSocketReply::Stopped) => {
+                ReachOutcome::Unanswered(Unanswered::Stopped(EGRESS_STOPPED))
+            }
+            Ok(EgressSocketReply::StoppedInFlight) => {
+                ReachOutcome::Unanswered(Unanswered::Unknown("egress stopped it in flight".into()))
+            }
             Ok(
                 EgressSocketReply::Prompt(_)
                 | EgressSocketReply::RefusedBeforeSend
@@ -542,6 +559,7 @@ fn frame_of(
         sealed_key: req.sealed_key,
         reasoning_effort: req.reasoning_effort,
         conversation: req.conversation,
+        scope: req.scope,
         turns: req.turns,
         output_tokens: req.output_tokens,
         output_tokens_field: req.output_tokens_field,
@@ -552,7 +570,6 @@ fn frame_of(
 
 /// The kernel's orders to the Egress Daemon (#874): one per connection, on its control-plane
 /// endpoint, to a server whose leaf names the egress role and whose socket is `_maknae-egress`'s.
-#[cfg(any(test, feature = "test-support"))]
 pub struct EgressControl {
     end: maknae_vault::MemberEnd,
     path: PathBuf,
@@ -565,7 +582,6 @@ pub struct EgressControl {
 pub const EGRESS_ORDER_WITHIN: Duration =
     Duration::from_millis(maknae_config::FORGE_CALL_TIMEOUT_MS + maknae_config::DEADLINE_MARGIN_MS);
 
-#[cfg(any(test, feature = "test-support"))]
 impl EgressControl {
     /// `egress_uid` is `_maknae-egress`'s, resolved by the caller.
     pub fn new(
@@ -596,6 +612,7 @@ impl EgressControl {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn revoke(
         &self,
         req: maknae_proto::RevokeRequest,
@@ -606,6 +623,22 @@ impl EgressControl {
             .await
             .map_err(|e| EgressFailure::Transport(format!("egress control: {e:?}")))?;
         order(stream, maknae_proto::EgressOrder::Revoke(req)).await
+    }
+}
+
+/// The standing session runs on the control endpoint, opened with `EgressOrder::Control`.
+impl crate::desired::link::StandingDial for EgressControl {
+    fn open(
+        &self,
+    ) -> crate::launch_order::BoxFuture<'_, Result<crate::desired::link::StandingIo, String>> {
+        Box::pin(async move {
+            let stream = self
+                .end
+                .connect(&self.path, &self.client, &self.trust)
+                .await
+                .map_err(|e| format!("egress control: {e:?}"))?;
+            Ok(Box::new(stream) as crate::desired::link::StandingIo)
+        })
     }
 }
 
@@ -657,11 +690,46 @@ mod tests {
                     )),
                 }],
             }],
+            scope: maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: None,
+                task: None,
+            },
             menu: maknae_proto::forms::MenuFrame {
                 index: vec![maknae_proto::forms::IndexLine::Entry("gh".into())],
                 forms: vec![],
             },
         }
+    }
+
+    #[test]
+    fn a_prompt_frame_names_the_session_uid_and_the_cited_run() {
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        let task = crate::handler::TaskStamp {
+            id: maknae_proto::TaskId([1; 16]),
+            tasker: "users/1001".into(),
+            root: "users/1001".into(),
+            start: 9,
+            run: 3,
+        };
+        let mut r = req();
+        r.scope = crate::handler::Stamp::Agent {
+            agent: &agent,
+            task: Some(&task),
+        }
+        .scope(2001);
+        let f = frame_of(r, Duration::from_secs(1), maknae_proto::WebTools::default());
+        assert_eq!(
+            f.scope,
+            maknae_proto::desired::WorkScope {
+                uid: 2001,
+                agent: Some("hobi".into()),
+                task: Some(maknae_proto::desired::TaskRun {
+                    task: task.id,
+                    run: 3
+                }),
+            }
+        );
     }
 
     #[test]
@@ -682,6 +750,7 @@ mod tests {
         assert_eq!(f.sealed_key, r.sealed_key);
         assert_eq!(f.reasoning_effort.as_deref(), Some("none"));
         assert_eq!(f.conversation, r.conversation);
+        assert_eq!(f.scope, r.scope);
         assert_eq!(f.turns, r.turns);
         assert_eq!(f.menu, r.menu);
         assert_eq!(f.output_tokens, Some(4_096));
@@ -1010,6 +1079,40 @@ mod tests {
             e.send(&intent, req()).unwrap_err(),
             EgressFailure::RefusedBeforeSend
         );
+        assert!(seen.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_stopped_refusal_is_a_stop_that_sent_nothing() {
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::Stopped));
+        let me = nix::unistd::getuid().as_raw();
+        let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
+        let intent = crate::egress::DurableEgressIntent::canned_for_test();
+        let f = e.send(&intent, req()).unwrap_err();
+        assert_eq!(f, EgressFailure::Stopped);
+        assert_eq!(
+            crate::egress::outcome_for_failure(&f),
+            crate::egress::SendOutcome::Failed
+        );
+        assert_eq!(crate::egress::stop_cause(&f), Some(EGRESS_STOPPED));
+        assert!(seen.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_prompt_stopped_in_flight_is_a_stop_whose_outcome_is_unknown() {
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::StoppedInFlight));
+        let me = nix::unistd::getuid().as_raw();
+        let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
+        let intent = crate::egress::DurableEgressIntent::canned_for_test();
+        let f = e.send(&intent, req()).unwrap_err();
+        assert_eq!(f, EgressFailure::StoppedInFlight);
+        assert_eq!(
+            crate::egress::outcome_for_failure(&f),
+            crate::egress::SendOutcome::OutcomeUnknown
+        );
+        assert_eq!(crate::egress::stop_cause(&f), Some(EGRESS_STOPPED));
         assert!(seen.load(Ordering::SeqCst) > 0);
     }
 
@@ -1622,6 +1725,11 @@ mod tests {
                 change: Some(7),
                 head: None,
             }],
+            maknae_proto::desired::WorkScope {
+                uid: 1000,
+                agent: Some("hobi".into()),
+                task: None,
+            },
         )
         .unwrap()
     }
@@ -1696,6 +1804,30 @@ mod tests {
             unreachable!()
         };
         assert_eq!(u.trail(), "reach outcome unknown: at capacity");
+        assert_eq!(u.class(), maknae_proto::ReachRefusal::Unanswered);
+    }
+
+    #[test]
+    fn a_reach_the_egress_daemon_answers_stopped_is_unanswered_stopped_by_egress() {
+        let out = reach_through(EgressSocketReply::Stopped);
+        assert_eq!(out, ReachOutcome::Unanswered(Unanswered::Stopped("egress")));
+        let ReachOutcome::Unanswered(u) = out else {
+            unreachable!()
+        };
+        assert_eq!(u.trail(), "reach not sent: stopped (egress)");
+        assert_eq!(u.class(), maknae_proto::ReachRefusal::Unanswered);
+    }
+
+    #[test]
+    fn a_reach_egress_stopped_in_flight_is_outcome_unknown_and_says_so() {
+        let out = reach_through(EgressSocketReply::StoppedInFlight);
+        let ReachOutcome::Unanswered(u @ Unanswered::Unknown(_)) = out else {
+            panic!("expected outcome unknown, got {out:?}");
+        };
+        assert_eq!(
+            u.trail(),
+            "reach outcome unknown: egress stopped it in flight"
+        );
         assert_eq!(u.class(), maknae_proto::ReachRefusal::Unanswered);
     }
 
@@ -1849,6 +1981,36 @@ mod tests {
                     maknae_proto::SEALED_KEY_MIN_BYTES
                 ])
                 .unwrap(),
+            }
+        }
+
+        #[tokio::test]
+        async fn the_kernel_dials_egress_control_in_production() {
+            use crate::desired::link::StandingDial;
+            let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+            let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
+            let trust = maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let (_dir, client) = offline_client(&ca);
+            let me = maknae_io::effective_uid();
+            let control = EgressControl::new(me, client, Arc::clone(&trust));
+            assert_eq!(
+                control.path,
+                PathBuf::from(maknae_config::EGRESS_CONTROL_SOCKET)
+            );
+            let sockets = tempfile::tempdir_in("/tmp").unwrap();
+            let path = sockets.path().join("e.sock");
+            let serving = serve_once(&int, &trust, &path, &Plane::Egress.uri_san("dev-01"));
+            let at = EgressControl { path, ..control };
+            let opened = tokio::time::timeout(Duration::from_secs(10), StandingDial::open(&at))
+                .await
+                .unwrap();
+            serving.abort();
+            match opened {
+                Err(m) => assert!(
+                    m.starts_with("egress control: Dial(") && m.contains("no minted identity"),
+                    "{m}"
+                ),
+                Ok(_) => panic!("a kernel with no leaf opens no session"),
             }
         }
 

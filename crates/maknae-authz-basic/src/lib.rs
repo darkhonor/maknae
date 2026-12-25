@@ -3167,21 +3167,21 @@ mod tests {
             }
         };
         let control = || Some(AttrValue::Str(maknae_security::PLANE_CONTROL.into()));
-        let poll = || {
-            request(
-                control(),
-                Some(maknae_security::CHANNEL_AGENT),
-                Some(maknae_security::CONTROL_OP_NOTICE_POLL),
-            )
-        };
+        let polls = [maknae_security::CONTROL_OP_STATE_POLL];
+        let poll = |op| request(control(), Some(maknae_security::CHANNEL_AGENT), Some(op));
         let auth_over = |src: &PolicySource| {
             BasicAuthorizer::from_snapshot(principal(), paths(), test_digest, compiled(src))
         };
         let free = source("schema_version: 1\nbindings:\n  admin: [\"root\"]\n");
-        assert!(matches!(
-            auth_over(&free).decide_cited(&poll()).verdict,
-            maknae_security::Verdict::Permit { .. }
-        ));
+        for op in polls {
+            assert!(
+                matches!(
+                    auth_over(&free).decide_cited(&poll(op)).verdict,
+                    maknae_security::Verdict::Permit { .. }
+                ),
+                "{op}"
+            );
+        }
         let src = source(
             "schema_version: 1\nbindings:\n  admin: [\"root\"]\n  adversary: [\"hobi-svc\"]\n",
         );
@@ -3192,16 +3192,19 @@ mod tests {
             &auth as &dyn maknae_security::Authorizer,
             &candidate as &dyn maknae_security::Authorizer,
         ] {
-            let d = path.decide_cited(&poll());
-            assert_eq!(
-                (d.verdict, d.role),
-                (
-                    maknae_security::Verdict::Deny {
-                        reason: CONTAINED.into()
-                    },
-                    Some("adversary")
-                )
-            );
+            for op in polls {
+                let d = path.decide_cited(&poll(op));
+                assert_eq!(
+                    (d.verdict, d.role),
+                    (
+                        maknae_security::Verdict::Deny {
+                            reason: CONTAINED.into()
+                        },
+                        Some("adversary")
+                    ),
+                    "{op}"
+                );
+            }
             for plane in [None, control(), Some(AttrValue::Str("data".into()))] {
                 for channel in [
                     None,
@@ -3210,7 +3213,7 @@ mod tests {
                 ] {
                     for op in [
                         None,
-                        Some(maknae_security::CONTROL_OP_NOTICE_POLL),
+                        Some(maknae_security::CONTROL_OP_STATE_POLL),
                         Some("reboot"),
                     ] {
                         let d = path.decide_cited(&request(plane.clone(), channel, op));

@@ -6,6 +6,7 @@
 use std::process::ExitCode;
 
 use crate::blocking_guard::BLOCKING_OPERATION_TIMEOUT;
+use maknae_proto::desired::{TaskRun, WorkScope};
 use maknae_proto::{Payload, Verb, WhoamiView};
 use maknae_vault::{ChannelPeer, PeerAuth, VaultError};
 
@@ -730,6 +731,24 @@ pub enum Stamp<'a> {
     },
 }
 
+impl Stamp<'_> {
+    /// Who a unit of work decided for `uid` on this stamp is for.
+    pub(crate) fn scope(&self, uid: u32) -> WorkScope {
+        let (agent, task) = match self {
+            Stamp::Client => (None, None),
+            Stamp::Agent { agent, task } => (Some(agent), *task),
+        };
+        WorkScope {
+            uid,
+            agent: agent.map(|a| a.as_str().to_owned()),
+            task: task.map(|t| TaskRun {
+                task: t.id,
+                run: t.run,
+            }),
+        }
+    }
+}
+
 /// The cited task's id, tasker and root partition, the only task facts a request is
 /// stamped with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -738,6 +757,7 @@ pub struct TaskStamp {
     pub tasker: String,
     pub root: String,
     pub start: u64,
+    pub run: u64,
 }
 
 impl TaskStamp {
@@ -747,6 +767,7 @@ impl TaskStamp {
             tasker: maknae_proto::tasker_text(&cited.signed.task.tasker),
             root: cited.root.partition(),
             start: cited.start,
+            run: cited.run,
         }
     }
 }
@@ -860,7 +881,7 @@ pub fn build_authz_request(
 
 pub(crate) fn control_op(verb: &maknae_proto::ControlVerb) -> &'static str {
     match verb {
-        maknae_proto::ControlVerb::NoticePoll {} => maknae_security::CONTROL_OP_NOTICE_POLL,
+        maknae_proto::ControlVerb::StatePoll { .. } => maknae_security::CONTROL_OP_STATE_POLL,
     }
 }
 
@@ -994,7 +1015,7 @@ pub(crate) fn build_kernel_request(
     }
 }
 
-/// A notice poll's decision, or why none was made.
+/// A state poll's decision, or why none was made.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ControlOutcome {
     Decided {
@@ -1007,33 +1028,52 @@ pub(crate) enum ControlOutcome {
     },
 }
 
-/// What the control socket writes back to a poll.
+/// What the control socket writes back to a poll. A state poll's acknowledgement rides with
+/// the state it is answered with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlReply {
-    Notices,
+    State(maknae_proto::desired::Ack),
+    Contained(maknae_proto::desired::Ack),
     Unauthorized,
     None,
 }
 
-/// `Unauthorized` only for a refusal the agent must act on: it is contained, or it is no
-/// longer enrolled as the uid its leaf was admitted under, which a permit does not override.
-pub(crate) fn control_reply(outcome: &ControlOutcome, enrolled_now: bool) -> ControlReply {
+/// `Unauthorized` only for a refusal the agent must act on: it is no longer enrolled as the
+/// uid its leaf was admitted under, which a permit does not override. A contained agent's
+/// state poll is answered with its state.
+pub(crate) fn control_reply(
+    outcome: &ControlOutcome,
+    enrolled_now: bool,
+    verb: &maknae_proto::ControlVerb,
+) -> ControlReply {
+    use maknae_proto::ControlVerb;
     use maknae_security::Verdict;
     let (verdict, role) = match outcome {
         ControlOutcome::Unavailable { .. } => return ControlReply::None,
         ControlOutcome::Decided { verdict, role } => (verdict, *role),
     };
+    let ack = match verb {
+        ControlVerb::StatePoll {
+            epoch,
+            received,
+            applied,
+        } => maknae_proto::desired::Ack {
+            epoch: *epoch,
+            received: *received,
+            applied: *applied,
+        },
+    };
     match verdict {
         Verdict::Permit { .. } if !enrolled_now => ControlReply::Unauthorized,
         Verdict::Permit { obligations } => match discharge_plan(obligations) {
-            Ok(()) => ControlReply::Notices,
+            Ok(()) => ControlReply::State(ack),
             Err(_) => ControlReply::None,
         },
         Verdict::Deny { .. } | Verdict::NotApplicable { .. } | Verdict::Indeterminate => {
-            if role == Some("adversary") || !enrolled_now {
-                ControlReply::Unauthorized
-            } else {
-                ControlReply::None
+            match (enrolled_now, role == Some("adversary")) {
+                (false, _) => ControlReply::Unauthorized,
+                (true, true) => ControlReply::Contained(ack),
+                (true, false) => ControlReply::None,
             }
         }
     }
@@ -1221,6 +1261,8 @@ mod tests {
 
     #[test]
     fn control_reply_maps_every_outcome() {
+        use maknae_proto::desired::{Ack, Applied};
+        use maknae_proto::ControlVerb;
         use maknae_security::{Obligation, Verdict};
         let ob = |id: &str| Obligation {
             id: id.into(),
@@ -1238,73 +1280,102 @@ mod tests {
                 Verdict::Indeterminate,
             ]
         };
-        for reason in [
-            "authorization decision circuit breaker open",
-            "authorization decision blocking worker budget exhausted",
-            "authorization decision failed (join)",
-            "authorization decision timed out",
-            "the live baseline changed between admission and decision",
-        ] {
-            for (enrolled, role) in [true, false]
-                .into_iter()
-                .flat_map(|e| [(e, None), (e, Some("user")), (e, Some("adversary"))])
-            {
-                assert_eq!(
-                    control_reply(&ControlOutcome::Unavailable { reason, role }, enrolled),
-                    ControlReply::None,
-                    "{reason}"
-                );
+        let ack = Ack {
+            epoch: 9,
+            received: 4,
+            applied: Applied::Through(3),
+        };
+        let state = ControlVerb::StatePoll {
+            epoch: ack.epoch,
+            received: ack.received,
+            applied: ack.applied,
+        };
+        for verb in [&state] {
+            for reason in [
+                "authorization decision circuit breaker open",
+                "authorization decision blocking worker budget exhausted",
+                "authorization decision failed (join)",
+                "authorization decision timed out",
+                "the live baseline changed between admission and decision",
+            ] {
+                for (enrolled, role) in [true, false]
+                    .into_iter()
+                    .flat_map(|e| [(e, None), (e, Some("user")), (e, Some("adversary"))])
+                {
+                    assert_eq!(
+                        control_reply(
+                            &ControlOutcome::Unavailable { reason, role },
+                            enrolled,
+                            verb
+                        ),
+                        ControlReply::None,
+                        "{reason}"
+                    );
+                }
             }
         }
-        for (enrolled, released, unhonorable) in [
-            (true, ControlReply::Notices, ControlReply::None),
-            (
-                false,
-                ControlReply::Unauthorized,
-                ControlReply::Unauthorized,
-            ),
-        ] {
-            let audit = Verdict::Permit {
-                obligations: vec![ob("audit")],
-            };
+        for (verb, released, contained) in [(
+            &state,
+            ControlReply::State(ack),
+            ControlReply::Contained(ack),
+        )] {
+            for (enrolled, released, unhonorable, contained) in [
+                (true, released, ControlReply::None, contained),
+                (
+                    false,
+                    ControlReply::Unauthorized,
+                    ControlReply::Unauthorized,
+                    ControlReply::Unauthorized,
+                ),
+            ] {
+                let audit = Verdict::Permit {
+                    obligations: vec![ob("audit")],
+                };
+                assert_eq!(
+                    control_reply(&decided(audit, Some("user")), enrolled, verb),
+                    released
+                );
+                let notify = Verdict::Permit {
+                    obligations: vec![ob("notify")],
+                };
+                assert_eq!(
+                    control_reply(&decided(notify, Some("user")), enrolled, verb),
+                    unhonorable
+                );
+                for v in refusals() {
+                    assert_eq!(
+                        control_reply(&decided(v.clone(), Some("adversary")), enrolled, verb),
+                        contained,
+                        "{v:?}"
+                    );
+                }
+            }
+            for v in refusals() {
+                assert_eq!(
+                    control_reply(&decided(v.clone(), Some("user")), false, verb),
+                    ControlReply::Unauthorized,
+                    "{v:?}"
+                );
+                assert_eq!(
+                    control_reply(&decided(v.clone(), None), false, verb),
+                    ControlReply::Unauthorized,
+                    "{v:?}"
+                );
+                assert_eq!(
+                    control_reply(&decided(v.clone(), Some("user")), true, verb),
+                    ControlReply::None,
+                    "{v:?}"
+                );
+                assert_eq!(
+                    control_reply(&decided(v, None), true, verb),
+                    ControlReply::None
+                );
+            }
             assert_eq!(
-                control_reply(&decided(audit, Some("user")), enrolled),
-                released
-            );
-            let notify = Verdict::Permit {
-                obligations: vec![ob("notify")],
-            };
-            assert_eq!(
-                control_reply(&decided(notify, Some("user")), enrolled),
-                unhonorable
-            );
-            assert_eq!(
-                control_reply(&decided(deny(), Some("adversary")), enrolled),
-                ControlReply::Unauthorized
+                control_reply(&decided(deny(), Some("admin")), true, verb),
+                ControlReply::None
             );
         }
-        for v in refusals() {
-            assert_eq!(
-                control_reply(&decided(v.clone(), Some("user")), false),
-                ControlReply::Unauthorized,
-                "{v:?}"
-            );
-            assert_eq!(
-                control_reply(&decided(v.clone(), None), false),
-                ControlReply::Unauthorized,
-                "{v:?}"
-            );
-            assert_eq!(
-                control_reply(&decided(v.clone(), Some("user")), true),
-                ControlReply::None,
-                "{v:?}"
-            );
-            assert_eq!(control_reply(&decided(v, None), true), ControlReply::None);
-        }
-        assert_eq!(
-            control_reply(&decided(deny(), Some("admin")), true),
-            ControlReply::None
-        );
     }
 
     #[test]
@@ -1364,6 +1435,7 @@ mod tests {
             }),
             root: crate::task_store::RootTasker::Person { uid: 1000 },
             start: 0,
+            run: 1,
             addendum: None,
         });
         let tasked = build_authz_request(
@@ -1395,7 +1467,11 @@ mod tests {
         let r = build_control_request(
             2001,
             &hobi,
-            &maknae_proto::ControlVerb::NoticePoll {},
+            &maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            },
             maknae_security::Lane::Local,
         );
         let mut subject = maknae_security::Attributes::new();
@@ -1408,11 +1484,15 @@ mod tests {
         assert_eq!(r.action.0, "agent.control");
         let mut context = maknae_security::Attributes::new();
         context.insert(CONTEXT_DAC_LANE, s("local"));
-        context.insert(CONTEXT_CONTROL_OP, s("notice_poll"));
+        context.insert(CONTEXT_CONTROL_OP, s("state_poll"));
         assert_eq!(r.context.0, context);
         assert_eq!(
-            control_op(&maknae_proto::ControlVerb::NoticePoll {}),
-            "notice_poll"
+            control_op(&maknae_proto::ControlVerb::StatePoll {
+                epoch: 0,
+                received: 0,
+                applied: maknae_proto::desired::Applied::Nothing,
+            }),
+            "state_poll"
         );
     }
 
@@ -1425,6 +1505,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: root.into(),
             start: 0,
+            run: 1,
         };
         let person = stamp_of("users/1000");
         let agent_rooted = stamp_of("agents/hobi");
@@ -1530,6 +1611,7 @@ mod tests {
             tasker: "uid:1000".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let listing = Verb::BoardList {
             before: Some(9),
@@ -1630,6 +1712,7 @@ mod tests {
             tasker: "uid:1002".into(),
             root: "users/1000".into(),
             start: 0,
+            run: 1,
         };
         let facts = crate::conversation::facts::ConversationFacts {
             state: crate::conversation::facts::FactState::Active,

@@ -109,10 +109,20 @@ files = [
   # #609: the task store's binding of each task to its agent and uid, and the
   # submission order (PDP before store); a wrong arm hands an agent another's task.
   "crates/maknae-kernel/src/task.rs",
-  # #746: the agent notice queue's bounds; a wrong arm evicts a queued Stop or floods an agent.
-  "crates/maknae-kernel/src/notice.rs",
   # #628: the task store at rest; a wrong arm resets a counter or loads an unaudited task.
   "crates/maknae-kernel/src/task_store.rs",
+  # #875: what each component must hold stopped, its generation and the cuts it owes; a
+  # wrong arm retires a cut nobody applied, wraps a generation or drops a stored cut.
+  "crates/maknae-kernel/src/desired.rs",
+  "crates/maknae-kernel/src/desired/project.rs",
+  "crates/maknae-kernel/src/desired/store.rs",
+  # #875: the standing link to each member and which of them still answer; a wrong arm
+  # drops a link that still owes a cut, or reports a silent member as answering.
+  "crates/maknae-kernel/src/desired/link.rs",
+  "crates/maknae-kernel/src/desired/status.rs",
+  # #875: the check every kernel start makes on an earlier decision; a wrong arm starts work
+  # under a stopped run, containment or site stop, or names the wrong cause.
+  "crates/maknae-kernel/src/desired/guard.rs",
   # #695: the board store's write-through and cursor rules; a wrong arm loses a post or
   # moves a reader's cursor past a post it was never sent.
   "crates/maknae-kernel/src/board.rs",
@@ -233,6 +243,9 @@ files = [
   # #874: who a control-plane endpoint admits: kernel_only_holds, member_end_holds and the root-owned
   # path rule; a wrong arm admits an agent as the kernel or a planted socket as a member.
   "crates/maknae-vault/src/admit.rs",
+  # #875: a member's standing session and stop state; a wrong arm skips a stop, reports one applied
+  # that is not, or admits work a kept entry refuses.
+  "crates/maknae-vault/src/standing.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
   "crates/maknae-crypto/src/plane_key.rs",
   # PR-J1 Task 4: per-plane SecretID credential-SOURCE resolution (spec §5.1) —
@@ -289,8 +302,11 @@ files = [
   "crates/maknae-proto/src/reach.rs",
   # #695: the board wire types; their decode-time bounds are the refusal control.
   "crates/maknae-proto/src/board.rs",
-  # #746: the agent control channel wire types; the reply cap and the notice bound are the controls.
+  # #746: the agent control channel wire types; the state reply's cap is the control.
   "crates/maknae-proto/src/control.rs",
+  # #875: the desired-state wire; a wrong arm in `covering` runs a stopped unit of work, and the
+  # list bounds are the refusal control.
+  "crates/maknae-proto/src/desired.rs",
   # #770: the one tool verb; unwrap_call's refusals and the kernel signatures are the control.
   "crates/maknae-proto/src/tool.rs",
   # #771: the signed launch's bytes and frame; a defect lets an edited obligation verify.
@@ -526,11 +542,11 @@ files = [
   # #629: the task driver. Reporting a task it did not finish, or working on after
   # the kernel answered Held, is false assurance to the tasker.
   "crates/maknae-agent/src/task_driver.rs",
-  # #746: the driver's halt. A Stop that cuts another task, or a halt that
-  # latches, ends work the kernel never asked to stop.
-  "crates/maknae-agent/src/halt.rs",
-  # #746: the notice poller. A refusal read as a failure keeps a contained agent
-  # working; any other failure read as a refusal holds every task on a blip.
+  # #773: the agent's stops. A stop that does not latch, or an applied reported while
+  # covered work runs or a claim is out, lets the agent act under a stop it acknowledged.
+  "crates/maknae-agent/src/stops.rs",
+  # #746, #875: the state poller. A refusal or an undecodable state read as a passing
+  # failure keeps a contained agent working; any other failure read as one stops every task.
   "crates/maknae-agent/src/notice.rs",
   # #609: task_agent. A wait read as a report, or a report acknowledged before it is
   # stored, tells the tasking model work was done that it cannot use.
@@ -620,11 +636,18 @@ files = [
   # opens a connection maknaed refused, outlives its expiry, or loses its outcome record.
   "bins/maknae-proxy/src/audit.rs",
   "bins/maknae-proxy/src/boot.rs",
+  "bins/maknae-proxy/src/control.rs",
   "bins/maknae-proxy/src/hop.rs",
   "bins/maknae-proxy/src/kernel.rs",
   "bins/maknae-proxy/src/policy.rs",
   "bins/maknae-proxy/src/screen.rs",
   "bins/maknae-proxy/src/tickets.rs",
+  # #875: the deputy's stop state. A wrong arm starts a turn, mint or reach the kernel holds
+  # stopped, leaves a covered one running, or reports a stop applied while it still runs.
+  "bins/maknae-egress/src/turns.rs",
+  # #874, #875: the deputy's control endpoint. A wrong arm serves a stranger's state, lets the
+  # kernel's orders starve its standing session, or applies a state without the seat.
+  "bins/maknae-egress/src/control.rs",
   # #806: the launch helper. A defect serves another uid, admits a launch for a launcher with
   # no open control connection, misses a stop, or holds a credential where it can reach disk.
   "bins/maknae-launch/src/boot.rs",
@@ -743,10 +766,6 @@ files = [
   # — socket I/O, with the DECISION in handle.rs (T1) and the peer-identity
   # check in maknae-io's peer_identity.rs (T1).
   "bins/maknae-egress/src/serve.rs",
-  # #874: the deputy's control-plane endpoint, plane leaf and retirement. T2: socket I/O and
-  # start-up; the admission is maknae-vault's admit.rs (T1), the accept classification
-  # maknae-launch-gate's accept.rs and the revoke's maknae-deputy's mint/admit.rs.
-  "bins/maknae-egress/src/control.rs",
   # #874: the one frame read and write every plane order and relay rides. T2: framing I/O; the
   # frame caps are maknae-proto's launch_wire.rs (T1).
   "crates/maknae-vault/src/framed.rs",
@@ -898,15 +917,15 @@ why = "thin main: env scrub + FIPS install + arg parse + bounds load + uid resol
 
 [[t3]]
 path = "bins/maknae-agentd/src/main.rs"
-why = "#629: thin main: arg parse + runtime + signal listener + config, enrollment and SecretID load + the euid check + mint + wiring into maknae-agent's TaskDriver; every refusal is exit 1, and needs a live Vault and kernel. The driver is T1 in maknae-agent::task_driver, the plane T2 in maknae-loop::agent, the drain T2 in shutdown.rs; the whole wiring short of Vault is exercised by maknae-kernel's tests/agent_daemon.rs. Amended 2026-11-28 (#746): serve spawns the notice poller beside the driver and joins it before it returns; the poller is T1 in maknae-agent::notice, spawn_poller T2 in shutdown.rs"
+why = "#629: thin main: arg parse + runtime + signal listener + config, enrollment and SecretID load + the euid check + mint + wiring into maknae-agent's TaskDriver; every refusal is exit 1, and needs a live Vault and kernel. The driver is T1 in maknae-agent::task_driver, the plane T2 in maknae-loop::agent, the drain T2 in shutdown.rs; the whole wiring short of Vault is exercised by maknae-kernel's tests/agent_daemon.rs. Amended 2026-11-28 (#746): serve spawns the state poller beside the driver and joins it before it returns; the poller is T1 in maknae-agent::notice, spawn_poller T2 in shutdown.rs"
 
 [[t3]]
 path = "bins/maknae-agentd/src/plane_impl.rs"
-why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, next_backoff, task_trust and agent_id are table-tested; mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the notice poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
+why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, next_backoff, task_trust and agent_id are table-tested; mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the state poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
 
 [[t3]]
 path = "bins/maknae-proxy/src/main.rs"
-why = "#566: thin main: arg parse + proxy.yaml load + the _maknae uid resolve + runtime + listener bind + signal-driven drain; every refusal is exit 1, and proxy.yaml must be root-owned, which no unit test can create. The assembly and the bounds and capacity mapping are T1 in boot.rs, exercised end to end against a fake maknaed there"
+why = "#566: thin main: arg parse + proxy.yaml and proxy/plane.yaml load + the _maknae uid and gid resolve + runtime + listener bind + the control socket + signal-driven drain; every refusal is exit 1, and both files must be root-owned, which no unit test can create. The assembly and the bounds and capacity mapping are T1 in boot.rs, exercised end to end against a fake maknaed there; the plane login, the leaf, the control endpoint and the retirement are T1 in control.rs. #875: the order (crypto installed and the plane loaded before anything listens, the leaf minted before the endpoint serves) is pinned by a source-order test in its own test module"
 
 [[t3]]
 path = "bins/maknaed/src/main.rs"
@@ -942,11 +961,19 @@ why = "test-only fixtures shared by the kernel's module test suites (the gate re
 
 [[t3]]
 path = "bins/maknae-proxy/src/test_fakes.rs"
-why = "#566: the fake maknaed and the captured journal shared by maknae-proxy's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod fake`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
+why = "#566: the fake maknaed and the captured journal shared by maknae-proxy's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod fake`); declared under `#[cfg(test)]` in lib.rs, so it has no production regions. #875: also the test PKI and the kernel's end of a standing session"
+
+[[t3]]
+path = "bins/maknae-proxy/src/lib.rs"
+why = "#875: crate rustdoc, module declarations and the test-support re-export only; no executable production regions, same treatment as maknae-launch/src/lib.rs"
+
+[[t3]]
+path = "bins/maknae-proxy/src/control/tests.rs"
+why = "#875: control.rs's test suite, a file of its own so control.rs stays readable; it is `#![cfg(test)]` and declared under `#[cfg(test)]` in control.rs, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-egress/src/test_frames.rs"
-why = "#168: test-only frame fixtures shared by serve.rs's and minting.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
+why = "#168: test-only frame fixtures shared by the crate's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in lib.rs, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-launch/src/ordered/tests.rs"
@@ -1010,7 +1037,7 @@ why = "#470: RealPlane moved from bins/maknae/src/agent.rs as LoopPlane, unchang
 
 [[t3]]
 path = "crates/maknae-loop/src/control.rs"
-why = "#746: the agent's control-channel client: one connection per notice poll over a Dial to control.sock, with no decision of its own. The reply is mapped by maknae_agent::notice::read_reply (T1); the one Control frame it writes, the reply cap, the class check, the handshake bound and the reply wait are pinned against an in-process fake by a_poll_sends_one_control_frame_with_no_task_and_reads_the_notices, an_oversized_reply_is_undecodable, a_reply_of_another_class_is_undecodable, a_closed_connection_with_no_reply_is_undecodable, a_dial_failure_is_a_dial_failure, a_stalled_write_times_out_at_the_read_timeout, a_failed_write_is_a_write_failure, a_handshake_that_never_completes_fails_at_the_handshake_timeout and a_stalled_reply_times_out_within_the_control_wait; against the real kernel by maknae-kernel's tests/agent_daemon.rs"
+why = "#746, #875: the agent's control-channel client: it holds one session over a Dial to control.sock and sends each state poll on it, with no decision of its own. The reply is mapped by maknae_agent::notice::read_reply (T1); the one Control frame it writes, the state cap, the class check, the handshake bound and the reply wait are pinned against an in-process fake by a_poll_sends_one_control_frame_with_its_ack_and_no_task_and_reads_the_state, a_full_state_is_read_and_an_oversized_reply_is_undecodable, a_reply_of_another_class_is_undecodable, an_undecodable_control_frame_is_undecodable, a_connection_closed_before_or_within_its_reply_is_closed_not_undecodable, a_dial_failure_is_a_dial_failure, a_stalled_write_times_out_at_the_read_timeout, a_failed_write_is_a_write_failure, a_handshake_that_never_completes_fails_at_the_handshake_timeout and a_stalled_reply_times_out_within_the_control_wait; against the real kernel by maknae-kernel's tests/agent_daemon.rs"
 
 [[t3]]
 path = "crates/maknae-loop/src/task.rs"
@@ -1196,6 +1223,38 @@ why = "#874: the order server's unit tests, a #[cfg(test)] module in its own fil
 [[t3]]
 path = "crates/maknae-kernel/src/launch_order/tests.rs"
 why = "#874: the ordered launch's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/tests.rs"
+why = "#875: the desired state's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/link/tests.rs"
+why = "#875: the standing links' unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/guard/tests.rs"
+why = "#875: the kernel's start guard's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/status/tests.rs"
+why = "#875: liveness and the control records' unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/task/tests/agents.rs"
+why = "#875: the agents' own sessions in the desired state over a real task store, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/task/tests/cuts.rs"
+why = "#875: the task store's cut tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/task/tests/projections.rs"
+why = "#875: the projection tests over a real task store, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-vault/src/standing/tests.rs"
+why = "#875: the standing session's unit tests, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
 path = "crates/maknae-kernel/src/relay/tests.rs"
@@ -1664,12 +1723,20 @@ path = "crates/maknae-io/src/lib.rs"
 why = "crate rustdoc and re-exports only; no executable production regions, so a [t1] classification hard-fails coverage_check.py's absent-from-coverage check"
 
 [[t3]]
+path = "bins/maknae-egress/src/lib.rs"
+why = "#875: crate rustdoc and module declarations only; no executable production regions — same treatment as bins/maknae-launch/src/lib.rs"
+
+[[t3]]
 path = "bins/maknae-launch/src/lib.rs"
 why = "crate rustdoc and module declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
 
 [[t3]]
 path = "bins/maknae-launch/src/podman/mod.rs"
 why = "#807: module rustdoc and declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
+
+[[t3]]
+path = "crates/maknae-kernel/src/desired/for_test.rs"
+why = "#875: the control plane as boot wires it over the dials a test gives, for the end-to-end tests; compiled only under the test-support feature, as launch_for_test.rs; fixture code with no production regions"
 
 [[t3]]
 path = "crates/maknae-kernel/src/launch_for_test.rs"
@@ -1897,7 +1964,7 @@ why = "#874: a reattach's ticket draw, the same random-source failure as ticket(
 
 [[exception]]
 path = "crates/maknae-kernel/src/launch_order.rs"
-anchor = "Err(no_ticket) => return refuse_decided(stream, trail, &decided, &no_ticket).await,"
+anchor = "Err(no_ticket) => {"
 why = "#874: a ToolRun's ticket draw, the same random-source failure as ticket()'s exception"
 
 [[exception]]

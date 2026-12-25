@@ -7,7 +7,9 @@ use maknae_io::credential::{LaunchCredentials, LockedCredentials, ReceiveError};
 use maknae_io::RamLocks;
 use maknae_io::Zeroizing;
 use maknae_launch_gate::report::Reporter;
-use maknae_launch_gate::{Admitted, Gate, LaunchExit, LaunchInputs, Refusal, ToolOutput};
+use maknae_launch_gate::{
+    Admitted, Gate, LaunchExit, LaunchInputs, Refusal, Registration, ToolOutput,
+};
 use maknae_proto::component::{ComponentEvent, ComponentReport, Resource};
 use maknae_proto::launch_wire::{
     decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
@@ -154,6 +156,16 @@ pub struct Accepted {
     pub credentials: LockedCredentials,
     pub inputs: LaunchInputs,
     pub workspace: Option<OwnedFd>,
+}
+
+/// A launch's frames, read and registered, that the gate has not yet been asked to admit.
+struct Received {
+    stream: std::os::unix::net::UnixStream,
+    reg: Registration,
+    signed: WireObligation,
+    credentials: LockedCredentials,
+    inputs: LaunchInputs,
+    workspace: Option<OwnedFd>,
 }
 
 pub type Frames = (
@@ -401,7 +413,8 @@ impl Shared {
     }
 
     /// Every read of a launch, from its open to its workspace marker, ends by `read_by`: past
-    /// it the connection's read side is shut, so a peer dripping bytes is refused as cut.
+    /// it the connection's read side is shut, so a peer dripping bytes is refused as cut. The
+    /// launch is then admitted once the gate has the kernel's first stop state, or refused.
     async fn launch(self: Arc<Self>, mut stream: UnixStream, open: LaunchOpen, read_by: Instant) {
         let Ok(_slot) = Arc::clone(&self.slots).try_acquire_owned() else {
             let _ = write_async(&mut stream, &refused(LaunchRefusalCode::Busy)).await;
@@ -419,16 +432,22 @@ impl Shared {
             return;
         };
         let shared = Arc::clone(&self);
-        let mut accepting = tokio::task::spawn_blocking(move || shared.accept(stream, open));
-        let accepted = tokio::select! {
-            accepted = &mut accepting => accepted,
+        let mut receiving = tokio::task::spawn_blocking(move || shared.received(stream, open));
+        let received = tokio::select! {
+            received = &mut receiving => received,
             () = tokio::time::sleep_until(read_by) => {
                 let _ = watched.shutdown(std::net::Shutdown::Read);
-                accepting.await
+                receiving.await
             }
         };
         drop(watched);
-        let Ok(Some(accepted)) = accepted else {
+        let Ok(Some(received)) = received else {
+            return;
+        };
+        self.gate.first_state().await;
+        let shared = Arc::clone(&self);
+        let Ok(Some(accepted)) = tokio::task::spawn_blocking(move || shared.accept(received)).await
+        else {
             return;
         };
         let reporter = self.reporter();
@@ -443,11 +462,11 @@ impl Shared {
         .await;
     }
 
-    fn accept(
+    fn received(
         &self,
         mut stream: std::os::unix::net::UnixStream,
         open: LaunchOpen,
-    ) -> Option<Accepted> {
+    ) -> Option<Received> {
         let reg = match self.gate.register(open.launcher, open.seq) {
             Ok(reg) => reg,
             Err(why) => {
@@ -468,6 +487,25 @@ impl Shared {
             let _ = reply(&mut stream, &refused(LaunchRefusalCode::Credentials));
             return None;
         };
+        Some(Received {
+            stream,
+            reg,
+            signed,
+            credentials,
+            inputs,
+            workspace,
+        })
+    }
+
+    fn accept(&self, received: Received) -> Option<Accepted> {
+        let Received {
+            mut stream,
+            reg,
+            signed,
+            credentials,
+            inputs,
+            workspace,
+        } = received;
         let admitted = match self.gate.admit(
             &reg,
             &signed,

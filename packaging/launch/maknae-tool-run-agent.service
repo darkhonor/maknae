@@ -23,6 +23,7 @@ NoNewPrivileges=yes
 SELinuxContext=system_u:system_r:maknae_tool_run_agents_t:s0
 LimitCORE=0
 Restart=always
+RestartSec=5s
 TimeoutStopSec=75
 LoadCredential=maknae-tool-run-agents-approle-id:/etc/maknae/private/maknae-tool-run-agents-approle-id
 LoadCredentialEncrypted=maknae-tool-run-agents-secret-id:/etc/maknae/private/maknae-tool-run-agents-secret-id.cred

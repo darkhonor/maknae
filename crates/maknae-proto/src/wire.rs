@@ -1438,6 +1438,10 @@ pub struct StatusView {
     /// `subjects=<n>` and `kernel_refused=<n>`: counts only, never a uid or name (#165).
     #[serde(default)]
     pub containment: Vec<String>,
+    /// The standing links (#875): `members=<n>`, `lost=<n>` and
+    /// `kernel_channel=<ok|lost>`; counts only, never a member's name.
+    #[serde(default)]
+    pub control: Vec<String>,
 }
 
 /// One subject `bindings.yaml` names (#496). `members` holds its binding (`uid:N`),
@@ -2097,6 +2101,7 @@ mod tests {
                 baseline_pending: vec![],
                 identity_sync: vec![],
                 containment: vec![],
+                control: vec![],
             })),
             None,
         )
@@ -4161,6 +4166,7 @@ mod tests {
         ciborium::into_writer(
             &StatusView {
                 containment: vec!["subjects=1".into(), "kernel_refused=0".into()],
+                control: vec![],
                 ..back
             },
             &mut new,

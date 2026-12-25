@@ -23,6 +23,8 @@ pub trait EnrollmentView: Send + Sync {
             .filter(|uid| self.contained(*uid))
             .collect()
     }
+    /// Every contained uid the load names, person or agent, read from one load.
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32>;
     /// Whether `uid`'s lack of a role may only be a name the load could not resolve.
     fn unresolved(&self, uid: u32) -> bool;
     /// Whether the enrolled agent's own `board:` switch is on.
@@ -127,6 +129,18 @@ impl<B: Baseline> EnrollmentView for SnapshotEnrollment<B> {
             .collect()
     }
 
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        let baseline = self.0.baseline();
+        let (snapshot, principal) = (baseline.snapshot(), baseline.principal().uid);
+        snapshot
+            .subject_entries(principal)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.uid)
+            .filter(|uid| snapshot.contained(*uid, principal))
+            .collect()
+    }
+
     fn unresolved(&self, uid: u32) -> bool {
         let baseline = self.0.baseline();
         baseline
@@ -169,6 +183,10 @@ impl EnrollmentView for FixedEnrollment {
         false
     }
 
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        std::collections::BTreeSet::new()
+    }
+
     fn unresolved(&self, _uid: u32) -> bool {
         false
     }
@@ -198,6 +216,10 @@ impl<V: EnrollmentView> EnrollmentView for Unresolving<V> {
 
     fn contained(&self, uid: u32) -> bool {
         self.0.contained(uid)
+    }
+
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.0.contained_uids()
     }
 
     fn unresolved(&self, uid: u32) -> bool {
@@ -231,6 +253,10 @@ impl<V: EnrollmentView> EnrollmentView for Containing<V> {
         self.1.contains(&uid)
     }
 
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.1.clone()
+    }
+
     fn unresolved(&self, uid: u32) -> bool {
         self.0.unresolved(uid)
     }
@@ -261,6 +287,10 @@ impl<V: EnrollmentView> EnrollmentView for Boarding<V> {
 
     fn contained(&self, uid: u32) -> bool {
         self.0.contained(uid)
+    }
+
+    fn contained_uids(&self) -> std::collections::BTreeSet<u32> {
+        self.0.contained_uids()
     }
 
     fn unresolved(&self, uid: u32) -> bool {
@@ -454,5 +484,16 @@ mod tests {
             );
             assert!(!view.board(&id("suga")), "{wrapper}: unknown");
         }
+    }
+
+    #[test]
+    fn the_snapshot_view_lists_a_contained_person_and_a_contained_enrolled_agent() {
+        let (_g, pdp) = crate::test_fixtures::shipped_composition_with(
+            "",
+            Some("schema_version: 1\nbindings:\n  adversary: [{uid: 4242}, {uid: 2001}]\n"),
+        );
+        let view = SnapshotEnrollment(Arc::new(pdp));
+        assert_eq!(view.agent_uid(&id("hobi")), Some(2001));
+        assert_eq!(view.contained_uids(), [2001, 4242].into());
     }
 }

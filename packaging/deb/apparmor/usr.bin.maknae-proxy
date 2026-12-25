@@ -2,10 +2,10 @@
 # Install to: /etc/apparmor.d/usr.bin.maknae-proxy
 # Reload:     apparmor_parser -r /etc/apparmor.d/usr.bin.maknae-proxy
 #
-# The Debian analog of maknae_proxy_t in packaging/common/maknae.te. It holds no
-# credential and decides nothing: it reads its own configuration, asks maknaed
-# over the proxy socket, resolves names and opens the connections maknaed
-# admitted.
+# The Debian analog of maknae_proxy_t in packaging/common/maknae.te. It decides
+# nothing: it reads its own configuration, logs in to Vault with its own
+# SecretID, asks maknaed over the proxy socket, accepts maknaed's control
+# connections, resolves names and opens the connections maknaed admitted.
 
 #include <tunables/global>
 
@@ -17,6 +17,10 @@ profile maknae-proxy /usr/bin/maknae-proxy {
 
   /etc/maknae/                           r,
   /etc/maknae/proxy.yaml                 r,
+  /etc/maknae/proxy/                     r,
+  /etc/maknae/proxy/**                   r,
+  @{run}/credentials/maknae-proxy.service/   r,
+  @{run}/credentials/maknae-proxy.service/** r,
 
   @{run}/maknae/                         r,
   @{run}/maknae/proxy.sock               rw,
@@ -28,7 +32,7 @@ profile maknae-proxy /usr/bin/maknae-proxy {
   network inet stream,
   network inet6 stream,
   network unix stream,
-  unix (create, connect, send, receive, getattr, setopt, getopt, shutdown) type=stream,
+  unix (create, bind, listen, accept, connect, send, receive, getattr, setopt, getopt, shutdown) type=stream,
 
   deny @{HOME}/** rwklx,
   deny /home/** rwklx,

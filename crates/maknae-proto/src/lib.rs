@@ -4,6 +4,7 @@ mod bytes;
 pub mod component;
 mod control;
 mod conversation;
+pub mod desired;
 mod egress_frame;
 mod egress_order;
 mod error;

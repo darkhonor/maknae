@@ -24,17 +24,9 @@
 //! Thin by design (T3, the `bins/maknaed` precedent): the decision is in
 //! `handle`, the I/O in `serve`, the socket in `listen`.
 
-mod capacity;
-mod control;
-mod listen;
-mod minting;
-mod opener;
-mod reach;
-mod serve;
-#[cfg(test)]
-mod test_frames;
-
 use maknae_deputy::call;
+use maknae_egress::turns::{Turn, Turns};
+use maknae_egress::{capacity, control, listen, minting, opener, serve};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -155,6 +147,7 @@ fn main() {
         Err(e) => fail(format!("the kernel's admission: {e}")),
     };
     let bounds = Arc::new(bounds);
+    let turns = Turns::default();
     let frames = minting::frames(
         mint_state,
         minting::Wiring {
@@ -163,6 +156,7 @@ fn main() {
             bounds: Arc::clone(&bounds),
             egress_dir,
             rt: rt.handle().clone(),
+            turns,
         },
     );
 
@@ -213,6 +207,7 @@ fn main() {
         Arc::new(control::Control::new(
             kernel,
             frames.mint.clone(),
+            frames.turns.clone(),
             Arc::clone(&say),
             control::ORDER_WITHIN,
         )),
@@ -226,12 +221,10 @@ fn main() {
     // I/O and the accept loop are `serve`, and all are tested.
     let handle = rt.handle().clone();
     let call_bounds = call::CallBounds::from_bounds(&bounds);
-    let fulfil = move |admitted: &maknae_deputy::handle::Admitted<'_>| {
-        handle
-            .block_on(call::fulfil(admitted, &*opener, call_bounds, &mut |l| {
-                eprintln!("{l}")
-            }))
-            .map_err(serve::serve_error)
+    let fulfil = move |admitted: &maknae_deputy::handle::Admitted<'_>, turn: &Turn| {
+        serve::fulfil_until_cut(&handle, admitted, turn, &*opener, call_bounds, &mut |l| {
+            eprintln!("{l}")
+        })
     };
     serve::accept_loop(
         listener,
@@ -250,8 +243,7 @@ mod tests {
     /// The deputy's and the Agent Daemon's units each carry EVERY `[Service]`
     /// line maknaed's unit carries, except a NAMED set that differs by design,
     /// and none carries the two directives maknaed's unit records as a measured
-    /// SIGSYS crash-loop for aws-lc-fips — the module all three binaries install
-    /// at start. Derived from the daemon's file, not an allowlist: a directive
+    /// SIGSYS crash-loop for aws-lc-fips. Derived from the daemon's file, not an allowlist: a directive
     /// added to maknaed.service is held to both by default (review round 6; the
     /// first version of this test was an allowlist that already missed
     /// `AmbientCapabilities=`). Lines are trimmed, as systemd trims them.
@@ -381,7 +373,7 @@ mod tests {
             "control::until_ended",
             "(client, serving, stop, &say)"
         ));
-        let mapped = at(concat!(".map_err(serve::", "serve_error)"));
+        let mapped = at(concat!("serve::fulfil_until_", "cut(&handle, "));
         assert!(scrub < fips, "the scrub must precede the FIPS install");
         assert!(scrub < seal, "the scrub must precede reading the seal key");
         assert!(
@@ -421,7 +413,7 @@ mod tests {
         );
         assert!(
             listener < mapped,
-            "the accept loop maps fulfil failures through serve::serve_error"
+            "the accept loop's provider call is serve::fulfil_until_cut, which maps its failures"
         );
     }
 

@@ -179,7 +179,7 @@ resource "vault_policy" "maknae_kernel" {
 # addresses auth methods under `auth/<mount>` — omitting the prefix 403s every
 # enroll op). The PKI issuer path takes NO prefix (secret engines mount at root),
 # mirroring how maknae_kernel/maknae_user interpolate the int-mount path.
-# The maknaed paths carry no `list` (§4.5); the egress `secret-id` path keeps `list` because enroll's rotation reconciles orphaned SecretID accessors, as the agent policy does.
+# The maknaed paths carry no `list` (§4.5); the egress, runner and proxy `secret-id` paths keep `list` because enroll's rotation reconciles orphaned SecretID accessors, as the agent policy does.
 resource "vault_policy" "maknae_enroll" {
   name   = "maknae-enroll"
   policy = <<-EOT
@@ -196,6 +196,9 @@ resource "vault_policy" "maknae_enroll" {
     path "auth/${var.runner_approle_path}/role/maknae-tool-run-agents/role-id"                    { capabilities = ["read"] }
     path "auth/${var.runner_approle_path}/role/maknae-tool-run-agents/secret-id"                  { capabilities = ["create", "update", "list"] }
     path "auth/${var.runner_approle_path}/role/maknae-tool-run-agents/secret-id-accessor/destroy" { capabilities = ["update"] }
+    path "auth/${var.proxy_approle_path}/role/maknae-proxy/role-id"                    { capabilities = ["read"] }
+    path "auth/${var.proxy_approle_path}/role/maknae-proxy/secret-id"                  { capabilities = ["create", "update", "list"] }
+    path "auth/${var.proxy_approle_path}/role/maknae-proxy/secret-id-accessor/destroy" { capabilities = ["update"] }
   EOT
 }
 

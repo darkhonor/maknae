@@ -1,10 +1,11 @@
 //! The kernel's orders to a launch member (#874). The order connection is control plane: the
 //! kernel sends one `RunUp::Order` (the workspace descriptor rides it) or `RunUp::Reattach`, then
-//! `Stop` or `Delivered`, and the member answers `RunDown`; no field on it carries tool input,
-//! output or free text. The relay socket is data plane: the kernel sends `RelayAttach`, then the
-//! credential frame and `LaunchInputsWire` for a fresh order, and the member sends `RunOutput`.
-//! Each frame is a big-endian `u32` length, then exactly that much CBOR.
+//! `Stop`, `Cut` or `Delivered`, and the member answers `RunDown`; no field on it carries tool
+//! input, output or free text. The relay socket is data plane: the kernel sends `RelayAttach`,
+//! then the credential frame and `LaunchInputsWire` for a fresh order, and the member sends
+//! `RunOutput`. Each frame is a big-endian `u32` length, then exactly that much CBOR.
 use crate::component::{NotStartedCause, ReportText, RuntimeStep};
+use crate::desired::WorkScope;
 use crate::launch::{InvocationId, LAUNCH_FRAME_MAX};
 use crate::launch_wire::{Framed, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX};
 use crate::{Bytes, ProxyIdentityHex, WireObligation};
@@ -13,7 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const RELAY_TICKET_LEN: usize = 32;
 /// `RunUp::Order`'s CBOR around its obligation, with both identities present.
-pub const RUN_ORDER_ENVELOPE: usize = 231;
+pub const RUN_ORDER_ENVELOPE: usize = 328;
 pub const RUN_UP_MAX: usize = LAUNCH_FRAME_MAX + RUN_ORDER_ENVELOPE;
 /// `RunDown::Held`'s CBOR around its obligation, with the longest exit and step.
 pub const RUN_DOWN_ENVELOPE: usize = 83;
@@ -108,10 +109,12 @@ pub struct RunOrder {
     pub pull: Option<ProxyIdentityHex>,
     pub proxy: Option<ProxyIdentityHex>,
     pub ticket: RelayTicket,
+    pub scope: WorkScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(clippy::large_enum_variant)]
 pub enum RunUp {
     Order(RunOrder),
     Reattach {
@@ -120,6 +123,10 @@ pub enum RunUp {
     },
     Delivered,
     Stop,
+    /// The member's standing session, not an order.
+    Control,
+    /// Ends the launch at once, with no grace, as a stop state's cut does (#875).
+    Cut,
 }
 
 /// Where a launch that did not start failed, without the runtime's text.
@@ -206,6 +213,7 @@ impl Framed for RunOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desired::TaskRun;
     use crate::launch_wire::{decode_frame, encode_frame};
     use crate::WireAttr;
     use ciborium::Value;
@@ -243,6 +251,26 @@ mod tests {
         ob
     }
 
+    /// The widest scope the wire admits: an agent's, for a cited task.
+    fn widest_scope() -> WorkScope {
+        WorkScope {
+            uid: u32::MAX,
+            agent: Some("a".repeat(crate::board::AGENT_ID_MAX_BYTES)),
+            task: Some(TaskRun {
+                task: crate::TaskId([0xff; 16]),
+                run: u64::MAX,
+            }),
+        }
+    }
+
+    fn persons_scope() -> WorkScope {
+        WorkScope {
+            uid: 1000,
+            agent: None,
+            task: None,
+        }
+    }
+
     fn order(obligation: WireObligation) -> RunUp {
         RunUp::Order(RunOrder {
             invocation: InvocationId([0x87; 16]),
@@ -250,6 +278,7 @@ mod tests {
             pull: Some(identity()),
             proxy: Some(identity()),
             ticket: ticket(4),
+            scope: widest_scope(),
         })
     }
 
@@ -272,7 +301,7 @@ mod tests {
         exits
     }
 
-    const CODES: [LaunchRefusalCode; 23] = [
+    const CODES: [LaunchRefusalCode; 24] = [
         LaunchRefusalCode::BadSignature,
         LaunchRefusalCode::Replayed,
         LaunchRefusalCode::Expired,
@@ -296,6 +325,7 @@ mod tests {
         LaunchRefusalCode::Runtime,
         LaunchRefusalCode::Confine,
         LaunchRefusalCode::Unhardened,
+        LaunchRefusalCode::Stopped,
     ];
 
     const STEPS: [RuntimeStep; 13] = [
@@ -356,6 +386,7 @@ mod tests {
                 pull: None,
                 proxy: None,
                 ticket: ticket(9),
+                scope: persons_scope(),
             }),
             RunUp::Reattach {
                 invocation: InvocationId([2; 16]),
@@ -363,6 +394,8 @@ mod tests {
             },
             RunUp::Delivered,
             RunUp::Stop,
+            RunUp::Control,
+            RunUp::Cut,
         ]
     }
 
@@ -427,9 +460,17 @@ mod tests {
 
     /// Every unit-variant name that may appear as a text value on the order connection.
     fn names() -> Vec<String> {
-        let mut names: Vec<String> = ["Accepted", "Unknown", "Delivered", "Stop", "Stopped"]
-            .map(String::from)
-            .to_vec();
+        let mut names: Vec<String> = [
+            "Accepted",
+            "Unknown",
+            "Delivered",
+            "Stop",
+            "Stopped",
+            "Control",
+            "Cut",
+        ]
+        .map(String::from)
+        .to_vec();
         for code in CODES {
             names.push(cbor_text(&code));
         }
@@ -466,6 +507,14 @@ mod tests {
                     if k.as_text() == Some("obligation") {
                         continue;
                     }
+                    if k.as_text() == Some("scope") {
+                        let mut buf = Vec::new();
+                        ciborium::into_writer(v, &mut buf).unwrap();
+                        if ciborium::from_reader::<WorkScope, _>(buf.as_slice()).is_err() {
+                            found.push("an unreadable scope".into());
+                        }
+                        continue;
+                    }
                     walk(v, names, found);
                 }
             }
@@ -497,15 +546,17 @@ mod tests {
                 pull,
                 proxy,
                 ticket,
+                scope,
             }) => {
                 let _: (InvocationId, WireObligation) = (invocation, obligation);
                 let _: (Option<ProxyIdentityHex>, Option<ProxyIdentityHex>) = (pull, proxy);
                 let _: RelayTicket = ticket;
+                let _: WorkScope = scope;
             }
             RunUp::Reattach { invocation, ticket } => {
                 let _: (InvocationId, RelayTicket) = (invocation, ticket);
             }
-            RunUp::Delivered | RunUp::Stop => {}
+            RunUp::Delivered | RunUp::Stop | RunUp::Control | RunUp::Cut => {}
         }
         match down {
             RunDown::Accepted | RunDown::Unknown => {}
@@ -548,6 +599,24 @@ mod tests {
             bytes: Bytes::new(Zeroizing::new(b"sentinel".to_vec())),
         };
         assert_eq!(payloads(&chunk), ["a 8-byte payload"]);
+    }
+
+    #[test]
+    fn an_order_without_a_scope_does_not_decode() {
+        let mut body = Vec::new();
+        ciborium::into_writer(&order(obligation_of(3)), &mut body).unwrap();
+        let mut v: Value = ciborium::from_reader(body.as_slice()).unwrap();
+        let Value::Map(outer) = &mut v else {
+            panic!("not a map: {v:?}");
+        };
+        let Value::Map(fields) = &mut outer[0].1 else {
+            panic!("not a map: {outer:?}");
+        };
+        fields.retain(|(k, _)| k.as_text() != Some("scope"));
+        let mut without = Vec::new();
+        ciborium::into_writer(&v, &mut without).unwrap();
+        let refused = ciborium::from_reader::<RunUp, _>(without.as_slice()).unwrap_err();
+        assert!(refused.to_string().contains("scope"), "{refused}");
     }
 
     #[test]

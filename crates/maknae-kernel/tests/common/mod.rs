@@ -198,19 +198,27 @@ impl Authorizer for PanickingName {
 /// An `AuditEmit` that records every append and fails exactly the Nth one
 /// (`fail == 0` never fails). The failure is injected AFTER the push, so the
 /// failed record is still visible in `snapshot()`.
+type During = Box<dyn FnOnce() + Send>;
+
 pub struct Records {
     records: Mutex<Vec<maknae_audit_append::AuditRecord>>,
     fail: usize,
+    during: Mutex<Option<(String, During)>>,
 }
 impl Records {
     pub fn new(fail: usize) -> Arc<Self> {
         Arc::new(Self {
             records: Mutex::new(Vec::new()),
             fail,
+            during: Mutex::new(None),
         })
     }
     pub fn snapshot(&self) -> Vec<maknae_audit_append::AuditRecord> {
         self.records.lock().unwrap().clone()
+    }
+    /// Runs `then` while the first record whose reason is `reason` is being appended.
+    pub fn during(&self, reason: &str, then: impl FnOnce() + Send + 'static) {
+        *self.during.lock().unwrap() = Some((reason.to_owned(), Box::new(then)));
     }
 }
 impl AuditEmit for Records {
@@ -218,6 +226,16 @@ impl AuditEmit for Records {
         &self,
         record: &maknae_audit_append::AuditRecord,
     ) -> impl std::future::Future<Output = Result<(), AuditError>> + Send {
+        let due = {
+            let mut during = self.during.lock().unwrap();
+            match &*during {
+                Some((reason, _)) if *reason == record.outcome.reason => during.take(),
+                Some(_) | None => None,
+            }
+        };
+        if let Some((_, then)) = due {
+            then();
+        }
         let mut records = self.records.lock().unwrap();
         records.push(record.clone());
         let fail = records.len() == self.fail;
@@ -604,6 +622,10 @@ impl Fixture {
         *self.daemon.pulls.launch.write().unwrap() = Arc::new(file);
         self
     }
+    pub fn with_view(mut self, view: Arc<dyn maknae_kernel::EnrollmentView>) -> Self {
+        self.daemon.view = view;
+        self
+    }
     pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
         self.signer = Some(signer);
         self
@@ -962,7 +984,7 @@ impl Fixture {
             self.take_turns,
         )
     }
-    fn admission(&self) -> maknae_kernel::AgentAdmission {
+    pub fn admission(&self) -> maknae_kernel::AgentAdmission {
         let mut admission = self.daemon.clone();
         if let Some(signer) = &self.signer {
             admission.signer = Arc::clone(signer);
@@ -991,6 +1013,44 @@ impl Fixture {
             + 'static,
     {
         let (client, server) = tokio::io::duplex(65536);
+        let task = self.serve_on(
+            server,
+            session,
+            authz,
+            live,
+            fds,
+            records,
+            config,
+            egress,
+            attempt_caps,
+            turn,
+        );
+        (client, task)
+    }
+    /// One connection served by the real kernel over `server`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve_on<S, P>(
+        &self,
+        server: S,
+        session: Arc<maknae_kernel::SessionRecord>,
+        authz: Arc<P>,
+        live: Arc<maknae_kernel::LiveConfig>,
+        fds: maknae_io::DelegatedFds,
+        records: Arc<impl AuditEmit + Send + Sync + 'static>,
+        config: maknae_config::TransportConfig,
+        egress: Arc<dyn maknae_kernel::Egress>,
+        attempt_caps: maknae_kernel::AttemptCaps,
+        turn: bool,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        P: maknae_security::Authorizer
+            + maknae_kernel::SensitiveNow
+            + maknae_kernel::CatalogNow
+            + Send
+            + Sync
+            + 'static,
+    {
         let served = maknae_kernel::handle_with_attempt_caps(
             server,
             Some("spiffe://d/plane/cli".into()),
@@ -1020,7 +1080,7 @@ impl Fixture {
             };
             served.await
         });
-        (client, task)
+        task
     }
     /// One request served as `start` serves it, under a kernel whose stop is `stop`.
     pub fn start_until_stopped(
@@ -2631,4 +2691,49 @@ impl<P: maknae_kernel::SensitiveNow> maknae_kernel::SensitiveNow for OtherBoard<
     fn sensitive_now(&self) -> std::sync::Arc<maknae_config::SensitiveList> {
         self.inner.sensitive_now()
     }
+}
+
+/// A plane TLS connection over a Unix socket: the front end's end, the kernel's end, and the
+/// socket's directory.
+pub async fn tls_pair(
+    ca: &maknae_vault::test_pki::TestCa,
+) -> (
+    maknae_vault::AuthenticatedStream,
+    maknae_vault::AuthenticatedStream,
+    tempfile::TempDir,
+) {
+    use maknae_crypto::rcgen;
+    use maknae_vault::{
+        Audience, ControlTrust, Plane, PlaneConnector, PlaneListener, SanRule, ServerIdentity,
+    };
+    maknae_crypto::init().unwrap();
+    let td = maknae_vault::test_pki::TRUST_DOMAIN;
+    let int = ca.intermediate("maknae-int-front", &rcgen::PKCS_ML_DSA_87);
+    let trust = ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("front.sock");
+    let (chain, key) = int.leaf_der(&Plane::Kernel.uri_san(td), &rcgen::PKCS_ML_DSA_87);
+    let front = Plane::Runner(Audience::People);
+    let bound = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let listener = PlaneListener::control_from_inherited(
+        OwnedFd::from(bound),
+        ServerIdentity::from_leaf_for_test(chain, key),
+        Arc::clone(&trust),
+        SanRule::for_plane(front, td),
+    )
+    .unwrap();
+    let accepting = tokio::spawn(async move {
+        let (raw, creds) = listener.accept_raw().await.unwrap();
+        listener
+            .finish_handshake(raw, creds, Duration::from_secs(5))
+            .await
+            .unwrap()
+    });
+    let (chain, key) = int.leaf_der(&front.uri_san(td), &rcgen::PKCS_ML_DSA_87);
+    let expect = SanRule::for_plane(Plane::Kernel, td);
+    let client = PlaneConnector::connect_control_as_for_test(&path, chain, key, &trust, expect)
+        .await
+        .unwrap();
+    let server = accepting.await.unwrap();
+    (client, server, dir)
 }

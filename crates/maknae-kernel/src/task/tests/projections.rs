@@ -1,0 +1,691 @@
+//! The projections and their retirement, from the facts of a real `TaskStore`.
+use super::cuts::{apply_all, control, idle, over_control, run, sub_task, three, working_task};
+use super::*;
+use crate::desired::{Component, Desired};
+use crate::enrollment::{Containing, Load};
+use crate::task_store::{name_of, MemTaskBlobs};
+use maknae_proto::desired::{AgentResource, Resource};
+use std::time::Duration;
+
+struct Wired {
+    tasks: MemTaskBlobs,
+    cuts: MemTaskBlobs,
+    desired: Arc<Desired>,
+    store: TaskStore,
+}
+
+fn wired(held: &[Component]) -> Wired {
+    let tasks = MemTaskBlobs::default();
+    let (cuts, desired) = control();
+    desired.reconcile(held.iter().cloned().collect());
+    let store = over_control(&tasks, &desired);
+    Wired {
+        tasks,
+        cuts,
+        desired,
+        store,
+    }
+}
+
+fn of(uids: &[u32]) -> Containing<FixedEnrollment> {
+    Containing(three(), uids.iter().copied().collect())
+}
+
+fn stopped_of(d: &Desired, c: &Component) -> BTreeSet<Resource> {
+    d.member(c)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn task_of(t: TaskId, r: u64) -> Resource {
+    Resource::Task(run(t, r))
+}
+
+fn components() -> Vec<Component> {
+    vec![
+        Component::agent_named("hobi"),
+        Component::agent_named("jin"),
+        Component::helper_named("hobi"),
+        Component::helper_named("jin"),
+        Component::Runner(maknae_vault::Audience::People),
+        Component::Runner(maknae_vault::Audience::Agents),
+        Component::PersonHelper(BOB),
+        Component::PersonHelper(1001),
+        Component::Egress,
+        Component::Proxy,
+    ]
+}
+
+/// T1, BOB's task for hobi, and T2, hobi's for jin under it, both working.
+fn bobs_chain(store: &TaskStore) -> (TaskId, TaskId) {
+    let t1 = working_task(store, Tasker::Uid(BOB));
+    let t2 = sub_task(store, ("hobi", HOBI), t1, ("jin", JIN));
+    store.start_for_test(&t2);
+    (t1, t2)
+}
+
+#[test]
+fn containing_a_person_projects_their_working_tasks_as_tasker_and_as_root() {
+    let w = wired(&components());
+    let (t1, t2) = bobs_chain(&w.store);
+    let v = of(&[BOB]);
+    w.store.mark_unenrolled(&v);
+    w.desired.refresh(&w.store, &v);
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [task_of(t1, 1), task_of(t2, 1), Resource::User(BOB)].into()
+    );
+    assert_eq!(
+        stopped_of(&w.desired, &Component::helper_named("hobi")),
+        [task_of(t1, 1)].into()
+    );
+    assert_eq!(
+        stopped_of(&w.desired, &Component::helper_named("jin")),
+        [task_of(t2, 1)].into()
+    );
+}
+
+#[test]
+fn containing_an_agent_projects_its_open_tasks_and_its_tasks_as_tasker() {
+    let w = wired(&components());
+    let (t1, t2) = bobs_chain(&w.store);
+    let queued = held_by(&w.store, Tasker::Uid(BOB));
+    let v = of(&[HOBI]);
+    w.store.mark_unenrolled(&v);
+    w.desired.refresh(&w.store, &v);
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [
+            task_of(t1, 1),
+            task_of(t2, 1),
+            Resource::Agent("hobi".into())
+        ]
+        .into()
+    );
+    assert_eq!(
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
+            .stopped,
+        [AgentResource::Task(run(t1, 1)), AgentResource::Agent]
+    );
+    assert_eq!(
+        *w.desired
+            .agent(&id("jin"), Component::test_uid("jin"))
+            .unwrap()
+            .stopped,
+        [AgentResource::Task(run(t2, 1))]
+    );
+    assert_eq!(w.store.hold_mark(&queued), Some(Contained::Agent));
+    assert!(stopped_of(
+        &w.desired,
+        &Component::Runner(maknae_vault::Audience::People)
+    )
+    .is_empty());
+}
+
+#[test]
+fn containing_the_agent_of_a_closed_task_projects_nothing_for_it() {
+    let w = wired(&components());
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    w.store
+        .report(&t, &id("hobi"), HOBI, text("done"), None)
+        .unwrap();
+    let v = of(&[HOBI]);
+    w.store.mark_unenrolled(&v);
+    w.store.close_all_due();
+    w.desired.refresh(&w.store, &v);
+    assert_eq!(w.store.record(&t).unwrap().state, TaskState::Reported);
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [Resource::Agent("hobi".into())].into()
+    );
+    assert_eq!(
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
+            .stopped,
+        [AgentResource::Agent]
+    );
+}
+
+#[test]
+fn an_agents_projection_never_holds_a_user() {
+    let w = wired(&components());
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    let v = of(&[BOB, 1001]);
+    w.store.mark_unenrolled(&v);
+    w.desired.refresh(&w.store, &v);
+    assert_eq!(
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
+            .stopped,
+        [AgentResource::Task(run(t, 1))]
+    );
+    for c in [
+        Component::Runner(maknae_vault::Audience::People),
+        Component::Egress,
+        Component::Proxy,
+    ] {
+        let got = stopped_of(&w.desired, &c);
+        assert!(
+            got.contains(&Resource::User(BOB)) && got.contains(&Resource::User(1001)),
+            "{c:?}"
+        );
+    }
+}
+
+#[test]
+fn a_helpers_projection_is_its_agents_and_names_no_person() {
+    let w = wired(&components());
+    let (t1, t2) = bobs_chain(&w.store);
+    let v = of(&[BOB]);
+    w.store.mark_unenrolled(&v);
+    w.desired.refresh(&w.store, &v);
+    for (helper, t) in [("hobi", t1), ("jin", t2)] {
+        assert_eq!(
+            stopped_of(&w.desired, &Component::helper_named(helper)),
+            [task_of(t, 1)].into(),
+            "{helper}"
+        );
+    }
+    assert!(stopped_of(
+        &w.desired,
+        &Component::Runner(maknae_vault::Audience::Agents)
+    )
+    .iter()
+    .all(|r| matches!(r, Resource::Task(_))));
+}
+
+#[test]
+fn a_persons_helper_is_told_only_of_its_own_uid() {
+    let w = wired(&components());
+    bobs_chain(&w.store);
+    let v = of(&[BOB, 1001]);
+    w.store.mark_unenrolled(&v);
+    w.desired.refresh(&w.store, &v);
+    for uid in [BOB, 1001] {
+        assert_eq!(
+            stopped_of(&w.desired, &Component::PersonHelper(uid)),
+            [Resource::User(uid)].into()
+        );
+    }
+}
+
+#[test]
+fn a_cut_leaves_only_the_component_that_applied_it_and_the_store_when_all_have() {
+    let w = wired(&[Component::Egress, Component::Proxy]);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    w.store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    w.desired.refresh(&w.store, &three());
+    apply_all(&w.desired, &Component::Egress, 1);
+    assert!(stopped_of(&w.desired, &Component::Egress).is_empty());
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Proxy),
+        [task_of(t, 1)].into()
+    );
+    w.desired.refresh(&w.store, &three());
+    assert_eq!(w.desired.stored_cuts().len(), 1);
+    apply_all(&w.desired, &Component::Proxy, 1);
+    w.desired.refresh(&w.store, &three());
+    assert!(w.desired.stored_cuts().is_empty());
+    w.desired.save().unwrap();
+    let again = Desired::open(Box::new(w.cuts.clone()), 2).unwrap();
+    assert!(again.stored_cuts().is_empty());
+}
+
+#[test]
+fn a_stop_acknowledged_by_its_tasker_while_a_component_is_owed_keeps_the_cut_for_it() {
+    let w = wired(&[Component::Egress]);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    w.store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    let rseq = w.store.record(&t).unwrap().rseq.unwrap();
+    w.store
+        .acknowledge(&Tasker::Uid(BOB), &id("hobi"), rseq)
+        .unwrap();
+    assert!(w.store.record(&t).is_none(), "the record is gone");
+    w.desired.refresh(&w.store, &three());
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [task_of(t, 1)].into()
+    );
+    assert_eq!(w.desired.stored_cuts().len(), 1);
+}
+
+#[test]
+fn a_release_while_a_component_is_owed_keeps_the_cut_and_does_not_cover_the_resumed_run() {
+    let w = wired(&[Component::Egress]);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    hold(&w.store, &[BOB]);
+    w.desired.refresh(&w.store, &containing(&[BOB]));
+    w.store.release(&t, &containing(&[])).unwrap();
+    assert_eq!(run_delivered(&w.store), 2);
+    w.desired.refresh(&w.store, &containing(&[]));
+    let got = stopped_of(&w.desired, &Component::Egress);
+    assert_eq!(got, [task_of(t, 1)].into(), "the cut, not the resumed run");
+    let resumed = crate::desired::Cut {
+        ordinal: 0,
+        run: run(t, 2),
+        agent: id("hobi"),
+        cause: CutCause::Close(TaskClose::Stopped),
+        owed: BTreeSet::new(),
+    };
+    assert!(!crate::desired::Projection::Member(got).covers(&resumed));
+}
+
+#[test]
+fn a_held_task_stays_in_every_projection_while_it_is_held_even_once_applied() {
+    let held = [
+        Component::agent_named("hobi"),
+        Component::helper_named("hobi"),
+        Component::Runner(maknae_vault::Audience::Agents),
+        Component::Egress,
+        Component::Proxy,
+    ];
+    let w = wired(&held);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    hold(&w.store, &[BOB]);
+    w.desired.refresh(&w.store, &containing(&[BOB]));
+    for c in &held {
+        let g = w.desired.member(c).unwrap().borrow().generation;
+        let ack = maknae_proto::desired::Ack {
+            epoch: 1,
+            received: g,
+            applied: maknae_proto::desired::Applied::Through(g),
+        };
+        w.desired.acknowledged(c, &ack);
+    }
+    w.desired.refresh(&w.store, &containing(&[BOB]));
+    assert_eq!(w.store.record(&t).unwrap().state, TaskState::Held);
+    for c in held
+        .iter()
+        .filter(|c| !matches!(c, Component::Agent { .. }))
+    {
+        assert!(stopped_of(&w.desired, c).contains(&task_of(t, 1)), "{c:?}");
+    }
+    assert_eq!(
+        *w.desired
+            .agent(&id("hobi"), Component::test_uid("hobi"))
+            .unwrap()
+            .stopped,
+        [AgentResource::Task(run(t, 1))]
+    );
+    assert!(
+        w.desired.stored_cuts().is_empty(),
+        "the cut itself is retired"
+    );
+}
+
+#[test]
+fn a_cut_whose_removed_record_is_still_exposed_has_not_landed() {
+    let w = wired(&[]);
+    let (t1, t2) = bobs_chain(&w.store);
+    w.store.mark_unenrolled(&view(&[("jin", JIN)]));
+    w.tasks.stick(Some(name_of(&t2)));
+    w.store.close_all_due();
+    assert!(w.store.record(&t2).is_none(), "taken back from memory");
+    assert!(w.tasks.has(&name_of(&t2)), "still on disk");
+    w.desired.refresh(&w.store, &three());
+    let cut_of_t2 = |d: &Desired| d.stored_cuts().iter().any(|(r, _)| r.task == t2);
+    assert!(cut_of_t2(&w.desired), "kept while the record is exposed");
+    w.tasks.stick(None);
+    w.store.pass();
+    assert!(!w.tasks.has(&name_of(&t2)));
+    w.desired.refresh(&w.store, &three());
+    assert!(!cut_of_t2(&w.desired));
+    assert_eq!(closed(&w.store, &t1), Some(TaskClose::AgentGone));
+}
+
+#[test]
+fn lifting_a_containment_removes_the_person_and_keeps_their_held_tasks() {
+    let w = wired(&[Component::Egress]);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    hold(&w.store, &[BOB]);
+    w.desired.refresh(&w.store, &containing(&[BOB]));
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [task_of(t, 1), Resource::User(BOB)].into()
+    );
+    w.store.mark_unenrolled(&containing(&[]));
+    w.desired.refresh(&w.store, &containing(&[]));
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [task_of(t, 1)].into()
+    );
+}
+
+#[test]
+fn a_held_release_is_a_new_generation_without_the_task_once_its_cut_is_applied() {
+    let w = wired(&[Component::Egress, Component::Proxy]);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    hold(&w.store, &[BOB]);
+    w.desired.refresh(&w.store, &containing(&[]));
+    apply_all(&w.desired, &Component::Egress, 1);
+    let before = w
+        .desired
+        .member(&Component::Egress)
+        .unwrap()
+        .borrow()
+        .generation;
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [task_of(t, 1)].into()
+    );
+    w.store.release(&t, &containing(&[])).unwrap();
+    w.desired.refresh(&w.store, &containing(&[]));
+    let after = w
+        .desired
+        .member(&Component::Egress)
+        .unwrap()
+        .borrow()
+        .clone();
+    assert!(after.generation > before);
+    assert!(after.stopped.is_empty());
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Proxy),
+        [task_of(t, 1)].into()
+    );
+}
+
+/// A reload lands while the first reading is taken: that reading saw nobody contained.
+struct Reloading {
+    base: FixedEnrollment,
+    load: Mutex<(Arc<u8>, bool)>,
+}
+
+impl EnrollmentView for Reloading {
+    fn agent_uid(&self, id: &AgentId) -> Option<u32> {
+        self.base.agent_uid(id)
+    }
+    fn agents(&self) -> Vec<(AgentId, u32)> {
+        self.base.agents()
+    }
+    fn is_enrolled(&self, uid: u32) -> bool {
+        self.base.is_enrolled(uid)
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.contained_uids().contains(&uid)
+    }
+    fn contained_uids(&self) -> BTreeSet<u32> {
+        let mut load = self.load.lock().unwrap();
+        if load.1 {
+            return [BOB].into();
+        }
+        *load = (Arc::new(1), true);
+        BTreeSet::new()
+    }
+    fn unresolved(&self, uid: u32) -> bool {
+        self.base.unresolved(uid)
+    }
+    fn board(&self, agent: &AgentId) -> bool {
+        self.base.board(agent)
+    }
+    fn load(&self) -> Load {
+        Load::installed(self.load.lock().unwrap().0.clone())
+    }
+}
+
+#[test]
+fn a_reload_between_the_two_readings_recomputes_the_facts_and_loses_no_cut() {
+    let w = wired(&[Component::Egress]);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    w.store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    let v = Reloading {
+        base: three(),
+        load: Mutex::new((Arc::new(0), false)),
+    };
+    w.desired.refresh(&w.store, &v);
+    assert_eq!(
+        stopped_of(&w.desired, &Component::Egress),
+        [task_of(t, 1), Resource::User(BOB)].into()
+    );
+    assert!(idle(&w.store, "hobi", HOBI));
+}
+
+#[test]
+fn a_component_added_after_a_stop_is_owed_its_cut_and_one_dropped_is_not() {
+    let w = wired(&[Component::Egress]);
+    let t = working_task(&w.store, Tasker::Uid(BOB));
+    w.store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    w.desired.refresh(&w.store, &three());
+    w.desired.reconcile(
+        [
+            Component::helper_named("hobi"),
+            Component::helper_named("jin"),
+        ]
+        .into(),
+    );
+    assert_eq!(
+        stopped_of(&w.desired, &Component::helper_named("hobi")),
+        [task_of(t, 1)].into()
+    );
+    assert!(stopped_of(&w.desired, &Component::helper_named("jin")).is_empty());
+    apply_all(&w.desired, &Component::helper_named("hobi"), 1);
+    w.desired.refresh(&w.store, &three());
+    assert!(
+        w.desired.stored_cuts().is_empty(),
+        "the dropped egress owes nothing"
+    );
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// Runs `during` while the first pass reads who is contained.
+struct During {
+    base: FixedEnrollment,
+    during: Mutex<Option<Hook>>,
+}
+
+impl During {
+    fn new(during: impl FnOnce() + Send + 'static) -> During {
+        During {
+            base: three(),
+            during: Mutex::new(Some(Box::new(during))),
+        }
+    }
+}
+
+impl EnrollmentView for During {
+    fn agent_uid(&self, id: &AgentId) -> Option<u32> {
+        self.base.agent_uid(id)
+    }
+    fn agents(&self) -> Vec<(AgentId, u32)> {
+        self.base.agents()
+    }
+    fn is_enrolled(&self, uid: u32) -> bool {
+        self.base.is_enrolled(uid)
+    }
+    fn contained(&self, uid: u32) -> bool {
+        self.base.contained(uid)
+    }
+    fn contained_uids(&self) -> BTreeSet<u32> {
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        self.base.contained_uids()
+    }
+    fn unresolved(&self, uid: u32) -> bool {
+        self.base.unresolved(uid)
+    }
+    fn board(&self, agent: &AgentId) -> bool {
+        self.base.board(agent)
+    }
+}
+
+#[test]
+fn a_cut_stored_while_a_pass_reads_the_facts_outlives_that_pass() {
+    let w = wired(&[]);
+    let late = TaskId([9; 16]);
+    let desired = Arc::clone(&w.desired);
+    let v = During::new(move || {
+        let cut = NewCut {
+            run: run(late, 1),
+            agent: id("hobi"),
+            cause: CutCause::Close(TaskClose::Stopped),
+        };
+        desired.store(&[cut]).unwrap();
+    });
+    w.desired.refresh(&w.store, &v);
+    assert_eq!(
+        w.desired.stored_cuts(),
+        [(run(late, 1), CutCause::Close(TaskClose::Stopped))]
+    );
+    w.desired.refresh(&w.store, &three());
+    assert!(
+        w.desired.stored_cuts().is_empty(),
+        "the next pass reads that it is not working"
+    );
+}
+
+#[test]
+fn two_passes_never_overlap() {
+    let w = wired(&[Component::Egress]);
+    let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = |first: bool| {
+        let (inside, most) = (Arc::clone(&inside), Arc::clone(&most));
+        During::new(move || {
+            let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(n, Ordering::SeqCst);
+            if first {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            inside.fetch_sub(1, Ordering::SeqCst);
+        })
+    };
+    let (first, second) = (entered(true), entered(false));
+    std::thread::scope(|s| {
+        s.spawn(|| w.desired.refresh(&w.store, &first));
+        let began = std::time::Instant::now();
+        while inside.load(Ordering::SeqCst) == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the first pass began"
+            );
+            std::thread::yield_now();
+        }
+        s.spawn(|| w.desired.refresh(&w.store, &second));
+    });
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+}
+
+/// A refresher running over a store whose cuts go to `log`, once its first passes are done.
+async fn refreshing(
+    held: &[Component],
+    clock: Arc<dyn crate::task_store::Clock>,
+    log: impl FnOnce(Arc<Desired>) -> Arc<dyn CutLog>,
+) -> (Arc<Desired>, Arc<TaskStore>, tokio::task::JoinHandle<()>) {
+    let (_cuts, desired) = control();
+    desired.reconcile(held.iter().cloned().collect());
+    let store = Arc::new(
+        TaskStore::open(Box::new(MemTaskBlobs::default()), clock)
+            .unwrap()
+            .with_cut_log(log(Arc::clone(&desired))),
+    );
+    let view: Arc<dyn EnrollmentView> = Arc::new(three());
+    let refresher = tokio::spawn(Arc::clone(&desired).run(Arc::clone(&store), view));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    (desired, store, refresher)
+}
+
+fn as_log(d: Arc<Desired>) -> Arc<dyn CutLog> {
+    d
+}
+
+const AT_ONCE: Duration = Duration::from_millis(500);
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_reaches_a_members_watch_well_inside_the_poll() {
+    assert!(AT_ONCE * 10 <= maknae_proto::CONTROL_POLL_EVERY);
+    let clock = Arc::new(crate::task_store::SystemClock);
+    let (d, store, refresher) = refreshing(&[Component::Egress], clock, as_log).await;
+    let t = working_task(&store, Tasker::Uid(BOB));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut egress = d.member(&Component::Egress).unwrap();
+    egress.borrow_and_update();
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    tokio::time::timeout(AT_ONCE, egress.changed())
+        .await
+        .expect("published before the poll")
+        .unwrap();
+    assert_eq!(stopped_of(&d, &Component::Egress), [task_of(t, 1)].into());
+    refresher.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retirement_reaches_the_kernels_watch_well_inside_the_poll() {
+    let clock = Arc::new(crate::task_store::SystemClock);
+    let (d, store, refresher) = refreshing(&[Component::Egress], clock, as_log).await;
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut kernel = d.kernel();
+    assert!(kernel.borrow_and_update().contains(&task_of(t, 1)));
+    let mut egress = d.member(&Component::Egress).unwrap();
+    egress.borrow_and_update();
+    apply_all(&d, &Component::Egress, d.epoch());
+    assert!(egress.has_changed().unwrap(), "its own next state at once");
+    tokio::time::timeout(AT_ONCE, kernel.changed())
+        .await
+        .expect("the landed cut left before the poll")
+        .unwrap();
+    assert!(!kernel.borrow().contains(&task_of(t, 1)));
+    refresher.abort();
+}
+
+/// Holds the first store until released, for at most ten seconds.
+struct Stalls {
+    desired: Arc<Desired>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl CutLog for Stalls {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release {
+            let _ = release.recv_timeout(Duration::from_secs(10));
+        }
+        self.desired.store(cuts)
+    }
+
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        self.desired.reported(agent, task);
+    }
+}
+
+#[tokio::test]
+async fn a_close_the_sweep_marks_reaches_a_members_watch_while_its_cut_is_being_stored() {
+    let clock = Arc::new(crate::task_store::ManualClock::at(1_000));
+    let (go, release) = std::sync::mpsc::channel();
+    let (d, store, refresher) = refreshing(&[Component::Egress], clock.clone(), |desired| {
+        Arc::new(Stalls {
+            desired,
+            release: Mutex::new(Some(release)),
+        })
+    })
+    .await;
+    let t = working_task(&store, Tasker::Uid(BOB));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut egress = d.member(&Component::Egress).unwrap();
+    egress.borrow_and_update();
+    clock.set(1_000 + CLAIM_LEASE.as_secs() as i64 + 1);
+    let sweep = tokio::task::spawn_blocking({
+        let store = Arc::clone(&store);
+        move || store.close_all_due()
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(5), egress.changed()).await;
+    let _ = go.send(());
+    sweep.await.unwrap();
+    reached
+        .expect("published while the cut was stalled")
+        .unwrap();
+    assert!(stopped_of(&d, &Component::Egress).contains(&task_of(t, 1)));
+    assert_eq!(closed(&store, &t), Some(TaskClose::AgentLost));
+    refresher.abort();
+}
