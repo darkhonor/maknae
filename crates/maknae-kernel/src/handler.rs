@@ -3338,15 +3338,8 @@ mod tests {
         maknae_proto::TaskRef::from_id(&maknae_proto::TaskId([0; 16]))
     }
 
-    /// #148: every term is EXACTLY one of control plane or content-bearing, and
-    /// the split is what the vocabulary says it is. Pinned over `all_verbs()`
-    /// + the two `kernel.*` pseudo-actions, AND
-    /// `all_verbs()` is cross-checked against the vocabulary's `Verb` terms
-    /// (`maknae_config::View::Verb`; `all_verbs()` is hand-written and the
-    /// compiler does not force a new variant into it) -- so a new
-    /// verb cannot land unpartitioned: an `admin.*` term is control plane;
-    /// every `fs.*`/`session.*`/`terminal.*`/`mcp.*` term moves content and is
-    /// evaluated against the ceiling.
+    /// #148: every term is exactly one of control plane or content-bearing. `all_verbs()` is
+    /// hand-written, so it is cross-checked against the vocabulary's `Verb` terms.
     #[test]
     fn every_verb_partitions_into_control_plane_or_content() {
         use crate::ceiling_authz::is_control_plane;
