@@ -1,6 +1,7 @@
 //! Every field and variant a [`MutationGrant`] reaches is disclosed to the subject (#158): each
 //! is an authorized attempt parameter, never an independently verified effect. The patterns
-//! below name all of them, so a new field or variant does not compile until it is decided here.
+//! below name all of them and state each leaf's type, so a new field or variant, or a retyped
+//! leaf, does not compile until it is decided here.
 use super::{
     CategoryEntry, DetectionTier, MutationGrant, MutationId, MutationLimits, MutationScope,
     ObjectLabel, Provenance, ReportedEffect,
@@ -28,10 +29,12 @@ fn mutation_grant(grant: &MutationGrant) {
 fn mutation_id(id: &MutationId) {
     let MutationId {
         // The caller's live connection correlation.
-        session_id: _,
+        session_id,
         // The durable intent that authorized this attempt.
-        intent_seq: _,
+        intent_seq,
     } = id;
+    let _: &u64 = session_id;
+    let _: &u64 = intent_seq;
 }
 
 fn mutation_scope(scope: &MutationScope) {
@@ -39,12 +42,19 @@ fn mutation_scope(scope: &MutationScope) {
     // path or prefix, disclosed only after its composed Permit.
     match scope {
         MutationScope::Exact {
-            path: _,
+            path,
             // The operation requested for the authorized exact path.
             effect,
-        } => reported_effect(effect),
-        MutationScope::RecursiveDelete { root: _ } => {}
-        MutationScope::Directories { paths: _ } => {}
+        } => {
+            let _: &String = path;
+            reported_effect(effect);
+        }
+        MutationScope::RecursiveDelete { root } => {
+            let _: &String = root;
+        }
+        MutationScope::Directories { paths } => {
+            let _: &Vec<String> = paths;
+        }
     }
 }
 
@@ -62,33 +72,39 @@ fn reported_effect(effect: &ReportedEffect) {
 fn mutation_limits(limits: &MutationLimits) {
     let MutationLimits {
         // The caller needs the enforced effect count bound.
-        max_effects: _,
+        max_effects,
         // The caller needs the enforced traversal depth bound.
-        max_depth: _,
+        max_depth,
         // Configured attempt duration; the CLI conservatively anchors before its request.
-        deadline_ms: _,
+        deadline_ms,
         // The enforced content bound for a read grant; zero on every grant that reads nothing.
-        max_bytes: _,
+        max_bytes,
     } = limits;
+    let _: &u32 = max_effects;
+    let _: &u16 = max_depth;
+    let _: &u64 = deadline_ms;
+    let _: &u64 = max_bytes;
 }
 
 fn object_label(label: &ObjectLabel) {
     let ObjectLabel {
         // The system's level name for the object (unmarked level until #229).
-        level: _,
+        level,
         // Sensitivity categories; always empty until ADR-0022 decision 10 is built.
         categories,
     } = label;
+    let _: &String = level;
     categories.iter().for_each(category_entry);
 }
 
 fn category_entry(entry: &CategoryEntry) {
     let CategoryEntry {
         // Operator-defined category name (ADR-0022 decision 10).
-        category: _,
+        category,
         // Where the category came from; carried so a later handler can weigh it.
         provenance,
     } = entry;
+    let _: &String = category;
     match provenance {
         // An operator-set per-file label.
         Provenance::Declared => {}
@@ -97,10 +113,13 @@ fn category_entry(entry: &CategoryEntry) {
         // A detector finding.
         Provenance::Detected {
             // The detector's name.
-            detector: _,
+            detector,
             // The detector's confidence tier.
             tier,
-        } => detection_tier(tier),
+        } => {
+            let _: &String = detector;
+            detection_tier(tier);
+        }
     }
 }
 

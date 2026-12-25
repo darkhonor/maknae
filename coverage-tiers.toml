@@ -1984,7 +1984,7 @@ why = "Mutation exchange serde data declarations and bounds only; report validat
 
 [[t3]]
 path = "crates/maknae-proto/src/mutation/disclosure.rs"
-why = "#291: exhaustive patterns over the mutation grant, the compile-time disclosure control; nothing calls them, so no executable production region"
+why = "#291: exhaustive patterns over the mutation grant, the compile-time disclosure control; a const item references them, and they are never called at run time"
 
 [[exception]]
 path = "crates/maknae-kernel/src/conversation/record.rs"
