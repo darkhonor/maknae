@@ -42,6 +42,7 @@ pub fn now_unix() -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

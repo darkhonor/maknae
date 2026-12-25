@@ -405,6 +405,7 @@ pub(crate) fn remove_instance(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::super::agent_access::Ran;
     use super::*;
     use std::cell::RefCell;

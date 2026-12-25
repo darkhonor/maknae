@@ -116,6 +116,7 @@ pub fn read_agent_secret(
 
 #[cfg(all(test, unix))]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

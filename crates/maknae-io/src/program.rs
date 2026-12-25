@@ -127,6 +127,7 @@ pub fn executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn position(p: Program) -> usize {

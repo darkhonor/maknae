@@ -218,6 +218,7 @@ mod transport_tests;
 
 #[cfg(test)]
 mod storage_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     // Compiles/runs only with the real (unix) `maknae-io` lane wired through

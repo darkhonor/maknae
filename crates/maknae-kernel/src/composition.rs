@@ -517,6 +517,7 @@ impl<B: Baseline> Authorizer for Composition<B> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::test_fixtures::{fixture, permitted_read_marked, secret, READ_POLICY};
     use maknae_authz_basic::HermeticAuthorizer;

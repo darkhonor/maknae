@@ -241,6 +241,7 @@ fn kind_of(e: Errno) -> IoKind {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use nix::errno::Errno;
     use std::path::Path;

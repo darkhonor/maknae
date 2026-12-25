@@ -454,6 +454,7 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn plane_key_of(extra: &str) -> Result<VaultConfig, VaultError> {

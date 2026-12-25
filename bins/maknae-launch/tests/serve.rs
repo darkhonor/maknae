@@ -1,6 +1,7 @@
+#![allow(clippy::disallowed_methods)]
+
 #[cfg(target_os = "macos")]
 #[test]
-#[allow(clippy::disallowed_methods)]
 fn main_refuses_on_macos() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
         .args(["--runtime-dir", "/tmp/x", "--state-dir", "/tmp/y"])
@@ -1809,7 +1810,6 @@ mod linux {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
     fn the_binary_refuses_a_host_it_cannot_serve() {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
             .args([
@@ -1830,7 +1830,6 @@ mod linux {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
     fn the_binary_refuses_a_socket_dir_given_through_a_symlink_with_its_real_path() {
         let base = private_dir();
         let base = base.path().canonicalize().unwrap();
@@ -1861,7 +1860,6 @@ mod linux {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
     fn the_binary_refuses_without_its_directories() {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
             .output()
@@ -1874,7 +1872,6 @@ mod linux {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
     fn the_relay_refuses_bad_arguments_and_a_cgroup_it_cannot_join() {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = free.local_addr().unwrap().to_string();

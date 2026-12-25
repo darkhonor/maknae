@@ -751,6 +751,7 @@ impl TaskBlobs for MemTaskBlobs {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::enrollment::FixedEnrollment;
     use crate::task::{Contained, Enrolled, TaskRefusal, TaskSigner, TaskStore};

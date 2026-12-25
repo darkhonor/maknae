@@ -161,6 +161,7 @@ impl Blobs for DirBlobs {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_state::envelope::KEY_LEN;
     use std::fs;

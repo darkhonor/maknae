@@ -287,6 +287,7 @@ impl Drop for Owned {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_crypto::rcgen;
     use maknae_crypto::rustls;
@@ -463,7 +464,6 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[allow(clippy::disallowed_methods)]
     fn open_to(port: u16) -> usize {
         let out = std::process::Command::new("/usr/sbin/lsof")
             .args(["-a", "-nP", "-Fn", "-p", &std::process::id().to_string()])

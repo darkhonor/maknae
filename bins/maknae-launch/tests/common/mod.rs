@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#![allow(clippy::disallowed_methods)]
 
 use maknae_io::program::{command_clean, Program};
 use maknae_launch::podman::runtime::{CosignFound, COSIGN_FROM, COSIGN_MAJORS};

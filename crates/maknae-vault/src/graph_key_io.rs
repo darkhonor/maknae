@@ -28,6 +28,7 @@ pub fn read_graph_key(
 
 #[cfg(all(test, unix))]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn creds_with(bytes: &[u8]) -> tempfile::TempDir {

@@ -135,6 +135,7 @@ fn file(uid: u32, max: u64) -> TargetRequired {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     #[test]
     fn unreadable_display_escapes_a_planted_newline() {
         let p = PathBuf::from("/w/a\nb");

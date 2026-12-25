@@ -49,6 +49,7 @@ pub fn read_egress_secret_id(_credentials_dir: Option<&Path>) -> Result<MaknaeSe
 
 #[cfg(all(test, unix))]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn der() -> maknae_io::MaknaeSecretBytes {

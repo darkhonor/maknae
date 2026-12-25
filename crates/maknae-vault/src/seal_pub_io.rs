@@ -64,6 +64,7 @@ fn read_one(path: &Path, owner: u32) -> Result<Option<Zeroizing<Vec<u8>>>, Vault
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;

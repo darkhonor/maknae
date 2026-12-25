@@ -1,4 +1,5 @@
 //! Real composed PDP and real no-access descriptors across the mutation audit gate.
+#![allow(clippy::disallowed_methods)]
 mod common;
 use common::{Fixture, Records};
 use maknae_audit_append::{AuditEmit, AuditError, AuditRecord};

@@ -160,6 +160,7 @@ pub(super) fn disable_with(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use crate::enroll::Platform;
     use crate::tools_admin::requested;
     use crate::tools_admin::test_support::{

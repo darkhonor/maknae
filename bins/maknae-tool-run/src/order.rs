@@ -116,6 +116,7 @@ impl Orders for Ordered {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::tests::fixture::{runner, Fake, ANN, BOB};
     use maknae_proto::launch::SUBJECT_UID;

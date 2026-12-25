@@ -2,6 +2,7 @@
 //! brief Step 7): the daemon must refuse to start if the primary JSONL sink
 //! cannot be opened, and a successful append must produce exactly one
 //! well-formed JSONL line, durably flushed.
+#![allow(clippy::disallowed_methods)]
 use maknae_audit_append::{AuditRecord, Integrity, Outcome, Source, Subject, Where};
 
 fn sample_record() -> AuditRecord {

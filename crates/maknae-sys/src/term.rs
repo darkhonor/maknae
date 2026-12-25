@@ -23,6 +23,7 @@ pub fn window_size(tty: BorrowedFd<'_>) -> io::Result<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::fd::AsFd;
 

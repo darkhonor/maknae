@@ -7,6 +7,7 @@
 //! own euid. THE point of this file: the shipped policy actually refusing, on
 //! the wire and in the trail (operator ruling 1, 2026-08-28; ADR-0034).
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;

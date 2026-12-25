@@ -133,6 +133,10 @@ pub fn apply_ownership_and_mode(
         nix::unistd::chown(&artifact.path, uid, gid)
             .map_err(|e| EnrollError::Owner(format!("chown {}: {e}", artifact.path.display())))?;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
+    )]
     std::fs::set_permissions(
         &artifact.path,
         std::fs::Permissions::from_mode(artifact.mode),
@@ -144,6 +148,10 @@ pub fn apply_ownership_and_mode(
 
 /// `mkdir -p` + apply ownership/mode.
 pub fn ensure_dir(artifact: &Artifact, resolver: &dyn OwnerResolver) -> Result<(), EnrollError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
+    )]
     std::fs::create_dir_all(&artifact.path).map_err(|e| io_err(&artifact.path, e))?;
     apply_ownership_and_mode(artifact, resolver)
 }
@@ -154,6 +162,10 @@ pub fn write_file(
     bytes: &[u8],
     resolver: &dyn OwnerResolver,
 ) -> Result<(), EnrollError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
+    )]
     std::fs::write(&artifact.path, bytes).map_err(|e| io_err(&artifact.path, e))?;
     apply_ownership_and_mode(artifact, resolver)
 }
@@ -217,6 +229,7 @@ pub fn emit_yaml(doc: Yaml) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::enroll::artifact_table::{artifact_table, ContentKind};
     use std::os::unix::fs::MetadataExt;

@@ -1,4 +1,5 @@
 #![cfg(test)]
+#![allow(clippy::disallowed_methods)]
 
 use super::recipient::{AGENTS_DIR, SEAL_PUB_SUFFIX};
 use maknae_config::AgentId;

@@ -1440,6 +1440,10 @@ fn tpm2_seal_roundtrip(verbose: bool) -> bool {
     // refuse a pre-existing output, which would yield a FALSE "no TPM2" from a
     // prior interrupted run. Runs as root; /run is not world-writable, so this is
     // not an untrusted-input path — the concern is robustness, not a symlink race.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
+    )]
     let _ = std::fs::remove_file(&out_path);
     let (bin, args) = tpm2_probe_argv(&out_path);
     let enc = command(bin)
@@ -1470,6 +1474,10 @@ fn tpm2_seal_roundtrip(verbose: bool) -> bool {
     } else {
         false
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
+    )]
     let _ = std::fs::remove_file(&out_path); // best-effort cleanup
     result
 }
@@ -1611,6 +1619,10 @@ fn intake_token_from(
             path: path.to_path_buf(),
             source,
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "--token-file names an operator path that may be a pipe or a symlink, which maknae-io's anchored read refuses"
+        )]
         let raw = std::fs::File::open(path).and_then(|mut f| read_token_bytes(&mut f));
         let raw = raw.map_err(|e| io_err(e.to_string()))?;
         let text = std::str::from_utf8(&raw)
@@ -2599,6 +2611,10 @@ fn revoke_home_acl(home: &Path, uid: u32, verbose: bool) {
 /// Remove `path` only if its first line is enroll's signature, so an operator's
 /// own override file is kept. Returns whether it removed.
 fn remove_legacy_include(path: &Path) -> std::io::Result<bool> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#365: enroll reads and removes its own earlier AppArmor local include, a distro-owned path outside maknae's artifact trees"
+    )]
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -2607,6 +2623,10 @@ fn remove_legacy_include(path: &Path) -> std::io::Result<bool> {
     if text.lines().next() != Some(LEGACY_INCLUDE_SIGNATURE) {
         return Ok(false);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#365: enroll reads and removes its own earlier AppArmor local include, a distro-owned path outside maknae's artifact trees"
+    )]
     std::fs::remove_file(path)?;
     Ok(true)
 }
@@ -2884,6 +2904,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         .map_err(|why| EnrollError::InvalidVaultMount(format!("--pki-int-mount {why}")))?;
     check_vault_layout(args)?;
     let vault_ca_path = resolve_vault_ca_path(args);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
+    )]
     let vault_ca_bytes = std::fs::read(&vault_ca_path).map_err(|e| EnrollError::Io {
         path: vault_ca_path.clone(),
         source: e.to_string(),
@@ -2900,6 +2924,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     let state_path = PathBuf::from("/etc/maknae/private/enroll-state.yaml");
     if state_path.exists() {
         println!("{}", msg(locale, MsgId::EnrollRotating));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
+        )]
         let text = std::fs::read_to_string(&state_path).map_err(|e| EnrollError::Io {
             path: state_path.clone(),
             source: e.to_string(),
@@ -2927,6 +2955,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 return Err(e.into());
             }
         };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
+    )]
     if root_ca_pem.is_empty() {
         match root_ca_override_path(args) {
             Some(root_path) => match std::fs::read_to_string(&root_path) {

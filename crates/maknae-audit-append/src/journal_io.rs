@@ -81,6 +81,7 @@ impl JournalMirror {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::record::{AuditRecord, Integrity, Outcome, Source, Subject, Where};
     use std::os::unix::net::UnixDatagram;

@@ -152,6 +152,7 @@ pub(crate) fn uid_in_passwd(text: &str, uid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use serde_json::json;
     use std::io::{Read, Write};

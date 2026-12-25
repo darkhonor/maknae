@@ -300,6 +300,7 @@ pub(super) fn activations(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     use crate::tools_admin::test_support::{me, write, Fx, GRAMMAR};

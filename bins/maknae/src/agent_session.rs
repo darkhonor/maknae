@@ -890,6 +890,7 @@ async fn plain_lines<T: Tasker, L: Leaf, S: TokenSupply>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_proto::{AgentEntry, AgentStanding, BannerSpec, TaskId, TaskReportView, TaskState};
     use std::os::fd::OwnedFd;

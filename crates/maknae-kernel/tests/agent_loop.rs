@@ -32,6 +32,7 @@
 //! legs send their verb wrapped in `ToolInvoke`, as the loop's client does (#770).
 //! `make_directory` and `delete_path` are the exception: `FixturePlane` runs
 //! them through the loop's real `LoopPlane` over one kernel connection per dial.
+#![allow(clippy::disallowed_methods)]
 mod common;
 use common::{Fixture, Records};
 use maknae_agent::budget::{ContextBudget, Meter, Notice};

@@ -1,4 +1,5 @@
 //! Holds every mutation worker for the length of the test: own binary.
+#![allow(clippy::disallowed_methods)]
 mod common;
 use common::{Fixture, Records};
 use maknae_proto::{

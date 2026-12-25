@@ -377,6 +377,7 @@ pub(crate) fn transit_sign_request(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::wrap::{kv_data_path, kv_metadata_path, FORGE_TOKEN_FIELD};
     use crate::{MAX_PASSWORD_BYTES, MAX_TOKEN_BYTES};

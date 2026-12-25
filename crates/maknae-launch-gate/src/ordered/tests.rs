@@ -1,4 +1,5 @@
 #![cfg(test)]
+#![allow(clippy::disallowed_methods)]
 
 use super::*;
 use crate::credential_frame::write_credentials;

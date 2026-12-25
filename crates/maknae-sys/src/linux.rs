@@ -18,6 +18,7 @@ pub(crate) fn inode_flags(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::fd::AsFd;
     use std::os::unix::fs::OpenOptionsExt;

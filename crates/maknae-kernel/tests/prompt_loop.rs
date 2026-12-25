@@ -3,6 +3,7 @@
 //! that lands there — ready-before-intent, the destination handed to both the
 //! PDP and the backend, outcome-before-reply, the audit-failure closes — is
 //! exercised here against a recording backend.
+#![allow(clippy::disallowed_methods)]
 mod common;
 use common::{Counting, Fixture, Records};
 use maknae_audit_append::EgressStatus;

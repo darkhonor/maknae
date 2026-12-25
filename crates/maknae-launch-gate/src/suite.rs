@@ -140,6 +140,10 @@ pub fn rig_in(parent: &Path) -> Rig {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+)]
 impl Rig {
     pub fn state_dir(&self) -> PathBuf {
         self.dir

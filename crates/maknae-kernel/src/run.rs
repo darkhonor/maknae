@@ -17137,6 +17137,7 @@ mod subject_list_offload_tripwire {
 #[cfg(unix)]
 #[cfg(test)]
 mod boot_gate_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[tokio::test]
@@ -22303,6 +22304,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
 #[cfg(test)]
 mod home_resolution_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -22706,6 +22708,7 @@ mod home_resolution_tests {
 
 #[cfg(test)]
 mod admission_bound_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23034,6 +23037,7 @@ mod admission_bound_tests {
 
 #[cfg(test)]
 mod graph_audit_bound_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_audit_append::AuditError;
 
@@ -23399,6 +23403,7 @@ mod graph_audit_bound_tests {
 #[cfg(unix)]
 #[cfg(test)]
 mod reload_fixture {
+    #![allow(clippy::disallowed_methods)]
     use super::boot_gate_tests::{boot_graph_at, TestEnv};
     use super::*;
     use maknae_authz_basic::{Baseline, HermeticAuthorizer};
@@ -24625,6 +24630,7 @@ mod reload_fixture {
 #[cfg(unix)]
 #[cfg(test)]
 mod baseline_accept_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::boot_gate_tests::TestEnv;
     use super::reload_fixture::*;
     use super::*;

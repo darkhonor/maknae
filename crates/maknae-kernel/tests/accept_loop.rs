@@ -10,6 +10,7 @@
 //! carries_peer_creds`; this suite proves what the KERNEL does with those outcomes:
 //! audit them and keep serving. Real peer-creds are synthesised via `PeerCreds`'s public
 //! fields (the same struct the transport attaches).
+#![allow(clippy::disallowed_methods)]
 mod common;
 
 use std::collections::VecDeque;

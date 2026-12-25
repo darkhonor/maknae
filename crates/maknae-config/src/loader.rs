@@ -586,6 +586,7 @@ pub(crate) fn verify_root_source(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     #[cfg(unix)]
     use std::io::Write;

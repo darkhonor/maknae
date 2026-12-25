@@ -253,6 +253,7 @@ pub(super) fn enable_with(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::enroll::Platform;
     use crate::policy_sync::RELOAD;

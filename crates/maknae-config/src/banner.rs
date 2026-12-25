@@ -99,6 +99,7 @@ fn load_required(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn doc(yaml: &str) -> Result<BannerSpec, ConfigError> {

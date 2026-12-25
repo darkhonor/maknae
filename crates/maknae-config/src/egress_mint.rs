@@ -329,6 +329,7 @@ pub fn load_minting(path: &Path) -> Result<Option<MintingFile>, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;

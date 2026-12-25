@@ -359,6 +359,7 @@ impl MintFrames for EgressMinting {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::test_frames::{
         agent_reach, canned_reply, prompt_frame, served_frame, served_frame_reaching, tasker_reach,

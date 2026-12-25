@@ -2,6 +2,7 @@
 //! `maknae-loop`'s `AgentPlane`) against the real kernel: every connection is served by
 //! the real `handle()` on the agent channel, decided by the real composed PDP, with a
 //! real task store, kernel-signed tasks verified against a test CA, and a scripted egress.
+#![allow(clippy::disallowed_methods)]
 mod common;
 mod runner;
 use common::Records;

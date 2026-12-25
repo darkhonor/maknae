@@ -2,6 +2,7 @@
 //! `maknaed` decides, orders from `maknae-tool-run` and relays, sent by the caller's own front
 //! end: a person's plane from their `maknae login`, or an agent's plane from its enrolled
 //! credential. Run it only through `installed_live.sh rootful-run`, on a test host.
+#![allow(clippy::disallowed_methods)]
 use super::{input, make_private_dir, now_ms, type_of, write_private, WAIT};
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{ConfiguredOutcome, OpenScope, Plane};

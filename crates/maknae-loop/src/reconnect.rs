@@ -206,6 +206,7 @@ impl<S: StartHelper> Launcher for ReconnectingLauncher<S> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::helper::{read_async, write_async};
     use maknae_io::credential::LaunchCredentials;

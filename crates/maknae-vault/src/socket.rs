@@ -13,6 +13,10 @@ fn verify_parent_dir(path: &Path) -> Result<(), VaultError> {
         path: path.to_path_buf(),
         detail: "socket path has no parent directory".into(),
     })?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
+    )]
     let meta = std::fs::metadata(dir).map_err(|e| VaultError::InsecureSocketDir {
         path: dir.to_path_buf(),
         detail: format!("cannot stat: {e}"),
@@ -72,6 +76,10 @@ pub fn bind_listener(
     // failed startup must not leave a stale socket behind (the next bind's liveness
     // probe would reclaim it, but tooling/clients in between would see a dead socket).
     let cleanup = |e: VaultError| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
+        )]
         let _ = std::fs::remove_file(path);
         e
     };
@@ -87,6 +95,10 @@ pub fn bind_listener(
     }
     // Atomic-enough: set 0660 immediately after bind (the parent dir is already owner-only,
     // so there is no window a non-group process could connect through).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
+    )]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
         .map_err(|e| cleanup(VaultError::SocketBind(format!("chmod 0660: {e}"))))?;
     Ok(listener)
@@ -95,6 +107,10 @@ pub fn bind_listener(
 /// The existing entry at `path`: absent is fine, a stale socket is removed, a live
 /// one or anything that is not a socket refuses. The parent must already be verified.
 fn reclaim_stale(path: &Path) -> Result<(), VaultError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
+    )]
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
             // Probe liveness before unlinking: a STABLE successful connect means a daemon
@@ -114,6 +130,10 @@ fn reclaim_stale(path: &Path) -> Result<(), VaultError> {
                     )));
                 }
                 ProbeVerdict::Stale => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
+                    )]
                     std::fs::remove_file(path)
                         .map_err(|e| VaultError::SocketBind(format!("stale socket unlink: {e}")))?;
                 }
@@ -230,6 +250,7 @@ pub(crate) async fn connect(path: &Path) -> Result<tokio::net::UnixStream, Vault
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

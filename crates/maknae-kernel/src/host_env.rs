@@ -64,6 +64,7 @@ impl crate::baseline_check::Env for HostEnv {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::baseline_check::Env;
 
