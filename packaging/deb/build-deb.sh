@@ -199,8 +199,7 @@ package_set_check "$PKG_ROOT.files" "$COMMON" "$COMMON/packaged-binaries.txt"
 # inventory by regex is the problem; a gate checking a package payload is not.
 #
 # FAIL CLOSED ON ZERO. A missing or empty conffiles file would run the loop
-# zero times and report success — the "linted ZERO rows" hole that
-# isolation-contract-lint was fixed for (#219). A present file is not a
+# zero times and report success (#219). A present file is not a
 # scanned file.
 [ -s "$PKG_ROOT/DEBIAN/conffiles" ] || {
     echo "ERROR: DEBIAN/conffiles is absent or empty — nothing was checked" >&2

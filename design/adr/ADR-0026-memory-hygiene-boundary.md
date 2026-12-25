@@ -97,7 +97,7 @@ A reader of a live `maknaed`, `maknae-egress` or subject-process memory — or o
 
 ### 4. Not decided here
 
-Option B (own the codec and the body) and Option C (B for the kernel↔deputy CBOR leg only, since the provider leg's bytes leave the trust boundary by design) stay candidates; the #241 review's recommendation to consider C first stands. `LimitCORE=0` on both units (and its launchd equivalent) is the obvious cheap narrowing of decision 3 and is likewise unfiled. Nothing is filed while the Cooky milestone is frozen; whoever takes any of it up cites this ADR and carries a T1 change's mutation-gate obligations.
+Option B (own the codec and the body) and Option C (B for the kernel↔deputy CBOR leg only, since the provider leg's bytes leave the trust boundary by design) stay candidates; the #241 review's recommendation to consider C first stands. `LimitCORE=0` on both units (and its launchd equivalent) is the obvious cheap narrowing of decision 3 and is likewise unfiled. Nothing is filed while the Cooky milestone is frozen; whoever takes any of it up cites this ADR and carries a T1 change's mutation-gate obligations. *(2026-12-25: there is no mutation gate; ADR-0016, amendment 2026-12-25.)*
 
 ## Consequences
 

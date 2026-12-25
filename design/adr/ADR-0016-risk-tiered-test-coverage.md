@@ -115,10 +115,22 @@ Five residuals are named. A change with no changed `.rs` line gets no mutation. 
 
 ### Amendment — 2026-12-25, coverage reports and does not block a merge
 
-**Decided by the maintainer.** Coverage is measured nightly by `.github/workflows/coverage.yml`, against the same targets (T1 ≥95%, T2 ≥90%). It is no longer part of `ci.yml`, so it does not block a merge, and the pre-push hook runs the workspace tests in its place. The statements above that CI enforces coverage on every source change, including the 2026-09-06 amendment's, are superseded. The mutation rules are unchanged.
+**Decided by the maintainer.** Coverage is measured nightly by `.github/workflows/nightly.yml` (first named `coverage.yml`), against the same targets (T1 ≥95%, T2 ≥90%). It is no longer part of `ci.yml`, so it does not block a merge, and the pre-push hook runs the workspace tests in its place. The statements above that CI enforces coverage on every source change, including the 2026-09-06 amendment's, are superseded. The mutation rules are unchanged. *(Superseded the same day by the next amendment.)*
 
 The reason, in the maintainer's words: "I will sacrifice a percentage rather than force a useless test that does nothing to prove correctness or security." A blocking floor asks for tests that reach lines; a covered line ran, which does not show that a test would notice it being wrong.
 
 A file below its target is a question, not a defect: would a test of the unreached lines prove correctness or security? If so, write it. If not, leave the gap for the report to show.
 
 The nightly run fails when a file is below target, unclassified or stale, and uploads the coverage JSON either way. What this gives up: a merge can lower coverage or add an unclassified file, and the next nightly run is what shows it.
+
+### Amendment — 2026-12-25, mutation testing is a developer tool and the gates are not tested
+
+**Decided by the maintainer.** CI runs no mutation testing. It is a developer tool: plain `cargo mutants --all-features --in-diff <diff file>` over the lines a task changed, in security decision code. `MAKNAE_PRE_PUSH_MUTANTS=1 git push` runs the same over the pushed `.rs` diff. A surviving mutant means: improve the test that should have caught it.
+
+Deleted: the mutation gate (`coverage-tiers.sh --mutants`, `--mutants-all` and `--in-diff`, `mutation.yml` with its `run-mutants` label and `MUTATION_IN_CI` variable, `mutation-diff.py`, `mutation-oracle.sh`, `mutation-platform.sh`, `platform-gated.py`); `ci/affected.py`; `negative-control.sh` and every test of the gates, the coverage fixtures among them; and the external-authority, isolation-contract and scratch lints. `coverage-tiers.sh` measures coverage only. `build-invocation-lint.sh` stays: it keeps packaging builds single-package, which keeps test-only features out of shipped binaries.
+
+Superseded: the T1 row's crate mutation gate; the mutation, fixture-suite and workflow-sync statements under Decision, Consequences and the control mapping; and what the earlier amendments say about the mutation gate, affected CI, the two documentation lints and the tool-pin test.
+
+What runs instead: a pull request runs `check`, `test` and `gates` in parallel under the required check `build-and-gate`, skipped for documentation-only changes. macOS tests, release builds and package script tests run after a merge to `main`. Coverage and security advisories run nightly and block no merge; a pull request checks bans, licenses and sources only. The opt-in push hook runs the full `cargo deny --locked check`, advisories included, for any push that is not documentation-only.
+
+The reason: CI had grown into tests of its own checks and scripts that read source text. Behaviour tests are the real control, and a pull request should get a fast answer. What this gives up: nothing shows that a remaining gate still fails when it should, and a weak test is found by mutation only when someone runs it.

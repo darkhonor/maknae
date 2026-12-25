@@ -125,7 +125,7 @@
 <rect x="730.0" y="1098" width="176" height="46" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
 <rect x="730.0" y="1098" width="3.5" height="46" fill="#534AB7"/>
 <text x="742.0" y="1118" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#26215C">Negative control</text>
-<text x="742.0" y="1133" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">proves the gate fails</text>
+<text x="742.0" y="1133" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">proves the test fails</text>
 <rect x="958.0" y="1014" width="176" height="46" rx="7" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
 <rect x="958.0" y="1014" width="3.5" height="46" fill="#5F5E5A"/>
 <text x="970.0" y="1034" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#2C2C2A">Final output</text>
@@ -140,7 +140,7 @@
 <text x="932.0" y="1073.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#534AB7" stroke="#FCFBF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">approved</text>
 <line x1="590.0" y1="1144" x2="590.0" y2="1172" stroke="#B3452F" stroke-width="1.1" stroke-dasharray="4 3" marker-end="url(#dn)"/>
 <text x="600.0" y="1170" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#B3452F">fails → not shipped</text>
-<text x="46" y="1192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">The field lets the model grade itself. Maknae's critic is an ORACLE the model cannot influence — a gate that must be observed</text>
+<text x="46" y="1192" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">The field lets the model grade itself. Maknae's critic is an ORACLE the model cannot influence — a test that must be observed</text>
 <text x="46" y="1205" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#2C2C2A">FAILING before it is trusted to pass.</text>
 <rect x="28" y="1250" width="1124" height="356" rx="10" fill="#FCFBF7" stroke="#5F5E5A" stroke-width="0.75"/>
 <rect x="46" y="1266" width="178" height="20" rx="10" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
@@ -224,5 +224,5 @@
 <text x="894.0" y="1776.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A" stroke="#FCFBF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">unguarded</text>
 <text x="46" y="1940" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#B3452F">A GAP, not a decision. Upstream's own contract: input guardrails apply to the FIRST agent only, output guardrails to the LAST.</text>
 <text x="46" y="1953" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">Everything between runs unguarded — the failure this architecture exists to prevent.</text>
-<text x="24" y="2022" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">inputs at fc9661d6 · 2026-12-23</text><text x="1156" y="2022" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+<text x="24" y="2022" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">inputs at 56544986 · 2026-12-23</text><text x="1156" y="2022" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

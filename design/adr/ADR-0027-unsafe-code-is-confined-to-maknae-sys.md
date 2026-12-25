@@ -115,3 +115,14 @@ The decision implements or strengthens these control implementations. It does no
 |---|---|---|---|
 | Memory safety | The compiler refuses `unsafe` written in the source of every member but one. The exception is named and small, and a CI gate proves the boundary holds. rustc's `forbid` covers `unsafe` written in a member's own code and in files it includes; a macro-exported `macro_rules!` body or a proc-macro's output would escape it in consumers, so the gate refuses `macro_export` in every member and any tracked proc-macro crate, and `maknae-sys` defines no macro. Doctests are compiled by rustdoc without the member's lints and are never linked into a shipped artifact; they are a named residual. `unsafe` in dependencies, including their macro expansions, is covered only by `cargo-deny`'s RustSec advisory check, which fails CI on a published advisory, unsoundness included, for every dependency built for a supported target; nothing in the repository measures unreported `unsafe` in dependencies. | SI-16 (memory protection, at the source level); SA-8 (security engineering principles: least privilege applied to language features) | NSA CSI *Software Memory Safety* (Nov 2022); CISA et al., *The Case for Memory Safe Roadmaps* (Dec 2023) |
 | Assurance of the one `unsafe` boundary | Each block has a SAFETY argument, which clippy enforces on macOS in CI. The result is checked against the kernel's own answer. The parser is bounds-tested and mutation-tested. `negative-control` proves that the gate and the lint levels fire. | SA-11 and SA-11(1) (developer testing; static analysis) | NSA CSI *Software Memory Safety* (Nov 2022) |
+
+### Amendment — 2026-12-25, where the checks run
+
+**Decided by the maintainer** ([ADR-0016](ADR-0016-risk-tiered-test-coverage.md), amendment 2026-12-25). The rules of this ADR are unchanged. What runs them is not what decisions 4, 6 and 8, the Consequences and the control mapping say.
+
+- A pull request's `check` job, under the required check `build-and-gate`, runs `unsafe-confinement.sh` and `cargo clippy --workspace --all-targets --locked -- -D warnings`, which lints `maknae-sys` at decision 2's levels on Linux. `clippy-all.sh` is deleted, and with it the lane that pinned `RUSTUP_TOOLCHAIN`.
+- The `macos` job replaces `darwin-native`. It runs on `main` after a merge and is not a required check, so a broken test or a lint failure in macOS-only code is reported after the merge.
+- `negative-control.sh` is deleted, so nothing now shows that the gate or the lint levels fire.
+- No gate mutates any crate. Mutation testing is a developer tool over changed lines, in place of the zero-missed `mutants_crates` obligation. The Darwin exclusion decision 8 names went with `mutation-platform.sh`.
+- T1 coverage is reported nightly, on Linux, and blocks no merge.
+- A published advisory, unsoundness included, fails the nightly `advisories` job and the opt-in push hook, and blocks no merge.

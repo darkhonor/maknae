@@ -3,8 +3,7 @@
 //! This must not live inside the portable chain. `RESOLVE_NO_SYMLINKS` does **not**
 //! constrain `..` — measured on Linux and darwin: `openat2(anchor, "../../etc/hostname",
 //! RESOLVE_NO_SYMLINKS)` OPENS. If normalization were part of the portable variant,
-//! flipping the default to `openat2` would silently remove `..`-escape refusal on the
-//! only CI lane we run.
+//! flipping the default to `openat2` would silently remove `..`-escape refusal.
 //!
 //! `.` and in-bounds `..` are **collapsed**, not rejected: the kernel does the same
 //! (`RESOLVE_BENEATH` allows `config.d/../maknae.yaml` and returns EXDEV only on

@@ -98,7 +98,7 @@ Where it does hold, the consequence for supply-chain risk management is the inte
 2. **It inverts the trust boundary.** The weights are the single most untrusted object in the system — that is the entire Threat B premise. Moving the forward pass into the TCB moves the prisoner into the guardhouse.
 3. **Weight files are attack surface.** GGUF and safetensors parsers have shipped real CVEs. Today a malicious weight file compromises at most an out-of-TCB process; under (b) it is a direct attack on `maknaed`.
 4. **It does not solve the problem.** A forward pass does not reach the network; the *process hosting it* does. The thing to control is the process, not the arithmetic.
-5. **Every new model architecture becomes a TCB change** carrying T1 coverage and mutation gates ([ADR-0016](adr/ADR-0016-risk-tiered-test-coverage.md)). The maintenance load would displace the project.
+5. **Every new model architecture becomes a TCB change** carrying T1 coverage targets and mutation testing ([ADR-0016](adr/ADR-0016-risk-tiered-test-coverage.md)). The maintenance load would displace the project.
 
 **(a) is the candidate, and it is not a new idea — it is the existing pattern applied once more:**
 
