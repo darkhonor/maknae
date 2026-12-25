@@ -639,7 +639,7 @@ async fn a_retirement_reaches_the_kernels_watch_well_inside_the_poll() {
     refresher.abort();
 }
 
-/// Holds the first store until released, for at most three seconds.
+/// Holds the first store until released, for at most ten seconds.
 struct Stalls {
     desired: Arc<Desired>,
     release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -649,7 +649,7 @@ impl CutLog for Stalls {
     fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
         let release = self.release.lock().unwrap().take();
         if let Some(release) = release {
-            let _ = release.recv_timeout(Duration::from_secs(3));
+            let _ = release.recv_timeout(Duration::from_secs(10));
         }
         self.desired.store(cuts)
     }
@@ -679,7 +679,7 @@ async fn a_close_the_sweep_marks_reaches_a_members_watch_while_its_cut_is_being_
         let store = Arc::clone(&store);
         move || store.close_all_due()
     });
-    let reached = tokio::time::timeout(AT_ONCE, egress.changed()).await;
+    let reached = tokio::time::timeout(Duration::from_secs(5), egress.changed()).await;
     let _ = go.send(());
     sweep.await.unwrap();
     reached

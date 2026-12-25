@@ -137,6 +137,11 @@ impl ControlForTest {
         self.desired.lock().cuts.get(task).map(|c| c.owed.clone())
     }
 
+    /// Whether a session to `c` is open.
+    pub fn linked(&self, c: &Component) -> bool {
+        self.desired.is_open(c)
+    }
+
     /// The generation published to `c` and the highest one its member has applied.
     pub fn applied(&self, c: &Component) -> Option<(u64, u64)> {
         let inner = self.desired.lock();

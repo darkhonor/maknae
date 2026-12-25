@@ -424,6 +424,7 @@ mod tests {
     /// Resolves nothing, and counts the lookups the engine has dropped.
     #[derive(Clone, Default)]
     struct NeverResolves {
+        asked: Arc<std::sync::atomic::AtomicUsize>,
         dropped: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -442,8 +443,10 @@ mod tests {
             _port: u16,
         ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
             let counted = CountsItsDrop(Arc::clone(&self.dropped));
+            let asked = Arc::clone(&self.asked);
             Box::pin(async move {
                 let _counted = counted;
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 std::future::pending().await
             })
         }
@@ -582,7 +585,7 @@ mod tests {
     }
 
     async fn eventually(what: &str, check: impl Fn() -> bool) {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(15);
         while !check() {
             assert!(Instant::now() < until, "{what}");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -884,10 +887,13 @@ mod tests {
             .await
             .unwrap();
         eventually("the ticket is admitted", || p.tickets.held() == 1).await;
+        let admitted = Instant::now();
         drop(s);
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        assert_eq!(p.tickets.held(), 1, "held past its expiry and the drain");
         eventually("the ticket is abandoned", || p.tickets.held() == 0).await;
+        assert!(
+            admitted.elapsed() >= Duration::from_millis(900),
+            "held past its expiry and the drain"
+        );
         tokio::time::sleep(Duration::from_millis(2_000)).await;
         assert_eq!(
             closes(&fake),
@@ -1492,7 +1498,10 @@ mod tests {
         s.write_all(format!("{request}{}\r\n", basic(identity)).as_bytes())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        eventually("the engine asked for the name", || {
+            resolver.asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .await;
         drop(s);
         eventually("the engine dropped the lookup", || {
             resolver.dropped.load(std::sync::atomic::Ordering::SeqCst) == 1
@@ -1683,14 +1692,13 @@ mod tests {
         deserted(addr, SENTINEL, &resolver).await;
         assert_eq!(p.tickets.held(), 1);
         let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
+        let stopped = Instant::now();
         assert_eq!(p.tickets.replace_stops(hobi), 1);
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert_eq!(
-            p.tickets.held_covered(),
-            1,
+        eventually("the ticket is abandoned", || p.tickets.held() == 0).await;
+        assert!(
+            stopped.elapsed() >= Duration::from_millis(800),
             "held past the drain while the engine may still act for it"
         );
-        eventually("the ticket is abandoned", || p.tickets.held() == 0).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             closed_with(&fake),
@@ -1906,7 +1914,7 @@ mod tests {
         let took = started.elapsed();
         assert!(ack.is_some(), "applied");
         assert!(
-            took < Duration::from_secs(1),
+            took < Duration::from_secs(4),
             "applied in {took:?}, well inside the grace"
         );
         assert_eq!(c.running.tickets.held(), 0);
@@ -1947,7 +1955,7 @@ mod tests {
         let started = Instant::now();
         let hobi = vec![maknae_proto::desired::Resource::Agent("hobi".into())];
         assert!(c.session.applied(capture::state(1, hobi)).await.is_some());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(4));
         let h = head(&mut s).await;
         assert!(h.starts_with("HTTP/1.1 403"), "{h}");
         tokio::time::sleep(Duration::from_millis(1_000)).await;

@@ -2002,7 +2002,7 @@ mod tests {
             retired,
         }
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_answer_a_stop_lands_on_while_it_is_written_is_withheld_and_recorded_stopped() {
         let Stoppable {
             mut guard, stop, ..

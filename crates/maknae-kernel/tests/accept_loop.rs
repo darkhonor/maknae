@@ -2727,7 +2727,7 @@ async fn a_contained_person_is_refused_at_connect() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn containing_a_person_closes_their_idle_session_with_one_termination_record() {
     let view = Arc::new(Contains::default());
     let agents = admitting(&view);
@@ -2753,7 +2753,7 @@ async fn containing_a_person_closes_their_idle_session_with_one_termination_reco
     late.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_site_stop_closes_no_client_session() {
     let view = Arc::new(Contains::default());
     let agents = admitting(&view);

@@ -199,7 +199,7 @@ async fn a_relay_that_ends_early_stops_the_launch_and_delivers_nothing() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_relay_that_ends_early_waits_its_grace_for_the_stops_answer() {
     bounded(async move {
         let (mut session, mut far) = session();
@@ -292,7 +292,7 @@ fn a_held_launch_that_never_started_answers_not_started() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_closed_front_end_stops_the_ordered_launch() {
     bounded(async move {
         let (mut session, mut far) = session();
@@ -322,7 +322,7 @@ async fn a_closed_front_end_stops_the_ordered_launch() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_task_stop_stops_the_ordered_launch() {
     bounded(async move {
         let tasks = Arc::new(TaskStore::new());
@@ -464,7 +464,7 @@ fn of_hobi(c: &crate::desired::Component) -> bool {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unenrolled_agents_running_tool_is_stopped_and_nothing_is_left_for_the_agent() {
     bounded(async move {
         let (owed, running, held) =
@@ -476,7 +476,7 @@ async fn an_unenrolled_agents_running_tool_is_stopped_and_nothing_is_left_for_th
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn in_rootful_mode_the_agents_runner_is_owed_an_unenrolled_agents_cut() {
     use crate::desired::Component;
     use maknae_vault::Audience;
@@ -517,7 +517,7 @@ async fn a_launch_past_its_deadline_is_stopped() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
     bounded(async move {
         let (mut session, mut far) = session();
@@ -737,7 +737,7 @@ async fn a_stop_that_cannot_be_sent_still_takes_the_answer_already_there() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_guard_that_trips_while_a_stop_waits_for_its_answer_cuts_the_launch() {
     bounded(async move {
         let c = ctl();
@@ -765,7 +765,7 @@ async fn a_guard_that_trips_while_a_stop_waits_for_its_answer_cuts_the_launch() 
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_guard_that_trips_while_the_exit_is_awaited_cuts_the_launch() {
     bounded(async move {
         let c = ctl();
@@ -2232,7 +2232,7 @@ async fn nothing_reached(front: &mut tokio::io::DuplexStream) -> Vec<u8> {
     seen
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn holding_a_task_stops_its_launch_at_once_as_control_stop_task() {
     bounded(async move {
         let c = ctl();
@@ -2246,7 +2246,7 @@ async fn holding_a_task_stops_its_launch_at_once_as_control_stop_task() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_tasker_stop_still_stops_its_launch_as_task_closed() {
     bounded(async move {
         let c = ctl();
@@ -2269,7 +2269,7 @@ async fn a_tasker_stop_still_stops_its_launch_as_task_closed() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn containing_a_person_stops_their_launch_that_cites_no_task() {
     bounded(async move {
         let c = ctl();
@@ -2282,7 +2282,7 @@ async fn containing_a_person_stops_their_launch_that_cites_no_task() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_launch_of_the_resumed_run_is_not_stopped_by_the_cut_of_the_earlier_one() {
     bounded(async move {
         let c = ctl();
@@ -2368,27 +2368,27 @@ async fn cuts_a_covered_launch(kind: ResourceKind) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_task_stop_cuts_a_covered_launch() {
     bounded(cuts_a_covered_launch(ResourceKind::Task)).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_agent_stop_cuts_a_covered_launch() {
     bounded(cuts_a_covered_launch(ResourceKind::Agent)).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_user_stop_cuts_a_covered_launch() {
     bounded(cuts_a_covered_launch(ResourceKind::User)).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_site_stop_cuts_a_covered_launch() {
     bounded(cuts_a_covered_launch(ResourceKind::Site)).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_launch_in_flight_when_a_reload_removes_its_agent_is_cut_before_the_install() {
     bounded(async move {
         let c = ctl();
@@ -2480,7 +2480,7 @@ async fn a_held_exit_whose_guard_trips_while_it_relays_is_not_delivered() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_containment_after_the_deadline_still_cuts_the_launch_and_releases_nothing() {
     bounded(async move {
         let c = ctl();
@@ -2500,7 +2500,7 @@ async fn a_containment_after_the_deadline_still_cuts_the_launch_and_releases_not
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_containment_after_the_front_end_closed_still_cuts_the_launch() {
     bounded(async move {
         let c = ctl();
@@ -2566,7 +2566,7 @@ async fn an_exit_that_lands_just_after_a_stop_is_not_written_to_the_front_end() 
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_exit_the_front_end_is_slow_to_take_is_not_finished_once_the_guard_trips() {
     bounded(async move {
         let c = ctl();
@@ -2609,7 +2609,7 @@ async fn an_exit_the_front_end_is_slow_to_take_is_not_finished_once_the_guard_tr
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_stop_in_the_middle_of_a_frame_leaves_no_complete_frame_on_the_front_end() {
     bounded(async move {
         let c = ctl();

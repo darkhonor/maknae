@@ -65,6 +65,12 @@ fn secret(s: &str) -> SecretText {
     SecretText::from(maknae_io::Zeroizing::new(s.into()))
 }
 
+/// A session id no other connection of this run holds, as the accept loop gives out.
+fn next_session() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 fn now_secs() -> i64 {
     maknae_io::now_since_epoch().unwrap().as_secs() as i64
 }
@@ -1252,11 +1258,11 @@ impl Host {
             proxy_up: true,
         };
         before(&mut host);
-        host.boot();
         let kernel = host.dir.path().join("proxy-kernel.sock");
         if host.proxy_up {
             host.proxy.serve(&host.pki, &kernel).await;
         }
+        host.boot();
         host
     }
 
@@ -1506,8 +1512,8 @@ impl Host {
         uid: u32,
     ) -> (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>) {
         let user = common::euid_name();
-        let session =
-            maknae_kernel::SessionRecord::for_test(uid, Some(user.clone())).with_session_id(875);
+        let session = maknae_kernel::SessionRecord::for_test(uid, Some(user.clone()))
+            .with_session_id(next_session());
         let gate = maknae_kernel::FactsGate::allow_as(Some(user), Some(self.root()));
         (session, gate)
     }
@@ -1518,7 +1524,7 @@ impl Host {
     ) -> (maknae_kernel::SessionRecord, Arc<maknae_kernel::FactsGate>) {
         let mut session =
             maknae_kernel::SessionRecord::for_test(uid_of(id), Some(format!("{id}-svc")))
-                .with_session_id(876);
+                .with_session_id(next_session());
         session.admission = maknae_kernel::Admission::EnrolledAgent;
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: agent(id),
@@ -2075,6 +2081,12 @@ async fn unenrolling_an_agent_stops_its_launch_turn_and_tunnel_before_it_is_remo
         .await;
     let mut turn = host.prompt(host.agent_session("hobi"), Some(task)).await;
     let hobi = agent("hobi");
+    until("every member is linked", || {
+        host.agents_members()
+            .iter()
+            .all(|c| host.control().linked(c))
+    })
+    .await;
 
     let removed =
         host.admission

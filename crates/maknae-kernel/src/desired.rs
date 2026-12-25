@@ -568,7 +568,7 @@ impl Desired {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_open(&self, c: &Component) -> bool {
         self.lock().published.get(c).is_some_and(|p| p.open)
     }

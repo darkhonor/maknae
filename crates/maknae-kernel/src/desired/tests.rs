@@ -849,19 +849,17 @@ fn two_boots_never_share_an_epoch_and_none_is_zero() {
 fn publish_holds_no_lock_across_a_store_write() {
     let (blobs, d) = one_cut();
     let d = Arc::new(d);
-    blobs.slow(Some(Duration::from_secs(2)));
+    blobs.slow(Some(Duration::from_secs(5)));
     let saver = {
         let d = Arc::clone(&d);
         std::thread::spawn(move || d.store(&[cut_of("hobi", 2, 1)]))
     };
     blobs.await_stalls(1);
-    let began = std::time::Instant::now();
     d.publish(&working(&[run(1, 1), run(2, 1)]), Vec::new());
     d.acknowledged(&Component::Proxy, &through(&d, &Component::Proxy));
     assert!(
-        began.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        began.elapsed()
+        !saver.is_finished(),
+        "published while the store was written"
     );
     assert_eq!(state(&d, &Component::Egress).0, 3);
     blobs.slow(None);
