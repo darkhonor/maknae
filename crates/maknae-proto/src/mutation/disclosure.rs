@@ -33,8 +33,8 @@ fn mutation_id(id: &MutationId) {
         // The durable intent that authorized this attempt.
         intent_seq,
     } = id;
-    let _: &u64 = session_id;
-    let _: &u64 = intent_seq;
+    let _: &&u64 = &session_id;
+    let _: &&u64 = &intent_seq;
 }
 
 fn mutation_scope(scope: &MutationScope) {
@@ -46,14 +46,14 @@ fn mutation_scope(scope: &MutationScope) {
             // The operation requested for the authorized exact path.
             effect,
         } => {
-            let _: &String = path;
+            let _: &&String = &path;
             reported_effect(effect);
         }
         MutationScope::RecursiveDelete { root } => {
-            let _: &String = root;
+            let _: &&String = &root;
         }
         MutationScope::Directories { paths } => {
-            let _: &Vec<String> = paths;
+            let _: &&Vec<String> = &paths;
         }
     }
 }
@@ -80,10 +80,10 @@ fn mutation_limits(limits: &MutationLimits) {
         // The enforced content bound for a read grant; zero on every grant that reads nothing.
         max_bytes,
     } = limits;
-    let _: &u32 = max_effects;
-    let _: &u16 = max_depth;
-    let _: &u64 = deadline_ms;
-    let _: &u64 = max_bytes;
+    let _: &&u32 = &max_effects;
+    let _: &&u16 = &max_depth;
+    let _: &&u64 = &deadline_ms;
+    let _: &&u64 = &max_bytes;
 }
 
 fn object_label(label: &ObjectLabel) {
@@ -93,7 +93,7 @@ fn object_label(label: &ObjectLabel) {
         // Sensitivity categories; always empty until ADR-0022 decision 10 is built.
         categories,
     } = label;
-    let _: &String = level;
+    let _: &&String = &level;
     categories.iter().for_each(category_entry);
 }
 
@@ -104,7 +104,7 @@ fn category_entry(entry: &CategoryEntry) {
         // Where the category came from; carried so a later handler can weigh it.
         provenance,
     } = entry;
-    let _: &String = category;
+    let _: &&String = &category;
     match provenance {
         // An operator-set per-file label.
         Provenance::Declared => {}
@@ -117,7 +117,7 @@ fn category_entry(entry: &CategoryEntry) {
             // The detector's confidence tier.
             tier,
         } => {
-            let _: &String = detector;
+            let _: &&String = &detector;
             detection_tier(tier);
         }
     }
