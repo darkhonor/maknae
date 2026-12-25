@@ -13,9 +13,8 @@
 #
 # The remaining exemption is EXACTLY 22 `| -> ^` replacements in the six named
 # functions below: each combines disjoint OFlag/ResolveFlag values (O_RDONLY
-# is zero). `| -> &` and `|= -> &=` are deliberately included. The inventory
-# and near-miss controls in ci/gates/tests/mutation-platform/run.py reject a
-# broader exclusion or an unreviewed new function. Four former directory-handle
+# is zero). `| -> &` and `|= -> &=` are deliberately included.
+# Four former directory-handle
 # unions are gone because enumeration now reuses open_dir_at BEFORE fdopendir;
 # no security flag was removed. The existing opener test observes FD_CLOEXEC
 # before fdopendir can set it afterwards and mask a missing acquisition flag.
@@ -25,15 +24,6 @@
 # Linux's directory requirement and failed capability probe are held against
 # real regular-file descriptors. Their contracts are checked at the raw wrapper
 # even though today's normal probe caller already supplies a directory.
-#
-# Native selection is separate from equivalence. ci/gates/mutation-platform.sh
-# excludes only cfg-inactive, uniquely named syscall implementations, and is
-# invoked by coverage-tiers.sh --mutants. Direct cargo-mutants calls without
-# that filter also enumerate inactive source; their misses are not runtime gaps.
-# With native selection and the XOR exemption, current syscall results are:
-#   Linux: 33 caught, 10 unviable, 0 missed/timeouts (43 mutants, 26s).
-#   macOS: 29 caught,  9 unviable, 0 missed/timeouts (38 mutants, 23s).
-# Local four-worker wall times measure this added surface, not hosted billing.
 
 # ---------------------------------------------------------------------------
 # exclude_re — method-scoped, where a whole-file glob would be too blunt.
@@ -96,9 +86,8 @@ exclude_re = [
   # MEASURED, not predicted after the fact: 3 mutants, 1 caught, 1 unviable,
   # and this one MISSED. It is unkillable here for a structural reason.
   # `mirror` returns `()`, so the mutant and the original are indistinguishable
-  # to any caller; the only observable difference is a line in the system log,
-  # and the mutation lane is `ubuntu-latest` (`.github/workflows/mutation.yml`), which has no unified
-  # log to read back. Inventing an assertion would only be testing `nix`.
+  # to any caller; the only observable difference is a line in the system log.
+  # Inventing an assertion would only be testing `nix`.
   #
   # COMPENSATING CONTROLS, both real:
   #   - Every decision `mirror` delegates to -- the oversize cap, the D4b scrub,

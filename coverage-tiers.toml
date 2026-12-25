@@ -706,9 +706,6 @@ mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kerne
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
-# Contract: every key MUST appear in mutants_crates; every value MUST be a
-# list of strings; an absent table is legal. Validated in coverage-tiers.sh's
-# prologue (BOTH lanes).
 mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"], maknae-launch = ["test-support"] }
 
 [t2]
@@ -868,8 +865,8 @@ ratchet_cohort = [
 # hold the aggregate at 99.23%. DCS-era provenance (97.88) superseded.
 value = 99.23
 date = "2026-08-09"
-lane = "darwin dev-host (clean worktree); ubuntu-latest CI authoritative on merge"
-command = "bash ci/gates/coverage-tiers.sh --root .  # via .github/workflows/ci.yml build-and-gate"
+lane = "darwin dev-host (clean worktree); ubuntu-latest nightly authoritative"
+command = "bash ci/gates/coverage-tiers.sh --root .  # via .github/workflows/nightly.yml coverage"
 
 # ---- T3: report-only, per-file justification (never a blanket glob) --------
 
@@ -1543,7 +1540,7 @@ why = "SO_PEERCRED / LOCAL_PEERCRED on a socket that has just connected cannot f
 [[env_bound_override]]
 path = "crates/maknae-sys/src/macos.rs"
 env_bound = "target_os:macos"
-why = "the getattrlist FFI call (ADR-0027) compiles only on macOS, so the Linux CI lane has no regions for it. Its floor is enforced where coverage-tiers.sh runs on a macOS host (the opt-in pre-push hook and local runs); no CI lane enforces it. The parser it calls, reply.rs, is plain T1 and CI-enforced"
+why = "the getattrlist FFI call (ADR-0027) compiles only on macOS, so the Linux CI lane has no regions for it. Its floor is enforced where coverage-tiers.sh runs on a macOS host (local runs); no CI lane enforces it. The parser it calls, reply.rs, is plain T1 and CI-enforced"
 
 [[env_bound_override]]
 path = "crates/maknae-kernel/src/session_facts/userdb.rs"

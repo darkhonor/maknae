@@ -38,12 +38,6 @@ elif ! python3 "$here/p1_check.py" "${PRIVILEGED_CRATES[*]}" "${TRUST_CONSUMER_A
   fail=1
 fi
 
-# Reported for the same reason the other #219 gates report theirs: the floor in
-# `p1_check.py` catches a TOTAL collapse, and `negative-control` cross-checks
-# this number against the member manifests on disk, which catches a workspace
-# the resolver silently stopped covering. `$tmp/meta.json` is already written,
-# so this costs one more parse.
-#
 # Guarded on `$fail`, not merely on the file being non-empty: a `cargo metadata`
 # that exits non-zero AFTER flushing partial stdout leaves a non-empty file that
 # never parsed, and the inline `json.load` below would then die under `set -e`
