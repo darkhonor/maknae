@@ -136,7 +136,7 @@ A fork that rewrites the composition root is a different product, and this ADR m
 
 - **Extension identity and integrity are TCB facts.** A loaded extension decides authorization. Which extension, what version, and how it was verified are recorded at boot and carried in the trail.
 
-- **The vocabulary is no longer a compile-time closed set.** #67's drift gate asserts a closed 59-term vocabulary. Under decision 5 the **core** vocabulary stays closed and gate-checked; the **composed** vocabulary is core plus declared extension terms and resolves at boot. The gate covers the core set and the declaration mechanism — not the union.
+- **The vocabulary is no longer a compile-time closed set.** #67's drift gate asserts a closed 59-term vocabulary. *(Corrected 2026-12-25, #292: the drift gate is deleted; the core vocabulary is the `maknae_config::Action` enum, closed by the compiler.)* Under decision 5 the **core** vocabulary stays closed and gate-checked; the **composed** vocabulary is core plus declared extension terms and resolves at boot. The gate covers the core set and the declaration mechanism — not the union.
 
 - **Unknown-vocabulary denial needs its own audit reason.** *(LANDED 2026-09-02 via #181 — the reason-enrichment mechanism shipped once, complete: see the amendment below. The reason string for THIS case is pinned there; its membership check awaits ~~the first second-operand integration~~ **the first TERM-DECLARING extension** — corrected 2026-09-06, #148/#154, in place, same as item 5 below.)*
 
