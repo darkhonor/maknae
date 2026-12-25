@@ -45,11 +45,10 @@ concurrency:
 # macOS by nothing. Same defect class as #74's clippy list, same cure.
 env:
   # The shared tool release baseline (#640). Exact pins: each keys its
-  # executable-only cache. No coverage reports or test outcomes cached.
+  # executable-only cache. No test outcomes cached.
   CARGO_DENY_VERSION: "0.20.2"
   CARGO_AUDITABLE_VERSION: "0.7.7"
   RUST_AUDIT_INFO_VERSION: "0.5.4"
-  CARGO_LLVM_COV_VERSION: "0.9.1"
   MUTANTS_PATHS: "crates/maknae-config,crates/maknae-security,crates/maknae-io,crates/maknae-kernel,crates/maknae-vault,crates/maknae-crypto,crates/maknae-proto,crates/maknae-audit-append,crates/maknae-msgs,crates/maknae-authz-basic,crates/maknae-classification-aus,crates/maknae-llm,crates/maknae-agent,crates/maknae-deputy,crates/maknae-sys,crates/maknae-seal,crates/maknae-graph,crates/maknae-state,crates/maknae-forge,bins/maknae-proxy,crates/maknae-launch-gate,bins/maknae-launch,bins/maknae-confine,bins/maknae-tool-run"
 
 jobs:
@@ -276,28 +275,6 @@ jobs:
         run: ci/gates/authz-composition-drift.sh
       - name: Gate — containment ordering (#165)
         run: ci/gates/containment-ordering.sh
-      - name: Coverage toolchain component (also required on cache hits)
-        run: rustup component add llvm-tools
-      - name: Cache coverage-tool executable
-        id: coverage-tool-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-llvm-cov
-          key: cargo-llvm-cov-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_LLVM_COV_VERSION }}
-      - name: Install coverage tooling (pinned)
-        if: steps.coverage-tool-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV_VERSION"
-      - name: Coverage-tiers fixture suite (gate proven to fire, all modes)
-        run: ci/gates/tests/coverage-tiers/run.sh
-      - name: Coverage-tiers gate (live; CI is the lane of record)
-        run: bash ci/gates/coverage-tiers.sh --root .
-      - name: Upload coverage evidence (SA-11 artifact; exists for red runs too)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-json
-          path: target/coverage.json
-          if-no-files-found: warn
       - name: Keep clippy's per-pass target dir out of the dependency cache
         if: always()
         run: rm -rf target/clippy-all target/clippy-all.lock

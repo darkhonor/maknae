@@ -50,12 +50,13 @@ def nextest_pin(text):
 
 def owners(files):
     ci = yaml.safe_load(files[f"{WORKFLOWS}ci.yml"])["env"]
+    coverage = yaml.safe_load(files[f"{WORKFLOWS}coverage.yml"])["env"]
     mutation = yaml.safe_load(files[f"{WORKFLOWS}mutation.yml"])["jobs"]["mutation"]["env"]
     return {
         "cargo-deny": ci["CARGO_DENY_VERSION"],
         "cargo-auditable": ci["CARGO_AUDITABLE_VERSION"],
         "rust-audit-info": ci["RUST_AUDIT_INFO_VERSION"],
-        "cargo-llvm-cov": ci["CARGO_LLVM_COV_VERSION"],
+        "cargo-llvm-cov": coverage["CARGO_LLVM_COV_VERSION"],
         "cargo-mutants": mutation["CARGO_MUTANTS_VERSION"],
         "cargo-nextest": nextest_pin(files[".config/nextest.toml"]),
     }
