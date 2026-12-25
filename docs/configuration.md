@@ -1132,7 +1132,7 @@ A malformed entry refuses boot with `InvalidProvider`, which reads `invalid prov
 - **Who may write the section.** The file that contributes `providers` — `maknae.yaml` **or a `config.d/` member** — must be **root-owned and not group/other-writable**, and so must the **config directory and `config.d/` themselves** (a subject who owns the directory could otherwise choose between root-authored candidates by renaming one out of the scan); otherwise boot refuses with `SourceNotRootOwned` (§2.2). The packaged `/etc/maknae` (`root:_maknae 0640` under `0750`) satisfies this; the subject the loop runs as cannot authorize a destination. A dev-shape `~/.maknae/maknae.yaml` owned by the operator does not, by design.
 - **Authorized providers make `/etc/maknae/egress-bounds.yaml` mandatory** (§6.1.3), and `maknaed` resolves the deputy's account at boot (§6.2).
 - **The daemon's `transport.prompt_max_bytes`** defaults to 1 MiB and may be raised to 16 MiB (#372), so a user's declared context window can be carried whole. Raise it to at least the cap a user's loop derives (§6.1.1).
-- **Disclosure.** `admin.config.show` shows `providers[].name`, `providers[].endpoint`, `providers[].models` (and each `models[]` entry), `providers[].reasoning_effort` and `providers[].output_tokens_field` in the clear (`ci/gates/config-disclosure-manifest.txt`). None of them is a credential.
+- **Disclosure.** `admin.config.show` shows `providers[].name`, `providers[].endpoint`, `providers[].models` (and each `models[]` entry), `providers[].reasoning_effort` and `providers[].output_tokens_field` in the clear (the `Disclose` table beside `AuthorizedProvider`, in `crates/maknae-config/src/providers.rs`). None of them is a credential.
 - `admin.provider.list` / `.set` / `.disable` are **not built**; authorization is this section, the bounds file, and the `authz.yaml` grant.
 
 ### 6.1.1 Each user's `providers.yaml`
@@ -1600,7 +1600,7 @@ A malformed entry refuses start with `InvalidForge`, which reads `invalid forge 
 - **No forges is a valid state.** An absent section, or `forges: []`, starts with an empty list. A `forges:` key with no value (YAML `null`) refuses start: `invalid forge config: forges must be a sequence of forge entries`.
 - **A change applies by restart** (§3.2). An accepted change to `forges` is never installed live, alone or beside a live change.
 - **Who may write the section.** The same as `providers` (§6.1): the file that contributes it, and the config directory and `config.d/`, must be root-owned and not group- or world-writable.
-- **Disclosure.** `admin.config.show` shows `forges[].name`, `forges[].kind`, `forges[].host` and `forges[].provider` in the clear (`ci/gates/config-disclosure-manifest.txt`). None of them is a credential.
+- **Disclosure.** `admin.config.show` shows `forges[].name`, `forges[].kind`, `forges[].host` and `forges[].provider` in the clear (the `Disclose` table beside `AuthorizedForge`, in `crates/maknae-config/src/forges.rs`). None of them is a credential.
 
 **What the list does.** With the person's own `forges.yaml` (§6.6.1), it is the only list of servers a binding may name, and it names hosts only, never a repository or a path. A task binding is checked against this list alone; a person's conversation binding is checked against this list first and then the conversation's own personal forges.
 
