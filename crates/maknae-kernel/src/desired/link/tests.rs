@@ -1370,6 +1370,51 @@ async fn silent_member_lost_on_time() {
     assert_eq!(ctl.status.lost(&Component::Egress), Some(true));
 }
 
+#[test]
+fn a_lost_members_recovery_is_recorded_when_it_answers_and_not_at_the_next_tick() {
+    crate::test_fixtures::within_wait_paused(recovery_recorded_on_the_answer);
+}
+
+async fn recovery_recorded_on_the_answer() {
+    let (dial, mut rx) = Dial::new();
+    dial.refuse.store(true, Ordering::SeqCst);
+    let ctl = crate::desired::control_for_test(
+        Arc::new(TaskStore::new()),
+        nobody(),
+        Arc::new(fresh()),
+        [(
+            Component::Egress,
+            Arc::clone(&dial) as Arc<dyn StandingDial>,
+        )]
+        .into(),
+    );
+    let started = Instant::now();
+    tokio::time::sleep(CONTROL_POLL_EVERY * CONTROL_MISSED_MAX + Duration::from_millis(1)).await;
+    assert_eq!(ctl.status.lost(&Component::Egress), Some(true));
+    dial.refuse.store(false, Ordering::SeqCst);
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    let s = m.state().await;
+    m.ack(s.generation, Applied::Through(s.generation)).await;
+    let answered = started.elapsed();
+    let recovered = || {
+        ctl.records
+            .records()
+            .iter()
+            .filter(|r| r.action == "control.channel" && r.outcome.reason == "recovered")
+            .count()
+    };
+    while recovered() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let period = CONTROL_POLL_EVERY.as_millis();
+    let next_tick = (answered.as_millis() / period + 1) * period;
+    assert!(
+        started.elapsed().as_millis() < next_tick,
+        "answered at {answered:?}, recorded at {:?}",
+        started.elapsed()
+    );
+}
+
 /// Egress only while `on`, and the proxy always, which no dial reaches.
 struct EgressWhile {
     on: AtomicBool,
