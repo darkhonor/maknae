@@ -233,7 +233,7 @@ jobs:
           want=success
           [ "$BUILD" = false ] && want=skipped
           for result in $RESULTS; do test "$result" = "$want"; done
-          test "$(echo $RESULTS | wc -w)" = 7
+          test "$(echo "$RESULTS" | wc -w)" = 7
 
   macos:
     needs: changes

@@ -1982,6 +1982,10 @@ why = "#874: write_credentials' over-cap guard: MAX_FRAME is the largest frame L
 path = "crates/maknae-proto/src/mutation.rs"
 why = "Mutation exchange serde data declarations and bounds only; report validation is kernel mutation_exchange.rs (T1)."
 
+[[t3]]
+path = "crates/maknae-proto/src/mutation/disclosure.rs"
+why = "#291: exhaustive patterns over the mutation grant, the compile-time disclosure control; a const item references them, and they are never called at run time"
+
 [[exception]]
 path = "crates/maknae-kernel/src/conversation/record.rs"
 anchor = ".map_err(|_| StoreError::Io(\"no conversation id from the system random source\".into()))?"

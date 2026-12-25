@@ -511,12 +511,9 @@ for row in "${PAYLOAD_DISPOSITIONS[@]}"; do
     bytes|preredacted) ;;
     authorized-attempt)
       # Per-request scope is neither configuration output nor opaque file bytes.
-      # Inventory every reachable grant field/type/variant in its own decision record.
       [ "$vname" = "MutationAttempt" ] && [ "$operand" = "crate::MutationGrant" ] || {
         echo "FAIL: authorized-attempt must carry crate::MutationGrant"; exit 1;
-      }
-      python3 ci/gates/mutation-disclosure.py . ;;
-
+      } ;;
     struct:*)
       st="${disp#struct:}"
       case "$operand" in

@@ -2,6 +2,8 @@
 //! never attestations of operating-system effects.
 use serde::{Deserialize, Serialize};
 
+mod disclosure;
+
 pub const MAX_MUTATION_EFFECTS: u32 = 4096;
 pub const MAX_MUTATION_DEPTH: u16 = 128;
 pub const MAX_MUTATION_BATCH: usize = 32;
