@@ -15,9 +15,6 @@ workspace = true
 name = "maknae-proxy"
 path = "src/main.rs"
 
-[features]
-test-support = ["maknae-vault/test-support", "maknae-crypto/test-support"]
-
 [dependencies]
 maknae-config = { path = "../../crates/maknae-config" }
 maknae-crypto = { path = "../../crates/maknae-crypto" }
@@ -38,7 +35,6 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 base64 = "=0.23.1"
 ciborium = { workspace = true }
 maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
-maknae-proxy = { path = ".", features = ["test-support"] }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 nix = { version = "0.32", default-features = false, features = ["user", "signal"] }
 serde_json = "1"

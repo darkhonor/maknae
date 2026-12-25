@@ -15,9 +15,6 @@ workspace = true
 name = "maknae-egress"
 path = "src/main.rs"
 
-[features]
-test-support = ["maknae-vault/test-support", "maknae-crypto/test-support", "maknae-deputy/test-support"]
-
 [dependencies]
 maknae-config = { path = "../../crates/maknae-config" }
 maknae-deputy = { path = "../../crates/maknae-deputy" }
@@ -45,7 +42,6 @@ tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-t
 nix = { version = "0.32", default-features = false, features = ["user", "poll"] }
 
 [dev-dependencies]
-maknae-egress = { path = ".", features = ["test-support"] }
 nix = { version = "0.32", default-features = false, features = ["user", "poll", "signal"] }
 maknae-deputy = { path = "../../crates/maknae-deputy", features = ["test-support"] }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }

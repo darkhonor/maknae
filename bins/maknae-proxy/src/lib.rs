@@ -12,9 +12,3 @@ mod screen;
 #[cfg(test)]
 mod test_fakes;
 mod tickets;
-
-/// The real engine, policy, tickets and control endpoint over a caller's sockets.
-#[cfg(feature = "test-support")]
-pub mod test_support {
-    pub use crate::boot::{serve_for_test as serve, Served};
-}

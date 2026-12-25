@@ -15,7 +15,6 @@ use tokio::runtime::Handle;
 use tokio::task::JoinSet;
 
 use crate::audit::{Journal, Outcome, ProxyAudit, Reporter, STOPPED};
-use crate::control;
 use crate::hop::ProxyHop;
 use crate::kernel::Kernel;
 use crate::policy::{route, KernelPolicy, PeerLookup};
@@ -294,74 +293,6 @@ pub async fn run<E: Future<Output = i32>>(
     code
 }
 
-/// What [`serve_for_test`] runs; dropping it stops both.
-#[cfg(feature = "test-support")]
-pub struct Served(Vec<tokio::task::AbortHandle>);
-
-#[cfg(feature = "test-support")]
-impl Drop for Served {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
-    }
-}
-
-/// The real engine, policy and tickets on `listen`, asking the `maknaed` at `kernel`, and the
-/// real control endpoint on `control`, admitting the kernel at `kernel_uid`; `lookup` names
-/// each connection's owner.
-#[cfg(feature = "test-support")]
-pub fn serve_for_test(
-    listen: TcpListener,
-    kernel: std::path::PathBuf,
-    control: maknae_vault::PlaneListener,
-    kernel_uid: u32,
-    lookup: PeerLookup,
-) -> Result<Served, String> {
-    let file = ProxyFile {
-        listen: Vec::new(),
-        kernel_socket: kernel,
-        bounds: ProxyBounds {
-            head_read_ms: 5_000,
-            head_max_bytes: 16_384,
-            head_max_count: 64,
-            decide_ms: 5_000,
-            challenges: 2,
-            resolve_ms: 1_000,
-            connect_ms: 2_000,
-            chain_ms: 1_000,
-            upstream_head_ms: 2_000,
-            idle_ms: 10_000,
-            stall_ms: 10_000,
-            lifetime_ms: 60_000,
-            drain_ms: 1_000,
-            copy_buffer: 16_384,
-            linger_ms: 100,
-            lingering: 4,
-        },
-        capacity: ProxyCapacity {
-            peer_total: 64,
-            per_peer_ip: 64,
-            total: 64,
-            per_subject: 64,
-        },
-        proc_net_max_bytes: 1 << 20,
-        upstream: None,
-    };
-    let journal: Journal = Arc::new(|line| eprintln!("{line}"));
-    let p = proxy(&file, kernel_uid, lookup, Arc::clone(&journal))?;
-    let ctl = Arc::new(control::Control::new(
-        maknae_vault::KernelOnly::new(kernel_uid, false),
-        &p,
-        journal,
-    ));
-    let served = tokio::spawn(async move {
-        let _ = serve_until(&p, vec![listen], std::future::pending()).await;
-    });
-    let endpoint = tokio::spawn(control::serve(control, ctl));
-    Ok(Served(vec![served.abort_handle(), endpoint.abort_handle()]))
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -377,6 +308,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+    use crate::control;
     use crate::policy::UNIDENTIFIED;
     use crate::test_fakes as capture;
     use crate::test_fakes::{me, start, FakeKernel};
@@ -1554,47 +1486,6 @@ mod tests {
                 ("ticket-2".to_owned(), "abandoned".to_owned()),
             ]
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_test_support_server_is_the_real_engine_and_control_endpoint_until_dropped() {
-        let fake = admitting_tasks();
-        let pki = capture::Pki::new();
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let path = dir.path().join("control.sock");
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let served = crate::test_support::serve(
-            listener,
-            fake.path(),
-            pki.listener(&path),
-            me(),
-            Arc::new(|_, _, _| Ok(me())),
-        )
-        .unwrap();
-        let target = echo().await;
-        let mut s = tunnel(addr, target, SENTINEL).await;
-        assert!(matches!(
-            &fake.taken()[..],
-            [ProxyFrame::Decide { peer_uid: Some(uid), .. }] if *uid == me()
-        ));
-        let mut session = pki.dial(&path, pki.kernel()).await.unwrap();
-        let site = vec![maknae_proto::desired::Resource::Site];
-        assert!(session.applied(capture::state(1, site)).await.is_some());
-        assert!(
-            closed_within(&mut s, Duration::from_secs(3)).await,
-            "the tunnel is closed"
-        );
-        drop(session);
-        drop(served);
-        eventually("the engine is gone", || {
-            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err()
-        })
-        .await;
-        eventually("the endpoint is gone", || {
-            std::os::unix::net::UnixStream::connect(&path).is_err()
-        })
-        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
