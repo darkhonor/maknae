@@ -2622,11 +2622,11 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     );
     w.pdp.baseline().reload_from_file().unwrap();
     let view = maknae_kernel::SnapshotEnrollment(Arc::clone(&w.pdp));
+    let from = w.snapshot().len();
     let held = std::time::Instant::now();
     w.store().retain_enrolled(&view);
     assert_eq!(w.state(&id), TaskState::Held);
     let before = format!("{:?}", w.store().record(&id));
-    let from = w.snapshot().len();
     d.until("the hold's stop ends the task", |d| !d.endings().is_empty())
         .await;
     assert!(rung(&w, held), "{:?}", held.elapsed());
