@@ -21,7 +21,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/maknae-build-invocation-lint.XXXXXXXX")"; trap
 # `ci/gates/` itself: it is not a build entry point. The filter covers the file CLASSES named above --
 # workflows, Dockerfiles, Makefiles/justfiles/`*.mk`, and `*.sh`. It does NOT cover
 # `packaging/rpm/maknae.spec`'s `%build`, `ci/hooks/pre-push`, or the extension-less deb
-# maintainer scripts; none carries a cargo invocation today, so the gap is latent rather than
+# maintainer scripts; none carries a cargo build today, so the gap is latent rather than
 # live, and the sentence says what is matched rather than claiming every build path.
 #
 # `.claude/` is pruned because it holds NESTED CHECKOUTS. The project's own

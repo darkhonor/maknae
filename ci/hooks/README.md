@@ -27,13 +27,13 @@ The first needs `cargo-deny` (`cargo install cargo-deny --version 0.20.2 --locke
 
 ## Mutation testing
 
-With `MAKNAE_PRE_PUSH_MUTANTS=1`, the hook also runs `cargo mutants --all-features --in-diff` over the `.rs` changes between `HEAD` and its merge base with the base ref. It needs `cargo-mutants`, and a surviving mutant fails the push.
+With `MAKNAE_PRE_PUSH_MUTANTS=1`, the hook also runs `cargo mutants --all-features --in-diff` over the `.rs` changes between `HEAD` and its merge base with the base ref. It needs `cargo-mutants`, and a surviving mutant fails the push. Push from the operating system that compiles the changed code: a survivor in code gated to another OS means nothing.
 
 The base is `MAKNAE_PRE_PUSH_MUTANTS_BASE` if set, for every ref in the push; else the remote branch's old tip; else, for a new branch, `<remote>/HEAD`. If that is not set (`git remote set-head origin --auto` sets it), the push fails and names `MAKNAE_PRE_PUSH_MUTANTS_BASE`.
 
 ## Coverage
 
-Coverage is reported nightly and is not part of the hook. To run it locally (it needs bash 4 or newer and `python3` 3.11 or newer; the pinned version is in `.github/workflows/nightly.yml`):
+Coverage is reported nightly and is not part of the hook. To run it locally (it needs `python3` 3.11 or newer; the pinned version is in `.github/workflows/nightly.yml`):
 
 ```sh
 cargo install cargo-llvm-cov --locked --version 0.9.1

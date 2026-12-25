@@ -42,7 +42,7 @@ jobs:
             build=false
             while IFS= read -r f; do
               case "$f" in
-                crates/*|bins/*) build=true ;;
+                crates/*|bins/*|docs/requirements.md) build=true ;;
                 design/*|docs/*|*.md) ;;
                 *) build=true ;;
               esac
@@ -69,25 +69,23 @@ jobs:
             target
           key: check-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: check-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Cache gate-tool executables
-        id: gate-tools-cache
+      - name: Cache cargo-deny
+        id: deny-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/bin/cargo-deny
-            ~/.cargo/bin/cargo-auditable
-            ~/.cargo/bin/rust-audit-info
-          key: gate-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-deny-${{ env.CARGO_DENY_VERSION }}-auditable-${{ env.CARGO_AUDITABLE_VERSION }}-audit-info-${{ env.RUST_AUDIT_INFO_VERSION }}
-      - name: Install gate tooling
-        if: steps.gate-tools-cache.outputs.cache-hit != 'true'
-        run: |
-          cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
-          cargo install cargo-auditable --version "$CARGO_AUDITABLE_VERSION" --locked
-          cargo install rust-audit-info --version "$RUST_AUDIT_INFO_VERSION" --locked
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny
+        if: steps.deny-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
+          # A clippy.toml ban whose path no longer resolves is only a warning.
+          test "$(grep -cE -- '--> .*clippy\.toml:[0-9]+' "$RUNNER_TEMP/clippy.log" || true)" = 0
       - name: cargo-deny (advisories run nightly)
         run: cargo deny --locked check bans licenses sources
       - name: Unsafe confinement (ADR-0027)

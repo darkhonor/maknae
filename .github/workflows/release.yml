@@ -85,7 +85,7 @@ jobs:
 
       - name: Install toolchain (pinned)
         run: rustup show
-      # Same pin and reason as ci.yml's darwin lanes: aws-lc-fips-sys drives
+      # Same pin as ci.yml's macos job: aws-lc-fips-sys drives
       # aws-lc's cmake/go.cmake, the image ships cmake but no Go, and `stable`
       # would download whatever that name meant on the day.
       - name: Install Go (aws-lc-fips-sys builds the FIPS module with cmake + go)

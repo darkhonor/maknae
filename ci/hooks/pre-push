@@ -24,7 +24,7 @@ while read -r local_ref local_oid _remote_ref remote_oid; do
     docs_only=1
     while IFS= read -r f; do
       case "$f" in
-        crates/*|bins/*) docs_only=0 ;;
+        crates/*|bins/*|docs/requirements.md) docs_only=0 ;;
         design/*|docs/*|*.md) ;;
         *) docs_only=0 ;;
       esac

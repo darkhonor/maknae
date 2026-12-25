@@ -48,7 +48,7 @@ Beyond rustup, you need:
 - `cargo-llvm-cov` and the `llvm-tools` component, for coverage;
 - `cargo-mutants`, for mutation testing;
 - `cargo-auditable` and `rust-audit-info`, for packaging and the artifact witness;
-- `python3` 3.11 or newer and `bash` for the `ci/gates/*` scripts (`coverage-tiers.sh` needs bash 4 or newer; macOS ships 3.2).
+- `python3` 3.11 or newer and `bash` for the `ci/gates/*` scripts.
 
 The versions CI uses are in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml). Install a cargo subcommand with `cargo install <name> --version <version> --locked`.
 
@@ -111,7 +111,7 @@ git diff origin/main... -- '*.rs' > target/task.diff
 cargo mutants --all-features --in-diff target/task.diff
 ```
 
-`MAKNAE_PRE_PUSH_MUTANTS=1 git push` runs the same over the pushed `.rs` diff. Its base is `MAKNAE_PRE_PUSH_MUTANTS_BASE` if set, else the remote branch's old tip, else `<remote>/HEAD`. Exclusions are in [`.cargo/mutants.toml`](.cargo/mutants.toml). A surviving mutant means: improve the test that should have caught it.
+`MAKNAE_PRE_PUSH_MUTANTS=1 git push` runs the same over the pushed `.rs` diff. Its base is `MAKNAE_PRE_PUSH_MUTANTS_BASE` if set, else the remote branch's old tip, else `<remote>/HEAD`. Exclusions are in [`.cargo/mutants.toml`](.cargo/mutants.toml). Run it on the operating system that compiles the changed code: a survivor in code gated to another OS means nothing. A surviving mutant means: improve the test that should have caught it.
 
 ### Coverage
 
