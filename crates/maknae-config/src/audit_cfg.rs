@@ -5,7 +5,7 @@
 //! matches `AuditRecord.au3_1` end-to-end with no run-loop conversion glue.
 
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 use std::path::{Path, PathBuf};
 
 /// The registered section name for `audit` (spec/task-brief §Interfaces).
@@ -31,10 +31,10 @@ impl Disclose for AuditConfig {
                      au3_1,
                      readers,
                  }: &Self| {
-            let _: &PathBuf = jsonl_path;
-            let _: &Option<String> = siem;
-            let _: &serde_json::Value = au3_1;
-            let _: &Vec<String> = readers;
+            let _: &&PathBuf = &jsonl_path;
+            let _: &&Option<String> = &siem;
+            let _: &&serde_json::Value = &au3_1;
+            let _: &&Vec<String> = &readers;
         };
         &[
             // The log the operator is trying to find.

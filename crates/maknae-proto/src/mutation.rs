@@ -1,6 +1,7 @@
 //! Correlated subject-side mutation reports. All outcomes are client claims,
 //! never attestations of operating-system effects.
-use crate::{Decision, Disclose, Field};
+use crate::whole::released;
+use crate::Whole;
 use serde::{Deserialize, Serialize};
 
 mod disclosure;
@@ -23,18 +24,14 @@ pub struct ListEntry {
     pub dir: bool,
 }
 
-impl Disclose for ListEntry {
-    const FIELDS: &'static [Field] = {
+impl Whole for ListEntry {
+    const FIELDS: () = {
         let _ = |Self { name, dir }: &Self| {
-            let _: &String = name;
-            let _: &bool = dir;
-        };
-        &[
             // The bare name of an entry whose own Read the caller is permitted.
-            Field::Leaf("name", Decision::Always),
+            let _: &&String = &name;
             // Whether that permitted entry is a directory, from the subject's own enumeration.
-            Field::Leaf("dir", Decision::Always),
-        ]
+            let _: &&bool = &dir;
+        };
     };
 }
 
@@ -62,20 +59,17 @@ pub struct ListGrant {
     pub truncated: bool,
 }
 
-impl Disclose for ListGrant {
-    const FIELDS: &'static [Field] = {
+impl Whole for ListGrant {
+    const FIELDS: () = {
         let _ = |Self { entries, truncated }: &Self| {
-            let _: &Vec<ListEntry> = entries;
-            let _: &bool = truncated;
-        };
-        &[
             // The entries whose own Read the caller is permitted; withheld entries are absent
             // (#161).
-            Field::Nested("entries", Decision::Always, ListEntry::FIELDS),
+            let _: &&Vec<ListEntry> = &entries;
+            released(entries);
             // Whether a further permitted entry exists past this page; carries no total and no
             // count of withheld entries.
-            Field::Leaf("truncated", Decision::Always),
-        ]
+            let _: &&bool = &truncated;
+        };
     };
 }
 

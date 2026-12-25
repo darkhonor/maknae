@@ -52,7 +52,7 @@ One contract, three tiers, the store declared by the operator in root-owned conf
 | **Small business**, a few hosts | OpenBao, single node, file storage, PKI and KV exactly as today | systemd credentials or Keychain holding the OpenBao credential | nothing an SMB needs; Enterprise features |
 | **Enterprise** | Vault Enterprise or HCP; the validated pattern: JWT auth against kernel-issued tokens, dynamic secrets, correlation into Vault's audit | as today, plus the JWT path | nothing |
 
-The contract itself is small: *read a named secret for a named principal, fail closed, memory only, and report a source kind into the boot evidence record* so the acceptance run (#242) can quote which tier a host is actually on. `provider.key_vault_path` becomes a reference resolved by the tier's store, which is the `SecretRef` shape OpenClaw uses (a typed reference with a named source, never a value); the disclosure gate already suppresses it.
+The contract itself is small: *read a named secret for a named principal, fail closed, memory only, and report a source kind into the boot evidence record* so the acceptance run (#242) can quote which tier a host is actually on. `provider.key_vault_path` becomes a reference resolved by the tier's store, which is the `SecretRef` shape OpenClaw uses (a typed reference with a named source, never a value).
 
 ## 5. What the HashiCorp pattern adds at the enterprise tier
 

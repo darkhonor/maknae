@@ -1,5 +1,5 @@
 use crate::{ConfigError, Value};
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 
 pub const FORGES_SECTION: &str = "forges";
 
@@ -66,10 +66,10 @@ impl Disclose for AuthorizedForge {
                      host,
                      provider,
                  }: &Self| {
-            let _: &String = name;
-            let _: &ForgeKind = kind;
-            let _: &String = host;
-            let _: &ForgeProvider = provider;
+            let _: &&String = &name;
+            let _: &&ForgeKind = &kind;
+            let _: &&String = &host;
+            let _: &&ForgeProvider = &provider;
         };
         &[
             // The operator's label for an authorized forge (#674).

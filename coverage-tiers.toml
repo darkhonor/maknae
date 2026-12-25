@@ -1056,7 +1056,11 @@ path = "crates/maknae-proto/src/lib.rs"
 why = "scaffold stub — re-tier at body landing"
 
 [[t3]]
-path = "crates/maknae-proto/src/disclose.rs"
+path = "crates/maknae-proto/src/whole.rs"
+why = "#290: the Whole trait, its Vec and Option impls and an empty generic fn; no executable logic"
+
+[[t3]]
+path = "crates/maknae-config/src/disclose.rs"
 why = "#290: the Disclose trait and its decision types + derives; no hand-written executable logic. The table walk is document.rs (T1)"
 
 [[t3]]

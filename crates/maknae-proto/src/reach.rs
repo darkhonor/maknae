@@ -1,6 +1,6 @@
 //! A task's reach (#168, ADR-0037 decision 7): per binding, what its tasker and its agent were
 //! each observed able to do at submission, sealed into the signed task.
-use crate::{Decision, Disclose, Field};
+use crate::Whole;
 use serde::{Deserialize, Serialize};
 
 /// A forge-neutral operation. `PushHead` is decided on the head repository, every other on the base.
@@ -253,21 +253,17 @@ pub struct ReachSummary {
     why: Option<u8>,
 }
 
-impl Disclose for ReachSummary {
-    const FIELDS: &'static [Field] = {
+impl Whole for ReachSummary {
+    const FIELDS: () = {
         let _ = |Self { ops, why }: &Self| {
-            let _: &u16 = ops;
-            let _: &Option<u8> = why;
-        };
-        &[
             // One binding's effective reach, sealed at submission: the operations both its tasker
             // and its agent were observed able to perform; never either side's own (ADR-0037
             // decision 7).
-            Field::Leaf("ops", Decision::Always),
+            let _: &&u16 = &ops;
             // A fixed tag naming why the reach is empty, absent when none was recorded (ADR-0037
             // decision 7).
-            Field::Leaf("why", Decision::Always),
-        ]
+            let _: &&Option<u8> = &why;
+        };
     };
 }
 

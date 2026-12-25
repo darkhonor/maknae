@@ -1,4 +1,5 @@
-use crate::{Decision, Disclose, Field};
+use crate::whole::released;
+use crate::Whole;
 use serde::{Deserialize, Serialize};
 
 pub const CONVERSATION_ID_HEX_LEN: usize = 32;
@@ -59,8 +60,8 @@ pub struct ConversationView {
     pub bindings: Vec<crate::Binding>,
 }
 
-impl Disclose for ConversationView {
-    const FIELDS: &'static [Field] = {
+impl Whole for ConversationView {
+    const FIELDS: () = {
         let _ = |Self {
                      conversation,
                      cwd,
@@ -71,36 +72,27 @@ impl Disclose for ConversationView {
                      chain_head,
                      bindings,
                  }: &Self| {
-            let _: &ConversationId = conversation;
-            let _: &String = cwd;
-            let _: &u64 = opened_at;
-            let _: &u64 = last_active;
-            let _: &u64 = turns;
-            let _: &u64 = bytes;
-            let _: &String = chain_head;
-            let _: &Vec<crate::Binding> = bindings;
-        };
-        &[
             // The caller's own conversation's kernel-assigned id, which the caller cites on every
             // later request.
-            Field::Leaf("conversation", Decision::Always),
+            let _: &&ConversationId = &conversation;
             // The working directory the caller opened it in, as the PDP decided it.
-            Field::Leaf("cwd", Decision::Always),
+            let _: &&String = &cwd;
             // When it was opened, epoch seconds.
-            Field::Leaf("opened_at", Decision::Always),
+            let _: &&u64 = &opened_at;
             // When it last changed, epoch seconds; the caller can predict its idle expiry.
-            Field::Leaf("last_active", Decision::Always),
+            let _: &&u64 = &last_active;
             // How many request turns its chain covers; a count, never content.
-            Field::Leaf("turns", Decision::Always),
+            let _: &&u64 = &turns;
             // The bytes counted against its cap; a count, never content.
-            Field::Leaf("bytes", Decision::Always),
+            let _: &&u64 = &bytes;
             // The chain digest over turns the caller sent; derived from the caller's own content,
             // discloses none of it.
-            Field::Leaf("chain_head", Decision::Always),
+            let _: &&String = &chain_head;
             // Its snapshot git bindings, released only in the session.new reply and empty in a
             // session.list page (#768).
-            Field::Nested("bindings", Decision::Always, crate::Binding::FIELDS),
-        ]
+            let _: &&Vec<crate::Binding> = &bindings;
+            released(bindings);
+        };
     };
 }
 
@@ -110,17 +102,14 @@ pub struct ConversationPage {
     pub next: Option<ConversationId>,
 }
 
-impl Disclose for ConversationPage {
-    const FIELDS: &'static [Field] = {
+impl Whole for ConversationPage {
+    const FIELDS: () = {
         let _ = |Self { entries, next }: &Self| {
-            let _: &Vec<ConversationView> = entries;
-            let _: &Option<ConversationId> = next;
-        };
-        &[
             // The caller's own conversations (#170).
-            Field::Nested("entries", Decision::Always, ConversationView::FIELDS),
+            let _: &&Vec<ConversationView> = &entries;
+            released(entries);
             // The cursor for the next page, the id of one of the caller's own conversations.
-            Field::Leaf("next", Decision::Always),
-        ]
+            let _: &&Option<ConversationId> = &next;
+        };
     };
 }

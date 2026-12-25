@@ -2,7 +2,7 @@
 //! Schema-agnostic: sections are opaque `Value`s; each subsystem parses its own.
 
 use crate::Value;
-use maknae_proto::{Decision, Disclose, Field};
+use crate::{Decision, Disclose, Field};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -1196,7 +1196,7 @@ mod tests {
         assert_eq!(v["vault"]["user_auth.type"], "userpass");
         assert_eq!(v["vault"]["user_auth.mount"], "maknae-userpass");
         // #240: the egress fold is asserted, not just passed — deleting the
-        // merge passed every other test and the disclosure gate.
+        // merge passed every other test.
         assert_eq!(v["egress"]["socket_path"], "/run/maknae-egress/egress.sock");
         assert_eq!(v["egress"]["deadline_ms"], "280000");
         assert_eq!(
