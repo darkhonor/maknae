@@ -33002,6 +33002,7 @@ mod agent_listener_tests {
             .tasks
             .stop(&id, &maknae_proto::Tasker::Uid(1002))
             .unwrap();
+        published(&fx);
         let run = listening(
             &fx,
             &emit,
@@ -33009,7 +33010,6 @@ mod agent_listener_tests {
             (agent, open),
             (control, control_gate, agents),
         );
-        published(&fx);
         let raw = poll_over(control_client).await;
         let state = polled(&raw).await.result.expect("the poll is permitted");
         assert_eq!(stop_tasks(Ok(state.stopped)), [Some(id)]);
@@ -35326,7 +35326,10 @@ mod agent_listener_tests {
             let after = state_on(&mut p.hobi, applying(&told)).await.unwrap();
             assert!(after.stopped.is_empty(), "{after:?}");
             assert!(after.generation > told.generation);
-            assert_eq!(fx.reloader.desired.owed_of(&id), None);
+            until("the applied stop's record is removed", || {
+                fx.reloader.desired.owed_of(&id).is_none()
+            })
+            .await;
             stop_listening(p.run).await;
             let polls = state_polls(&p.emit);
             assert_eq!(
