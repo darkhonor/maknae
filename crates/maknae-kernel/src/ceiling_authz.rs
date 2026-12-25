@@ -232,6 +232,7 @@ impl Authorizer for CeilingAuthorizer {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_classification_aus::AusPspf;
     use maknae_config::{BasicPolicy, Level};

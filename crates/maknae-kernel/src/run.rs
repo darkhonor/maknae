@@ -13144,8 +13144,7 @@ async fn boot_after_sink(
     // classification SYSTEM boot selected (ADR-0022), the `sensitive.yaml`
     // operand (ADR-0034), and the partition operand. None can be absent:
     // the type has no constructor without them. Built HERE, unconditionally,
-    // from the gate's own return value; `ci/gates/authz-composition-drift.sh`
-    // pins this call site so a future selection key fails CI.
+    // from the gate's own return value.
     let authorizer = crate::composition::build_pdp(&boot, authorizer);
     let authorizer = authorizer.with_live(live);
     // Boot-time EVIDENCE (ADR-0008 decision 1, fourth layer): the trail
@@ -13497,11 +13496,8 @@ async fn serve_after_mint<B>(
     audit_cfg: &maknae_config::AuditConfig,
     session_ids: Arc<SessionIds>,
     supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
-    // The COMPOSITION, by type -- not `Arc<P: Authorizer>`. A generic here would
-    // accept a bare baseline, and the drift gate inspects only the construction
-    // statement, so a run.rs that composes, audits the composition, then serves
-    // the baseline alone would pass every gate (critical-review round 3). This
-    // signature is the type-level pin: what is served is what was composed.
+    // The composition by type, not `Arc<P: Authorizer>`: a generic would accept
+    // a bare baseline, so what is served could differ from what was composed.
     authorizer: Arc<crate::composition::Composition<B>>,
     // Captured at boot (see run_inner).
     authz_backend_name: Arc<String>,

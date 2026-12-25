@@ -1193,9 +1193,6 @@ fn kernel_graph_line(revision: Option<u64>, anchor: Option<&str>) -> Option<Stri
 }
 
 fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
-    // Labels live in the format strings, not as bare literals: the
-    // authz-composition drift gate's vocabulary net rejects a bare
-    // PDP-naming literal in production code (ADR-0008 decision 1).
     let mut lines = vec![
         format!("version               {}", s.version),
         format!("protocol_version      {}", s.protocol_version),

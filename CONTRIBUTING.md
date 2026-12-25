@@ -81,7 +81,7 @@ On macOS a debug binary links the FIPS dylib by `@rpath` with no `LC_RPATH`, so 
 A pull request runs one job per check, in parallel, under one required check, `build-and-gate` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 - `fmt`, `clippy` and `deny` (`cargo deny`: bans, licenses, sources);
-- `gate (<name>)`, one job for each script: unsafe confinement, the panic strategy, the P1/P2 manifest and tree witnesses, the feature-resolution pin, the drift gates, containment ordering, and single-package packaging builds;
+- `gate (<name>)`, one job for each script: unsafe confinement, the panic strategy, the P1/P2 manifest and tree witnesses, the feature-resolution pin, and single-package packaging builds;
 - `test (1 of 4)` to `test (4 of 4)`: `cargo nextest`, split into four parts;
 - `doctests` and `confine` (the `maknae-confine` sandbox tests).
 

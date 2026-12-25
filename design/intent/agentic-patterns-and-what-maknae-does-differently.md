@@ -33,11 +33,11 @@ Each row: the industry's name, Maknae's construct, the artifact that **decided**
 | Industry pattern | Maknae's construct | Decided by | Proven by |
 |---|---|---|---|
 | **Tool use / ReAct** | `fs.read` / `fs.write` verbs, each a decided crossing; the loop is #241 | ADR-0005 (sole PDP), ADR-0009 (subject-side fd delegation) | golden matrices |
-| **Routing** | `authz.yaml`'s `destinations:` — a per-**role** allowlist of `provider:<name>`, deny-by-default | #172 | `authz-composition-drift`; golden tests |
+| **Routing** | `authz.yaml`'s `destinations:` — a per-**role** allowlist of `provider:<name>`, deny-by-default | #172 | golden tests |
 | **Parallelisation** | one connection per request; `Egress` is `Send + Sync`, so fan-out needs no demuxer and re-runs the peer check per request | #240a D2 | `egress_socket` tests |
 | **Evaluator-optimiser / reflection** | **blind review as a control**, with a *grounded* oracle: gates, tests seen to fail, mutation testing — never a model grading itself | core principle 6; ADR-0016 | the gates and the test suite |
 | **Orchestrator-workers / manager** | the model's `task_agent` tool: an agent gives a sub-task to another agent whose `policy.yaml` names it in `taskers:`, waits for its report, and keeps control. The task moves, never authority: a task reaches only what both its tasker and its agent can reach, a sub-task's bindings are limited to its parent's, and the partition operand bounds it by the chain's root tasker. A sub-task ends with its parent, and no agent waits on itself | ADR-0033 (`taskers:`; chain rulings 2026-11-16), ADR-0037 decision 7, ADR-0023 decision 6, ADR-0008 (partition operand) | `crates/maknae-kernel/src/task.rs` sub-task tests; `crates/maknae-kernel/tests/task_loop.rs`, `agent_daemon.rs` |
-| **Guardrails** | the PDP, in a **separate process under a separate uid**, outside the runtime it guards | ADR-0005, ADR-0008 | `authz-composition-drift`; P1/P2 witnesses |
+| **Guardrails** | the PDP, in a **separate process under a separate uid**, outside the runtime it guards | ADR-0005, ADR-0008 | `composition::tests`; the `clippy.toml` ban on the composition constructors; P1/P2 witnesses |
 | **Prompt chaining** | deliberately **not modelled**: step and tool-call limits inside the loop are *advisory*, because a bound inside an untrusted loop cannot fail closed | ADR-0023 d7 | — (the kernel-enforced bound is the request deadline) |
 | **Memory / sessions** | **not in Cooky** — no session identity; the reply returns on the prompt's response leg | ADR-0023 d7 | — |
 | **Handoffs / decentralised** | **NOT MODELLED — and this is a real gap, not a decision** | — | — |

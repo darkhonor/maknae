@@ -1082,6 +1082,7 @@ pub(crate) fn cursor_audit(cursor: u64) -> BoardAudit {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::board::BoardStore;
     use crate::board_store::{LabelValue, PostLabels, Settings, Stored};

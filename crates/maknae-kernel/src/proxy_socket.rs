@@ -969,6 +969,7 @@ pub(crate) fn proxy_account(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::test_fixtures::{shipped_composition_with, DirGuard};
     use maknae_audit_append::AuditRecord;

@@ -99,10 +99,12 @@ impl<B: Baseline> Composition<B> {
     #[cfg(test)]
     pub(crate) fn with_us_baseline_ceiling(baseline: B) -> Self {
         const US: &maknae_config::BasicPolicy = &maknae_config::BasicPolicy;
-        Self::new(
+        #[expect(clippy::disallowed_methods, reason = "a test fixture's composition")]
+        let fixture = Self::new(
             baseline,
             CeilingAuthorizer::new(maknae_config::Ceiling::baseline_for(US), US),
-        )
+        );
+        fixture
     }
 
     /// The booted view and providers, set before the composition is shared.
@@ -219,6 +221,10 @@ impl<B: Baseline> Composition<B> {
             .unwrap()
             .extend(reqs.iter().cloned());
         let base = maknae_authz_basic::Candidate::new(candidate, self.baseline.principal());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the per-batch sensitive operand over the candidate's host list"
+        )]
         let sensitive = SensitiveAuthorizer::new(candidate.sensitive());
         compose_decide_cited_all(&self.operands_with(&base, &sensitive), reqs)
     }
@@ -265,6 +271,10 @@ impl<B: Baseline> Composition<B> {
             baseline: &self.baseline,
             snap: &snap,
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the per-batch sensitive operand over the live snapshot's host list"
+        )]
         let sensitive = SensitiveAuthorizer::new(snap.sensitive());
         decide(
             &self.operands_with(&base, &sensitive),
@@ -477,10 +487,15 @@ impl HeldLiveTurn {
 /// target, and the test below proves a `CONFIDENTIAL` boot yields an operand
 /// that refuses SECRET-marked content, and an `AUS` boot ranks by PSPF.
 pub fn build_pdp<B: Baseline>(boot: &crate::boot::BootConfig, baseline: B) -> Composition<B> {
-    Composition::new(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "build_pdp is the composition's one builder"
+    )]
+    let pdp = Composition::new(
         baseline,
         CeilingAuthorizer::new(boot.ceiling().clone(), boot.policy()),
-    )
+    );
+    pdp
 }
 
 impl<B: Baseline> Authorizer for Composition<B> {
