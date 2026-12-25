@@ -23,11 +23,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::blocking_guard::{admit_blocking, BlockingBreaker};
 use crate::desired::guard::{Guard, Guards};
-use crate::handler::{Stamp, CHANNEL_ACTIONS};
+use crate::handler::Stamp;
 use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
 use crate::workspace::DecidesPinned;
 
-const ACTION: &str = CHANNEL_ACTIONS[0];
+const ACTION: &str = maknae_config::Action::NetConnect.as_str();
 const FORBIDDEN: u16 = 403;
 const UNAVAILABLE: u16 = 503;
 const MALFORMED: u16 = 400;

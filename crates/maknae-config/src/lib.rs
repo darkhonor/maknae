@@ -30,6 +30,7 @@
 //! ships the US system ([`BasicPolicy`]) and orders nothing itself.
 #![forbid(unsafe_code)]
 
+mod action;
 #[cfg(unix)]
 mod agent_fence;
 #[cfg(unix)]
@@ -116,6 +117,7 @@ pub use bindings_sync::{
 // Re-exported so downstream seam constructors (maknae-authz-basic's
 // HermeticAuthorizer, #77) can NAME the requirement type without a maknae-io
 // dependency of their own; unix-gated like the fn whose signature carries it.
+pub use action::{Action, Allowed, Disposition, Grant, Limit, Shipped, View};
 pub use authz::{
     destination_entry_is_acceptable, load_authz, parse_authz, parse_subject_entry, ActionPattern,
     AgentMatch, AuthzError, AuthzPolicy, EffectiveLists, HomeUnbound, Match3, ModelRef, MountSide,

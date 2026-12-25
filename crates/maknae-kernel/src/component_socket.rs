@@ -27,12 +27,12 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::blocking_guard::{admit_blocking, BlockingBreaker};
 use crate::desired::link::{Exchange, HelperSeat, Links};
 use crate::desired::{Acked, Component};
-use crate::handler::{Stamp, CHANNEL_ACTIONS};
+use crate::handler::Stamp;
 use crate::launch_ledger::{Entry, LaunchLedger};
 use crate::proxy_identity::GrantStamp;
 use crate::workspace::DecidesPinned;
 
-pub(crate) const ACTION: &str = CHANNEL_ACTIONS[1];
+pub(crate) const ACTION: &str = maknae_config::Action::LaunchReport.as_str();
 pub(crate) const HELPER_DOMAIN: &str = "maknae_launch_user_t";
 /// The (invocation, cause) pairs remembered for de-duplication.
 pub(crate) const SEEN_MAX: usize = 16_384;

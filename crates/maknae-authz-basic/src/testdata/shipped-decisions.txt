@@ -44,6 +44,16 @@
 1002 admin.subject.unbind None -> NotApplicable { note: Some("role guest: no rule for admin.subject.unbind") } Some("guest") None
 666 admin.subject.unbind None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 admin.subject.unbind None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 admin.baseline.show None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:2 in /etc/maknae/authz.yaml#roles.admin")
+1001 admin.baseline.show None -> NotApplicable { note: Some("role user: no rule for admin.baseline.show") } Some("user") None
+1002 admin.baseline.show None -> NotApplicable { note: Some("role guest: no rule for admin.baseline.show") } Some("guest") None
+666 admin.baseline.show None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 admin.baseline.show None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 admin.baseline.accept None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:3 in /etc/maknae/authz.yaml#roles.admin")
+1001 admin.baseline.accept None -> NotApplicable { note: Some("role user: no rule for admin.baseline.accept") } Some("user") None
+1002 admin.baseline.accept None -> NotApplicable { note: Some("role guest: no rule for admin.baseline.accept") } Some("guest") None
+666 admin.baseline.accept None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 admin.baseline.accept None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 admin.contain None -> NotApplicable { note: Some("role admin: no rule for admin.contain") } Some("admin") None
 1001 admin.contain None -> NotApplicable { note: Some("role user: no rule for admin.contain") } Some("user") None
 1002 admin.contain None -> NotApplicable { note: Some("role guest: no rule for admin.contain") } Some("guest") None
@@ -84,16 +94,11 @@
 1002 admin.session.terminate None -> NotApplicable { note: Some("role guest: no rule for admin.session.terminate") } Some("guest") None
 666 admin.session.terminate None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 admin.session.terminate None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 admin.baseline.show None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:2 in /etc/maknae/authz.yaml#roles.admin")
-1001 admin.baseline.show None -> NotApplicable { note: Some("role user: no rule for admin.baseline.show") } Some("user") None
-1002 admin.baseline.show None -> NotApplicable { note: Some("role guest: no rule for admin.baseline.show") } Some("guest") None
-666 admin.baseline.show None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 admin.baseline.show None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 admin.baseline.accept None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:3 in /etc/maknae/authz.yaml#roles.admin")
-1001 admin.baseline.accept None -> NotApplicable { note: Some("role user: no rule for admin.baseline.accept") } Some("user") None
-1002 admin.baseline.accept None -> NotApplicable { note: Some("role guest: no rule for admin.baseline.accept") } Some("guest") None
-666 admin.baseline.accept None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 admin.baseline.accept None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 session.prompt None -> Deny { reason: "prompt needs an active conversation" } Some("admin") None
+1001 session.prompt None -> Deny { reason: "prompt needs an active conversation" } Some("user") None
+1002 session.prompt None -> NotApplicable { note: Some("role guest: no rule for session.prompt") } Some("guest") None
+666 session.prompt None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 session.prompt None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 session.new None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:6 in /etc/maknae/authz.yaml#roles.admin")
 1001 session.new None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:1 in /etc/maknae/authz.yaml#roles.user")
 1002 session.new None -> NotApplicable { note: Some("role guest: no rule for session.new") } Some("guest") None
@@ -109,26 +114,21 @@
 1002 session.close None -> NotApplicable { note: Some("role guest: no rule for session.close") } Some("guest") None
 666 session.close None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 session.close None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 session.delete None -> Indeterminate Some("admin") None
-1001 session.delete None -> Indeterminate Some("user") None
-1002 session.delete None -> NotApplicable { note: Some("role guest: no rule for session.delete") } Some("guest") None
-666 session.delete None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 session.delete None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 session.list None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:8 in /etc/maknae/authz.yaml#roles.admin")
 1001 session.list None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:3 in /etc/maknae/authz.yaml#roles.user")
 1002 session.list None -> NotApplicable { note: Some("role guest: no rule for session.list") } Some("guest") None
 666 session.list None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 session.list None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 session.delete None -> Indeterminate Some("admin") None
+1001 session.delete None -> Indeterminate Some("user") None
+1002 session.delete None -> NotApplicable { note: Some("role guest: no rule for session.delete") } Some("guest") None
+666 session.delete None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 session.delete None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 session.fork None -> NotApplicable { note: Some("term enumerated, not implemented: session.fork") } Some("admin") None
 1001 session.fork None -> NotApplicable { note: Some("role user: no rule for session.fork") } Some("user") None
 1002 session.fork None -> NotApplicable { note: Some("role guest: no rule for session.fork") } Some("guest") None
 666 session.fork None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 session.fork None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 session.prompt None -> Deny { reason: "prompt needs an active conversation" } Some("admin") None
-1001 session.prompt None -> Deny { reason: "prompt needs an active conversation" } Some("user") None
-1002 session.prompt None -> NotApplicable { note: Some("role guest: no rule for session.prompt") } Some("guest") None
-666 session.prompt None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 session.prompt None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 session.cancel None -> NotApplicable { note: Some("term enumerated, not implemented: session.cancel") } Some("admin") None
 1001 session.cancel None -> NotApplicable { note: Some("role user: no rule for session.cancel") } Some("user") None
 1002 session.cancel None -> NotApplicable { note: Some("role guest: no rule for session.cancel") } Some("guest") None
@@ -179,6 +179,41 @@
 1002 session.task None -> NotApplicable { note: Some("role guest: no rule for session.task") } Some("guest") None
 666 session.task None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 session.task None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 tool.catalog None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:11 in /etc/maknae/authz.yaml#roles.admin")
+1001 tool.catalog None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:6 in /etc/maknae/authz.yaml#roles.user")
+1002 tool.catalog None -> NotApplicable { note: Some("role guest: no rule for tool.catalog") } Some("guest") None
+666 tool.catalog None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 tool.catalog None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 tool.invoke None -> Indeterminate Some("admin") None
+1001 tool.invoke None -> Indeterminate Some("user") None
+1002 tool.invoke None -> Indeterminate Some("guest") None
+666 tool.invoke None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 tool.invoke None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 board.post None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:12 in /etc/maknae/authz.yaml#roles.admin")
+1001 board.post None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:7 in /etc/maknae/authz.yaml#roles.user")
+1002 board.post None -> NotApplicable { note: Some("role guest: no rule for board.post") } Some("guest") None
+666 board.post None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 board.post None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 board.read None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:13 in /etc/maknae/authz.yaml#roles.admin")
+1001 board.read None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:8 in /etc/maknae/authz.yaml#roles.user")
+1002 board.read None -> NotApplicable { note: Some("role guest: no rule for board.read") } Some("guest") None
+666 board.read None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 board.read None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 board.manage None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:14 in /etc/maknae/authz.yaml#roles.admin")
+1001 board.manage None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:9 in /etc/maknae/authz.yaml#roles.user")
+1002 board.manage None -> NotApplicable { note: Some("role guest: no rule for board.manage") } Some("guest") None
+666 board.manage None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 board.manage None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 web.fetch None -> Indeterminate Some("admin") None
+1001 web.fetch None -> Indeterminate Some("user") None
+1002 web.fetch None -> NotApplicable { note: Some("role guest: no rule for web.fetch") } Some("guest") None
+666 web.fetch None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 web.fetch None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 web.search None -> Indeterminate Some("admin") None
+1001 web.search None -> Indeterminate Some("user") None
+1002 web.search None -> NotApplicable { note: Some("role guest: no rule for web.search") } Some("guest") None
+666 web.search None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 web.search None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 fs.read Some("/home/operator/notes") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
 1000 fs.read Some("/home/operator/projects/x") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
 1000 fs.read Some("/home/operator/.ssh/id") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
@@ -244,26 +279,6 @@
 1002 fs.move None -> NotApplicable { note: Some("role guest: no rule for fs.move") } Some("guest") None
 666 fs.move None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 fs.move None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 fs.list Some("/home/operator/notes") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1000 fs.list Some("/home/operator/projects/x") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1000 fs.list Some("/home/operator/.ssh/id") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1000 fs.list Some("/home/operator/.maknae/k") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1001 fs.list Some("/home/operator/notes") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1001 fs.list Some("/home/operator/projects/x") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1001 fs.list Some("/home/operator/.ssh/id") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1001 fs.list Some("/home/operator/.maknae/k") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
-1002 fs.list Some("/home/operator/notes") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
-1002 fs.list Some("/home/operator/projects/x") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
-1002 fs.list Some("/home/operator/.ssh/id") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
-1002 fs.list Some("/home/operator/.maknae/k") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
-666 fs.list Some("/home/operator/notes") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-666 fs.list Some("/home/operator/projects/x") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-666 fs.list Some("/home/operator/.ssh/id") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-666 fs.list Some("/home/operator/.maknae/k") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 fs.list Some("/home/operator/notes") -> NotApplicable { note: Some("subject resolves to no role") } None None
-4242 fs.list Some("/home/operator/projects/x") -> NotApplicable { note: Some("subject resolves to no role") } None None
-4242 fs.list Some("/home/operator/.ssh/id") -> NotApplicable { note: Some("subject resolves to no role") } None None
-4242 fs.list Some("/home/operator/.maknae/k") -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 fs.stat Some("/home/operator/notes") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
 1000 fs.stat Some("/home/operator/projects/x") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
 1000 fs.stat Some("/home/operator/.ssh/id") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
@@ -284,6 +299,26 @@
 4242 fs.stat Some("/home/operator/projects/x") -> NotApplicable { note: Some("subject resolves to no role") } None None
 4242 fs.stat Some("/home/operator/.ssh/id") -> NotApplicable { note: Some("subject resolves to no role") } None None
 4242 fs.stat Some("/home/operator/.maknae/k") -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 fs.list Some("/home/operator/notes") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1000 fs.list Some("/home/operator/projects/x") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1000 fs.list Some("/home/operator/.ssh/id") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1000 fs.list Some("/home/operator/.maknae/k") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1001 fs.list Some("/home/operator/notes") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1001 fs.list Some("/home/operator/projects/x") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1001 fs.list Some("/home/operator/.ssh/id") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1001 fs.list Some("/home/operator/.maknae/k") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:permissions:allow:0 in /etc/maknae/authz.yaml#permissions")
+1002 fs.list Some("/home/operator/notes") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
+1002 fs.list Some("/home/operator/projects/x") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
+1002 fs.list Some("/home/operator/.ssh/id") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
+1002 fs.list Some("/home/operator/.maknae/k") -> NotApplicable { note: Some("role guest: no rule for fs.list") } Some("guest") None
+666 fs.list Some("/home/operator/notes") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+666 fs.list Some("/home/operator/projects/x") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+666 fs.list Some("/home/operator/.ssh/id") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+666 fs.list Some("/home/operator/.maknae/k") -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 fs.list Some("/home/operator/notes") -> NotApplicable { note: Some("subject resolves to no role") } None None
+4242 fs.list Some("/home/operator/projects/x") -> NotApplicable { note: Some("subject resolves to no role") } None None
+4242 fs.list Some("/home/operator/.ssh/id") -> NotApplicable { note: Some("subject resolves to no role") } None None
+4242 fs.list Some("/home/operator/.maknae/k") -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 fs.mkdir Some("/home/operator/notes") -> NotApplicable { note: Some("role admin: no capability entry for fs.mkdir") } Some("admin") None
 1000 fs.mkdir Some("/home/operator/projects/x") -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:permissions:allow:1 in /etc/maknae/authz.yaml#permissions")
 1000 fs.mkdir Some("/home/operator/.ssh/id") -> NotApplicable { note: Some("role admin: no capability entry for fs.mkdir") } Some("admin") None
@@ -384,41 +419,6 @@
 1002 mcp.sampling.create None -> NotApplicable { note: Some("role guest: no rule for mcp.sampling.create") } Some("guest") None
 666 mcp.sampling.create None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 mcp.sampling.create None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 tool.catalog None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:11 in /etc/maknae/authz.yaml#roles.admin")
-1001 tool.catalog None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:6 in /etc/maknae/authz.yaml#roles.user")
-1002 tool.catalog None -> NotApplicable { note: Some("role guest: no rule for tool.catalog") } Some("guest") None
-666 tool.catalog None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 tool.catalog None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 tool.invoke None -> Indeterminate Some("admin") None
-1001 tool.invoke None -> Indeterminate Some("user") None
-1002 tool.invoke None -> Indeterminate Some("guest") None
-666 tool.invoke None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 tool.invoke None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 board.post None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:12 in /etc/maknae/authz.yaml#roles.admin")
-1001 board.post None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:7 in /etc/maknae/authz.yaml#roles.user")
-1002 board.post None -> NotApplicable { note: Some("role guest: no rule for board.post") } Some("guest") None
-666 board.post None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 board.post None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 board.read None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:13 in /etc/maknae/authz.yaml#roles.admin")
-1001 board.read None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:8 in /etc/maknae/authz.yaml#roles.user")
-1002 board.read None -> NotApplicable { note: Some("role guest: no rule for board.read") } Some("guest") None
-666 board.read None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 board.read None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 board.manage None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:14 in /etc/maknae/authz.yaml#roles.admin")
-1001 board.manage None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:9 in /etc/maknae/authz.yaml#roles.user")
-1002 board.manage None -> NotApplicable { note: Some("role guest: no rule for board.manage") } Some("guest") None
-666 board.manage None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 board.manage None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 web.fetch None -> Indeterminate Some("admin") None
-1001 web.fetch None -> Indeterminate Some("user") None
-1002 web.fetch None -> NotApplicable { note: Some("role guest: no rule for web.fetch") } Some("guest") None
-666 web.fetch None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 web.fetch None -> NotApplicable { note: Some("subject resolves to no role") } None None
-1000 web.search None -> Indeterminate Some("admin") None
-1001 web.search None -> Indeterminate Some("user") None
-1002 web.search None -> NotApplicable { note: Some("role guest: no rule for web.search") } Some("guest") None
-666 web.search None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
-4242 web.search None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 kernel.contain None -> NotApplicable { note: Some("kernel action requested by a subject that is not the kernel: kernel.contain") } None None
 1001 kernel.contain None -> NotApplicable { note: Some("kernel action requested by a subject that is not the kernel: kernel.contain") } None None
 1002 kernel.contain None -> NotApplicable { note: Some("kernel action requested by a subject that is not the kernel: kernel.contain") } None None

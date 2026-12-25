@@ -38,6 +38,9 @@ files = [
   # #674: the per-subject tool catalog over the PDP's own policy (ADR-0039); a wrong arm
   # lists an entry no grant reaches, or carries the fence into the catalog.
   "crates/maknae-authz-basic/src/catalog.rs",
+  # #292: the action vocabulary and its dispositions; the grantable and listed
+  # term sets the PDP admits are derived from it.
+  "crates/maknae-config/src/action.rs",
   # The classification seam (ADR-0022): the `ClassificationPolicy` contract
   # and `first_token`, the two systems that implement it (US in the kernel's
   # config crate, PSPF in its own crate), and the registry that selects one by

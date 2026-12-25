@@ -1957,7 +1957,7 @@ mod tests {
     ///      statement here would also go stale the moment configuration
     ///      changed.
     ///
-    /// The verb list is **DERIVED from `ci/gates/verb-manifest.txt`**, not
+    /// The verb list is **DERIVED from `maknae_config::Action`**, not
     /// hand-written. Round 4 caught the hand-written version holding 5 of the
     /// 57 shipped verbs: a prompt edit naming `admin.contain`, `session.new`
     /// or `mcp.tool.call` passed the test while violating the ruling it
@@ -1965,36 +1965,15 @@ mod tests {
     /// covered here the moment it is added.
     #[test]
     fn the_artifacts_name_no_kernel_verb_and_no_bounding_policy() {
-        const MANIFEST: &str = include_str!("../../../ci/gates/verb-manifest.txt");
-        // `action` AND `kernel-action` (`kernel.contain`,
-        // `kernel.session.terminate`). Round 5 caught the derivation covering
-        // only `action`, leaving the two kernel-actions uncovered while this
-        // docstring claimed the whole vocabulary.
-        //
-        // `capability` rows are DELIBERATELY excluded, and this is the reason
-        // rather than an oversight: they are the bare words `Read` and
-        // `Write`, which appear legitimately in both artifacts ("Read the file
-        // before replacing it", "A write whose outcome is unknown"). Matching
-        // them would fail immediately and for the wrong reason. `grantable` rows are
-        // the same names as `action` rows.
-        let verbs: Vec<&str> = MANIFEST
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .filter_map(|l| {
-                let mut f = l.split('\t');
-                match (f.next(), f.next()) {
-                    (Some("action" | "kernel-action"), Some(name)) if !name.is_empty() => {
-                        Some(name)
-                    }
-                    _ => None,
-                }
-            })
+        // Every term, the kernel and channel actions included. The grammar
+        // capabilities are DELIBERATELY excluded: they are the bare words `Read`
+        // and `Write`, which appear legitimately in both artifacts ("Read the file
+        // before replacing it", "A write whose outcome is unknown").
+        let verbs: Vec<&str> = maknae_config::Action::ALL
+            .iter()
+            .map(|a| a.as_str())
             .collect();
-        // The derivation itself must not silently yield nothing -- an
-        // ok-on-nothing floor would make this whole test vacuous.
-        // 60 today (58 `action` + 2 `kernel-action`); the floor leaves
-        // headroom for retirement while refusing an ok-on-nothing derivation,
-        // which would make this whole test vacuous.
+        // The derivation must not yield nothing, or this whole test is vacuous.
         assert!(
             verbs.len() >= 50,
             "expected the shipped verb vocabulary, derived {} names",
