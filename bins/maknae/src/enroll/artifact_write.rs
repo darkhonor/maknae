@@ -137,11 +137,11 @@ pub fn apply_ownership_and_mode(
         clippy::disallowed_methods,
         reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
     )]
-    std::fs::set_permissions(
+    let set = std::fs::set_permissions(
         &artifact.path,
         std::fs::Permissions::from_mode(artifact.mode),
-    )
-    .map_err(|e| io_err(&artifact.path, e))?;
+    );
+    set.map_err(|e| io_err(&artifact.path, e))?;
     RELABEL.restorecon(&artifact.path);
     Ok(())
 }
@@ -152,7 +152,8 @@ pub fn ensure_dir(artifact: &Artifact, resolver: &dyn OwnerResolver) -> Result<(
         clippy::disallowed_methods,
         reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
     )]
-    std::fs::create_dir_all(&artifact.path).map_err(|e| io_err(&artifact.path, e))?;
+    let made = std::fs::create_dir_all(&artifact.path);
+    made.map_err(|e| io_err(&artifact.path, e))?;
     apply_ownership_and_mode(artifact, resolver)
 }
 
@@ -166,7 +167,8 @@ pub fn write_file(
         clippy::disallowed_methods,
         reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
     )]
-    std::fs::write(&artifact.path, bytes).map_err(|e| io_err(&artifact.path, e))?;
+    let written = std::fs::write(&artifact.path, bytes);
+    written.map_err(|e| io_err(&artifact.path, e))?;
     apply_ownership_and_mode(artifact, resolver)
 }
 

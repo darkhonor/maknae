@@ -51,6 +51,8 @@ disallowed-methods = [
   { path = "std::fs::soft_link", reason = "file and directory I/O goes through maknae_io (#245)" },
   { path = "std::fs::symlink_metadata", reason = "file and directory I/O goes through maknae_io (#245)" },
   { path = "std::fs::write", reason = "file and directory I/O goes through maknae_io (#245)" },
+  { path = "std::fs::set_times", reason = "file and directory I/O goes through maknae_io (#245)" },
+  { path = "std::fs::set_times_nofollow", reason = "file and directory I/O goes through maknae_io (#245)" },
   { path = "std::fs::File::open", reason = "file and directory I/O goes through maknae_io (#245)" },
   { path = "std::fs::File::create", reason = "file and directory I/O goes through maknae_io (#245)" },
   { path = "std::fs::File::create_new", reason = "file and directory I/O goes through maknae_io (#245)" },

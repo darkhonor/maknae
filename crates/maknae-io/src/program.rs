@@ -99,12 +99,13 @@ impl std::fmt::Display for Program {
 
 /// The one place a Maknae binary builds a process; `Command` does not search
 /// `PATH` for a program named by absolute path.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one trusted spawn point (#327)"
-)]
 pub fn command(program: Program) -> std::process::Command {
-    std::process::Command::new(program.path())
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one trusted spawn point (#327)"
+    )]
+    let command = std::process::Command::new(program.path());
+    command
 }
 
 /// `command` with an emptied environment and exactly `env` set.

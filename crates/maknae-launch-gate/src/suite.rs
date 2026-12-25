@@ -140,10 +140,6 @@ pub fn rig_in(parent: &Path) -> Rig {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
-)]
 impl Rig {
     pub fn state_dir(&self) -> PathBuf {
         self.dir
@@ -276,12 +272,22 @@ impl Rig {
 
     pub fn work_dir(&self, name: &str) -> PathBuf {
         let dir = self.state_dir().join(name);
-        std::fs::create_dir(&dir).expect("a work dir");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+        )]
+        let made = std::fs::create_dir(&dir);
+        made.expect("a work dir");
         dir
     }
 
     pub fn rename(&self, from: &Path, to: &Path) {
-        std::fs::rename(from, to).expect("a rename");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+        )]
+        let renamed = std::fs::rename(from, to);
+        renamed.expect("a rename");
     }
 
     pub fn state_file(&self, name: &str) -> PathBuf {
@@ -289,22 +295,47 @@ impl Rig {
     }
 
     pub fn read_state(&self, name: &str) -> Vec<u8> {
-        std::fs::read(self.state_file(name)).expect("a state file")
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+        )]
+        let read = std::fs::read(self.state_file(name));
+        read.expect("a state file")
     }
 
     pub fn write_state(&self, name: &str, bytes: &[u8], mode: u32) {
         let path = self.state_file(name);
-        std::fs::write(&path, bytes).expect("a state file written");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+        )]
+        let written = std::fs::write(&path, bytes);
+        written.expect("a state file written");
         let perms = std::os::unix::fs::PermissionsExt::from_mode(mode);
-        std::fs::set_permissions(&path, perms).expect("its mode set");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+        )]
+        let set = std::fs::set_permissions(&path, perms);
+        set.expect("its mode set");
     }
 
     pub fn remove_state(&self, name: &str) {
-        std::fs::remove_file(self.state_file(name)).expect("a state file removed");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+        )]
+        let removed = std::fs::remove_file(self.state_file(name));
+        removed.expect("a state file removed");
     }
 
     pub fn state_mode(&self, name: &str) -> u32 {
-        let meta = std::fs::metadata(self.state_file(name)).expect("a state file");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#806: the behaviour suite's rig (test-support only) sets up and reads back state files beside a gate"
+        )]
+        let stat = std::fs::metadata(self.state_file(name));
+        let meta = stat.expect("a state file");
         std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777
     }
 

@@ -17,7 +17,8 @@ fn verify_parent_dir(path: &Path) -> Result<(), VaultError> {
         clippy::disallowed_methods,
         reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
     )]
-    let meta = std::fs::metadata(dir).map_err(|e| VaultError::InsecureSocketDir {
+    let stat = std::fs::metadata(dir);
+    let meta = stat.map_err(|e| VaultError::InsecureSocketDir {
         path: dir.to_path_buf(),
         detail: format!("cannot stat: {e}"),
     })?;
@@ -99,8 +100,8 @@ pub fn bind_listener(
         clippy::disallowed_methods,
         reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
     )]
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .map_err(|e| cleanup(VaultError::SocketBind(format!("chmod 0660: {e}"))))?;
+    let set = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+    set.map_err(|e| cleanup(VaultError::SocketBind(format!("chmod 0660: {e}"))))?;
     Ok(listener)
 }
 
@@ -111,7 +112,8 @@ fn reclaim_stale(path: &Path) -> Result<(), VaultError> {
         clippy::disallowed_methods,
         reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
     )]
-    match std::fs::symlink_metadata(path) {
+    let existing = std::fs::symlink_metadata(path);
+    match existing {
         Ok(m) if m.file_type().is_socket() => {
             // Probe liveness before unlinking: a STABLE successful connect means a daemon
             // is already serving this path → refuse (do NOT steal it out from under a
@@ -134,7 +136,8 @@ fn reclaim_stale(path: &Path) -> Result<(), VaultError> {
                         clippy::disallowed_methods,
                         reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
                     )]
-                    std::fs::remove_file(path)
+                    let removed = std::fs::remove_file(path);
+                    removed
                         .map_err(|e| VaultError::SocketBind(format!("stale socket unlink: {e}")))?;
                 }
                 ProbeVerdict::FailClosed(e) => {

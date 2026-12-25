@@ -33,8 +33,7 @@ pub(crate) const CONFIG_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetR
 };
 
 /// The requirement a root-controlled host artifact carries ([`crate::load_root_file`]):
-/// root-owned, regular, and not writable by group or other. Owner is named here rather
-/// than passed positionally for the same reason as [`CONFIG_ARTIFACT`].
+/// root-owned, regular, and not writable by group or other.
 #[cfg(unix)]
 pub(crate) const ROOT_ARTIFACT: maknae_io::TargetRequired = maknae_io::TargetRequired {
     owner: Some(0),

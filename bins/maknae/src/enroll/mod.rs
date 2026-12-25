@@ -1442,7 +1442,7 @@ fn tpm2_seal_roundtrip(verbose: bool) -> bool {
     // not an untrusted-input path — the concern is robustness, not a symlink race.
     #[expect(
         clippy::disallowed_methods,
-        reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
+        reason = "unlinks the TPM2 probe's own temporary credential in /run, which systemd-creds writes by path"
     )]
     let _ = std::fs::remove_file(&out_path);
     let (bin, args) = tpm2_probe_argv(&out_path);
@@ -1476,7 +1476,7 @@ fn tpm2_seal_roundtrip(verbose: bool) -> bool {
     };
     #[expect(
         clippy::disallowed_methods,
-        reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
+        reason = "unlinks the TPM2 probe's own temporary credential in /run, which systemd-creds writes by path"
     )]
     let _ = std::fs::remove_file(&out_path); // best-effort cleanup
     result
@@ -1623,7 +1623,8 @@ fn intake_token_from(
             clippy::disallowed_methods,
             reason = "--token-file names an operator path that may be a pipe or a symlink, which maknae-io's anchored read refuses"
         )]
-        let raw = std::fs::File::open(path).and_then(|mut f| read_token_bytes(&mut f));
+        let opened = std::fs::File::open(path);
+        let raw = opened.and_then(|mut f| read_token_bytes(&mut f));
         let raw = raw.map_err(|e| io_err(e.to_string()))?;
         let text = std::str::from_utf8(&raw)
             .map_err(|_| io_err("stream did not contain valid UTF-8".to_owned()))?;
@@ -2615,7 +2616,8 @@ fn remove_legacy_include(path: &Path) -> std::io::Result<bool> {
         clippy::disallowed_methods,
         reason = "#365: enroll reads and removes its own earlier AppArmor local include, a distro-owned path outside maknae's artifact trees"
     )]
-    let text = match std::fs::read_to_string(path) {
+    let read = std::fs::read_to_string(path);
+    let text = match read {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -2908,7 +2910,8 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         clippy::disallowed_methods,
         reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
     )]
-    let vault_ca_bytes = std::fs::read(&vault_ca_path).map_err(|e| EnrollError::Io {
+    let read = std::fs::read(&vault_ca_path);
+    let vault_ca_bytes = read.map_err(|e| EnrollError::Io {
         path: vault_ca_path.clone(),
         source: e.to_string(),
     })?;
@@ -2926,9 +2929,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         println!("{}", msg(locale, MsgId::EnrollRotating));
         #[expect(
             clippy::disallowed_methods,
-            reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
+            reason = "reads enroll's own state file at its fixed path /etc/maknae/private/enroll-state.yaml, as root"
         )]
-        let text = std::fs::read_to_string(&state_path).map_err(|e| EnrollError::Io {
+        let read = std::fs::read_to_string(&state_path);
+        let text = read.map_err(|e| EnrollError::Io {
             path: state_path.clone(),
             source: e.to_string(),
         })?;
@@ -2955,22 +2959,25 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
                 return Err(e.into());
             }
         };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
-    )]
     if root_ca_pem.is_empty() {
         match root_ca_override_path(args) {
-            Some(root_path) => match std::fs::read_to_string(&root_path) {
-                Ok(s) => root_ca_pem = s,
-                Err(e) => {
-                    destroy_and_report(&client, &args.approle_mount, &minted, locale).await;
-                    return Err(EnrollError::Io {
-                        path: root_path,
-                        source: e.to_string(),
-                    });
+            Some(root_path) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
+                )]
+                let read = std::fs::read_to_string(&root_path);
+                match read {
+                    Ok(s) => root_ca_pem = s,
+                    Err(e) => {
+                        destroy_and_report(&client, &args.approle_mount, &minted, locale).await;
+                        return Err(EnrollError::Io {
+                            path: root_path,
+                            source: e.to_string(),
+                        });
+                    }
                 }
-            },
+            }
             None => {
                 destroy_and_report(&client, &args.approle_mount, &minted, locale).await;
                 return Err(EnrollError::InvalidCaChain(
