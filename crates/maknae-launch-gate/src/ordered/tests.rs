@@ -1925,6 +1925,7 @@ async fn nine_unopened_connections_do_not_block_a_tenth_for_longer_than_the_hand
             began.elapsed() < HANDSHAKE_WITHIN,
             "every opening permit was never held"
         );
+        unopened.push(UnixStream::connect(&h.order_path).await.unwrap());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let served = loop {

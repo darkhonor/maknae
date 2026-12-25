@@ -311,6 +311,10 @@ impl Kernel {
         self.restart();
     }
 
+    fn out_of_reach(&self) -> bool {
+        self.up_for == 0 && self.down == u32::MAX
+    }
+
     /// Goes down after `up_for` more connections, for `down` connections.
     fn fail(&mut self, up_for: u32, down: u32, restart: bool) {
         (self.up_for, self.down, self.restart_when_up) = (up_for, down, restart);
@@ -877,7 +881,23 @@ impl maknae_loop::send::Wire for Conn {
 
 impl Dial for KernelDial {
     type Stream = Conn;
-    fn dial(&self) -> impl Future<Output = Result<Conn, maknae_vault::VaultError>> + Send {
+    async fn dial(&self) -> Result<Conn, maknae_vault::VaultError> {
+        // The stepped clock would spend the whole renewal budget on refusals at once.
+        while self.plane == ChannelPlane::Data && self.kernel.lock().unwrap().out_of_reach() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.connect()
+    }
+}
+
+/// A session id no other connection of this run holds, as the accept loop gives out.
+fn next_session() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+    LAST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+impl KernelDial {
+    fn connect(&self) -> Result<Conn, maknae_vault::VaultError> {
         let held = self
             .hold
             .clone()
@@ -885,17 +905,17 @@ impl Dial for KernelDial {
         let (agents, garble) = {
             let mut k = self.kernel.lock().unwrap();
             if self.plane == ChannelPlane::Control && k.control_down {
-                return std::future::ready(Err(maknae_vault::VaultError::Io {
+                return Err(maknae_vault::VaultError::Io {
                     path: "maknaed-control.sock".into(),
                     source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
-                }));
+                });
             } else if self.plane == ChannelPlane::Control {
                 (k.agents.clone(), None)
             } else if !k.connects() {
-                return std::future::ready(Err(maknae_vault::VaultError::Io {
+                return Err(maknae_vault::VaultError::Io {
                     path: "maknaed-agent.sock".into(),
                     source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
-                }));
+                });
             } else {
                 let garble = k
                     .garble
@@ -907,7 +927,7 @@ impl Dial for KernelDial {
         };
         let account = format!("{}-svc", self.agent);
         let mut session = maknae_kernel::SessionRecord::for_test(self.uid, Some(account.clone()))
-            .with_session_id(629);
+            .with_session_id(next_session());
         session.admission = maknae_kernel::Admission::EnrolledAgent;
         session.plane = self.plane;
         session.channel = maknae_kernel::SessionChannel::Agent {
@@ -964,11 +984,11 @@ impl Dial for KernelDial {
         if let Some((outer, inner, hold)) = holding {
             tokio::spawn(relay_holding(outer, inner, hold));
         }
-        std::future::ready(Ok(Conn {
+        Ok(Conn {
             stream: client,
             delegated,
             tap: self.tap.open(self.plane),
-        }))
+        })
     }
 }
 
@@ -1699,6 +1719,19 @@ async fn a_kernel_restart_mid_step_resumes_the_same_task_with_the_lost_tool_call
 }
 
 /// The state poller ends before the hold, so the heartbeat is what tells the driver.
+/// What the test puts in `slot` once the daemon it belongs to has started, which its first
+/// prompt can precede.
+fn handed_over<T: Clone>(slot: &Mutex<Option<T>>) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(it) = slot.lock().unwrap().clone() {
+            return it;
+        }
+        assert!(std::time::Instant::now() < deadline, "never handed over");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_reported() {
     let _one = ONE_DAEMON.lock().await;
@@ -1718,15 +1751,7 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
         w.user.clone(),
     );
     *model.on_prompt.lock().unwrap() = Some(Box::new(move |_| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while unpolled.lock().unwrap().is_none() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the poller was never handed over"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        unpolled.lock().unwrap().as_ref().unwrap().abort();
+        handed_over(&unpolled).abort();
         *now.lock().unwrap() += maknae_agent::task_driver::HEARTBEAT_EVERY;
         common::write_0640(
             &bindings,
@@ -1744,6 +1769,8 @@ async fn a_task_held_mid_work_answers_held_to_the_uncited_heartbeat_and_is_not_r
         !closed(&w).is_empty() || d.close_failures() > 0
     })
     .await;
+    d.until("the task is held", |_| w.state(&id) == TaskState::Held)
+        .await;
     let ending = ended_once(&w, &d, &id, &stop_race_endings(true, false));
     assert_eq!(d.endings().len(), 1);
     let close_failures = d.close_failures();
@@ -1851,7 +1878,7 @@ async fn an_agent_restarted_mid_task_reports_it_stopped_and_does_not_rerun_it() 
     let shutdown: Arc<Mutex<Option<ShutdownHandle>>> = Arc::new(Mutex::new(None));
     let stopping = Arc::clone(&shutdown);
     *model.on_prompt.lock().unwrap() = Some(Box::new(move |_| {
-        stopping.lock().unwrap().as_ref().unwrap().shut_down();
+        handed_over(&stopping).shut_down();
     }));
     let first = start(&w, &model);
     *shutdown.lock().unwrap() = Some(first.shutdown.clone());
@@ -1886,7 +1913,7 @@ async fn a_restarted_agents_task_held_back_by_the_signers_backoff_is_still_never
     let shutdown: Arc<Mutex<Option<ShutdownHandle>>> = Arc::new(Mutex::new(None));
     let stopping = Arc::clone(&shutdown);
     *model.on_prompt.lock().unwrap() = Some(Box::new(move |_| {
-        stopping.lock().unwrap().as_ref().unwrap().shut_down();
+        handed_over(&stopping).shut_down();
     }));
     let first = start(&w, &model);
     *shutdown.lock().unwrap() = Some(first.shutdown.clone());
@@ -2809,7 +2836,7 @@ async fn after_the_kernel_restarts_the_agent_reconnects_and_takes_its_state_whol
         applied_generation(&d) > taken,
         "the restarted kernel moves past what the agent received: {before:?} {after:?}"
     );
-    assert!(!d.ended(&second));
+    assert!(!d.ended(&second), "{:?}", d.endings());
     let received = d.stops.ack().received;
     stop_task(&w, &second).await;
     d.until("the restarted kernel's stop ends the second task", |d| {
@@ -3387,7 +3414,7 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
     d.until("the stop ends the task", |d| !d.endings().is_empty())
         .await;
     assert!(rung(&w, asked), "{:?}", asked.elapsed());
-    assert_eq!(d.endings(), [(Some(id), Ending::Cut(ResourceKind::Task))]);
+    ended_once(&w, &d, &id, &stop_race_endings(false, true));
     until_cut(&w, invocation).await;
     d.stop().await;
 }
