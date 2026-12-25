@@ -44,7 +44,7 @@ The real case, `_maknae` resolving another user's `0750` home, is pending the ma
 
    Consequences below says which lane enforces each of these.
 5. **Who may depend on it.** Only the packages listed in `SYS_CONSUMER_ALLOW` in `ci/gates/lib.sh`. Today that is `maknae-io`. Adding a consumer is a reviewed change to that list. No crate may re-export `maknae_sys`, which would widen the reach beyond the list. The gate refuses any `pub use` or `pub extern crate` statement whose text contains the token `maknae_sys`, lists included (decision 6). Aliasing (`use maknae_sys as m; pub use m::…`, `extern crate … as`), a renamed dependency (`package = "maknae-sys"` under another name) and macro-generated re-exports in a listed consumer are review-enforced; only a listed consumer can declare the dependency at all. *(2026-12-15, [#811](https://github.com/darkhonor/maknae/issues/811): the list is now `maknae-io` and `maknae-confine`, the static container entrypoint that confines itself with decision 10's functions before it execs the tool. `maknae-confine` is a binary, so nothing can depend on it; it re-exports nothing.)*
-6. **The gates.** `ci/gates/unsafe-confinement.sh` runs in CI (`build-and-gate`) and in the pre-push hook. It fails if:
+6. **The gates.** `ci/gates/unsafe-confinement.sh` runs in CI (`build-and-gate`) and in `ci/hooks/check`, which the pre-push hook requires. It fails if:
    - the root no longer sets `unsafe_code = "forbid"`;
    - any member other than `maknae-sys` lacks `[lints] workspace = true`, or any member's edition, or any of its targets' editions, as `cargo metadata` resolves them, is below 2021;
    - the `[lints]` table of `maknae-sys` differs from decision 2;

@@ -125,7 +125,7 @@ The nightly run fails when a file is below target, unclassified or stale, and up
 
 ### Amendment — 2026-12-25, mutation testing is a developer tool and the gates are not tested
 
-**Decided by the maintainer.** CI runs no mutation testing. It is a developer tool: plain `cargo mutants --all-features --in-diff <diff file>` over the lines a task changed, in security decision code. `MAKNAE_PRE_PUSH_MUTANTS=1 git push` runs the same over the pushed `.rs` diff. A surviving mutant means: improve the test that should have caught it.
+**Decided by the maintainer.** CI runs no mutation testing. It is a developer tool: plain `cargo mutants --all-features --in-diff <diff file>` over the lines a task changed, in security decision code. `MAKNAE_PRE_PUSH_MUTANTS=1 ci/hooks/check` runs the same over the `.rs` changes since the base (2026-12-25: this was `git push`; the hook now only confirms the check passed). A surviving mutant means: improve the test that should have caught it.
 
 Deleted: the mutation gate (`coverage-tiers.sh --mutants`, `--mutants-all` and `--in-diff`, `mutation.yml` with its `run-mutants` label and `MUTATION_IN_CI` variable, `mutation-diff.py`, `mutation-oracle.sh`, `mutation-platform.sh`, `platform-gated.py`); `ci/affected.py`; `negative-control.sh` and every test of the gates, the coverage fixtures among them; and the external-authority, isolation-contract and scratch lints. `coverage-tiers.sh` measures coverage only. `build-invocation-lint.sh` stays: it keeps packaging builds single-package, which keeps test-only features out of shipped binaries.
 

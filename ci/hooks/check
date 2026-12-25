@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Run before `git push`: the pre-push hook only confirms this passed on the pushed commit.
+# MAKNAE_PRE_PUSH_MUTANTS=1 also runs cargo mutants over the Rust changes since the base:
+# MAKNAE_PRE_PUSH_MUTANTS_BASE, else the upstream branch, else origin/HEAD.
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "FAIL: check: commit or stash your changes first; the check vouches for a commit" >&2
+  exit 1
+fi
+head="$(git rev-parse HEAD)"
+stamp="$(git rev-parse --git-path maknae-checked)"
+rm -f "$stamp"
+cargo deny --locked check
+bash ci/gates/unsafe-confinement.sh --root "$root"
+cargo test --locked --workspace
+if [ "${MAKNAE_PRE_PUSH_MUTANTS:-0}" = 1 ]; then
+  if [ -n "${MAKNAE_PRE_PUSH_MUTANTS_BASE:-}" ]; then
+    base="$MAKNAE_PRE_PUSH_MUTANTS_BASE"
+  elif ! base="$(git rev-parse --verify --quiet '@{upstream}')" &&
+       ! base="$(git rev-parse --verify --quiet refs/remotes/origin/HEAD)"; then
+    echo "FAIL: check: no base to diff against; set MAKNAE_PRE_PUSH_MUTANTS_BASE=<rev>" >&2
+    exit 1
+  fi
+  if ! merge_base="$(git merge-base "$base" HEAD)"; then
+    echo "FAIL: check: no merge base between $base and HEAD; set MAKNAE_PRE_PUSH_MUTANTS_BASE=<rev>" >&2
+    exit 1
+  fi
+  mutation_diff="$(mktemp "${TMPDIR:-/tmp}/maknae-check.XXXXXXXX")"
+  trap 'rm -f "$mutation_diff"' EXIT
+  git diff "$merge_base" HEAD -- '*.rs' >"$mutation_diff"
+  if [ -s "$mutation_diff" ]; then
+    # cargo mutants must not share a build directory with other builds.
+    env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR -u CARGO_BUILD_BUILD_DIR \
+      cargo mutants --all-features --in-diff "$mutation_diff"
+  else
+    echo "SKIP: cargo mutants: no Rust change since $merge_base"
+  fi
+fi
+[ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain --untracked-files=no)" ] || {
+  echo "FAIL: check: the checkout changed while the check ran; run it again" >&2
+  exit 1
+}
+printf '%s\n' "$head" >"$stamp"
+echo "check: passed on $head"

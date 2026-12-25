@@ -112,7 +112,7 @@ cargo test --locked --workspace
 
 `--locked` is not optional here: CI refuses a manifest that drifts from `Cargo.lock`, and so should your shell.
 
-The opt-in pre-push hook ([`ci/hooks/`](ci/hooks/README.md)) checks dependencies with `cargo deny`, then unsafe confinement and the workspace tests. Formatting and clippy are checks [`CONTRIBUTING.md`](CONTRIBUTING.md#the-pre-push-gate) asks you to run yourself before pushing, and CI enforces on every pull request. Packaging for deb, rpm and macOS lives under [`packaging/`](packaging/).
+`ci/hooks/check` ([`ci/hooks/`](ci/hooks/README.md)) checks dependencies with `cargo deny`, then unsafe confinement and the workspace tests, and the opt-in pre-push hook refuses a commit it has not passed. Formatting and clippy are checks [`CONTRIBUTING.md`](CONTRIBUTING.md#the-pre-push-gate) asks you to run yourself before pushing, and CI enforces on every pull request. Packaging for deb, rpm and macOS lives under [`packaging/`](packaging/).
 
 ## Contributing, security, conduct
 
