@@ -62,16 +62,17 @@ pub struct ConversationView {
 
 impl Whole for ConversationView {
     const FIELDS: () = {
-        let _ = |Self {
-                     conversation,
-                     cwd,
-                     opened_at,
-                     last_active,
-                     turns,
-                     bytes,
-                     chain_head,
-                     bindings,
-                 }: &Self| {
+        if let Some(Self {
+            conversation,
+            cwd,
+            opened_at,
+            last_active,
+            turns,
+            bytes,
+            chain_head,
+            bindings,
+        }) = None::<&Self>
+        {
             // The caller's own conversation's kernel-assigned id, which the caller cites on every
             // later request.
             let _: &&ConversationId = &conversation;
@@ -92,7 +93,7 @@ impl Whole for ConversationView {
             // session.list page (#768).
             let _: &&Vec<crate::Binding> = &bindings;
             released(bindings);
-        };
+        }
     };
 }
 
@@ -104,12 +105,12 @@ pub struct ConversationPage {
 
 impl Whole for ConversationPage {
     const FIELDS: () = {
-        let _ = |Self { entries, next }: &Self| {
+        if let Some(Self { entries, next }) = None::<&Self> {
             // The caller's own conversations (#170).
             let _: &&Vec<ConversationView> = &entries;
             released(entries);
             // The cursor for the next page, the id of one of the caller's own conversations.
             let _: &&Option<ConversationId> = &next;
-        };
+        }
     };
 }

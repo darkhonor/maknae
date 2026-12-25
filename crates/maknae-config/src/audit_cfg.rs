@@ -25,17 +25,18 @@ pub struct AuditConfig {
 
 impl Disclose for AuditConfig {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     jsonl_path,
-                     siem,
-                     au3_1,
-                     readers,
-                 }: &Self| {
+        if let Some(Self {
+            jsonl_path,
+            siem,
+            au3_1,
+            readers,
+        }) = None::<&Self>
+        {
             let _: &&PathBuf = &jsonl_path;
             let _: &&Option<String> = &siem;
             let _: &&serde_json::Value = &au3_1;
             let _: &&Vec<String> = &readers;
-        };
+        }
         &[
             // The log the operator is trying to find.
             Field::Leaf("jsonl_path", Decision::Disclose),

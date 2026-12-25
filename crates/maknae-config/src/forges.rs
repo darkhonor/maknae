@@ -60,17 +60,18 @@ pub struct AuthorizedForge {
 
 impl Disclose for AuthorizedForge {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     name,
-                     kind,
-                     host,
-                     provider,
-                 }: &Self| {
+        if let Some(Self {
+            name,
+            kind,
+            host,
+            provider,
+        }) = None::<&Self>
+        {
             let _: &&String = &name;
             let _: &&ForgeKind = &kind;
             let _: &&String = &host;
             let _: &&ForgeProvider = &provider;
-        };
+        }
         &[
             // The operator's label for an authorized forge (#674).
             Field::Leaf("name", Decision::Disclose),

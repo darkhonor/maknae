@@ -26,12 +26,12 @@ pub struct ListEntry {
 
 impl Whole for ListEntry {
     const FIELDS: () = {
-        let _ = |Self { name, dir }: &Self| {
+        if let Some(Self { name, dir }) = None::<&Self> {
             // The bare name of an entry whose own Read the caller is permitted.
             let _: &&String = &name;
             // Whether that permitted entry is a directory, from the subject's own enumeration.
             let _: &&bool = &dir;
-        };
+        }
     };
 }
 
@@ -61,7 +61,7 @@ pub struct ListGrant {
 
 impl Whole for ListGrant {
     const FIELDS: () = {
-        let _ = |Self { entries, truncated }: &Self| {
+        if let Some(Self { entries, truncated }) = None::<&Self> {
             // The entries whose own Read the caller is permitted; withheld entries are absent
             // (#161).
             let _: &&Vec<ListEntry> = &entries;
@@ -69,7 +69,7 @@ impl Whole for ListGrant {
             // Whether a further permitted entry exists past this page; carries no total and no
             // count of withheld entries.
             let _: &&bool = &truncated;
-        };
+        }
     };
 }
 

@@ -19,4 +19,4 @@ impl<T: Whole> Whole for Option<T> {
 }
 
 /// A value of a type that is sent whole.
-pub(crate) fn released<T: Whole>(_: &T) {}
+pub(crate) const fn released<T: Whole>(_: &T) {}

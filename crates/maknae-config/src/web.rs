@@ -22,19 +22,20 @@ pub struct WebConfig {
 
 impl Disclose for WebConfig {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     proxy,
-                     sites,
-                     max_bytes,
-                     timeout_ms,
-                     search,
-                 }: &Self| {
+        if let Some(Self {
+            proxy,
+            sites,
+            max_bytes,
+            timeout_ms,
+            search,
+        }) = None::<&Self>
+        {
             let _: &&SocketAddr = &proxy;
             let _: &&Vec<Site> = &sites;
             let _: &&u64 = &max_bytes;
             let _: &&u64 = &timeout_ms;
             let _: &&Option<SearchBackend> = &search;
-        };
+        }
         &[
             // The loopback address of the proxy the web tools go through; deployment shape (#566).
             Field::Leaf("proxy", Decision::Disclose),

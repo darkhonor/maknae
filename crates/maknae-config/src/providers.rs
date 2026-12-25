@@ -41,19 +41,20 @@ pub struct AuthorizedProvider {
 
 impl Disclose for AuthorizedProvider {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     name,
-                     endpoint,
-                     models,
-                     reasoning_effort,
-                     output_tokens_field,
-                 }: &Self| {
+        if let Some(Self {
+            name,
+            endpoint,
+            models,
+            reasoning_effort,
+            output_tokens_field,
+        }) = None::<&Self>
+        {
             let _: &&String = &name;
             let _: &&String = &endpoint;
             let _: &&Vec<String> = &models;
             let _: &&Option<String> = &reasoning_effort;
             let _: &&Option<String> = &output_tokens_field;
-        };
+        }
         &[
             // The operator's label for an authorized provider; its destination id is
             // provider:<name>.

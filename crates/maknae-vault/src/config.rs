@@ -228,18 +228,19 @@ pub struct VaultConfig {
 impl Disclose for VaultConfig {
     // The decisions are maknae_config::VAULT_FIELDS, beside the `core` rows.
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     addr,
-                     deployment_id,
-                     approle_mount,
-                     pki_int_mount,
-                     runner_approle_path,
-                     insecure_plaintext_secret_path,
-                     user_auth,
-                     kv_mount,
-                     user_prefix,
-                     plane_key,
-                 }: &Self| {
+        if let Some(Self {
+            addr,
+            deployment_id,
+            approle_mount,
+            pki_int_mount,
+            runner_approle_path,
+            insecure_plaintext_secret_path,
+            user_auth,
+            kv_mount,
+            user_prefix,
+            plane_key,
+        }) = None::<&Self>
+        {
             let _: &&String = &addr;
             let _: &&String = &deployment_id;
             let _: &&String = &approle_mount;
@@ -250,7 +251,7 @@ impl Disclose for VaultConfig {
             let _: &&Option<String> = &kv_mount;
             let _: &&Option<String> = &user_prefix;
             let _: &&PlaneKey = &plane_key;
-        };
+        }
         VAULT_FIELDS
     };
 }
@@ -264,10 +265,10 @@ pub struct UserAuthConfig {
 impl Disclose for UserAuthConfig {
     // The decisions are maknae_config::USER_AUTH_FIELDS, nested in VAULT_FIELDS.
     const FIELDS: &'static [Field] = {
-        let _ = |Self { r#type, mount }: &Self| {
+        if let Some(Self { r#type, mount }) = None::<&Self> {
             let _: &&String = &r#type;
             let _: &&String = &mount;
-        };
+        }
         USER_AUTH_FIELDS
     };
 }
