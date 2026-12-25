@@ -1,0 +1,86 @@
+# ADR-0042: A UI-neutral client core — one standard interface between a person's session and any front end, whatever library draws it
+
+- **Status:** Accepted (maintainer-ruled: the UI-neutral core 2026-12-23, [#882](https://github.com/darkhonor/maknae/issues/882); no lock-in to a UI library 2026-12-25; the details on the merge of this ADR)
+- **Date:** 2026-12-25
+- **Deciders:** Alex Ackerman (maintainer)
+- **Raised by:** [#883](https://github.com/darkhonor/maknae/issues/883), part of [#882](https://github.com/darkhonor/maknae/issues/882)
+- **Builds on:** [ADR-0006](ADR-0006-client-authentication-model.md) (how a local and a remote person authenticate); [ADR-0026](ADR-0026-memory-hygiene-boundary.md) (secret-class buffers and the residual list); [ADR-0035](ADR-0035-policy-enforcement-points-placement-and-trust-tiers.md) (`maknaed` the sole PDP; a front end is outside the TCB); [ADR-0036](ADR-0036-the-tool-model.md) (the same programs enforce toward the model's tool calls; this record is about what a person sees and does, and changes none of that)
+
+This record chooses an interface, not a UI library. No code implements it yet.
+
+## Context
+
+A person works with an agent through `maknae agent <name>` ([#630](https://github.com/darkhonor/maknae/issues/630)). It has two front ends: a full-screen session, and line mode when stdin or stdout is not a terminal.
+
+**The session logic is tied to the screen.**
+
+- `Book` (`crates/maknae-agent/src/tasking/book.rs`) decides what to send and what the person is told. It writes into the screen's `Conversation` and returns the screen's `HeaderLine`.
+- `Conversation` (`screen/blocks.rs`) stores text already escaped for a terminal, and decides that a report was seen from the rows drawn at a width.
+
+So any other front end would have to imitate a terminal, or copy the logic. That logic holds guarantees a copy would drift from: an unknown outcome is never resent, a close is shown from the kernel's field, and a report is acknowledged only after it was shown.
+
+**The screen is hand-built, and will be replaced.** Panels, tables, popups and themes would each have to be written on `screen/frame.rs`. A library should draw them. Which one is a choice that ages: libraries are abandoned, forked and overtaken, and a terminal library is no help to a web, desktop or mobile interface. The maintainer wants to be able to choose, and change the choice, without touching the session.
+
+This is the reasoning of AGENTS.md's core principle 7, modular by contract where a real substitution axis exists, applied to the person's side.
+
+## Decision
+
+1. **The session's behaviour lives in one client core with no user interface in it.**
+   - **Actions go in:** what the person or the front end did, such as submit, add, stop, drop, leave, or "this report was seen".
+   - **State comes out as data:** connection, tasks, entries, notices, and requests not yet sent or answered. Where the state has a meaning, such as a task's state or why a task closed, it is a typed value, and the front end chooses how it looks.
+   - **The kernel connection is a stream of operations and answers.** The core hands out the next operation, such as "submit this text" or "collect after this cursor", and is given its answer later, as `Book::next_op` and `Book::done` work today. It performs no I/O. What turns an operation into a kernel verb (`Tasker`, the plane leaf, the forge tokens and the choice of bindings) stays behind that line, in today's local client, until a second program needs it.
+   - **The core's API names no row, column, colour, key, escape sequence or UI library type.**
+   - *Failure it prevents:* a second front end re-implementing the acknowledgement and unknown-outcome rules, and getting one wrong.
+
+2. **The core is a new crate, `maknae-client`, and no UI library is reachable from it.**
+   - `maknae-agent` is not the place: `maknae-agentd` links it and has no user interface. `maknae-client` may depend on `maknae-agent`; `maknae-agent` never depends on `maknae-client`.
+   - **What is about a terminal goes to `bins/maknae`:** the frame composer, the key decoder, the editor, row wrapping, and the record of which rows were drawn. So do printing, prompting and terminal escaping, wherever they sit today, `board.rs` and `tasking/text.rs` included.
+   - **What is about the session goes to `maknae-client`:** the logic in `tasking/` and the store of entries, which is split from the row code it shares `screen/blocks.rs` with.
+   - A type both sides need that is not about a terminal, such as `FixedText`, stays in `maknae-agent`.
+   - `maknae-client` is untrusted code. It joins `LOOP_CRATES` in `ci/gates/lib.sh`, so the gate fails if a member of `TRUSTED_ROOTS` reaches it.
+   - **The change that adopts a UI library confines it in `deny.toml`** to the front end that uses it, as the cryptographic libraries are confined (ADR-0030). It bans every crate whose types the library exposes, not only the library's own name, and shows the ban red once. A ban on the main crate alone does not hold: a library split into crates can be reached through its core crate (measured with cargo-deny on one candidate, 2026-12-25; #886).
+   - *Failure it prevents:* library types returning to the core one convenient import at a time, until replacing the library means rewriting the session.
+
+3. **A UI library is an implementation detail of one front end.**
+   - Adopting, replacing or dropping one changes that front end only. It needs no change to the core, to another front end or to this record.
+   - Inside the front end, the library's types stay in the code that draws. The input editor, the escaping and the wiring to the core do not use them.
+   - A front end may use no library at all, as line mode does.
+
+4. **Any front end meets the same bar, whatever draws it.** A library that cannot meet it is not adopted.
+   - **It decides nothing about access.** Every request is decided by `maknaed` for the person's own principal, whichever front end sent it (ADR-0006, ADR-0035). A front end or the core may refuse early what cannot succeed, to tell the person sooner. Neither treats a request as permitted.
+   - **It escapes untrusted text for its own medium** (decision 5).
+   - **It says "seen" only for what was shown, whole.** A report was seen when all of its text reached the person's display. Handing text to a library does not prove that: one may shorten or drop text without saying so, or return before anything is written. So the front end checks that the library placed all of the text, and that the output was written. A cut is visible or it does not count.
+   - **It bounds what hostile text can cost,** in bytes and in work, and it never lets an agent's text imitate the operator's banner or Maknae's own lines.
+   - **It keeps ADR-0026.** Every buffer Maknae owns that holds a prompt or a report is zeroizing from allocation and never grows. If a library keeps its own copy of that text, the change that adopts it adds the row to ADR-0026 decision 2 and gets the maintainer's ruling on it.
+   - **It can be used without sight of colour or motion.** No meaning is carried by colour alone, and line mode stays available as the accessible path for a terminal.
+   - **On a terminal, one owner holds the terminal's modes,** and it keeps what `bins/maknae/src/screen/term.rs` gives today: a stalled terminal never blocks the session, the terminal is restored after a panic or a signal, a stop is refused where nothing could resume it, and the conversation is not left in the scrollback.
+
+5. **Text that Maknae did not write is typed as untrusted, stored unescaped, and escaped by each front end for its own medium.**
+   - Reports, summaries, names and refusal text reach a front end in a type of their own. It has no `Display` and no accessor that returns the bare `&str`; a caller reads it only through an escaper it names, and `Debug` prints a length only. `SecretText` does not serve, because its `expose` returns the text itself.
+   - A terminal front end shows the characters `maknae_proto::is_display_unsafe` refuses as visible escapes, as today, before the text reaches any library. A library that drops them silently is safe for the terminal, but the person would not know they were there.
+   - A front end that formats the text, such as Markdown, escapes **after** parsing. A parser that decodes character references can turn harmless source text into a live control character.
+   - *Failure it prevents:* escaping for one medium being taken as safe in another. Text escaped for a terminal is not safe in HTML.
+
+6. **Credentials never enter the core's state.** Vault tokens, plane keys and forge tokens stay with the connection's implementation. The state may say that a login expired; it never carries the login.
+
+7. **No local front end serves its interface on a network port.** A local front end links the core and reaches `maknaed` over the client socket, where the kernel attests the person's uid (ADR-0006 decision 4). An HTTP listener on loopback would put its own uid in place of the person's, and would be reachable by every account on the host and by web pages in the person's browser. A remote front end goes through the gateway ([#117](https://github.com/darkhonor/maknae/issues/117)), never through a listener of its own.
+
+## Alternatives considered
+
+- **Name the terminal library in this record.** Rejected by the maintainer, 2026-12-25: the interface should outlive the library.
+- **An abstract widget layer over every UI library,** so that one description of the screen draws anywhere. Rejected: it is a UI library of our own, limited to what all of them share. The seam is the session's state, not the screen's contents.
+- **Put the core in `maknae-agent`.** No new crate. Rejected by decision 2: the Agent Daemon would carry a person's session logic.
+- **A local HTTP API that every interface calls.** One API for all of them. Rejected by decision 7.
+
+## Consequences
+
+- **Two front ends use the core from the start:** the full-screen session and line mode. They differ enough to show that the core is neutral, and nothing is built for an interface nobody has asked for yet.
+- **A web, desktop or mobile front end becomes possible, not free.** A local one links the core. A remote one still needs the gateway, and its own decision about where the core runs.
+- **Choosing a library is an issue, not an ADR,** unless it cannot meet decision 4 without changing it. #886 carries the first choice for the terminal and its evidence.
+- **Accepted cost:** each front end does its own escaping, layout and proof of "seen". The core cannot do them, because they depend on the medium.
+- **The other `maknae` commands** move onto the core when they are next touched. This record does not require it.
+
+## Not decided here
+
+- Which library draws the terminal session (#886), its layout (#884) and its themes (#889).
+- Any web, desktop or mobile interface, its toolkit or its language.
