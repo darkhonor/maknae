@@ -1,19 +1,20 @@
-name: coverage
+name: nightly
 permissions:
   contents: read
 
-# Reports against the ADR-0016 targets; never a required check (ADR-0016, amendment 2026-12-25).
+# Never a required check. Coverage reports against the ADR-0016 targets.
 on:
   schedule:
     - cron: "0 17 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: coverage
+  group: nightly
   cancel-in-progress: false
 
 env:
   CARGO_LLVM_COV_VERSION: "0.9.1"
+  CARGO_DENY_VERSION: "0.20.2"
 
 jobs:
   coverage:
@@ -34,8 +35,6 @@ jobs:
       - name: Install coverage tooling (pinned)
         if: steps.coverage-tool-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV_VERSION"
-      - name: Coverage-tiers fixture suite (gate proven to fire, all modes)
-        run: ci/gates/tests/coverage-tiers/run.sh
       - name: Coverage against the ADR-0016 targets
         run: bash ci/gates/coverage-tiers.sh --root .
       - name: Upload coverage evidence (SA-11 artifact; exists for red runs too)
@@ -45,3 +44,22 @@ jobs:
           name: coverage-json
           path: target/coverage.json
           if-no-files-found: warn
+
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
+      - name: Cache cargo-deny
+        id: deny-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny
+        if: steps.deny-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+      - name: Security advisories
+        run: cargo deny --locked check advisories

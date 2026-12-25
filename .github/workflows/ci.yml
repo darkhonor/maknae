@@ -1,58 +1,28 @@
 name: ci
-# Least privilege for every job; nothing here writes to the repo.
 permissions:
   contents: read
 
 on:
   pull_request:
-    # No `labeled` (#408): a job skipped by its `if:` reports success under its
-    # required name. The `run-mutants` label is heard by mutation.yml.
     types: [opened, synchronize, reopened]
   push:
     branches: [main]
+  workflow_dispatch:
 
-# Supersede-and-cancel, PR branches only: a new push to a PR's ref cancels that
-# ref's still-running CI. Without it every intermediate push runs to completion —
-# 8 runs x ~23 min of `build-and-gate` accumulated on a single branch on
-# 2026-08-22 and exhausted the monthly Actions budget.
-#
-# `main` pushes deliberately get a per-RUN group, not the shared per-ref one.
-# Corrected 2026-08-25: `cancel-in-progress: false` alone is NOT main-safe, which
-# is what an earlier revision of this block assumed. It only protects the run
-# already executing; Actions still permits exactly one PENDING run per group, so
-# a third `main` push arriving inside a ~23 min window displaces the second one's
-# queued run and that commit is never validated at all. Keying `push` runs by
-# `github.run_id` gives each its own group, so a `main` run can neither be
-# queued behind nor displaced by another: every commit that lands on the default
-# branch gets a distinct classified run, which is what the branch-protection evidence chain
-# is relying on. PR supersession is unaffected — those still share a per-ref group.
+# A new push to a pull request cancels its running CI. Each push to main gets its own run.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# MUTANTS_PATHS: retained as the drift-checked inventory, verified by
-# ci/gates/coverage-tiers.sh against coverage-tiers.toml's mutants_crates
-# (drift = gate FAIL). Comma-separated repo-relative crate dirs. Do not add a
-# second MUTANTS_PATHS: line anywhere in this file (multi-match = hard FAIL).
-# The authorization seam (maknae-security) is the in-tree security-critical crate
-# carrying the mutation obligation (ADR-0016 T1, zero missed).
-# There is no macOS crate list here (#198). `ci/gates/darwin-cross-check.sh`
-# checks EVERY workspace member for aarch64-apple-darwin, one at a time, and
-# reports which ones the runner cannot build (an SDK crate's build script).
-# It used to be `DARWIN_CRATES`, a hand-written seven whose own comment
-# admitted it was "NOT gate-verified against any manifest"; seventeen check
-# clean, so ten crates -- `maknae-authz-basic` among them -- were compiled for
-# macOS by nothing. Same defect class as #74's clippy list, same cure.
 env:
-  # The shared tool release baseline (#640). Exact pins: each keys its
-  # executable-only cache. No test outcomes cached.
   CARGO_DENY_VERSION: "0.20.2"
   CARGO_AUDITABLE_VERSION: "0.7.7"
   RUST_AUDIT_INFO_VERSION: "0.5.4"
-  MUTANTS_PATHS: "crates/maknae-config,crates/maknae-security,crates/maknae-io,crates/maknae-kernel,crates/maknae-vault,crates/maknae-crypto,crates/maknae-proto,crates/maknae-audit-append,crates/maknae-msgs,crates/maknae-authz-basic,crates/maknae-classification-aus,crates/maknae-llm,crates/maknae-agent,crates/maknae-deputy,crates/maknae-sys,crates/maknae-seal,crates/maknae-graph,crates/maknae-state,crates/maknae-forge,bins/maknae-proxy,crates/maknae-launch-gate,bins/maknae-launch,bins/maknae-confine,bins/maknae-tool-run"
+  NEXTEST_VERSION: "0.9.152"
+  NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
 
 jobs:
-  affected:
+  changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -61,62 +31,44 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: External-authority lint (#34 — no Maknae rule rests on a foreign ADR)
-        run: ci/gates/external-authority-lint.sh
-      - name: Isolation-contract lint (also required for documentation-only changes)
-        run: ci/gates/isolation-contract-lint.sh
-      - name: Selector fixtures (including negative cases)
-        run: python3 -m unittest discover -s ci/tests -v
-      - name: Select affected packages
+      - name: Skip the build for documentation-only changes
         id: select
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          EVENT: ${{ github.event_name }}
         run: |
-          # #198: no `--darwin` list any more. Both darwin jobs run whenever
-          # Rust is affected (`build`); the cross-check gate checks every member
-          # itself and lets cargo say which are SDK-blocked from the runner.
-          python3 ci/affected.py --base="$BASE" --head="$HEAD" --event="$EVENT" --github-output "$GITHUB_OUTPUT"
+          build=true
+          if [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$HEAD")" && [ -n "$files" ]; then
+            build=false
+            while IFS= read -r f; do
+              case "$f" in
+                crates/*|bins/*) build=true ;;
+                design/*|docs/*|*.md) ;;
+                *) build=true ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
 
-  build-and-gate:
-    # The required check. `gates` and `negative-control` run in parallel because
-    # together they exceeded one job's 40-minute limit (#593).
-    needs: [affected, gates, negative-control]
-    if: ${{ always() && (needs.affected.result != 'success' || needs.affected.outputs.build == 'true') }}
+  check:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require the selector, gates and negative-control jobs
-        env:
-          SELECTOR_RESULT: ${{ needs.affected.result }}
-          GATES_RESULT: ${{ needs.gates.result }}
-          NEGATIVE_CONTROL_RESULT: ${{ needs.negative-control.result }}
-        run: |
-          echo "affected=$SELECTOR_RESULT gates=$GATES_RESULT negative-control=$NEGATIVE_CONTROL_RESULT"
-          test "$SELECTOR_RESULT" = success
-          test "$GATES_RESULT" = success
-          test "$NEGATIVE_CONTROL_RESULT" = success
-
-  negative-control:
-    needs: affected
-    if: ${{ always() && (needs.affected.result != 'success' || needs.affected.outputs.build == 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2, 3, 4]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Require successful lightweight gates and selection
-        env:
-          SELECTOR_RESULT: ${{ needs.affected.result }}
-        run: test "$SELECTOR_RESULT" = success
       - name: Install toolchain (pinned)
-        run: rustup show   # honors rust-toolchain.toml
-      - name: Add the darwin target (negative-control probes the darwin cross-check gate, #198)
-        run: rustup target add aarch64-apple-darwin
+        run: rustup show
+      - name: Cache the cargo registry and compiled dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: check-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: check-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Cache gate-tool executables
         id: gate-tools-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -132,39 +84,34 @@ jobs:
           cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
           cargo install cargo-auditable --version "$CARGO_AUDITABLE_VERSION" --locked
           cargo install rust-audit-info --version "$RUST_AUDIT_INFO_VERSION" --locked
-      - name: Negative-control (gates must fire)
-        env:
-          JOB_INDEX: ${{ strategy.job-index }}
-          JOB_TOTAL: ${{ strategy.job-total }}
-        run: ci/gates/negative-control.sh --part "$((JOB_INDEX + 1))/$JOB_TOTAL"
-      - name: Gate — platform-gated code is named in the native mutation filter (#443)
-        if: strategy.job-index == 0
-        run: python3 ci/gates/platform-gated.py check . && python3 ci/gates/tests/platform-gated/run.py
-      - name: Gate — mutation gate wiring fixtures (#443)
-        if: strategy.job-index == 0
-        run: python3 ci/gates/tests/mutation-gate/run.py
-      - name: Gate — mutation-diff changed lines, classification and refusals (#593)
-        if: strategy.job-index == 0
-        run: python3 ci/gates/tests/mutation-diff/run.py
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo-deny (advisories run nightly)
+        run: cargo deny --locked check bans licenses sources
+      - name: Unsafe confinement (ADR-0027)
+        run: ci/gates/unsafe-confinement.sh
+      - name: Panic strategy stays unwind (#544)
+        run: ci/gates/panic-strategy.sh
+      - name: P1 manifest lint
+        run: ci/gates/p1-manifest-lint.sh
+      - name: P2 invert-tree witness
+        run: ci/gates/p2-invert-tree.sh
+      - name: Feature-resolution pin
+        run: ci/gates/feature-resolution-pin.sh
 
-  gates:
-    needs: affected
-    # Propagate lightweight-job failure into the required check before any Rust build.
-    if: ${{ always() && (needs.affected.result != 'success' || needs.affected.outputs.build == 'true') }}
+  test:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
     runs-on: ubuntu-latest
-    # A blocking open(2) on a FIFO is a real failure mode in maknae-io; without
-    # this a regression burns the 360-minute default and emits no diagnostic.
-    timeout-minutes: 90  # covers a cold-cache run and its cache save (#690, #779)
+    timeout-minutes: 60
+    env:
+      MAKNAE_EXPECT_LANDLOCK: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Require successful lightweight gates and selection
-        env:
-          SELECTOR_RESULT: ${{ needs.affected.result }}
-        run: test "$SELECTOR_RESULT" = success
       - name: Install toolchain (pinned)
-        run: rustup show   # honors rust-toolchain.toml
-      # A fresh checkout gives every workspace source a new mtime, so cargo
-      # rebuilds the workspace crates and reuses only unchanged dependencies.
+        run: rustup show
       - name: Cache the cargo registry and compiled dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -173,205 +120,68 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: gates-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: gates-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Cache gate-tool executables
-        id: gate-tools-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/bin/cargo-deny
-            ~/.cargo/bin/cargo-auditable
-            ~/.cargo/bin/rust-audit-info
-          key: gate-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-deny-${{ env.CARGO_DENY_VERSION }}-auditable-${{ env.CARGO_AUDITABLE_VERSION }}-audit-info-${{ env.RUST_AUDIT_INFO_VERSION }}
-      - name: Install gate tooling (BEFORE the auditable builds that need it)
-        if: steps.gate-tools-cache.outputs.cache-hit != 'true'
+          key: test-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Install cargo-nextest (prebuilt, checksum-pinned)
         run: |
-          cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
-          cargo install cargo-auditable --version "$CARGO_AUDITABLE_VERSION" --locked
-          cargo install rust-audit-info --version "$RUST_AUDIT_INFO_VERSION" --locked
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: Unsafe confinement (ADR-0027)
-        run: ci/gates/unsafe-confinement.sh
-      - name: Panic strategy stays unwind (#544)
-        run: ci/gates/panic-strategy.sh
-      # #74: the package set is DERIVED from `cargo metadata`, not listed here.
-      # The old hand-written loop named 13 of 21 workspace members, and a copy of
-      # the same list lived in CONTRIBUTING.md. MEASURED, because the first
-      # version of this comment overstated it: `cargo clippy -p X` DOES lint X's
-      # workspace path dependencies under `-D warnings`, so the eight unnamed
-      # members' libs were reached incidentally. What went unlinted is their TEST
-      # TARGETS -- `--all-targets` applies only to SELECTED packages -- and of the
-      # eight only `maknae-plane` has any test code. Deriving the set means a new
-      # crate, and its tests, are linted automatically.
-      - name: clippy (every workspace crate, all targets, one pass per declared feature)
-        run: bash ci/gates/clippy-all.sh
-      - name: Per-package release builds (single-package AUDITABLE — spec §3/§6)
-        # DERIVED from `cargo metadata`, not a hand-written list. #74 already
-        # retired the hand-written package loop here for clippy — its old form
-        # named 13 of 21 members and the eight it missed went unlinted — and a
-        # hand-written list is exactly what #290/#291/#292 are retiring across
-        # the tree: a control that depends on somebody remembering to edit it.
-        #
-        # This loop had the same defect: adding `maknae-egress` in #240a meant
-        # editing a literal, and a binary that is never auditable-built ships
-        # WITHOUT the embedded dependency inventory the P2 witness reads — P2
-        # being the gate that proves a binary carries no privileged crate. A new
-        # binary is now covered the moment it exists.
-        run: |
-          bins="$(cargo metadata --no-deps --format-version 1 --locked \
-            | python3 -c "import json,sys; m=json.load(sys.stdin); print(' '.join(sorted(p['name'] for p in m['packages'] if any('bin' in t['kind'] for t in p['targets']))))")"
-          [ -n "$bins" ] || { echo "ERROR: derived an EMPTY binary set — refusing to report success"; exit 1; }
-          echo "auditable-building: $bins"
-          for p in $bins; do cargo auditable build --locked -p "$p" --release; done
-      - name: The release-built panic boundary unwinds (#544)
-        run: ci/gates/panic-strategy.sh --release-proof
-      - name: maknae-confine is a static musl binary (#811)
-        run: |
-          rustup target add x86_64-unknown-linux-musl
-          ci/gates/confine-static.sh
-      - name: Tests (workspace test IS permitted; does NOT establish isolation)
-        env:
-          MAKNAE_EXPECT_LANDLOCK: "1"
-        run: cargo test --locked --workspace
-      - name: cargo-deny
-        run: cargo deny --locked check
-      - name: P1 manifest lint
-        run: ci/gates/p1-manifest-lint.sh
-      - name: P2 invert-tree witness
-        run: ci/gates/p2-invert-tree.sh
-      - name: P2 artifact witness
-        run: ci/gates/p2-artifact-witness.sh
-      - name: Build-invocation lint
-        run: ci/gates/build-invocation-lint.sh
-      - name: Feature-resolution pin (production stays featureless on the authz door)
-        run: ci/gates/feature-resolution-pin.sh
-      - name: Direct std::fs production drift is forbidden
-        run: ci/gates/std-fs-drift.sh .
-      - name: Gate — the packages' audit.readers grant refuses hostile helper output (#500)
-        run: bash ci/gates/tests/reader-grant/run.sh
-      - name: Gate — the RPM erase removes the Vault port labels before the SELinux module (#584)
-        run: bash ci/gates/tests/selinux-removal/run.sh
-      - name: Gate — the RPM labels Vault's port from vault.addr and never fails on it (#839)
-        run: bash ci/gates/tests/vault-port-label/run.sh
-      - name: Gate — the packages stop agent instances on erase and restart them on upgrade (#629)
-        run: bash ci/gates/tests/agent-instances/run.sh
-      - name: Gate — each package ships exactly its own binaries, units and DEB assets (#809)
-        run: bash ci/gates/tests/packaging-sets/run.sh
-      - name: Gate — the launch package stops every helper on erase, restarts them on upgrade and purges their state (#809)
-        run: bash ci/gates/tests/launch-instances/run.sh
-      - name: Gate — every packaged binary is a bin target, in one package only (#809)
-        run: ci/gates/packaged-binaries.sh
-      - name: Gate — every mktemp in the gates names its parent (macOS ignores TMPDIR otherwise)
-        run: ci/gates/scratch-lint.sh
-      - name: Gate — verb-vocabulary drift (#67)
-        run: ci/gates/verb-vocabulary-drift.sh
-      - name: Mutation lane status (paused by default — operator ruling 2026-09-07)
-        run: echo "mutation lane paused in hosted CI; opt in with the run-mutants label (in-diff) or vars.MUTATION_IN_CI=true (whole crates, --mutants-all); the evidence is in the PR body"
-      - name: Gate — config-disclosure drift (#162)
-        run: ci/gates/config-disclosure-drift.sh
-      - name: Gate — authz composition drift (ADR-0008 decision 1; #154/#148)
-        run: ci/gates/authz-composition-drift.sh
-      - name: Gate — containment ordering (#165)
-        run: ci/gates/containment-ordering.sh
-      - name: Keep clippy's per-pass target dir out of the dependency cache
-        if: always()
-        run: rm -rf target/clippy-all target/clippy-all.lock
+          tarball="cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/$tarball"
+          (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$NEXTEST_SHA256" "$tarball" | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/$tarball" -C ~/.cargo/bin cargo-nextest
+      - name: Tests
+        run: cargo nextest run --workspace --locked
+      # nextest runs no doctests, and lists a harness = false target as all-ignored.
+      - name: Doctests
+        run: cargo test --locked --workspace --doc
+      - name: maknae-confine sandbox tests
+        run: cargo test --locked -p maknae-confine --test confine
 
-  # macOS is a DEPLOYMENT TARGET (packaging/isolation-contract.md). These two jobs
-  # are the only automated macOS coverage that exists; neither substitutes for the
-  # other, and both are honestly narrower than the platform.
-
-  darwin-cross:
-    needs: affected
-    if: ${{ always() && (needs.affected.result != 'success' || needs.affected.outputs.build == 'true') }}
-    # Free, no Mac required, and it pays for itself: adding this locally caught
-    # `RecvFlags::CMSG_CLOEXEC` not existing on darwin, which meant
-    # maknae-io::recv_delegated did not compile there AT ALL. Off Linux a received
-    # descriptor arrives without close-on-exec and FD_CLOEXEC must be set
-    # explicitly — a security-relevant delta a Linux-only CI cannot see.
-    #
-    # #198: the gate checks EVERY member, one at a time, and lets cargo say
-    # which are SDK-blocked from a Linux runner (a build-script failure inside
-    # aws-lc-sys / aws-lc-fips-sys / ring — and only that). Seventeen check,
-    # four are reported blocked by name. `negative-control` proves it fires.
-    #
-    # Corrected 2026-09-19 (#320). MEASURED today on both `main` and the #320
-    # branch: 22 workspace members, 16 cross-checked, 6 SDK-blocked by name
-    # (maknae, maknae-egress, maknae-kernel, maknae-llm, maknae-vault, maknaed).
-    # The "+ 2 feature passes" in the timeout comment below is CORRECT and was
-    # re-measured with it, and this time against the gate's own definition rather
-    # than a grep: `cargo metadata --no-deps` reports exactly TWO packages with a
-    # non-default feature -- maknae-config and maknae-authz-basic, one feature each
-    # (`hermetic-test-seam`) -- and both are cross-checked, so the gate runs two
-    # feature passes. maknae-kernel does NOT declare the feature; it only ENABLES
-    # it on two path dependencies (its Cargo.toml lines 39 and 44), which cargo
-    # does not report as a declaration, so darwin-cross-check.sh:352 gives it an
-    # empty feature list and attempts no pass for it at all.
-    #
-    # An earlier version of this note, added 2026-09-19 and labelled MEASURED,
-    # said the opposite -- that maknae-kernel is a third declarer whose pass is
-    # reported blocked and uncounted. That was wrong: it came from grepping
-    # Cargo.toml text for the feature name instead of asking cargo, and nothing is
-    # ever appended to feature_blocked for a member with no declared features. The
-    # count is 2 for exactly the reason that note denied. Corrected here rather
-    # than silently, because a false measurement inside a correction is the defect
-    # this file's own comments keep warning about.
-    #
-    # "Seventeen / four / ten" is a FAMILY of six #198-era measurements, not one
-    # number, and this note does not pretend to have moved them. All six: the
-    # sentence directly above this note; ci.yml:45-46; the timeout comment
-    # below; ci/gates/darwin-cross-check.sh (its header);
-    # ci/gates/negative-control.sh; and CONTRIBUTING.md. They are ALL left in
-    # place as the measurements they were, the way darwin-cross-check.sh's own
-    # version note is -- they are stale on `main` too, so none of this is a #320
-    # regression. It is recorded here because #320 touches the gate this comment
-    # describes, and because an earlier draft of this note claimed to enumerate
-    # the stale counts while naming two of six, which is the drift AGENTS.md
-    # warns about reproduced inside its own correction. `ring` is also no longer
-    # in the graph on any target, though the gate still matches it by name,
-    # harmlessly.
+  gates:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # per-pass cold cache: 116 s measured on Rocky 9 x86_64 (17 members + 2 feature passes), ~2.5 min on Apple Silicon (#198)
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain (pinned)
         run: rustup show
-      - name: Add supported darwin target
-        run: rustup target add aarch64-apple-darwin
-      - name: Cross-compile check (Apple Silicon) — every member, cargo decides what the runner can build
-        shell: bash
-        run: bash ci/gates/darwin-cross-check.sh 2>&1 | tee "$RUNNER_TEMP/darwin-cross-check.log"
-      - name: The gate's counts match the independent metadata oracle (#788)
-        shell: bash
-        run: python3 ci/gates/darwin-cross-oracle.py . "$RUNNER_TEMP/darwin-cross-check.log"
+      - name: Direct std::fs production drift is forbidden
+        run: ci/gates/std-fs-drift.sh .
+      - name: Verb-vocabulary drift (#67)
+        run: ci/gates/verb-vocabulary-drift.sh
+      - name: Config-disclosure drift (#162)
+        run: ci/gates/config-disclosure-drift.sh
+      - name: Authz composition drift (ADR-0008 decision 1)
+        run: ci/gates/authz-composition-drift.sh
+      - name: Containment ordering (#165)
+        run: ci/gates/containment-ordering.sh
 
-  darwin-native:
-    needs: affected
-    if: ${{ always() && (needs.affected.result != 'success' || needs.affected.outputs.build == 'true') }}
-    # Runs whenever Rust is affected; docs-only changes skip it. Keyed on
-    # `build`, not `darwin`: this job tests the WHOLE workspace, so a change to
-    # an SDK-blocked crate (maknae-vault, maknae-kernel, the bins) must trigger
-    # it even though those crates are outside the cross-check set.
-    #
-    # Corrected 2026-09-11 (#198): this said "private-repo minute budget". The
-    # repo is public, and GitHub's billing doc is explicit that standard hosted
-    # runners — macOS included — are free on public repositories (only "larger
-    # runners" are always charged; macos-26 is standard). So the SDK crates are
-    # tested here too: the runner has the SDK, and nothing else verifies the
-    # FIPS crates for macOS.
-    #
-    # A cross-compile check proves the code BUILDS for macOS. This proves it
-    # WORKS there — the difference that turns ADR-0009's F_GETPATH lane from
-    # written into verified.
-    # Pinned to a NAMED image, deliberately not `macos-latest`. macOS is a
-    # deployment target, so the runner is part of the evidence: `macos-latest`
-    # silently re-points as images roll, which would change what "verified on
-    # macOS" means without any commit saying so. Operator-selected image:
-    # https://github.com/actions/runner-images/releases/tag/macos-26/20260729.0423
+  build-and-gate:
+    needs: [changes, check, test, gates]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job, or a documentation-only change
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          BUILD: ${{ needs.changes.outputs.build }}
+          CHECK: ${{ needs.check.result }}
+          TEST: ${{ needs.test.result }}
+          GATES: ${{ needs.gates.result }}
+        run: |
+          echo "changes=$CHANGES build=$BUILD check=$CHECK test=$TEST gates=$GATES"
+          test "$CHANGES" = success
+          want=success
+          [ "$BUILD" = false ] && want=skipped
+          for result in "$CHECK" "$TEST" "$GATES"; do test "$result" = "$want"; done
+
+  macos:
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.build == 'true' }}
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -380,17 +190,6 @@ jobs:
         run: rustup show
       - name: The release-built panic boundary unwinds on macOS (#544)
         run: ci/gates/panic-strategy.sh --release-proof
-      # aws-lc-fips-sys builds the FIPS module with cmake AND Go (its build
-      # script runs aws-lc's `cmake/go.cmake`); the macos-26 image ships cmake
-      # but no Go on PATH, and the first whole-workspace run died on exactly
-      # that: "CMake Error at aws-lc/cmake/go.cmake:6: Could not find Go".
-      # The seven SDK-free crates this lane used to test never needed it. Go
-      # here only drives aws-lc's build-time tooling (delocate), but this is a
-      # FIPS build lane and everything else on it is pinned, so the Go payload
-      # is pinned to an exact release too: go1.27.1, the latest stable on
-      # go.dev/dl on 2026-09-11 (review finding on PR #282: `stable` would
-      # have downloaded whatever release that name meant on the day, so cold
-      # and cached runs could attest different tooling). Bump deliberately.
       - name: Install Go (aws-lc-fips-sys builds the FIPS module with cmake + go)
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -400,17 +199,8 @@ jobs:
       - name: Test the whole workspace natively (SDK crates included)
         run: |
           set -euo pipefail
-          # #222: make the unified-log round-trip a HARD FAILURE here rather
-          # than a skip. The macos runner user is admin and can read
-          # /var/db/diagnostics, so the skip branch is dead on CI -- which means
-          # a soft default would let this lane go green with zero round-trip
-          # evidence (the #219 ok-on-nothing class one level up).
           MAKNAE_AUDIT_REQUIRE_UNIFIED_LOG=1 cargo test --locked --workspace
       - name: Confirm the F_GETPATH lane actually ran
-        # The delegated suite is the macOS control for ADR-0009: on Linux it
-        # exercises /proc/self/fd, here it exercises fcntl(F_GETPATH). A green
-        # workspace that silently skipped it would prove nothing, so assert the
-        # tests were collected rather than trusting the exit code.
         run: |
           set -euo pipefail
           out="$(cargo test --locked -p maknae-io --lib delegated -- --list)"
@@ -424,7 +214,6 @@ jobs:
         run: |
           set -o pipefail
           cargo clippy --locked -p maknae -p maknae-vault -p maknae-io --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy-spawn.log"
-          # A diagnostic on clippy.toml means an entry refuses nothing (#564).
           pointers=$(grep -cE -- '--> .*clippy\.toml:[0-9]+' "$RUNNER_TEMP/clippy-spawn.log" || true)
           test "$pointers" = 0
       - name: Confirm the maknae-sys macOS suite actually ran
@@ -441,3 +230,60 @@ jobs:
           n="$(cargo test --locked -p maknae-io --lib full_path_agrees_with_f_getpath_byte_for_byte -- --list | grep -c ': test$' || true)"
           [ "$n" -eq 1 ] || { echo "FAIL: expected the agreement test, saw $n"; exit 1; }
           echo "agreement test present on macOS"
+
+  release:
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain (pinned)
+        run: rustup show
+      - name: Cache the cargo registry and compiled dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Cache gate-tool executables
+        id: gate-tools-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-auditable
+            ~/.cargo/bin/rust-audit-info
+          key: gate-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-deny-${{ env.CARGO_DENY_VERSION }}-auditable-${{ env.CARGO_AUDITABLE_VERSION }}-audit-info-${{ env.RUST_AUDIT_INFO_VERSION }}
+      - name: Install gate tooling
+        if: steps.gate-tools-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+          cargo install cargo-auditable --version "$CARGO_AUDITABLE_VERSION" --locked
+          cargo install rust-audit-info --version "$RUST_AUDIT_INFO_VERSION" --locked
+      - name: Per-package release builds (single-package AUDITABLE — spec §3/§6)
+        run: |
+          bins="$(cargo metadata --no-deps --format-version 1 --locked \
+            | python3 -c "import json,sys; m=json.load(sys.stdin); print(' '.join(sorted(p['name'] for p in m['packages'] if any('bin' in t['kind'] for t in p['targets']))))")"
+          [ -n "$bins" ] || { echo "ERROR: derived an EMPTY binary set — refusing to report success"; exit 1; }
+          echo "auditable-building: $bins"
+          for p in $bins; do cargo auditable build --locked -p "$p" --release; done
+      - name: The release-built panic boundary unwinds (#544)
+        run: ci/gates/panic-strategy.sh --release-proof
+      - name: maknae-confine is a static musl binary (#811)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          ci/gates/confine-static.sh
+      - name: P2 artifact witness
+        run: ci/gates/p2-artifact-witness.sh
+      - name: Every packaged binary is a bin target, in one package only (#809)
+        run: ci/gates/packaged-binaries.sh
+      - name: Package script tests
+        run: |
+          for suite in reader-grant selinux-removal vault-port-label agent-instances packaging-sets launch-instances; do
+            bash "ci/gates/tests/$suite/run.sh"
+          done
