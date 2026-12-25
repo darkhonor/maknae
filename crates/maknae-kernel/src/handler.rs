@@ -3340,7 +3340,7 @@ mod tests {
 
     /// #148: every term is EXACTLY one of control plane or content-bearing, and
     /// the split is what the vocabulary says it is. Pinned over `all_verbs()`
-    /// (64 client action terms) + the two `kernel.*` pseudo-actions, AND
+    /// + the two `kernel.*` pseudo-actions, AND
     /// `all_verbs()` is cross-checked against the vocabulary's `Verb` terms
     /// (`maknae_config::View::Verb`; `all_verbs()` is hand-written and the
     /// compiler does not force a new variant into it) -- so a new
