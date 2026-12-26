@@ -29,10 +29,10 @@ pub struct Principal {
 
 impl Disclose for Principal {
     const FIELDS: &'static [Field] = {
-        let _ = |Self { name, uid }: &Self| {
+        if let Some(Self { name, uid }) = None::<&Self> {
             let _: &&String = &name;
             let _: &&u32 = &uid;
-        };
+        }
         &[
             // Readable by any local process via getpwuid.
             Field::Leaf("name", Decision::Disclose),

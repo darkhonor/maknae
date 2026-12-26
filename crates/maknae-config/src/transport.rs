@@ -120,16 +120,17 @@ pub struct TransportConfig {
 
 impl Disclose for TransportConfig {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     socket_path,
-                     agent_socket_path,
-                     max_connections,
-                     prompt_max_bytes,
-                     handshake_timeout_ms,
-                     read_timeout_ms,
-                     relay_max_launches,
-                     relay_max_per_uid,
-                 }: &Self| {
+        if let Some(Self {
+            socket_path,
+            agent_socket_path,
+            max_connections,
+            prompt_max_bytes,
+            handshake_timeout_ms,
+            read_timeout_ms,
+            relay_max_launches,
+            relay_max_per_uid,
+        }) = None::<&Self>
+        {
             let _: &&PathBuf = &socket_path;
             let _: &&PathBuf = &agent_socket_path;
             let _: &&u32 = &max_connections;
@@ -138,7 +139,7 @@ impl Disclose for TransportConfig {
             let _: &&u64 = &read_timeout_ms;
             let _: &&u32 = &relay_max_launches;
             let _: &&u32 = &relay_max_per_uid;
-        };
+        }
         &[
             // The socket the daemon is listening on.
             Field::Leaf("socket_path", Decision::Disclose),

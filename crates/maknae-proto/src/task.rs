@@ -185,12 +185,13 @@ impl Whole for GitBinding {
     const FIELDS: () = {
         // Repository coordinates, grammar-validated, not secret-class (ADR-0037 decision 2,
         // amendment 2026-11-22).
-        let _ = |Self {
-                     server,
-                     base,
-                     head,
-                     change,
-                 }: &Self| {
+        if let Some(Self {
+            server,
+            base,
+            head,
+            change,
+        }) = None::<&Self>
+        {
             // The forge server the binding names.
             let _: &&String = &server;
             // The base repository on that server.
@@ -199,7 +200,7 @@ impl Whole for GitBinding {
             let _: &&Option<String> = &head;
             // The change number on the base repository, absent when the binding names none.
             let _: &&Option<u64> = &change;
-        };
+        }
     };
 }
 
@@ -237,13 +238,15 @@ pub enum Binding {
 
 impl Whole for Binding {
     const FIELDS: () = {
-        let _ = |binding: &Self| match binding {
-            // One git binding.
-            Self::Git(git) => {
-                let _: &&GitBinding = &git;
-                released(git);
+        if let Some(binding) = None::<&Self> {
+            match binding {
+                // One git binding.
+                Self::Git(git) => {
+                    let _: &&GitBinding = &git;
+                    released(git);
+                }
             }
-        };
+        }
     };
 }
 
@@ -845,19 +848,20 @@ impl Whole for TaskView {
     const FIELDS: () = {
         // One of the caller's own tasks (#628), or one held task to an admin.release holder
         // (#632).
-        let _ = |Self {
-                     task,
-                     agent,
-                     state,
-                     close,
-                     submitted_secs,
-                     elapsed_secs,
-                     actions,
-                     last_action_secs,
-                     cursor,
-                     bindings,
-                     reach,
-                 }: &Self| {
+        if let Some(Self {
+            task,
+            agent,
+            state,
+            close,
+            submitted_secs,
+            elapsed_secs,
+            actions,
+            last_action_secs,
+            cursor,
+            bindings,
+            reach,
+        }) = None::<&Self>
+        {
             // The task's own id, which its tasker cites on later task verbs.
             let _: &&TaskRef = &task;
             // The agent the tasker gave the task to, named by the tasker.
@@ -882,7 +886,7 @@ impl Whole for TaskView {
             // Each binding's effective reach, sealed at submission (#168).
             let _: &&Vec<ReachSummary> = &reach;
             released(reach);
-        };
+        }
     };
 }
 
@@ -932,14 +936,14 @@ pub struct TaskPage {
 
 impl Whole for TaskPage {
     const FIELDS: () = {
-        let _ = |Self { entries, next }: &Self| {
+        if let Some(Self { entries, next }) = None::<&Self> {
             // The caller's own tasks (#628).
             let _: &&Vec<TaskView> = &entries;
             released(entries);
             // The cursor for the next page, the submission sequence of one of the caller's own
             // tasks.
             let _: &&Option<TaskCursor> = &next;
-        };
+        }
     };
 }
 
@@ -979,13 +983,14 @@ pub struct HeldView {
 impl Whole for HeldView {
     const FIELDS: () = {
         // One held task (#632).
-        let _ = |Self {
-                     view,
-                     tasker,
-                     held_from,
-                     held_for,
-                     held_secs,
-                 }: &Self| {
+        if let Some(Self {
+            view,
+            tasker,
+            held_from,
+            held_for,
+            held_secs,
+        }) = None::<&Self>
+        {
             // The held task itself.
             let _: &&TaskView = &view;
             released(view);
@@ -999,7 +1004,7 @@ impl Whole for HeldView {
             let _: &&Option<HeldCause> = &held_for;
             // When the hold was written, epoch seconds.
             let _: &&Option<i64> = &held_secs;
-        };
+        }
     };
 }
 
@@ -1012,13 +1017,13 @@ pub struct HeldPage {
 
 impl Whole for HeldPage {
     const FIELDS: () = {
-        let _ = |Self { entries, next }: &Self| {
+        if let Some(Self { entries, next }) = None::<&Self> {
             // The held tasks an admin.release holder may release (#632).
             let _: &&Vec<HeldView> = &entries;
             released(entries);
             // The cursor for the next page, the store sequence of the last held task returned.
             let _: &&Option<TaskCursor> = &next;
-        };
+        }
     };
 }
 
@@ -1051,12 +1056,13 @@ pub struct ReleaseOutcome {
 impl Whole for ReleaseOutcome {
     const FIELDS: () = {
         // One release attempt (#632).
-        let _ = |Self {
-                     task,
-                     result,
-                     state,
-                     parent,
-                 }: &Self| {
+        if let Some(Self {
+            task,
+            result,
+            state,
+            parent,
+        }) = None::<&Self>
+        {
             // The id of the held task it names.
             let _: &&TaskRef = &task;
             // One fixed token naming its outcome; the reason is the trail's, never the wire's.
@@ -1066,7 +1072,7 @@ impl Whole for ReleaseOutcome {
             let _: &&Option<TaskState> = &state;
             // The id of the held parent task that refused it, present only for that refusal.
             let _: &&Option<TaskRef> = &parent;
-        };
+        }
     };
 }
 
@@ -1082,12 +1088,13 @@ pub struct ReleasePage {
 
 impl Whole for ReleasePage {
     const FIELDS: () = {
-        let _ = |Self {
-                     outcomes,
-                     next,
-                     posts_released,
-                     posts_held,
-                 }: &Self| {
+        if let Some(Self {
+            outcomes,
+            next,
+            posts_released,
+            posts_held,
+        }) = None::<&Self>
+        {
             // One per release attempt (#632).
             let _: &&Vec<ReleaseOutcome> = &outcomes;
             released(outcomes);
@@ -1100,7 +1107,7 @@ impl Whole for ReleasePage {
             // How many holds on board posts are still written for the subject after this page; a
             // count, never a post's id or content, absent when zero (#695).
             let _: &&u32 = &posts_held;
-        };
+        }
     };
 }
 
@@ -1152,12 +1159,13 @@ pub struct AgentEntry {
 
 impl Whole for AgentEntry {
     const FIELDS: () = {
-        let _ = |Self {
-                     agent,
-                     standing,
-                     waiting,
-                     board,
-                 }: &Self| {
+        if let Some(Self {
+            agent,
+            standing,
+            waiting,
+            board,
+        }) = None::<&Self>
+        {
             // The agent's id (#630).
             let _: &&String = &agent;
             // One fixed token: enrolled, contained, withdrawn, removed or undecided (#630).
@@ -1166,7 +1174,7 @@ impl Whole for AgentEntry {
             let _: &&u32 = &waiting;
             // Whether its own message-board switch is on; one boolean, sent only when on (#698).
             let _: &&bool = &board;
-        };
+        }
     };
 }
 
@@ -1181,12 +1189,13 @@ pub struct AgentPage {
 
 impl Whole for AgentPage {
     const FIELDS: () = {
-        let _ = |Self {
-                     entries,
-                     next,
-                     undecided,
-                     banner,
-                 }: &Self| {
+        if let Some(Self {
+            entries,
+            next,
+            undecided,
+            banner,
+        }) = None::<&Self>
+        {
             // The agents the caller may task, or with which it holds tasks or reports (#630).
             let _: &&Vec<AgentEntry> = &entries;
             released(entries);
@@ -1198,7 +1207,7 @@ impl Whole for AgentPage {
             // The operator's banner (#630).
             let _: &&Option<BannerSpec> = &banner;
             released(banner);
-        };
+        }
     };
 }
 
@@ -1270,12 +1279,12 @@ pub struct BannerSpec {
 
 impl Whole for BannerSpec {
     const FIELDS: () = {
-        let _ = |Self { text, color }: &Self| {
+        if let Some(Self { text, color }) = None::<&Self> {
             // The operator's banner text, bounded and free of control and format characters.
             let _: &&String = &text;
             // The operator's banner colour: one of eight fixed names or an RGB triple; never text.
             let _: &&Option<BannerColor> = &color;
-        };
+        }
     };
 }
 
@@ -1359,14 +1368,15 @@ pub struct TaskReportView {
 impl Whole for TaskReportView {
     const FIELDS: () = {
         // A report on one of the caller's own tasks, as task.collect carries it (#628).
-        let _ = |Self {
-                     task,
-                     agent,
-                     close,
-                     text,
-                     at_secs,
-                     cursor,
-                 }: &Self| {
+        if let Some(Self {
+            task,
+            agent,
+            close,
+            text,
+            at_secs,
+            cursor,
+        }) = None::<&Self>
+        {
             // The task's own id.
             let _: &&TaskRef = &task;
             // The agent that reported or was closed.
@@ -1380,7 +1390,7 @@ impl Whole for TaskReportView {
             let _: &&i64 = &at_secs;
             // The report-arrival sequence of this entry.
             let _: &&TaskCursor = &cursor;
-        };
+        }
     };
 }
 
@@ -1392,14 +1402,14 @@ pub struct TaskReportPage {
 
 impl Whole for TaskReportPage {
     const FIELDS: () = {
-        let _ = |Self { entries, next }: &Self| {
+        if let Some(Self { entries, next }) = None::<&Self> {
             // Reports on the caller's own tasks (#628).
             let _: &&Vec<TaskReportView> = &entries;
             released(entries);
             // The cursor for the next page, the report-arrival sequence of one of the caller's
             // own tasks.
             let _: &&Option<TaskCursor> = &next;
-        };
+        }
     };
 }
 
@@ -1417,12 +1427,13 @@ pub struct TaskDelivery {
 
 impl Whole for TaskDelivery {
     const FIELDS: () = {
-        let _ = |Self {
-                     signed,
-                     partition,
-                     fresh,
-                     run,
-                 }: &Self| {
+        if let Some(Self {
+            signed,
+            partition,
+            fresh,
+            run,
+        }) = None::<&Self>
+        {
             // The kernel-signed task, released only to the agent holding it (#628).
             let _: &&Bytes = &signed;
             // The claimed task's working directory, relative to the agent's own home (#628).
@@ -1432,7 +1443,7 @@ impl Whole for TaskDelivery {
             let _: &&bool = &fresh;
             // The count of the task's starts, naming the run handed out (#875).
             let _: &&u64 = &run;
-        };
+        }
     };
 }
 
@@ -1449,12 +1460,13 @@ pub struct TaskFollowUps {
 
 impl Whole for TaskFollowUps {
     const FIELDS: () = {
-        let _ = |Self {
-                     task,
-                     from,
-                     items,
-                     addendum,
-                 }: &Self| {
+        if let Some(Self {
+            task,
+            from,
+            items,
+            addendum,
+        }) = None::<&Self>
+        {
             // The id of the claimed task these follow-ups belong to, released only to the agent
             // holding it (#629).
             let _: &&TaskRef = &task;
@@ -1466,7 +1478,7 @@ impl Whole for TaskFollowUps {
             // The kernel-signed addendum of bindings the tasker added, released only to the agent
             // holding the task (#168).
             let _: &&Option<Bytes> = &addendum;
-        };
+        }
     };
 }
 

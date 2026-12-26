@@ -82,15 +82,16 @@ pub struct EgressConfig {
 
 impl Disclose for EgressConfig {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     socket_path,
-                     deadline_ms,
-                     reach_deadline_ms,
-                 }: &Self| {
+        if let Some(Self {
+            socket_path,
+            deadline_ms,
+            reach_deadline_ms,
+        }) = None::<&Self>
+        {
             let _: &&PathBuf = &socket_path;
             let _: &&u64 = &deadline_ms;
             let _: &&u64 = &reach_deadline_ms;
-        };
+        }
         &[
             // The socket the daemon connects to for egress (#240).
             Field::Leaf("socket_path", Decision::Disclose),

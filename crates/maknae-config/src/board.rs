@@ -15,9 +15,9 @@ pub struct BoardSite {
 
 impl Disclose for BoardSite {
     const FIELDS: &'static [Field] = {
-        let _ = |Self { enabled }: &Self| {
+        if let Some(Self { enabled }) = None::<&Self> {
             let _: &&bool = &enabled;
-        };
+        }
         // Whether the agent message board is on for this site (#698); a boolean, off by default.
         &[Field::Leaf("enabled", Decision::Disclose)]
     };

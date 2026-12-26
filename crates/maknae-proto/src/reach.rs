@@ -255,7 +255,7 @@ pub struct ReachSummary {
 
 impl Whole for ReachSummary {
     const FIELDS: () = {
-        let _ = |Self { ops, why }: &Self| {
+        if let Some(Self { ops, why }) = None::<&Self> {
             // One binding's effective reach, sealed at submission: the operations both its tasker
             // and its agent were observed able to perform; never either side's own (ADR-0037
             // decision 7).
@@ -263,7 +263,7 @@ impl Whole for ReachSummary {
             // A fixed tag naming why the reach is empty, absent when none was recorded (ADR-0037
             // decision 7).
             let _: &&Option<u8> = &why;
-        };
+        }
     };
 }
 

@@ -475,13 +475,13 @@ pub struct BoardSettings {
 
 impl Whole for BoardSettings {
     const FIELDS: () = {
-        let _ = |Self { enabled, report }: &Self| {
+        if let Some(Self { enabled, report }) = None::<&Self> {
             // Whether the caller's own board is on for the tasks the caller gives (#698).
             let _: &&bool = &enabled;
             // One fixed token, off, summary or every: what the caller's own board reports to the
             // caller (#698).
             let _: &&BoardReport = &report;
-        };
+        }
     };
 }
 
@@ -538,13 +538,13 @@ pub struct BoardCleared {
 
 impl Whole for BoardCleared {
     const FIELDS: () = {
-        let _ = |Self { removed, more }: &Self| {
+        if let Some(Self { removed, more }) = None::<&Self> {
             // How many posts the caller's own clear removed from the caller's own board; a count,
             // never a post's id or content (#698).
             let _: &&u32 = &removed;
             // Whether posts that are not held remain on the caller's own board after the clear.
             let _: &&bool = &more;
-        };
+        }
     };
 }
 

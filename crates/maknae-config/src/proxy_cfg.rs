@@ -46,17 +46,18 @@ pub struct ProxyConfig {
 
 impl Disclose for ProxyConfig {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     socket_path,
-                     address,
-                     max_identities,
-                     max_identities_per_subject,
-                 }: &Self| {
+        if let Some(Self {
+            socket_path,
+            address,
+            max_identities,
+            max_identities_per_subject,
+        }) = None::<&Self>
+        {
             let _: &&PathBuf = &socket_path;
             let _: &&Option<SocketAddr> = &address;
             let _: &&usize = &max_identities;
             let _: &&usize = &max_identities_per_subject;
-        };
+        }
         &[
             // The socket the daemon binds for maknae-proxy's decisions; deployment shape, never a
             // credential (#566).

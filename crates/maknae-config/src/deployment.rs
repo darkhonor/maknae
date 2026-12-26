@@ -44,13 +44,14 @@ pub struct Deployment {
 
 impl Disclose for Deployment {
     const FIELDS: &'static [Field] = {
-        let _ = |Self {
-                     mode,
-                     account_source,
-                 }: &Self| {
+        if let Some(Self {
+            mode,
+            account_source,
+        }) = None::<&Self>
+        {
             let _: &&DeploymentMode = &mode;
             let _: &&AccountSource = &account_source;
-        };
+        }
         &[
             // Which kind of host the daemon runs on (#115); boot verifies it against the host.
             Field::Leaf("mode", Decision::Disclose),

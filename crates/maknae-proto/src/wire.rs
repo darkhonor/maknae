@@ -932,15 +932,16 @@ pub struct WhoamiView {
 
 impl Whole for WhoamiView {
     const FIELDS: () = {
-        let _ = |Self {
-                     peer_plane_uri_san,
-                     peer_uid,
-                 }: &Self| {
+        if let Some(Self {
+            peer_plane_uri_san,
+            peer_uid,
+        }) = None::<&Self>
+        {
             // The caller's own verified plane identity; it is who they already are.
             let _: &&Option<String> = &peer_plane_uri_san;
             // The caller's own uid, which they can read with getuid().
             let _: &&u32 = &peer_uid;
-        };
+        }
     };
 }
 
@@ -1126,11 +1127,12 @@ pub struct StatView {
 
 impl Whole for StatView {
     const FIELDS: () = {
-        let _ = |Self {
-                     size,
-                     mtime_secs,
-                     kind,
-                 }: &Self| {
+        if let Some(Self {
+            size,
+            mtime_secs,
+            kind,
+        }) = None::<&Self>
+        {
             // The byte size of an object whose Read the caller is permitted (ADR-0034 releases
             // size, mtime and kind only).
             let _: &&u64 = &size;
@@ -1140,7 +1142,7 @@ impl Whole for StatView {
             // One fixed token, file, directory, symlink or other; never uid, gid, mode, inode or
             // link count.
             let _: &&StatKind = &kind;
-        };
+        }
     };
 }
 
@@ -1414,11 +1416,12 @@ pub struct ContainmentView {
 
 impl Whole for ContainmentView {
     const FIELDS: () = {
-        let _ = |Self {
-                     outcome,
-                     target_uid,
-                     revision,
-                 }: &Self| {
+        if let Some(Self {
+            outcome,
+            target_uid,
+            revision,
+        }) = None::<&Self>
+        {
             // One fixed code (#165); the caller holds the verb, so the code discloses nothing it
             // may not know.
             let _: &&ContainmentOutcome = &outcome;
@@ -1426,7 +1429,7 @@ impl Whole for ContainmentView {
             let _: &&Option<u32> = &target_uid;
             // The store revision of the change, which correlates the trail.
             let _: &&Option<u64> = &revision;
-        };
+        }
     };
 }
 
@@ -1446,13 +1449,14 @@ pub struct BaselineView {
 
 impl Whole for BaselineView {
     const FIELDS: () = {
-        let _ = |Self {
-                     source,
-                     hash,
-                     state,
-                     apply,
-                     changes,
-                 }: &Self| {
+        if let Some(Self {
+            source,
+            hash,
+            state,
+            apply,
+            changes,
+        }) = None::<&Self>
+        {
             // Which source proposed the change set (#490): a fixed token.
             let _: &&String = &source;
             // The change set's sha256 (#490): what an accept must name; derived from the values,
@@ -1465,7 +1469,7 @@ impl Whole for BaselineView {
             // One line per changed leaf rendered through effective_view's classifier; never a raw
             // value the classifier did not clear.
             let _: &&Vec<String> = &changes;
-        };
+        }
     };
 }
 
@@ -1525,21 +1529,22 @@ pub struct StatusView {
 
 impl Whole for StatusView {
     const FIELDS: () = {
-        let _ = |Self {
-                     version,
-                     protocol_version,
-                     listener,
-                     authz_backend,
-                     classification_policy,
-                     plane_key,
-                     kernel_graph_revision,
-                     kernel_graph_anchor,
-                     identity_problem_counts,
-                     baseline_pending,
-                     identity_sync,
-                     containment,
-                     control,
-                 }: &Self| {
+        if let Some(Self {
+            version,
+            protocol_version,
+            listener,
+            authz_backend,
+            classification_policy,
+            plane_key,
+            kernel_graph_revision,
+            kernel_graph_anchor,
+            identity_problem_counts,
+            baseline_pending,
+            identity_sync,
+            containment,
+            control,
+        }) = None::<&Self>
+        {
             // The daemon's own version; an operator debugging needs it and any peer that
             // handshook knows the protocol already.
             let _: &&String = &version;
@@ -1574,7 +1579,7 @@ impl Whole for StatusView {
             // How many members the kernel links, how many have not answered, how many are lost,
             // and whether its own channel is (#875): counts only, never a member's name.
             let _: &&Vec<String> = &control;
-        };
+        }
     };
 }
 
@@ -1605,15 +1610,16 @@ pub struct RoleBindingView {
 
 impl Whole for RoleBindingView {
     const FIELDS: () = {
-        let _ = |Self {
-                     role,
-                     members,
-                     uid,
-                     label,
-                     state,
-                     agent,
-                     principal,
-                 }: &Self| {
+        if let Some(Self {
+            role,
+            members,
+            uid,
+            label,
+            state,
+            agent,
+            principal,
+        }) = None::<&Self>
+        {
             // The policy-file role token an operator would grep for.
             let _: &&String = &role;
             // The identities bound to it; the answer admin.subject.list exists to give.
@@ -1631,7 +1637,7 @@ impl Whole for RoleBindingView {
             // Whether the row is the enrolled principal (#609), so the listing never hides the
             // only admin.
             let _: &&bool = &principal;
-        };
+        }
     };
 }
 

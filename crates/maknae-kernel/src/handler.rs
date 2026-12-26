@@ -614,10 +614,6 @@ use std::time::Duration;
 /// with no `Verb` variant (#67 D2).
 pub const KERNEL_ACTIONS: [&str; 2] = maknae_config::View::Kernel.names();
 
-/// Actions decided on a channel of their own rather than for a `Verb`.
-#[cfg(test)]
-pub const CHANNEL_ACTIONS: &[&str] = &maknae_config::View::Channel.names::<2>();
-
 /// Verb → PDP action-class name (#85 spec §5; the audit record's `action`
 /// field carries the same vocabulary — decision and record share one).
 /// `Whoami → admin.whoami` is the ruled deliberate narrowing.
@@ -3586,8 +3582,9 @@ mod tests {
 
     #[test]
     fn a_channel_action_is_no_verbs_and_has_a_closed_class() {
-        assert_eq!(CHANNEL_ACTIONS, ["net.connect", "launch.report"]);
-        for a in CHANNEL_ACTIONS {
+        let channel_actions = maknae_config::View::Channel.names::<2>();
+        assert_eq!(channel_actions, ["net.connect", "launch.report"]);
+        for a in &channel_actions {
             assert!(all_verbs().iter().all(|v| verb_to_action(v) != *a), "{a}");
             assert!(!KERNEL_ACTIONS.contains(a), "{a}");
             let head = a.split('.').next().unwrap();
