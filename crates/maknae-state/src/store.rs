@@ -228,6 +228,28 @@ struct Persisted {
     durability_error: Option<String>,
 }
 
+/// A graph sealed for the store, within its bound; sealed before any record of its
+/// transition is written.
+struct Sealed {
+    revision: u64,
+    file: Vec<u8>,
+}
+
+fn seal_bounded(key: &WrappingKey, graph: &Graph) -> Result<Sealed, StoreError> {
+    let file = seal(&format::encode(graph), key)?;
+    let bytes = u64::try_from(file.len()).unwrap_or(u64::MAX);
+    if bytes > MAX_STORE_BYTES {
+        return Err(StoreError::TooLarge {
+            bytes,
+            max: MAX_STORE_BYTES,
+        });
+    }
+    Ok(Sealed {
+        revision: graph.revision(),
+        file,
+    })
+}
+
 impl StateDir {
     pub fn open(path: &Path, owner: u32) -> Result<StateDir, StoreError> {
         Self::open_as(path, owner, 0)
@@ -348,40 +370,27 @@ impl StateDir {
     /// a control transition keeps it, as it changes nothing the mirror shows.
     /// A publish that renamed but did not sync is committed: the store holds the new
     /// revision, so the floor advances and the failure is returned with the digest.
-    fn persist(
-        &self,
-        key: &WrappingKey,
-        graph: &Graph,
-        remove_mirror: bool,
-    ) -> Result<Persisted, StoreError> {
+    fn persist(&self, sealed: &Sealed, remove_mirror: bool) -> Result<Persisted, StoreError> {
         let mut floor = self.floor();
-        let attempted = graph.revision();
+        let attempted = sealed.revision;
         if attempted <= *floor {
             return Err(StoreError::StaleRevision {
                 store: *floor,
                 attempted,
             });
         }
-        let file = seal(&format::encode(graph), key)?;
-        let bytes = u64::try_from(file.len()).unwrap_or(u64::MAX);
-        if bytes > MAX_STORE_BYTES {
-            return Err(StoreError::TooLarge {
-                bytes,
-                max: MAX_STORE_BYTES,
-            });
-        }
         if remove_mirror {
             self.remove_mirror()
                 .map_err(|e| StoreError::MirrorNotRemoved(e.to_string()))?;
         }
-        let durability_error = match self.publish(STORE_FILE, &file) {
+        let durability_error = match self.publish(STORE_FILE, &sealed.file) {
             Ok(()) => None,
             Err(e @ IoError::PublishedNotDurable { .. }) => Some(e.to_string()),
             Err(e) => return Err(e.into()),
         };
         *floor = attempted;
         Ok(Persisted {
-            digest: ciphertext_digest(&file),
+            digest: ciphertext_digest(&sealed.file),
             durability_error,
         })
     }
@@ -988,10 +997,11 @@ async fn load(
         durability_error: None,
     };
     if let Some((m, next)) = migration {
+        let sealed = seal_bounded(key, &next)?;
         audit
             .intent_migrate(next.revision(), m.from, m.to, &m.unbound)
             .await?;
-        let persisted = dir.persist(key, &next, true)?;
+        let persisted = dir.persist(&sealed, true)?;
         audit
             .checkpoint(next.revision(), persisted.digest, ANCHOR_MIGRATED)
             .await?;
@@ -1002,6 +1012,7 @@ async fn load(
         report.migration = Some(m);
     }
     if let Some(next) = transition {
+        let sealed = seal_bounded(key, &next)?;
         let released = identity::released(&layer, &file, inputs.bindings_lists_nobody);
         if !released.is_empty() {
             audit.released(next.revision(), &released).await?;
@@ -1021,7 +1032,7 @@ async fn load(
         audit
             .intent_transition(next.revision(), initiator_name(initiator))
             .await?;
-        let persisted = dir.persist(key, &next, true)?;
+        let persisted = dir.persist(&sealed, true)?;
         audit
             .checkpoint(next.revision(), persisted.digest, ANCHOR_TRANSITIONED)
             .await?;
@@ -1123,8 +1134,9 @@ pub async fn commit_control(
     if stored.as_ref().map(identity) != Some(identity(&proposed)) {
         return Err(StoreError::IdentityChanged);
     }
+    let sealed = seal_bounded(key, next)?;
     let initiator = initiator_name(initiator.provenance());
-    publish_transition(dir, key, next, audit, initiator, false).await
+    publish_transition(dir, &sealed, audit, initiator, false).await
 }
 
 /// `next` extracted, and the stored graph's layers; refused unless `next` advances the store.
@@ -1151,15 +1163,14 @@ fn proposed_over_stored(
 
 async fn publish_transition(
     dir: &StateDir,
-    key: &WrappingKey,
-    next: &Graph,
+    sealed: &Sealed,
     audit: &mut impl BootAudit,
     initiator: &'static str,
     remove_mirror: bool,
 ) -> Result<Committed, StoreError> {
-    let revision = next.revision();
+    let revision = sealed.revision;
     audit.intent_transition(revision, initiator).await?;
-    let persisted = dir.persist(key, next, remove_mirror)?;
+    let persisted = dir.persist(sealed, remove_mirror)?;
     let checkpoint_error = audit
         .checkpoint(revision, persisted.digest, ANCHOR_TRANSITIONED)
         .await
@@ -1257,6 +1268,7 @@ async fn transition(
         return Err(StoreError::BaselineUnrecorded);
     }
     check_sync(&t, stored_sync.as_ref(), proposed.sync.as_ref())?;
+    let sealed = seal_bounded(key, next)?;
     if !t.released.is_empty() {
         audit.released(revision, t.released).await?;
     }
@@ -1270,7 +1282,7 @@ async fn transition(
     if !t.sync_events.is_empty() {
         audit.sync(revision, t.sync_events).await?;
     }
-    publish_transition(dir, key, next, audit, t.initiator, true).await
+    publish_transition(dir, &sealed, audit, t.initiator, true).await
 }
 
 enum Prior {
@@ -1310,6 +1322,7 @@ async fn seed(
         revision,
         ProvenanceKind::Seed,
     )?;
+    let sealed = seal_bounded(key, &graph)?;
     let changes = identity::agent_changes(&IdentityLayer::default(), inputs.identity);
     if !changes.is_empty() {
         audit.agents(revision, &changes).await?;
@@ -1327,7 +1340,7 @@ async fn seed(
             Some(dir.preserve(&name, &bytes)?)
         }
     };
-    let persisted = dir.persist(key, &graph, true)?;
+    let persisted = dir.persist(&sealed, true)?;
     let digest = persisted.digest;
     if authorized {
         dir.anchor.remove(Path::new(MARKER_FILE), None)?;

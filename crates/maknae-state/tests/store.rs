@@ -4970,18 +4970,22 @@ async fn commit_control_refuses_a_changed_identity_layer_baseline_or_sync_base()
     let before = fx.store();
     let i = inputs();
     let stored = extracted(&first.graph);
+    let with_digest =
+        |layer: &IdentityLayer, baseline: &BaselineLayer, sync: &SyncBase, digest: [u8; 32]| {
+            identity::build(
+                layer,
+                Some(baseline),
+                Some(sync),
+                &cut_layer(),
+                &i.compiled,
+                digest,
+                2,
+                ProvenanceKind::Kernel,
+            )
+            .unwrap()
+        };
     let with = |layer: &IdentityLayer, baseline: &BaselineLayer, sync: &SyncBase| {
-        identity::build(
-            layer,
-            Some(baseline),
-            Some(sync),
-            &cut_layer(),
-            &i.compiled,
-            i.digest,
-            2,
-            ProvenanceKind::Kernel,
-        )
-        .unwrap()
+        with_digest(layer, baseline, sync, i.digest)
     };
     let (sync, base) = (
         stored.sync.clone().unwrap(),
@@ -5002,6 +5006,10 @@ async fn commit_control_refuses_a_changed_identity_layer_baseline_or_sync_base()
         ),
         (
             with(&stored.layer, &base, &moved),
+            StoreError::IdentityChanged,
+        ),
+        (
+            with_digest(&stored.layer, &base, &sync, [0x81; 32]),
             StoreError::IdentityChanged,
         ),
     ];
@@ -5302,6 +5310,104 @@ async fn a_store_over_its_bound_is_refused_before_it_is_written() {
     let (r, _) = run(&fx.dir(), &k, cp(2, &fx.store())).await;
     let r = r.unwrap();
     assert_eq!((r.revision, r.identity_transition), (2, false));
+}
+
+#[tokio::test]
+async fn a_transition_or_reseed_over_the_bound_appends_no_record_and_preserves_nothing() {
+    let (fx, k) = (Fixture::new(), key(1));
+    let dir = fx.dir();
+    let first = run(&dir, &k, None).await.0.unwrap();
+    let max = usize::try_from(MAX_STORE_BYTES).unwrap();
+    let probe = max - (1 << 20);
+    let probed = seal_graph(
+        &over(&first.graph, &one_entry(probe), 2, ProvenanceKind::Kernel),
+        &k,
+    )
+    .len();
+    let at_bound = probe + (max - probed);
+    fn too_large<T>(r: &Result<T, StoreError>) -> bool {
+        matches!(r, Err(StoreError::TooLarge { .. }))
+    }
+
+    let over_bound = over(
+        &first.graph,
+        &one_entry(at_bound + 1),
+        2,
+        ProvenanceKind::Kernel,
+    );
+    let mut audit = Recorder::default();
+    let r = commit_control(&dir, &k, &over_bound, &mut audit, LiveInitiator::Kernel).await;
+    drop(over_bound);
+    assert!(too_large(&r), "{r:?}");
+    assert_eq!(audit.events, [], "the control commit");
+
+    let fits = over(
+        &first.graph,
+        &one_entry(at_bound),
+        2,
+        ProvenanceKind::Kernel,
+    );
+    let control = extracted(&fits).control;
+    commit_control(
+        &dir,
+        &k,
+        &fits,
+        &mut Recorder::default(),
+        LiveInitiator::Kernel,
+    )
+    .await
+    .unwrap();
+    drop(fits);
+    let at = fx.store();
+    let wider = inputs_with(layer(
+        Some(br#"{"admin":["root"]}"#),
+        &[(0, "root", "admin"), (1001, "sentinel-881-wider", "admin")],
+    ));
+    let next = identity::build(
+        &wider.layer,
+        Some(&bl(A)),
+        Some(&wider.sync),
+        &control,
+        &wider.compiled,
+        wider.digest,
+        3,
+        ProvenanceKind::RootFile,
+    )
+    .unwrap();
+    let mut audit = Recorder::default();
+    let r = commit(
+        &dir,
+        &k,
+        &next,
+        &[],
+        &["sentinel-881-sync-event".into()],
+        &mut audit,
+        INITIATOR_ROOT_FILE,
+    )
+    .await;
+    drop(next);
+    assert!(too_large(&r), "{r:?}");
+    assert_eq!(audit.events, [], "the identity commit");
+    assert_eq!(fx.store(), at);
+    drop(dir);
+
+    let (r, events) = run_with(&fx.dir(), &k, cp(2, &at), &wider).await;
+    assert!(too_large(&r), "{r:?}");
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e, Event::Checkpoint(2, _, _))),
+        "the boot transition: {events:?}"
+    );
+    assert_eq!(fx.store(), at);
+
+    fx.mark(0o644);
+    let (r, events) = run_with(&fx.dir(), &k, cp(2, &at), &wider).await;
+    assert!(too_large(&r), "{r:?}");
+    assert_eq!(fx.rejected(), Vec::<String>::new(), "nothing is preserved");
+    assert_eq!(events, [], "the reseed");
+    assert!(fx.exists(MARKER_FILE));
+    assert_eq!(fx.store(), at);
 }
 
 #[tokio::test]
