@@ -515,8 +515,6 @@ pub fn private_dir(dir: &Anchor, name: &str) -> Result<Anchor, PlacementError> {
         .map_err(PlacementError::Io)
 }
 
-/// The existing directory `name` under `dir`, held for wiping. A link is not followed, and a
-/// directory another uid owns is refused.
 /// A pipe a launch's confine status comes back on: the read end, which never blocks, and the
 /// write end to pass to the runtime. Neither survives an exec.
 pub fn status_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -526,6 +524,8 @@ pub fn status_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((read, OwnedFd::from(write)))
 }
 
+/// The existing directory `name` under `dir`, held for wiping. A link is not followed, and a
+/// directory another uid owns is refused.
 pub fn adopt(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
     let (root, parent) = held_at(dir, name)?;
     let fd = crate::syscall::open_dir_at(&parent, name).map_err(errno_at(&root))?;
