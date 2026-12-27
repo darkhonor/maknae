@@ -222,7 +222,7 @@ impl Forwarder {
 pub fn start(args: impl IntoIterator<Item = OsString>) -> u8 {
     let args: Vec<OsString> = args.into_iter().collect();
     if args.first().is_some_and(|a| a == FORWARD_ONLY) {
-        eprintln!("maknae-confine: {}", run(args));
+        say(format_args!("{}", run(args)));
         return REFUSED;
     }
     match maknae_sys::inherited_fifo() {
@@ -233,7 +233,7 @@ pub fn start(args: impl IntoIterator<Item = OsString>) -> u8 {
             args,
         ),
         Err(e) => {
-            eprintln!("maknae-confine: descriptor 3 is not a status pipe: {e}");
+            say(format_args!("descriptor 3 is not a status pipe: {e}"));
             REFUSED
         }
     }
@@ -248,11 +248,17 @@ pub fn start_with(
     args: impl IntoIterator<Item = OsString>,
 ) -> u8 {
     let refusal = run_with(ruleset, forwarder, args);
-    eprintln!("maknae-confine: {refusal}");
-    if let Err(e) = status.write_all(&[refusal.class()]) {
-        eprintln!("maknae-confine: the status pipe cannot be written: {e}");
+    let wrote = status.write_all(&[refusal.class()]);
+    say(format_args!("{refusal}"));
+    if let Err(e) = wrote {
+        say(format_args!("the status pipe cannot be written: {e}"));
     }
     REFUSED
+}
+
+/// A refusal's line on standard error, whose write may fail without changing the exit.
+fn say(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "maknae-confine: {line}");
 }
 
 /// [`run_with`] on the ruleset the container mounts at [`RULESET_PATH`].

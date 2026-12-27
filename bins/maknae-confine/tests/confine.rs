@@ -1020,6 +1020,10 @@ mod linux {
             "the_binary_reports_on_its_pipe_and_the_forwarder_never_does",
             the_binary_reports_on_its_pipe_and_the_forwarder_never_does,
         ),
+        (
+            "a_refusal_whose_standard_error_fails_still_writes_its_byte",
+            a_refusal_whose_standard_error_fails_still_writes_its_byte,
+        ),
     ];
 
     const PROBE: &str = "sentinel-811-probe:";
@@ -2022,6 +2026,23 @@ mod linux {
             "maknae-confine: usage: maknae-confine -- <argv...> | --forward-only <port> <socket>\n"
         );
         assert_eq!(run.pipe, b"");
+    }
+
+    fn a_refusal_whose_standard_error_fails_still_writes_its_byte() {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut tool = Command::new(env!("CARGO_BIN_EXE_maknae-confine"));
+        tool.args(["--", "/bin/true"]).stderr(full);
+        let run = piped_run(tool);
+        assert_eq!(
+            run.out.status.code(),
+            Some(i32::from(REFUSED)),
+            "{:?}",
+            run.out
+        );
+        assert_eq!(run.pipe, [CONFINE_SPEC]);
     }
 
     fn each_abi_handles_only_what_it_knows() {
