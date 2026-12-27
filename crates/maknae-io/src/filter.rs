@@ -12,6 +12,12 @@ use crate::secret::{MaknaeSecret, SecretBuf, MAX_SECRET_BYTES};
 pub(crate) const MIN_VALUE: usize = 8;
 pub(crate) const WHOLE_BELOW: usize = 16;
 pub(crate) const MAX_ENCODED_VALUE: usize = 4096;
+/// No filter's [`ValueFilter::longest_form`] exceeds this.
+pub const LONGEST_FORM_MAX: usize = if MAX_SECRET_BYTES > 3 * MAX_ENCODED_VALUE {
+    MAX_SECRET_BYTES
+} else {
+    3 * MAX_ENCODED_VALUE
+};
 
 pub(crate) const RAW_WINDOW: usize = 16;
 pub(crate) const PERCENT_WINDOW: usize = 16;
@@ -433,6 +439,40 @@ impl ValueFilter {
                 out.push_str(MARKER);
             } else {
                 out.push_str(&s[r]);
+            }
+        }
+        if !self.matches(out.as_bytes()) {
+            out.as_str().to_owned()
+        } else if !self.matches(MARKER.as_bytes()) {
+            MARKER.to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    /// The last `keep` bytes of `text`, each value found over all of it replaced by the marker,
+    /// as is one that crosses the cut. With `cut_at_end`, a value's prefix ending `text` is too.
+    pub fn redact_tail(&self, text: &[u8], keep: usize, cut_at_end: bool) -> String {
+        let mut coverage = vec![false; text.len()];
+        let _ = self.scan(text, &mut 0, |at, n, _| {
+            coverage[at..at + n].fill(true);
+            ControlFlow::Continue(())
+        });
+        if cut_at_end {
+            self.tail(text, &mut 0, |n, _| {
+                let len = coverage.len();
+                coverage[len - n..].fill(true);
+            });
+        }
+        let from = text.len().saturating_sub(keep);
+        let mut out = Zeroizing::new(String::with_capacity(keep.min(text.len())));
+        for (covered, r) in runs(&coverage) {
+            if r.end <= from {
+                continue;
+            }
+            match covered {
+                true => out.push_str(MARKER),
+                false => out.push_str(&String::from_utf8_lossy(&text[r.start.max(from)..r.end])),
             }
         }
         if !self.matches(out.as_bytes()) {
@@ -1225,6 +1265,31 @@ mod tests {
     }
 
     #[test]
+    fn redact_tail_screens_all_of_the_text_and_keeps_only_its_tail() {
+        let secret = b"sentinel-881-tail-value";
+        let f = filter_of(&[secret]);
+        let mut text = b"head ".to_vec();
+        text.extend_from_slice(secret);
+        text.extend_from_slice(b" middle ");
+        text.extend_from_slice(secret);
+        text.extend_from_slice(b" end");
+        let all = String::from_utf8(text.clone()).unwrap();
+        assert_eq!(f.redact_tail(&text, text.len(), false), f.redact_text(&all));
+        assert_eq!(
+            f.redact_tail(&text, text.len() - 10, false),
+            "<redacted> middle <redacted> end"
+        );
+        assert_eq!(f.redact_tail(&text, 16, false), "<redacted> end");
+        assert_eq!(f.redact_tail(&text, 28, false), " <redacted> end");
+        assert_eq!(f.redact_tail(&text, 4, false), " end");
+        assert_eq!(f.redact_tail(&text, 0, false), "");
+        let cut = b"why sentinel-881-ta";
+        assert_eq!(f.redact_tail(cut, 64, false), "why sentinel-881-ta");
+        assert_eq!(f.redact_tail(cut, 64, true), "why <redacted>");
+        assert_eq!(f.redact_tail(b"\xff tail", 6, false), "\u{fffd} tail");
+    }
+
+    #[test]
     fn redact_text_output_holds_no_indexed_window_of_any_form() {
         let short = "0123456789:abcd";
         let f = filter_of(&[TOKEN, &TOKEN[..17], short.as_bytes()]);
@@ -1366,6 +1431,16 @@ mod tests {
         );
         let hexed = MaknaeSecret::new(Zeroizing::new(String::from("abcdefghijklmnop"))).unwrap();
         assert_eq!(f(ValueFilter::builder().secret("h", &hexed)), 32);
+        let widest = "/".repeat(MAX_ENCODED_VALUE).into_bytes();
+        let longest = vec![b'a'; MAX_SECRET_BYTES];
+        for (value, form) in [(widest, 3 * MAX_ENCODED_VALUE), (longest, MAX_SECRET_BYTES)] {
+            let built = ValueFilter::builder()
+                .source(Source::Label("v"), &value)
+                .build()
+                .unwrap();
+            assert_eq!(built.longest_form(), form);
+            assert!(built.longest_form() <= LONGEST_FORM_MAX);
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use super::runtime::{
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
 use super::seam::{
-    confine_refused, output_passing_within, output_within, said, screened_tail, Bounded, Exec,
+    confine_refused, output_passing_within, output_within, said, screened, Bounded, Exec,
     ExecChild, ExecOutput, ExecSpec, Pipe, Placing,
 };
 use crate::boot::{CONTROLLERS, LAUNCHES, RM_TIMEOUT};
@@ -670,7 +670,7 @@ impl Runner {
                 Ok(out) if out.success() => Ok(out),
                 Ok(out) => Err(TargetError::Runtime {
                     step,
-                    stderr: screened_tail(&self.filter, &out.stderr),
+                    stderr: ReportText::from_tail(screened(&self.filter, &out.stderr).as_bytes()),
                 }),
                 Err(_) => Err(TargetError::runtime(step)),
             },
@@ -730,9 +730,17 @@ impl Launch {
             _ => return None,
         };
         let held = capture.map(Capture::held);
-        let stderr = held.as_ref().map_or(&[][..], |o| o.stderr.as_slice());
+        let (stderr, cut) = held
+            .as_ref()
+            .map_or((&[][..], false), |o| (o.stderr.as_slice(), o.cut));
         let hex = self.podman.name.trim_start_matches("maknae-");
-        (self.say)(&confine_refused(hex, class, stderr, &self.podman.filter));
+        (self.say)(&confine_refused(
+            hex,
+            class,
+            stderr,
+            cut,
+            &self.podman.filter,
+        ));
         Some(TargetError::Confine {
             reason: ReportText::scrub(class.as_bytes()),
         })

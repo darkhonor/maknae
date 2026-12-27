@@ -66,7 +66,9 @@ pub trait ExecChild: Send {
 pub type Pipe = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
 
 pub const MAX_LINE: usize = 64;
-pub const STDERR_TAIL: usize = maknae_proto::component::REPORT_TEXT_MAX;
+/// Past the reported tail, room for a value the cut tore to lie wholly in what is dropped.
+pub const STDERR_TAIL: usize =
+    maknae_proto::component::REPORT_TEXT_MAX + maknae_io::filter::LONGEST_FORM_MAX;
 
 /// Only [`output_within`] can make one, so every run of [`Exec::output`] is bounded.
 ///
@@ -226,31 +228,26 @@ pub fn with_stderr(why: String, stderr: &[u8]) -> String {
     }
 }
 
-/// `text` with every credential value `filter` holds redacted over its whole length, so a cut
-/// made after it leaves no fragment of one.
+/// The last `REPORT_TEXT_MAX` bytes of `text`, every value `filter` holds redacted over all of
+/// it first. A value cut at the head of a text cut to [`STDERR_TAIL`] lies wholly before them.
 pub fn screened(filter: &maknae_io::filter::ValueFilter, text: &[u8]) -> String {
-    filter.redact_text(&String::from_utf8_lossy(text))
-}
-
-/// The tail of `stderr`, screened by `filter` before it is cut.
-pub fn screened_tail(
-    filter: &maknae_io::filter::ValueFilter,
-    stderr: &[u8],
-) -> maknae_proto::component::ReportText {
-    maknae_proto::component::ReportText::from_tail(screened(filter, stderr).as_bytes())
+    filter.redact_tail(text, maknae_proto::component::REPORT_TEXT_MAX, false)
 }
 
 /// The journal line of a launch `maknae-confine` refused with `class`: the tool never ran, so
 /// its standard error is confine's own text, screened by `filter` and then cut to its tail.
+/// `cut`: the capture lost the text's end.
 pub fn confine_refused(
     hex: &str,
     class: &str,
     stderr: &[u8],
+    cut: bool,
     filter: &maknae_io::filter::ValueFilter,
 ) -> String {
+    let said = filter.redact_tail(stderr, maknae_proto::component::REPORT_TEXT_MAX, cut);
     with_stderr(
         format!("maknae-launch: launch {hex}: maknae-confine refused to start the tool ({class})"),
-        screened(filter, stderr).as_bytes(),
+        said.as_bytes(),
     )
 }
 
@@ -472,30 +469,30 @@ mod tests {
             .unwrap();
         let filter = credentials.value_filter().unwrap();
         let head = "maknae-launch: launch ab: maknae-confine refused to start the tool (spec)";
+        let quoted = b"maknae-confine: cannot exec \"/x\": sentinel-881-token-value\n";
         assert_eq!(
-            confine_refused(
-                "ab",
-                "spec",
-                b"maknae-confine: cannot exec \"/x\": sentinel-881-token-value\n",
-                &filter
-            ),
+            confine_refused("ab", "spec", quoted, false, &filter),
             format!("{head}: maknae-confine: cannot exec \"/x\": <redacted>")
         );
-        assert_eq!(confine_refused("ab", "spec", b"", &filter), head);
         assert_eq!(
-            confine_refused("ab", "missing", b"x\nmaknae-launch: forged\n", &filter),
+            confine_refused("ab", "spec", b"why sentinel-881-tok", true, &filter),
+            format!("{head}: why <redacted>")
+        );
+        assert_eq!(confine_refused("ab", "spec", b"", false, &filter), head);
+        assert_eq!(
+            confine_refused("ab", "missing", b"x\nmaknae-launch: forged\n", false, &filter),
             "maknae-launch: launch ab: maknae-confine refused to start the tool (missing): x\u{fffd}maknae-launch: forged"
         );
         let mut long = "a".repeat(2 * REPORT_TEXT_MAX).into_bytes();
         long.extend_from_slice(b" sentinel-881-tail");
-        let line = confine_refused("ab", "spec", &long, &filter);
+        let line = confine_refused("ab", "spec", &long, false, &filter);
         let said = line.strip_prefix(&format!("{head}: ")).unwrap();
         assert_eq!(said.len(), REPORT_TEXT_MAX, "{line}");
         assert!(said.ends_with(" sentinel-881-tail"), "{line}");
         let mut straddled = "b".repeat(100).into_bytes();
         straddled.extend_from_slice(b"sentinel-881-token-value");
         straddled.extend_from_slice("y".repeat(REPORT_TEXT_MAX - 4).as_bytes());
-        let line = confine_refused("ab", "spec", &straddled, &filter);
+        let line = confine_refused("ab", "spec", &straddled, false, &filter);
         let said = line.strip_prefix(&format!("{head}: ")).unwrap();
         assert_eq!(said, format!("ted>{}", "y".repeat(REPORT_TEXT_MAX - 4)));
     }

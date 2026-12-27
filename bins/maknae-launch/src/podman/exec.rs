@@ -290,6 +290,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_value_the_stderr_cut_would_tear_is_screened_before_its_tail_is_reported() {
+        use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+        use maknae_io::MaknaeSecretBytes;
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let mut credentials = LaunchCredentials::new([8; 16]);
+        MaknaeSecretBytes::new(Zeroizing::new(b"sentinel-881-exec-value".to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(&mut credentials, CredentialSlot::env_var("T").unwrap())
+            .unwrap();
+        let filter = credentials.value_filter().unwrap();
+        let script = format!(
+            "head -c 200000 /dev/zero | tr '\\0' b >&2; printf sentinel-881-exec-value >&2; head -c {} /dev/zero | tr '\\0' y >&2",
+            REPORT_TEXT_MAX - 4
+        );
+        let out = output_within(&HostExec, shell(&script), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(out.stderr.len(), STDERR_TAIL);
+        let said = maknae_proto::component::ReportText::from_tail(
+            crate::podman::seam::screened(&filter, &out.stderr).as_bytes(),
+        );
+        assert_eq!(
+            said.as_str(),
+            format!("ted>{}", "y".repeat(REPORT_TEXT_MAX - 4))
+        );
+    }
+
+    #[tokio::test]
     async fn stdout_past_its_cap_is_drained_then_refused() {
         let flood = "head -c 2097152 /dev/zero; printf 'sentinel-831-err' >&2; exit 3";
         let at = std::time::Instant::now();
