@@ -5,7 +5,7 @@ subtitle = [
   "Each row is marked PDP, PEP, deputy (acts on the PDP's frames), on (enforced on), or out of scope. What is enforced on (a person's CLI, the agent runtime, the model, the tool) reaches",
   "Maknae only by the normal request path: the client and agent sockets, session.prompt, tool calls, and, for the agent, control.sock for its own stop state. None is a party on a PEP's",
   "channel.",
-  "Each cell states what is built. PROPOSED marks a change under #772, and × a right it would remove. A «#772» footnote marks a trust gap, or the status file's hardening item. mTLS on",
+  "Each cell states what is built. PROPOSED marks a change under #772. A «#772» footnote marks the status file's hardening item. mTLS on",
   "component.sock is a CANDIDATE control, not a chosen one.",
   "\"Writes\" a channel means it can originate a frame on it; \"reads\" means it receives one. A task's heartbeat (TaskClaim) is data plane; liveness is the control exchange.",
   "Drawn for the one topology built, a single node: local Unix sockets, peer uid and SELinux, and mutual TLS on the member and agent endpoints. Multi-system and Kubernetes",
@@ -15,7 +15,7 @@ subtitle = [
 ]
 scope = "Out of scope: root on the host. component.sock and the launch order endpoints are Linux only; macOS (#478) has the agent, egress and proxy control sockets."
 svg_title = "Maknae control-plane access matrix"
-svg_desc = "Lampson access-control matrix of which subject can read or write each control-plane channel (the people's component socket, the confine status file, the agent control socket, the member order and control endpoints, liveness and the audit trail), as built and as further proposed under #772, with the control for each cell and the trust gaps and the hardening item marked."
+svg_desc = "Lampson access-control matrix of which subject can read or write each control-plane channel (the people's component socket, the confine status file, the agent control socket, the member order and control endpoints, liveness and the audit trail), as built and as further proposed under #772, with the control for each cell and the hardening item marked."
 
 [[subject]]
 id = "kernel"
@@ -104,11 +104,6 @@ glyph = "w"
 meaning = "writes"
 
 [[right]]
-id = "gap_i"
-glyph = "i×"
-meaning = "«#772» untrusted text rides a report today; none if D3 is ruled closed enums on the wire"
-
-[[right]]
 id = "own"
 glyph = "p"
 meaning = "the person's own right at their uid, out of scope (ADR-0036 amendment 2026-12-11, ruling 14); never a #772 gap"
@@ -139,14 +134,14 @@ meaning = "none"
 subject = "kernel"
 object = "comp"
 right = "rw"
-control = "binds it _maknae:maknae 0660, for a person's rootless helper alone; sends it what is stopped for that person and a beat, reads its reports and acknowledgements, writes Received { through }. A report matching no held launch is recorded bound: false «#772 gap 3». PROPOSED: refuses it, binding each report to its launch (per-launch nonce or the signed obligation)"
+control = "binds it _maknae:maknae 0660, for a person's rootless helper alone; sends it what is stopped for that person and a beat, and reads its acknowledgements; any other frame closes the connection (#881)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · crates/maknae-kernel/src/run.rs · crates/maknae-proto/src/component.rs"
 
 [[cell]]
 subject = "kernel"
 object = "status"
 right = "none"
-control = "never opens it; the helper or runner reads it and reports the reason on a component socket"
+control = "never opens it; the helper or runner reads it: a runner or an agent's helper returns the reason on the order's relay, a person's helper journals it"
 evidence = "bins/maknae-launch/src/podman/target.rs"
 
 [[cell]]
@@ -190,14 +185,14 @@ evidence = "packaging/common/maknae.te · crates/maknae-audit-append/src/sink.rs
 subject = "helper_p"
 object = "comp"
 right = "rw"
-control = "writes reports and acknowledgements, reads Received, its stop state and beats: group maknae, SO_PEERCRED uid ≠ 0, and where SELinux is on SO_PEERSEC maknae_launch_user_t. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
+control = "writes acknowledgements, reads its stop state and beats: group maknae, SO_PEERCRED uid ≠ 0, and where SELinux is on SO_PEERSEC maknae_launch_user_t. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te · crates/maknae-launch-gate/src/report.rs"
 
 [[cell]]
 subject = "helper_p"
 object = "status"
 right = "rw"
-control = "rootless only: places the empty 0600 file at the launch uid in its runtime directory, reads it after exit 122, reports the Confine cause; maknae_launch_status_t. Rootful it gets only NotStarted(Confine) and reports nothing. PROPOSED: an fd it holds and closes in the child before exec"
+control = "rootless only: places the empty 0600 file at the launch uid in its runtime directory, reads it after exit 122, journals the Confine cause; maknae_launch_status_t. Rootful it gets only NotStarted(Confine) and reads no file. PROPOSED: an fd it holds and closes in the child before exec"
 evidence = "bins/maknae-launch/src/podman/target.rs · packaging/launch/maknae_launch.te"
 
 [[cell]]
@@ -232,7 +227,7 @@ evidence = "crates/maknae-kernel/src/desired/status.rs"
 subject = "helper_p"
 object = "audit"
 right = "none"
-control = "no type grant on maknae_audit_t; its reports become records only through maknaed's decision"
+control = "no type grant on maknae_audit_t; only its acknowledgements reach maknaed, which records what they show"
 evidence = "packaging/common/maknae.te"
 
 # --- an agent's launch helper ----------------------------------------------
@@ -292,7 +287,7 @@ evidence = "packaging/common/maknae.te"
 subject = "runner"
 object = "comp"
 right = "none"
-control = "reports on no component socket: a launch's outcome returns on the kernel's order connection (#874)"
+control = "uses no component socket: a launch's outcome returns on the kernel's order connection (#874)"
 evidence = "crates/maknae-launch-gate/src/ordered.rs · crates/maknae-kernel/src/component_socket.rs"
 
 [[cell]]
@@ -495,15 +490,15 @@ evidence = "packaging/common/maknae.te"
 [[cell]]
 subject = "model"
 object = "comp"
-right = "gap_i"
-control = "«#772 gap 2» TODAY, on a person's rootless launch: reaches no socket, but a Podman error that quotes the rendered command can carry a slot value the model chose into Runtime { stderr } (scrubbed, 512 bytes). PROPOSED: none if D3 rules closed enums"
-evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/podman/target.rs · #772"
+right = "none"
+control = "reaches no socket, and no frame a person's helper sends carries text: why a launch did not start goes to that helper's journal (#881)"
+evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/serve.rs"
 
 [[cell]]
 subject = "model"
 object = "status"
 right = "none"
-control = "reaches it only through the agent runtime it drives, which cannot write the file (the agentd row), or by a file request, which sensitive.yaml lists /run/maknae-launch/**, /run/user/*/** and /run/maknae-tool-run/** for every role; its path onto the control plane is gap 2, on the component sockets"
+control = "reaches it only through the agent runtime it drives, which cannot write the file (the agentd row), or by a file request, which sensitive.yaml lists /run/maknae-launch/**, /run/user/*/** and /run/maknae-tool-run/** for every role"
 evidence = "packaging/isolation-contract.md · packaging/deb/apparmor/usr.bin.maknae-agentd · packaging/common/sensitive.yaml"
 
 [[cell]]
@@ -699,9 +694,9 @@ evidence = "packaging/common/maknae.te"
 [[cell]]
 subject = "image"
 object = "comp"
-right = "gap_i"
-control = "«#772 gap 2» TODAY, on a person's rootless launch: Podman's stderr tail rides Runtime { stderr } (ReportText, scrubbed, 512 bytes), and a pull or start error can quote what the registry or image returned. It informs the audit and decides nothing. PROPOSED: no data-plane text on the control plane; content rules, not mTLS, close it"
-evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/podman/target.rs · #772"
+right = "none"
+control = "reaches no socket, and no frame a person's helper sends carries text: Podman's output goes to that helper's journal (#881)"
+evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/serve.rs"
 
 [[cell]]
 subject = "image"
@@ -742,5 +737,5 @@ evidence = "#772"
 subject = "image"
 object = "audit"
 right = "none"
-control = "reaches it only as report text, through maknaed (gap 2)"
-evidence = "crates/maknae-kernel/src/component_socket.rs"
+control = "reaches it only as the scrubbed cause of a kernel-ordered launch that did not start, in its launch.outcome record"
+evidence = "crates/maknae-kernel/src/launch_order.rs"
