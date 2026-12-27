@@ -32,6 +32,7 @@ use maknae_config::{LaunchFile, PathGlob, Resolution, RuntimePaths, SiteKey};
 use maknae_confine::{Applied, ConfineRefusal};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
+use maknae_io::filter::ValueFilter;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::program::Program;
@@ -513,6 +514,7 @@ struct Launch {
     proc: Arc<dyn Proc>,
     layout: Layout,
     say: fn(&str),
+    filter: ValueFilter,
     dir: PathBuf,
     dirs: Option<LaunchDirs>,
     listener: Option<OwnedFd>,
@@ -755,10 +757,10 @@ impl Launch {
                 true => "; its store is kept for the runner's next start",
                 false => "",
             };
-            (self.say)(&format!(
+            (self.say)(&self.filter.redact_text(&format!(
                 "maknae-launch: launch {}: the container was not removed: podman rm {failed}{store}",
                 p.name.trim_start_matches("maknae-")
-            ));
+            )));
         }
         if let Some(cgroup) = self.cgroup.take() {
             let _ = cgroup.remove_subtree();
@@ -1004,6 +1006,7 @@ struct Pulling<'a> {
     dir: &'a Path,
     cgroup: &'a mut Option<Box<dyn CgroupOps>>,
     hex: &'a str,
+    filter: &'a ValueFilter,
 }
 
 async fn ready(relay: &mut Box<dyn ExecChild>, cut: &CutHandle) -> Result<(), TargetError> {
@@ -1029,7 +1032,12 @@ async fn ended(relay: Option<Box<dyn ExecChild>>, say: fn(&str), dir: &Path) {
 }
 
 impl<L: LaunchLayout> Podman<L> {
-    fn launch(&self, hex: &str, cut: &CutHandle) -> Result<Launch, TargetError> {
+    fn launch(&self, req: &LaunchRequest<'_>, hex: &str) -> Result<Launch, TargetError> {
+        let filter = req
+            .credentials
+            .credentials()
+            .value_filter()
+            .map_err(|_| TargetError::Refused(LaunchRefusalCode::Credentials))?;
         let dir = self.layout.launch_dir(hex);
         let cgroup_parent = format!(
             "{}/{}",
@@ -1038,7 +1046,7 @@ impl<L: LaunchLayout> Podman<L> {
         );
         let layout = self.layout.layout(hex, cgroup_parent, self.confine.clone());
         Ok(Launch {
-            cut: cut.clone(),
+            cut: req.admitted.cut.clone(),
             podman: Runner {
                 exec: Arc::clone(&self.exec),
                 teardown: Arc::clone(&self.exec),
@@ -1049,6 +1057,7 @@ impl<L: LaunchLayout> Podman<L> {
             proc: Arc::clone(&self.proc),
             layout,
             say: self.say,
+            filter,
             dir,
             dirs: None,
             listener: None,
@@ -1275,7 +1284,12 @@ impl<L: LaunchLayout> Podman<L> {
         let credentials = req.credentials.credentials();
         let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
         let cut = &req.admitted.cut;
-        let Pulling { dir, cgroup, hex } = pulling;
+        let Pulling {
+            dir,
+            cgroup,
+            hex,
+            filter,
+        } = pulling;
         let _held = match self.layout.pull_lock() {
             Some(lock) => Some(tokio::select! {
                 biased;
@@ -1310,6 +1324,7 @@ impl<L: LaunchLayout> Podman<L> {
                     req,
                     resolution,
                     &proxy_url(pull.addr, identity)?,
+                    filter,
                 )
                 .await
             }
@@ -1346,6 +1361,7 @@ impl<L: LaunchLayout> Podman<L> {
         req: &LaunchRequest<'_>,
         resolution: &Resolution,
         url: &Zeroizing<String>,
+        filter: &ValueFilter,
     ) -> Result<(), TargetError> {
         let image_ref = Self::image_ref(req.signed)?;
         let credentials = req.credentials.credentials();
@@ -1402,7 +1418,7 @@ impl<L: LaunchLayout> Podman<L> {
         };
         let hex = req.admitted.invocation.to_hex();
         for line in said {
-            (self.say)(&format!("maknae-launch: launch {hex}: {line}"));
+            (self.say)(&filter.redact_text(&format!("maknae-launch: launch {hex}: {line}")));
         }
         let cleared = match login {
             Some(_) => Self::deauthorize(placement),
@@ -1690,6 +1706,7 @@ impl<L: LaunchLayout> Podman<L> {
             dir: &launch.dir,
             cgroup: &mut launch.cgroup,
             hex,
+            filter: &launch.filter,
         };
         self.image(&site, pulling, placement, req, &resolution)
             .await?;
@@ -1848,7 +1865,7 @@ impl<L: LaunchLayout> Target for Podman<L> {
     ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
         Box::pin(async move {
             let hex = req.admitted.invocation.to_hex();
-            let mut launch = self.launch(&hex, &req.admitted.cut)?;
+            let mut launch = self.launch(&req, &hex)?;
             match self.steps(&mut launch, &hex, &req).await {
                 Ok(capture) => Ok(Box::new(Started {
                     launch,
@@ -5949,6 +5966,38 @@ mod tests {
                 .any(|l| l.ends_with("the container was not removed: podman rm exited 125")),
             "{said:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_value_podman_quotes_is_redacted_in_the_journal() {
+        for (verb, line) in [
+            ("pull", ": podman pull with "),
+            ("rm", ": the container was not removed: podman rm "),
+        ] {
+            let b = bench();
+            let r = b.request(&[], true);
+            b.printed.lock().unwrap().push((
+                verb,
+                Vec::new(),
+                b"Error: sentinel-807-token refused\n".to_vec(),
+            ));
+            *b.fail.lock().unwrap() = Some(verb);
+            match b.start(&r).await {
+                Ok(mut running) => running.kill().await,
+                Err(e) => assert_eq!(e, TargetError::Image, "{verb}"),
+            }
+            let said = said_for(&b.hex());
+            assert!(
+                said.iter()
+                    .any(|l| l.contains(line)
+                        && l.ends_with("exited 125: Error: <redacted> refused")),
+                "{verb}: {said:?}"
+            );
+            assert!(
+                !said.iter().any(|l| l.contains("sentinel-807-token")),
+                "{verb}: {said:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

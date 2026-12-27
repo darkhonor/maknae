@@ -248,7 +248,7 @@ fn screened(filter: &ValueFilter, mut output: ToolOutput) -> ToolOutput {
     output
 }
 
-fn diagnostic(filter: &ValueFilter, said: &ReportText) -> ReportText {
+pub fn diagnostic(filter: &ValueFilter, said: &ReportText) -> ReportText {
     ReportText::scrub(filter.redact_text(said.as_str()).as_bytes())
 }
 
