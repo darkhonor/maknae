@@ -588,7 +588,7 @@ async fn remove_launch(
     rm.args.push(store);
     rm.args
         .extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
-    if let Err(failed) = crate::podman::target::rm_retried(host.exec, rm).await {
+    if let Err(failed) = crate::podman::target::rm_retried(host.exec, rm, None).await {
         warnings.push(format!("podman rm in {at:?} {failed}"));
     }
     if let Err(e) = host.proc.end_pause(&at.join(PAUSE_PID)) {

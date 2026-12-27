@@ -380,7 +380,7 @@ pub async fn sweep(
         let mut uid_kept = BTreeSet::new();
         for inv in &names {
             let rm = rm_spec(trees.audience, &uid_state, &uid_run, inv, dirs);
-            if let Err(failed) = rm_retried(exec, rm).await {
+            if let Err(failed) = rm_retried(exec, rm, None).await {
                 warnings.push(format!(
                     "podman rm for {launches_dir:?}/{inv} {failed}; its store is kept for the next \
                      start"

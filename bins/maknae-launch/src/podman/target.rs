@@ -339,15 +339,24 @@ pub async fn drained(killed: &[&dyn CgroupOps]) {
 }
 
 /// After conmon is killed the first rm only records that, and exits non-zero, so a non-zero exit
-/// is tried once more.
-pub async fn rm_retried(exec: &dyn Exec, rm: ExecSpec) -> Result<(), String> {
+/// is tried once more. With `filter`, what it printed is screened before its tail is cut.
+pub async fn rm_retried(
+    exec: &dyn Exec,
+    rm: ExecSpec,
+    filter: Option<&ValueFilter>,
+) -> Result<(), String> {
     let out = match output_within(exec, rm.clone(), RM_TIMEOUT).await {
         Ok(out) if out.code.is_some_and(|code| code != 0) => {
             output_within(exec, rm, RM_TIMEOUT).await
         }
         first => first,
     };
-    said(out)
+    said(out.map(|mut out| {
+        if let Some(filter) = filter {
+            out.stderr = screened(filter, &out.stderr).into_bytes();
+        }
+        out
+    }))
 }
 
 pub async fn ran_within(exec: &dyn Exec, spec: ExecSpec) -> Result<(), String> {
@@ -782,7 +791,7 @@ impl Launch {
         let mut not_removed = None;
         if self.created {
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
-            not_removed = rm_retried(&*p.teardown, rm).await.err();
+            not_removed = rm_retried(&*p.teardown, rm, Some(&p.filter)).await.err();
             self.created = false;
         }
         if let Some(network) = self.network.take() {
@@ -6102,6 +6111,27 @@ mod tests {
                 "{verb}: {said:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_rm_is_screened_before_its_tail_is_cut() {
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let b = bench();
+        let r = b.request(&[], true);
+        let mut said = vec![b'b'; 100];
+        said.extend_from_slice(TOKEN);
+        said.extend_from_slice(&[b'y'; REPORT_TEXT_MAX - 4]);
+        b.printed.lock().unwrap().push(("rm", Vec::new(), said));
+        *b.fail.lock().unwrap() = Some("rm");
+        let mut running = b.start(&r).await.unwrap();
+        running.kill().await;
+        let want = format!(
+            ": the container was not removed: podman rm exited 125: ted>{}",
+            "y".repeat(REPORT_TEXT_MAX - 4)
+        );
+        let said = said_for(&b.hex());
+        assert!(said.iter().any(|l| l.ends_with(&want)), "{said:?}");
+        assert!(!said.iter().any(|l| l.contains("oken")), "{said:?}");
     }
 
     #[tokio::test(start_paused = true)]
