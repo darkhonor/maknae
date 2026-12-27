@@ -513,10 +513,8 @@ fn admission(
     unsigned: &Arc<std::sync::atomic::AtomicU32>,
     epoch: u64,
 ) -> Booted {
-    let desired = Arc::new(
-        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), epoch)
-            .expect("an empty control store"),
-    );
+    let desired =
+        maknae_kernel::desired::Desired::in_memory(epoch).expect("an empty control store");
     let tasks = Arc::new(
         TaskStore::open(Box::new(blobs.clone()), clock.clone())
             .expect("opens")

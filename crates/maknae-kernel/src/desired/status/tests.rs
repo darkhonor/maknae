@@ -2,7 +2,6 @@
 use super::*;
 use crate::desired::for_test::Kept;
 use crate::task::{CutCause, NewCut, StopFacts};
-use crate::task_store::MemTaskBlobs;
 use maknae_config::AgentId;
 use maknae_proto::desired::{ApplyFailure, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
@@ -250,6 +249,7 @@ fn cut(d: &Desired, n: u32) {
         run: run(n),
         agent: id("hobi"),
         cause: CutCause::Close(TaskClose::Stopped),
+        by: crate::desired::Initiator::Kernel,
     };
     d.publish(&facts, vec![cut]);
 }
@@ -295,7 +295,7 @@ fn a_projection_change_is_recorded_with_what_was_added_and_removed() {
 }
 
 async fn a_projection_change_is_recorded() {
-    let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+    let d = Desired::in_memory(7).unwrap();
     d.reconcile(set(&[Component::Egress]));
     let kept = Arc::new(Kept::default());
     let (_notes, rx) = Notes::channel();
@@ -341,7 +341,7 @@ async fn a_projection_change_is_recorded() {
 
 #[tokio::test]
 async fn a_passed_generation_is_recorded() {
-    let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+    let d = Desired::in_memory(7).unwrap();
     d.reconcile(set(&[Component::Proxy]));
     let ack = maknae_proto::desired::Ack {
         epoch: 7,
@@ -358,7 +358,7 @@ async fn a_passed_generation_is_recorded() {
 
 #[test]
 fn a_stop_added_and_retired_between_two_reads_is_named_in_both() {
-    let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
+    let d = Desired::in_memory(7).unwrap();
     d.reconcile(set(&[Component::Egress]));
     assert!(d.take_changes().is_empty());
     cut(&d, 1);
@@ -383,7 +383,7 @@ fn a_stop_added_and_retired_between_two_reads_is_named_in_both() {
 
 #[test]
 fn a_component_dropped_before_the_recorder_reads_it_is_still_named_and_not_held_again() {
-    let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
+    let d = Desired::in_memory(7).unwrap();
     let hobi = Component::Agent {
         agent: id("hobi"),
         uid: 2001,
@@ -412,7 +412,7 @@ fn a_component_dropped_before_the_recorder_reads_it_is_still_named_and_not_held_
 
 #[test]
 fn a_pass_is_recorded_once_and_the_polls_after_it_write_nothing() {
-    let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
+    let d = Desired::in_memory(7).unwrap();
     d.reconcile(set(&[Component::Proxy]));
     let ack = |received, applied| maknae_proto::desired::Ack {
         epoch: 7,
@@ -436,7 +436,7 @@ fn a_pass_is_recorded_once_and_the_polls_after_it_write_nothing() {
 
 #[test]
 fn the_latest_generation_wins_with_what_changed_since_the_last_read() {
-    let d = Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap();
+    let d = Desired::in_memory(7).unwrap();
     d.reconcile(set(&[Component::Egress]));
     cut(&d, 1);
     cut(&d, 2);
@@ -452,7 +452,7 @@ fn every_kind_of_resource_is_recorded_by_its_name() {
 }
 
 async fn every_kind_recorded() {
-    let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+    let d = Desired::in_memory(7).unwrap();
     d.reconcile(set(&[Component::Egress]));
     let kept = Arc::new(Kept::default());
     let (_notes, rx) = Notes::channel();
@@ -469,6 +469,7 @@ async fn every_kind_recorded() {
         run: run(3),
         agent: id("hobi"),
         cause: CutCause::Close(TaskClose::Stopped),
+        by: crate::desired::Initiator::Kernel,
     };
     d.publish(&facts, vec![cut]);
     let recs = until_records(&kept, 1).await;
@@ -491,7 +492,7 @@ fn each_note_is_recorded_under_its_action_and_a_channel_note_is_journaled() {
 }
 
 async fn each_note_is_recorded() {
-    let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+    let d = Desired::in_memory(7).unwrap();
     let kept = Arc::new(Kept::default());
     let (notes, rx) = Notes::channel();
     let _recorder =
@@ -609,7 +610,7 @@ fn a_claim_applied_through_a_generation_is_recorded_as_applied() {
 
 #[tokio::test]
 async fn the_recorder_ends_when_every_note_sender_is_gone() {
-    let d = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+    let d = Desired::in_memory(7).unwrap();
     let kept = Arc::new(Kept::default());
     let (notes, rx) = Notes::channel();
     let recorder = tokio::spawn(record(d, trail(&kept), rx));

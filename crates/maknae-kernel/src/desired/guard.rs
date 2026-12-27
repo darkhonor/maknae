@@ -85,13 +85,8 @@ impl Guards {
     /// As `unstopped`, over `view`, so nothing trips for an agent it enrolls either.
     #[cfg(test)]
     pub(crate) fn unstopped_over(view: crate::enrollment::FixedEnrollment) -> Self {
-        let desired = Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-            .expect("an empty control store opens");
-        Self::new(
-            Arc::new(desired),
-            Arc::new(TaskStore::new()),
-            Arc::new(view),
-        )
+        let desired = Desired::in_memory(1).expect("an empty control store opens");
+        Self::new(desired, Arc::new(TaskStore::new()), Arc::new(view))
     }
 
     /// A guard for `scope`, reading `cited`'s run in the store only when one is given.

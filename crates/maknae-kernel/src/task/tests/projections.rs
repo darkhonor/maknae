@@ -1,7 +1,7 @@
 //! The projections and their retirement, from the facts of a real `TaskStore`.
 use super::cuts::{apply_all, control, idle, over_control, run, sub_task, three, working_task};
 use super::*;
-use crate::desired::{Component, Desired};
+use crate::desired::{Component, Desired, MemControl};
 use crate::enrollment::{Containing, Load};
 use crate::task_store::{name_of, MemTaskBlobs};
 use maknae_proto::desired::{AgentResource, Resource};
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 struct Wired {
     tasks: MemTaskBlobs,
-    cuts: MemTaskBlobs,
+    cuts: MemControl,
     desired: Arc<Desired>,
     store: TaskStore,
 }
@@ -235,7 +235,7 @@ fn a_cut_leaves_only_the_component_that_applied_it_and_the_store_when_all_have()
     w.desired.refresh(&w.store, &three());
     assert!(w.desired.stored_cuts().is_empty());
     w.desired.save().unwrap();
-    let again = Desired::open(Box::new(w.cuts.clone()), 2).unwrap();
+    let again = Desired::over(&w.cuts, 2).unwrap();
     assert!(again.stored_cuts().is_empty());
 }
 
@@ -528,6 +528,7 @@ fn a_cut_stored_while_a_pass_reads_the_facts_outlives_that_pass() {
             run: run(late, 1),
             agent: id("hobi"),
             cause: CutCause::Close(TaskClose::Stopped),
+            by: crate::desired::Initiator::Kernel,
         };
         desired.store(&[cut]).unwrap();
     });

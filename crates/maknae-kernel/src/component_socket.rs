@@ -696,10 +696,7 @@ mod tests {
 
     /// Links over no dials, with a fresh empty control store and a view enrolling no one.
     fn links() -> Arc<Links> {
-        links_over(Arc::new(
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 7)
-                .unwrap(),
-        ))
+        links_over(crate::desired::Desired::in_memory(7).unwrap())
     }
 
     fn links_over(desired: Arc<crate::desired::Desired>) -> Arc<Links> {

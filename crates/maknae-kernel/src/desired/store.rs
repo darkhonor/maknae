@@ -1,116 +1,45 @@
-//! The control store at rest: one sealed blob per component, its generation and the
-//! content last published to it, and one for the cuts, the backlog, the ordinal and the
-//! components held.
+//! The control state as the kernel graph's control layer holds it: each component's generation
+//! and the content last published to it, the cuts, the backlog, the ordinal and the components
+//! held (ADR-0029, ADR-0041 statement 10).
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 
 use maknae_config::AgentId;
+use maknae_graph::control::{Cause, ComponentState, ControlLayer, CutEntry};
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
-use maknae_proto::TaskId;
+use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
-use serde::{Deserialize, Serialize};
 
 use super::project::Projection;
-use super::{Backlog, Component, Cut};
-use crate::conversation::dir_store::Layout;
-use crate::task::CutCause;
-use crate::task_store::{encode, StoreError, TaskBlobs};
+use super::{resource_name, Backlog, Component, Cut};
+use crate::task::{Contained, CutCause};
+use crate::task_store::StoreError;
 
-/// Every cut a component can owe, for every agent, fits.
-pub const CONTROL_RECORD_MAX: u64 = 64 * 1024 * 1024;
-
-pub const CONTROL: Layout = Layout {
-    what: "control",
-    suffix: ".control",
-    max_bytes: CONTROL_RECORD_MAX,
-};
-
-pub(crate) const CUTS: &str = "cuts";
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum StoredComponent {
-    Agent(String, u32),
-    Helper(String, u32),
-    RunnerPeople,
-    RunnerAgents,
-    PersonHelper(u32),
-    Egress,
-    Proxy,
+/// Who caused a control transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Initiator {
+    Kernel,
+    Person,
 }
 
-fn agent(raw: String) -> Result<AgentId, String> {
-    AgentId::parse(&raw).map_err(|e| e.to_string())
+/// The layer as the source holds it, the version it was read at, and who caused what it carries.
+pub(crate) struct Unsaved {
+    pub(crate) layer: ControlLayer,
+    pub(crate) version: u64,
+    pub(crate) by: Initiator,
 }
 
-impl StoredComponent {
-    fn of(c: &Component) -> StoredComponent {
-        match c {
-            Component::Agent { agent, uid } => {
-                StoredComponent::Agent(agent.as_str().to_owned(), *uid)
-            }
-            Component::Helper { agent, uid } => {
-                StoredComponent::Helper(agent.as_str().to_owned(), *uid)
-            }
-            Component::Runner(Audience::People) => StoredComponent::RunnerPeople,
-            Component::Runner(Audience::Agents) => StoredComponent::RunnerAgents,
-            Component::PersonHelper(uid) => StoredComponent::PersonHelper(*uid),
-            Component::Egress => StoredComponent::Egress,
-            Component::Proxy => StoredComponent::Proxy,
-        }
-    }
-
-    fn component(self) -> Result<Component, String> {
-        Ok(match self {
-            StoredComponent::Agent(a, uid) => Component::Agent {
-                agent: agent(a)?,
-                uid,
-            },
-            StoredComponent::Helper(a, uid) => Component::Helper {
-                agent: agent(a)?,
-                uid,
-            },
-            StoredComponent::RunnerPeople => Component::Runner(Audience::People),
-            StoredComponent::RunnerAgents => Component::Runner(Audience::Agents),
-            StoredComponent::PersonHelper(uid) => Component::PersonHelper(uid),
-            StoredComponent::Egress => Component::Egress,
-            StoredComponent::Proxy => Component::Proxy,
-        })
-    }
+pub(crate) trait ControlSource: Send + Sync {
+    /// `None` when every change it holds is saved.
+    fn layer(&self) -> Option<Unsaved>;
+    fn saved(&self, version: u64);
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum StoredContent {
-    Agent(Vec<AgentResource>),
-    Member(Vec<Resource>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ComponentRecord {
-    component: StoredComponent,
-    generation: u64,
-    shared: u64,
-    content: StoredContent,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CutRecord {
-    ordinal: u64,
-    run: TaskRun,
-    agent: String,
-    cause: CutCause,
-    owed: Vec<StoredComponent>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CutsRecord {
-    ordinal: u64,
-    cuts: Vec<CutRecord>,
-    backlog: Vec<(StoredComponent, String)>,
-    held: Vec<StoredComponent>,
+pub(crate) trait ControlStore: Send + Sync {
+    fn load(&self) -> Result<Loaded, StoreError>;
+    fn serve(&self, source: Weak<dyn ControlSource>);
+    /// Returns once a commit taken after the call has saved what the source held.
+    fn commit(&self) -> Result<(), StoreError>;
 }
 
 /// A component's generation and the content last published to it.
@@ -131,206 +60,615 @@ pub(crate) struct Loaded {
     pub(crate) held: BTreeSet<Component>,
 }
 
-fn refused(name: &str, why: impl std::fmt::Display) -> StoreError {
-    StoreError::Io(format!("control record {name} cannot be read: {why}"))
+pub(crate) fn cause_of(c: CutCause) -> Cause {
+    match c {
+        CutCause::Close(TaskClose::Stopped) => Cause::CloseStopped,
+        CutCause::Close(TaskClose::Dropped) => Cause::CloseDropped,
+        CutCause::Close(TaskClose::AgentGone) => Cause::CloseAgentGone,
+        CutCause::Close(TaskClose::AgentLost) => Cause::CloseAgentLost,
+        CutCause::Close(TaskClose::Withdrawn) => Cause::CloseWithdrawn,
+        CutCause::Close(TaskClose::ParentEnded) => Cause::CloseParentEnded,
+        CutCause::Hold(Contained::Tasker) => Cause::HoldTasker,
+        CutCause::Hold(Contained::Root) => Cause::HoldRoot,
+        CutCause::Hold(Contained::Agent) => Cause::HoldAgent,
+    }
 }
 
-/// Every blob is read and decoded, or the open is refused.
-pub(crate) fn load(blobs: &dyn TaskBlobs) -> Result<Loaded, StoreError> {
-    let mut loaded = Loaded::default();
-    for name in blobs.names()? {
-        let plain = blobs.load(&name).map_err(|e| refused(&name, e))?;
-        if name == CUTS {
-            let rec: CutsRecord =
-                ciborium::from_reader(plain.as_slice()).map_err(|e| refused(&name, e))?;
-            decode_cuts(rec, &mut loaded).map_err(|e| refused(&name, e))?;
-            continue;
+pub(crate) fn cut_cause(c: Cause) -> CutCause {
+    match c {
+        Cause::CloseStopped => CutCause::Close(TaskClose::Stopped),
+        Cause::CloseDropped => CutCause::Close(TaskClose::Dropped),
+        Cause::CloseAgentGone => CutCause::Close(TaskClose::AgentGone),
+        Cause::CloseAgentLost => CutCause::Close(TaskClose::AgentLost),
+        Cause::CloseWithdrawn => CutCause::Close(TaskClose::Withdrawn),
+        Cause::CloseParentEnded => CutCause::Close(TaskClose::ParentEnded),
+        Cause::HoldTasker => CutCause::Hold(Contained::Tasker),
+        Cause::HoldRoot => CutCause::Hold(Contained::Root),
+        Cause::HoldAgent => CutCause::Hold(Contained::Agent),
+    }
+}
+
+fn agent(raw: &str) -> Result<AgentId, String> {
+    AgentId::parse(raw).map_err(|e| e.to_string())
+}
+
+fn number(raw: &str, of: &str) -> Result<u32, String> {
+    raw.parse().map_err(|_| format!("{of} names no uid"))
+}
+
+/// The component `name` names, refused unless `Component::name` gives `name` back.
+pub(crate) fn component_named(name: &str) -> Result<Component, String> {
+    let agent_at = |rest: &str| {
+        let (a, uid) = rest
+            .rsplit_once('-')
+            .ok_or_else(|| format!("component {name} names no uid"))?;
+        Ok::<_, String>((agent(a)?, number(uid, name)?))
+    };
+    let c = if let Some(rest) = name.strip_prefix("agent-") {
+        let (agent, uid) = agent_at(rest)?;
+        Component::Agent { agent, uid }
+    } else if let Some(rest) = name.strip_prefix("helper-") {
+        let (agent, uid) = agent_at(rest)?;
+        Component::Helper { agent, uid }
+    } else if let Some(uid) = name.strip_prefix("person-") {
+        Component::PersonHelper(number(uid, name)?)
+    } else {
+        match name {
+            "runner-people" => Component::Runner(Audience::People),
+            "runner-agents" => Component::Runner(Audience::Agents),
+            "egress" => Component::Egress,
+            "proxy" => Component::Proxy,
+            _ => return Err(format!("{name} names no component")),
         }
-        let rec: ComponentRecord =
-            ciborium::from_reader(plain.as_slice()).map_err(|e| refused(&name, e))?;
-        let component = rec.component.component().map_err(|e| refused(&name, e))?;
-        if component.name() != name {
-            return Err(refused(&name, "it names another component"));
+    };
+    match c.name() == name {
+        true => Ok(c),
+        false => Err(format!("{name} is not a component's own name")),
+    }
+}
+
+fn agent_entry(r: &AgentResource) -> String {
+    match r {
+        AgentResource::Task(run) => resource_name(&Resource::Task(*run)),
+        AgentResource::Agent => "agent".into(),
+        AgentResource::Site => "site".into(),
+    }
+}
+
+fn task_run(entry: &str) -> Option<TaskRun> {
+    let (task, run) = entry.strip_prefix("task ")?.split_once(" run ")?;
+    Some(TaskRun {
+        task: task.parse().ok()?,
+        run: run.parse().ok()?,
+    })
+}
+
+fn agent_resource(entry: &str) -> Option<AgentResource> {
+    match entry {
+        "agent" => Some(AgentResource::Agent),
+        "site" => Some(AgentResource::Site),
+        _ => task_run(entry).map(AgentResource::Task),
+    }
+}
+
+fn member_resource(entry: &str) -> Result<Option<Resource>, String> {
+    if let Some(a) = entry.strip_prefix("agent ") {
+        return Ok(Some(Resource::Agent(agent(a)?.as_str().to_owned())));
+    }
+    if let Some(uid) = entry.strip_prefix("user ") {
+        return Ok(uid.parse().ok().map(Resource::User));
+    }
+    Ok(match entry {
+        "site" => Some(Resource::Site),
+        _ => task_run(entry).map(Resource::Task),
+    })
+}
+
+fn entries(content: &Projection) -> BTreeSet<String> {
+    match content {
+        Projection::Agent(set) => set.iter().map(agent_entry).collect(),
+        Projection::Member(set) => set.iter().map(resource_name).collect(),
+    }
+}
+
+/// An agent's content holds agent entries and every other component's member entries; each
+/// entry must be written back as it reads.
+fn projection(c: &Component, published: &BTreeSet<String>) -> Result<Projection, String> {
+    let refused = |e: &str| format!("{} holds no entry {e:?}", c.name());
+    match c {
+        Component::Agent { .. } => published
+            .iter()
+            .map(|e| {
+                agent_resource(e)
+                    .filter(|r| agent_entry(r) == *e)
+                    .ok_or_else(|| refused(e))
+            })
+            .collect::<Result<_, _>>()
+            .map(Projection::Agent),
+        Component::Helper { .. }
+        | Component::Runner(_)
+        | Component::PersonHelper(_)
+        | Component::Egress
+        | Component::Proxy => published
+            .iter()
+            .map(|e| {
+                member_resource(e)?
+                    .filter(|r| resource_name(r) == *e)
+                    .ok_or_else(|| refused(e))
+            })
+            .collect::<Result<_, _>>()
+            .map(Projection::Member),
+    }
+}
+
+fn names(of: &BTreeSet<Component>) -> BTreeSet<String> {
+    of.iter().map(Component::name).collect()
+}
+
+fn components(of: &BTreeSet<String>) -> Result<BTreeSet<Component>, String> {
+    of.iter().map(|n| component_named(n)).collect()
+}
+
+/// Every component held or owed anything is in the layer, at generation 0 when nothing
+/// was published to it.
+pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
+    let state = |c: &Component, s: Option<&Stored>| ComponentState {
+        generation: s.map_or(0, |s| s.generation),
+        shared: loaded.generations,
+        held: loaded.held.contains(c),
+        published: s.map(|s| entries(&s.content)).unwrap_or_default(),
+    };
+    let mut components: BTreeMap<String, ComponentState> = loaded
+        .components
+        .iter()
+        .map(|(c, s)| (c.name(), state(c, Some(s))))
+        .collect();
+    let owing = loaded
+        .held
+        .iter()
+        .chain(loaded.cuts.values().flat_map(|cut| cut.owed.iter()))
+        .chain(loaded.backlog.0.iter().map(|(c, _)| c));
+    for c in owing {
+        components.entry(c.name()).or_insert_with(|| state(c, None));
+    }
+    ControlLayer {
+        ordinal: loaded.ordinal,
+        components,
+        cuts: loaded
+            .cuts
+            .iter()
+            .map(|(task, cut)| {
+                let entry = CutEntry {
+                    run: cut.run.run,
+                    ordinal: cut.ordinal,
+                    agent: cut.agent.as_str().to_owned(),
+                    cause: cause_of(cut.cause),
+                    owed: names(&cut.owed),
+                };
+                (task.0, entry)
+            })
+            .collect(),
+        backlog: loaded
+            .backlog
+            .0
+            .iter()
+            .map(|(c, a)| (c.name(), a.as_str().to_owned()))
+            .collect(),
+        person_stops: BTreeMap::new(),
+    }
+}
+
+fn refused(why: String) -> StoreError {
+    StoreError::Io(format!("the control layer cannot be read: {why}"))
+}
+
+/// Every name in `layer` is parsed, or the open is refused.
+pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
+    let mut loaded = Loaded {
+        ordinal: layer.ordinal,
+        ..Loaded::default()
+    };
+    for (name, s) in &layer.components {
+        let c = component_named(name).map_err(refused)?;
+        let content = projection(&c, &s.published).map_err(refused)?;
+        loaded.generations = loaded.generations.max(s.shared);
+        if s.held {
+            loaded.held.insert(c.clone());
         }
-        let content = match (&component, rec.content) {
-            (Component::Agent { .. }, StoredContent::Agent(set)) => {
-                Projection::Agent(set.into_iter().collect())
-            }
-            (
-                Component::Helper { .. }
-                | Component::Runner(_)
-                | Component::PersonHelper(_)
-                | Component::Egress
-                | Component::Proxy,
-                StoredContent::Member(set),
-            ) => Projection::Member(set.into_iter().collect()),
-            (_, StoredContent::Agent(_) | StoredContent::Member(_)) => {
-                return Err(refused(&name, "its content is of another kind"))
-            }
-        };
-        loaded.generations = loaded.generations.max(rec.shared);
-        loaded.components.insert(
-            component,
-            Stored {
-                generation: rec.generation,
+        if s.generation > 0 {
+            let stored = Stored {
+                generation: s.generation,
                 content,
-            },
+            };
+            loaded.components.insert(c, stored);
+        }
+    }
+    for (task, e) in &layer.cuts {
+        let run = TaskRun {
+            task: TaskId(*task),
+            run: e.run,
+        };
+        let cut = Cut {
+            ordinal: e.ordinal,
+            run,
+            agent: agent(&e.agent).map_err(refused)?,
+            cause: cut_cause(e.cause),
+            owed: components(&e.owed).map_err(refused)?,
+        };
+        loaded.cuts.insert(run.task, cut);
+    }
+    for (c, a) in &layer.backlog {
+        let entry = (
+            component_named(c).map_err(refused)?,
+            agent(a).map_err(refused)?,
         );
+        loaded.backlog.0.insert(entry);
     }
     Ok(loaded)
 }
 
-fn decode_cuts(rec: CutsRecord, into: &mut Loaded) -> Result<(), String> {
-    into.ordinal = rec.ordinal;
-    for c in rec.cuts {
-        let owed = c
-            .owed
-            .into_iter()
-            .map(StoredComponent::component)
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let cut = Cut {
-            ordinal: c.ordinal,
-            run: c.run,
-            agent: agent(c.agent)?,
-            cause: c.cause,
-            owed,
-        };
-        if into.cuts.insert(cut.run.task, cut).is_some() {
-            return Err("two cuts name one task".into());
+/// A control store in memory for tests: commits run on the caller's thread, one at a time.
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+#[derive(Clone, Default)]
+pub struct MemControl(std::sync::Arc<MemInner>);
+
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+#[derive(Default)]
+pub struct MemInner {
+    layer: std::sync::Mutex<ControlLayer>,
+    source: std::sync::Mutex<Option<Weak<dyn ControlSource>>>,
+    fail: std::sync::Mutex<Option<StoreError>>,
+    held: std::sync::Mutex<bool>,
+    released: std::sync::Condvar,
+    stalls: std::sync::atomic::AtomicUsize,
+    commits: std::sync::Mutex<Vec<Initiator>>,
+    writing: std::sync::Mutex<()>,
+}
+
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+const MEM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+impl MemControl {
+    pub fn with_layer(layer: ControlLayer) -> MemControl {
+        let m = MemControl::default();
+        *locked(&m.0.layer) = layer;
+        m
+    }
+
+    pub fn layer(&self) -> ControlLayer {
+        locked(&self.0.layer).clone()
+    }
+
+    /// Each commit after this is refused with `fail` until it is `None` again.
+    pub fn fail(&self, fail: Option<StoreError>) {
+        *locked(&self.0.fail) = fail;
+    }
+
+    /// While held, a commit waits after reading its source and before it stores.
+    pub fn hold(&self, on: bool) {
+        *locked(&self.0.held) = on;
+        self.0.released.notify_all();
+    }
+
+    /// Returns once `n` commits have waited on the hold.
+    pub fn await_stalls(&self, n: usize) {
+        let until = std::time::Instant::now() + MEM_WAIT;
+        while self.0.stalls.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(std::time::Instant::now() < until, "no commit stalled");
+            std::thread::yield_now();
         }
     }
-    for (c, a) in rec.backlog {
-        into.backlog.0.insert((c.component()?, agent(a)?));
+
+    /// The initiator of each transition stored, in order.
+    pub fn commits(&self) -> Vec<Initiator> {
+        locked(&self.0.commits).clone()
     }
-    for c in rec.held {
-        into.held.insert(c.component()?);
-    }
-    Ok(())
 }
 
-pub(crate) fn encode_component(
-    c: &Component,
-    (generation, shared): (u64, u64),
-    content: &Projection,
-) -> Result<maknae_io::Zeroizing<Vec<u8>>, StoreError> {
-    let content = match content {
-        Projection::Agent(set) => StoredContent::Agent(set.iter().copied().collect()),
-        Projection::Member(set) => StoredContent::Member(set.iter().cloned().collect()),
-    };
-    encode(&ComponentRecord {
-        component: StoredComponent::of(c),
-        generation,
-        shared,
-        content,
-    })
-}
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+impl ControlStore for MemControl {
+    fn load(&self) -> Result<Loaded, StoreError> {
+        loaded(&self.layer())
+    }
 
-pub(crate) fn encode_cuts(
-    ordinal: u64,
-    cuts: &BTreeMap<TaskId, Cut>,
-    backlog: &Backlog,
-    held: &BTreeSet<Component>,
-) -> Result<maknae_io::Zeroizing<Vec<u8>>, StoreError> {
-    encode(&CutsRecord {
-        ordinal,
-        cuts: cuts
-            .values()
-            .map(|c| CutRecord {
-                ordinal: c.ordinal,
-                run: c.run,
-                agent: c.agent.as_str().to_owned(),
-                cause: c.cause,
-                owed: c.owed.iter().map(StoredComponent::of).collect(),
-            })
-            .collect(),
-        backlog: backlog
-            .0
-            .iter()
-            .map(|(c, a)| (StoredComponent::of(c), a.as_str().to_owned()))
-            .collect(),
-        held: held.iter().map(StoredComponent::of).collect(),
-    })
+    fn serve(&self, source: Weak<dyn ControlSource>) {
+        *locked(&self.0.source) = Some(source);
+    }
+
+    fn commit(&self) -> Result<(), StoreError> {
+        let _one = locked(&self.0.writing);
+        let source = locked(&self.0.source).as_ref().and_then(Weak::upgrade);
+        let source = source.ok_or_else(|| StoreError::Io("the control state is gone".into()))?;
+        let Some(unsaved) = source.layer() else {
+            return Ok(());
+        };
+        let mut held = locked(&self.0.held);
+        if *held {
+            self.0
+                .stalls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held = self
+                .0
+                .released
+                .wait_timeout_while(held, MEM_WAIT, |h| *h)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        drop(held);
+        if let Some(e) = locked(&self.0.fail).clone() {
+            return Err(e);
+        }
+        *locked(&self.0.layer) = unsaved.layer;
+        locked(&self.0.commits).push(unsaved.by);
+        source.saved(unsaved.version);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task_store::MemTaskBlobs;
 
-    const NO_AGENT: &str = "not an agent";
+    const NO_AGENT: &str = "Not An Agent";
 
-    fn refusal(name: &str, plain: maknae_io::Zeroizing<Vec<u8>>) -> String {
-        let blobs = MemTaskBlobs::default();
-        blobs.put(name, &plain);
-        load(&blobs).unwrap_err().to_string()
-    }
-
-    fn cut(task: u8, agent: &str, owed: Vec<StoredComponent>) -> CutRecord {
-        CutRecord {
-            ordinal: 1,
-            run: TaskRun {
-                task: TaskId([task; 16]),
-                run: 1,
-            },
-            agent: agent.into(),
-            cause: CutCause::Close(maknae_proto::TaskClose::Stopped),
-            owed,
-        }
+    fn every_component() -> [Component; 7] {
+        [
+            Component::agent_named("hobi"),
+            Component::helper_named("hobi"),
+            Component::Runner(Audience::People),
+            Component::Runner(Audience::Agents),
+            Component::PersonHelper(1000),
+            Component::Egress,
+            Component::Proxy,
+        ]
     }
 
     #[test]
-    fn a_cuts_record_naming_no_real_agent_or_one_task_twice_is_refused() {
-        let bad = || StoredComponent::Helper(NO_AGENT.into(), 7);
+    fn every_cut_cause_maps_to_its_own_stored_cause_and_back() {
+        let causes = [
+            TaskClose::Stopped,
+            TaskClose::Dropped,
+            TaskClose::AgentGone,
+            TaskClose::AgentLost,
+            TaskClose::Withdrawn,
+            TaskClose::ParentEnded,
+        ]
+        .map(CutCause::Close)
+        .into_iter()
+        .chain([Contained::Tasker, Contained::Root, Contained::Agent].map(CutCause::Hold));
+        let stored: BTreeSet<Cause> = causes
+            .map(|c| {
+                assert_eq!(cut_cause(cause_of(c)), c);
+                cause_of(c)
+            })
+            .collect();
+        assert_eq!(stored, Cause::ALL.into_iter().collect());
+    }
+
+    #[test]
+    fn every_component_name_parses_back_and_no_other_does() {
+        let dashed = Component::Agent {
+            agent: AgentId::parse("a-b.c").unwrap(),
+            uid: 7,
+        };
+        for c in every_component().into_iter().chain([dashed]) {
+            assert_eq!(component_named(&c.name()), Ok(c));
+        }
+        for bad in [
+            "agent-hobi",
+            "agent-hobi-",
+            "agent-hobi-07",
+            "helper--1",
+            "person-x",
+            "person-01",
+            "runner-nobody",
+            "Egress",
+            "",
+        ] {
+            assert!(component_named(bad).is_err(), "{bad:?}");
+        }
         let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
-        let cases = [
-            (vec![cut(1, NO_AGENT, vec![])], vec![], vec![], why.as_str()),
-            (vec![cut(1, "hobi", vec![bad()])], vec![], vec![], &why),
-            (vec![], vec![(bad(), "hobi".into())], vec![], &why),
+        let said = component_named(&format!("agent-{NO_AGENT}-1")).unwrap_err();
+        assert!(said.contains(&why), "{said}");
+    }
+
+    fn run(n: u8, r: u64) -> TaskRun {
+        TaskRun {
+            task: TaskId([n; 16]),
+            run: r,
+        }
+    }
+
+    fn full() -> Loaded {
+        let all: BTreeSet<Component> = every_component().into();
+        let hobi = AgentId::parse("hobi").unwrap();
+        let components = every_component()
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let content = match &c {
+                    Component::Agent { .. } => Projection::Agent(
+                        [
+                            AgentResource::Task(run(1, 2)),
+                            AgentResource::Agent,
+                            AgentResource::Site,
+                        ]
+                        .into(),
+                    ),
+                    _ => Projection::Member(
+                        [
+                            Resource::Task(run(1, 2)),
+                            Resource::Agent("hobi".into()),
+                            Resource::User(u32::MAX),
+                            Resource::Site,
+                        ]
+                        .into(),
+                    ),
+                };
+                let stored = Stored {
+                    generation: 3 + i as u64,
+                    content,
+                };
+                (c, stored)
+            })
+            .collect();
+        Loaded {
+            components,
+            cuts: [(
+                run(1, 2).task,
+                Cut {
+                    ordinal: 4,
+                    run: run(1, 2),
+                    agent: hobi.clone(),
+                    cause: CutCause::Hold(Contained::Root),
+                    owed: all.clone(),
+                },
+            )]
+            .into(),
+            backlog: Backlog([(Component::Egress, hobi)].into()),
+            ordinal: 4,
+            generations: 11,
+            held: all,
+        }
+    }
+
+    fn same(a: &Loaded, b: &Loaded) {
+        assert_eq!(
             (
-                vec![],
-                vec![(StoredComponent::Egress, NO_AGENT.into())],
-                vec![],
+                &a.components,
+                &a.cuts,
+                &a.backlog,
+                a.ordinal,
+                a.generations,
+                &a.held
+            ),
+            (
+                &b.components,
+                &b.cuts,
+                &b.backlog,
+                b.ordinal,
+                b.generations,
+                &b.held
+            )
+        );
+    }
+
+    #[test]
+    fn a_loaded_state_round_trips_through_the_control_layer() {
+        let l = full();
+        let layer = layer_of(&l);
+        assert!(layer.components.values().all(|s| s.shared == 11));
+        same(&loaded(&layer).unwrap(), &l);
+        same(
+            &loaded(&ControlLayer::default()).unwrap(),
+            &Loaded::default(),
+        );
+    }
+
+    #[test]
+    fn a_component_held_or_owed_with_nothing_published_is_in_the_layer_at_generation_0() {
+        let mut l = full();
+        l.components.clear();
+        let layer = layer_of(&l);
+        assert_eq!(layer.components.len(), every_component().len());
+        for (name, s) in &layer.components {
+            assert_eq!(
+                (s.generation, s.held, s.published.is_empty()),
+                (0, true, true),
+                "{name}"
+            );
+        }
+        same(&loaded(&layer).unwrap(), &l);
+        l.held.clear();
+        let layer = layer_of(&l);
+        assert_eq!(layer.components.len(), every_component().len());
+        assert!(layer.components.values().all(|s| !s.held));
+    }
+
+    type Edit<'a> = dyn Fn(&mut ControlLayer) + 'a;
+
+    #[test]
+    fn a_layer_naming_no_real_agent_component_or_entry_is_refused() {
+        let good = layer_of(&full());
+        let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
+        let task = run(1, 2).task.0;
+        let edits: [(&Edit<'_>, &str); 8] = [
+            (
+                &|l| l.cuts.get_mut(&task).unwrap().agent = NO_AGENT.into(),
                 &why,
             ),
-            (vec![], vec![], vec![bad()], &why),
             (
-                vec![cut(1, "hobi", vec![]), cut(1, "hobi", vec![])],
-                vec![],
-                vec![],
-                "two cuts name one task",
+                &|l| {
+                    l.cuts
+                        .get_mut(&task)
+                        .unwrap()
+                        .owed
+                        .insert(format!("helper-{NO_AGENT}-7"));
+                },
+                &why,
+            ),
+            (
+                &|l| {
+                    l.backlog.insert(("egress".into(), NO_AGENT.into()));
+                },
+                &why,
+            ),
+            (
+                &|l| {
+                    l.backlog.insert(("nobody".into(), "hobi".into()));
+                },
+                "nobody names no component",
+            ),
+            (
+                &|l| {
+                    l.components
+                        .insert(format!("agent-{NO_AGENT}-7"), ComponentState::default());
+                },
+                &why,
+            ),
+            (
+                &|l| {
+                    let s = l.components.get_mut("egress").unwrap();
+                    s.published.insert(format!("agent {NO_AGENT}"));
+                },
+                &why,
+            ),
+            (
+                &|l| {
+                    let s = l.components.get_mut("agent-hobi-2001").unwrap();
+                    s.published.insert("user 7".into());
+                },
+                "agent-hobi-2001 holds no entry \"user 7\"",
+            ),
+            (
+                &|l| {
+                    let s = l.components.get_mut("proxy").unwrap();
+                    s.published.insert("user 07".into());
+                },
+                "proxy holds no entry \"user 07\"",
             ),
         ];
-        for (n, (cuts, backlog, held, why)) in cases.into_iter().enumerate() {
-            let rec = CutsRecord {
-                ordinal: 1,
-                cuts,
-                backlog,
-                held,
-            };
-            let said = refusal(CUTS, encode(&rec).unwrap());
+        for (n, (edit, want)) in edits.into_iter().enumerate() {
+            let mut l = good.clone();
+            edit(&mut l);
+            let said = loaded(&l).unwrap_err().to_string();
             assert!(
-                said.contains("control record cuts cannot be read"),
+                said.starts_with("the control layer cannot be read: "),
                 "{said}"
             );
-            assert!(said.contains(why), "case {n}: {said}");
+            assert!(said.contains(want), "case {n}: {said}");
         }
-    }
-
-    #[test]
-    fn a_component_record_naming_no_real_agent_is_refused() {
-        let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
-        for component in [
-            StoredComponent::Agent(NO_AGENT.into(), 7),
-            StoredComponent::Helper(NO_AGENT.into(), 7),
-        ] {
-            let rec = ComponentRecord {
-                component,
-                generation: 1,
-                shared: 1,
-                content: StoredContent::Member(vec![]),
-            };
-            let said = refusal("egress", encode(&rec).unwrap());
-            assert!(said.contains(&why), "{said}");
+        for bad in ["task 01 run 2", "agent x", "Site", "task  run 1"] {
+            let mut l = good.clone();
+            let s = l.components.get_mut("agent-hobi-2001").unwrap();
+            s.published.insert(bad.into());
+            assert!(loaded(&l).is_err(), "{bad}");
         }
     }
 }

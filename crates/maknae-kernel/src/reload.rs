@@ -6,12 +6,12 @@ use maknae_graph::identity::IdentityLayer;
 use maknae_graph::sync::SyncBase;
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// `revision` is the one the candidate's graph is at, or will be persisted at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plan {
-    Unchanged,
+    Unchanged { revision: u64 },
     Persist { revision: u64 },
 }
 
@@ -25,7 +25,9 @@ pub fn plan(
     store_revision: u64,
 ) -> Plan {
     if !layers_differ(persisted.0, next.0) && persisted.1 == Some(next.1) {
-        Plan::Unchanged
+        Plan::Unchanged {
+            revision: store_revision,
+        }
     } else {
         Plan::Persist {
             revision: store_revision.saturating_add(1),
@@ -44,7 +46,7 @@ pub fn plan_candidate<G: Clone, E>(
 ) -> Result<(Plan, G), E> {
     let plan = plan(persisted, next, store_revision);
     let graph = match plan {
-        Plan::Unchanged => current.clone(),
+        Plan::Unchanged { .. } => current.clone(),
         Plan::Persist { revision } => build(revision)?,
     };
     Ok((plan, graph))
@@ -69,25 +71,16 @@ pub fn next_layer(
     (next, released)
 }
 
-/// One reload's turn: refused once shutdown has begun, otherwise run from the
-/// shared store revision, which advances only on `Ok`.
-pub async fn turn<F, Fut>(
-    stopping: bool,
-    revision: &AtomicU64,
-    reload: F,
-) -> Result<Applied, Refusal>
+/// One reload's turn: refused once shutdown has begun.
+pub async fn turn<F, Fut>(stopping: bool, reload: F) -> Result<Applied, Refusal>
 where
-    F: FnOnce(u64) -> Fut,
+    F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Applied, Refusal>>,
 {
     if stopping {
         return Err(Refusal::Shutdown);
     }
-    let r = reload(revision.load(Ordering::Acquire)).await;
-    if let Ok(applied) = &r {
-        revision.store(applied.revision, Ordering::Release);
-    }
-    r
+    reload().await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -189,19 +182,17 @@ pub fn outcome(r: &Result<Applied, Refusal>) -> (&'static str, String, &'static 
 
 pub trait Load {
     type Candidate;
-    /// Load, validate and compile; a `Persist` plan's candidate carries the
-    /// identity graph at that plan's revision.
-    fn load(
-        &self,
-        store_revision: u64,
-    ) -> impl Future<Output = Result<(Plan, Self::Candidate), Refusal>> + Send;
+    /// Load, validate and compile over the stored graph; a `Persist` plan's candidate
+    /// carries the identity graph at that plan's revision.
+    fn load(&self) -> impl Future<Output = Result<(Plan, Self::Candidate), Refusal>> + Send;
 }
 
 pub trait Store {
     type Candidate;
+    /// May rebuild the candidate over a store that moved since it was loaded.
     fn commit(
         &self,
-        candidate: &Self::Candidate,
+        candidate: &mut Self::Candidate,
     ) -> impl Future<Output = Result<Committed, Refusal>> + Send;
 }
 
@@ -215,7 +206,7 @@ pub trait Swap {
 }
 
 pub trait Audit {
-    fn intent(&self, store_revision: u64) -> impl Future<Output = Result<(), Refusal>> + Send;
+    fn intent(&self) -> impl Future<Output = Result<(), Refusal>> + Send;
     fn outcome(&self, r: &Result<Applied, Refusal>) -> impl Future<Output = ()> + Send;
 }
 
@@ -223,7 +214,6 @@ pub trait Audit {
 /// record; every later refusal is recorded as the outcome. `stopped` abandons the
 /// load, never a commit already started.
 pub async fn run_reload<C, L, S, W, A>(
-    store_revision: u64,
     load: &L,
     store: &S,
     swap: &W,
@@ -236,14 +226,13 @@ where
     W: Swap<Candidate = C>,
     A: Audit,
 {
-    audit.intent(store_revision).await?;
-    let applied = apply(store_revision, load, store, swap, stopped).await;
+    audit.intent().await?;
+    let applied = apply(load, store, swap, stopped).await;
     audit.outcome(&applied).await;
     applied
 }
 
 async fn apply<C, L, S, W>(
-    store_revision: u64,
     load: &L,
     store: &S,
     swap: &W,
@@ -254,20 +243,20 @@ where
     S: Store<Candidate = C>,
     W: Swap<Candidate = C>,
 {
-    let (plan, candidate) = tokio::select! {
+    let (plan, mut candidate) = tokio::select! {
         biased;
         () = stopped => return Err(Refusal::Shutdown),
-        loaded = load.load(store_revision) => loaded?,
+        loaded = load.load() => loaded?,
     };
     let applied = match plan {
-        Plan::Unchanged => Applied {
-            revision: store_revision,
+        Plan::Unchanged { revision } => Applied {
+            revision,
             persisted: false,
             durability_error: None,
             checkpoint_error: None,
         },
         Plan::Persist { .. } => {
-            let c = store.commit(&candidate).await?;
+            let c = store.commit(&mut candidate).await?;
             Applied {
                 revision: c.revision,
                 persisted: true,
@@ -396,7 +385,10 @@ mod tests {
             live: r#"{"admin":["root"]}"#.into(),
             conflicts: "[]".into(),
         };
-        assert_eq!(plan((&a, Some(&s("x"))), (&a, &s("x")), 4), Plan::Unchanged);
+        assert_eq!(
+            plan((&a, Some(&s("x"))), (&a, &s("x")), 4),
+            Plan::Unchanged { revision: 4 }
+        );
         assert_eq!(
             plan((&a, Some(&s("x"))), (&a, &s("y")), 4),
             Plan::Persist { revision: 5 }
@@ -411,7 +403,10 @@ mod tests {
     fn the_same_layer_in_any_subject_order_is_unchanged() {
         let a = layer(&[(0, "admin"), (7, "user")]);
         let b = layer(&[(7, "user"), (0, "admin")]);
-        assert_eq!(plan((&a, Some(&sync())), (&b, &sync()), 4), Plan::Unchanged);
+        assert_eq!(
+            plan((&a, Some(&sync())), (&b, &sync()), 4),
+            Plan::Unchanged { revision: 4 }
+        );
     }
 
     #[test]
@@ -466,7 +461,7 @@ mod tests {
             &"current",
             |_| panic!("an unchanged layer builds nothing"),
         );
-        assert_eq!(r, Ok((Plan::Unchanged, "current")));
+        assert_eq!(r, Ok((Plan::Unchanged { revision: 4 }, "current")));
     }
 
     #[test]
@@ -509,24 +504,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_after_shutdown_began_is_refused_without_running() {
-        let revision = AtomicU64::new(3);
-        let r = turn(true, &revision, |_| async { panic!("must not run") }).await;
+        let r = turn(true, || async { panic!("must not run") }).await;
         assert_eq!(r, Err(Refusal::Shutdown));
-        assert_eq!(revision.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test]
-    async fn a_turn_runs_from_the_shared_revision_and_advances_it_only_on_ok() {
-        let revision = AtomicU64::new(3);
-        let r = turn(false, &revision, |from| async move { applied(from + 4) }).await;
-        assert_eq!(r, applied(7));
-        assert_eq!(revision.load(Ordering::Acquire), 7);
-        let refused = turn(false, &revision, |_| async {
-            Err(Refusal::Persist("stale".into()))
-        })
-        .await;
+    async fn a_turn_before_shutdown_answers_what_its_reload_answers() {
+        assert_eq!(turn(false, || async { applied(7) }).await, applied(7));
+        let refused = turn(false, || async { Err(Refusal::Persist("stale".into())) }).await;
         assert_eq!(refused, Err(Refusal::Persist("stale".into())));
-        assert_eq!(revision.load(Ordering::Acquire), 7);
     }
 
     #[tokio::test]
@@ -647,24 +633,24 @@ mod tests {
         }
     }
 
+    /// The store revision the fake loads over.
+    const BASE: u64 = 3;
+
     impl Load for Fake {
         type Candidate = u64;
-        fn load(
-            &self,
-            store_revision: u64,
-        ) -> impl Future<Output = Result<(Plan, u64), Refusal>> + Send {
-            self.log(format!("load {store_revision}"));
-            let r = self.load.clone().unwrap_or(Ok(Plan::Persist {
-                revision: store_revision + 1,
-            }));
+        fn load(&self) -> impl Future<Output = Result<(Plan, u64), Refusal>> + Send {
+            self.log("load".into());
+            let r = self
+                .load
+                .clone()
+                .unwrap_or(Ok(Plan::Persist { revision: BASE + 1 }));
             let hangs = self.load_hangs;
             async move {
                 if hangs {
                     std::future::pending::<()>().await;
                 }
                 r.map(|p| match p {
-                    Plan::Persist { revision } => (p, revision),
-                    Plan::Unchanged => (p, store_revision),
+                    Plan::Persist { revision } | Plan::Unchanged { revision } => (p, revision),
                 })
             }
         }
@@ -672,7 +658,7 @@ mod tests {
 
     impl Store for Fake {
         type Candidate = u64;
-        fn commit(&self, c: &u64) -> impl Future<Output = Result<Committed, Refusal>> + Send {
+        fn commit(&self, c: &mut u64) -> impl Future<Output = Result<Committed, Refusal>> + Send {
             self.log(format!("commit {c}"));
             let r = self.commit.clone().unwrap_or(Ok(committed(*c, None, None)));
             async move { r }
@@ -688,8 +674,8 @@ mod tests {
     }
 
     impl Audit for Fake {
-        fn intent(&self, store_revision: u64) -> impl Future<Output = Result<(), Refusal>> + Send {
-            self.log(format!("intent {store_revision}"));
+        fn intent(&self) -> impl Future<Output = Result<(), Refusal>> + Send {
+            self.log("intent".into());
             let r = if self.fail_intent {
                 Err(Refusal::Audit("sink closed".into()))
             } else {
@@ -705,8 +691,8 @@ mod tests {
         }
     }
 
-    async fn run(f: &Fake, store_revision: u64) -> Result<Applied, Refusal> {
-        run_reload(store_revision, f, f, f, f, std::future::pending()).await
+    async fn run(f: &Fake) -> Result<Applied, Refusal> {
+        run_reload(f, f, f, f, std::future::pending()).await
     }
 
     #[tokio::test]
@@ -717,12 +703,12 @@ mod tests {
         };
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run_reload(3, &f, &f, &f, &f, async {}),
+            run_reload(&f, &f, &f, &f, async {}),
         )
         .await
         .expect("shutdown abandons the load");
         assert_eq!(r, Err(Refusal::Shutdown));
-        assert_eq!(f.calls(), ["intent 3", "load 3", "outcome"]);
+        assert_eq!(f.calls(), ["intent", "load", "outcome"]);
         assert!(f.installed.lock().unwrap().is_empty());
         assert_eq!(*f.outcomes.lock().unwrap(), [Err(Refusal::Shutdown)]);
     }
@@ -730,10 +716,10 @@ mod tests {
     #[tokio::test]
     async fn run_reload_order_is_intent_load_commit_install_outcome() {
         let f = Fake::default();
-        let r = run(&f, 3).await;
+        let r = run(&f).await;
         assert_eq!(
             f.calls(),
-            ["intent 3", "load 3", "commit 4", "install 4", "outcome"]
+            ["intent", "load", "commit 4", "install 4", "outcome"]
         );
         let applied = Applied {
             revision: 4,
@@ -751,8 +737,8 @@ mod tests {
             fail_intent: true,
             ..Fake::default()
         };
-        assert_eq!(run(&f, 3).await, Err(Refusal::Audit("sink closed".into())));
-        assert_eq!(f.calls(), ["intent 3"]);
+        assert_eq!(run(&f).await, Err(Refusal::Audit("sink closed".into())));
+        assert_eq!(f.calls(), ["intent"]);
     }
 
     #[tokio::test]
@@ -761,9 +747,9 @@ mod tests {
             load: Some(Err(Refusal::Load("bad yaml".into()))),
             ..Fake::default()
         };
-        let r = run(&f, 3).await;
+        let r = run(&f).await;
         assert_eq!(r, Err(Refusal::Load("bad yaml".into())));
-        assert_eq!(f.calls(), ["intent 3", "load 3", "outcome"]);
+        assert_eq!(f.calls(), ["intent", "load", "outcome"]);
         assert_eq!(*f.outcomes.lock().unwrap(), [r]);
     }
 
@@ -773,9 +759,9 @@ mod tests {
             commit: Some(Err(Refusal::Persist("stale".into()))),
             ..Fake::default()
         };
-        let r = run(&f, 3).await;
+        let r = run(&f).await;
         assert_eq!(r, Err(Refusal::Persist("stale".into())));
-        assert_eq!(f.calls(), ["intent 3", "load 3", "commit 4", "outcome"]);
+        assert_eq!(f.calls(), ["intent", "load", "commit 4", "outcome"]);
         assert!(f.installed.lock().unwrap().is_empty());
         assert_eq!(*f.outcomes.lock().unwrap(), [r]);
     }
@@ -786,7 +772,7 @@ mod tests {
             commit: Some(Ok(committed(4, None, Some("disk full")))),
             ..Fake::default()
         };
-        let r = run(&f, 3).await;
+        let r = run(&f).await;
         assert_eq!(
             r,
             Ok(Applied {
@@ -806,7 +792,7 @@ mod tests {
             commit: Some(Ok(committed(4, Some("dir sync failed"), None))),
             ..Fake::default()
         };
-        let r = run(&f, 3).await;
+        let r = run(&f).await;
         let applied = Applied {
             revision: 4,
             persisted: true,
@@ -816,21 +802,16 @@ mod tests {
         assert_eq!(r, Ok(applied.clone()));
         assert_eq!(*f.installed.lock().unwrap(), [4]);
         assert_eq!(*f.outcomes.lock().unwrap(), [Ok(applied)]);
-        let revision = AtomicU64::new(3);
-        turn(false, &revision, |_| async { r.clone() })
-            .await
-            .unwrap();
-        assert_eq!(revision.load(Ordering::Acquire), 4);
     }
 
     #[tokio::test]
     async fn unchanged_plan_skips_commit_and_installs_the_recompiled_snapshot() {
         let f = Fake {
-            load: Some(Ok(Plan::Unchanged)),
+            load: Some(Ok(Plan::Unchanged { revision: BASE })),
             ..Fake::default()
         };
-        let r = run(&f, 3).await;
-        assert_eq!(f.calls(), ["intent 3", "load 3", "install 3", "outcome"]);
+        let r = run(&f).await;
+        assert_eq!(f.calls(), ["intent", "load", "install 3", "outcome"]);
         assert_eq!(
             r,
             Ok(Applied {
@@ -848,7 +829,7 @@ mod tests {
             commit: Some(Ok(committed(8, None, Some("checkpoint refused")))),
             ..Fake::default()
         };
-        let first = run(&f, 3).await.unwrap();
+        let first = run(&f).await.unwrap();
         assert_eq!(f.installed.lock().unwrap().last(), Some(&4));
         assert_eq!(first.revision, 8);
     }

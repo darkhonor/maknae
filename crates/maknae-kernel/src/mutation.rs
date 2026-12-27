@@ -1966,10 +1966,7 @@ mod tests {
         retired: Arc<std::sync::atomic::AtomicBool>,
     }
     fn stoppable() -> Stoppable {
-        let desired = Arc::new(
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-                .unwrap(),
-        );
+        let desired = crate::desired::Desired::in_memory(1).unwrap();
         let store = Arc::new(crate::task::TaskStore::new().with_cut_log(desired.clone()));
         let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();

@@ -255,10 +255,7 @@ fn world_under(
     ));
     let clock = Arc::new(ManualClock::at(T0));
     let blobs = MemTaskBlobs::default();
-    let desired = Arc::new(
-        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), 1)
-            .expect("an empty control store"),
-    );
+    let desired = maknae_kernel::desired::Desired::in_memory(1).expect("an empty control store");
     let tasks = Arc::new(
         TaskStore::open(Box::new(blobs.clone()), clock.clone())
             .expect("an empty store")

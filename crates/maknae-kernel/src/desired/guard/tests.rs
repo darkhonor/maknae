@@ -5,7 +5,6 @@ use maknae_proto::Tasker;
 use super::*;
 use crate::enrollment::{Containing, FixedEnrollment};
 use crate::task::CitedTask;
-use crate::task_store::MemTaskBlobs;
 use crate::test_fixtures::Swap;
 
 const HOBI: u32 = 2001;
@@ -31,7 +30,7 @@ struct Fx {
 }
 
 fn fx() -> Fx {
-    let desired = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 1).unwrap());
+    let desired = Desired::in_memory(1).unwrap();
     let tasks = Arc::new(TaskStore::new().with_cut_log(desired.clone()));
     let view = Arc::new(Swap::over(enrolled()));
     let guards = Guards::new(Arc::clone(&desired), Arc::clone(&tasks), view.clone());
@@ -328,7 +327,7 @@ impl EnrollmentView for FinishesOnRead {
 
 #[tokio::test(start_paused = true)]
 async fn a_removal_that_finishes_between_the_guards_reads_still_trips_it() {
-    let desired = Arc::new(Desired::open(Box::new(MemTaskBlobs::default()), 1).unwrap());
+    let desired = Desired::in_memory(1).unwrap();
     let tasks = Arc::new(TaskStore::new().with_cut_log(desired.clone()));
     let removing = desired
         .stop_before_removal(

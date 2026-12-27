@@ -60,12 +60,10 @@ fn free() -> Guard {
 
 /// A guard on `cited` over `tasks`, linked to no control store.
 fn on_task(tasks: &Arc<TaskStore>, cited: &CitedTask) -> Guard {
-    let desired =
-        crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-            .unwrap();
+    let desired = crate::desired::Desired::in_memory(1).unwrap();
     let hobi = maknae_config::AgentId::parse("hobi").unwrap();
     let view = FixedEnrollment([(hobi.clone(), 2001)].into());
-    let guards = Guards::new(Arc::new(desired), Arc::clone(tasks), Arc::new(view));
+    let guards = Guards::new(desired, Arc::clone(tasks), Arc::new(view));
     guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(cited)))
 }
 
@@ -367,10 +365,7 @@ async fn unenrolled_while_a_tool_runs(
     BTreeSet<crate::desired::Component>,
 ) {
     use crate::desired::link::{Links, Members};
-    let desired = Arc::new(
-        crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-            .unwrap(),
-    );
+    let desired = crate::desired::Desired::in_memory(1).unwrap();
     let tasks = Arc::new(
         TaskStore::open(
             Box::new(crate::task_store::MemTaskBlobs::default()),
@@ -2137,10 +2132,7 @@ fn containing(uids: &[u32]) -> crate::enrollment::Containing<FixedEnrollment> {
 }
 
 fn ctl() -> Ctl {
-    let desired = Arc::new(
-        crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-            .unwrap(),
-    );
+    let desired = crate::desired::Desired::in_memory(1).unwrap();
     let tasks = Arc::new(TaskStore::new().with_cut_log(desired.clone()));
     let view = Arc::new(crate::test_fixtures::Swap::over(enrolled()));
     let guards = Guards::new(Arc::clone(&desired), Arc::clone(&tasks), view.clone());

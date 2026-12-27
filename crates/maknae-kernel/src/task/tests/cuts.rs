@@ -1,7 +1,7 @@
 //! Every place a `Working` record leaves that state marks and cuts it in one section,
 //! and no record leaves `Working` on disk before its cut is stored.
 use super::*;
-use crate::desired::{Component, Desired};
+use crate::desired::{Component, Desired, Initiator, MemControl};
 use crate::task_store::{name_of, Fail, ManualClock, MemTaskBlobs, SystemClock};
 use maknae_proto::desired::{Ack, Applied};
 
@@ -306,6 +306,35 @@ fn a_failed_cut_write_sends_the_order_and_leaves_the_record_working() {
 }
 
 #[test]
+fn a_graph_at_its_bound_leaves_the_record_working_and_still_sends_the_order() {
+    let tasks = MemTaskBlobs::default();
+    let (cuts, desired) = control();
+    desired.reconcile([Component::Egress].into());
+    let store = over_control(&tasks, &desired);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    let bound = maknae_state::store::StoreError::TooLarge {
+        bytes: maknae_state::store::MAX_STORE_BYTES + 1,
+        max: maknae_state::store::MAX_STORE_BYTES,
+    };
+    cuts.fail(Some(StoreError::Io(format!(
+        "the control layer is not stored: {bound}"
+    ))));
+    let refused = store.stop(&t, &Tasker::Uid(BOB));
+    assert!(
+        matches!(&refused, Err(TaskRefusal::Store(why)) if why.contains("over its bound")),
+        "{refused:?}"
+    );
+    assert_eq!(on_disk(&tasks, &t), Some(TaskState::Working));
+    desired.refresh(&store, &three());
+    assert_eq!(
+        desired.member(&Component::Egress).unwrap().borrow().stopped,
+        [maknae_proto::desired::Resource::Task(run(t, 1))],
+        "the order is sent"
+    );
+    assert_eq!(cuts.layer(), maknae_graph::control::ControlLayer::default());
+}
+
+#[test]
 fn a_kernel_stopped_before_the_cut_is_stored_decides_the_end_again_on_start() {
     let f = fx();
     let by_stop = working_task(&f.store, Tasker::Uid(BOB));
@@ -350,9 +379,9 @@ fn a_kernel_stopped_before_the_cut_is_stored_decides_the_end_again_on_start() {
     assert_eq!(log.stored(&by_lease), [Some(TaskState::Working)]);
 }
 
-pub(super) fn control() -> (MemTaskBlobs, Arc<Desired>) {
-    let blobs = MemTaskBlobs::default();
-    let desired = Arc::new(Desired::open(Box::new(blobs.clone()), 1).unwrap());
+pub(super) fn control() -> (MemControl, Arc<Desired>) {
+    let blobs = MemControl::default();
+    let desired = Desired::over(&blobs, 1).unwrap();
     (blobs, desired)
 }
 
@@ -387,7 +416,7 @@ fn a_kernel_stopped_between_the_cut_write_and_the_close_write_closes_the_task_on
     assert_eq!(desired.stored_cuts(), [(run(t, 1), stopped())]);
     tasks.stick(None);
 
-    let desired = Arc::new(Desired::open(Box::new(cuts.clone()), 2).unwrap());
+    let desired = Desired::over(&cuts, 2).unwrap();
     assert_eq!(
         desired.stored_cuts(),
         [(run(t, 1), stopped())],
@@ -418,7 +447,7 @@ fn a_stored_cut_for_an_earlier_run_does_not_mark_the_resumed_task_on_start() {
         [(run(t, 1), CutCause::Hold(Contained::Tasker))]
     );
 
-    let desired = Arc::new(Desired::open(Box::new(cuts), 2).unwrap());
+    let desired = Desired::over(&cuts, 2).unwrap();
     let store = over_control(&tasks, &desired);
     store.mark_stored_cuts(&desired.stored_cuts());
     assert!(store.due(64).is_empty());
@@ -436,7 +465,7 @@ fn at_boot_the_stored_cause_wins_over_a_containment_lifted_meanwhile() {
     assert_eq!(on_disk(&tasks, &t), Some(TaskState::Working));
     tasks.stick(None);
 
-    let desired = Arc::new(Desired::open(Box::new(cuts), 2).unwrap());
+    let desired = Desired::over(&cuts, 2).unwrap();
     let store = over_control(&tasks, &desired);
     store.mark_stored_cuts(&desired.stored_cuts());
     store.mark_unenrolled(&containing(&[]));
@@ -460,6 +489,7 @@ fn booted_with(cause: CutCause) -> (TaskStore, TaskId, TaskId, TaskId) {
             run: run(t1, 1),
             agent: id("hobi"),
             cause,
+            by: crate::desired::Initiator::Kernel,
         }])
         .unwrap();
     let store = over_control(&tasks, &desired);
@@ -859,6 +889,7 @@ fn a_run_is_cut_once() {
         run: run(t, 1),
         agent: id("hobi"),
         cause: stopped(),
+        by: crate::desired::Initiator::Kernel,
     };
     desired.store(std::slice::from_ref(&cut)).unwrap();
     let facts = StopFacts {
@@ -893,11 +924,11 @@ fn a_stop_retried_after_its_cut_was_refused_stores_the_cut_before_the_close() {
     let (cuts, desired) = control();
     let store = over_control(&tasks, &desired);
     let t = working_task(&store, Tasker::Uid(BOB));
-    cuts.fail(Some(Fail::Every));
+    cuts.fail(Some(StoreError::Io("disk".into())));
     assert!(store.stop(&t, &Tasker::Uid(BOB)).is_err());
     cuts.fail(None);
     store.stop(&t, &Tasker::Uid(BOB)).unwrap();
-    let reopened = Desired::open(Box::new(cuts), 2).unwrap();
+    let reopened = Desired::over(&cuts, 2).unwrap();
     assert_eq!(reopened.stored_cuts(), [(run(t, 1), stopped())]);
 }
 
@@ -921,7 +952,7 @@ fn a_stop_of_a_task_another_site_marked_stores_every_cut_before_the_close() {
     store.mark_unenrolled(&view(&[]));
     store.stop(&t, &Tasker::Uid(BOB)).unwrap();
     desired.refresh(&store, &three());
-    let reopened = Desired::open(Box::new(cuts), 2).unwrap();
+    let reopened = Desired::over(&cuts, 2).unwrap();
     assert_eq!(reopened.stored_cuts(), [(run(t, 1), stopped())]);
     assert_eq!(closed(&store, &t), Some(TaskClose::Stopped));
 }
@@ -962,7 +993,7 @@ fn parent_and_sub(store: &TaskStore) -> (TaskId, TaskId) {
 fn closing_runs(store: &TaskStore, id: &TaskId) -> Vec<TaskRun> {
     let mut cut: Vec<TaskRun> = store
         .held()
-        .closing_cuts(id, stopped())
+        .closing_cuts(id, stopped(), Initiator::Kernel)
         .into_iter()
         .map(|c| c.run)
         .collect();

@@ -25,6 +25,7 @@ mod diag;
 mod egress;
 mod egress_socket;
 mod enrollment;
+mod graph_writer;
 mod groupres;
 mod handler;
 mod host_env;

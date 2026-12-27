@@ -119,6 +119,9 @@ files = [
   "crates/maknae-kernel/src/desired.rs",
   "crates/maknae-kernel/src/desired/project.rs",
   "crates/maknae-kernel/src/desired/store.rs",
+  # #881: the one writer of the kernel graph store; a wrong arm commits a graph built on a
+  # stale revision and drops a stored cut, or marks a cut saved that never persisted.
+  "crates/maknae-kernel/src/graph_writer.rs",
   # #875: the standing link to each member and which of them still answer; a wrong arm
   # drops a link that still owes a cut, or reports a silent member as answering.
   "crates/maknae-kernel/src/desired/link.rs",

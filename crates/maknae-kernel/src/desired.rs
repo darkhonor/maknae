@@ -1,7 +1,8 @@
 //! Desired state (#875): what each component must hold stopped, under its own generation,
-//! published to a watch per component; the cuts and generations are kept in the control store.
+//! published to a watch per component; the cuts and generations are kept in the kernel graph's
+//! control layer.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use maknae_config::AgentId;
@@ -13,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::enrollment::EnrollmentView;
 use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
-use crate::task_store::{StoreError, TaskBlobs};
+use crate::task_store::StoreError;
 
 #[cfg(any(test, feature = "test-support"))]
 mod for_test;
@@ -31,7 +32,10 @@ pub use for_test::{
 pub use link::{StandingDial, StandingIo};
 pub use project::{project, Projection};
 pub use status::{Status, Transition};
-pub use store::{CONTROL, CONTROL_RECORD_MAX};
+pub use store::Initiator;
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+pub use store::MemControl;
+pub(crate) use store::{loaded, ControlSource, ControlStore, Loaded, Unsaved};
 
 /// `effect`'s output, unless `guard` trips first, which drops `effect`.
 pub(crate) async fn unless_tripped<F: std::future::Future>(
@@ -341,9 +345,11 @@ struct Inner {
     facts: StopFacts,
     published: BTreeMap<Component, Published>,
     stored: BTreeMap<Component, store::Stored>,
-    cuts_version: u64,
-    cuts_saved: u64,
-    dirty: BTreeSet<Component>,
+    /// Moved by every change to what the control layer holds.
+    version: u64,
+    saved: u64,
+    /// The version of the latest change a person caused that is not yet saved.
+    person: Option<u64>,
     acked: BTreeMap<AgentId, AckedStops>,
     /// Each component published since the recorder last read it.
     unrecorded: BTreeMap<Component, Unrecorded>,
@@ -352,8 +358,8 @@ struct Inner {
 }
 
 impl Inner {
-    fn changed_cuts(&mut self) {
-        self.cuts_version += 1;
+    fn changed(&mut self) {
+        self.version += 1;
     }
 
     fn owed_by(&self, agent: &AgentId) -> BTreeSet<Component> {
@@ -388,7 +394,11 @@ impl Inner {
             owed,
         };
         self.cuts.insert(new.run.task, cut);
-        self.changed_cuts();
+        self.changed();
+        match new.by {
+            Initiator::Person => self.person = Some(self.version),
+            Initiator::Kernel => {}
+        }
         true
     }
 
@@ -411,7 +421,7 @@ impl Inner {
                 cut.owed.remove(&c);
             }
             self.backlog.0.insert((c, agent));
-            self.changed_cuts();
+            self.changed();
         }
     }
 
@@ -449,7 +459,7 @@ impl Inner {
             .expect("the component was published above")
             .offer(epoch, c, next, &mut self.generations);
         if let Some(change) = &change {
-            self.dirty.insert(c.clone());
+            self.changed();
             let read = change.generation.saturating_sub(1);
             let u = self.unrecorded.entry(c.clone()).or_insert(Unrecorded {
                 read,
@@ -519,10 +529,8 @@ impl Inner {
 pub struct Desired {
     epoch: u64,
     state: Mutex<Inner>,
-    blobs: Box<dyn TaskBlobs>,
+    store: Box<dyn ControlStore>,
     refreshing: Mutex<()>,
-    cut_writer: Mutex<()>,
-    component_writer: Mutex<()>,
     kernel: watch::Sender<Arc<Vec<Resource>>>,
     wake: tokio::sync::Notify,
     unsaved: tokio::sync::Notify,
@@ -533,10 +541,10 @@ pub struct Desired {
 }
 
 impl Desired {
-    /// Loads every stored component and cut; a blob that cannot be read or decoded
-    /// refuses the open.
-    pub fn open(blobs: Box<dyn TaskBlobs>, epoch: u64) -> Result<Self, StoreError> {
-        let loaded = store::load(&*blobs)?;
+    /// Loads every stored component and cut; a control layer that cannot be read refuses
+    /// the open.
+    pub(crate) fn open(store: Box<dyn ControlStore>, epoch: u64) -> Result<Self, StoreError> {
+        let loaded = store.load()?;
         let mut inner = Inner {
             held: loaded.held,
             cuts: loaded.cuts,
@@ -554,10 +562,8 @@ impl Desired {
         Ok(Desired {
             epoch,
             state: Mutex::new(inner),
-            blobs,
+            store,
             refreshing: Mutex::new(()),
-            cut_writer: Mutex::new(()),
-            component_writer: Mutex::new(()),
             kernel,
             wake: tokio::sync::Notify::new(),
             unsaved: tokio::sync::Notify::new(),
@@ -566,6 +572,25 @@ impl Desired {
             status: Arc::default(),
             site: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Gives `self` to its store as the source of every commit.
+    pub(crate) fn serve(self: &Arc<Self>) {
+        let source: Weak<dyn ControlSource> = Arc::downgrade(self) as Weak<Desired>;
+        self.store.serve(source);
+    }
+
+    /// Opened over an empty store in memory, and served.
+    #[cfg(any(test, feature = "hermetic-test-seam"))]
+    pub fn in_memory(epoch: u64) -> Result<Arc<Self>, StoreError> {
+        Self::over(&MemControl::default(), epoch)
+    }
+
+    #[cfg(any(test, feature = "hermetic-test-seam"))]
+    pub fn over(store: &MemControl, epoch: u64) -> Result<Arc<Self>, StoreError> {
+        let d = Arc::new(Self::open(Box::new(store.clone()), epoch)?);
+        d.serve();
+        Ok(d)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -675,7 +700,7 @@ impl Desired {
                 }
             }
             if !dropped.is_empty() || !added.is_empty() {
-                inner.changed_cuts();
+                inner.changed();
             }
             let gone: Vec<Component> = inner
                 .published
@@ -687,7 +712,7 @@ impl Desired {
             for c in gone {
                 inner.published.remove(&c);
                 inner.stored.remove(&c);
-                inner.dirty.insert(c);
+                inner.changed();
             }
             inner.held = held;
             inner.fold();
@@ -728,7 +753,7 @@ impl Desired {
                 inner.cuts.remove(task);
             }
             if !landed.is_empty() {
-                inner.changed_cuts();
+                inner.changed();
             }
             inner.facts = facts;
             let changes = inner.publish_held(self.epoch);
@@ -837,7 +862,7 @@ impl Desired {
                 let p = inner.published(epoch, c);
                 p.generation = to;
                 p.send(epoch, c);
-                inner.dirty.insert(c.clone());
+                inner.changed();
                 Acked::Passed { to }
             } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
                 p.applied = generation;
@@ -865,7 +890,7 @@ impl Desired {
                 if n == 0 {
                     return Acked::Kept;
                 }
-                inner.changed_cuts();
+                inner.changed();
                 let cuts: Vec<Cut> = inner.cuts.values().cloned().collect();
                 inner.publish_to(epoch, c, &cuts);
                 Acked::Retired(n)
@@ -998,64 +1023,10 @@ impl Desired {
         self.wake.notify_one();
     }
 
-    fn save_cuts(&self) -> Result<(), StoreError> {
-        let _w = self
-            .cut_writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (version, plain) = {
-            let inner = self.lock();
-            if inner.cuts_saved >= inner.cuts_version {
-                return Ok(());
-            }
-            let plain =
-                store::encode_cuts(inner.ordinal, &inner.cuts, &inner.backlog, &inner.held)?;
-            (inner.cuts_version, plain)
-        };
-        self.blobs.save(store::CUTS, &plain)?;
-        let mut inner = self.lock();
-        inner.cuts_saved = inner.cuts_saved.max(version);
-        Ok(())
-    }
-
-    /// Writes every component published since its last write, and the cuts; what fails
-    /// stays unsaved for the next call.
+    /// Commits what the control layer holds that is not yet saved; what fails stays unsaved
+    /// for the next call.
     pub fn save(&self) -> Result<(), StoreError> {
-        let cuts = self.save_cuts();
-        let _w = self
-            .component_writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (dirty, gone, shared): (Vec<(Component, u64, Projection)>, Vec<Component>, u64) = {
-            let mut inner = self.lock();
-            let (kept, gone): (Vec<Component>, Vec<Component>) = std::mem::take(&mut inner.dirty)
-                .into_iter()
-                .partition(|c| inner.published.contains_key(c));
-            let dirty = kept
-                .into_iter()
-                .filter_map(|c| {
-                    let p = inner.published.get(&c)?;
-                    Some((c, p.generation, p.content.clone()))
-                })
-                .collect();
-            (dirty, gone, inner.generations)
-        };
-        let mut failed = None;
-        for c in gone {
-            if let Err(e) = self.blobs.delete(&c.name()) {
-                self.lock().dirty.insert(c);
-                failed.get_or_insert(e);
-            }
-        }
-        for (c, generation, content) in dirty {
-            let written = store::encode_component(&c, (generation, shared), &content)
-                .and_then(|plain| self.blobs.save(&c.name(), &plain));
-            if let Err(e) = written {
-                self.lock().dirty.insert(c);
-                failed.get_or_insert(e);
-            }
-        }
-        cuts.and(failed.map_or(Ok(()), Err))
+        self.store.commit()
     }
 
     /// The refresher: a pass on every stop, every retirement and every poll period; the
@@ -1089,11 +1060,15 @@ impl Desired {
             match (saved, failing) {
                 (Ok(Ok(())), _) => failing = false,
                 (Ok(Err(e)), false) => {
-                    eprintln!("maknaed: control store not written, retried each tick: {e}");
+                    crate::run::journal(format!(
+                        "maknaed: control state not committed, retried each tick: {e}"
+                    ));
                     failing = true;
                 }
                 (Err(e), false) => {
-                    eprintln!("maknaed: control store write did not finish: {e}");
+                    crate::run::journal(format!(
+                        "maknaed: control state commit did not finish: {e}"
+                    ));
                     failing = true;
                 }
                 (Ok(Err(_)) | Err(_), true) => {}
@@ -1118,7 +1093,7 @@ impl CutLog for Desired {
                 inner.insert(cut);
             }
         }
-        self.save_cuts()
+        self.store.commit()
     }
 
     /// A report is taken only while its run works, so every stop of `task` that `agent`
@@ -1126,6 +1101,49 @@ impl CutLog for Desired {
     fn reported(&self, agent: &AgentId, task: TaskId) {
         if let Some(acked) = self.lock().acked.get_mut(agent) {
             acked.runs.retain(|(r, _)| r.task != task);
+        }
+    }
+}
+
+impl ControlSource for Desired {
+    fn layer(&self) -> Option<Unsaved> {
+        let inner = self.lock();
+        if inner.version <= inner.saved {
+            return None;
+        }
+        let loaded = Loaded {
+            components: inner
+                .published
+                .iter()
+                .map(|(c, p)| {
+                    let stored = store::Stored {
+                        generation: p.generation,
+                        content: p.content.clone(),
+                    };
+                    (c.clone(), stored)
+                })
+                .collect(),
+            cuts: inner.cuts.clone(),
+            backlog: inner.backlog.clone(),
+            ordinal: inner.ordinal,
+            generations: inner.generations,
+            held: inner.held.clone(),
+        };
+        Some(Unsaved {
+            layer: store::layer_of(&loaded),
+            version: inner.version,
+            by: match inner.person {
+                Some(_) => Initiator::Person,
+                None => Initiator::Kernel,
+            },
+        })
+    }
+
+    fn saved(&self, version: u64) {
+        let mut inner = self.lock();
+        inner.saved = inner.saved.max(version);
+        if inner.person.is_some_and(|p| p <= version) {
+            inner.person = None;
         }
     }
 }

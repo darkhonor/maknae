@@ -1178,17 +1178,13 @@ mod tests {
         async fn a_reach_frame_for_a_contained_submitter_is_not_sent() {
             let mut bindings = [git(GH, "o/r", None)];
             let mut w = World::new(each(|| seen(None, &[], false)));
-            let desired = crate::desired::Desired::open(
-                Box::new(crate::task_store::MemTaskBlobs::default()),
-                1,
-            )
-            .unwrap();
+            let desired = crate::desired::Desired::in_memory(1).unwrap();
             let view = crate::enrollment::Containing(
                 crate::enrollment::FixedEnrollment(Default::default()),
                 [SUBMITTER].into(),
             );
             w.guards = Guards::new(
-                Arc::new(desired),
+                desired,
                 Arc::new(crate::task::TaskStore::new()),
                 Arc::new(view),
             );
@@ -1218,13 +1214,7 @@ mod tests {
                 observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
             }));
             w.guards = Guards::new(
-                Arc::new(
-                    crate::desired::Desired::open(
-                        Box::new(crate::task_store::MemTaskBlobs::default()),
-                        1,
-                    )
-                    .unwrap(),
-                ),
+                crate::desired::Desired::in_memory(1).unwrap(),
                 Arc::new(crate::task::TaskStore::new()),
                 view,
             );
@@ -1256,13 +1246,7 @@ mod tests {
             }));
             w.submitter = vec![app("submitter")];
             w.guards = Guards::new(
-                Arc::new(
-                    crate::desired::Desired::open(
-                        Box::new(crate::task_store::MemTaskBlobs::default()),
-                        1,
-                    )
-                    .unwrap(),
-                ),
+                crate::desired::Desired::in_memory(1).unwrap(),
                 Arc::new(crate::task::TaskStore::new()),
                 view,
             );

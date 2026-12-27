@@ -1358,15 +1358,10 @@ mod tests {
         let store = Arc::new(crate::task::TaskStore::new());
         let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
         let hobi = AgentId::parse("hobi").unwrap();
-        let desired =
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-                .unwrap();
+        let desired = crate::desired::Desired::in_memory(1).unwrap();
         let view = crate::enrollment::FixedEnrollment([(hobi.clone(), 2001)].into());
-        let guards = crate::desired::guard::Guards::new(
-            Arc::new(desired),
-            Arc::clone(&store),
-            Arc::new(view),
-        );
+        let guards =
+            crate::desired::guard::Guards::new(desired, Arc::clone(&store), Arc::new(view));
         let mut guard = guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(&cited)));
         let asker = Asker {
             uid: 2001,
@@ -1488,10 +1483,7 @@ mod tests {
     async fn a_web_identity_is_not_released_once_its_runs_cut_has_retired() {
         use tokio::io::AsyncReadExt;
         let (_g, pdp) = pdp();
-        let desired = Arc::new(
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-                .unwrap(),
-        );
+        let desired = crate::desired::Desired::in_memory(1).unwrap();
         let store = Arc::new(crate::task::TaskStore::new().with_cut_log(desired.clone()));
         let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
         let hobi = AgentId::parse("hobi").unwrap();

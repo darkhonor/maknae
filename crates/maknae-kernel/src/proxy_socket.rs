@@ -1088,10 +1088,7 @@ mod tests {
         }
         let pdp = Arc::new(pdp);
         let identities = Arc::new(ProxyIdentities::new(64, 64));
-        let desired = Arc::new(
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-                .unwrap(),
-        );
+        let desired = crate::desired::Desired::in_memory(1).unwrap();
         let tasks = Arc::new(crate::task::TaskStore::new().with_cut_log(desired.clone()));
         let view = Arc::new(crate::test_fixtures::Swap::over(enrolled()));
         let channel = ProxyChannel::new(

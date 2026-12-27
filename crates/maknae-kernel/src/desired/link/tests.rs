@@ -1,11 +1,11 @@
 //! Standing links over fake members on in-memory duplexes, under paused time.
 use super::*;
 use crate::desired::status::Transition;
-use crate::desired::RECEIVED_AHEAD_MAX;
+use crate::desired::{MemControl, RECEIVED_AHEAD_MAX};
 use crate::enrollment::{EnrollmentView, FixedEnrollment};
 use crate::launch_order::{HelperTarget, LaunchError, LaunchTarget, RunnerTarget};
 use crate::task::{CutCause, NewCut, StopFacts};
-use crate::task_store::{MemTaskBlobs, TaskBlobs};
+
 use maknae_config::AgentId;
 use maknae_proto::desired::{TaskRun, CONTROL_MISSED_MAX};
 use maknae_proto::{TaskClose, TaskId};
@@ -43,6 +43,7 @@ fn cut_of(n: u32) -> NewCut {
         run: run(n),
         agent: id("hobi"),
         cause: CutCause::Close(TaskClose::Stopped),
+        by: crate::desired::Initiator::Kernel,
     }
 }
 
@@ -188,13 +189,12 @@ struct Kit {
 
 impl Kit {
     fn over(
-        desired: Desired,
+        desired: Arc<Desired>,
         view: Arc<dyn EnrollmentView>,
         wanting: Arc<dyn Wanting>,
         dialing: Option<Arc<dyn Dialing>>,
     ) -> Kit {
         let (tx, notes) = Notes::channel();
-        let desired = Arc::new(desired);
         let links = Links::new(
             Arc::clone(&desired),
             Arc::new(TaskStore::new()),
@@ -243,8 +243,8 @@ impl Kit {
     }
 }
 
-fn fresh() -> Desired {
-    Desired::open(Box::new(MemTaskBlobs::default()), EPOCH).unwrap()
+fn fresh() -> Arc<Desired> {
+    Desired::in_memory(EPOCH).unwrap()
 }
 
 fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<Fixed> {
@@ -257,7 +257,7 @@ fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<Fixed> {
 }
 
 impl Kit {
-    fn fixed(desired: Desired, view: Arc<dyn EnrollmentView>, fixed: Arc<Fixed>) -> Kit {
+    fn fixed(desired: Arc<Desired>, view: Arc<dyn EnrollmentView>, fixed: Arc<Fixed>) -> Kit {
         Kit::over(desired, view, Arc::clone(&fixed) as _, Some(fixed))
     }
 }
@@ -1142,9 +1142,9 @@ async fn a_reload_that_changes_no_component_restarts_no_link() {
 }
 
 /// A control store left by a kernel that linked `c` and published one cut it still owes.
-fn stored_owed_by(c: &Component) -> MemTaskBlobs {
-    let blobs = MemTaskBlobs::default();
-    let d = Desired::open(Box::new(blobs.clone()), EPOCH).unwrap();
+fn stored_owed_by(c: &Component) -> MemControl {
+    let blobs = MemControl::default();
+    let d = Desired::over(&blobs, EPOCH).unwrap();
     d.reconcile([c.clone()].into());
     d.publish(&working(1), vec![cut_of(1)]);
     d.save().unwrap();
@@ -1155,8 +1155,8 @@ fn stored_owed_by(c: &Component) -> MemTaskBlobs {
 async fn a_component_not_present_at_boot_has_everything_stored_for_it_dropped() {
     let runner = Component::Runner(Audience::Agents);
     let blobs = stored_owed_by(&runner);
-    assert!(blobs.names().unwrap().contains(&runner.name()));
-    let desired = Desired::open(Box::new(blobs.clone()), EPOCH + 1).unwrap();
+    assert!(blobs.layer().components.contains_key(&runner.name()));
+    let desired = Desired::over(&blobs, EPOCH + 1).unwrap();
     assert!(desired.owes(&runner));
     let k = Kit::fixed(desired, nobody(), fixed(&[]));
     k.links.follow();
@@ -1165,8 +1165,8 @@ async fn a_component_not_present_at_boot_has_everything_stored_for_it_dropped() 
     assert!(!k.desired.owes(&runner));
     assert!(!k.desired.published_for_test().contains(&runner));
     k.desired.save().unwrap();
-    assert!(!blobs.names().unwrap().contains(&runner.name()));
-    let again = Desired::open(Box::new(blobs.clone()), EPOCH + 2).unwrap();
+    assert!(!blobs.layer().components.contains_key(&runner.name()));
+    let again = Desired::over(&blobs, EPOCH + 2).unwrap();
     assert!(!again.held().contains(&runner));
     assert!(!again.owes(&runner));
 }
@@ -1360,7 +1360,7 @@ async fn silent_member_lost_on_time() {
     let ctl = crate::desired::control_for_test(
         Arc::new(TaskStore::new()),
         nobody(),
-        Arc::new(fresh()),
+        fresh(),
         [(Component::Egress, dial as Arc<dyn StandingDial>)].into(),
     );
     let lost_at = CONTROL_POLL_EVERY * CONTROL_MISSED_MAX;
@@ -1381,7 +1381,7 @@ async fn recovery_recorded_on_the_answer() {
     let ctl = crate::desired::control_for_test(
         Arc::new(TaskStore::new()),
         nobody(),
-        Arc::new(fresh()),
+        fresh(),
         [(
             Component::Egress,
             Arc::clone(&dial) as Arc<dyn StandingDial>,
@@ -1603,7 +1603,7 @@ fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
         other_done: std::sync::Mutex::new(other_done),
     });
     let (tx, _notes) = Notes::channel();
-    let desired = Arc::new(fresh());
+    let desired = fresh();
     let links = Arc::new(Links::new(
         Arc::clone(&desired),
         Arc::new(TaskStore::new()),

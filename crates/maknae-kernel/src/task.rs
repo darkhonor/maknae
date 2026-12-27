@@ -12,6 +12,7 @@ use maknae_proto::{
 };
 use maknae_security::Authorizer;
 
+use crate::desired::Initiator;
 use crate::enrollment::{EnrollmentView, Load};
 use crate::task_store::{
     encode, name_of, ordinal_key, BootFinding, Clock, Counters, Hot, RootTasker, StoreError,
@@ -131,6 +132,7 @@ pub struct NewCut {
     pub run: TaskRun,
     pub agent: AgentId,
     pub cause: CutCause,
+    pub by: Initiator,
 }
 
 /// Where cuts are stored; a record leaves `Working` on disk only once its cut is.
@@ -568,12 +570,12 @@ impl Held {
     /// Marks `id` with `cause` and cuts its run if it is `Working` and was not marked; a
     /// close also ends every open task under that run, to any depth. Returns the cuts, also
     /// queued in the outbox.
-    fn mark_and_cut(&mut self, id: &TaskId, cause: CutCause) -> Vec<NewCut> {
+    fn mark_and_cut(&mut self, id: &TaskId, cause: CutCause, by: Initiator) -> Vec<NewCut> {
         let unmarked = !self.closing.contains_key(id) && !self.holding.contains_key(id);
-        self.mark(id, cause, unmarked)
+        self.mark(id, cause, unmarked, by)
     }
 
-    fn mark(&mut self, id: &TaskId, cause: CutCause, cut: bool) -> Vec<NewCut> {
+    fn mark(&mut self, id: &TaskId, cause: CutCause, cut: bool, by: Initiator) -> Vec<NewCut> {
         let Some(rec) = self.tasks.get(id) else {
             return Vec::new();
         };
@@ -585,13 +587,14 @@ impl Held {
                 run: TaskRun { task: *id, run },
                 agent,
                 cause,
+                by,
             });
         }
         match cause {
             CutCause::Close(close) => {
                 self.closing.insert(*id, close);
                 self.cut_outbox.extend(cuts.iter().cloned());
-                cuts.extend(self.end_under(*id, run));
+                cuts.extend(self.end_under(*id, run, by));
             }
             CutCause::Hold(who) => {
                 self.holding.insert(*id, who);
@@ -603,7 +606,7 @@ impl Held {
 
     /// Marks each open task given under `id`'s run `run`, and theirs, `ParentEnded`, and
     /// cuts each `Working` one. Returns the cuts, also queued in the outbox.
-    fn end_under(&mut self, id: TaskId, run: u64) -> Vec<NewCut> {
+    fn end_under(&mut self, id: TaskId, run: u64, by: Initiator) -> Vec<NewCut> {
         let mut cuts = Vec::new();
         let mut under = vec![(id, run)];
         while let Some((parent, start)) = under.pop() {
@@ -631,6 +634,7 @@ impl Held {
                         },
                         agent,
                         cause: CutCause::Close(TaskClose::ParentEnded),
+                        by,
                     });
                 }
                 under.push((sub, starts));
@@ -641,7 +645,7 @@ impl Held {
     }
 
     /// The cut `id`'s run is due, while its record is `Working`.
-    fn working_cut(&self, id: &TaskId, cause: CutCause) -> Option<NewCut> {
+    fn working_cut(&self, id: &TaskId, cause: CutCause, by: Initiator) -> Option<NewCut> {
         let rec = self.live(id).filter(|r| r.state == TaskState::Working)?;
         Some(NewCut {
             run: TaskRun {
@@ -650,13 +654,14 @@ impl Held {
             },
             agent: rec.agent.clone(),
             cause,
+            by,
         })
     }
 
     /// What a close of `id` stores before its record leaves `Working`: its own run's cut
     /// and that of each `Working` task open under the run, to any depth, whoever marked it.
-    fn closing_cuts(&self, id: &TaskId, cause: CutCause) -> Vec<NewCut> {
-        let mut cuts: Vec<NewCut> = self.working_cut(id, cause).into_iter().collect();
+    fn closing_cuts(&self, id: &TaskId, cause: CutCause, by: Initiator) -> Vec<NewCut> {
+        let mut cuts: Vec<NewCut> = self.working_cut(id, cause, by).into_iter().collect();
         let Some(rec) = self.live(id) else {
             return cuts;
         };
@@ -671,7 +676,7 @@ impl Held {
                 }
                 let close = self.closing.get(sub).copied();
                 let cause = CutCause::Close(close.unwrap_or(TaskClose::ParentEnded));
-                cuts.extend(self.working_cut(sub, cause));
+                cuts.extend(self.working_cut(sub, cause, by));
                 under.push((*sub, r.starts));
             }
         }
@@ -769,7 +774,7 @@ impl Held {
             .filter_map(|(id, r)| Some((*id, contained_in(view, r)?)))
             .collect();
         for (id, who) in due {
-            self.mark_and_cut(&id, CutCause::Hold(who));
+            self.mark_and_cut(&id, CutCause::Hold(who), Initiator::Kernel);
         }
     }
 
@@ -785,7 +790,11 @@ impl Held {
             .map(|(id, _)| *id)
             .collect();
         for id in owed {
-            self.mark_and_cut(&id, CutCause::Close(TaskClose::AgentGone));
+            self.mark_and_cut(
+                &id,
+                CutCause::Close(TaskClose::AgentGone),
+                Initiator::Kernel,
+            );
         }
         self.purged.insert(agent.clone());
     }
@@ -1407,7 +1416,7 @@ impl TaskStore {
                 match (still, d.why) {
                     (true, DueFor::Close(close)) => {
                         if !held.closing.contains_key(&d.task) {
-                            held.mark_and_cut(&d.task, CutCause::Close(close));
+                            held.mark_and_cut(&d.task, CutCause::Close(close), Initiator::Kernel);
                         }
                         if close != TaskClose::ParentEnded {
                             held.closing.insert(d.task, close);
@@ -1427,9 +1436,11 @@ impl TaskStore {
             match (still, d.why, disk) {
                 (false, _, _) => {}
                 (true, DueFor::Close(TaskClose::ParentEnded) | DueFor::Orphaned, on_disk) => {
-                    let cut = self
-                        .held()
-                        .working_cut(&d.task, CutCause::Close(TaskClose::ParentEnded));
+                    let cut = self.held().working_cut(
+                        &d.task,
+                        CutCause::Close(TaskClose::ParentEnded),
+                        Initiator::Kernel,
+                    );
                     if let Some(cut) = cut {
                         if !on_disk {
                             continue;
@@ -1486,7 +1497,9 @@ impl TaskStore {
             let hot = held.hot.get(id).copied().unwrap_or_default();
             (prior, *close, hot)
         };
-        let cut = self.held().working_cut(id, CutCause::Close(close));
+        let cut = self
+            .held()
+            .working_cut(id, CutCause::Close(close), Initiator::Kernel);
         if let Err(why) = self.store_cuts(cut.as_slice()) {
             let mut held = self.held();
             held.refused_close = Some(prior.seq);
@@ -1533,7 +1546,10 @@ impl TaskStore {
             let hot = held.hot.get(id).copied().unwrap_or_default();
             (prior, hot, held.holding.get(id).copied())
         };
-        let cut = cause.and_then(|who| self.held().working_cut(id, CutCause::Hold(who)));
+        let cut = cause.and_then(|who| {
+            self.held()
+                .working_cut(id, CutCause::Hold(who), Initiator::Kernel)
+        });
         if let Err(why) = self.store_cuts(cut.as_slice()) {
             self.held().owe(id, format!("the cut is not stored: {why}"));
             return false;
@@ -1653,7 +1669,7 @@ impl TaskStore {
                 (hot.lease_until, hot.retry_after, hot.retry_secs) = (0, 0, 0);
             }
             held.tasks.insert(*id, next.clone());
-            held.end_under(*id, prior.starts)
+            held.end_under(*id, prior.starts, Initiator::Kernel)
         };
         self.mark_unenrolled(view);
         self.store_soon(&cuts);
@@ -2019,7 +2035,7 @@ impl TaskStore {
         close: Option<TaskClose>,
     ) -> Result<u64, TaskRefusal> {
         let _w = self.writing();
-        let rec = self.publish(id, text, close, |_, _| Ok(()))?;
+        let rec = self.publish(id, text, close, Initiator::Kernel, |_, _| Ok(()))?;
         Ok(rec.rseq.unwrap_or_default())
     }
 
@@ -2029,6 +2045,7 @@ impl TaskStore {
         id: &TaskId,
         text: SecretText,
         close: Option<TaskClose>,
+        by: Initiator,
         check: impl FnOnce(&Held, &TaskRecord) -> Result<(), TaskRefusal>,
     ) -> Result<TaskRecord, TaskRefusal> {
         let (prior, cuts) = {
@@ -2047,8 +2064,8 @@ impl TaskStore {
             let mut cuts = Vec::new();
             if let Some(close) = close {
                 let cause = CutCause::Close(close);
-                cuts = held.mark_and_cut(id, cause);
-                for cut in held.closing_cuts(id, cause) {
+                cuts = held.mark_and_cut(id, cause, by);
+                for cut in held.closing_cuts(id, cause, by) {
                     if !cuts.iter().any(|c| c.run == cut.run) {
                         cuts.push(cut);
                     }
@@ -2080,7 +2097,7 @@ impl TaskStore {
                     held.unmark(id);
                     Vec::new()
                 }
-                None => held.end_under(*id, prior.starts),
+                None => held.end_under(*id, prior.starts, by),
             }
         };
         self.store_soon(&ended);
@@ -2184,7 +2201,7 @@ impl TaskStore {
                     .live(&run.task)
                     .is_some_and(|r| r.state == TaskState::Working && r.starts == run.run);
                 if at {
-                    held.mark(&run.task, *cause, false);
+                    held.mark(&run.task, *cause, false, Initiator::Kernel);
                 }
             }
         }
@@ -2333,7 +2350,7 @@ impl TaskStore {
                 let Some(cause) = marked else {
                     return Ok(handed);
                 };
-                let cuts = held.mark(&id, cause, true);
+                let cuts = held.mark(&id, cause, true, Initiator::Kernel);
                 drop(held);
                 self.store_soon(&cuts);
                 Err(TaskRefusal::AgentGone)
@@ -2416,7 +2433,7 @@ impl TaskStore {
             return Err(TaskRefusal::AgentGone);
         }
         drop(held);
-        let next = self.publish(id, text, None, |_, rec| {
+        let next = self.publish(id, text, None, Initiator::Kernel, |_, rec| {
             match (rec.agent == *agent && rec.agent_uid == uid, rec.state) {
                 (false, _) => Err(TaskRefusal::OtherAgent),
                 (true, TaskState::Working)
@@ -2781,11 +2798,16 @@ impl TaskStore {
     /// Closes a working task `by` reaches as `Stopped`; the notice is collected like a report.
     pub fn stop<'a>(&self, id: &TaskId, by: impl Into<Reach<'a>>) -> Result<TaskView, TaskRefusal> {
         let by = by.into();
+        let who = match by.tasker {
+            Tasker::Uid(_) => Initiator::Person,
+            Tasker::Agent { .. } | Tasker::Remote(_) => Initiator::Kernel,
+        };
         let _w = self.writing();
         let next = self.publish(
             id,
             SecretText::new(String::new()),
             Some(TaskClose::Stopped),
+            who,
             |held, rec| match (by.reaches(held, rec), rec.state) {
                 (false, _) => Err(TaskRefusal::Unknown),
                 (true, TaskState::Working) => Ok(()),
@@ -11509,13 +11531,9 @@ mod tests {
         impl<'a> Reaching<'a> {
             /// Guards over `store` and the fixture's view, with no stop published.
             fn guards(&self, store: &Arc<TaskStore>) -> crate::desired::guard::Guards {
-                let desired = crate::desired::Desired::open(
-                    Box::new(crate::task_store::MemTaskBlobs::default()),
-                    1,
-                )
-                .unwrap();
+                let desired = crate::desired::Desired::in_memory(1).unwrap();
                 crate::desired::guard::Guards::new(
-                    Arc::new(desired),
+                    desired,
                     Arc::clone(store),
                     Arc::clone(&self.view),
                 )
