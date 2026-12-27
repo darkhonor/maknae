@@ -550,6 +550,9 @@ pub enum ServeOutcome {
     /// exhausted (or it panicked/was cancelled) and the listener can no longer serve.
     /// The accept loop stopped BEFORE this variant is constructed.
     SupervisorExited(VaultError),
+    /// The graph writer's committer ended while the daemon served, so no control
+    /// transition can be stored; the accept loop stopped before this is constructed.
+    CommitterExited(String),
     /// An accepted baseline that applies only at start was persisted; exit so the
     /// supervisor restarts into it.
     ApplyByRestart,
@@ -572,6 +575,7 @@ pub fn serve_outcome_to_exit_code(outcome: &ServeOutcome) -> ExitCode {
     match outcome {
         ServeOutcome::GracefulShutdown => ExitCode::SUCCESS,
         ServeOutcome::SupervisorExited(_)
+        | ServeOutcome::CommitterExited(_)
         | ServeOutcome::AcceptAbandoned
         | ServeOutcome::ChannelMismatch => ExitCode::FAILURE,
         ServeOutcome::ApplyByRestart => ExitCode::from(APPLY_BY_RESTART_EXIT_CODE),
@@ -2392,6 +2396,16 @@ mod tests {
             ))),
             ExitCode::FAILURE
         );
+    }
+
+    #[test]
+    fn a_committer_that_ended_maps_to_failure_and_survives_the_drain() {
+        let ended = || ServeOutcome::CommitterExited("sentinel-881-committer".into());
+        assert_eq!(serve_outcome_to_exit_code(&ended()), ExitCode::FAILURE);
+        assert!(matches!(
+            after_drain(ended(), Drain::Applied),
+            ServeOutcome::CommitterExited(r) if r == "sentinel-881-committer"
+        ));
     }
 
     #[test]

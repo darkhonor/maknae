@@ -7547,6 +7547,14 @@ fn supervisor_exit_reason(
     }
 }
 
+/// Why the committer's task ended: its panic, or that it returned.
+fn committer_exit_reason(joined: Result<(), tokio::task::JoinError>) -> String {
+    match joined {
+        Ok(()) => "the committer returned".to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
 async fn drain_refusal_audit<E: AuditEmit + Send + Sync + 'static>(
     mut rx: mpsc::Receiver<AuditRecord>,
     emit: Arc<E>,
@@ -7620,6 +7628,7 @@ pub async fn accept_loop<A, E, P>(
     mut wctx: WhereCtx,
     shutdown: impl Future<Output = ()> + Send,
     supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    committer: impl Future<Output = String> + Send,
     authorizer: Arc<P>,
     live: Arc<crate::live::LiveConfig>,
     authz_backend_name: Arc<String>,
@@ -7685,6 +7694,7 @@ where
 
     tokio::pin!(shutdown);
     tokio::pin!(supervisor);
+    tokio::pin!(committer);
     let stopping = tokio::sync::watch::channel(false).0;
 
     let outcome = loop {
@@ -7705,6 +7715,12 @@ where
                     "maknaed: credential supervisor exited ({reason}); shutting down so process supervision can restart and re-mint"
                 );
                 break ServeOutcome::SupervisorExited(reason);
+            }
+            reason = &mut committer => {
+                eprintln!(
+                    "maknaed: the graph committer ended ({reason}); shutting down so process supervision can restart"
+                );
+                break ServeOutcome::CommitterExited(reason);
             }
             // Prompt raw accept ONLY: no TLS handshake happens on the loop's thread, so a
             // peer that stalls its handshake can never serialize acceptance (anti-DoS).
@@ -7954,6 +7970,11 @@ where
             "deny",
             "shutdown: the listener's peer authentication does not match its channel class"
                 .to_string(),
+            "unavailable",
+        ),
+        (ServeOutcome::CommitterExited(e), _) => (
+            "deny",
+            format!("shutdown: the graph committer ended: {e}"),
             "unavailable",
         ),
         (_, Drain::Applied) => (
@@ -13140,7 +13161,8 @@ async fn boot_after_sink(
         },
     );
     let (control, committer) = writer.control();
-    let _committer = maknae_launch_gate::AbortOnDrop::spawn(committer);
+    let committer = tokio::spawn(committer);
+    let _committer = AbortsOnDrop(committer.abort_handle());
     let conversations = open_conversations(config_dir, state_dir, seams, euid)?;
     let desired = open_control(Box::new(control))?;
     let tasks = open_tasks(
@@ -13485,7 +13507,7 @@ async fn boot_after_sink(
         transport,
         audit_cfg,
         Arc::clone(session_ids),
-        supervisor,
+        (supervisor, committer),
         Arc::clone(&authorizer),
         authz_backend_name,
         classification_policy_name,
@@ -13530,7 +13552,10 @@ async fn serve_after_mint<B>(
     transport: maknae_config::TransportConfig,
     audit_cfg: &maknae_config::AuditConfig,
     session_ids: Arc<SessionIds>,
-    supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    (supervisor, committer): (
+        tokio::task::JoinHandle<maknae_vault::VaultError>,
+        tokio::task::JoinHandle<()>,
+    ),
     // The composition by type, not `Arc<P: Authorizer>`: a generic would accept
     // a bare baseline, so what is served could differ from what was composed.
     authorizer: Arc<crate::composition::Composition<B>>,
@@ -13567,10 +13592,7 @@ where
             &format!("deployment.mode is {}", deployment.mode.as_str()),
         ));
         let signalled = install_shutdown_signal()?;
-        return Ok(tokio::select! {
-            _ = signalled => ServeOutcome::GracefulShutdown,
-            joined = supervisor => ServeOutcome::SupervisorExited(supervisor_exit_reason(joined)),
-        });
+        return Ok(serve_unbound(signalled, supervisor, committer).await);
     }
     // Resolve the `maknae` gid BEFORE bind (codex round-7 P1) and fail closed if it can't:
     // under the normal service-account setup `maknaed`'s PRIMARY group is NOT `maknae`
@@ -13767,6 +13789,7 @@ where
                 wctx,
                 run.shutdown,
                 run.supervisor,
+                run.committer,
                 authorizer,
                 live,
                 authz_backend_name,
@@ -13786,7 +13809,7 @@ where
     let outcome = serve_listeners(
         max_connections,
         shutdown,
-        supervisor,
+        (supervisor, committer),
         serve(listener, class, Arc::clone(&gate), agents.clone()),
         agent_listener.map(|((agent, agent_class), (control, control_class))| {
             (
@@ -13960,7 +13983,30 @@ fn control_side(
 pub(crate) struct LoopRun {
     pub(crate) shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
     pub(crate) supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    pub(crate) committer: std::pin::Pin<Box<dyn Future<Output = String> + Send>>,
     pub(crate) capacity: Arc<Semaphore>,
+}
+
+/// Aborts its task when it drops, on every return path.
+struct AbortsOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortsOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// With no client listener bound: a signal, a supervisor exit or the committer's end.
+async fn serve_unbound(
+    signalled: impl Future<Output = ()>,
+    supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    committer: tokio::task::JoinHandle<()>,
+) -> ServeOutcome {
+    tokio::select! {
+        _ = signalled => ServeOutcome::GracefulShutdown,
+        joined = supervisor => ServeOutcome::SupervisorExited(supervisor_exit_reason(joined)),
+        joined = committer => ServeOutcome::CommitterExited(committer_exit_reason(joined)),
+    }
 }
 
 /// Runs the client loop and, on a host, the agent and control loops, each with its own
@@ -13969,7 +14015,10 @@ pub(crate) struct LoopRun {
 async fn serve_listeners<C, A, K, FC, FA, FK>(
     max_connections: u32,
     shutdown: impl Future<Output = ()> + Send,
-    supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    (supervisor, committer): (
+        tokio::task::JoinHandle<maknae_vault::VaultError>,
+        tokio::task::JoinHandle<()>,
+    ),
     client: FC,
     agent: Option<(FA, FK)>,
 ) -> ServeOutcome
@@ -13984,7 +14033,7 @@ where
     let (stop, _) = tokio::sync::watch::channel(false);
     let exited: Arc<SupervisorExit> = Arc::default();
     let owner = tokio::spawn(own_supervisor(
-        supervisor,
+        (supervisor, committer),
         stop.clone(),
         Arc::clone(&exited),
     ));
@@ -14028,7 +14077,7 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    combine_outcomes(reason, client, agent)
+    combine_outcomes((reason, exited.committer.get().cloned()), client, agent)
 }
 
 async fn stops_all(
@@ -14041,11 +14090,12 @@ async fn stops_all(
 }
 
 /// The supervisor's exit: the error itself for the combined outcome, and its text for each
-/// loop's handle, since `VaultError` is not `Clone`.
+/// loop's handle, since `VaultError` is not `Clone`; or why the committer ended.
 #[derive(Default)]
 struct SupervisorExit {
     reason: std::sync::Mutex<Option<maknae_vault::VaultError>>,
     shown: std::sync::OnceLock<String>,
+    committer: std::sync::OnceLock<String>,
 }
 
 fn loop_run(
@@ -14054,12 +14104,20 @@ fn loop_run(
     max_connections: u32,
 ) -> LoopRun {
     let (mut stopping, mut exiting) = (stop.subscribe(), stop.subscribe());
-    let (stopped, reason) = (Arc::clone(exited), Arc::clone(exited));
+    let mut ending = stop.subscribe();
+    let (stopped, reason, ended) = (Arc::clone(exited), Arc::clone(exited), Arc::clone(exited));
     LoopRun {
         shutdown: Box::pin(async move {
             let _ = stopping.wait_for(|s| *s).await;
-            if stopped.shown.get().is_some() {
+            if stopped.shown.get().is_some() || stopped.committer.get().is_some() {
                 std::future::pending::<()>().await;
+            }
+        }),
+        committer: Box::pin(async move {
+            let _ = ending.wait_for(|s| *s).await;
+            match ended.committer.get() {
+                Some(why) => why.clone(),
+                None => std::future::pending().await,
             }
         }),
         supervisor: tokio::spawn(async move {
@@ -14073,9 +14131,13 @@ fn loop_run(
     }
 }
 
-/// Records the supervisor's exit and stops both loops, or stops the supervisor once they stop.
+/// Records the supervisor's exit or the committer's end and stops both loops, or stops
+/// the supervisor once they stop. The committer is left running: the shutdown still commits.
 async fn own_supervisor(
-    mut supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    (mut supervisor, committer): (
+        tokio::task::JoinHandle<maknae_vault::VaultError>,
+        tokio::task::JoinHandle<()>,
+    ),
     stop: tokio::sync::watch::Sender<bool>,
     exited: Arc<SupervisorExit>,
 ) {
@@ -14093,18 +14155,27 @@ async fn own_supervisor(
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
             stop.send_replace(true);
         }
+        joined = committer => {
+            let _ = exited.committer.set(committer_exit_reason(joined));
+            stop.send_replace(true);
+            stop_supervisor(&mut supervisor).await;
+        }
         () = stopping => stop_supervisor(&mut supervisor).await,
     }
 }
 
-/// A supervisor exit wins, with its reason; then a channel mismatch; then the rest (fail closed).
+/// A supervisor exit wins, with its reason; then the committer's end; then a channel
+/// mismatch; then the rest (fail closed).
 fn combine_outcomes(
-    exited: Option<maknae_vault::VaultError>,
+    (exited, committer): (Option<maknae_vault::VaultError>, Option<String>),
     client: ServeOutcome,
     agent: Option<(ServeOutcome, ServeOutcome)>,
 ) -> ServeOutcome {
     if let Some(reason) = exited {
         return ServeOutcome::SupervisorExited(reason);
+    }
+    if let Some(reason) = committer {
+        return ServeOutcome::CommitterExited(reason);
     }
     fn severity(o: &ServeOutcome) -> u8 {
         match o {
@@ -14112,7 +14183,8 @@ fn combine_outcomes(
             ServeOutcome::ApplyByRestart => 1,
             ServeOutcome::AcceptAbandoned => 2,
             ServeOutcome::ChannelMismatch => 3,
-            ServeOutcome::SupervisorExited(_) => 4,
+            ServeOutcome::CommitterExited(_) => 4,
+            ServeOutcome::SupervisorExited(_) => 5,
         }
     }
     agent
@@ -28546,6 +28618,7 @@ mod reload_tests {
                 },
                 shutdown,
                 tokio::spawn(std::future::pending()),
+                std::future::pending::<String>(),
                 Arc::clone(&fx.reloader.authorizer),
                 std::sync::Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
                 Arc::new("b".into()),
@@ -28655,6 +28728,7 @@ mod reload_tests {
                 },
                 shutdown,
                 tokio::spawn(std::future::pending()),
+                std::future::pending::<String>(),
                 Arc::clone(&fx.reloader.authorizer),
                 std::sync::Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
                 Arc::new("b".into()),
@@ -33423,6 +33497,7 @@ mod agent_listener_tests {
                 wctx,
                 run.shutdown,
                 run.supervisor,
+                run.committer,
                 authorizer,
                 Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
                 Arc::new("b".into()),
@@ -33480,7 +33555,10 @@ mod agent_listener_tests {
             serve_listeners(
                 1,
                 tokio::time::sleep(Duration::from_millis(1500)),
-                tokio::spawn(std::future::pending()),
+                (
+                    tokio::spawn(std::future::pending()),
+                    tokio::spawn(std::future::pending()),
+                ),
                 serving(&fx, client, client_socket(), &emit),
                 Some((
                     serving(&fx, agent, agent_socket(), &emit),
@@ -33559,7 +33637,7 @@ mod agent_listener_tests {
             serve_listeners(
                 4,
                 std::future::pending(),
-                supervisor,
+                (supervisor, tokio::spawn(std::future::pending())),
                 serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
                 Some((
                     serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
@@ -33596,6 +33674,164 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_committer_that_ends_while_serving_stops_every_listener_and_fails_the_daemon() {
+        let fx = enrolling("agent-committer").await;
+        let emit = Arc::new(Recorder::default());
+        let supervisor = tokio::spawn(std::future::pending());
+        let watched = supervisor.abort_handle();
+        let committer = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            panic!("sentinel-881-committer");
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            serve_listeners(
+                4,
+                std::future::pending(),
+                (supervisor, committer),
+                serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
+                Some((
+                    serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
+                    serving(
+                        &fx,
+                        idle(control_socket().peer_auth),
+                        control_socket(),
+                        &emit,
+                    ),
+                )),
+            ),
+        )
+        .await
+        .expect("the committer's end stops every listener");
+        let ServeOutcome::CommitterExited(why) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(why.contains("sentinel-881-committer"), "{why}");
+        assert_eq!(
+            crate::handler::serve_outcome_to_exit_code(&outcome),
+            std::process::ExitCode::FAILURE
+        );
+        let stopped = format!("shutdown: the graph committer ended: {why}");
+        assert_eq!(
+            stops(&emit),
+            [
+                (CONTROL_SOCKET.to_string(), stopped.clone()),
+                (
+                    "/run/maknae-agent/test-agent.sock".to_string(),
+                    stopped.clone()
+                ),
+                ("/run/maknae/test-client.sock".to_string(), stopped),
+            ]
+        );
+        assert!(
+            watched.is_finished(),
+            "the credential supervisor is stopped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_stops_every_listener_and_leaves_the_committer_running() {
+        let fx = enrolling("agent-committer-kept").await;
+        let emit = Arc::new(Recorder::default());
+        let committer = tokio::spawn(std::future::pending::<()>());
+        let running = committer.abort_handle();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            serve_listeners(
+                4,
+                tokio::time::sleep(Duration::from_millis(200)),
+                (tokio::spawn(std::future::pending()), committer),
+                serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
+                Some((
+                    serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
+                    serving(
+                        &fx,
+                        idle(control_socket().peer_auth),
+                        control_socket(),
+                        &emit,
+                    ),
+                )),
+            ),
+        )
+        .await
+        .expect("a shutdown stops every listener");
+        assert!(
+            matches!(outcome, ServeOutcome::GracefulShutdown),
+            "{outcome:?}"
+        );
+        assert_eq!(stops(&emit).len(), 3);
+        assert!(!running.is_finished(), "the committer still runs");
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn with_no_listener_the_committers_end_fails_the_daemon_and_a_signal_leaves_it_running() {
+        let committer = tokio::spawn(async { panic!("sentinel-881-unbound") });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            serve_unbound(
+                std::future::pending(),
+                tokio::spawn(std::future::pending()),
+                committer,
+            ),
+        )
+        .await
+        .expect("the committer's end stops the daemon");
+        assert!(
+            matches!(&outcome, ServeOutcome::CommitterExited(why) if why.contains("sentinel-881-unbound")),
+            "{outcome:?}"
+        );
+        let committer = tokio::spawn(std::future::pending::<()>());
+        let running = committer.abort_handle();
+        let outcome = serve_unbound(
+            std::future::ready(()),
+            tokio::spawn(std::future::pending()),
+            committer,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ServeOutcome::GracefulShutdown),
+            "{outcome:?}"
+        );
+        assert!(!running.is_finished(), "the committer still runs");
+        running.abort();
+    }
+
+    #[test]
+    fn the_combined_outcome_puts_the_committers_end_after_a_supervisor_exit_and_before_a_mismatch()
+    {
+        use ServeOutcome::{ChannelMismatch, CommitterExited, GracefulShutdown, SupervisorExited};
+        let renewal = || maknae_vault::VaultError::RenewalExpired;
+        let ended = || Some("sentinel-881-ended".to_string());
+        let got = combine_outcomes(
+            (Some(renewal()), ended()),
+            ChannelMismatch,
+            Some((GracefulShutdown, GracefulShutdown)),
+        );
+        assert!(matches!(got, SupervisorExited(_)), "{got:?}");
+        let got = combine_outcomes((None, ended()), ChannelMismatch, None);
+        assert!(
+            matches!(&got, CommitterExited(r) if r == "sentinel-881-ended"),
+            "{got:?}"
+        );
+        let committed = || CommitterExited("sentinel-881-loop".into());
+        for (client, agent) in [
+            (ChannelMismatch, Some((committed(), GracefulShutdown))),
+            (committed(), Some((ChannelMismatch, ChannelMismatch))),
+            (GracefulShutdown, Some((ChannelMismatch, committed()))),
+        ] {
+            let got = combine_outcomes((None, None), client, agent);
+            assert!(matches!(got, CommitterExited(_)), "{got:?}");
+        }
+        let got = combine_outcomes(
+            (None, None),
+            committed(),
+            Some((SupervisorExited(renewal()), GracefulShutdown)),
+        );
+        assert!(matches!(got, SupervisorExited(_)), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn any_loop_ending_stops_the_others() {
         let fx = enrolling("agent-either").await;
         for ends in ["client", "agent", "control"] {
@@ -33611,7 +33847,7 @@ mod agent_listener_tests {
                         serve_listeners(
                             4,
                             std::future::pending(),
-                            supervisor,
+                            (supervisor, tokio::spawn(std::future::pending())),
                             serving(&fx, Mismatched, mismatched, &emit),
                             Some((
                                 serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
@@ -33632,7 +33868,7 @@ mod agent_listener_tests {
                         serve_listeners(
                             4,
                             std::future::pending(),
-                            supervisor,
+                            (supervisor, tokio::spawn(std::future::pending())),
                             serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
                             Some((
                                 serving(&fx, Mismatched, agent_socket(), &emit),
@@ -33653,7 +33889,7 @@ mod agent_listener_tests {
                         serve_listeners(
                             4,
                             std::future::pending(),
-                            supervisor,
+                            (supervisor, tokio::spawn(std::future::pending())),
                             serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
                             Some((
                                 serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
@@ -33839,7 +34075,10 @@ mod agent_listener_tests {
             async move {
                 let _ = stopped.await;
             },
-            tokio::spawn(std::future::pending()),
+            (
+                tokio::spawn(std::future::pending()),
+                tokio::spawn(std::future::pending()),
+            ),
             serving(fx, idle(PeerAuth::Certless), client_socket(), emit),
             Some((
                 serving_with(fx, agent.0, agent_socket(), emit, agent.1, admission(fx)),
@@ -33879,7 +34118,10 @@ mod agent_listener_tests {
             serve_listeners(
                 3,
                 std::future::pending(),
-                tokio::spawn(std::future::pending()),
+                (
+                    tokio::spawn(std::future::pending()),
+                    tokio::spawn(std::future::pending()),
+                ),
                 grab(&seen),
                 Some((grab(&seen), grab(&seen))),
             ),
@@ -34212,7 +34454,10 @@ mod agent_listener_tests {
             async move {
                 let _ = stopped.await;
             },
-            tokio::spawn(std::future::pending()),
+            (
+                tokio::spawn(std::future::pending()),
+                tokio::spawn(std::future::pending()),
+            ),
             serving(fx, idle(PeerAuth::Certless), client_socket(), emit),
             Some((
                 serving(fx, idle(agent_socket().peer_auth), agent_socket(), emit),
@@ -35482,7 +35727,7 @@ mod agent_listener_tests {
         use ServeOutcome::{ChannelMismatch, GracefulShutdown, SupervisorExited};
         let renewal = || maknae_vault::VaultError::RenewalExpired;
         let fine = || Some((GracefulShutdown, GracefulShutdown));
-        let stored = combine_outcomes(Some(renewal()), GracefulShutdown, fine());
+        let stored = combine_outcomes((Some(renewal()), None), GracefulShutdown, fine());
         assert!(
             matches!(
                 stored,
@@ -35505,7 +35750,7 @@ mod agent_listener_tests {
             ),
             (SupervisorExited(renewal()), None),
         ] {
-            let got = combine_outcomes(None, client, agent);
+            let got = combine_outcomes((None, None), client, agent);
             assert!(matches!(got, SupervisorExited(_)), "{got:?}");
         }
         for (client, agent) in [
@@ -35514,12 +35759,12 @@ mod agent_listener_tests {
             (ChannelMismatch, fine()),
             (ChannelMismatch, None),
         ] {
-            let got = combine_outcomes(None, client, agent);
+            let got = combine_outcomes((None, None), client, agent);
             assert!(matches!(got, ChannelMismatch), "{got:?}");
         }
-        let got = combine_outcomes(None, GracefulShutdown, fine());
+        let got = combine_outcomes((None, None), GracefulShutdown, fine());
         assert!(matches!(got, GracefulShutdown), "{got:?}");
-        let got = combine_outcomes(None, GracefulShutdown, None);
+        let got = combine_outcomes((None, None), GracefulShutdown, None);
         assert!(matches!(got, GracefulShutdown), "{got:?}");
     }
 
