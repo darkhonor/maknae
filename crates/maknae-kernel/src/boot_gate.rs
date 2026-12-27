@@ -687,6 +687,7 @@ mod tests {
                 layer,
                 None,
                 None,
+                &maknae_graph::control::ControlLayer::default(),
                 &persisted,
                 vocab,
                 1,

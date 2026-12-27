@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 use maknae_graph::baseline::BaselineLayer;
+use maknae_graph::control::{ComponentState, ControlLayer, CutEntry, PersonStop};
 use maknae_graph::format;
 use maknae_graph::graph::{Graph, GraphBuilder};
 use maknae_graph::identity::{
@@ -17,10 +18,11 @@ use maknae_state::envelope::{
     self, ciphertext_digest, EnvelopeError, WrappingKey, ENVELOPE_VERSION, KEY_LEN,
 };
 use maknae_state::store::{
-    boot, commit, commit_accept, commit_live, initiator_name, remedy, transition_initiator,
-    BootAudit, BootInputs, BootOutcome, BootReport, Committed, LiveInitiator, Migration, Remedy,
-    StateDir, StoreError, INITIATOR_KERNEL, INITIATOR_OPERATOR, INITIATOR_ROOT_FILE,
-    INITIATOR_SEED, MARKER_FILE, MAX_STORE_BYTES, MIRROR_FILE, REJECTED_PREFIX, STORE_FILE,
+    boot, commit, commit_accept, commit_control, commit_live, initiator_name, remedy,
+    transition_initiator, BootAudit, BootInputs, BootOutcome, BootReport, Committed, LiveInitiator,
+    Migration, Remedy, StateDir, StoreError, INITIATOR_KERNEL, INITIATOR_OPERATOR,
+    INITIATOR_PERSON, INITIATOR_ROOT_FILE, INITIATOR_SEED, MARKER_FILE, MAX_STORE_BYTES,
+    MIRROR_FILE, REJECTED_PREFIX, STORE_FILE,
 };
 use maknae_state::vocabulary;
 use std::fs;
@@ -431,6 +433,7 @@ fn sealed_with_sync(revision: u64, k: &WrappingKey, sync: Option<&SyncBase>) -> 
         &i.layer,
         Some(&bl(A)),
         sync,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         revision,
@@ -1980,12 +1983,22 @@ async fn forged_vocabulary_refuses() {
     let k = key(1);
     let i = inputs();
     let l = layer(None, &[]);
-    let claims_binary =
-        identity::build(&l, None, None, &wider(), i.digest, 1, ProvenanceKind::Seed).unwrap();
+    let claims_binary = identity::build(
+        &l,
+        None,
+        None,
+        &ControlLayer::default(),
+        &wider(),
+        i.digest,
+        1,
+        ProvenanceKind::Seed,
+    )
+    .unwrap();
     let roles_only = identity::build(
         &l,
         None,
         None,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         1,
@@ -1997,8 +2010,17 @@ async fn forged_vocabulary_refuses() {
         |n| (n.key != VOCABULARY_SOURCE_KEY).then(|| n.clone()),
         &i.compiled,
     );
-    let stale_claim =
-        identity::build(&l, None, None, &wider(), [7; 32], 1, ProvenanceKind::Seed).unwrap();
+    let stale_claim = identity::build(
+        &l,
+        None,
+        None,
+        &ControlLayer::default(),
+        &wider(),
+        [7; 32],
+        1,
+        ProvenanceKind::Seed,
+    )
+    .unwrap();
     for forged in [claims_binary, no_digest, stale_claim] {
         let fx = Fixture::new();
         let file = seal_graph(&forged, &k);
@@ -2048,6 +2070,7 @@ async fn a_binds_to_a_vanished_role_is_dropped_and_reported() {
         &stored,
         Some(&bl(A)),
         Some(&i.sync),
+        &ControlLayer::default(),
         &wider(),
         wide,
         1,
@@ -2163,6 +2186,7 @@ fn next_graph(revision: u64, i: &Inputs) -> Graph {
         &i.layer,
         Some(&bl(A)),
         Some(&i.sync),
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         revision,
@@ -2578,6 +2602,7 @@ async fn a_stored_node_the_identity_layer_does_not_project_is_rewritten() {
         &i.layer,
         Some(&bl(A)),
         Some(&i.sync),
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         1,
@@ -2776,6 +2801,7 @@ fn unsynced_with(fx: &Fixture, k: &WrappingKey, l: IdentityLayer) -> Option<Chec
         &i.layer,
         Some(&bl(A)),
         None,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         1,
@@ -3208,6 +3234,7 @@ async fn an_upgrade_store_without_a_baseline_gains_one_in_one_recorded_transitio
         &i.layer,
         None,
         None,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         4,
@@ -3435,6 +3462,7 @@ async fn an_upgrade_store_read_as_having_a_baseline_is_refused() {
         &i.layer,
         None,
         None,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         1,
@@ -3529,6 +3557,7 @@ async fn a_store_with_a_baseline_is_canonical() {
         &i.layer,
         Some(&bl(B)),
         Some(&i.sync),
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         3,
@@ -3554,6 +3583,7 @@ async fn a_non_canonical_store_is_rebuilt_with_its_baseline() {
         &i.layer,
         Some(&bl(B)),
         None,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         3,
@@ -3648,6 +3678,7 @@ async fn an_operator_commit_records_the_operator_initiator() {
         &i.layer,
         Some(&bl(A)),
         None,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         2,
@@ -3677,6 +3708,7 @@ async fn an_accept_changes_the_baseline_after_recording_why_and_nothing_else_doe
             &i.layer,
             b,
             Some(&i.sync),
+            &ControlLayer::default(),
             &i.compiled,
             i.digest,
             2,
@@ -3730,6 +3762,7 @@ async fn a_commit_that_changes_or_drops_the_baseline_is_refused() {
             &i.layer,
             baseline.as_ref(),
             None,
+            &ControlLayer::default(),
             &i.compiled,
             i.digest,
             2,
@@ -3929,6 +3962,7 @@ async fn without_a_sync_base_a_lost_file_still_refuses_and_with_one_it_is_the_ke
         &explicit,
         Some(&bl(A)),
         None,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         1,
@@ -4035,6 +4069,7 @@ fn live_next(
         &extracted(g).layer,
         baseline,
         sync,
+        &ControlLayer::default(),
         &i.compiled,
         i.digest,
         revision,
@@ -4763,4 +4798,564 @@ async fn a_seed_writes_its_agent_records_before_the_intent_and_a_failed_append_r
     r.unwrap();
     assert_eq!(events[0], Event::Agents(1, hobi_enrolled()));
     assert!(matches!(events[1], Event::Intent(1, _)), "{events:?}");
+}
+
+fn names(of: &[&str]) -> std::collections::BTreeSet<String> {
+    of.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn cut_layer() -> ControlLayer {
+    let component = |held, published: &[&str]| ComponentState {
+        generation: 4,
+        shared: 6,
+        held,
+        published: names(published),
+    };
+    ControlLayer {
+        ordinal: 9,
+        components: [
+            (
+                "agent-hobi-2001".to_string(),
+                component(true, &["task 0707 run 1", "agent"]),
+            ),
+            ("egress".to_string(), component(false, &[])),
+        ]
+        .into(),
+        cuts: [(
+            [7; 16],
+            CutEntry {
+                run: 1,
+                ordinal: 9,
+                agent: "hobi".into(),
+                cause: "close.stopped".into(),
+                owed: names(&["agent-hobi-2001", "egress"]),
+            },
+        )]
+        .into(),
+        backlog: [("egress".to_string(), "jin".to_string())].into(),
+        person_stops: [(
+            1000,
+            PersonStop {
+                through: 8,
+                retire_at: 1_760_086_400_000,
+                owed: names(&["egress"]),
+            },
+        )]
+        .into(),
+    }
+}
+
+/// `g`'s identity layer, baseline and sync base under `control`.
+fn over(g: &Graph, control: &ControlLayer, revision: u64, by: ProvenanceKind) -> Graph {
+    let e = extracted(g);
+    identity::build(
+        &e.layer,
+        e.baseline.as_ref(),
+        e.sync.as_ref(),
+        control,
+        &inputs().compiled,
+        e.vocabulary_sha256.unwrap(),
+        revision,
+        by,
+    )
+    .unwrap()
+}
+
+/// A first boot, then a control commit of `cut_layer` at revision 2.
+async fn seeded_with_cuts(fx: &Fixture, k: &WrappingKey) -> (BootReport, Committed) {
+    let dir = fx.dir();
+    let first = run(&dir, k, None).await.0.unwrap();
+    let next = over(&first.graph, &cut_layer(), 2, ProvenanceKind::Kernel);
+    let mut audit = Recorder::default();
+    let c = commit_control(&dir, k, &next, &mut audit, LiveInitiator::Kernel)
+        .await
+        .unwrap();
+    (first, c)
+}
+
+#[tokio::test]
+async fn the_stored_graph_is_canonical_with_a_control_layer() {
+    let (fx, k) = (Fixture::new(), key(1));
+    let (_, c) = seeded_with_cuts(&fx, &k).await;
+    let stored = fx.store();
+    let (r, events) = run(&fx.dir(), &k, cp(2, &stored)).await;
+    let r = r.unwrap();
+    assert!(!r.identity_transition);
+    assert_eq!(r.revision, 2);
+    assert_eq!(r.outcome, BootOutcome::Loaded(AnchorState::Verified));
+    assert_eq!(
+        events,
+        vec![Event::Checkpoint(2, c.digest, "verified".into())]
+    );
+    assert_eq!(fx.store(), stored);
+    assert_eq!(extracted(&r.graph).control, cut_layer());
+}
+
+#[tokio::test]
+async fn a_boot_that_rebuilds_the_identity_layer_keeps_the_control_layer() {
+    let (fx, k) = (Fixture::new(), key(1));
+    seeded_with_cuts(&fx, &k).await;
+    let e = edited();
+    let (r, _) = run_with(&fx.dir(), &k, cp(2, &fx.store()), &e).await;
+    let r = r.unwrap();
+    assert!(r.identity_transition);
+    assert_eq!(r.revision, 3);
+    let stored = extracted(&graph_of(&fx.store(), &k));
+    assert_eq!(stored.layer, e.layer);
+    assert_eq!(stored.control, cut_layer());
+    assert_eq!(extracted(&r.graph).control, cut_layer());
+
+    let (fx, k) = (Fixture::new(), key(1));
+    seeded_with_cuts(&fx, &k).await;
+    let mut i = inputs();
+    i.compiled = wider();
+    i.digest = vocabulary::digest(&i.compiled).unwrap();
+    let (r, _) = run_with(&fx.dir(), &k, cp(2, &fx.store()), &i).await;
+    let r = r.unwrap();
+    assert!(r.migration.is_some());
+    assert_eq!(r.revision, 3);
+    assert_eq!(extracted(&graph_of(&fx.store(), &k)).control, cut_layer());
+}
+
+#[tokio::test]
+async fn a_control_node_that_names_no_real_cause_or_an_owed_component_with_no_node_is_refused() {
+    use maknae_graph::kernel::{BACKLOG, CUT};
+    let k = key(1);
+    let fx = Fixture::new();
+    let first = run(&fx.dir(), &k, None).await.0.unwrap();
+    let good = over(&first.graph, &cut_layer(), 2, ProvenanceKind::Kernel);
+    let backlog = good.lookup(BACKLOG, "egress/jin").unwrap().id;
+    let mut b = GraphBuilder::new(GraphSpace::Kernel, 2);
+    for n in good.nodes() {
+        let mut n = n.clone();
+        if n.kind == CUT {
+            n.attrs
+                .insert("cause".into(), AttrValue::Str("close.vanished".into()));
+        }
+        b = b.node(n);
+    }
+    for e in good.edges() {
+        b = b.edge(e.clone());
+    }
+    let no_cause = b.build(&SCHEMA, &inputs().compiled).unwrap();
+    let mut b = GraphBuilder::new(GraphSpace::Kernel, 2);
+    for n in good.nodes() {
+        b = b.node(n.clone());
+    }
+    for e in good.edges().iter().filter(|e| e.to != backlog) {
+        b = b.edge(e.clone());
+    }
+    let unowed = b.build(&SCHEMA, &inputs().compiled).unwrap();
+    for bad in [no_cause, unowed] {
+        let fx = Fixture::new();
+        fx.write(STORE_FILE, &seal_graph(&bad, &k), 0o600);
+        let before = fx.store();
+        let (r, events) = run(&fx.dir(), &k, None).await;
+        let e = r.unwrap_err();
+        assert!(matches!(e, StoreError::Format(_)), "{e:?}");
+        assert_eq!(remedy(&e), Remedy::Reseed);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(fx.store(), before);
+    }
+}
+
+#[tokio::test]
+async fn commit_control_refuses_a_changed_identity_layer_baseline_or_sync_base() {
+    let (fx, k) = (Fixture::new(), key(1));
+    let dir = fx.dir();
+    let first = run(&dir, &k, None).await.0.unwrap();
+    let before = fx.store();
+    let i = inputs();
+    let stored = extracted(&first.graph);
+    let with = |layer: &IdentityLayer, baseline: &BaselineLayer, sync: &SyncBase| {
+        identity::build(
+            layer,
+            Some(baseline),
+            Some(sync),
+            &cut_layer(),
+            &i.compiled,
+            i.digest,
+            2,
+            ProvenanceKind::Kernel,
+        )
+        .unwrap()
+    };
+    let (sync, base) = (
+        stored.sync.clone().unwrap(),
+        stored.baseline.clone().unwrap(),
+    );
+    let moved = SyncBase {
+        conflicts: r#"["root"]"#.into(),
+        ..sync.clone()
+    };
+    let refusals = [
+        (
+            with(&edited().layer, &base, &sync),
+            StoreError::Identity("a control transition would change the identity layer".into()),
+        ),
+        (
+            with(&stored.layer, &bl(B), &sync),
+            StoreError::BaselineUnrecorded,
+        ),
+        (
+            with(&stored.layer, &base, &moved),
+            StoreError::SyncBaseChanged,
+        ),
+    ];
+    for (next, want) in refusals {
+        let mut audit = Recorder::default();
+        let r = commit_control(&dir, &k, &next, &mut audit, LiveInitiator::Kernel).await;
+        assert_eq!(r.unwrap_err(), want);
+        assert!(audit.events.is_empty(), "{:?}", audit.events);
+        assert_eq!(fx.store(), before);
+        assert_eq!(dir.store_revision(), 1);
+    }
+    let mut audit = Recorder::default();
+    let c = commit_control(
+        &dir,
+        &k,
+        &with(&stored.layer, &base, &sync),
+        &mut audit,
+        LiveInitiator::Kernel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.revision, 2);
+    assert_eq!(extracted(&graph_of(&fx.store(), &k)).control, cut_layer());
+}
+
+#[tokio::test]
+async fn an_identity_transition_that_changes_the_control_layer_is_refused() {
+    let (fx, k) = (Fixture::new(), key(1));
+    let (first, _) = seeded_with_cuts(&fx, &k).await;
+    let before = fx.store();
+    let dir = fx.dir();
+    run(&dir, &k, cp(2, &before)).await.0.unwrap();
+    let stored = extracted(&graph_of(&before, &k));
+    let live = SyncBase {
+        live: LIVE.into(),
+        ..stored.sync.clone().unwrap()
+    };
+    let events = vec!["live".to_string()];
+    for control in [
+        ControlLayer::default(),
+        ControlLayer {
+            ordinal: 10,
+            ..cut_layer()
+        },
+    ] {
+        let mut audit = Recorder::default();
+        let r = commit(
+            &dir,
+            &k,
+            &over(
+                &next_graph(3, &edited()),
+                &control,
+                3,
+                ProvenanceKind::RootFile,
+            ),
+            &[],
+            &[],
+            &mut audit,
+            INITIATOR_ROOT_FILE,
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), StoreError::ControlChanged);
+        assert!(audit.events.is_empty(), "{:?}", audit.events);
+        let mut audit = Recorder::default();
+        let next = over(
+            &live_next(&first.graph, 3, Some(&bl(A)), Some(&live)),
+            &control,
+            3,
+            ProvenanceKind::Operator,
+        );
+        let r = commit_live(
+            &dir,
+            &k,
+            &next,
+            &[],
+            &events,
+            &mut audit,
+            LiveInitiator::Operator,
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), StoreError::ControlChanged);
+        assert!(audit.events.is_empty(), "{:?}", audit.events);
+        let mut audit = Recorder::default();
+        let next = over(
+            &live_next(&first.graph, 3, Some(&bl(B)), stored.sync.as_ref()),
+            &control,
+            3,
+            ProvenanceKind::Operator,
+        );
+        let r = commit_accept(&dir, &k, &next, &events, &mut audit).await;
+        assert_eq!(r.unwrap_err(), StoreError::ControlChanged);
+        assert!(audit.events.is_empty(), "{:?}", audit.events);
+        assert_eq!(fx.store(), before);
+        assert_eq!(dir.store_revision(), 2);
+    }
+    let mut audit = Recorder::default();
+    let kept = over(
+        &next_graph(3, &edited()),
+        &cut_layer(),
+        3,
+        ProvenanceKind::RootFile,
+    );
+    commit(&dir, &k, &kept, &[], &[], &mut audit, INITIATOR_ROOT_FILE)
+        .await
+        .unwrap();
+    let after = extracted(&graph_of(&fx.store(), &k));
+    assert_eq!(after.layer, edited().layer);
+    assert_eq!(after.control, cut_layer());
+}
+
+#[tokio::test]
+async fn a_control_commit_leaves_the_mirror_and_writes_the_intent_then_the_checkpoint() {
+    let (fx, k) = (Fixture::new(), key(1));
+    let dir = fx.dir();
+    let first = run(&dir, &k, None).await.0.unwrap();
+    dir.publish_mirror(b"mirror sentinel").unwrap();
+    let mut audit = Recorder::default();
+    let next = over(&first.graph, &cut_layer(), 2, ProvenanceKind::Kernel);
+    let c = commit_control(&dir, &k, &next, &mut audit, LiveInitiator::Kernel)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(fx.file(MIRROR_FILE)).unwrap(), b"mirror sentinel");
+    assert_eq!(
+        audit.events,
+        vec![
+            Event::Transition(2, INITIATOR_KERNEL.into()),
+            Event::Checkpoint(2, c.digest, "transitioned".into()),
+        ]
+    );
+    let file = fx.store();
+    assert_eq!(
+        c,
+        Committed {
+            revision: 2,
+            digest: ciphertext_digest(&file),
+            durability_error: None,
+            checkpoint_error: None,
+        }
+    );
+    assert_eq!(graph_of(&file, &k), next);
+    assert_eq!(dir.store_revision(), 2);
+
+    let mut audit = Recorder::default();
+    let by_person = ControlLayer {
+        ordinal: 10,
+        ..cut_layer()
+    };
+    let next = over(&next, &by_person, 3, ProvenanceKind::Person);
+    let c = commit_control(&dir, &k, &next, &mut audit, LiveInitiator::Person)
+        .await
+        .unwrap();
+    assert_eq!(
+        audit.events,
+        vec![
+            Event::Transition(3, INITIATOR_PERSON.into()),
+            Event::Checkpoint(3, c.digest, "transitioned".into()),
+        ]
+    );
+    assert_eq!(INITIATOR_PERSON, "person");
+    assert_eq!(initiator_name(ProvenanceKind::Person), "person");
+    assert_eq!(LiveInitiator::Person.provenance(), ProvenanceKind::Person);
+    assert_eq!(
+        subject_provenance(&graph_of(&fx.store(), &k)),
+        [ProvenanceKind::Person]
+    );
+    assert_eq!(fs::read(fx.file(MIRROR_FILE)).unwrap(), b"mirror sentinel");
+
+    let mut audit = Recorder::default();
+    let identity = over(
+        &next_graph(4, &edited()),
+        &by_person,
+        4,
+        ProvenanceKind::RootFile,
+    );
+    commit(
+        &dir,
+        &k,
+        &identity,
+        &[],
+        &[],
+        &mut audit,
+        INITIATOR_ROOT_FILE,
+    )
+    .await
+    .unwrap();
+    assert!(!fx.exists(MIRROR_FILE));
+    drop(dir);
+    let (r, _) = run_with(&fx.dir(), &k, cp(4, &fx.store()), &edited()).await;
+    assert!(!r.unwrap().identity_transition);
+}
+
+#[tokio::test]
+async fn a_failed_intent_persists_nothing() {
+    let (fx, k) = (Fixture::new(), key(1));
+    let dir = fx.dir();
+    let first = run(&dir, &k, None).await.0.unwrap();
+    let before = fx.store();
+    let mut audit = Recorder {
+        fail_transition: true,
+        ..Recorder::default()
+    };
+    let next = over(&first.graph, &cut_layer(), 2, ProvenanceKind::Kernel);
+    let r = commit_control(&dir, &k, &next, &mut audit, LiveInitiator::Kernel).await;
+    assert_eq!(
+        r.unwrap_err(),
+        StoreError::Audit("transition refused".into())
+    );
+    assert_eq!(
+        audit.events,
+        vec![Event::Transition(2, INITIATOR_KERNEL.into())]
+    );
+    assert_eq!(fx.store(), before);
+    assert_eq!(dir.store_revision(), 1);
+
+    let mut audit = Recorder::default();
+    let r = commit_control(
+        &dir,
+        &k,
+        &over(&first.graph, &cut_layer(), 1, ProvenanceKind::Kernel),
+        &mut audit,
+        LiveInitiator::Kernel,
+    )
+    .await;
+    assert_eq!(
+        r.unwrap_err(),
+        StoreError::StaleRevision {
+            store: 1,
+            attempted: 1
+        }
+    );
+    assert!(audit.events.is_empty());
+    assert_eq!(fx.store(), before);
+}
+
+fn one_entry(len: usize) -> ControlLayer {
+    let mut c = cut_layer();
+    c.components.get_mut("egress").unwrap().published =
+        [String::from_utf8(vec![b'e'; len]).unwrap()].into();
+    c
+}
+
+#[tokio::test]
+async fn a_store_over_its_bound_is_refused_before_it_is_written() {
+    let (fx, k) = (Fixture::new(), key(1));
+    let dir = fx.dir();
+    let first = run(&dir, &k, None).await.0.unwrap();
+    dir.publish_mirror(b"mirror sentinel").unwrap();
+    let before = fx.store();
+    let max = usize::try_from(MAX_STORE_BYTES).unwrap();
+    let probe = max - (1 << 20);
+    let probed = seal_graph(
+        &over(&first.graph, &one_entry(probe), 2, ProvenanceKind::Kernel),
+        &k,
+    )
+    .len();
+    let at_bound = probe + (max - probed);
+
+    let over_bound = over(
+        &first.graph,
+        &one_entry(at_bound + 1),
+        2,
+        ProvenanceKind::Kernel,
+    );
+    let mut audit = Recorder::default();
+    let r = commit_control(&dir, &k, &over_bound, &mut audit, LiveInitiator::Kernel).await;
+    assert_eq!(
+        r.unwrap_err(),
+        StoreError::TooLarge {
+            bytes: MAX_STORE_BYTES + 1,
+            max: MAX_STORE_BYTES
+        }
+    );
+    drop(over_bound);
+    assert_eq!(fx.store(), before);
+    assert_eq!(fs::read(fx.file(MIRROR_FILE)).unwrap(), b"mirror sentinel");
+    assert_eq!(dir.store_revision(), 1);
+    drop(dir);
+    let (r, _) = run(&fx.dir(), &k, checkpoint_of(&first)).await;
+    let r = r.unwrap();
+    assert_eq!(r.outcome, BootOutcome::Loaded(AnchorState::Verified));
+    assert_eq!(r.revision, 1);
+
+    let dir = fx.dir();
+    run(&dir, &k, checkpoint_of(&first)).await.0.unwrap();
+    let mut audit = Recorder::default();
+    let fits = over(
+        &first.graph,
+        &one_entry(at_bound),
+        2,
+        ProvenanceKind::Kernel,
+    );
+    commit_control(&dir, &k, &fits, &mut audit, LiveInitiator::Kernel)
+        .await
+        .unwrap();
+    drop(fits);
+    assert_eq!(fx.store().len(), max);
+    drop(dir);
+    let (r, _) = run(&fx.dir(), &k, cp(2, &fx.store())).await;
+    let r = r.unwrap();
+    assert_eq!((r.revision, r.identity_transition), (2, false));
+}
+
+#[tokio::test]
+async fn an_authorized_reseed_keeps_the_control_layer_of_a_store_that_decodes_and_starts_empty_over_one_that_does_not(
+) {
+    let (fx, k) = (Fixture::new(), key(1));
+    let (_, c) = seeded_with_cuts(&fx, &k).await;
+    fx.mark(0o644);
+    let (r, _) = run(&fx.dir(), &k, cp(2, &fx.store())).await;
+    let r = r.unwrap();
+    assert!(matches!(
+        r.outcome,
+        BootOutcome::Seeded {
+            authorized: true,
+            ..
+        }
+    ));
+    assert_eq!(r.revision, 3);
+    assert_eq!(extracted(&r.graph).control, cut_layer());
+    assert_eq!(extracted(&graph_of(&fx.store(), &k)).control, cut_layer());
+    assert_ne!(ciphertext_digest(&fx.store()), c.digest);
+
+    let fx = Fixture::new();
+    let foreign = Fixture::new();
+    seeded_with_cuts(&foreign, &key(2)).await;
+    fx.write(STORE_FILE, &foreign.store(), 0o600);
+    fx.mark(0o644);
+    let (r, _) = run(&fx.dir(), &k, None).await;
+    let r = r.unwrap();
+    assert!(matches!(
+        r.outcome,
+        BootOutcome::Seeded {
+            authorized: true,
+            ..
+        }
+    ));
+    assert_eq!(extracted(&r.graph).control, ControlLayer::default());
+    assert_eq!(
+        extracted(&graph_of(&fx.store(), &k)).control,
+        ControlLayer::default()
+    );
+}
+
+#[test]
+fn the_new_refusals_name_their_cause() {
+    assert_eq!(
+        StoreError::TooLarge { bytes: 70, max: 64 }.to_string(),
+        "the graph store would be 70 bytes, over its bound of 64; nothing was applied"
+    );
+    assert_eq!(
+        StoreError::ControlChanged.to_string(),
+        "an identity transition would change the control layer; nothing was applied"
+    );
+    for e in [
+        StoreError::TooLarge { bytes: 1, max: 0 },
+        StoreError::ControlChanged,
+    ] {
+        assert_eq!(remedy(&e), Remedy::Investigate);
+    }
 }

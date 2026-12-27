@@ -3,6 +3,7 @@
 pub mod baseline;
 mod bytes;
 pub mod catalog;
+pub mod control;
 pub mod format;
 pub mod graph;
 pub mod identity;

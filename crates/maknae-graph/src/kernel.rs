@@ -17,6 +17,12 @@ pub const PENDING_CHANGE: NodeKind = NodeKind(11);
 pub const SYNC_BASE: NodeKind = NodeKind(12);
 pub const INSTANCE: NodeKind = NodeKind(13);
 pub const AGENT: NodeKind = NodeKind(14);
+pub const CONTROL: NodeKind = NodeKind(15);
+pub const COMPONENT: NodeKind = NodeKind(16);
+pub const STOP: NodeKind = NodeKind(17);
+pub const CUT: NodeKind = NodeKind(18);
+pub const BACKLOG: NodeKind = NodeKind(19);
+pub const PERSON_STOP: NodeKind = NodeKind(20);
 
 pub const BINDS: EdgeKind = EdgeKind(1);
 pub const CONTAINED: EdgeKind = EdgeKind(2);
@@ -31,6 +37,8 @@ pub const PART_OF: EdgeKind = EdgeKind(10);
 pub const PENDING_FOR: EdgeKind = EdgeKind(11);
 pub const LEVEL_OF: EdgeKind = EdgeKind(12);
 pub const ENROLLS: EdgeKind = EdgeKind(13);
+pub const PUBLISHES: EdgeKind = EdgeKind(14);
+pub const OWES: EdgeKind = EdgeKind(15);
 
 pub const ADMIN: &str = "admin";
 pub const ADVERSARY: &str = "adversary";
@@ -81,6 +89,12 @@ pub static SCHEMA: Schema = Schema {
         (SYNC_BASE, "SyncBase"),
         (INSTANCE, "Instance"),
         (AGENT, "Agent"),
+        (CONTROL, "Control"),
+        (COMPONENT, "Component"),
+        (STOP, "Stop"),
+        (CUT, "Cut"),
+        (BACKLOG, "Backlog"),
+        (PERSON_STOP, "PersonStop"),
     ],
     edge_kinds: &[
         (BINDS, "binds"),
@@ -96,6 +110,8 @@ pub static SCHEMA: Schema = Schema {
         (PENDING_FOR, "pending_for"),
         (LEVEL_OF, "level_of"),
         (ENROLLS, "enrolls"),
+        (PUBLISHES, "publishes"),
+        (OWES, "owes"),
     ],
     triples: &[
         (SUBJECT, BINDS, ROLE),
@@ -117,6 +133,10 @@ pub static SCHEMA: Schema = Schema {
         (CONTAINMENT, DECLARED_BY, SECTION),
         (SYNC_BASE, PART_OF, CONFIG_SOURCE),
         (AGENT, ENROLLS, SUBJECT),
+        (COMPONENT, PUBLISHES, STOP),
+        (COMPONENT, OWES, CUT),
+        (COMPONENT, OWES, BACKLOG),
+        (COMPONENT, OWES, PERSON_STOP),
     ],
     compiled_kinds: &[ROLE, TERM, CLASS],
     forbidden_targets: &[(BINDS, ROLE, ADVERSARY)],
@@ -188,6 +208,12 @@ mod tests {
                 (NodeKind(12), "SyncBase"),
                 (NodeKind(13), "Instance"),
                 (NodeKind(14), "Agent"),
+                (NodeKind(15), "Control"),
+                (NodeKind(16), "Component"),
+                (NodeKind(17), "Stop"),
+                (NodeKind(18), "Cut"),
+                (NodeKind(19), "Backlog"),
+                (NodeKind(20), "PersonStop"),
             ]
         );
         assert_eq!(
@@ -206,6 +232,8 @@ mod tests {
                 (EdgeKind(11), "pending_for"),
                 (EdgeKind(12), "level_of"),
                 (EdgeKind(13), "enrolls"),
+                (EdgeKind(14), "publishes"),
+                (EdgeKind(15), "owes"),
             ]
         );
         assert_eq!(
@@ -230,6 +258,10 @@ mod tests {
                 (CONTAINMENT, DECLARED_BY, SECTION),
                 (SYNC_BASE, PART_OF, CONFIG_SOURCE),
                 (AGENT, ENROLLS, SUBJECT),
+                (NodeKind(16), EdgeKind(14), NodeKind(17)),
+                (NodeKind(16), EdgeKind(15), NodeKind(18)),
+                (NodeKind(16), EdgeKind(15), NodeKind(19)),
+                (NodeKind(16), EdgeKind(15), NodeKind(20)),
             ]
         );
         assert_eq!(SCHEMA.compiled_kinds, &[ROLE, TERM, CLASS]);

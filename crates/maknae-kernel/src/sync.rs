@@ -184,10 +184,7 @@ pub(crate) fn live_reason(
         }
         LiveEdit::Unbind(name) => format!("unbind {}", quoted(name)),
     };
-    let who = match who {
-        LiveInitiator::Operator => "operator",
-        LiveInitiator::Kernel => "kernel",
-    };
+    let who = maknae_state::store::initiator_name(who.provenance());
     let mut out = format!("live ({who}): {what}");
     if let Some((uid, session)) = note.requester {
         out.push_str(&format!("; requested by uid {uid} in session {session}"));
@@ -439,6 +436,7 @@ mod tests {
             l,
             None,
             s,
+            &maknae_graph::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
             [9; 32],
             revision,
@@ -1068,6 +1066,7 @@ mod tests {
             &layer(false),
             None,
             Some(&drifted),
+            &maknae_graph::control::ControlLayer::default(),
             &persisted_compiled_set("UNCLASSIFIED"),
             [9; 32],
             4,

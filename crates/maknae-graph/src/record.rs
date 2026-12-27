@@ -29,6 +29,7 @@ pub enum ProvenanceKind {
     RootFile,
     Operator,
     Kernel,
+    Person,
 }
 
 impl ProvenanceKind {
@@ -39,6 +40,7 @@ impl ProvenanceKind {
             Self::RootFile => 3,
             Self::Operator => 4,
             Self::Kernel => 5,
+            Self::Person => 6,
         }
     }
 
@@ -49,6 +51,7 @@ impl ProvenanceKind {
             3 => Some(Self::RootFile),
             4 => Some(Self::Operator),
             5 => Some(Self::Kernel),
+            6 => Some(Self::Person),
             _ => None,
         }
     }
@@ -171,12 +174,13 @@ mod tests {
             (ProvenanceKind::RootFile, 3),
             (ProvenanceKind::Operator, 4),
             (ProvenanceKind::Kernel, 5),
+            (ProvenanceKind::Person, 6),
         ];
         for (kind, code) in all {
             assert_eq!(kind.code(), code);
             assert_eq!(ProvenanceKind::from_code(code), Some(kind));
         }
         assert_eq!(ProvenanceKind::from_code(0), None);
-        assert_eq!(ProvenanceKind::from_code(6), None);
+        assert_eq!(ProvenanceKind::from_code(7), None);
     }
 }

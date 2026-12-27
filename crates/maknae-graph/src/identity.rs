@@ -1,4 +1,5 @@
 use crate::baseline::{BaselineLayer, ATTR_MOVED_FROM, BASELINE_SOURCE_KEY, INSTANCE_KEY};
+use crate::control::ControlLayer;
 use crate::graph::{Graph, GraphBuilder, GraphError};
 use crate::kernel::{
     agent_key, ADMIN, ADVERSARY, AGENT, ATTR_ALIASES, ATTR_BASE, ATTR_CONFLICTS, ATTR_LIVE,
@@ -82,6 +83,7 @@ pub struct Extracted {
     pub unbound: Vec<u32>,
     pub baseline: Option<BaselineLayer>,
     pub sync: Option<SyncBase>,
+    pub control: ControlLayer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,15 +147,19 @@ impl fmt::Display for IdentityError {
 
 impl std::error::Error for IdentityError {}
 
-pub fn hex(d: &[u8; 32]) -> String {
+pub fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn unhex(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    unhex_n(s)
+}
+
+pub(crate) fn unhex_n<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     for (o, [hi, lo]) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
         *o = (nibble(*hi) << 4) + nibble(*lo);
     }
@@ -179,7 +185,7 @@ fn containment_key(source: &str) -> String {
     format!("{source}#bindings.{ADVERSARY}")
 }
 
-struct Alloc {
+pub(crate) struct Alloc {
     node: u64,
     edge: u64,
     revision: u64,
@@ -188,7 +194,7 @@ struct Alloc {
 }
 
 impl Alloc {
-    fn node(&mut self, kind: NodeKind, key: String, attrs: Attrs) -> NodeRecord {
+    pub(crate) fn node(&mut self, kind: NodeKind, key: String, attrs: Attrs) -> NodeRecord {
         self.node += 1;
         NodeRecord {
             id: NodeId(self.node),
@@ -202,7 +208,7 @@ impl Alloc {
         }
     }
 
-    fn edge(&mut self, from: NodeId, kind: EdgeKind, to: NodeId) -> EdgeRecord {
+    pub(crate) fn edge(&mut self, from: NodeId, kind: EdgeKind, to: NodeId) -> EdgeRecord {
         self.edge += 1;
         EdgeRecord {
             id: EdgeId(self.edge),
@@ -218,10 +224,15 @@ impl Alloc {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each layer of the graph is its own argument"
+)]
 pub fn build(
     layer: &IdentityLayer,
     baseline: Option<&BaselineLayer>,
     sync: Option<&SyncBase>,
+    control: &ControlLayer,
     compiled: &CompiledSet,
     vocabulary_sha256: [u8; 32],
     revision: u64,
@@ -364,6 +375,7 @@ pub fn build(
     if let Some(bl) = baseline {
         b = build_baseline(b, &mut a, bl)?;
     }
+    b = crate::control::build(b, &mut a, control)?;
     let g = b.build(&SCHEMA, compiled).map_err(IdentityError::Graph)?;
     if let Some(c) = compiled.iter().find(|c| c.label != layer.label) {
         return Err(IdentityError::LabelMismatch(c.key.clone()));
@@ -429,7 +441,10 @@ fn build_baseline(
     Ok(b)
 }
 
-fn str_attr<'a>(n: &'a NodeRecord, attr: &'static str) -> Result<&'a str, IdentityError> {
+pub(crate) fn str_attr<'a>(
+    n: &'a NodeRecord,
+    attr: &'static str,
+) -> Result<&'a str, IdentityError> {
     match n.attrs.get(attr) {
         Some(AttrValue::Str(s)) => Ok(s),
         _ => Err(IdentityError::BadAttr { node: n.id.0, attr }),
@@ -535,6 +550,7 @@ pub fn extract(g: &Graph) -> Result<Extracted, IdentityError> {
         unbound,
         baseline: crate::baseline::extract(g)?,
         sync: crate::sync::extract(g, source)?,
+        control: crate::control::extract(g)?,
     })
 }
 
@@ -840,7 +856,17 @@ mod tests {
                 ],
             ),
         ] {
-            let g = build(&l, None, None, &roles(), VOCAB, 7, ProvenanceKind::Seed).unwrap();
+            let g = build(
+                &l,
+                None,
+                None,
+                &ControlLayer::default(),
+                &roles(),
+                VOCAB,
+                7,
+                ProvenanceKind::Seed,
+            )
+            .unwrap();
             let e = extract(&g).unwrap();
             let mut want = l.clone();
             want.subjects.sort_by_key(|s| s.uid);
@@ -859,6 +885,7 @@ mod tests {
             &layer(Some("x"), &[(1000, "alex", "admin")]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             7,
@@ -902,6 +929,7 @@ mod tests {
             &layer(Some("x"), &[(666, "mallory", "adversary")]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -926,6 +954,7 @@ mod tests {
             ),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -948,6 +977,7 @@ mod tests {
             &layer(Some("x"), &[(666, "mallory", "adversary")]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -973,6 +1003,7 @@ mod tests {
             &layer(None, &[]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -986,6 +1017,7 @@ mod tests {
             &layer(Some("e"), &[]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -1008,6 +1040,7 @@ mod tests {
             ),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -1027,6 +1060,7 @@ mod tests {
             &layer(Some("x"), &[(1, "a", "superadmin")]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -1037,6 +1071,7 @@ mod tests {
             &layer(Some("x"), &[(1, "a", "adversary")]),
             None,
             None,
+            &ControlLayer::default(),
             &CompiledSet::default(),
             VOCAB,
             1,
@@ -1047,7 +1082,17 @@ mod tests {
             Err(IdentityError::UnknownRole("adversary".into()))
         );
         let mut l = layer(Some("x"), &[(1000, "alex", "admin")]);
-        let g = build(&l, None, None, &roles(), VOCAB, 1, ProvenanceKind::Seed).unwrap();
+        let g = build(
+            &l,
+            None,
+            None,
+            &ControlLayer::default(),
+            &roles(),
+            VOCAB,
+            1,
+            ProvenanceKind::Seed,
+        )
+        .unwrap();
         let g2 = rebuild(&g, |e| e.kind != BINDS, vec![], |n| n).unwrap();
         let e = extract(&g2).unwrap();
         assert_eq!(e.unbound, vec![1000]);
@@ -1068,6 +1113,7 @@ mod tests {
             ),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -1092,6 +1138,7 @@ mod tests {
                 unbound: vec![],
                 baseline: None,
                 sync: None,
+                control: ControlLayer::default(),
             }
         );
     }
@@ -1124,6 +1171,7 @@ mod tests {
             &layer(Some("x"), &[(1000, "alex", "admin")]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -1168,6 +1216,7 @@ mod tests {
             &layer(Some("x"), &[(u32::MAX, "max", "admin")]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -1212,6 +1261,7 @@ mod tests {
             &layer(Some("x"), &[(1000, "alex", "admin")]),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -1286,6 +1336,7 @@ mod tests {
                 &l,
                 None,
                 None,
+                &ControlLayer::default(),
                 &crate::kernel::persisted_compiled_set("SECRET"),
                 VOCAB,
                 1,
@@ -1326,10 +1377,30 @@ mod tests {
         let mut b = a.clone();
         b.subjects.reverse();
         let ga = crate::format::encode(
-            &build(&a, None, None, &roles(), VOCAB, 1, ProvenanceKind::Seed).unwrap(),
+            &build(
+                &a,
+                None,
+                None,
+                &ControlLayer::default(),
+                &roles(),
+                VOCAB,
+                1,
+                ProvenanceKind::Seed,
+            )
+            .unwrap(),
         );
         let gb = crate::format::encode(
-            &build(&b, None, None, &roles(), VOCAB, 1, ProvenanceKind::Seed).unwrap(),
+            &build(
+                &b,
+                None,
+                None,
+                &ControlLayer::default(),
+                &roles(),
+                VOCAB,
+                1,
+                ProvenanceKind::Seed,
+            )
+            .unwrap(),
         );
         assert_eq!(ga, gb);
     }
@@ -1341,6 +1412,7 @@ mod tests {
                 &IdentityLayer::default(),
                 None,
                 None,
+                &ControlLayer::default(),
                 &roles(),
                 [1; 32],
                 1,
@@ -1361,6 +1433,7 @@ mod tests {
                 &no_label,
                 None,
                 None,
+                &ControlLayer::default(),
                 &roles(),
                 [1; 32],
                 1,
@@ -1815,7 +1888,17 @@ mod tests {
     #[test]
     fn every_adversary_name_round_trips_and_a_single_name_writes_no_aliases() {
         let one = layer(Some("x"), &[(666, "mallory", "adversary")]);
-        let g = build(&one, None, None, &roles(), VOCAB, 1, ProvenanceKind::Seed).unwrap();
+        let g = build(
+            &one,
+            None,
+            None,
+            &ControlLayer::default(),
+            &roles(),
+            VOCAB,
+            1,
+            ProvenanceKind::Seed,
+        )
+        .unwrap();
         let s = g.lookup(SUBJECT, "uid:666").unwrap();
         assert!(
             !s.attrs.contains_key(ATTR_ALIASES),
@@ -1829,7 +1912,17 @@ mod tests {
             ),
             &[("mal", 666), ("eve", 7), ("trudy", 666)],
         );
-        let g = build(&two, None, None, &roles(), VOCAB, 1, ProvenanceKind::Seed).unwrap();
+        let g = build(
+            &two,
+            None,
+            None,
+            &ControlLayer::default(),
+            &roles(),
+            VOCAB,
+            1,
+            ProvenanceKind::Seed,
+        )
+        .unwrap();
         let s = g.lookup(SUBJECT, "uid:666").unwrap();
         assert_eq!(
             s.attrs.get(ATTR_ALIASES),
@@ -1878,7 +1971,16 @@ mod tests {
             ),
         ] {
             assert!(matches!(
-                build(&bad, None, None, &roles(), VOCAB, 1, ProvenanceKind::Seed),
+                build(
+                    &bad,
+                    None,
+                    None,
+                    &ControlLayer::default(),
+                    &roles(),
+                    VOCAB,
+                    1,
+                    ProvenanceKind::Seed
+                ),
                 Err(IdentityError::Alias(_))
             ));
         }
@@ -1893,6 +1995,7 @@ mod tests {
             ),
             None,
             None,
+            &ControlLayer::default(),
             &roles(),
             VOCAB,
             1,
@@ -2001,7 +2104,16 @@ mod tests {
     }
 
     fn built(l: &IdentityLayer) -> Result<Graph, IdentityError> {
-        build(l, None, None, &roles(), VOCAB, 3, ProvenanceKind::Seed)
+        build(
+            l,
+            None,
+            None,
+            &ControlLayer::default(),
+            &roles(),
+            VOCAB,
+            3,
+            ProvenanceKind::Seed,
+        )
     }
 
     fn agent_node(g: &Graph, id: &str) -> NodeRecord {

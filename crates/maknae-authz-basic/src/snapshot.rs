@@ -825,6 +825,7 @@ mod tests {
                 l,
                 None,
                 None,
+                &maknae_graph::control::ControlLayer::default(),
                 &persisted_compiled_set(LABEL),
                 [1; 32],
                 5,

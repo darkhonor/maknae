@@ -2217,11 +2217,16 @@ fn snapshot_over(
             .canonical_bytes()
             .map_err(|e| refused(e.to_string()))?,
     );
+    let control = stored
+        .as_ref()
+        .map(|s| s.control.clone())
+        .unwrap_or_default();
     let build = |revision: u64, initiator: ProvenanceKind| {
         maknae_graph::identity::build(
             &layer,
             stored.as_ref().and_then(|s| s.baseline.as_ref()),
             None,
+            &control,
             &persisted_set,
             vocabulary,
             revision,
@@ -4831,6 +4836,7 @@ mod tests {
                 },
                 None,
                 None,
+                &maknae_graph::control::ControlLayer::default(),
                 &set,
                 test_digest(&set.canonical_bytes().unwrap()),
                 1,
@@ -4884,6 +4890,7 @@ mod tests {
                 },
                 Some(&baseline),
                 None,
+                &maknae_graph::control::ControlLayer::default(),
                 &set,
                 test_digest(&set.canonical_bytes().unwrap()),
                 1,
@@ -7240,6 +7247,7 @@ mod tests {
                 &e.layer,
                 e.baseline.as_ref(),
                 Some(&sync),
+                &maknae_graph::control::ControlLayer::default(),
                 &maknae_graph::kernel::persisted_compiled_set(LABEL),
                 e.vocabulary_sha256.unwrap(),
                 current.revision(),
