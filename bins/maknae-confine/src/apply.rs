@@ -3,11 +3,11 @@ use crate::{forward, forwarder_ruleset, invocation, plan, read_spec, spec_err};
 use crate::{Applied, ConfineRefusal, Invocation, FORWARD_ONLY, MAX_FORWARDS, READY, READY_WAIT};
 use crate::{IOCTL_DEV, LANDLOCK, REFER, SCOPING, TCP, TRUNCATE};
 use maknae_io::program::{self, Program};
-use maknae_proto::component::ReportText;
-use maknae_proto::launch::confine::{Forward, RulesetSpec, RULESET_PATH, STATUS_PATH};
+use maknae_proto::launch::confine::{Forward, RulesetSpec, RULESET_PATH};
 use maknae_sys::confine::*;
 use nix::poll::{PollFd, PollFlags, PollTimeout};
 use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsFd, OwnedFd};
@@ -69,17 +69,7 @@ const DEVICE: u64 = union(&[
     LANDLOCK_ACCESS_FS_IOCTL_DEV,
 ]);
 const PROC_STATUS: &str = "/proc/self/status";
-
-/// The helper places the status file for the uid the tool runs as.
-fn status_required() -> maknae_io::TargetRequired {
-    maknae_io::TargetRequired {
-        owner: Some(maknae_io::effective_uid()),
-        mode_mask: Some(0o077),
-        nlink_exactly_one: true,
-        regular_file: true,
-        max_bytes: None,
-    }
-}
+const LISTEN_ENV: [&str; 3] = ["LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PID"];
 
 fn handled_fs(abi: u32) -> u64 {
     let mut fs = FS_V1;
@@ -226,52 +216,41 @@ impl Forwarder {
     }
 }
 
-/// [`start_with`] on the status file and ruleset the container mounts at [`STATUS_PATH`] and
-/// [`RULESET_PATH`].
+/// [`start_with`] on the status pipe at descriptor 3 and the ruleset the container mounts at
+/// [`RULESET_PATH`]. Without a FIFO at descriptor 3 it refuses on standard error and runs
+/// nothing; `--forward-only` runs the forwarder and never touches descriptor 3.
 pub fn start(args: impl IntoIterator<Item = OsString>) -> u8 {
-    start_with(
-        Path::new(STATUS_PATH),
-        Path::new(RULESET_PATH),
-        Forwarder::in_container(),
-        args,
-    )
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|a| a == FORWARD_ONLY) {
+        eprintln!("maknae-confine: {}", run(args));
+        return REFUSED;
+    }
+    match maknae_sys::inherited_fifo() {
+        Ok(status) => start_with(
+            status,
+            Path::new(RULESET_PATH),
+            Forwarder::in_container(),
+            args,
+        ),
+        Err(e) => {
+            eprintln!("maknae-confine: descriptor 3 is not a status pipe: {e}");
+            REFUSED
+        }
+    }
 }
 
-/// Opens the status file at `status` first, then [`run_with`], and appends the refusal to it as
-/// one bounded line. When the status file cannot be opened it refuses on standard error, without
-/// running the tool, unless the ruleset turns the status channel off; the forwarder's refusal
-/// goes to standard error too. It returns only to refuse, with [`REFUSED`].
+/// [`run_with`], then the refusal's class byte to `status` and its text to standard error. It
+/// returns only to refuse, with [`REFUSED`].
 pub fn start_with(
-    status: &Path,
+    mut status: File,
     ruleset: &Path,
     forwarder: Forwarder,
     args: impl IntoIterator<Item = OsString>,
 ) -> u8 {
-    let args: Vec<OsString> = args.into_iter().collect();
-    if args.first().is_some_and(|a| a == FORWARD_ONLY) {
-        eprintln!("maknae-confine: {}", run_with(ruleset, forwarder, args));
-        return REFUSED;
-    }
-    let mut file = match maknae_io::open_append_absolute(status, &status_required()) {
-        Ok(file) => file,
-        Err(e) => {
-            match read_spec(ruleset) {
-                Ok(spec) if !spec.status => {
-                    eprintln!("maknae-confine: {}", run_with(ruleset, forwarder, args));
-                }
-                Ok(_) => eprintln!("maknae-confine: cannot open the status file {status:?}: {e}"),
-                Err(refusal) => eprintln!(
-                    "maknae-confine: {refusal}; the status file {status:?} cannot be opened: {e}"
-                ),
-            }
-            return REFUSED;
-        }
-    };
-    let refusal = run_with(ruleset, forwarder, args).to_string();
-    let mut line = ReportText::scrub(refusal.as_bytes()).as_str().to_owned();
-    line.push('\n');
-    if let Err(e) = file.write_all(line.as_bytes()) {
-        eprintln!("maknae-confine: {refusal}; the status file cannot be written: {e}");
+    let refusal = run_with(ruleset, forwarder, args);
+    eprintln!("maknae-confine: {refusal}");
+    if let Err(e) = status.write_all(&[refusal.class()]) {
+        eprintln!("maknae-confine: the status pipe cannot be written: {e}");
     }
     REFUSED
 }
@@ -407,6 +386,10 @@ fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
 }
 
 fn exec(argv: &[CString]) -> ConfineRefusal {
+    // `confine` refused a second thread, so nothing reads the environment while it changes.
+    for key in LISTEN_ENV {
+        std::env::remove_var(key);
+    }
     #[allow(
         clippy::disallowed_methods,
         reason = "execs the signed tool argv inside the container; ADR-0036 amendment 2026-12-15"

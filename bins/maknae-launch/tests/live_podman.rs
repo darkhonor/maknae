@@ -742,6 +742,16 @@ impl Exec for Recorder {
         HOST.output(spec, limited)
     }
 
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: std::os::fd::OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        self.0.lock().unwrap().push(spec.clone());
+        HOST.output_passing(spec, pass, limited)
+    }
+
     fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         self.0.lock().unwrap().push(spec.clone());
         HOST.spawn(spec)
@@ -800,6 +810,15 @@ impl Exec for StateAfterRm {
             }
             out
         })
+    }
+
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: std::os::fd::OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        HOST.output_passing(spec, pass, limited)
     }
 
     fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {

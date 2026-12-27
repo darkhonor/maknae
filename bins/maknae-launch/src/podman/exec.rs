@@ -188,27 +188,43 @@ async fn tail(mut pipe: impl tokio::io::AsyncRead + Unpin, keep: usize) -> io::R
     }
 }
 
+/// Runs `spec`, with `pass` as its descriptor 3 when given; the descriptor is closed here
+/// once the child has started.
+async fn output_of(spec: ExecSpec, pass: Option<OwnedFd>) -> io::Result<ExecOutput> {
+    let stdin = stdin_bytes(&spec)?;
+    let mut cmd = command(&spec)?;
+    if let Some(pass) = pass {
+        maknae_io::program::pass_descriptor_3(cmd.as_std_mut(), pass);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = start(cmd, stdin)?;
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    };
+    let ((stdout, printed), stderr) = both(out, err).await?;
+    let code = child.wait().await?.code();
+    if printed > MAX_STDOUT {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+    }
+    Ok(ExecOutput {
+        code,
+        stdout,
+        stderr,
+    })
+}
+
 impl Exec for HostExec {
     fn output(&self, spec: ExecSpec, _: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
-        Box::pin(async move {
-            let stdin = stdin_bytes(&spec)?;
-            let mut cmd = command(&spec)?;
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = start(cmd, stdin)?;
-            let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            };
-            let ((stdout, printed), stderr) = both(out, err).await?;
-            let code = child.wait().await?.code();
-            if printed > MAX_STDOUT {
-                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
-            }
-            Ok(ExecOutput {
-                code,
-                stdout,
-                stderr,
-            })
-        })
+        Box::pin(output_of(spec, None))
+    }
+
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: OwnedFd,
+        _: Limited,
+    ) -> BoxFuture<'_, io::Result<ExecOutput>> {
+        Box::pin(output_of(spec, Some(pass)))
     }
 
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
@@ -317,6 +333,29 @@ mod tests {
                 .unwrap()
                 .expect("the other pipe was read to its end");
         }
+    }
+
+    #[tokio::test]
+    async fn a_passing_run_gives_the_child_descriptor_3_and_keeps_no_copy() {
+        use crate::podman::seam::output_passing_within;
+        let (read, write) = maknae_io::placement::status_pipe().unwrap();
+        let out = output_passing_within(
+            &HostExec,
+            shell("printf S >&3; printf ok"),
+            write,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!((out.code, out.stdout), (Some(0), b"ok".to_vec()));
+        let mut read = std::fs::File::from(read);
+        let mut held = Vec::new();
+        std::io::Read::read_to_end(&mut read, &mut held).unwrap();
+        assert_eq!(held, b"S");
+        let plain = output_within(&HostExec, shell("printf x >&3"), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_ne!(plain.code, Some(0), "{plain:?}");
     }
 
     #[tokio::test]

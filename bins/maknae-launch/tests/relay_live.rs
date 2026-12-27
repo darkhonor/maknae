@@ -977,6 +977,15 @@ impl Exec for Pulls {
         })
     }
 
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: std::os::fd::OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        HostExec.output_passing(spec, pass, limited)
+    }
+
     fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         HostExec.spawn(spec)
     }

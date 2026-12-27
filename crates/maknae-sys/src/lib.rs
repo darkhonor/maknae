@@ -13,6 +13,9 @@ mod term;
 pub mod confine;
 
 #[cfg(target_os = "linux")]
+mod inherit;
+
+#[cfg(target_os = "linux")]
 mod linux;
 
 #[cfg(target_os = "macos")]
@@ -35,4 +38,7 @@ pub use macos::full_path;
 pub use peersec::{peer_security_context, PEERSEC_MAX};
 
 #[cfg(target_os = "linux")]
-pub use spawn::join_cgroup_before_exec;
+pub use inherit::inherited_fifo;
+
+#[cfg(target_os = "linux")]
+pub use spawn::{join_cgroup_before_exec, pass_as_descriptor_3};

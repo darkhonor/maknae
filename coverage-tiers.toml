@@ -725,6 +725,9 @@ files = [
   # #845: a rootful launch's child joins its cgroup before it execs; a defect runs a pull, Podman
   # or the relay outside the caller's bound.
   "crates/maknae-sys/src/spawn.rs",
+  # #881: the confine status pipe at descriptor 3; a defect lets the tool inherit it or runs the
+  # tool without one.
+  "crates/maknae-sys/src/inherit.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1720,6 +1723,11 @@ why = "#845: the SO_PEERSEC getsockopt (ADR-0027 decision 11) compiles only on L
 path = "crates/maknae-sys/src/spawn.rs"
 env_bound = "target_os:linux"
 why = "#845: the pre_exec cgroup join (ADR-0027 decision 12) compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/inherit.rs"
+env_bound = "target_os:linux"
+why = "#881: taking the confine status pipe at descriptor 3 compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/confine.rs"

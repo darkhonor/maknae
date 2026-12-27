@@ -85,6 +85,13 @@ pub struct Limited(());
 pub trait Exec: Send + Sync {
     /// Reads standard output and standard error at once, each to its end.
     fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>>;
+    /// `output`, with `pass` as the child's descriptor 3.
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, io::Result<ExecOutput>>;
     /// Standard output and standard error are piped, for [`ExecChild::pipes`].
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
     /// `spawn`, with standard output kept for [`ExecChild::line`].
@@ -115,6 +122,15 @@ impl Placing {
 impl Exec for Placing {
     fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
         self.exec.output(self.placed(spec), limited)
+    }
+
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, io::Result<ExecOutput>> {
+        self.exec.output_passing(self.placed(spec), pass, limited)
     }
 
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
@@ -158,7 +174,24 @@ pub async fn output_within(
     spec: ExecSpec,
     limit: Duration,
 ) -> Result<ExecOutput, Bounded> {
-    match tokio::time::timeout(limit, exec.output(spec, Limited(()))).await {
+    bounded(limit, exec.output(spec, Limited(()))).await
+}
+
+/// [`output_within`], with `pass` as the child's descriptor 3.
+pub async fn output_passing_within(
+    exec: &dyn Exec,
+    spec: ExecSpec,
+    pass: OwnedFd,
+    limit: Duration,
+) -> Result<ExecOutput, Bounded> {
+    bounded(limit, exec.output_passing(spec, pass, Limited(()))).await
+}
+
+async fn bounded(
+    limit: Duration,
+    run: BoxFuture<'_, io::Result<ExecOutput>>,
+) -> Result<ExecOutput, Bounded> {
+    match tokio::time::timeout(limit, run).await {
         Err(_) => Err(Bounded::TimedOut(limit)),
         Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => Err(Bounded::TooLarge),
         Ok(Err(e)) => Err(Bounded::Io(e)),
@@ -223,6 +256,7 @@ mod fake {
         respond: Arc<Respond>,
         delay: Duration,
         stdins: Arc<Mutex<Vec<OwnedFd>>>,
+        passes: Arc<Mutex<Vec<(ExecSpec, OwnedFd)>>>,
     }
 
     struct Running {
@@ -248,6 +282,7 @@ mod fake {
                 respond: Arc::new(respond),
                 delay: Duration::ZERO,
                 stdins: Arc::default(),
+                passes: Arc::default(),
             }
         }
 
@@ -265,6 +300,11 @@ mod fake {
         /// The standard inputs `spawn_reporting_from` was given, in order.
         pub fn stdins(&self) -> Vec<OwnedFd> {
             std::mem::take(&mut *self.stdins.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+
+        /// Each run `output_passing` was given and the descriptor it passed, in order.
+        pub fn passes(&self) -> Vec<(ExecSpec, OwnedFd)> {
+            std::mem::take(&mut *self.passes.lock().unwrap_or_else(PoisonError::into_inner))
         }
 
         pub fn kills(&self) -> usize {
@@ -339,6 +379,16 @@ mod fake {
                 running.done = true;
                 self.answer(spec)
             })
+        }
+
+        fn output_passing(
+            &self,
+            spec: ExecSpec,
+            pass: OwnedFd,
+            limited: Limited,
+        ) -> BoxFuture<'_, io::Result<ExecOutput>> {
+            recorded(&self.passes, (spec.clone(), pass));
+            self.output(spec, limited)
         }
 
         fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
@@ -538,6 +588,12 @@ mod tests {
             cgroup: "sentinel-845/podman".into(),
         };
         placing.output(spec("output"), Limited(())).await.unwrap();
+        let (_read, write) = std::io::pipe().unwrap();
+        let passed = std::os::fd::AsRawFd::as_raw_fd(&write);
+        placing
+            .output_passing(spec("passing"), write.into(), Limited(()))
+            .await
+            .unwrap();
         placing.spawn(spec("spawn")).unwrap();
         placing.spawn_reporting(spec("reporting")).unwrap();
         let (given, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -552,8 +608,15 @@ mod tests {
         let placed = Some("sentinel-845/podman".to_owned());
         assert_eq!(
             seen,
-            ["output", "spawn", "reporting", "from"].map(|a| (a.to_owned(), placed.clone()))
+            ["output", "passing", "spawn", "reporting", "from"]
+                .map(|a| (a.to_owned(), placed.clone()))
         );
+        let passes: Vec<_> = exec
+            .passes()
+            .into_iter()
+            .map(|(s, fd)| (s.cgroup, std::os::fd::AsRawFd::as_raw_fd(&fd)))
+            .collect();
+        assert_eq!(passes, [(placed, passed)]);
     }
 
     #[tokio::test]
