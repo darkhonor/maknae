@@ -1075,7 +1075,6 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         Arc::new(RamLocks::process().clone()),
         peer_uid(),
         Some(LONG),
-        None,
     ));
     Helper {
         socket: runtime.path().join(SOCKET),
