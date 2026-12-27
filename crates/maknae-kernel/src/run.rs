@@ -16510,6 +16510,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_abort_guard_cancels_its_task() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        drop(AbortsOnDrop(task.abort_handle()));
+        let ended = tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the task ended when its guard dropped");
+        assert!(ended.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn a_tripped_guard_leaves_the_stream_unclosed_and_an_untripped_one_closes_it() {
         let desired = crate::desired::Desired::in_memory(1).unwrap();
         let view = crate::enrollment::Containing(
@@ -25247,12 +25257,13 @@ mod graph_writer_tests {
         drop(timer);
     }
 
-    /// Ends `writer` once its checkpoint append, after its persist, is held.
-    async fn dropped_at_its_checkpoint<T: std::fmt::Debug>(
+    /// Ends `writer` once the first record `when` matches is held.
+    async fn dropped_at<T: std::fmt::Debug>(
         fx: &Fx,
         mut writer: tokio::task::JoinHandle<T>,
+        when: fn(&AuditRecord) -> bool,
     ) {
-        fx.reloader.sink.stall_when(checkpoint);
+        fx.reloader.sink.stall_when(when);
         let held = async {
             while fx
                 .reloader
@@ -25266,7 +25277,7 @@ mod graph_writer_tests {
         };
         tokio::select! {
             () = bounded(held) => {}
-            done = &mut writer => panic!("the writer ended before its checkpoint: {done:?}"),
+            done = &mut writer => panic!("the writer ended before the held record: {done:?}"),
         }
         writer.abort();
         assert!(bounded(writer).await.unwrap_err().is_cancelled());
@@ -25296,7 +25307,7 @@ mod graph_writer_tests {
                     .await
             }
         });
-        dropped_at_its_checkpoint(&fx, edit).await;
+        dropped_at(&fx, edit, checkpoint).await;
         assert_eq!(stored(&fx).revision(), before + 1);
         assert!(contained(&fx, 4242));
         agreed(&fx, 4343).await;
@@ -25318,11 +25329,43 @@ mod graph_writer_tests {
             let hash = shown.hash.clone();
             async move { BaselineOps::accept(reloader.as_ref(), &hash).await }
         });
-        dropped_at_its_checkpoint(&fx, accept).await;
+        dropped_at(&fx, accept, checkpoint).await;
         assert_ne!(fx.stored().unwrap().sha256, accepted_before);
         agreed(&fx, 4343).await;
         store(&fx, 1).await.unwrap();
         assert!(holds(&fx, 1));
+    }
+
+    fn is_identity_report(r: &AuditRecord) -> bool {
+        r.action == GRAPH_IDENTITY_ACTION && r.graph.is_none()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_accept_dropped_after_its_install_applies_by_restart() {
+        let opts = Opts {
+            bindings: None,
+            ..Opts::default()
+        };
+        let fx = fixture_with("accept-dropped-installed", opts).await;
+        let uid = nix::unistd::geteuid().as_raw().wrapping_add(1);
+        fx.write_yaml_principal(uid, "");
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "live");
+        let accept = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            let hash = shown.hash.clone();
+            async move { BaselineOps::accept(reloader.as_ref(), &hash).await }
+        });
+        dropped_at(&fx, accept, is_identity_report).await;
+        assert_eq!(
+            maknae_authz_basic::Baseline::principal(fx.composition().baseline()).uid,
+            uid
+        );
+        assert_eq!(fx.drain(), Drain::Applied);
+        assert!(matches!(
+            crate::handler::after_drain(ServeOutcome::GracefulShutdown, fx.drain()),
+            ServeOutcome::ApplyByRestart
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
