@@ -2552,6 +2552,11 @@ mod tests {
                 "verify-attestation" => {
                     assert_eq!(call.env, crate::podman::conf::cosign_env(&dirs, &url))
                 }
+                "init" => {
+                    let mut env = spawn_env(&dirs);
+                    env.push(("LISTEN_FDS", "1".into()));
+                    assert_eq!(call.env, env);
+                }
                 _ => assert_eq!(call.env, spawn_env(&dirs)),
             }
             match verb(&call).as_str() {
