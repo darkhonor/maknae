@@ -44,8 +44,9 @@ fn onto_3(fd: OwnedFd) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static
 
 #[allow(unsafe_code)]
 fn dup_onto_3(fd: BorrowedFd<'_>) -> io::Result<()> {
-    // SAFETY: dup2 takes two descriptor numbers and touches no memory. The descriptor it
-    // replaces at 3 is the forked child's, which runs no other code before it execs.
+    // SAFETY: dup2 takes two descriptor numbers and touches no memory. It replaces the forked
+    // child's descriptor 3, which after this hook only a later `pre_exec` hook or std's exec-error
+    // channel could use; ADR-0027 decision 13 says when either can.
     match unsafe { libc::dup2(fd.as_raw_fd(), 3) } {
         -1 => Err(io::Error::last_os_error()),
         _ => Ok(()),
