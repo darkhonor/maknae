@@ -371,6 +371,17 @@ mod tests {
         resolution: &Resolution,
         said: &mut Vec<String>,
     ) -> Result<(), ImageRefusal> {
+        go_filtered(exec, c, keys, resolution, said, &filter()).await
+    }
+
+    async fn go_filtered(
+        exec: &RecordingExec,
+        c: Checks,
+        keys: &[SiteKey],
+        resolution: &Resolution,
+        said: &mut Vec<String>,
+        filter: &ValueFilter,
+    ) -> Result<(), ImageRefusal> {
         let image = image();
         let wanted = Wanted {
             image_ref: &image,
@@ -378,7 +389,7 @@ mod tests {
             proxy: &proxy(),
             checks: c,
             keys,
-            filter: &filter(),
+            filter,
             #[cfg(feature = "test-support")]
             plain_http: false,
         };
@@ -632,6 +643,47 @@ mod tests {
             [format!(
                 "podman pull with {POLICY} exited 125: ted>{}",
                 "y".repeat(REPORT_TEXT_MAX - 4)
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_journal_filter_redacts_the_pull_login_and_identity_podman_quotes() {
+        use base64::Engine;
+        use maknae_io::credential::{CredentialSlot, LaunchCredentials, PROXY_USER};
+        use maknae_io::MaknaeSecretBytes;
+        const LOGIN: &[u8] = b"robot:sentinel-881-pull-passwd";
+        const PULL: &[u8] = b"sentinel-881-pull-identity-value";
+        let secret = |v: &[u8]| {
+            MaknaeSecretBytes::new(Zeroizing::new(v.to_vec()))
+                .unwrap()
+                .into_delivered()
+        };
+        let mut credentials = LaunchCredentials::new([8; 16]);
+        secret(LOGIN)
+            .deliver_to(&mut credentials, CredentialSlot::ImagePull)
+            .unwrap();
+        secret(PULL).deliver_as_pull_identity(&mut credentials);
+        let journal = credentials.journal_filter().unwrap();
+        let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
+        let basic = b64(&[PROXY_USER.as_bytes(), b":", PULL].concat());
+        let quoted = format!("Error: {} {basic} sentinel-881-pull-passwd\n", b64(LOGIN));
+        let e = RecordingExec::new(move |_| {
+            Ok(ExecOutput {
+                code: Some(125),
+                stdout: Vec::new(),
+                stderr: quoted.clone().into_bytes(),
+            })
+        });
+        let mut said = Vec::new();
+        assert_eq!(
+            go_filtered(&e, checks(false, false), &[], &plain(), &mut said, &journal).await,
+            Err(ImageRefusal::Pull)
+        );
+        assert_eq!(
+            said,
+            [format!(
+                "podman pull with {POLICY} exited 125: Error: <redacted> <redacted> <redacted>"
             )]
         );
     }

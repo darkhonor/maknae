@@ -91,6 +91,9 @@ impl fmt::Debug for DeliveredCredential {
 
 const PROXY_IDENTITY_LABEL: &str = "proxy-identity";
 const PROXY_BASIC_LABEL: &str = "proxy-basic";
+const PULL_IDENTITY_LABEL: &str = "pull-identity";
+const PULL_BASIC_LABEL: &str = "pull-basic";
+const IMAGE_PULL_PASSWORD_LABEL: &str = "image-pull-password";
 pub const PROXY_USER: &str = "maknae";
 
 fn proxy_basic(identity: &[u8]) -> Zeroizing<Vec<u8>> {
@@ -469,6 +472,17 @@ impl LaunchCredentials {
     }
 
     pub fn value_filter(&self) -> Result<ValueFilter, FilterError> {
+        self.filter(false)
+    }
+
+    /// [`Self::value_filter`], with what a launch's journal may quote and its tool output
+    /// never holds: the image-pull login, whole and its password alone, and the pull identity
+    /// with its Basic form.
+    pub fn journal_filter(&self) -> Result<ValueFilter, FilterError> {
+        self.filter(true)
+    }
+
+    fn filter(&self, journal: bool) -> Result<ValueFilter, FilterError> {
         let placed: Vec<(&CredentialSlot, Zeroizing<Vec<u8>>)> = self
             .entries
             .iter()
@@ -486,6 +500,18 @@ impl LaunchCredentials {
                 | CredentialSlot::Netrc => {
                     builder.source(Source::Slot(slot.clone()), credential.expose())
                 }
+                CredentialSlot::ImagePull if journal => {
+                    let password = credential
+                        .expose()
+                        .splitn(2, |b| *b == b':')
+                        .nth(1)
+                        .filter(|p| !p.is_empty());
+                    let builder = builder.source(Source::Slot(slot.clone()), credential.expose());
+                    match password {
+                        Some(p) => builder.source(Source::Label(IMAGE_PULL_PASSWORD_LABEL), p),
+                        None => builder,
+                    }
+                }
                 CredentialSlot::File(_) | CredentialSlot::ImagePull => builder.skip(),
             };
         }
@@ -500,6 +526,16 @@ impl LaunchCredentials {
             builder = builder
                 .source(Source::Label(PROXY_IDENTITY_LABEL), id.expose())
                 .source(Source::Label(PROXY_BASIC_LABEL), basic);
+        }
+        let pull_basic = self
+            .pull_identity
+            .as_ref()
+            .filter(|_| journal)
+            .map(|id| proxy_basic(id.expose()));
+        if let (Some(id), Some(basic)) = (&self.pull_identity, &pull_basic) {
+            builder = builder
+                .source(Source::Label(PULL_IDENTITY_LABEL), id.expose())
+                .source(Source::Label(PULL_BASIC_LABEL), basic);
         }
         builder.build()
     }
@@ -985,6 +1021,39 @@ mod tests {
             LaunchCredentials::decode(&named).unwrap_err(),
             DecodeError::BadName
         );
+    }
+
+    #[test]
+    fn the_journal_filter_adds_the_image_pull_login_and_the_pull_identity() {
+        use base64::Engine;
+        const LOGIN: &[u8] = b"robot:sentinel-881-image-password";
+        let mut lc = with_identity(two_env());
+        secret(PULL).deliver_as_pull_identity(&mut lc);
+        secret(LOGIN)
+            .deliver_to(&mut lc, CredentialSlot::ImagePull)
+            .unwrap();
+        let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
+        let percent = String::from("robot%3Asentinel-881-image-password");
+        let pull_basic = b64(&[PROXY_USER.as_bytes(), b":", PULL].concat());
+        let quoted = [
+            String::from_utf8(LOGIN.to_vec()).unwrap(),
+            String::from("sentinel-881-image-password"),
+            b64(LOGIN),
+            percent,
+            String::from_utf8(PULL.to_vec()).unwrap(),
+            pull_basic,
+            String::from_utf8(GH.to_vec()).unwrap(),
+        ];
+        let journal = lc.journal_filter().unwrap();
+        let tool = lc.value_filter().unwrap();
+        for q in &quoted {
+            let text = format!("said {q} here");
+            assert_eq!(journal.redact_text(&text), "said <redacted> here", "{q}");
+        }
+        for q in &quoted[..6] {
+            let text = format!("said {q} here");
+            assert_eq!(tool.redact_text(&text), text, "{q}");
+        }
     }
 
     #[test]

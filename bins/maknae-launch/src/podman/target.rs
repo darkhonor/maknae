@@ -1104,7 +1104,7 @@ impl<L: LaunchLayout> Podman<L> {
         let filter = req
             .credentials
             .credentials()
-            .value_filter()
+            .journal_filter()
             .map_err(|_| TargetError::Refused(LaunchRefusalCode::Credentials))?;
         let dir = self.layout.launch_dir(hex);
         let cgroup_parent = format!(
@@ -6111,6 +6111,43 @@ mod tests {
                 "{verb}: {said:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_image_pull_login_podman_quotes_is_redacted_in_the_journal() {
+        use base64::Engine;
+        let b = bench();
+        let r = b.request(
+            &[
+                (tool_launch::IMAGE_CREDENTIAL, s("hub-robot")),
+                (
+                    tool_launch::IMAGE_CREDENTIAL_DELIVERY,
+                    WireAttr::Set(vec![tool_launch::PULL.into()]),
+                ),
+            ],
+            false,
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(IMAGE_PULL);
+        let quoted =
+            format!("Error: auth {encoded} for robot:sentinel-808-image, sentinel-808-image\n");
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("pull", Vec::new(), quoted.into_bytes()));
+        *b.fail.lock().unwrap() = Some("pull");
+        assert_eq!(b.start(&r).await.err(), Some(TargetError::Image));
+        let said = said_for(&b.hex());
+        assert!(
+            said.iter()
+                .any(|l| l.ends_with("Error: auth <redacted> for <redacted>, <redacted>")),
+            "{said:?}"
+        );
+        assert!(
+            !said
+                .iter()
+                .any(|l| l.contains("sentinel-808") || l.contains(&encoded[..16])),
+            "{said:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
