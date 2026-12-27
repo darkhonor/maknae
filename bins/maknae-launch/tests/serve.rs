@@ -955,7 +955,7 @@ mod linux {
     static EMPTY_STATUS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn exit_122_is_journalled_as_an_empty_confine_status() {
+    async fn exit_122_is_journalled_as_no_confine_refusal_class() {
         let h = start();
         h.switches
             .journal_to(|line| EMPTY_STATUS.lock().unwrap().push(line.to_owned()));
@@ -965,7 +965,7 @@ mod linux {
         let mut l = accepted(&h, 1, 1, &ob);
         assert_eq!(exit(&mut l), WireExit::Code(122));
         let want = format!(
-            "maknae-launch: launch {} exited 122 with an empty confine status",
+            "maknae-launch: launch {} exited 122 with no confine refusal class on its status pipe",
             invocation(&ob).to_hex()
         );
         assert_eq!(*EMPTY_STATUS.lock().unwrap(), [want]);

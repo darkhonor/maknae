@@ -612,7 +612,7 @@ pub async fn run(
             ));
         }
         LaunchExit::Code(code) if code == i32::from(maknae_confine::REFUSED) => say(&format!(
-            "maknae-launch: launch {} exited {code} with an empty confine status",
+            "maknae-launch: launch {} exited {code} with no confine refusal class on its status pipe",
             admitted.invocation.to_hex()
         )),
         LaunchExit::Code(_) | LaunchExit::Stopped => {}
