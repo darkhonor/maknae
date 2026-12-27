@@ -863,6 +863,7 @@ impl Running for Started {
                 }
                 exit => exit,
             };
+            let exit = exit.map_err(|e| e.redacted(&self.launch.filter));
             if exit.is_err() {
                 self.capture = None;
             }
@@ -1873,7 +1874,7 @@ impl<L: LaunchLayout> Target for Podman<L> {
                 }) as Box<dyn Running>),
                 Err(e) => {
                     launch.end().await;
-                    Err(e)
+                    Err(e.redacted(&launch.filter))
                 }
             }
         })
@@ -5998,6 +5999,41 @@ mod tests {
                 "{verb}: {said:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_value_is_redacted_from_the_error_the_target_returns() {
+        let b = bench();
+        let r = b.request(&[], true);
+        b.printed.lock().unwrap().push((
+            "create",
+            Vec::new(),
+            b"Error: sentinel-807-token refused".to_vec(),
+        ));
+        *b.fail.lock().unwrap() = Some("create");
+        assert_eq!(
+            refused(&b, &r).await,
+            TargetError::Runtime {
+                step: RuntimeStep::Create,
+                stderr: ReportText::scrub(b"Error: <redacted> refused"),
+            }
+        );
+
+        let b = bench();
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        std::fs::write(
+            b.dir().join(STATUS_FILE),
+            b"refused sentinel-807-token here\n",
+        )
+        .unwrap();
+        *b.state.lock().unwrap() = "exited false 122\n";
+        assert_eq!(
+            running.wait().await,
+            Err(TargetError::Confine {
+                reason: ReportText::scrub(b"refused <redacted> here"),
+            })
+        );
     }
 
     #[tokio::test(start_paused = true)]

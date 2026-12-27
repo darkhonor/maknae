@@ -1,6 +1,8 @@
 //! Where an admitted launch runs. The helper has already said `Accepted`; a target that does
 //! not start the tool ends the launch `NotStarted`, or `Stopped` when it was cut.
 use maknae_io::credential::LockedCredentials;
+use maknae_io::filter::ValueFilter;
+use maknae_launch_gate::ordered::diagnostic;
 use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs, ToolOutput};
 use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::launch_wire::LaunchRefusalCode;
@@ -80,6 +82,26 @@ impl TargetError {
         })
     }
 
+    /// The error with the launch's credential values redacted from what a runtime said.
+    pub fn redacted(self, filter: &ValueFilter) -> Self {
+        match self {
+            TargetError::Runtime { step, stderr } => TargetError::Runtime {
+                step,
+                stderr: diagnostic(filter, &stderr),
+            },
+            TargetError::Confine { reason } => TargetError::Confine {
+                reason: diagnostic(filter, &reason),
+            },
+            silent @ (TargetError::Render
+            | TargetError::Placement
+            | TargetError::Mask
+            | TargetError::Image
+            | TargetError::Mount
+            | TargetError::Stopped
+            | TargetError::Refused(_)) => silent,
+        }
+    }
+
     pub fn exit(self) -> LaunchExit {
         self.refusal_code()
             .map_or(LaunchExit::Stopped, LaunchExit::NotStarted)
@@ -109,6 +131,8 @@ mod scripted;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+    use maknae_io::{MaknaeSecretBytes, Zeroizing};
 
     #[test]
     fn each_target_error_ends_the_launch_as_its_own_exit() {
@@ -172,6 +196,42 @@ mod tests {
                 TargetError::Refused(code).exit(),
                 LaunchExit::NotStarted(code)
             );
+        }
+    }
+
+    #[test]
+    fn runtime_text_is_redacted_of_the_launchs_credential_values() {
+        let mut credentials = LaunchCredentials::new([8; 16]);
+        MaknaeSecretBytes::new(Zeroizing::new(b"sentinel-881-token-value".to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(&mut credentials, CredentialSlot::env_var("T").unwrap())
+            .unwrap();
+        let filter = credentials.value_filter().unwrap();
+        let said = |text: &str| ReportText::scrub(text.as_bytes());
+        let quoted = || said("sentinel-881 before sentinel-881-token-value after");
+        let redacted = || said("sentinel-881 before <redacted> after");
+        assert_eq!(
+            TargetError::Runtime {
+                step: RuntimeStep::Create,
+                stderr: quoted(),
+            }
+            .redacted(&filter),
+            TargetError::Runtime {
+                step: RuntimeStep::Create,
+                stderr: redacted(),
+            }
+        );
+        assert_eq!(
+            TargetError::Confine { reason: quoted() }.redacted(&filter),
+            TargetError::Confine { reason: redacted() }
+        );
+        for e in [
+            TargetError::Image,
+            TargetError::Stopped,
+            TargetError::Refused(LaunchRefusalCode::Unhardened),
+        ] {
+            assert_eq!(e.clone().redacted(&filter), e);
         }
     }
 

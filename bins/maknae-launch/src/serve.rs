@@ -6,7 +6,6 @@ use crate::target::{LaunchRequest, Target};
 use maknae_io::credential::{LaunchCredentials, LockedCredentials, ReceiveError};
 use maknae_io::RamLocks;
 use maknae_io::Zeroizing;
-use maknae_launch_gate::ordered::diagnostic;
 use maknae_launch_gate::{
     Admitted, Gate, LaunchExit, LaunchInputs, Refusal, Registration, ToolOutput,
 };
@@ -569,15 +568,10 @@ pub async fn run(
                     workspace: workspace.as_ref(),
                 })
                 .await;
-            let filter = credentials.credentials().value_filter();
             drop((credentials, inputs, workspace));
             let failed = |e: crate::target::TargetError| {
                 if let Some(code) = e.refusal_code() {
                     let (step, said) = e.not_started();
-                    let said = filter
-                        .as_ref()
-                        .map(|filter| diagnostic(filter, &said))
-                        .unwrap_or_default();
                     say(&not_started(
                         &admitted.invocation.to_hex(),
                         code,

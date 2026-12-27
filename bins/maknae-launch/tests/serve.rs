@@ -952,50 +952,6 @@ mod linux {
         );
     }
 
-    static QUOTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_credential_value_the_runtime_quotes_is_redacted_in_the_journal() {
-        const TOKEN: &[u8] = b"sentinel-881-token-value";
-        let h = start();
-        h.switches
-            .journal_to(|line| QUOTED.lock().unwrap().push(line.to_owned()));
-        h.scripted.end_with(TargetError::Runtime {
-            step: RuntimeStep::Create,
-            stderr: ReportText::scrub(b"Error: sentinel-881 bad env sentinel-881-token-value here"),
-        });
-        let _c = hello(&h, 1);
-        let mut ob = h.rig.unsigned(1, None);
-        ob.params.insert(
-            "credential.delivery".into(),
-            WireAttr::Set(vec!["git-credential-file".into()]),
-        );
-        ob.params.insert(
-            "credential.server".into(),
-            WireAttr::Str("github.com".into()),
-        );
-        let ob = h.rig.sign(ob);
-        let mut credentials = bare(&ob);
-        MaknaeSecretBytes::new(Zeroizing::new(TOKEN.to_vec()))
-            .unwrap()
-            .into_delivered()
-            .deliver_to(&mut credentials, CredentialSlot::GitCredentialHelper)
-            .unwrap();
-        let mut l = open_with(&h, 1, 1, &ob, credentials);
-        assert_eq!(answer(&mut l), LaunchDown::Accepted, "{:?}", refusals(&h));
-        assert_eq!(
-            exit(&mut l),
-            WireExit::NotStarted {
-                code: LaunchRefusalCode::Runtime
-            }
-        );
-        let want = format!(
-            "maknae-launch: launch {} not started: runtime at create: \"Error: sentinel-881 bad env <redacted> here\"",
-            invocation(&ob).to_hex()
-        );
-        assert_eq!(*QUOTED.lock().unwrap(), [want]);
-    }
-
     static EMPTY_STATUS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
