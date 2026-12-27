@@ -51,7 +51,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -82,6 +82,8 @@ const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.Exit
 pub trait Proc: Send + Sync {
     fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached>;
     fn mount_devices(&self) -> io::Result<BTreeSet<u64>>;
+    /// Whether descriptor 3 of `pid` is the pipe `pipe` is an end of.
+    fn holds_at_3(&self, pid: u32, pipe: BorrowedFd<'_>) -> io::Result<bool>;
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
     fn pause_alive(&self, pid_file: &Path) -> io::Result<bool>;
     /// Moves the process `pid_file` names into `into`, if its `comm` is one of `comms`.
@@ -115,6 +117,8 @@ mod fake {
         live_pause: bool,
         pause_checked: Mutex<Vec<PathBuf>>,
         devices: Mutex<Option<BTreeSet<u64>>>,
+        at_3: Mutex<Option<bool>>,
+        checked_3: Mutex<Vec<u32>>,
     }
 
     impl Default for RecordingProc {
@@ -138,7 +142,21 @@ mod fake {
                 live_pause: false,
                 pause_checked: Mutex::default(),
                 devices: Mutex::new(Some(BTreeSet::new())),
+                at_3: Mutex::new(Some(true)),
+                checked_3: Mutex::default(),
             }
+        }
+
+        /// What [`Proc::holds_at_3`] answers: `None` fails the read.
+        pub fn set_at_3(&self, held: Option<bool>) {
+            *self.at_3.lock().unwrap_or_else(PoisonError::into_inner) = held;
+        }
+
+        pub fn checked_3(&self) -> Vec<u32> {
+            self.checked_3
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         pub fn set_mount_devices(&self, devices: BTreeSet<u64>) {
@@ -210,6 +228,14 @@ mod fake {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or_else(|| io::Error::other("sentinel-823-mountinfo"))
+        }
+
+        fn holds_at_3(&self, pid: u32, _: BorrowedFd<'_>) -> io::Result<bool> {
+            recorded(&self.checked_3, pid);
+            self.at_3
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ok_or_else(|| io::Error::other("sentinel-881-fd3"))
         }
 
         fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
@@ -1832,6 +1858,7 @@ impl<L: LaunchLayout> Podman<L> {
         }
         self.at(Step::Pid, cut).await?;
         let pid = launch.podman.pid(cut).await?;
+        self.status_at_3(launch, hex, pid)?;
         let host = self.proc.mount_devices().map_err(|e| {
             (self.say)(&format!(
                 "maknae-launch: launch {hex} refused: the mount table cannot be read: {e}"
@@ -1866,6 +1893,27 @@ impl<L: LaunchLayout> Podman<L> {
                 .map_err(|_| TargetError::runtime(RuntimeStep::Start))?,
         );
         Capture::of(&mut **child).ok_or(TargetError::runtime(RuntimeStep::Start))
+    }
+}
+
+impl<L: LaunchLayout> Podman<L> {
+    /// Refuses at init unless the container's first process holds the launch's status pipe at
+    /// descriptor 3, without which a confine refusal would read as the tool's own exit.
+    fn status_at_3(&self, launch: &Launch, hex: &str, pid: u32) -> Result<(), TargetError> {
+        let why = match launch
+            .status
+            .as_ref()
+            .map(|s| self.proc.holds_at_3(pid, s.as_fd()))
+        {
+            Some(Ok(true)) => return Ok(()),
+            Some(Ok(false)) => "is not its status pipe".to_owned(),
+            Some(Err(e)) => format!("cannot be read: {e}"),
+            None => "has no status pipe to hold".to_owned(),
+        };
+        (self.say)(&format!(
+            "maknae-launch: launch {hex} refused: descriptor 3 of its first process {why}"
+        ));
+        Err(TargetError::runtime(RuntimeStep::Init))
     }
 }
 
@@ -3826,6 +3874,33 @@ mod tests {
             b.hex()
         );
         assert!(SAID.lock().unwrap().contains(&line), "{line}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_process_without_the_status_pipe_at_3_does_not_start() {
+        let b = bench();
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(b.proc.checked_3(), [4242]);
+        running.kill().await;
+        b.assert_ended();
+        for (held, why) in [
+            (Some(false), "is not its status pipe"),
+            (None, "cannot be read: sentinel-881-fd3"),
+        ] {
+            let b = bench();
+            b.proc.set_at_3(held);
+            let r = b.request(&[], true);
+            assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Init));
+            assert!(b.verbs().iter().any(|v| v == "init"));
+            assert!(!b.verbs().iter().any(|v| v == "start"));
+            b.assert_ended();
+            let line = format!(
+                "maknae-launch: launch {} refused: descriptor 3 of its first process {why}",
+                b.hex()
+            );
+            assert!(SAID.lock().unwrap().contains(&line), "{line}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

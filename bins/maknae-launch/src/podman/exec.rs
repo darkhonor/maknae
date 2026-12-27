@@ -28,6 +28,10 @@ impl Proc for HostProc {
         maknae_io::container::mount_devices()
     }
 
+    fn holds_at_3(&self, pid: u32, pipe: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
+        maknae_io::container::holds_at_3(pid, pipe)
+    }
+
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
         maknae_io::container::end_named(pid_file, PAUSE_COMM)
     }
