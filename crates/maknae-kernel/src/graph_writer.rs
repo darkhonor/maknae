@@ -48,6 +48,7 @@ pub(crate) struct Writing<'a, E> {
     writer: &'a GraphWriter<E>,
     graph: Arc<Graph>,
     revision: u64,
+    proposed: Option<Arc<Graph>>,
 }
 
 impl<E> Writing<'_, E> {
@@ -63,19 +64,38 @@ impl<E> Writing<'_, E> {
         &self.writer.key
     }
 
-    /// `next` is what the store now holds, at `revision`.
-    pub(crate) fn swapped(self, next: Arc<Graph>, revision: u64) {
-        *self
-            .writer
-            .graph
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = (next, revision);
-        self.writer.revision.store(revision, Ordering::Release);
+    /// `next` becomes the base when this guard ends if the store then holds its revision,
+    /// so a commit abandoned after its persist still leaves the writer at the store's.
+    pub(crate) fn proposing(&mut self, next: &Arc<Graph>) {
+        self.proposed = Some(Arc::clone(next));
+    }
+}
+
+impl<E> Drop for Writing<'_, E> {
+    fn drop(&mut self) {
+        let Some(next) = self.proposed.take() else {
+            return;
+        };
+        let revision = next.revision();
+        if self.writer.dir.store_revision() == revision {
+            *self
+                .writer
+                .graph
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = (next, revision);
+            self.writer.revision.store(revision, Ordering::Release);
+        }
     }
 }
 
 type Reply = oneshot::Sender<Result<(), StoreError>>;
 type Slot = Arc<Mutex<Option<Weak<dyn ControlSource>>>>;
+
+fn answer(replies: Vec<Reply>, outcome: &Result<(), StoreError>) {
+    for reply in replies {
+        let _ = reply.send(outcome.clone());
+    }
+}
 
 impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
     pub(crate) fn new(
@@ -116,6 +136,7 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
             writer: self,
             graph,
             revision,
+            proposed: None,
         }
     }
 
@@ -154,12 +175,22 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
                 if replies.is_empty() {
                     continue;
                 }
-                let answer = match writer.upgrade() {
-                    Some(writer) => writer.commit_control(&source).await,
-                    None => Err(StoreError::Io("the graph writer is gone".into())),
+                let Some(writer) = writer.upgrade() else {
+                    answer(
+                        replies,
+                        &Err(StoreError::Io("the graph writer is gone".into())),
+                    );
+                    continue;
                 };
-                for reply in replies {
-                    let _ = reply.send(answer.clone());
+                let (source, runtime) = (Arc::clone(&source), tokio::runtime::Handle::current());
+                let committed = tokio::task::spawn_blocking(move || {
+                    answer(replies, &runtime.block_on(writer.commit_control(&source)));
+                });
+                if let Err(e) = committed.await {
+                    match e.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        Err(_) => return,
+                    }
                 }
             }
         };
@@ -167,7 +198,7 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
     }
 
     async fn commit_control(&self, source: &Slot) -> Result<(), StoreError> {
-        let writing = self.locked().await;
+        let mut writing = self.locked().await;
         let source = source
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -207,6 +238,8 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
             who.provenance(),
         )
         .map_err(|e| refused(e.to_string()))?;
+        let next = Arc::new(next);
+        writing.proposing(&next);
         let seq = Seq::new();
         let ctx = BootCtx {
             event: "control",
@@ -231,9 +264,9 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
             &mut audit,
             who,
         )
-        .await
-        .map_err(|e| refused(e.to_string()))?;
-        writing.swapped(Arc::new(next), committed.revision);
+        .await;
+        drop(writing);
+        let committed = committed.map_err(|e| refused(e.to_string()))?;
         if let Some(e) = &committed.checkpoint_error {
             crate::run::journal(format!(
                 "maknaed: control transition at revision {}: {e}",

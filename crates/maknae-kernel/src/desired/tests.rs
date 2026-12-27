@@ -1231,6 +1231,56 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     panic!("{what}");
 }
 
+async fn attempted(mem: &MemControl, n: usize) -> Vec<tokio::time::Instant> {
+    for _ in 0..10_000 {
+        let attempts = mem.attempts();
+        if attempts.len() >= n {
+            return attempts;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("{n} commits were not asked for");
+}
+
+fn gaps(at: &[tokio::time::Instant]) -> Vec<Duration> {
+    at.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_save_is_retried_after_doubling_waits_to_its_cap_and_from_the_first_after_a_success(
+) {
+    let (mem, d) = one_cut();
+    mem.fail(Some(StoreError::Io("sentinel-881-backoff".into())));
+    let saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&d).save_loop());
+    let failing = attempted(&mem, 9).await;
+    let first = SAVE_RETRY_FIRST;
+    assert_eq!(
+        gaps(&failing[..9]),
+        [
+            first,
+            first * 2,
+            first * 4,
+            first * 8,
+            first * 16,
+            first * 32,
+            SAVE_RETRY_MAX,
+            SAVE_RETRY_MAX
+        ]
+    );
+    assert!(first * 64 > SAVE_RETRY_MAX);
+    mem.fail(None);
+    let saved = attempted(&mem, 10).await;
+    assert_eq!(saved[9] - saved[8], SAVE_RETRY_MAX);
+    assert_eq!(mem.commits().len(), 1);
+    mem.fail(Some(StoreError::Io("sentinel-881-backoff".into())));
+    d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
+    let n = mem.attempts().len();
+    let again = attempted(&mem, n + 2).await;
+    drop(saver);
+    assert_eq!(mem.commits().len(), 1);
+    assert_eq!(again[n + 1] - again[n], first, "the waits start over");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_refused_control_commit_is_journaled_once_and_the_next_one_stores_everything() {
     let (mem, d) = one_cut();
@@ -1242,6 +1292,7 @@ async fn a_refused_control_commit_is_journaled_once_and_the_next_one_stores_ever
     tokio::time::sleep(maknae_proto::CONTROL_POLL_EVERY * 3).await;
     d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
     mem.fail(None);
+    tokio::time::sleep(SAVE_RETRY_MAX).await;
     until("the next commit lands", || !mem.commits().is_empty()).await;
     drop(saver);
     let lines = journaled();

@@ -9565,11 +9565,12 @@ where
             bound: self.append_bound,
             drain: None,
         };
-        let writing = self.writer.locked().await;
+        let mut writing = self.writer.locked().await;
         let (base, at) = writing.base();
         if at != store_revision {
             (graph, snapshot) = over(base, at)?;
         }
+        writing.proposing(&graph);
         let committed = maknae_state::store::commit_live(
             writing.dir(),
             writing.key(),
@@ -9579,10 +9580,11 @@ where
             &mut audit,
             who,
         )
-        .await
-        .inspect_err(|_| self.sync.set_stale(true))
-        .map_err(|e| failed(e.to_string()))?;
-        writing.swapped(Arc::clone(&graph), committed.revision);
+        .await;
+        drop(writing);
+        let committed = committed
+            .inspect_err(|_| self.sync.set_stale(true))
+            .map_err(|e| failed(e.to_string()))?;
         let published = crate::identity_report::Published::of(
             &snapshot,
             self.authorizer.baseline().principal().uid,
@@ -9987,7 +9989,7 @@ where
             "maknaed: baseline: accepting the {} change set (apply: {class})",
             set.source
         );
-        let writing = self.writer.locked().await;
+        let mut writing = self.writer.locked().await;
         let (base, at) = writing.base();
         if at != store_revision {
             let rebuilt = maknae_graph::identity::extract(base)
@@ -10003,16 +10005,18 @@ where
                 }
             };
         }
-        let committed = match maknae_state::store::commit_accept(
+        let next = Arc::new(next);
+        writing.proposing(&next);
+        let committed = maknae_state::store::commit_accept(
             writing.dir(),
             writing.key(),
             &next,
             &[intent],
             &mut audit,
         )
-        .await
-        .inspect_err(|_| self.sync.set_stale(true))
-        {
+        .await;
+        drop(writing);
+        let committed = match committed.inspect_err(|_| self.sync.set_stale(true)) {
             Ok(committed) => committed,
             Err(e) if *self.drain.borrow() == Drain::Begun => {
                 self.drain.send_replace(Drain::Failed);
@@ -10043,8 +10047,6 @@ where
                 committed.revision
             );
         }
-        let next = Arc::new(next);
-        writing.swapped(Arc::clone(&next), committed.revision);
         guard.live_unsettled = !restart;
         self.baseline.publish(crate::baseline::BaselineState {
             accepted: plan.proposed.clone(),
@@ -11136,11 +11138,12 @@ where
             bound: self.reloader.append_bound,
             drain: None,
         };
-        let writing = self.reloader.writer.locked().await;
+        let mut writing = self.reloader.writer.locked().await;
         let (base, revision) = writing.base();
         if candidate.graph.revision() != revision.saturating_add(1) {
             self.reloader.rebuild(base, revision, candidate)?;
         }
+        writing.proposing(&candidate.graph);
         let committed = maknae_state::store::commit(
             writing.dir(),
             writing.key(),
@@ -11150,13 +11153,14 @@ where
             &mut audit,
             maknae_state::store::initiator_name(candidate.provenance),
         )
-        .await
-        .inspect_err(|_| self.reloader.sync.set_stale(true))
-        .map_err(|e| match e {
-            StoreError::BaselineUnrecorded => crate::reload::Refusal::BaselineChanged,
-            e => crate::reload::Refusal::Persist(e.to_string()),
-        })?;
-        writing.swapped(Arc::clone(&candidate.graph), committed.revision);
+        .await;
+        drop(writing);
+        let committed = committed
+            .inspect_err(|_| self.reloader.sync.set_stale(true))
+            .map_err(|e| match e {
+                StoreError::BaselineUnrecorded => crate::reload::Refusal::BaselineChanged,
+                e => crate::reload::Refusal::Persist(e.to_string()),
+            })?;
         *self
             .committed
             .lock()
@@ -23602,11 +23606,29 @@ mod reload_fixture {
         /// Each record waits this long before it is appended.
         pub(super) delay: Duration,
         drain: std::sync::Mutex<Option<tokio::sync::watch::Receiver<Drain>>>,
+        hold: std::sync::Mutex<Option<Hold>>,
     }
+
+    type Hold = (
+        fn(&AuditRecord) -> bool,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
 
     impl ReloadSink {
         pub(super) fn stall_when(&self, when: fn(&AuditRecord) -> bool) {
             *self.stall.lock().unwrap() = when;
+        }
+
+        /// The next record `when` matches blocks the thread that appends it: it signals
+        /// `entered`, then waits for `release`, for at most a minute.
+        pub(super) fn hold_thread_when(
+            &self,
+            when: fn(&AuditRecord) -> bool,
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        ) {
+            *self.hold.lock().unwrap() = Some((when, entered, release));
         }
     }
 
@@ -23642,6 +23664,17 @@ mod reload_fixture {
             rec: &AuditRecord,
         ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
         {
+            let held = {
+                let mut hold = self.hold.lock().unwrap();
+                match &*hold {
+                    Some((when, _, _)) if when(rec) => hold.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, entered, release)) = held {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }
             let fail = (rec.action == GRAPH_IDENTITY_ACTION
                 && self.fail_identity.load(std::sync::atomic::Ordering::SeqCst))
                 || (rec.action == GRAPH_BASELINE_ACTION
@@ -24691,6 +24724,7 @@ mod reload_fixture {
             refuse: std::sync::Mutex::new(None),
             delay: opts.delay,
             drain: std::sync::Mutex::new(Some(drain.subscribe())),
+            hold: std::sync::Mutex::new(None),
         });
         let session_ids = Arc::new(SessionIds::new());
         let writer = crate::graph_writer::GraphWriter::new(
@@ -25134,6 +25168,116 @@ mod graph_writer_tests {
         agreed(&fx, 4343).await;
     }
 
+    fn checkpoint(r: &AuditRecord) -> bool {
+        r.action == CHECKPOINT_ACTION
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_control_commit_held_inside_its_store_call_leaves_the_runtime_serving() {
+        let fx = fixture("writer-off-runtime", AUTHZ, None).await;
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        fx.reloader
+            .sink
+            .hold_thread_when(is_transition, entered_tx, held);
+        let desired = Arc::clone(&fx.reloader.desired);
+        let stored =
+            tokio::task::spawn_blocking(move || desired.store(&[cut(1, Initiator::Kernel)]));
+        entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (elapsed, by) = tokio::sync::oneshot::channel::<()>();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            let _ = elapsed.send(());
+        });
+        let served = tokio::select! {
+            served = tokio::spawn(async {}) => served.is_ok(),
+            _ = by => false,
+        };
+        release.send(()).unwrap();
+        assert!(served, "a task was run while the commit was held");
+        bounded(stored).await.unwrap().unwrap();
+        assert!(holds(&fx, 1));
+        drop(timer);
+    }
+
+    /// Ends `writer` once its checkpoint append, after its persist, is held.
+    async fn dropped_at_its_checkpoint<T: std::fmt::Debug>(
+        fx: &Fx,
+        mut writer: tokio::task::JoinHandle<T>,
+    ) {
+        fx.reloader.sink.stall_when(checkpoint);
+        let held = async {
+            while fx
+                .reloader
+                .sink
+                .stalled
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = bounded(held) => {}
+            done = &mut writer => panic!("the writer ended before its checkpoint: {done:?}"),
+        }
+        writer.abort();
+        assert!(bounded(writer).await.unwrap_err().is_cancelled());
+        fx.reloader.sink.stall_when(never);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_edit_dropped_after_its_persist_leaves_the_writer_at_the_stores_revision() {
+        let fx = fixture("writer-live-dropped", CONTAIN_AND_RELEASE, Some(ROOT_ADMIN)).await;
+        let before = stored(&fx).revision();
+        let edit = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            async move {
+                reloader
+                    .live_edit(LiveRequest {
+                        op: crate::containment::LiveOp::Edit(LiveEdit::Contain(BindingEntry::Uid(
+                            4242,
+                        ))),
+                        who: maknae_state::store::LiveInitiator::Operator,
+                        check: crate::containment::LiveCheck::Contain {
+                            target: 4242,
+                            requester: 0,
+                        },
+                        note: crate::containment::LiveNote::none(),
+                        authorized: None,
+                    })
+                    .await
+            }
+        });
+        dropped_at_its_checkpoint(&fx, edit).await;
+        assert_eq!(stored(&fx).revision(), before + 1);
+        assert!(contained(&fx, 4242));
+        agreed(&fx, 4343).await;
+        store(&fx, 1).await.unwrap();
+        assert!(holds(&fx, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accept_dropped_after_its_persist_leaves_the_writer_at_the_stores_revision() {
+        let one = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
+        let two = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n  - name: other\n    endpoint: https://other.example.test/v1\n    models: [n]\n";
+        let fx = Fx::with_baseline_yaml("writer-accept-dropped", one).await;
+        let accepted_before = fx.stored().unwrap().sha256;
+        fx.write_yaml_principal(4242, two);
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "live");
+        let accept = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            let hash = shown.hash.clone();
+            async move { BaselineOps::accept(reloader.as_ref(), &hash).await }
+        });
+        dropped_at_its_checkpoint(&fx, accept).await;
+        assert_ne!(fx.stored().unwrap().sha256, accepted_before);
+        agreed(&fx, 4343).await;
+        store(&fx, 1).await.unwrap();
+        assert!(holds(&fx, 1));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_stored_while_a_reload_holds_the_turn_does_not_wait_for_it() {
         let (release, load_gate) = std::sync::mpsc::channel::<()>();
@@ -25298,6 +25442,33 @@ mod graph_writer_tests {
             matches!(&r, Err(StoreError::Io(m)) if m == stopped),
             "{r:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_asked_once_the_writer_is_gone_is_refused_and_the_committer_answers_the_next()
+    {
+        let fx = fixture("writer-gone", AUTHZ, None).await;
+        let (control, committer) = fx.reloader.writer.control();
+        let _committer = maknae_launch_gate::AbortOnDrop::spawn(committer);
+        let writer = Arc::downgrade(&fx.reloader.writer);
+        drop(fx);
+        bounded(async {
+            while writer.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let control = Arc::new(control);
+        for n in 0..2 {
+            let control = Arc::clone(&control);
+            let r = bounded(tokio::task::spawn_blocking(move || control.commit()))
+                .await
+                .unwrap();
+            assert!(
+                matches!(&r, Err(StoreError::Io(m)) if m == "the graph writer is gone"),
+                "commit {n}: {r:?}"
+            );
+        }
     }
 
     /// A second `Desired` over the store the fixture's writer holds.

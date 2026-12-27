@@ -275,12 +275,18 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
         if s.held {
             loaded.held.insert(c.clone());
         }
-        if s.generation > 0 {
-            let stored = Stored {
-                generation: s.generation,
-                content,
-            };
-            loaded.components.insert(c, stored);
+        match (s.generation, s.published.is_empty()) {
+            (0, true) => {}
+            (0, false) => return Err(refused(format!("{name} publishes at generation 0"))),
+            (generation, _) => {
+                loaded.components.insert(
+                    c,
+                    Stored {
+                        generation,
+                        content,
+                    },
+                );
+            }
         }
     }
     for (task, e) in &layer.cuts {
@@ -322,6 +328,7 @@ pub struct MemInner {
     released: std::sync::Condvar,
     stalls: std::sync::atomic::AtomicUsize,
     commits: std::sync::Mutex<Vec<Initiator>>,
+    attempts: std::sync::Mutex<Vec<tokio::time::Instant>>,
     writing: std::sync::Mutex<()>,
 }
 
@@ -369,6 +376,11 @@ impl MemControl {
     pub fn commits(&self) -> Vec<Initiator> {
         locked(&self.0.commits).clone()
     }
+
+    /// When each commit was asked for, in order.
+    pub fn attempts(&self) -> Vec<tokio::time::Instant> {
+        locked(&self.0.attempts).clone()
+    }
 }
 
 #[cfg(any(test, feature = "hermetic-test-seam"))]
@@ -383,6 +395,7 @@ impl ControlStore for MemControl {
 
     fn commit(&self) -> Result<(), StoreError> {
         let _one = locked(&self.0.writing);
+        locked(&self.0.attempts).push(tokio::time::Instant::now());
         let source = locked(&self.0.source).as_ref().and_then(Weak::upgrade);
         let source = source.ok_or_else(|| StoreError::Io("the control state is gone".into()))?;
         let Some(unsaved) = source.layer() else {
@@ -589,6 +602,19 @@ mod tests {
         let layer = layer_of(&l);
         assert_eq!(layer.components.len(), every_component().len());
         assert!(layer.components.values().all(|s| !s.held));
+    }
+
+    #[test]
+    fn a_component_that_publishes_at_generation_0_is_refused() {
+        let mut l = layer_of(&full());
+        let egress = l.components.get_mut("egress").unwrap();
+        assert!(egress.generation > 0 && !egress.published.is_empty());
+        egress.generation = 0;
+        let said = loaded(&l).unwrap_err().to_string();
+        assert_eq!(
+            said,
+            "the control layer cannot be read: egress publishes at generation 0"
+        );
     }
 
     type Edit<'a> = dyn Fn(&mut ControlLayer) + 'a;

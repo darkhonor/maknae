@@ -57,6 +57,10 @@ pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
 pub const ACKED_RUNS_MAX: usize = 256;
 /// Readings of the facts tried while a reload keeps replacing the view.
 const READINGS: usize = 4;
+/// The wait before a failed save is retried; it doubles after each failure to
+/// `SAVE_RETRY_MAX`, and starts over after a save that lands.
+const SAVE_RETRY_FIRST: Duration = maknae_proto::CONTROL_POLL_EVERY;
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(300);
 const EPOCH_DRAWS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1049,30 +1053,34 @@ impl Desired {
     async fn save_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(maknae_proto::CONTROL_POLL_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut failing = false;
+        let mut retry: Option<Duration> = None;
         loop {
-            tokio::select! {
-                _ = self.unsaved.notified() => {}
-                _ = tick.tick() => {}
+            match retry {
+                None => tokio::select! {
+                    _ = self.unsaved.notified() => {}
+                    _ = tick.tick() => {}
+                },
+                Some(wait) => tokio::time::sleep(wait).await,
             }
             let me = Arc::clone(&self);
             let saved = tokio::task::spawn_blocking(move || me.save()).await;
-            match (saved, failing) {
-                (Ok(Ok(())), _) => failing = false,
-                (Ok(Err(e)), false) => {
-                    crate::run::journal(format!(
-                        "maknaed: control state not committed, retried each tick: {e}"
-                    ));
-                    failing = true;
+            let failed = match saved {
+                Ok(Ok(())) => {
+                    retry = None;
+                    continue;
                 }
-                (Err(e), false) => {
-                    crate::run::journal(format!(
-                        "maknaed: control state commit did not finish: {e}"
-                    ));
-                    failing = true;
+                Ok(Err(e)) => {
+                    format!("maknaed: control state not committed, retried with backoff: {e}")
                 }
-                (Ok(Err(_)) | Err(_), true) => {}
-            }
+                Err(e) => format!("maknaed: control state commit did not finish: {e}"),
+            };
+            retry = Some(match retry {
+                None => {
+                    crate::run::journal(failed);
+                    SAVE_RETRY_FIRST
+                }
+                Some(wait) => (wait * 2).min(SAVE_RETRY_MAX),
+            });
         }
     }
 }
