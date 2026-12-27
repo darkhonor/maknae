@@ -77,10 +77,10 @@ files = [
   # #566: the proxy channel's net.connect decision and ticket table; a wrong arm admits a
   # connection the grant never allowed.
   "crates/maknae-kernel/src/proxy_socket.rs",
-  # #772: the component socket's admission, binding and launch.report decision; a wrong arm
-  # binds one uid's report to another's launch or admits a peer outside the helpers' domains.
+  # #772: the component socket's admission; a wrong arm admits a peer outside the helpers'
+  # domains, or seats one uid's helper as another's.
   "crates/maknae-kernel/src/component_socket.rs",
-  # #772: the signed launches a report binds to; a wrong arm binds a report to the wrong uid.
+  # #772: the signed launches, by invocation; a wrong arm answers for another uid's launch.
   "crates/maknae-kernel/src/launch_ledger.rs",
   # #874: the ordered launch and its reattach; a wrong arm relays one uid's held output to another
   # or orders a launch the caller's front end carried an identity for.
@@ -332,7 +332,7 @@ files = [
   "crates/maknae-launch-gate/src/records.rs",
   # #806: the launcher interface both sides share.
   "crates/maknae-launch-gate/src/lib.rs",
-  # #772: the reporter's bounded queue and resend; a defect loses a report silently.
+  # #875: the helper's standing session on the component socket; a defect loses a stop.
   "crates/maknae-launch-gate/src/report.rs",
   # #874: the runner's kernel orders. A defect serves a peer other than the kernel, attaches a
   # relay without its ticket, launches on credentials that carry an identity, releases or holds

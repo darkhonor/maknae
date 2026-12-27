@@ -358,8 +358,8 @@ pub struct WebAudit {
     pub query_bytes: Option<u64>,
 }
 
-/// The launch block of a `launch.report` record (#772): what a TCB component said about a
-/// launch that did not start, which peer said it, and whether the kernel bound and decided it.
+/// The launch block of a `launch.outcome` record: how an ordered launch ended, as its member
+/// (`peer`) said it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchReportAudit {
     pub invocation: String,

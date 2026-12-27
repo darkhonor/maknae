@@ -21,19 +21,16 @@ mod linux {
     use maknae_io::{MaknaeSecretBytes, RamLocks, SwapDevice, SwapKind, Zeroizing};
     use maknae_launch::boot::{boot, BootError, Booted, GateInputs, SOCKET};
     use maknae_launch::serve::{
-        not_started, peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, IDLE_EXIT,
+        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, IDLE_EXIT,
         MAX_LIVE_LAUNCHERS,
     };
     use maknae_launch::target::{ScriptedTarget, Target, TargetError};
-    use maknae_launch_gate::report::Reporter;
     use maknae_launch_gate::suite::{rig, send_state, Behaviour, FakeKernel, Rig, MINUTE};
     use maknae_launch_gate::{
         invocation_of, Gate, GateError, LaunchExit, Refusal, StopFeed, FIRST_STATE_WITHIN,
         TOOL_OUTPUT_MAX,
     };
-    use maknae_proto::component::{
-        ComponentEvent, NotStartedCause, ReportText, Resource, RuntimeStep,
-    };
+    use maknae_proto::component::{ReportText, RuntimeStep};
     use maknae_proto::launch::LAUNCH_FRAME_MAX;
     use maknae_proto::launch_wire::{
         decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
@@ -41,7 +38,6 @@ mod linux {
         OUTPUT_CHUNK_MAX, WORKSPACE_ATTACHED,
     };
     use maknae_proto::Bytes;
-    use maknae_proto::InvocationId;
     use maknae_proto::{LaunchSeq, LauncherId, WireAttr, WireObligation};
     use std::collections::BTreeMap;
     use std::io::{self, Read, Write};
@@ -95,7 +91,6 @@ mod linux {
     struct Helper {
         rig: Rig,
         gate: Arc<Gate>,
-        stops: StopFeed,
         kernel: FakeKernel,
         scripted: Arc<ScriptedTarget>,
         socket: PathBuf,
@@ -135,7 +130,6 @@ mod linux {
         let r = rig();
         let runtime = private_dir();
         let b = booted(&r, runtime.path());
-        let stops = b.stops.clone();
         let kernel = kernel(b.stops);
         b.listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::UnixListener::from_std(b.listener).unwrap();
@@ -160,14 +154,12 @@ mod linux {
                 locks,
                 peer,
                 idle,
-                None,
             )),
         };
         Helper {
             socket: runtime.path().join(SOCKET),
             rig: r,
             gate,
-            stops,
             kernel,
             scripted,
             switches,
@@ -792,25 +784,6 @@ mod linux {
             let mut l = accepted(&h, 1, u64::from(n), &ob);
             assert_eq!(through_exit(&mut l), [LaunchDown::Exit { exit }]);
         }
-        assert_eq!(
-            not_started("ab01", LaunchRefusalCode::Runtime, true),
-            "maknae-launch: launch ab01 not started: runtime; queued"
-        );
-        assert_eq!(
-            not_started("ab01", LaunchRefusalCode::Mount, false),
-            "maknae-launch: launch ab01 not started: mount"
-        );
-    }
-
-    fn reporting(h: &Helper) -> (Arc<Reporter>, tempfile::TempDir) {
-        let dir = private_dir();
-        let reporter = Arc::new(Reporter::connect(
-            dir.path().join("absent-component.sock"),
-            Arc::new(|_: &str| {}),
-            Arc::new(h.stops.clone()),
-        ));
-        h.switches.report_to(Arc::clone(&reporter));
-        (reporter, dir)
     }
 
     fn quiet(l: &mut UnixStream, within: Duration) -> bool {
@@ -927,130 +900,55 @@ mod linux {
         assert_eq!(exit(&mut l), WireExit::Code(0));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_launch_never_waits_on_the_reporter() {
-        let h = start();
-        let (reporter, _dir) = reporting(&h);
-        h.scripted
-            .set(Behaviour::NotStarted(LaunchRefusalCode::Runtime));
-        let _c = hello(&h, 1);
-        let ob = h.rig.signed(1, None);
-        let began = Instant::now();
-        let mut l = accepted(&h, 1, 1, &ob);
-        assert_eq!(
-            exit(&mut l),
-            WireExit::NotStarted {
-                code: LaunchRefusalCode::Runtime
-            }
-        );
-        assert!(began.elapsed() < IO, "{:?}", began.elapsed());
-        let held = reporter.unacknowledged();
-        assert_eq!(held.len(), 1, "queued, never sent: the socket is absent");
-        assert_eq!(held[0].resource, Resource::Launch(invocation(&ob)));
-    }
+    static CAUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_helper_reports_only_a_runtime_or_confine_cause() {
+    async fn a_launch_that_did_not_start_is_journaled_with_its_cause_and_answers_its_code() {
         let h = start();
-        let (reporter, _dir) = reporting(&h);
+        h.switches
+            .journal_to(|line| CAUSED.lock().unwrap().push(line.to_owned()));
         let _c = hello(&h, 1);
-        let mut sent = Vec::new();
-        for (n, behaviour) in [
-            (1, Behaviour::NotStarted(LaunchRefusalCode::Mount)),
-            (2, Behaviour::Exit(0)),
-            (3, Behaviour::NotStarted(LaunchRefusalCode::Confine)),
-            (4, Behaviour::NotStarted(LaunchRefusalCode::Image)),
-            (5, Behaviour::NotStarted(LaunchRefusalCode::Runtime)),
-        ] {
-            h.scripted.set(behaviour);
+        let ob = h.rig.signed(5, None);
+        let mut l = accepted(&h, 1, 5, &ob);
+        assert_eq!(exit(&mut l), WireExit::Code(0));
+        assert!(
+            CAUSED.lock().unwrap().is_empty(),
+            "an exit is not journaled"
+        );
+        let mut want = Vec::new();
+        let mut ran = |n: u8, code: LaunchRefusalCode, said: &str| {
             let ob = h.rig.signed(n, None);
             let mut l = accepted(&h, 1, u64::from(n), &ob);
-            exit(&mut l);
-            sent.push(invocation(&ob));
-        }
+            assert_eq!(exit(&mut l), WireExit::NotStarted { code });
+            want.push(format!(
+                "maknae-launch: launch {} not started: {said}",
+                invocation(&ob).to_hex()
+            ));
+            assert_eq!(*CAUSED.lock().unwrap(), want);
+        };
+        h.scripted
+            .set(Behaviour::NotStarted(LaunchRefusalCode::Runtime));
+        ran(1, LaunchRefusalCode::Runtime, "runtime at create");
+        h.scripted
+            .set(Behaviour::NotStarted(LaunchRefusalCode::Mount));
+        ran(2, LaunchRefusalCode::Mount, "mount");
         h.scripted.set(Behaviour::Exit(0));
         h.scripted.end_with(TargetError::Runtime {
             step: RuntimeStep::Runner,
-            stderr: ReportText::scrub(b"sentinel-831-lost"),
+            stderr: ReportText::scrub(b"Error: sentinel-881\nmore"),
         });
-        let ob = h.rig.signed(6, None);
-        let mut l = accepted(&h, 1, 6, &ob);
-        exit(&mut l);
-        let held: Vec<(InvocationId, ComponentEvent)> = reporter
-            .unacknowledged()
-            .into_iter()
-            .map(|r| {
-                let Resource::Launch(id) = r.resource;
-                (id, r.body)
-            })
-            .collect();
-        assert_eq!(
-            held,
-            [
-                (
-                    sent[2],
-                    ComponentEvent::LaunchNotStarted {
-                        code: LaunchRefusalCode::Confine,
-                        cause: NotStartedCause::Confine {
-                            reason: ReportText::default()
-                        },
-                    }
-                ),
-                (
-                    sent[4],
-                    ComponentEvent::LaunchNotStarted {
-                        code: LaunchRefusalCode::Runtime,
-                        cause: NotStartedCause::Runtime {
-                            step: RuntimeStep::Create,
-                            stderr: ReportText::default()
-                        },
-                    }
-                ),
-                (
-                    invocation(&ob),
-                    ComponentEvent::LaunchNotStarted {
-                        code: LaunchRefusalCode::Runtime,
-                        cause: NotStartedCause::Runtime {
-                            step: RuntimeStep::Runner,
-                            stderr: ReportText::scrub(b"sentinel-831-lost")
-                        },
-                    }
-                ),
-            ]
+        ran(
+            3,
+            LaunchRefusalCode::Runtime,
+            "runtime at runner: \"Error: sentinel-881\u{fffd}more\"",
         );
-    }
-
-    static JOURNAL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_not_started_launch_with_nothing_to_report_is_journalled_unqueued() {
-        let h = start();
-        h.switches
-            .journal_to(|line| JOURNAL.lock().unwrap().push(line.to_owned()));
-        h.scripted
-            .set(Behaviour::NotStarted(LaunchRefusalCode::Mount));
-        let _c = hello(&h, 1);
-        let ob = h.rig.signed(1, None);
-        let mut l = accepted(&h, 1, 1, &ob);
-        assert_eq!(
-            exit(&mut l),
-            WireExit::NotStarted {
-                code: LaunchRefusalCode::Mount
-            }
-        );
-        let want = format!(
-            "maknae-launch: launch {} not started: mount",
-            invocation(&ob).to_hex()
-        );
-        assert_eq!(*JOURNAL.lock().unwrap(), [want]);
-        h.scripted.set(Behaviour::Exit(0));
-        let ob = h.rig.signed(2, None);
-        let mut l = accepted(&h, 1, 2, &ob);
-        assert_eq!(exit(&mut l), WireExit::Code(0));
-        assert_eq!(
-            JOURNAL.lock().unwrap().len(),
-            1,
-            "an exit is not journalled"
+        h.scripted.end_with(TargetError::Confine {
+            reason: ReportText::scrub(b"sentinel-881-confine"),
+        });
+        ran(
+            4,
+            LaunchRefusalCode::Confine,
+            "confine: \"sentinel-881-confine\"",
         );
     }
 
@@ -1097,43 +995,6 @@ mod linux {
             invocation(&ob).to_hex()
         );
         assert_eq!(EMPTY_STATUS.lock().unwrap()[1], want);
-    }
-
-    static QUEUED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_not_started_launch_is_journalled_queued_only_when_its_report_was_sent() {
-        let h = start();
-        let (reporter, _dir) = reporting(&h);
-        h.switches
-            .journal_to(|line| QUEUED.lock().unwrap().push(line.to_owned()));
-        let _c = hello(&h, 1);
-        let mut want = Vec::new();
-        for (n, code, queued) in [
-            (1, LaunchRefusalCode::Runtime, "; queued"),
-            (2, LaunchRefusalCode::Mount, ""),
-            (3, LaunchRefusalCode::Confine, "; queued"),
-            (4, LaunchRefusalCode::Image, ""),
-        ] {
-            h.scripted.set(Behaviour::NotStarted(code));
-            let ob = h.rig.signed(n, None);
-            let mut l = accepted(&h, 1, u64::from(n), &ob);
-            assert_eq!(exit(&mut l), WireExit::NotStarted { code });
-            want.push(format!(
-                "maknae-launch: launch {} not started: {}{queued}",
-                invocation(&ob).to_hex(),
-                code.as_str()
-            ));
-        }
-        let said: Vec<String> = QUEUED
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|l| l.contains(" not started: "))
-            .cloned()
-            .collect();
-        assert_eq!(said, want);
-        assert_eq!(reporter.unacknowledged().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

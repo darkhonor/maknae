@@ -367,7 +367,7 @@ impl Decided {
         }
     }
 
-    /// Holds the launch in the ledger for its reports, once its permit is recorded.
+    /// Holds the launch in the ledger, once its permit is recorded.
     pub(crate) fn hold<E>(
         &self,
         trail: &Trail<'_, E>,

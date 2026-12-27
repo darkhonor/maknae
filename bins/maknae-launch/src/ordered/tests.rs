@@ -4,7 +4,8 @@ use super::*;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen::{self, PKCS_ML_DSA_87};
 use maknae_launch_gate::suite::rig_in;
-use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
+use maknae_proto::component::{ReportText, RuntimeStep};
+use maknae_proto::run_order::NotStartedStep;
 use maknae_vault::{Audience, Plane, PlaneConnector, SanRule};
 use std::os::unix::fs::PermissionsExt;
 
@@ -306,7 +307,8 @@ fn a_target_failure_keeps_its_code_and_cause() {
         failure(TargetError::Refused(LaunchRefusalCode::Unhardened)),
         LaunchFailure::NotStarted {
             code: LaunchRefusalCode::Unhardened,
-            cause: None
+            step: NotStartedStep::Other,
+            said: ReportText::default()
         }
     );
     let stderr = ReportText::scrub(b"sentinel-874");
@@ -317,10 +319,8 @@ fn a_target_failure_keeps_its_code_and_cause() {
         }),
         LaunchFailure::NotStarted {
             code: LaunchRefusalCode::Runtime,
-            cause: Some(NotStartedCause::Runtime {
-                step: RuntimeStep::Create,
-                stderr
-            })
+            step: NotStartedStep::Runtime(RuntimeStep::Create),
+            said: stderr
         }
     );
 }

@@ -12,7 +12,7 @@ use crate::{invocation_of, Admitted, Gate, LaunchExit, LaunchInputs, Refusal, To
 use maknae_io::credential::LockedCredentials;
 use maknae_io::filter::ValueFilter;
 use maknae_io::{MaknaeSecretBytes, RamLocks, Zeroizing};
-use maknae_proto::component::{NotStartedCause, ReportText};
+use maknae_proto::component::ReportText;
 use maknae_proto::desired::{ApplyFailure, Resource, State, WorkScope, APPLY_WITHIN};
 use maknae_proto::launch::{SUBJECT_UID, TASK, WORKSPACE_ROOT};
 use maknae_proto::launch_wire::{
@@ -56,7 +56,9 @@ pub enum LaunchFailure {
     Stopped,
     NotStarted {
         code: LaunchRefusalCode,
-        cause: Option<NotStartedCause>,
+        step: NotStartedStep,
+        /// Empty when the step has nothing to say.
+        said: ReportText,
     },
 }
 
@@ -246,12 +248,8 @@ fn screened(filter: &ValueFilter, mut output: ToolOutput) -> ToolOutput {
     output
 }
 
-fn diagnostic(filter: &ValueFilter, cause: &NotStartedCause) -> ReportText {
-    let text = match cause {
-        NotStartedCause::Runtime { stderr, .. } => stderr.as_str(),
-        NotStartedCause::Confine { reason } => reason.as_str(),
-    };
-    ReportText::scrub(filter.redact_text(text).as_bytes())
+fn diagnostic(filter: &ValueFilter, said: &ReportText) -> ReportText {
+    ReportText::scrub(filter.redact_text(said.as_str()).as_bytes())
 }
 
 /// The relay frames of an outcome: its output, its diagnostic, and the end.
@@ -746,7 +744,7 @@ impl OrderServer {
         filter: ValueFilter,
     ) {
         let mut output = ToolOutput::empty();
-        let mut cause = None;
+        let mut failure = None;
         let exit = match admitted.cut.now() {
             Some(_) => LaunchExit::Stopped,
             None => {
@@ -761,15 +759,15 @@ impl OrderServer {
                     })
                     .await;
                 drop((credentials, inputs, workspace));
-                let failed = |f: LaunchFailure, cause: &mut Option<NotStartedCause>| match f {
+                let mut failed = |f: LaunchFailure| match f {
                     LaunchFailure::Stopped => LaunchExit::Stopped,
-                    LaunchFailure::NotStarted { code, cause: why } => {
-                        *cause = why;
+                    LaunchFailure::NotStarted { code, step, said } => {
+                        failure = Some((step, said));
                         LaunchExit::NotStarted(code)
                     }
                 };
                 let ended = match started {
-                    Err(f) => failed(f, &mut cause),
+                    Err(f) => failed(f),
                     Ok(mut running) => {
                         let ended = tokio::select! {
                             code = running.wait() => Some(code),
@@ -780,7 +778,7 @@ impl OrderServer {
                                 output = running.output();
                                 LaunchExit::Code(code)
                             }
-                            Some(Err(f)) => failed(f, &mut cause),
+                            Some(Err(f)) => failed(f),
                             None => {
                                 running.kill().await;
                                 LaunchExit::Stopped
@@ -797,20 +795,18 @@ impl OrderServer {
         };
         let deadline = admitted.deadline_ms;
         drop(admitted);
+        let (step, said) = failure.unwrap_or((NotStartedStep::Other, ReportText::default()));
         let (exit, step) = match exit {
             LaunchExit::Code(code) => (WireExit::Code(code), NotStartedStep::Other),
             LaunchExit::Stopped => (WireExit::Stopped, NotStartedStep::Other),
-            LaunchExit::NotStarted(code) => (
-                WireExit::NotStarted { code },
-                NotStartedStep::of(cause.as_ref()),
-            ),
+            LaunchExit::NotStarted(code) => (WireExit::NotStarted { code }, step),
         };
         let outcome = HeldLaunch {
             uid: subject.uid,
             deadline,
             exit,
             step,
-            diagnostic: cause.as_ref().map(|c| diagnostic(&filter, c)),
+            diagnostic: (!said.as_str().is_empty()).then(|| diagnostic(&filter, &said)),
             obligation: live.obligation.clone(),
             output: screened(&filter, output),
             scope: Some(live.scope.clone()),

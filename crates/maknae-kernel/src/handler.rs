@@ -3590,8 +3590,8 @@ mod tests {
 
     #[test]
     fn a_channel_action_is_no_verbs_and_has_a_closed_class() {
-        let channel_actions = maknae_config::View::Channel.names::<2>();
-        assert_eq!(channel_actions, ["net.connect", "launch.report"]);
+        let channel_actions = maknae_config::View::Channel.names::<1>();
+        assert_eq!(channel_actions, ["net.connect"]);
         for a in &channel_actions {
             assert!(all_verbs().iter().all(|v| verb_to_action(v) != *a), "{a}");
             assert!(!KERNEL_ACTIONS.contains(a), "{a}");

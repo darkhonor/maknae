@@ -6,16 +6,16 @@ use crate::target::{LaunchRequest, Target};
 use maknae_io::credential::{LaunchCredentials, LockedCredentials, ReceiveError};
 use maknae_io::RamLocks;
 use maknae_io::Zeroizing;
-use maknae_launch_gate::report::Reporter;
 use maknae_launch_gate::{
     Admitted, Gate, LaunchExit, LaunchInputs, Refusal, Registration, ToolOutput,
 };
-use maknae_proto::component::{ComponentEvent, ComponentReport, Resource};
+use maknae_proto::component::ReportText;
 use maknae_proto::launch_wire::{
     decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
     LaunchInputsWire, LaunchOpen, LaunchRefusalCode, OutputStream, WireExit, NO_WORKSPACE,
     OUTPUT_CHUNK_MAX, WORKSPACE_ATTACHED,
 };
+use maknae_proto::run_order::NotStartedStep;
 use maknae_proto::{Bytes, LauncherId, WireObligation};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -60,10 +60,8 @@ pub async fn serve(
     locks: Arc<RamLocks>,
     peer: PeerUid,
     idle: Option<Duration>,
-    reporter: Option<Arc<Reporter>>,
 ) -> Result<(), ServeError> {
-    let mut shared = Shared::new(gate, target, locks, peer, Receive::Production);
-    shared.reporter = reporter;
+    let shared = Shared::new(gate, target, locks, peer, Receive::Production);
     accept_until_idle(listener, shared, idle).await
 }
 
@@ -123,7 +121,6 @@ struct Shared {
     slots: Arc<Semaphore>,
     active: watch::Sender<usize>,
     receive: Receive,
-    reporter: Option<Arc<Reporter>>,
     #[cfg(feature = "test-support")]
     switches: Switches,
 }
@@ -335,7 +332,6 @@ impl Shared {
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LAUNCHES)),
             active: watch::Sender::new(0),
             receive,
-            reporter: None,
             #[cfg(feature = "test-support")]
             switches: Switches::default(),
         }
@@ -347,14 +343,6 @@ impl Shared {
             return said(line);
         }
         eprintln!("{line}");
-    }
-
-    fn reporter(&self) -> Option<Arc<Reporter>> {
-        #[cfg(feature = "test-support")]
-        if let Some(reporter) = self.switches.reporter() {
-            return Some(reporter);
-        }
-        self.reporter.clone()
     }
 
     fn read_window(&self) -> Duration {
@@ -450,16 +438,8 @@ impl Shared {
         else {
             return;
         };
-        let reporter = self.reporter();
         let say = |line: &str| self.say(line);
-        run(
-            &self.gate,
-            &*self.target,
-            accepted,
-            &say,
-            reporter.as_deref(),
-        )
-        .await;
+        run(&self.gate, &*self.target, accepted, &say).await;
     }
 
     fn received(
@@ -566,7 +546,6 @@ pub async fn run(
     target: &dyn Target,
     accepted: Accepted,
     say: &(dyn Fn(&str) + Sync),
-    reporter: Option<&Reporter>,
 ) {
     let Accepted {
         mut stream,
@@ -577,7 +556,6 @@ pub async fn run(
         workspace,
     } = accepted;
     let mut output = ToolOutput::empty();
-    let queued = std::sync::atomic::AtomicBool::new(false);
     let exit = match admitted.cut.now() {
         Some(_) => LaunchExit::Stopped,
         None => {
@@ -591,24 +569,20 @@ pub async fn run(
                 })
                 .await;
             drop((credentials, inputs, workspace));
-            let report = |e: &crate::target::TargetError| {
-                if let (Some(reporter), Some(cause)) = (reporter, e.cause()) {
-                    let LaunchExit::NotStarted(code) = e.clone().exit() else {
-                        return;
-                    };
-                    reporter.send(ComponentReport {
-                        seq: 0,
-                        resource: Resource::Launch(admitted.invocation),
-                        body: ComponentEvent::LaunchNotStarted { code, cause },
-                    });
-                    queued.store(true, std::sync::atomic::Ordering::Relaxed);
+            let failed = |e: crate::target::TargetError| {
+                if let Some(code) = e.refusal_code() {
+                    let (step, said) = e.not_started();
+                    say(&not_started(
+                        &admitted.invocation.to_hex(),
+                        code,
+                        step,
+                        &said,
+                    ));
                 }
+                e.exit()
             };
             let ended = match started {
-                Err(e) => {
-                    report(&e);
-                    e.exit()
-                }
+                Err(e) => failed(e),
                 Ok(mut running) => {
                     let ended = tokio::select! {
                         code = running.wait() => Some(code),
@@ -619,10 +593,7 @@ pub async fn run(
                             output = running.output();
                             LaunchExit::Code(code)
                         }
-                        Some(Err(e)) => {
-                            report(&e);
-                            e.exit()
-                        }
+                        Some(Err(e)) => failed(e),
                         None => {
                             running.kill().await;
                             LaunchExit::Stopped
@@ -637,17 +608,12 @@ pub async fn run(
             }
         }
     };
-    match exit {
-        LaunchExit::NotStarted(code) => say(&not_started(
-            &admitted.invocation.to_hex(),
-            code,
-            queued.load(std::sync::atomic::Ordering::Relaxed),
-        )),
-        LaunchExit::Code(code) if code == i32::from(maknae_confine::REFUSED) => say(&format!(
-            "maknae-launch: launch {} exited {code} with an empty confine status",
-            admitted.invocation.to_hex()
-        )),
-        LaunchExit::Code(_) | LaunchExit::Stopped => {}
+    if exit == LaunchExit::Code(i32::from(maknae_confine::REFUSED)) {
+        say(&format!(
+            "maknae-launch: launch {} exited {} with an empty confine status",
+            admitted.invocation.to_hex(),
+            maknae_confine::REFUSED
+        ));
     }
     let frames = match exit {
         LaunchExit::Code(_) => output_frames(output),
@@ -664,13 +630,26 @@ pub async fn run(
     .await;
 }
 
-/// `queued` when a report of why was sent to `maknaed`.
-pub fn not_started(hex: &str, code: LaunchRefusalCode, queued: bool) -> String {
-    let code = code.as_str();
-    match queued {
-        true => format!("maknae-launch: launch {hex} not started: {code}; queued"),
-        false => format!("maknae-launch: launch {hex} not started: {code}"),
+/// The journal line of a launch that did not start: its code, the runtime step that failed and
+/// what that step said.
+pub fn not_started(
+    hex: &str,
+    code: LaunchRefusalCode,
+    step: NotStartedStep,
+    said: &ReportText,
+) -> String {
+    let mut line = format!("maknae-launch: launch {hex} not started: {}", code.as_str());
+    match step {
+        NotStartedStep::Runtime(step) => {
+            line.push_str(" at ");
+            line.push_str(step.as_str());
+        }
+        NotStartedStep::Confine | NotStartedStep::Other => {}
     }
+    if !said.as_str().is_empty() {
+        line.push_str(&format!(": {said}"));
+    }
+    line
 }
 
 /// Each stream in chunks of at most [`OUTPUT_CHUNK_MAX`], stdout first, then `Cut` if the
@@ -726,22 +705,9 @@ mod switches {
         accept_errors: Arc<Mutex<VecDeque<io::Error>>>,
         read_window: Arc<Mutex<Option<Duration>>>,
         journal: Arc<Mutex<Option<Journal>>>,
-        reporter: Arc<Mutex<Option<Arc<maknae_launch_gate::report::Reporter>>>>,
     }
 
     impl Switches {
-        /// Each later launch's reports go to `reporter`.
-        pub fn report_to(&self, reporter: Arc<maknae_launch_gate::report::Reporter>) {
-            *self.reporter.lock().unwrap_or_else(PoisonError::into_inner) = Some(reporter);
-        }
-
-        pub(super) fn reporter(&self) -> Option<Arc<maknae_launch_gate::report::Reporter>> {
-            self.reporter
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        }
-
         /// The next connection whose peer is admitted waits, before its first frame is read,
         /// until the pause is released.
         pub fn pause_next_connection(&self) -> Pause {

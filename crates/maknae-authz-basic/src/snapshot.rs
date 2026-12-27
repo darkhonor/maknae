@@ -883,7 +883,7 @@ mod tests {
         let snap = snap(&s);
         let g = snap.graph();
         assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 68);
-        assert_eq!(g.nodes().iter().filter(|n| n.kind == CLASS).count(), 12);
+        assert_eq!(g.nodes().iter().filter(|n| n.kind == CLASS).count(), 11);
         let rules: Vec<_> = g.nodes().iter().filter(|n| n.kind == RULE).collect();
         assert_eq!(rules.len(), 51);
         let admin = g.lookup(ROLE, "admin").unwrap();

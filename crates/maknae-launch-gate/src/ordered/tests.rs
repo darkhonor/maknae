@@ -955,10 +955,8 @@ async fn a_held_launch_that_did_not_start_keeps_its_step_and_screened_diagnostic
         script: Script {
             fail: Some(LaunchFailure::NotStarted {
                 code: LaunchRefusalCode::Runtime,
-                cause: Some(NotStartedCause::Runtime {
-                    step: maknae_proto::component::RuntimeStep::Create,
-                    stderr: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
-                }),
+                step: NotStartedStep::Runtime(maknae_proto::component::RuntimeStep::Create),
+                said: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
             }),
             ..Script::default()
         },
@@ -1064,10 +1062,8 @@ async fn a_launch_that_did_not_start_says_where_on_the_order_and_why_on_the_rela
         script: Script {
             fail: Some(LaunchFailure::NotStarted {
                 code: LaunchRefusalCode::Runtime,
-                cause: Some(NotStartedCause::Runtime {
-                    step: maknae_proto::component::RuntimeStep::Create,
-                    stderr: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
-                }),
+                step: NotStartedStep::Runtime(maknae_proto::component::RuntimeStep::Create),
+                said: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
             }),
             ..Script::default()
         },

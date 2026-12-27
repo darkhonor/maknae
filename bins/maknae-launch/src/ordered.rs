@@ -345,11 +345,11 @@ impl Orders for HelperOrders {
 }
 
 fn failure(e: TargetError) -> LaunchFailure {
-    match e.not_started() {
-        Some(code) => LaunchFailure::NotStarted {
-            code,
-            cause: e.cause(),
-        },
+    match e.refusal_code() {
+        Some(code) => {
+            let (step, said) = e.not_started();
+            LaunchFailure::NotStarted { code, step, said }
+        }
         None => LaunchFailure::Stopped,
     }
 }

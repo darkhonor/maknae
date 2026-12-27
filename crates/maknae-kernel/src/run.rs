@@ -13733,12 +13733,7 @@ where
     let component = serve_component_socket(
         std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET),
         gid,
-        &authorizer,
-        &agents,
         &reloader.links,
-        sink,
-        &wctx,
-        &session_ids,
         &transport,
     );
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
@@ -13844,17 +13839,11 @@ where
 }
 
 /// The component socket's serve task (#772), or `None` with the reason journaled when it is
-/// not bound. Only a person's rootless helper on Linux reports.
-#[allow(clippy::too_many_arguments)]
-fn serve_component_socket<B: maknae_authz_basic::Baseline>(
+/// not bound. Only a person's rootless helper on Linux connects to it.
+fn serve_component_socket(
     path: &Path,
     gid: nix::unistd::Gid,
-    authorizer: &Arc<crate::composition::Composition<B>>,
-    agents: &AgentAdmission,
     links: &Arc<crate::desired::link::Links>,
-    sink: &Arc<maknae_audit_append::AuditSink>,
-    wctx: &WhereCtx,
-    session_ids: &Arc<SessionIds>,
     transport: &maknae_config::TransportConfig,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !cfg!(target_os = "linux") {
@@ -13867,23 +13856,9 @@ fn serve_component_socket<B: maknae_authz_basic::Baseline>(
             return None;
         }
     };
-    let channel = Arc::new(crate::component_socket::ComponentChannel::new(
-        Arc::clone(authorizer),
-        Arc::clone(&agents.launches),
-        crate::handler::AUTHZ_DECIDE_TIMEOUT,
-    ));
-    let trail = Arc::new(crate::component_socket::ComponentTrail {
-        emit: Arc::clone(sink),
-        host: wctx.host.clone(),
-        socket: path.display().to_string(),
-        au3_1: wctx.au3_1.clone(),
-        session_ids: Arc::clone(session_ids),
-        append_bound: AUDIT_APPEND_TIMEOUT,
-    });
     Some(tokio::spawn(crate::component_socket::serve_component(
         listener,
-        channel,
-        trail,
+        Arc::default(),
         crate::component_socket::peer_of_socket(),
         crate::component_socket::Bounds {
             idle: crate::component_socket::IDLE,

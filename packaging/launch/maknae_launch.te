@@ -685,7 +685,7 @@ maknae_tool_runners(`selinux_validate_context')
 allow maknae_tool_run_domain security_t:dir search;
 allow maknae_tool_run_domain security_t:file { getattr open read };
 
-# #772: a person's rootless helper reports NotStarted causes on maknaed's component socket.
+# #875: a person's rootless helper is told its stop state on maknaed's component socket.
 allow maknae_launch_user_t { maknae_runtime_t var_run_t }:dir search;
 allow maknae_launch_user_t maknae_component_sock_t:sock_file { getattr write };
 allow maknae_launch_user_t maknaed_t:unix_stream_socket connectto;

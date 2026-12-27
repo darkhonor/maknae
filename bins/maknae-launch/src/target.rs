@@ -2,8 +2,9 @@
 //! not start the tool ends the launch `NotStarted`, or `Stopped` when it was cut.
 use maknae_io::credential::LockedCredentials;
 use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs, ToolOutput};
-use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
+use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::launch_wire::LaunchRefusalCode;
+use maknae_proto::run_order::NotStartedStep;
 use maknae_proto::WireObligation;
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -46,29 +47,26 @@ impl TargetError {
         }
     }
 
-    /// What `maknaed` is told of a launch that did not start: a runtime or confine failure
+    /// The step a launch did not start at and what it said there: a runtime or confine failure
     /// only (#772).
-    pub fn cause(&self) -> Option<NotStartedCause> {
+    pub fn not_started(&self) -> (NotStartedStep, ReportText) {
         match self {
-            TargetError::Runtime { step, stderr } => Some(NotStartedCause::Runtime {
-                step: *step,
-                stderr: stderr.clone(),
-            }),
-            TargetError::Confine { reason } => Some(NotStartedCause::Confine {
-                reason: reason.clone(),
-            }),
+            TargetError::Runtime { step, stderr } => {
+                (NotStartedStep::Runtime(*step), stderr.clone())
+            }
+            TargetError::Confine { reason } => (NotStartedStep::Confine, reason.clone()),
             TargetError::Render
             | TargetError::Placement
             | TargetError::Mask
             | TargetError::Image
             | TargetError::Mount
             | TargetError::Stopped
-            | TargetError::Refused(_) => None,
+            | TargetError::Refused(_) => (NotStartedStep::Other, ReportText::default()),
         }
     }
 
     /// The code of a launch that did not start, or `None` for one that was cut.
-    pub fn not_started(&self) -> Option<LaunchRefusalCode> {
+    pub fn refusal_code(&self) -> Option<LaunchRefusalCode> {
         Some(match self {
             TargetError::Render => LaunchRefusalCode::Render,
             TargetError::Placement => LaunchRefusalCode::Placement,
@@ -83,7 +81,7 @@ impl TargetError {
     }
 
     pub fn exit(self) -> LaunchExit {
-        self.not_started()
+        self.refusal_code()
             .map_or(LaunchExit::Stopped, LaunchExit::NotStarted)
     }
 }
@@ -138,6 +136,7 @@ mod tests {
             assert_eq!(e.clone().exit(), LaunchExit::NotStarted(code), "{e:?}");
         }
         assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
+        let nothing = (NotStartedStep::Other, ReportText::default());
         for e in [
             TargetError::Render,
             TargetError::Placement,
@@ -148,27 +147,25 @@ mod tests {
             TargetError::Refused(LaunchRefusalCode::Runtime),
             TargetError::Refused(LaunchRefusalCode::Confine),
         ] {
-            assert_eq!(e.cause(), None, "{e:?}");
+            assert_eq!(e.not_started(), nothing, "{e:?}");
         }
         assert_eq!(
             TargetError::Runtime {
                 step: RuntimeStep::Runner,
                 stderr: ReportText::scrub(b"sentinel-831"),
             }
-            .cause(),
-            Some(NotStartedCause::Runtime {
-                step: RuntimeStep::Runner,
-                stderr: ReportText::scrub(b"sentinel-831"),
-            })
+            .not_started(),
+            (
+                NotStartedStep::Runtime(RuntimeStep::Runner),
+                ReportText::scrub(b"sentinel-831")
+            )
         );
         assert_eq!(
             TargetError::Confine {
                 reason: ReportText::scrub(b"sentinel-848"),
             }
-            .cause(),
-            Some(NotStartedCause::Confine {
-                reason: ReportText::scrub(b"sentinel-848"),
-            })
+            .not_started(),
+            (NotStartedStep::Confine, ReportText::scrub(b"sentinel-848"))
         );
         for code in [LaunchRefusalCode::NotMine, LaunchRefusalCode::Busy] {
             assert_eq!(
