@@ -78,6 +78,7 @@ pub enum StoreError {
         max: u64,
     },
     ControlChanged,
+    IdentityChanged,
 }
 
 impl fmt::Display for StoreError {
@@ -140,6 +141,9 @@ impl fmt::Display for StoreError {
             Self::ControlChanged => f.write_str(
                 "an identity transition would change the control layer; nothing was applied",
             ),
+            Self::IdentityChanged => f.write_str(
+                "a control transition would change the identity layer, the baseline or the sync base; nothing was applied",
+            ),
         }
     }
 }
@@ -191,7 +195,8 @@ pub fn remedy(e: &StoreError) -> Remedy {
         | StoreError::SyncAbsent
         | StoreError::SyncUnrecorded
         | StoreError::TooLarge { .. }
-        | StoreError::ControlChanged => Remedy::Investigate,
+        | StoreError::ControlChanged
+        | StoreError::IdentityChanged => Remedy::Investigate,
     }
 }
 
@@ -1106,17 +1111,17 @@ pub async fn commit_control(
     initiator: LiveInitiator,
 ) -> Result<Committed, StoreError> {
     let (proposed, stored) = proposed_over_stored(dir, key, next)?;
-    let identity = |e: &Extracted| (e.layer.clone(), e.vocabulary_sha256, e.unbound.clone());
-    let Some(stored) = stored.filter(|s| identity(s) == identity(&proposed)) else {
-        return Err(StoreError::Identity(
-            "a control transition would change the identity layer".into(),
-        ));
+    let identity = |e: &Extracted| {
+        (
+            e.layer.clone(),
+            e.vocabulary_sha256,
+            e.unbound.clone(),
+            e.baseline.clone(),
+            e.sync.clone(),
+        )
     };
-    if proposed.baseline != stored.baseline {
-        return Err(StoreError::BaselineUnrecorded);
-    }
-    if proposed.sync != stored.sync {
-        return Err(StoreError::SyncBaseChanged);
+    if stored.as_ref().map(identity) != Some(identity(&proposed)) {
+        return Err(StoreError::IdentityChanged);
     }
     let initiator = initiator_name(initiator.provenance());
     publish_transition(dir, key, next, audit, initiator, false).await

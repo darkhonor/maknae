@@ -98,6 +98,8 @@ pub enum IdentityError {
     Alias(String),
     SyncAttr { node: u64, attr: &'static str },
     SyncAmbiguous { node: u64, what: &'static str },
+    ControlAttr { node: u64, attr: &'static str },
+    ControlAmbiguous { node: u64, what: &'static str },
     AgentAdmin(String),
     AgentUnbound(String),
 }
@@ -121,6 +123,13 @@ impl fmt::Display for IdentityError {
             }
             Self::SyncAmbiguous { node, what } => {
                 write!(f, "sync base: node {node} is ambiguous: {what}")
+            }
+            Self::ControlAttr { node, attr } => write!(
+                f,
+                "control layer: node {node} lacks a valid `{attr}` attribute"
+            ),
+            Self::ControlAmbiguous { node, what } => {
+                write!(f, "control layer: node {node} is ambiguous: {what}")
             }
             Self::UnknownRole(r) => write!(f, "identity layer: role `{r}` is not compiled in"),
             Self::Ambiguous { node, what } => {
@@ -441,10 +450,7 @@ fn build_baseline(
     Ok(b)
 }
 
-pub(crate) fn str_attr<'a>(
-    n: &'a NodeRecord,
-    attr: &'static str,
-) -> Result<&'a str, IdentityError> {
+fn str_attr<'a>(n: &'a NodeRecord, attr: &'static str) -> Result<&'a str, IdentityError> {
     match n.attrs.get(attr) {
         Some(AttrValue::Str(s)) => Ok(s),
         _ => Err(IdentityError::BadAttr { node: n.id.0, attr }),
@@ -1864,6 +1870,20 @@ mod tests {
                     what: "more than one sync base",
                 },
                 "sync base: node 8 is ambiguous: more than one sync base",
+            ),
+            (
+                IdentityError::ControlAttr {
+                    node: 9,
+                    attr: "cause",
+                },
+                "control layer: node 9 lacks a valid `cause` attribute",
+            ),
+            (
+                IdentityError::ControlAmbiguous {
+                    node: 10,
+                    what: "a cut keyed by no task id",
+                },
+                "control layer: node 10 is ambiguous: a cut keyed by no task id",
             ),
             (
                 IdentityError::AgentAdmin("hobi".into()),

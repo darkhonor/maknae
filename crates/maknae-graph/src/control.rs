@@ -1,5 +1,5 @@
 use crate::graph::{Graph, GraphBuilder};
-use crate::identity::{hex, str_attr, unhex_n, Alloc, IdentityError};
+use crate::identity::{hex, unhex_n, Alloc, IdentityError};
 use crate::kernel::{BACKLOG, COMPONENT, CONTROL, CUT, OWES, PERSON_STOP, PUBLISHES, STOP};
 use crate::record::{AttrValue, Attrs, EdgeKind, NodeId, NodeRecord};
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,10 +109,12 @@ pub(crate) fn build(
         }
     }
     let owing = |name: &str, node: NodeId| {
-        ids.get(name).copied().ok_or(IdentityError::Ambiguous {
-            node: node.0,
-            what: "owed by a component the control layer does not hold",
-        })
+        ids.get(name)
+            .copied()
+            .ok_or(IdentityError::ControlAmbiguous {
+                node: node.0,
+                what: "owed by a component the control layer does not hold",
+            })
     };
     for (task, cut) in &c.cuts {
         let n = a.node(
@@ -127,7 +129,7 @@ pub(crate) fn build(
         );
         let id = n.id;
         if !CUT_CAUSES.contains(&cut.cause.as_str()) {
-            return Err(IdentityError::BadAttr {
+            return Err(IdentityError::ControlAttr {
                 node: id.0,
                 attr: ATTR_CAUSE,
             });
@@ -161,13 +163,20 @@ pub(crate) fn build(
 }
 
 fn ambiguous(n: &NodeRecord, what: &'static str) -> IdentityError {
-    IdentityError::Ambiguous { node: n.id.0, what }
+    IdentityError::ControlAmbiguous { node: n.id.0, what }
 }
 
 fn u64_attr(n: &NodeRecord, attr: &'static str) -> Result<u64, IdentityError> {
     match n.attrs.get(attr) {
         Some(AttrValue::U64(v)) => Ok(*v),
-        _ => Err(IdentityError::BadAttr { node: n.id.0, attr }),
+        _ => Err(IdentityError::ControlAttr { node: n.id.0, attr }),
+    }
+}
+
+fn str_attr<'a>(n: &'a NodeRecord, attr: &'static str) -> Result<&'a str, IdentityError> {
+    match n.attrs.get(attr) {
+        Some(AttrValue::Str(s)) => Ok(s),
+        _ => Err(IdentityError::ControlAttr { node: n.id.0, attr }),
     }
 }
 
@@ -217,12 +226,20 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         ordinal: u64_attr(control, ATTR_ORDINAL)?,
         ..ControlLayer::default()
     };
+    let mut published: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for n in g.nodes().iter().filter(|n| n.kind == STOP) {
+        let (component, entry) = owned_entry(g, n, PUBLISHES)?;
+        published
+            .entry(component)
+            .or_default()
+            .insert(entry.to_string());
+    }
     for n in g.nodes().iter().filter(|n| n.kind == COMPONENT) {
         let held = match u64_attr(n, ATTR_HELD)? {
             0 => false,
             1 => true,
             _ => {
-                return Err(IdentityError::BadAttr {
+                return Err(IdentityError::ControlAttr {
                     node: n.id.0,
                     attr: ATTR_HELD,
                 })
@@ -232,21 +249,15 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             generation: u64_attr(n, ATTR_GENERATION)?,
             shared: u64_attr(n, ATTR_SHARED)?,
             held,
-            published: BTreeSet::new(),
+            published: published.remove(n.key.as_str()).unwrap_or_default(),
         };
         layer.components.insert(n.key.clone(), state);
-    }
-    for n in g.nodes().iter().filter(|n| n.kind == STOP) {
-        let (component, entry) = owned_entry(g, n, PUBLISHES)?;
-        if let Some(c) = layer.components.get_mut(component) {
-            c.published.insert(entry.to_string());
-        }
     }
     for n in g.nodes().iter().filter(|n| n.kind == CUT) {
         let task = unhex_n::<16>(&n.key).ok_or(ambiguous(n, "a cut keyed by no task id"))?;
         let cause = str_attr(n, ATTR_CAUSE)?;
         if !CUT_CAUSES.contains(&cause) {
-            return Err(IdentityError::BadAttr {
+            return Err(IdentityError::ControlAttr {
                 node: n.id.0,
                 attr: ATTR_CAUSE,
             });
@@ -516,7 +527,7 @@ mod tests {
         ] {
             assert_eq!(
                 extract_graph(&with_attr(&g, CUT, &cut, ATTR_CAUSE, cause.clone())),
-                Err(IdentityError::BadAttr {
+                Err(IdentityError::ControlAttr {
                     node: id,
                     attr: ATTR_CAUSE
                 }),
@@ -527,7 +538,7 @@ mod tests {
         let unowed = edited(&g, Some, |e| e.to != backlog.id, vec![]);
         assert_eq!(
             extract_graph(&unowed),
-            Err(IdentityError::Ambiguous {
+            Err(IdentityError::ControlAmbiguous {
                 node: backlog.id.0,
                 what: "an entry that is not one component's"
             })
@@ -540,7 +551,7 @@ mod tests {
         );
         assert!(matches!(
             extract_graph(&without_egress),
-            Err(IdentityError::Ambiguous {
+            Err(IdentityError::ControlAmbiguous {
                 what: "an entry that is not one component's",
                 ..
             })
@@ -551,13 +562,13 @@ mod tests {
             edit(&mut c);
             graph(&c)
         };
-        let owed_by_ghost = Err(IdentityError::Ambiguous {
+        let owed_by_ghost = Err(IdentityError::ControlAmbiguous {
             node: 0,
             what: "owed by a component the control layer does not hold",
         });
         let named = |r: Result<Graph, IdentityError>| match r {
-            Err(IdentityError::Ambiguous { what, .. }) => {
-                Err(IdentityError::Ambiguous { node: 0, what })
+            Err(IdentityError::ControlAmbiguous { what, .. }) => {
+                Err(IdentityError::ControlAmbiguous { node: 0, what })
             }
             other => other,
         };
@@ -586,7 +597,7 @@ mod tests {
         let bad_cause = ghost(&|c| c.cuts.get_mut(&task(3)).unwrap().cause = "hold.nobody".into());
         assert!(matches!(
             bad_cause,
-            Err(IdentityError::BadAttr {
+            Err(IdentityError::ControlAttr {
                 attr: ATTR_CAUSE,
                 ..
             })
@@ -622,7 +633,7 @@ mod tests {
             for v in [None, Some(wrong)] {
                 assert_eq!(
                     extract_graph(&with_attr(&g, kind, key, attr, v.clone())),
-                    Err(IdentityError::BadAttr { node: id, attr }),
+                    Err(IdentityError::ControlAttr { node: id, attr }),
                     "{key} {attr} {v:?}"
                 );
             }
@@ -636,7 +647,7 @@ mod tests {
                 ATTR_HELD,
                 Some(AttrValue::U64(2))
             )),
-            Err(IdentityError::BadAttr {
+            Err(IdentityError::ControlAttr {
                 node: egress,
                 attr: ATTR_HELD
             })
@@ -655,7 +666,10 @@ mod tests {
 
         let ambiguous = |g: &Graph, kind, key: &str, what| {
             let id = node(g, kind, key).id.0;
-            (g.clone(), Err(IdentityError::Ambiguous { node: id, what }))
+            (
+                g.clone(),
+                Err(IdentityError::ControlAmbiguous { node: id, what }),
+            )
         };
         let stop = format!("egress/task {:032x} run 5", 0);
         let control = node(&g, CONTROL, CONTROL_KEY);
@@ -738,7 +752,7 @@ mod tests {
             );
             assert_eq!(
                 extract_graph(&headless),
-                Err(IdentityError::Ambiguous {
+                Err(IdentityError::ControlAmbiguous {
                     node: lone.0,
                     what: "control state without the control node"
                 }),

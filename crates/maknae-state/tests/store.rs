@@ -4952,7 +4952,10 @@ async fn a_control_node_that_names_no_real_cause_or_an_owed_component_with_no_no
         let before = fx.store();
         let (r, events) = run(&fx.dir(), &k, None).await;
         let e = r.unwrap_err();
-        assert!(matches!(e, StoreError::Format(_)), "{e:?}");
+        assert!(
+            matches!(&e, StoreError::Format(m) if m.starts_with("control layer: node ")),
+            "{e:?}"
+        );
         assert_eq!(remedy(&e), Remedy::Reseed);
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(fx.store(), before);
@@ -4991,15 +4994,15 @@ async fn commit_control_refuses_a_changed_identity_layer_baseline_or_sync_base()
     let refusals = [
         (
             with(&edited().layer, &base, &sync),
-            StoreError::Identity("a control transition would change the identity layer".into()),
+            StoreError::IdentityChanged,
         ),
         (
             with(&stored.layer, &bl(B), &sync),
-            StoreError::BaselineUnrecorded,
+            StoreError::IdentityChanged,
         ),
         (
             with(&stored.layer, &base, &moved),
-            StoreError::SyncBaseChanged,
+            StoreError::IdentityChanged,
         ),
     ];
     for (next, want) in refusals {
@@ -5352,9 +5355,14 @@ fn the_new_refusals_name_their_cause() {
         StoreError::ControlChanged.to_string(),
         "an identity transition would change the control layer; nothing was applied"
     );
+    assert_eq!(
+        StoreError::IdentityChanged.to_string(),
+        "a control transition would change the identity layer, the baseline or the sync base; nothing was applied"
+    );
     for e in [
         StoreError::TooLarge { bytes: 1, max: 0 },
         StoreError::ControlChanged,
+        StoreError::IdentityChanged,
     ] {
         assert_eq!(remedy(&e), Remedy::Investigate);
     }
