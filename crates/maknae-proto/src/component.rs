@@ -6,7 +6,6 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const REPORT_TEXT_MAX: usize = 512;
 pub const COMPONENT_FRAME_MAX: usize = 1024;
-/// A person's rootless helper reports here.
 pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
 
 /// At most [`REPORT_TEXT_MAX`] bytes with no control character; it renders `{:?}`.

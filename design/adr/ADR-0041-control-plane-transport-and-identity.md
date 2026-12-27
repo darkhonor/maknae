@@ -384,10 +384,10 @@ Dated as-built amendment; rides [#881](https://github.com/darkhonor/maknae/issue
 - *Failure it prevents:* a person's process at their own uid writing text of its choosing, or a claim about a launch the kernel never signed, into the audit trail over the control plane.
 - *Asserted by:* `a_report_frame_on_the_component_socket_ends_the_connection_and_writes_no_launch_record` and `the_component_socket_still_carries_the_persons_helpers_stop_state` in `crates/maknae-kernel/src/component_socket.rs`; `a_policy_that_names_launch_report_is_refused_at_load_as_unknown` in `crates/maknae-authz-basic/src/lib.rs`.
 
-**2. A person's helper journals why a launch did not start.** It writes one line with the launch id, the code, the runtime step and the text with control characters replaced, and returns the not-started code to its caller, as before.
+**2. A person's helper journals why a launch did not start.** It writes one line with the launch id, the code, the runtime step and the text with control characters replaced, and returns the not-started code to its caller, as before. The text is redacted of the values of the launch's credentials, as delivered and encoded. `File` and `ImagePull` credential values are not covered, nor is a value shorter than 8 bytes.
 
 - *Failure it prevents:* a refused launch whose cause is recorded nowhere.
-- *Asserted by:* `a_launch_that_did_not_start_is_journaled_with_its_cause_and_answers_its_code` in `bins/maknae-launch/tests/serve.rs`.
+- *Asserted by:* `a_launch_that_did_not_start_is_journaled_with_its_cause_and_answers_its_code` in `bins/maknae-launch/tests/serve.rs`; `runtime_text_is_redacted_of_the_launchs_credential_values` in `bins/maknae-launch/src/target.rs`; `a_credential_value_is_redacted_from_the_error_the_target_returns` in `bins/maknae-launch/src/podman/target.rs`.
 
 **3. Residual: a person's rootless launch that did not start has no outcome record.** The audit trail holds its `tool.invoke` permit; the cause is in that person's journal, which the person controls. A kernel-ordered launch's end is still recorded as `launch.outcome` (statement 16 of the amendment of 2026-12-23).
 
