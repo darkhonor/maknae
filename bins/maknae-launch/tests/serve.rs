@@ -1035,6 +1035,25 @@ mod linux {
         assert_eq!(h.scripted.kills(), 1);
     }
 
+    static STOPPED_FAILING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_while_a_failing_target_starts_journals_no_launch_that_did_not_start() {
+        let h = start();
+        h.switches
+            .journal_to(|line| STOPPED_FAILING.lock().unwrap().push(line.to_owned()));
+        let mut c = hello(&h, 1);
+        h.scripted
+            .set(Behaviour::NotStarted(LaunchRefusalCode::Runtime));
+        let release = h.scripted.hold_next_start();
+        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, None));
+        until("the target is starting", || h.scripted.starts() == 1);
+        stop_all(&mut c, 1);
+        release.send(()).unwrap();
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        assert_eq!(*STOPPED_FAILING.lock().unwrap(), Vec::<String>::new());
+    }
+
     fn delivering_a_token(r: &Rig) -> (WireObligation, LaunchCredentials) {
         let mut ob = r.unsigned(1, None);
         ob.params.insert(

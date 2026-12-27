@@ -556,6 +556,7 @@ pub async fn run(
         workspace,
     } = accepted;
     let mut output = ToolOutput::empty();
+    let mut cause = (NotStartedStep::Other, ReportText::default());
     let exit = match admitted.cut.now() {
         Some(_) => LaunchExit::Stopped,
         None => {
@@ -569,16 +570,8 @@ pub async fn run(
                 })
                 .await;
             drop((credentials, inputs, workspace));
-            let failed = |e: crate::target::TargetError| {
-                if let Some(code) = e.refusal_code() {
-                    let (step, said) = e.not_started();
-                    say(&not_started(
-                        &admitted.invocation.to_hex(),
-                        code,
-                        step,
-                        &said,
-                    ));
-                }
+            let mut failed = |e: crate::target::TargetError| {
+                cause = e.not_started();
                 e.exit()
             };
             let ended = match started {
@@ -608,12 +601,21 @@ pub async fn run(
             }
         }
     };
-    if exit == LaunchExit::Code(i32::from(maknae_confine::REFUSED)) {
-        say(&format!(
-            "maknae-launch: launch {} exited {} with an empty confine status",
-            admitted.invocation.to_hex(),
-            maknae_confine::REFUSED
-        ));
+    match exit {
+        LaunchExit::NotStarted(code) => {
+            let (step, said) = cause;
+            say(&not_started(
+                &admitted.invocation.to_hex(),
+                code,
+                step,
+                &said,
+            ));
+        }
+        LaunchExit::Code(code) if code == i32::from(maknae_confine::REFUSED) => say(&format!(
+            "maknae-launch: launch {} exited {code} with an empty confine status",
+            admitted.invocation.to_hex()
+        )),
+        LaunchExit::Code(_) | LaunchExit::Stopped => {}
     }
     let frames = match exit {
         LaunchExit::Code(_) => output_frames(output),
