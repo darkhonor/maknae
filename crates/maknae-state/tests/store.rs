@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 use maknae_graph::baseline::BaselineLayer;
-use maknae_graph::control::{ComponentState, ControlLayer, CutEntry, PersonStop};
+use maknae_graph::control::{Cause, ComponentState, ControlLayer, CutEntry, PersonStop};
 use maknae_graph::format;
 use maknae_graph::graph::{Graph, GraphBuilder};
 use maknae_graph::identity::{
@@ -4827,7 +4827,7 @@ fn cut_layer() -> ControlLayer {
                 run: 1,
                 ordinal: 9,
                 agent: "hobi".into(),
-                cause: "close.stopped".into(),
+                cause: Cause::CloseStopped,
                 owed: names(&["agent-hobi-2001", "egress"]),
             },
         )]

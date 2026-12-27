@@ -15,18 +15,51 @@ const ATTR_CAUSE: &str = "cause";
 const ATTR_THROUGH: &str = "through";
 const ATTR_RETIRE_AT: &str = "retire_at";
 
-/// Every name a cut's cause is stored as.
-pub const CUT_CAUSES: [&str; 9] = [
-    "close.stopped",
-    "close.dropped",
-    "close.agent_gone",
-    "close.agent_lost",
-    "close.withdrawn",
-    "close.parent_ended",
-    "hold.tasker",
-    "hold.root",
-    "hold.agent",
-];
+/// What ended a cut run, as the graph stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cause {
+    CloseStopped,
+    CloseDropped,
+    CloseAgentGone,
+    CloseAgentLost,
+    CloseWithdrawn,
+    CloseParentEnded,
+    HoldTasker,
+    HoldRoot,
+    HoldAgent,
+}
+
+impl Cause {
+    pub const ALL: [Cause; 9] = [
+        Cause::CloseStopped,
+        Cause::CloseDropped,
+        Cause::CloseAgentGone,
+        Cause::CloseAgentLost,
+        Cause::CloseWithdrawn,
+        Cause::CloseParentEnded,
+        Cause::HoldTasker,
+        Cause::HoldRoot,
+        Cause::HoldAgent,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Cause::CloseStopped => "close.stopped",
+            Cause::CloseDropped => "close.dropped",
+            Cause::CloseAgentGone => "close.agent_gone",
+            Cause::CloseAgentLost => "close.agent_lost",
+            Cause::CloseWithdrawn => "close.withdrawn",
+            Cause::CloseParentEnded => "close.parent_ended",
+            Cause::HoldTasker => "hold.tasker",
+            Cause::HoldRoot => "hold.root",
+            Cause::HoldAgent => "hold.agent",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Cause> {
+        Cause::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
 
 /// A component's generation, the shared count it was saved with, whether it is held,
 /// and each entry of the content last published to it.
@@ -43,7 +76,7 @@ pub struct CutEntry {
     pub run: u64,
     pub ordinal: u64,
     pub agent: String,
-    pub cause: String,
+    pub cause: Cause,
     pub owed: BTreeSet<String>,
 }
 
@@ -124,16 +157,10 @@ pub(crate) fn build(
                 (ATTR_RUN, AttrValue::U64(cut.run)),
                 (ATTR_ORDINAL, AttrValue::U64(cut.ordinal)),
                 (ATTR_AGENT, AttrValue::Str(cut.agent.clone())),
-                (ATTR_CAUSE, AttrValue::Str(cut.cause.clone())),
+                (ATTR_CAUSE, AttrValue::Str(cut.cause.name().into())),
             ]),
         );
         let id = n.id;
-        if !CUT_CAUSES.contains(&cut.cause.as_str()) {
-            return Err(IdentityError::ControlAttr {
-                node: id.0,
-                attr: ATTR_CAUSE,
-            });
-        }
         b = b.node(n);
         for o in &cut.owed {
             b = b.edge(a.edge(owing(o, id)?, OWES, id));
@@ -255,18 +282,15 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
     }
     for n in g.nodes().iter().filter(|n| n.kind == CUT) {
         let task = unhex_n::<16>(&n.key).ok_or(ambiguous(n, "a cut keyed by no task id"))?;
-        let cause = str_attr(n, ATTR_CAUSE)?;
-        if !CUT_CAUSES.contains(&cause) {
-            return Err(IdentityError::ControlAttr {
-                node: n.id.0,
-                attr: ATTR_CAUSE,
-            });
-        }
+        let cause = Cause::parse(str_attr(n, ATTR_CAUSE)?).ok_or(IdentityError::ControlAttr {
+            node: n.id.0,
+            attr: ATTR_CAUSE,
+        })?;
         let cut = CutEntry {
             run: u64_attr(n, ATTR_RUN)?,
             ordinal: u64_attr(n, ATTR_ORDINAL)?,
             agent: str_attr(n, ATTR_AGENT)?.to_string(),
-            cause: cause.to_string(),
+            cause,
             owed: owed_by(g, n),
         };
         layer.cuts.insert(task, cut);
@@ -330,7 +354,7 @@ mod tests {
                 ((*name).to_string(), state)
             })
             .collect();
-        let cuts = CUT_CAUSES
+        let cuts = Cause::ALL
             .iter()
             .enumerate()
             .map(|(i, cause)| {
@@ -341,7 +365,7 @@ mod tests {
                     run: 3 + i as u64,
                     ordinal: 40 + i as u64,
                     agent: format!("agent{i}"),
-                    cause: (*cause).to_string(),
+                    cause: *cause,
                     owed: names(&COMPONENTS[..i % COMPONENTS.len()]),
                 };
                 (task, cut)
@@ -594,18 +618,22 @@ mod tests {
         for edit in refusals {
             assert_eq!(named(ghost(edit)), owed_by_ghost);
         }
-        let bad_cause = ghost(&|c| c.cuts.get_mut(&task(3)).unwrap().cause = "hold.nobody".into());
-        assert!(matches!(
-            bad_cause,
-            Err(IdentityError::ControlAttr {
-                attr: ATTR_CAUSE,
-                ..
-            })
-        ));
-        for cause in CUT_CAUSES {
+        for cause in Cause::ALL {
             let mut c = full();
-            c.cuts.get_mut(&task(0)).unwrap().cause = cause.into();
-            assert_eq!(extract_graph(&graph(&c).unwrap()).unwrap().control, c);
+            c.cuts.get_mut(&task(0)).unwrap().cause = cause;
+            let g = graph(&c).unwrap();
+            let key = hex(&task(0));
+            assert_eq!(
+                node(&g, CUT, &key).attrs.get(ATTR_CAUSE),
+                Some(&AttrValue::Str(cause.name().into()))
+            );
+            assert_eq!(extract_graph(&g).unwrap().control, c);
+            assert_eq!(Cause::parse(cause.name()), Some(cause));
+        }
+        let names: BTreeSet<&str> = Cause::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(names.len(), Cause::ALL.len());
+        for bad in ["hold.nobody", "", "Close.stopped", "close.stopped "] {
+            assert_eq!(Cause::parse(bad), None, "{bad:?}");
         }
     }
 
