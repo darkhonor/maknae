@@ -192,7 +192,7 @@ evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/mak
 subject = "helper_p"
 object = "status"
 right = "rw"
-control = "rootless: creates the pipe before podman init and passes its write end at descriptor 3 with LISTEN_FDS=1, keeping only the non-blocking read end; after exit 122 it reads one byte and journals the Confine cause with confine's stderr, cut to its tail and screened"
+control = "rootless: creates the pipe before podman init and passes its write end at descriptor 3 with LISTEN_FDS=1, keeping only the non-blocking read end; after exit 122 it reads one byte and journals the Confine cause with confine's stderr, screened and then cut to its tail"
 evidence = "bins/maknae-launch/src/podman/target.rs · bins/maknae-launch/src/podman/seam.rs · crates/maknae-io/src/placement.rs"
 
 [[cell]]

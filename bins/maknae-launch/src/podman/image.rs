@@ -3,8 +3,9 @@
 //! attestation verified with the site's cosign keys at each resolved endpoint (#807, #808).
 use super::conf::{cosign_env, policy_json, pull_env, Policy, Roots, SpawnDirs};
 use super::runtime::{keys_for, repository, Checks, ImageRefusal};
-use super::seam::{output_within, said, Exec, ExecSpec};
+use super::seam::{output_within, said, screened, Exec, ExecSpec};
 use maknae_config::{Endpoint, KeyFormat, Resolution, Scheme, SiteKey};
+use maknae_io::filter::ValueFilter;
 use maknae_io::program::Program;
 use maknae_io::Zeroizing;
 use std::ffi::OsString;
@@ -38,6 +39,7 @@ pub struct Wanted<'a> {
     pub proxy: &'a Zeroizing<String>,
     pub checks: Checks,
     pub keys: &'a [SiteKey],
+    pub filter: &'a ValueFilter,
     #[cfg(feature = "test-support")]
     pub plain_http: bool,
 }
@@ -81,11 +83,17 @@ fn joined(flag: &str, value: &Path) -> OsString {
     arg
 }
 
-/// `Ok` when the run succeeded; otherwise how it failed, with the pull identity's secret
-/// removed from what it printed.
-async fn ran(exec: &dyn Exec, spec: ExecSpec, limit: Duration, proxy: &str) -> Result<(), String> {
+/// `Ok` when the run succeeded; otherwise how it failed, with the pull identity's secret and
+/// every value `wanted.filter` holds removed from what it printed before its tail is cut.
+async fn ran(
+    exec: &dyn Exec,
+    spec: ExecSpec,
+    limit: Duration,
+    wanted: &Wanted<'_>,
+) -> Result<(), String> {
     let out = output_within(exec, spec, limit).await.map(|mut out| {
-        out.stderr = without_identity(&out.stderr, proxy);
+        let unidentified = without_identity(&out.stderr, wanted.proxy);
+        out.stderr = screened(wanted.filter, &unidentified).into_bytes();
         out
     });
     said(out)
@@ -177,7 +185,7 @@ pub async fn ensure(
             exec,
             pull(&dirs, store, &policy, wanted),
             PULL_TIMEOUT,
-            wanted.proxy,
+            wanted,
         )
         .await
         {
@@ -211,7 +219,7 @@ pub async fn ensure(
                     exec,
                     attestation(&dirs, wanted, &at),
                     VERIFY_TIMEOUT,
-                    wanted.proxy,
+                    wanted,
                 )
                 .await
                 {
@@ -252,6 +260,20 @@ mod tests {
 
     fn proxy() -> Zeroizing<String> {
         Zeroizing::new("http://maknae:sentinel-808-pull@127.0.0.1:9797".to_owned())
+    }
+
+    const CREDENTIAL: &[u8] = b"sentinel-881-pull-credential";
+
+    fn filter() -> ValueFilter {
+        use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+        use maknae_io::MaknaeSecretBytes;
+        let mut credentials = LaunchCredentials::new([8; 16]);
+        MaknaeSecretBytes::new(Zeroizing::new(CREDENTIAL.to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(&mut credentials, CredentialSlot::env_var("T").unwrap())
+            .unwrap();
+        credentials.value_filter().unwrap()
     }
 
     const SITE: &str = concat!(
@@ -356,6 +378,7 @@ mod tests {
             proxy: &proxy(),
             checks: c,
             keys,
+            filter: &filter(),
             #[cfg(feature = "test-support")]
             plain_http: false,
         };
@@ -587,6 +610,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_pull_is_screened_before_its_tail_is_cut() {
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let e = RecordingExec::new(|_| {
+            let mut stderr = "b".repeat(100).into_bytes();
+            stderr.extend_from_slice(CREDENTIAL);
+            stderr.extend_from_slice("y".repeat(REPORT_TEXT_MAX - 4).as_bytes());
+            Ok(ExecOutput {
+                code: Some(125),
+                stdout: Vec::new(),
+                stderr,
+            })
+        });
+        let mut said = Vec::new();
+        assert_eq!(
+            go_said(&e, checks(false, false), &[], &plain(), &mut said).await,
+            Err(ImageRefusal::Pull)
+        );
+        assert_eq!(
+            said,
+            [format!(
+                "podman pull with {POLICY} exited 125: ted>{}",
+                "y".repeat(REPORT_TEXT_MAX - 4)
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn the_policy_is_per_launch() {
         let e = exec(|_| false);
         assert_eq!(go(&e, checks(true, false), &keys()).await, Ok(()));
@@ -628,6 +678,7 @@ mod tests {
             proxy: &proxy(),
             checks: checks(false, false),
             keys: &[],
+            filter: &filter(),
             #[cfg(feature = "test-support")]
             plain_http: false,
         };
@@ -802,6 +853,7 @@ mod tests {
             proxy: &proxy(),
             checks: checks(false, true),
             keys: &keys,
+            filter: &filter(),
             plain_http: true,
         };
         let e = exec(|_| false);

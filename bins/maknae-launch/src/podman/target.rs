@@ -25,8 +25,8 @@ use super::runtime::{
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
 use super::seam::{
-    confine_refused, output_passing_within, output_within, said, Bounded, Exec, ExecChild,
-    ExecOutput, ExecSpec, Pipe, Placing,
+    confine_refused, output_passing_within, output_within, said, screened_tail, Bounded, Exec,
+    ExecChild, ExecOutput, ExecSpec, Pipe, Placing,
 };
 use crate::boot::{CONTROLLERS, LAUNCHES, RM_TIMEOUT};
 use crate::relay::READY;
@@ -516,7 +516,6 @@ struct Launch {
     proc: Arc<dyn Proc>,
     layout: Layout,
     say: fn(&str),
-    filter: ValueFilter,
     dir: PathBuf,
     dirs: Option<LaunchDirs>,
     listener: Option<OwnedFd>,
@@ -590,6 +589,7 @@ struct Runner {
     name: String,
     dirs: SpawnDirs,
     globals: Vec<OsString>,
+    filter: ValueFilter,
 }
 
 impl Runner {
@@ -615,7 +615,8 @@ impl Runner {
         step: RuntimeStep,
         spec: ExecSpec,
     ) -> Result<ExecOutput, TargetError> {
-        Self::ran(cut, step, output_within(&*self.exec, spec, STEP_TIMEOUT)).await
+        self.ran(cut, step, output_within(&*self.exec, spec, STEP_TIMEOUT))
+            .await
     }
 
     /// [`Runner::run`], with `pass` as the runtime's descriptor 3.
@@ -627,10 +628,11 @@ impl Runner {
         pass: OwnedFd,
     ) -> Result<ExecOutput, TargetError> {
         let run = output_passing_within(&*self.exec, spec, pass, STEP_TIMEOUT);
-        Self::ran(cut, step, run).await
+        self.ran(cut, step, run).await
     }
 
     async fn ran(
+        &self,
         cut: &CutHandle,
         step: RuntimeStep,
         run: impl std::future::Future<Output = Result<ExecOutput, Bounded>>,
@@ -642,7 +644,7 @@ impl Runner {
                 Ok(out) if out.success() => Ok(out),
                 Ok(out) => Err(TargetError::Runtime {
                     step,
-                    stderr: ReportText::from_tail(&out.stderr),
+                    stderr: screened_tail(&self.filter, &out.stderr),
                 }),
                 Err(_) => Err(TargetError::runtime(step)),
             },
@@ -704,7 +706,7 @@ impl Launch {
         let held = capture.map(Capture::held);
         let stderr = held.as_ref().map_or(&[][..], |o| o.stderr.as_slice());
         let hex = self.podman.name.trim_start_matches("maknae-");
-        (self.say)(&confine_refused(hex, class, stderr, &self.filter));
+        (self.say)(&confine_refused(hex, class, stderr, &self.podman.filter));
         Some(TargetError::Confine {
             reason: ReportText::scrub(class.as_bytes()),
         })
@@ -774,7 +776,7 @@ impl Launch {
                 true => "; its store is kept for the runner's next start",
                 false => "",
             };
-            (self.say)(&self.filter.redact_text(&format!(
+            (self.say)(&self.podman.filter.redact_text(&format!(
                 "maknae-launch: launch {}: the container was not removed: podman rm {failed}{store}",
                 p.name.trim_start_matches("maknae-")
             )));
@@ -885,7 +887,7 @@ impl Running for Started {
                 }
                 exit => exit,
             };
-            let exit = exit.map_err(|e| e.redacted(&self.launch.filter));
+            let exit = exit.map_err(|e| e.redacted(&self.launch.podman.filter));
             if exit.is_err() {
                 self.capture = None;
             }
@@ -1076,11 +1078,11 @@ impl<L: LaunchLayout> Podman<L> {
                 name: format!("maknae-{hex}"),
                 dirs: SpawnDirs::within(&dir),
                 globals: global_args(&layout).map_err(|_| TargetError::Render)?,
+                filter,
             },
             proc: Arc::clone(&self.proc),
             layout,
             say: self.say,
-            filter,
             dir,
             dirs: None,
             listener: None,
@@ -1407,6 +1409,7 @@ impl<L: LaunchLayout> Podman<L> {
             proxy: url,
             checks,
             keys: &keys,
+            filter,
             #[cfg(feature = "test-support")]
             plain_http: self.switches.plain_http().is_some(),
         };
@@ -1722,7 +1725,7 @@ impl<L: LaunchLayout> Podman<L> {
             dir: &launch.dir,
             cgroup: &mut launch.cgroup,
             hex,
-            filter: &launch.filter,
+            filter: &launch.podman.filter,
         };
         self.image(&site, pulling, placement, req, &resolution)
             .await?;
@@ -1888,7 +1891,7 @@ impl<L: LaunchLayout> Target for Podman<L> {
                 }) as Box<dyn Running>),
                 Err(e) => {
                     launch.end().await;
-                    Err(e.redacted(&launch.filter))
+                    Err(e.redacted(&launch.podman.filter))
                 }
             }
         })
@@ -2994,6 +2997,27 @@ mod tests {
             }
         );
         assert_eq!(want.len(), 512);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_text_is_screened_before_its_tail_is_cut() {
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let b = bench();
+        let mut said = vec![b'b'; 100];
+        said.extend_from_slice(TOKEN);
+        said.extend_from_slice(&[b'y'; REPORT_TEXT_MAX - 4]);
+        b.printed.lock().unwrap().push(("create", Vec::new(), said));
+        *b.fail.lock().unwrap() = Some("create");
+        let r = b.request(&[], true);
+        let want = format!("ted>{}", "y".repeat(REPORT_TEXT_MAX - 4));
+        assert!(!want.contains("oken"));
+        assert_eq!(
+            refused(&b, &r).await,
+            TargetError::Runtime {
+                step: RuntimeStep::Create,
+                stderr: ReportText::from_tail(want.as_bytes()),
+            }
+        );
     }
 
     #[tokio::test(start_paused = true)]

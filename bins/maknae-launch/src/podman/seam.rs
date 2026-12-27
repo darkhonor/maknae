@@ -226,18 +226,32 @@ pub fn with_stderr(why: String, stderr: &[u8]) -> String {
     }
 }
 
+/// `text` with every credential value `filter` holds redacted over its whole length, so a cut
+/// made after it leaves no fragment of one.
+pub fn screened(filter: &maknae_io::filter::ValueFilter, text: &[u8]) -> String {
+    filter.redact_text(&String::from_utf8_lossy(text))
+}
+
+/// The tail of `stderr`, screened by `filter` before it is cut.
+pub fn screened_tail(
+    filter: &maknae_io::filter::ValueFilter,
+    stderr: &[u8],
+) -> maknae_proto::component::ReportText {
+    maknae_proto::component::ReportText::from_tail(screened(filter, stderr).as_bytes())
+}
+
 /// The journal line of a launch `maknae-confine` refused with `class`: the tool never ran, so
-/// its standard error is confine's own text, cut to its tail and then screened by `filter`.
+/// its standard error is confine's own text, screened by `filter` and then cut to its tail.
 pub fn confine_refused(
     hex: &str,
     class: &str,
     stderr: &[u8],
     filter: &maknae_io::filter::ValueFilter,
 ) -> String {
-    filter.redact_text(&with_stderr(
+    with_stderr(
         format!("maknae-launch: launch {hex}: maknae-confine refused to start the tool ({class})"),
-        stderr,
-    ))
+        screened(filter, stderr).as_bytes(),
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -446,7 +460,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_confine_refusal_journals_its_own_text_cut_to_its_tail_then_screened() {
+    fn a_confine_refusal_journals_its_own_text_screened_then_cut_to_its_tail() {
         use maknae_io::credential::{CredentialSlot, LaunchCredentials};
         use maknae_io::{MaknaeSecretBytes, Zeroizing};
         use maknae_proto::component::REPORT_TEXT_MAX;
@@ -478,11 +492,12 @@ mod tests {
         let said = line.strip_prefix(&format!("{head}: ")).unwrap();
         assert_eq!(said.len(), REPORT_TEXT_MAX, "{line}");
         assert!(said.ends_with(" sentinel-881-tail"), "{line}");
-        let mut straddled = "b".repeat(REPORT_TEXT_MAX - 10).into_bytes();
+        let mut straddled = "b".repeat(100).into_bytes();
         straddled.extend_from_slice(b"sentinel-881-token-value");
+        straddled.extend_from_slice("y".repeat(REPORT_TEXT_MAX - 4).as_bytes());
         let line = confine_refused("ab", "spec", &straddled, &filter);
-        assert!(!line.contains("sentinel-881-token"), "{line}");
-        assert!(line.ends_with("<redacted>"), "{line}");
+        let said = line.strip_prefix(&format!("{head}: ")).unwrap();
+        assert_eq!(said, format!("ted>{}", "y".repeat(REPORT_TEXT_MAX - 4)));
     }
 
     #[test]
