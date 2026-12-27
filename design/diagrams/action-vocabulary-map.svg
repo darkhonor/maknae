@@ -362,7 +362,7 @@
   <text x="1250" y="1009" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">acknowledgement (received, applied): undecided</text>
   <text x="1250" y="1022" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">heartbeat: TaskClaim, decided as session.task;</text>
   <text x="1250" y="1035" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">which jobs move off the data plane: undecided</text>
-  <text x="1250" y="1048" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">closes the confine status file&#x27;s hardening item</text>
+  <text x="1250" y="1048" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">confine status: a pipe since #881</text>
   <text x="1250" y="1061" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">open; no blocker in this map</text>
   </g>
 </svg>
