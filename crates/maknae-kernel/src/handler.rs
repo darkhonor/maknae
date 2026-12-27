@@ -533,15 +533,9 @@ pub fn may_respond(audit_ok: bool) -> bool {
     audit_ok
 }
 
-/// Why the serve loop (`run::accept_loop`) stopped accepting connections. Two, and
-/// only two, ways the loop legitimately exits (codex round-5 P1): a requested
-/// SIGTERM/SIGINT (`GracefulShutdown`) or the credential supervisor task resolving
-/// (`SupervisorExited`) — e.g. `VaultError::RenewalExpired` when token renewal or
-/// leaf rotation exhausts its retry window and the listener's cert slot + identity
-/// are cleared. Distinguishing the two matters because they map to OPPOSITE process
-/// outcomes: a shutdown is a clean success; a supervisor exit means the daemon can no
-/// longer present a valid cert to new peers and must exit non-zero so process
-/// supervision restarts it and re-mints (ADR-0018) — never re-authenticate in place.
+/// Why the serve loop (`run::accept_loop`) stopped accepting connections. Only
+/// `GracefulShutdown` is a clean exit; every other outcome exits non-zero so process
+/// supervision restarts the daemon (ADR-0018).
 #[derive(Debug)]
 pub enum ServeOutcome {
     /// SIGTERM/SIGINT observed; in-flight handlers drained normally.
