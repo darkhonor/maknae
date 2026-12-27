@@ -25,8 +25,8 @@ use super::runtime::{
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
 use super::seam::{
-    output_passing_within, output_within, said, Bounded, Exec, ExecChild, ExecOutput, ExecSpec,
-    Pipe, Placing,
+    confine_refused, output_passing_within, output_within, said, Bounded, Exec, ExecChild,
+    ExecOutput, ExecSpec, Pipe, Placing,
 };
 use crate::boot::{CONTROLLERS, LAUNCHES, RM_TIMEOUT};
 use crate::relay::READY;
@@ -684,8 +684,9 @@ impl Runner {
 
 impl Launch {
     /// After exit 122, the class byte `maknae-confine` wrote to its status pipe, read without
-    /// waiting. No byte, or a byte no class names, is the tool's own exit.
-    fn confine_refusal(&mut self) -> Option<TargetError> {
+    /// waiting, with confine's own text from `capture` journaled. No byte, or a byte no class
+    /// names, is the tool's own exit.
+    fn confine_refusal(&mut self, capture: Option<&Capture>) -> Option<TargetError> {
         let mut byte = [0u8; 1];
         let read = self.status.as_mut().map(|p| io::Read::read(p, &mut byte));
         let class = match (read, byte[0]) {
@@ -700,6 +701,10 @@ impl Launch {
             }
             _ => return None,
         };
+        let held = capture.map(Capture::held);
+        let stderr = held.as_ref().map_or(&[][..], |o| o.stderr.as_slice());
+        let hex = self.podman.name.trim_start_matches("maknae-");
+        (self.say)(&confine_refused(hex, class, stderr, &self.filter));
         Some(TargetError::Confine {
             reason: ReportText::scrub(class.as_bytes()),
         })
@@ -839,6 +844,10 @@ impl Capture {
         }
     }
 
+    fn held(&self) -> std::sync::MutexGuard<'_, ToolOutput> {
+        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn taken(&self) -> ToolOutput {
         std::mem::replace(
             &mut *self.output.lock().unwrap_or_else(PoisonError::into_inner),
@@ -871,7 +880,8 @@ impl Running for Started {
             }
             let exit = match self.launch.podman.exit().await {
                 Ok(code) if code == i32::from(maknae_confine::REFUSED) => {
-                    self.launch.confine_refusal().map_or(Ok(code), Err)
+                    let capture = self.capture.as_ref();
+                    self.launch.confine_refusal(capture).map_or(Ok(code), Err)
                 }
                 exit => exit,
             };
@@ -3612,9 +3622,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exit_122_with_a_class_byte_ends_not_started_confine() {
-        for (byte, class) in [(CONFINE_SPEC, "spec"), (CONFINE_MISSING, "missing")] {
-            let b = bench();
-            let r = b.request(&[], false);
+        for (id, byte, class) in [(92, CONFINE_SPEC, "spec"), (93, CONFINE_MISSING, "missing")] {
+            let mut b = bench();
+            b.id = id;
+            b.printed.lock().unwrap().push((
+                "start",
+                Vec::new(),
+                b"maknae-confine: sentinel-881-why sentinel-807-token\n".to_vec(),
+            ));
+            let r = b.request(&[], true);
             let mut running = b.start(&r).await.unwrap();
             io::Write::write_all(&mut status_writer(&b), &[byte]).unwrap();
             *b.state.lock().unwrap() = "exited false 122\n";
@@ -3632,6 +3648,20 @@ mod tests {
             );
             assert_eq!(running.output(), ToolOutput::empty());
             b.assert_ended();
+            let hex = b.hex();
+            let said: Vec<String> = SAID
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(&hex))
+                .cloned()
+                .collect();
+            assert_eq!(
+                said,
+                [format!(
+                    "maknae-launch: launch {hex}: maknae-confine refused to start the tool ({class}): maknae-confine: sentinel-881-why <redacted>"
+                )]
+            );
         }
         let b = bench();
         let r = b.request(&[], false);
@@ -3646,11 +3676,20 @@ mod tests {
     async fn exit_122_with_an_empty_pipe_is_the_tools_own_exit() {
         let mut b = bench();
         b.id = 89;
+        b.printed.lock().unwrap().push((
+            "start",
+            Vec::new(),
+            b"sentinel-881-the-tools-own\n".to_vec(),
+        ));
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
         drop(status_writer(&b));
         *b.state.lock().unwrap() = "exited false 122\n";
         assert_eq!(running.wait().await, Ok(122));
+        assert_eq!(
+            running.output().stderr.as_slice(),
+            b"sentinel-881-the-tools-own\n"
+        );
         b.assert_ended();
         let hex = b.hex();
         assert!(!SAID.lock().unwrap().iter().any(|l| l.contains(&hex)));

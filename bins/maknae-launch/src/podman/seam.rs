@@ -226,6 +226,20 @@ pub fn with_stderr(why: String, stderr: &[u8]) -> String {
     }
 }
 
+/// The journal line of a launch `maknae-confine` refused with `class`: the tool never ran, so
+/// its standard error is confine's own text, cut to its tail and then screened by `filter`.
+pub fn confine_refused(
+    hex: &str,
+    class: &str,
+    stderr: &[u8],
+    filter: &maknae_io::filter::ValueFilter,
+) -> String {
+    filter.redact_text(&with_stderr(
+        format!("maknae-launch: launch {hex}: maknae-confine refused to start the tool ({class})"),
+        stderr,
+    ))
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{recorded, RecordingExec, FAKE_PID};
 
@@ -430,6 +444,46 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confine_refusal_journals_its_own_text_cut_to_its_tail_then_screened() {
+        use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+        use maknae_io::{MaknaeSecretBytes, Zeroizing};
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let mut credentials = LaunchCredentials::new([8; 16]);
+        MaknaeSecretBytes::new(Zeroizing::new(b"sentinel-881-token-value".to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(&mut credentials, CredentialSlot::env_var("T").unwrap())
+            .unwrap();
+        let filter = credentials.value_filter().unwrap();
+        let head = "maknae-launch: launch ab: maknae-confine refused to start the tool (spec)";
+        assert_eq!(
+            confine_refused(
+                "ab",
+                "spec",
+                b"maknae-confine: cannot exec \"/x\": sentinel-881-token-value\n",
+                &filter
+            ),
+            format!("{head}: maknae-confine: cannot exec \"/x\": <redacted>")
+        );
+        assert_eq!(confine_refused("ab", "spec", b"", &filter), head);
+        assert_eq!(
+            confine_refused("ab", "missing", b"x\nmaknae-launch: forged\n", &filter),
+            "maknae-launch: launch ab: maknae-confine refused to start the tool (missing): x\u{fffd}maknae-launch: forged"
+        );
+        let mut long = "a".repeat(2 * REPORT_TEXT_MAX).into_bytes();
+        long.extend_from_slice(b" sentinel-881-tail");
+        let line = confine_refused("ab", "spec", &long, &filter);
+        let said = line.strip_prefix(&format!("{head}: ")).unwrap();
+        assert_eq!(said.len(), REPORT_TEXT_MAX, "{line}");
+        assert!(said.ends_with(" sentinel-881-tail"), "{line}");
+        let mut straddled = "b".repeat(REPORT_TEXT_MAX - 10).into_bytes();
+        straddled.extend_from_slice(b"sentinel-881-token-value");
+        let line = confine_refused("ab", "spec", &straddled, &filter);
+        assert!(!line.contains("sentinel-881-token"), "{line}");
+        assert!(line.ends_with("<redacted>"), "{line}");
+    }
 
     #[test]
     fn a_record_holds_up_to_its_bound_and_panics_past_it() {
