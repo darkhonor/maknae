@@ -533,6 +533,26 @@ pub fn may_respond(audit_ok: bool) -> bool {
     audit_ok
 }
 
+/// The closed list of replies released with no record of their own: each changes no state
+/// (ADR-0019, amendment 2026-12-28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exempt {
+    /// A state poll that is not its session's first, whose acknowledgement was kept and
+    /// whose answer equals that of the session's last recorded poll.
+    UnchangedStatePoll,
+    /// A claim that finds no task, or a heartbeat that finds no working task.
+    IdleClaim,
+    /// A heartbeat that hands no follow-up and no addendum.
+    LeaseRenewal,
+}
+
+/// The only release besides [`may_respond`]: a reply on the closed list, sent unrecorded.
+pub fn may_respond_unrecorded(why: Exempt) -> bool {
+    match why {
+        Exempt::UnchangedStatePoll | Exempt::IdleClaim | Exempt::LeaseRenewal => true,
+    }
+}
+
 /// Why the serve loop (`run::accept_loop`) stopped accepting connections. Only
 /// `GracefulShutdown` is a clean exit; every other outcome exits non-zero so process
 /// supervision restarts the daemon (ADR-0018).

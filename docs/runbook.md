@@ -2680,12 +2680,19 @@ An agent's `maknae-agentd` talks to `maknaed` on two sockets. On the agent socke
 
 The kernel ends a held session that sends no poll for `max(3 × transport.read_timeout_ms, 15 s)`, so a short read timeout does not make agents reconnect between polls. After a session ends, the agent reconnects after 100 ms, doubling up to 5 seconds while sessions keep ending in under 5 seconds; after a refused poll, which means the agent is no longer enrolled, it waits 5 seconds.
 
-Each agent-socket connection writes three records: `connect`, the request, and `terminate`. The control session writes `connect` once, one record per poll, and `terminate` when it ends. A held session normally ends at its absolute lifetime ([Session checks](#session-checks)), so with a provider configured, at the default `egress.deadline_ms`, it ends and reconnects every 336 seconds, 257 times a day: at the widths below, about 0.63 MB of `connect` and `terminate` records. Every record carries the agent's certificate name, `spiffe://<trust_domain>/plane/agent/<id>`, twice (`source.plane_uri_san` and `subject.plane_uri_san`), and the host name once. The figures below are estimates for the widest identifiers: a 255-byte trust domain (the longest allowed), a 32-byte agent id and account name, a 20-digit session id, a 64-byte host and `audit.au3_1` at its default `{}`. Each JSONL line, with its newline, is roughly:
+Each agent-socket connection writes `connect` and `terminate`, and the request's own records between them. The control session writes `connect` once, a record for each poll that changes or reports a state, and `terminate` when it ends.
+
+A reply that changes nothing writes no record of its own and moves a counter instead. Exactly three are exempt:
+
+- a state poll that is not its session's first, whose acknowledgement (the epoch, the generation received, and what was applied or failed) and answer (the state or a contained agent's state, at the same generation) equal those of the last poll that session recorded;
+- a claim that finds no task to hand out, and a heartbeat that finds no working task: both are answered `idle`;
+- a heartbeat that hands no follow-up and no addendum, which renews the lease.
+
+Everything else is recorded as before: a session's first poll, a poll whose acknowledgement moved or whose answer changed (a contained agent's first poll after its containment, and the `applied` or `still-running` it sends after), a claim that hands out a task, a heartbeat that hands follow-ups or an addendum or reports a close or a hold, a lapse (`closed:agent-lost`), every stop and every deadline. A reply that cannot be written is recorded `delivery failed: response not written`, exempt or not. `maknae status` prints the counters and the time each agent was last answered: `liveness: unchanged_state_poll=<n>, idle_claim=<n>, lease_renewal=<n>, seen:<agent>=<unix seconds>, ...`. They are kept in memory only, start at zero when `maknaed` starts, and `maknae status` shows them to an `admin` only. A held session normally ends at its absolute lifetime ([Session checks](#session-checks)), so with a provider configured, at the default `egress.deadline_ms`, it ends and reconnects every 336 seconds, 257 times a day: at the widths below, about 0.63 MB of `connect` and `terminate` records. Every record carries the agent's certificate name, `spiffe://<trust_domain>/plane/agent/<id>`, twice (`source.plane_uri_san` and `subject.plane_uri_san`), and the host name once. The figures below are estimates for the widest identifiers: a 255-byte trust domain (the longest allowed), a 32-byte agent id and account name, a 20-digit session id, a 64-byte host and `audit.au3_1` at its default `{}`. Each JSONL line, with its newline, is roughly:
 
 | Record | JSONL line | macOS degraded marker |
 |---|---|---|
 | `connect` | about 1,240 bytes | about 200 bytes |
-| `idle` claim | about 1,240 | about 205 |
 | state poll | about 1,400 | about 205 |
 | heartbeat, at its widest | about 1,430 | about 205 |
 | `terminate` | about 1,200 | about 200 |
@@ -2694,21 +2701,21 @@ A day is 86,400 / 5 = 17,280 intervals of 5 seconds, and a working agent heartbe
 
 | Agent | Per 5 seconds | Records a day | JSONL a day |
 |---|---|---|---|
-| idle | an `idle` claim connection and a poll: 4 records, about 5.1 KB | about 70,000 | about 89 MB |
-| working | a poll, 1 record, about 1.4 KB; and every 5 minutes a heartbeat connection of 3 records, about 3.9 KB | about 19,000 | about 26 MB |
+| idle | an `idle` claim connection: 2 records, about 2.4 KB | about 35,000 | about 43 MB |
+| working | nothing; and every 5 minutes a heartbeat connection of 2 records, about 2.4 KB | about 1,400 | about 1.7 MB |
 
-Both figures include the control session's daily `connect` and `terminate` records. A host with no provider has a 236-second lifetime, which adds about 0.27 MB a day. A working agent also writes the records of the requests it makes. A task costs two records to submit, two to hand out, two to report and one or two to collect, each with its connection's `connect` and `terminate`.
+Both figures include the control session's daily `connect` and `terminate` records and the first poll of each session. An unchanged poll writes nothing, so the idle figure is the claim connection's `connect` and `terminate`. A heartbeat that hands a follow-up adds one record of up to 1,430 bytes, and a poll that changes something one of about 1,400. A host with no provider has a 236-second lifetime, which adds about 0.27 MB a day. A working agent also writes the records of the requests it makes. A task costs two records to submit, two to hand out, two to report and one or two to collect, each with its connection's `connect` and `terminate`.
 
 What moves these figures:
 
-- **Trust-domain length.** Each byte by which the trust domain is shorter than 255 saves 2 bytes on every record. With a 14-byte trust domain such as `maknae.example`, an idle agent writes about 3.2 KB per interval, about 55 MB a day.
+- **Trust-domain length.** Each byte by which the trust domain is shorter than 255 saves 2 bytes on every record. With a 14-byte trust domain such as `maknae.example`, an idle agent writes about 1.5 KB per interval, about 26 MB a day.
 - **Host length.** The host name has no length limit: each byte beyond 64 adds 1 byte to every record, and a shorter host saves the same.
 - **Stops.** A change to what a component must hold stopped writes one `control.state` record for each component it changes; the figures above do not include them.
 - **`audit.au3_1`.** A value the deployer sets adds its JSON width beyond `{}`'s 2 bytes to every record.
 
 Size the trail's rotation ([Rotate, restore or recreate the trail](#rotate-restore-or-recreate-the-trail)) for the number of agents you enroll.
 
-On macOS the unified-log mirror carries a record in full only up to 1,015 bytes; at these widths every one of these records is longer, so each is mirrored as its degraded marker and the JSONL trail holds the whole record. That is one marker per record: about 14 MB a day for an idle agent and 4 MB for a working one. A shorter host, trust domain or name can bring a record under the line, and then it mirrors in full.
+On macOS the unified-log mirror carries a record in full only up to 1,015 bytes; at these widths every one of these records is longer, so each is mirrored as its degraded marker and the JSONL trail holds the whole record. That is one marker per record: about 7 MB a day for an idle agent and 0.3 MB for a working one. A shorter host, trust domain or name can bring a record under the line, and then it mirrors in full.
 
 ### When the store refuses a hand-out
 

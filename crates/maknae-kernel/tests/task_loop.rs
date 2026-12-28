@@ -288,6 +288,7 @@ fn world_under(
         launching: Default::default(),
         desired,
         crl: maknae_vault::Crl::none(),
+        liveness: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -604,6 +605,7 @@ impl World {
                 launching: Default::default(),
                 desired: maknae_kernel::AgentAdmission::none().desired,
                 crl: maknae_vault::Crl::none(),
+                liveness: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -3957,12 +3959,11 @@ async fn a_claim_or_report_whose_record_fails_is_refused_and_recorded() {
     assert!(raw.is_empty(), "no intent record, no report");
     assert_eq!(w.store().record(&id).unwrap().state, TaskState::Working);
     let idle = Records::new(0);
-    w.agent_with("suga", CLAIM, None, &idle).await;
     assert_eq!(
-        reasons(&idle),
-        vec!["permit idle"],
-        "an idle poll is one record"
+        w.agent_with("suga", CLAIM, None, &idle).await,
+        Some(RespResult::Ok(Payload::TaskIdle))
     );
+    assert!(reasons(&idle).is_empty(), "an idle claim writes no record");
 }
 
 #[tokio::test]
@@ -3991,10 +3992,9 @@ async fn a_claim_the_store_cannot_write_hands_out_nothing_and_is_held_back() {
             matches!(got, Some(RespResult::Ok(Payload::TaskIdle))),
             "{got:?}"
         );
-        assert_eq!(
-            reasons(&held_back),
-            vec!["permit idle"],
-            "inside the window: no intent and no outcome, only the idle answer's record"
+        assert!(
+            reasons(&held_back).is_empty(),
+            "inside the window: no intent, no outcome, and an idle answer writes no record"
         );
     }
     assert_eq!(w.store().record(&id).unwrap().state, TaskState::Queued);
@@ -13270,4 +13270,217 @@ async fn a_prompt_with_no_task_whose_agent_is_removed_before_its_send_gets_nothi
         ),
         ("control-stop-agent", "stopped")
     );
+}
+
+mod heartbeats {
+    use super::*;
+
+    fn add(id: &TaskId, text: &str) -> Verb {
+        Verb::TaskAdd {
+            task: r(id),
+            text: secret(text),
+            bindings: vec![],
+            forge_tokens: maknae_proto::ForgeTokens::default(),
+        }
+    }
+
+    fn beat(seen: u32) -> Verb {
+        Verb::TaskClaim {
+            seen_follow_ups: Some(seen),
+        }
+    }
+
+    fn counted(w: &World) -> Vec<String> {
+        w.agents.liveness.view()
+    }
+
+    #[tokio::test]
+    async fn an_idle_claim_writes_no_claim_record_and_is_answered_idle() {
+        let w = world("hb-idle", "user", true);
+        let records = Records::new(0);
+        for verb in [CLAIM, beat(0)] {
+            assert_eq!(
+                w.agent_with("hobi", verb.clone(), None, &records).await,
+                Some(RespResult::Ok(Payload::TaskIdle)),
+                "{verb:?}"
+            );
+        }
+        assert!(reasons(&records).is_empty(), "{:?}", records.snapshot());
+        assert_eq!(
+            counted(&w),
+            [
+                "unchanged_state_poll=0".to_string(),
+                "idle_claim=2".into(),
+                "lease_renewal=0".into(),
+                format!("seen:hobi={T0}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_takes_a_task_writes_its_intent_and_outcome() {
+        let w = world("hb-takes", "user", true);
+        let id = w.submit("hobi", "a").await;
+        let records = Records::new(0);
+        match w.agent_with("hobi", CLAIM, None, &records).await {
+            Some(RespResult::Ok(Payload::TaskDelivered(_))) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            reasons(&records),
+            ["permit intent recorded", "permit delivered"]
+        );
+        let delivered = records
+            .snapshot()
+            .into_iter()
+            .find(|r| r.outcome.reason == "delivered")
+            .unwrap();
+        assert_eq!(
+            delivered.subject.task_id.as_deref(),
+            Some(id.to_string().as_str())
+        );
+        assert_eq!(counted(&w)[1], "idle_claim=0");
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_that_only_renews_the_lease_writes_no_record_and_renews_it() {
+        let w = world("hb-renews", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        w.clock.set(T0 + 60);
+        let records = Records::new(0);
+        let renewed = w.agent_with("hobi", beat(0), None, &records).await.unwrap();
+        assert_eq!(follow_ups(renewed), (0, vec![]));
+        assert!(reasons(&records).is_empty(), "{:?}", records.snapshot());
+        assert_eq!(
+            w.store().hot(&id).unwrap().lease_until,
+            T0 + 60 + CLAIM_LEASE.as_secs() as i64
+        );
+        assert_eq!(counted(&w)[2], "lease_renewal=1");
+        assert_eq!(counted(&w)[3], format!("seen:hobi={}", T0 + 60));
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_that_hands_a_follow_up_or_reports_a_close_is_recorded() {
+        let w = world("hb-recorded", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        w.ask(add(&id, "sentinel-881-more")).await;
+        let records = Records::new(0);
+        let handed = w.agent_with("hobi", beat(0), None, &records).await.unwrap();
+        assert_eq!(
+            follow_ups(handed),
+            (0, vec!["sentinel-881-more".to_string()])
+        );
+        assert_eq!(
+            reasons(&records),
+            ["permit heartbeat: 1 follow-ups after 0"]
+        );
+        match w.ask(Verb::TaskStop { task: r(&id) }).await {
+            RespResult::Ok(Payload::TaskAcknowledged(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        let records = Records::new(0);
+        match w.agent_with("hobi", beat(1), None, &records).await {
+            Some(RespResult::Ok(Payload::TaskState(v))) => assert_eq!(v.task, r(&id)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reasons(&records), ["permit heartbeat: the task is closed"]);
+        assert_eq!(counted(&w)[2], "lease_renewal=0");
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_reply_that_cannot_be_written_is_recorded_undelivered() {
+        let w = world("hb-unwritten", "user", true);
+        let records = Records::new(0);
+        w.serve_unread(&w.pdp, "hobi", CLAIM, None, &records).await;
+        let said: Vec<_> = records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.action == "session.task")
+            .map(|r| {
+                (
+                    r.action,
+                    r.outcome.result,
+                    r.outcome.reason,
+                    r.outcome.posture,
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [(
+                "session.task".to_string(),
+                "permit".to_string(),
+                "delivery failed: response not written".to_string(),
+                "undelivered".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_the_trail_refusing_an_idle_claim_is_still_answered_and_a_follow_up_is_withheld() {
+        let w = world("hb-trail-refusing", "user", true);
+        let refuses_after_connect = Records::new(2);
+        assert_eq!(
+            w.agent_with("suga", CLAIM, None, &refuses_after_connect)
+                .await,
+            Some(RespResult::Ok(Payload::TaskIdle))
+        );
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        w.ask(add(&id, "sentinel-881-withheld")).await;
+        let refuses_after_connect = Records::new(2);
+        assert_eq!(
+            w.agent_with("hobi", beat(0), None, &refuses_after_connect)
+                .await,
+            None
+        );
+        assert_eq!(
+            reasons(&refuses_after_connect),
+            ["permit heartbeat: 1 follow-ups after 0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_shows_each_agents_last_seen_and_the_counters_to_an_admin_only() {
+        let roles = "roles:\n  admin:\n    allow: [\"admin.status\", \"session.task\"]\n  user:\n    allow: [\"session.task\"]\n";
+        let w = world_in("hb-status", "admin", roles, PLAIN, PLAIN);
+        assert_eq!(
+            w.agent("hobi", CLAIM, None).await,
+            RespResult::Ok(Payload::TaskIdle)
+        );
+        w.clock.set(T0 + 30);
+        assert_eq!(
+            w.agent("suga", CLAIM, None).await,
+            RespResult::Ok(Payload::TaskIdle)
+        );
+        let records = Records::new(0);
+        match w.ask_with(Verb::AdminStatus, &records).await {
+            RespResult::Ok(Payload::Status(s)) => assert_eq!(
+                s.liveness,
+                [
+                    "unchanged_state_poll=0".to_string(),
+                    "idle_claim=2".into(),
+                    "lease_renewal=0".into(),
+                    format!("seen:hobi={T0}"),
+                    format!("seen:suga={}", T0 + 30),
+                ]
+            ),
+            other => panic!("{other:?}: {:?}", records.snapshot()),
+        }
+        let user = world_in("hb-status-user", "user", roles, PLAIN, PLAIN);
+        assert_eq!(
+            user.agent("hobi", CLAIM, None).await,
+            RespResult::Ok(Payload::TaskIdle)
+        );
+        let records = Records::new(0);
+        let refused = user.ask_with(Verb::AdminStatus, &records).await;
+        assert!(unauthorized(&refused), "{refused:?}");
+        let rec = records.snapshot().pop().unwrap();
+        assert_eq!(
+            (rec.action.as_str(), rec.outcome.result.as_str()),
+            ("admin.status", "deny")
+        );
+    }
 }

@@ -771,6 +771,8 @@ files = [
   "crates/maknae-kernel/src/session_facts/varlink.rs",
   # #746: the control exchange's orchestration; its decision is handler.rs (T1) and maknae-authz-basic.
   "crates/maknae-kernel/src/control.rs",
+  # #881: the counters and last-seen times kept instead of a heartbeat's record; a metric, no decision.
+  "crates/maknae-kernel/src/liveness.rs",
   # #421: the bounded, non-blocking diagnostic sink for the admission path. T2:
   # a broken queue wedges a connection handler or drops diagnostics (availability),
   # and it carries no verdict. Mutation-visible: the tests pin the drop count.

@@ -1216,15 +1216,24 @@ fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
     lines.extend(identity_sync_line(&s.identity_sync));
     lines.extend(containment_status_line(&s.containment));
     lines.extend(control_status_line(&s.control));
+    lines.extend(liveness_status_line(&s.liveness));
     lines
 }
 
+fn liveness_status_line(entries: &[String]) -> Option<String> {
+    entries_line("liveness", entries)
+}
+
 fn control_status_line(entries: &[String]) -> Option<String> {
+    entries_line("control", entries)
+}
+
+fn entries_line(label: &str, entries: &[String]) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
     Some(format!(
-        "control: {}",
+        "{label}: {}",
         entries
             .iter()
             .map(|e| terminal_safe(e))
@@ -3595,6 +3604,7 @@ mod tests {
             identity_sync: vec![],
             containment: vec![],
             control: vec![],
+            liveness: vec![],
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4450,6 +4460,7 @@ mod tests {
             identity_sync: vec![],
             containment: vec![],
             control: vec![],
+            liveness: vec![],
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -4726,6 +4737,7 @@ mod tests {
             identity_sync: vec![],
             containment: vec!["subjects=1".into(), "kernel_refused=0".into()],
             control: vec![],
+            liveness: vec![],
         };
         let base = status_lines(&s);
         s.control = control;
@@ -4734,6 +4746,47 @@ mod tests {
         assert_eq!(
             lines[base.len()..],
             ["control: members=3, lost=1, kernel_channel=ok"]
+        );
+    }
+
+    #[test]
+    fn the_status_liveness_line_follows_the_control_line() {
+        let liveness: Vec<String> = [
+            "unchanged_state_poll=12",
+            "idle_claim=3",
+            "lease_renewal=0",
+            "seen:hobi=1767000000",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(liveness_status_line(&[]), None);
+        assert_eq!(
+            liveness_status_line(&["seen:\u{1b}=1".into()]).as_deref(),
+            Some("liveness: seen:\\u{1b}=1")
+        );
+        let mut s = maknae_proto::StatusView {
+            version: "v".into(),
+            protocol_version: 1,
+            listener: "l".into(),
+            authz_backend: "b".into(),
+            classification_policy: "US".into(),
+            plane_key: None,
+            kernel_graph_revision: None,
+            kernel_graph_anchor: None,
+            identity_problem_counts: vec![],
+            baseline_pending: vec![],
+            identity_sync: vec![],
+            containment: vec![],
+            control: vec!["members=0".into()],
+            liveness: vec![],
+        };
+        let base = status_lines(&s);
+        s.liveness = liveness;
+        let lines = status_lines(&s);
+        assert_eq!(&lines[..base.len()], &base[..]);
+        assert_eq!(
+            lines[base.len()..],
+            ["liveness: unchanged_state_poll=12, idle_claim=3, lease_renewal=0, seen:hobi=1767000000"]
         );
     }
 

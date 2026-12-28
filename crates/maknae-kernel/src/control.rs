@@ -24,8 +24,8 @@ use crate::blocking_guard::BlockingBreaker;
 use crate::desired::link::{next_part, Listing};
 use crate::desired::{Acked, Component};
 use crate::handler::{
-    build_control_request, control_op, control_reply, discharge_plan, may_respond, ControlOutcome,
-    ControlReply, Drain,
+    build_control_request, control_op, control_reply, discharge_plan, may_respond,
+    may_respond_unrecorded, ControlOutcome, ControlReply, Drain, Exempt,
 };
 use crate::run::{
     close_bounded, decide_on, emit_or_report, emit_request_deny, record_ending, report_unanswered,
@@ -361,14 +361,15 @@ pub(crate) fn poll_record(
 /// Why a state poll is refused, and the audit code that names it.
 type Refusal = (String, Option<&'static str>);
 
-/// The agent's state once its acknowledgement is taken, and whether a claim of what it
-/// applied was left untaken as stale: a retirement or a pass has already published the
-/// state it is answered with, and a report too far ahead is refused.
+/// The agent's state once its acknowledgement is taken; whether a claim of what it applied
+/// was left untaken as stale; and whether the acknowledgement changed nothing. A retirement
+/// or a pass has already published the state it is answered with, and a report too far
+/// ahead is refused.
 fn acknowledged_state(
     desired: &crate::desired::Desired,
     (agent, uid, seat): (&AgentId, u32, Option<(&ControlSessions, u64)>),
     ack: &Ack,
-) -> Result<(Arc<State<AgentResource>>, bool), Refusal> {
+) -> Result<(Arc<State<AgentResource>>, bool, bool), Refusal> {
     let c = Component::Agent {
         agent: agent.clone(),
         uid,
@@ -395,8 +396,9 @@ fn acknowledged_state(
             ),
             Some("generation"),
         )),
-        Acked::Resend => Ok((state, ack.applied != Applied::Nothing)),
-        Acked::Retired(_) | Acked::Passed { .. } | Acked::Kept => Ok((state, false)),
+        Acked::Resend => Ok((state, ack.applied != Applied::Nothing, false)),
+        Acked::Kept => Ok((state, false, true)),
+        Acked::Retired(_) | Acked::Passed { .. } => Ok((state, false, false)),
     }
 }
 
@@ -549,12 +551,16 @@ async fn write_down<W: AsyncWrite + Unpin>(
     matches!(written, Ok(Ok(())))
 }
 
+/// What a recorded state poll was answered with, and the generation it was answered at.
+pub(crate) type Answered = (ControlReply, u64);
+
 /// Serves one control frame on a held session: decides and audits a poll and hands its
 /// reply to the writer. Nothing is handed over except the agent's state after its record
-/// lands, or `Unauthorized` per `control_reply`; every refusal but a
-/// contained agent's state poll ends the session.
+/// lands, or unrecorded as `Exempt::UnchangedStatePoll` when it answers what `last`
+/// recorded, or `Unauthorized` per `control_reply`; every refusal but a contained agent's
+/// state poll ends the session.
 pub(crate) async fn serve_control<E, P>(
-    (session, seated): (&SessionRecord, bool),
+    (session, seated, last): (&SessionRecord, bool, &mut Option<Answered>),
     (class, body): (FrameClass, &[u8]),
     ctx: &ControlCtx<'_, E, P>,
     out: &mpsc::Sender<Outgoing>,
@@ -664,11 +670,11 @@ where
             au3_1,
         )
     };
-    let (rec, payload, result) = match reply {
+    let (rec, payload, result, answered, kept) = match reply {
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
             let seat = seated.then_some((&*agents.control.sessions, session_id));
-            let (state, stale) = match acknowledged_state(&agents.desired, (agent, uid, seat), &ack)
-            {
+            let taken = acknowledged_state(&agents.desired, (agent, uid, seat), &ack);
+            let (state, stale, kept) = match taken {
                 Ok(taken) => taken,
                 Err((refused, code)) => {
                     let control = state_audit((agent, uid), ack.received, (&ack, false), code);
@@ -677,10 +683,14 @@ where
                     return Flow::End;
                 }
             };
+            agents
+                .liveness
+                .seen(agent, u64::try_from(agents.tasks.now()).unwrap_or(0));
             let (result, posture) = state_outcome(reply);
             let control = state_audit((agent, uid), state.generation, (&ack, stale), None);
             let rec = record((result, &reason, posture), Some(control));
-            (rec, state, result)
+            let answered = (reply, state.generation);
+            (rec, state, result, answered, kept)
         }
         ControlReply::Unauthorized => {
             let rec = record(("deny", &reason, "unauthorized"), None);
@@ -704,7 +714,14 @@ where
             return Flow::End;
         }
     };
-    if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
+    if kept && *last == Some(answered) {
+        if !may_respond_unrecorded(Exempt::UnchangedStatePoll) {
+            return Flow::End;
+        }
+        agents.liveness.count(Exempt::UnchangedStatePoll);
+    } else if may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
+        *last = Some(answered);
+    } else {
         return Flow::End;
     }
     let handed = Outgoing {
@@ -944,6 +961,7 @@ async fn conduct<E, P>(
     P: Authorizer + Send + Sync + 'static,
 {
     let seated = turn.is_some();
+    let mut last = None;
     let mut watching = phase.subscribe();
     let read_timeout = Duration::from_millis(ctx.cfg.read_timeout_ms);
     let (idle, idled) = if seated {
@@ -995,7 +1013,7 @@ async fn conduct<E, P>(
                             taken = Arc::clone(turn).acquire_owned() => taken.ok(),
                         },
                     };
-                    if serve_control((session, seated), (class, &body), ctx, &out).await == Flow::End || !seated {
+                    if serve_control((session, seated, &mut last), (class, &body), ctx, &out).await == Flow::End || !seated {
                         break Phase::Finishing;
                     }
                 }

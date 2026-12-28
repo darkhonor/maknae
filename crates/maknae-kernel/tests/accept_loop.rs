@@ -1722,6 +1722,7 @@ fn agents(pairs: &[(&str, u32)]) -> maknae_kernel::AgentAdmission {
         launching: Default::default(),
         desired: maknae_kernel::AgentAdmission::none().desired,
         crl: maknae_vault::Crl::none(),
+        liveness: Default::default(),
     }
 }
 

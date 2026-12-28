@@ -76,8 +76,8 @@ use crate::conversation::store::{ConversationStore, StoreError as ConversationEr
 use crate::groupres::maknae_gid;
 use crate::handler::{
     build_authz_request, build_whoami, discharge_plan, dispatch_verb, lexical_pregate, may_respond,
-    peer_san, verb_to_action, ChannelClass, ChannelPlane, Dispatch, Drain, ServeOutcome, Stamp,
-    AUTHZ_DECIDE_TIMEOUT,
+    peer_san, verb_to_action, ChannelClass, ChannelPlane, Dispatch, Drain, Exempt, ServeOutcome,
+    Stamp, AUTHZ_DECIDE_TIMEOUT,
 };
 use crate::session::{gather, FactsGate, SessionChannel, SessionRecord};
 use maknae_proto::{encode_response_zeroizing, BoardDefect, ProtoErrCode, ProtoError};
@@ -2691,6 +2691,7 @@ async fn serve_connection<S, E, P>(
                         .map(|k| k.containment.lines(k.identity.contained()))
                         .unwrap_or_default(),
                     control: agents.desired.status().view(),
+                    liveness: agents.liveness.view(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -4273,6 +4274,29 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
             obligations,
         )
         .await
+    }
+
+    /// A reply on the closed exemption list, released with no record of its own and counted.
+    #[allow(clippy::too_many_arguments)]
+    async fn reply_unrecorded<S>(
+        &self,
+        stream: &mut S,
+        (why, liveness): (crate::handler::Exempt, &crate::liveness::Liveness),
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+        catalog_digest: Option<CatalogDigest>,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if !crate::handler::may_respond_unrecorded(why) {
+            return false;
+        }
+        liveness.count(why);
+        self.reply(stream, payload, role, rule, action, catalog_digest, None)
+            .await
     }
 
     /// The reply to a request whose outcome record is already appended.
@@ -5906,11 +5930,39 @@ async fn serve_task_verb<S, E, P>(
                 |rec: AuditRecord, id: &maknae_proto::TaskId, tasker: &maknae_proto::Tasker| {
                     cite_task(rec, id, Some(maknae_proto::tasker_text(tasker)))
                 };
-            let idle = || without_tasker(decided("permit", "idle", "authorized"));
             let stamp = || authorizer.catalog_stamp(trail.uid, live.forges());
+            let liveness = &*tasks.agents.liveness;
+            liveness.seen(&agent, u64::try_from(store.now()).unwrap_or(0));
+            let exempt = |why| (why, liveness);
             if let Some(seen) = seen {
                 let budget = maknae_proto::prompt_request_cap(tasks.text_max);
                 let (outcome, payload) = match store.heartbeat(&agent, trail.uid, seen, budget) {
+                    crate::task::Heartbeat::FollowUps {
+                        task,
+                        from,
+                        items,
+                        addendum: None,
+                        ..
+                    } if items.is_empty() => {
+                        let renewed = Payload::TaskFollowUps(maknae_proto::TaskFollowUps {
+                            task: maknae_proto::TaskRef::from_id(&task),
+                            from,
+                            items,
+                            addendum: None,
+                        });
+                        trail
+                            .reply_unrecorded(
+                                stream,
+                                exempt(Exempt::LeaseRenewal),
+                                renewed,
+                                role,
+                                rule.as_ref(),
+                                action,
+                                stamp(),
+                            )
+                            .await;
+                        return;
+                    }
                     crate::task::Heartbeat::FollowUps {
                         task,
                         tasker,
@@ -5964,7 +6016,20 @@ async fn serve_task_verb<S, E, P>(
                         );
                         (rec, Payload::TaskState(view))
                     }
-                    crate::task::Heartbeat::Idle => (idle(), Payload::TaskIdle),
+                    crate::task::Heartbeat::Idle => {
+                        trail
+                            .reply_unrecorded(
+                                stream,
+                                exempt(Exempt::IdleClaim),
+                                Payload::TaskIdle,
+                                role,
+                                rule.as_ref(),
+                                action,
+                                stamp(),
+                            )
+                            .await;
+                        return;
+                    }
                 };
                 trail
                     .deliver_stamped(
@@ -5982,9 +6047,9 @@ async fn serve_task_verb<S, E, P>(
             let decided_on = match store.next_for(&agent, trail.uid) {
                 None => {
                     trail
-                        .deliver_stamped(
+                        .reply_unrecorded(
                             stream,
-                            &idle(),
+                            exempt(Exempt::IdleClaim),
                             Payload::TaskIdle,
                             role,
                             rule.as_ref(),
@@ -7295,6 +7360,7 @@ pub struct AgentAdmission {
     pub desired: Arc<crate::desired::Desired>,
     /// The CA's revocation list every leaf this listener admits is checked against.
     pub crl: Arc<maknae_vault::Crl>,
+    pub liveness: Arc<crate::liveness::Liveness>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -7368,6 +7434,7 @@ impl AgentAdmission {
             launching: Default::default(),
             desired: crate::desired::Desired::in_memory(1).expect("an empty store opens"),
             crl: maknae_vault::Crl::none(),
+            liveness: Default::default(),
         }
     }
 }
@@ -9485,6 +9552,7 @@ where
             launching: Default::default(),
             desired: Arc::clone(&self.desired),
             crl: Arc::clone(&self.revocation.crl),
+            liveness: Default::default(),
         }
     }
 
@@ -33323,6 +33391,7 @@ mod agent_listener_tests {
     struct Recorder {
         records: std::sync::Mutex<Vec<AuditRecord>>,
         next_poll_hold_ms: std::sync::atomic::AtomicU64,
+        refusing: std::sync::atomic::AtomicBool,
     }
 
     impl Recorder {
@@ -33343,8 +33412,14 @@ mod agent_listener_tests {
             } else {
                 0
             };
+            let refused = self.refusing.load(AtomicOrdering::SeqCst);
             async move {
                 tokio::time::sleep(Duration::from_millis(hold)).await;
+                if refused {
+                    return Err(maknae_audit_append::AuditError::WritePrimary(
+                        "sentinel-881 the trail refuses".into(),
+                    ));
+                }
                 Ok(())
             }
         }
@@ -36779,6 +36854,213 @@ mod agent_listener_tests {
             (id, told)
         }
 
+        /// hobi's state as the kernel holds it now, and the poll that acknowledges it as seen.
+        fn held_now(fx: &Fx) -> (State<AgentResource>, Ack) {
+            let state = (*fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap()).clone();
+            let ack = seen(&state);
+            (state, ack)
+        }
+
+        fn failed(s: &State<AgentResource>, code: maknae_proto::desired::ApplyFailure) -> Ack {
+            Ack {
+                applied: Applied::Failed {
+                    generation: s.generation,
+                    code,
+                },
+                ..seen(s)
+            }
+        }
+
+        fn unchanged_polls(agents: &AgentAdmission) -> String {
+            agents.liveness.view()[0].clone()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_second_poll_with_nothing_changed_is_answered_and_writes_no_record() {
+            let fx = enrolled_hobi("state-unchanged").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            assert_eq!(state_polls(&emit).len(), 1, "a session's first poll");
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            stop_listening(run).await;
+            assert_eq!(
+                state_polls(&emit),
+                [(
+                    "permit".into(),
+                    "authorized".into(),
+                    "authorized".into(),
+                    delivered(held.generation, ack)
+                )]
+            );
+            assert_eq!(unchanged_polls(&agents), "unchanged_state_poll=2");
+            assert!(agents
+                .liveness
+                .view()
+                .iter()
+                .any(|l| l.starts_with("seen:hobi=")));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_whose_acknowledgement_moved_is_recorded() {
+            use maknae_proto::desired::ApplyFailure;
+            let fx = enrolled_hobi("state-ack-moved").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            let stale = Ack {
+                epoch: held.epoch + 1,
+                ..applying(&held)
+            };
+            let sent = [
+                ack,
+                ack,
+                applying(&held),
+                applying(&held),
+                failed(&held, ApplyFailure::Undecodable),
+                failed(&held, ApplyFailure::StillRunning),
+                failed(&held, ApplyFailure::StillRunning),
+                stale,
+                stale,
+            ];
+            for a in sent {
+                assert_eq!(state_on(&mut hobi, a).await.unwrap(), held, "{a:?}");
+            }
+            stop_listening(run).await;
+            let stale_claim = delivered(held.generation, stale)
+                .map(|c| maknae_audit_append::ControlAudit { stale: true, ..c });
+            assert_eq!(
+                state_polls(&emit)
+                    .into_iter()
+                    .map(|(.., c)| c)
+                    .collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ack),
+                    delivered(held.generation, applying(&held)),
+                    delivered(held.generation, failed(&held, ApplyFailure::Undecodable)),
+                    delivered(held.generation, failed(&held, ApplyFailure::StillRunning)),
+                    stale_claim.clone(),
+                    stale_claim,
+                ]
+            );
+            assert_eq!(unchanged_polls(&agents), "unchanged_state_poll=3");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_answered_a_new_generation_is_recorded_though_its_acknowledgement_is_the_same(
+        ) {
+            let fx = enrolled_hobi("state-new-generation").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            state_on(&mut hobi, ack).await.unwrap();
+            state_on(&mut hobi, ack).await.unwrap();
+            let id = stopped_for_hobi(&fx).await;
+            let told = state_on(&mut hobi, ack).await.unwrap();
+            assert_eq!(tasks_of(&told), [id]);
+            assert!(told.generation > held.generation);
+            stop_listening(run).await;
+            assert_eq!(
+                state_polls(&emit)
+                    .into_iter()
+                    .map(|(.., c)| c)
+                    .collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ack),
+                    delivered(told.generation, ack),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agents_first_poll_and_its_later_applied_or_still_running_acknowledgement_are_recorded_and_an_identical_repeat_is_not(
+        ) {
+            use maknae_proto::desired::ApplyFailure;
+            let fx = enrolled_hobi("state-contained-once").await;
+            let mut p = polling(&fx).await;
+            contain_hobi(&fx).await;
+            rang(&mut p.hobi).await;
+            let told = state_on(&mut p.hobi, seen(&p.first)).await.unwrap();
+            assert_eq!(told.stopped, [AgentResource::Agent]);
+            let seen_told = seen(&told);
+            for a in [
+                seen_told,
+                seen_told,
+                applying(&told),
+                failed(&told, ApplyFailure::StillRunning),
+            ] {
+                let again = state_on(&mut p.hobi, a).await.unwrap();
+                assert_eq!(again.stopped, [AgentResource::Agent], "{a:?}");
+            }
+            stop_listening(p.run).await;
+            let contained = || {
+                (
+                    "deny".to_string(),
+                    "subject contained: role=adversary".to_string(),
+                    "unauthorized".to_string(),
+                )
+            };
+            let with = |(r, why, posture): (String, String, String), c| (r, why, posture, c);
+            assert_eq!(
+                state_polls(&p.emit),
+                [
+                    (
+                        "permit".into(),
+                        "authorized".into(),
+                        "authorized".into(),
+                        delivered(p.first.generation, first_poll())
+                    ),
+                    with(contained(), delivered(told.generation, seen(&p.first))),
+                    with(contained(), delivered(told.generation, seen_told)),
+                    with(contained(), delivered(told.generation, applying(&told))),
+                    with(
+                        contained(),
+                        delivered(told.generation, failed(&told, ApplyFailure::StillRunning))
+                    ),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn with_the_trail_refusing_an_exempt_reply_is_still_sent_and_a_recorded_one_is_withheld(
+        ) {
+            let fx = enrolled_hobi("state-trail-refusing").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            emit.refusing.store(true, AtomicOrdering::SeqCst);
+            assert_eq!(
+                state_on(&mut hobi, ack).await.unwrap(),
+                held,
+                "unchanged: answered with no record"
+            );
+            send_state_poll(&mut hobi, applying(&held)).await;
+            assert_eq!(down(&mut hobi).await, None, "moved: no record, no reply");
+            stop_listening(run).await;
+            let polls = state_polls(&emit);
+            assert_eq!(
+                polls.iter().map(|(.., c)| c.clone()).collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ack),
+                    delivered(held.generation, applying(&held))
+                ],
+                "{polls:?}"
+            );
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_contained_agent_keeps_its_session_and_is_told_to_stop() {
             let fx = enrolled_hobi("state-contained").await;
@@ -39141,6 +39423,34 @@ mod task_sweep_tests {
             }
             other @ (StandingDown::Beat { .. } | StandingDown::CrlPart(_)) => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_lapse_is_still_recorded() {
+        let (_blobs, clock, store) = mem(1_000);
+        let id = working(&store, "hobi", Tasker::Uid(1000));
+        clock.set(1_060);
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let renewed = store.heartbeat(&hobi, 2001, 0, 1 << 16);
+        assert!(
+            matches!(&renewed, crate::task::Heartbeat::FollowUps { items, addendum: None, .. } if items.is_empty()),
+            "{renewed:?}"
+        );
+        let trail = Trail::new(0);
+        let (seq, au) = (Seq::new(), serde_json::json!({}));
+        let lease = CLAIM_LEASE.as_secs() as i64;
+        clock.set(1_060 + lease);
+        close_due(&store, &*trail, &ctx(&seq, &au), soon()).await;
+        assert!(trail.recs().is_empty(), "the renewed lease holds");
+        clock.set(1_061 + lease);
+        close_due(&store, &*trail, &ctx(&seq, &au), soon()).await;
+        let recs = trail.recs();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(close_of(&recs[0]), Some(TaskClose::AgentLost));
+        assert_eq!(
+            recs[0].subject.task_id.as_deref(),
+            Some(id.to_string().as_str())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

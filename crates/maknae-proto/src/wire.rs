@@ -1525,6 +1525,10 @@ pub struct StatusView {
     /// `kernel_channel=<ok|lost>`; counts only, never a member's name.
     #[serde(default)]
     pub control: Vec<String>,
+    /// What the replies released unrecorded leave instead (#881): one `<counter>=<n>` per
+    /// exemption and one `seen:<agent>=<unix seconds>` per agent answered since start.
+    #[serde(default)]
+    pub liveness: Vec<String>,
 }
 
 impl Whole for StatusView {
@@ -1543,6 +1547,7 @@ impl Whole for StatusView {
             identity_sync,
             containment,
             control,
+            liveness,
         }) = None::<&Self>
         {
             // The daemon's own version; an operator debugging needs it and any peer that
@@ -1579,6 +1584,9 @@ impl Whole for StatusView {
             // How many members the kernel links, how many have not answered, how many are lost,
             // and whether its own channel is (#875): counts only, never a member's name.
             let _: &&Vec<String> = &control;
+            // How many replies each exemption released unrecorded, and when each agent was last
+            // answered (#881): agent ids an admin already reads in `admin.subject.list`.
+            let _: &&Vec<String> = &liveness;
         }
     };
 }
@@ -2346,6 +2354,7 @@ mod tests {
                 identity_sync: vec![],
                 containment: vec![],
                 control: vec![],
+                liveness: vec![],
             })),
             None,
         )
@@ -4420,6 +4429,38 @@ mod tests {
         assert_eq!(old.listener, "l");
         let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
         assert_eq!(again.containment, ["subjects=1", "kernel_refused=0"]);
+    }
+
+    #[test]
+    fn a_status_without_the_liveness_field_decodes_empty_and_an_older_reader_ignores_it() {
+        let mut old = Vec::new();
+        ciborium::into_writer(
+            &OldStatusView {
+                version: "v".into(),
+                protocol_version: 1,
+                listener: "l".into(),
+                authz_backend: "b".into(),
+                classification_policy: "US".into(),
+            },
+            &mut old,
+        )
+        .unwrap();
+        let back: StatusView = ciborium::from_reader(old.as_slice()).unwrap();
+        assert!(back.liveness.is_empty());
+        let liveness = vec!["idle_claim=4".to_string(), "seen:hobi=1700000000".into()];
+        let mut new = Vec::new();
+        ciborium::into_writer(
+            &StatusView {
+                liveness: liveness.clone(),
+                ..back
+            },
+            &mut new,
+        )
+        .unwrap();
+        let old: OldStatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(old.listener, "l");
+        let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(again.liveness, liveness);
     }
 
     mod class_tests {

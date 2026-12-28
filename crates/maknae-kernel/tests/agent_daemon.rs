@@ -547,6 +547,7 @@ fn admission(
         launching: Default::default(),
         desired,
         crl: maknae_vault::Crl::none(),
+        liveness: Default::default(),
     };
     (agents, refresher)
 }
@@ -1316,6 +1317,16 @@ fn start_holding(
     }
 }
 
+/// How many claims the kernel has answered idle, unrecorded, since it booted.
+fn idle_claims(w: &World) -> u64 {
+    w.agents()
+        .liveness
+        .view()
+        .iter()
+        .find_map(|l| l.strip_prefix("idle_claim=")?.parse().ok())
+        .expect("the idle claim counter")
+}
+
 fn records(w: &World, action: &str, reason: &str) -> Vec<maknae_audit_append::AuditRecord> {
     w.snapshot()
         .into_iter()
@@ -1923,7 +1934,7 @@ async fn a_restarted_agents_task_held_back_by_the_signers_backoff_is_still_never
         .await;
     first.stop().await;
     assert_eq!(w.state(&id), TaskState::Working);
-    let idle_before = records(&w, "session.task", "idle").len();
+    let idle_before = idle_claims(&w);
 
     let unsigned = Arc::clone(&w.kernel.lock().unwrap().unsigned);
     unsigned.store(1, Ordering::SeqCst);
@@ -1944,7 +1955,7 @@ async fn a_restarted_agents_task_held_back_by_the_signers_backoff_is_still_never
     let after = second.endings();
     second.stop().await;
     assert!(
-        records(&w, "session.task", "idle").len() > idle_before,
+        idle_claims(&w) > idle_before,
         "a claim was answered idle while the task was held back"
     );
     assert_eq!(after, vec![(Some(id), Ending::Restarted)]);
@@ -2744,11 +2755,13 @@ async fn a_contained_agent_receives_its_stop_and_halts_without_reconnecting() {
     assert_eq!(w.tap.opened(ChannelPlane::Control), sessions);
     common::write_0640(&bindings, &bound);
     let released = w.snapshot().len();
+    let idle_before = idle_claims(&w);
     w.reload();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !after(&w, released)
-        .iter()
-        .any(|r| r.action == "session.task" && r.outcome.result == "permit")
+    while idle_claims(&w) == idle_before
+        && !after(&w, released)
+            .iter()
+            .any(|r| r.action == "session.task" && r.outcome.result == "permit")
     {
         assert!(
             std::time::Instant::now() < deadline,
