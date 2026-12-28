@@ -1426,14 +1426,13 @@ async fn serve_connection<S, E, P>(
     if let Some(t) = &task {
         session.cite(t);
     }
-    if let Some(uid) = cited.as_ref().and_then(|c| match c.root {
-        crate::task_store::RootTasker::Person { uid } => Some(uid),
+    if let Some((uid, id)) = cited.as_ref().and_then(|c| match c.root {
+        crate::task_store::RootTasker::Person { uid } => Some((uid, c.signed.task.task_id)),
         crate::task_store::RootTasker::Agent { .. } => None,
     }) {
         match crate::session::root_presence(&gate, uid).await {
             maknae_io::account::Presence::Present | maknae_io::account::Presence::Unknown(_) => {}
             maknae_io::account::Presence::Absent => {
-                let id = cited.as_ref().map(|c| c.signed.task.task_id);
                 let trail = Trail {
                     emit: &emit,
                     cfg: &cfg,
@@ -1450,7 +1449,6 @@ async fn serve_connection<S, E, P>(
                     since,
                 };
                 let mut deny = trail.record(action, "deny", NO_ROOT_ACCOUNT, "unauthorized");
-                deny.subject.task_id = id.map(|t| t.to_string());
                 deny.object = Some(format!("uid:{uid}"));
                 if trail.record_bounded(&deny).await {
                     let (said, posture) = stop_removed_person(
@@ -1469,12 +1467,10 @@ async fn serve_connection<S, E, P>(
                         .unauthorized(&mut stream, &trail.outcome(&deny, &said, posture))
                         .await;
                 }
-                if let Some(cited) = id {
-                    session.end(Ending::Denied(DenyCause::Task {
-                        refusal: crate::task::TaskRefusal::Denied(NO_ROOT_ACCOUNT.into()),
-                        cited,
-                    }));
-                }
+                session.end(Ending::Denied(DenyCause::Task {
+                    refusal: crate::task::TaskRefusal::Denied(NO_ROOT_ACCOUNT.into()),
+                    cited: id,
+                }));
                 close_bounded(&mut stream).await;
                 return;
             }

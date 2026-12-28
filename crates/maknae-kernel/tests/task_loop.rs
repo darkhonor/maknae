@@ -14129,6 +14129,7 @@ fn removal(records: &Records, uid: u32) -> Vec<(String, String, String, Option<S
         .iter()
         .filter(|r| r.object.as_deref() == Some(&*named))
         .map(|r| {
+            assert!(r.subject.tasker.is_some(), "{r:?}");
             (
                 r.outcome.result.clone(),
                 r.outcome.reason.clone(),
