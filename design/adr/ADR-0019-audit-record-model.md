@@ -422,7 +422,7 @@ A component name is `agent-<id>-<uid>`, `helper-<id>-<uid>`, `runner-people`, `r
 
 **3. Removed.** The `notices` field of a record, and the `stop notice not queued` record, are gone with the notices.
 
-**4. Volume.** A component's liveness writes no record. A change of state writes one `control.state` record for each component whose content changed. An agent's state poll keeps one request record per poll, as statement 1 of the amendment of 2026-12-21 describes. No new figure was measured.
+**4. Volume.** A component's liveness writes no record. A change of state writes one `control.state` record for each component whose content changed. An agent's state poll keeps one request record per poll, as statement 1 of the amendment of 2026-12-21 describes. No new figure was measured. *(Amended 2026-12-29, [#881](https://github.com/darkhonor/maknae/issues/881): an agent polls again at once when its acknowledgement has moved since the poll it last sent. A new state moves `received` while the work it stops is still being cut, so that poll is recorded, and the poll that reports the work applied is recorded too: one more `agent.control` request record per stop than before. Accepted; an unchanged poll still writes none. ADR-0041 decision 5, amended 2026-12-29.)*
 
 ## Amendment (2026-12-28, #881) — a revoked leaf
 
