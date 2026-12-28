@@ -1824,6 +1824,34 @@ async fn a_mute_agents_runner_owed_a_persons_cut_has_not_applied_their_stop_at_t
     assert!(k.desired.person_applied_within(&tasks, 1000, WAIT).await);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_member_connected_but_not_yet_sent_its_state_has_not_applied_a_persons_stop() {
+    let (dial, mut rx) = Dial::sized(1);
+    let k = kit(&[(Component::Proxy, dial)]);
+    k.links.follow();
+    let _never_read = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+    tokio::task::yield_now().await;
+    let tasks = TaskStore::new();
+    tasks
+        .stop_all_of(
+            &*k.desired,
+            &*nobody(),
+            1000,
+            crate::desired::Initiator::Person,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(k
+        .desired
+        .owing_person(&tasks, 1000)
+        .contains_key(&Component::Proxy));
+    assert!(
+        !k.desired
+            .person_applied_within(&tasks, 1000, Duration::from_secs(2))
+            .await
+    );
+}
+
 #[test]
 fn a_replaced_links_late_close_leaves_its_successors_session_open() {
     let desired = fresh();

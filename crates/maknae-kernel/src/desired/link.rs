@@ -451,6 +451,7 @@ async fn session(
     let Some(mut states) = desired.member(c) else {
         return Ended::Silent;
     };
+    let _open = Open::new(desired, c);
     let (r, mut w): (ReadHalf<StandingIo>, WriteHalf<StandingIo>) = tokio::io::split(io);
     if let Some(frame) = opening(c) {
         if !bounded(&mut w, &frame).await {
@@ -463,7 +464,6 @@ async fn session(
     if !send(&mut w, &whole(&state)).await {
         return Ended::Silent;
     }
-    let _open = Open::new(desired, c);
     let mut heard = false;
     let mut resend = false;
     let mut reading = Box::pin(read_one(r));
