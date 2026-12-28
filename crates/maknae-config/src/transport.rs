@@ -81,9 +81,10 @@ pub const CONTAINMENT_REPLY_STAGES: u64 = 10;
 /// The bounded stages an agent list passes through after the session checks: the
 /// page's decisions (at most two decision bounds) and the outcome append.
 pub const AGENT_LIST_REPLY_STAGES: u64 = 3;
-/// The bounded stages a person's stop of all their work passes through beyond a task stop's:
-/// its second decision, and the wait for the components to apply it (2 s).
-pub const STOP_ALL_REPLY_STAGES: u64 = 2;
+/// The bounded stages a person's stop of all their work passes through beyond a control
+/// frame's: the record of a first decision that did not complete, the second decision, and the
+/// wait for the components to apply it (2 s).
+pub const STOP_ALL_REPLY_STAGES: u64 = 3;
 /// The bounded stage a person's counted reply passes through after its outcome append: the
 /// board's unseen count, one decision batch.
 pub const BOARD_UNSEEN_REPLY_STAGES: u64 = 1;
