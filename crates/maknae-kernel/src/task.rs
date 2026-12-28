@@ -2887,8 +2887,8 @@ impl TaskStore {
     }
 
     /// Stops every task whose chain `uid` roots: a working one is closed `Stopped`, a queued one
-    /// `Dropped`, and a submission not yet confirmed is withdrawn. A reported, closed or held
-    /// task, and one due a hold, is left as it is. The person's stop of the rest of their work
+    /// `Dropped`, and a submission not yet confirmed is withdrawn; one already due a close keeps
+    /// that close. A reported, closed or held task, and one due a hold, is left as it is. The person's stop of the rest of their work
     /// enters with the cuts. The queued and pending ones end before the commit, and no record
     /// leaves `Working` before the transition that carries the cuts has persisted.
     pub fn stop_all_of(
@@ -2922,13 +2922,13 @@ impl TaskStore {
                 }
                 match rec.state {
                     TaskState::Working => {
-                        held.closing.insert(id, TaskClose::Stopped);
-                        cuts.extend(held.working_cut(&id, CutCause::Close(TaskClose::Stopped), by));
-                        working.push(rec);
+                        let close = *held.closing.entry(id).or_insert(TaskClose::Stopped);
+                        cuts.extend(held.working_cut(&id, CutCause::Close(close), by));
+                        working.push((rec, close));
                     }
                     TaskState::Queued => {
-                        held.closing.insert(id, TaskClose::Dropped);
-                        queued.push(rec);
+                        let close = *held.closing.entry(id).or_insert(TaskClose::Dropped);
+                        queued.push((rec, close));
                     }
                     TaskState::Reported | TaskState::Closed | TaskState::Held => {}
                 }
@@ -2938,9 +2938,9 @@ impl TaskStore {
         log.stop_person(self, view, uid, &cuts, life, by);
         self.bump();
         let mut left = 0usize;
-        let mut close = |recs: &[TaskRecord], close: TaskClose| {
+        let mut close = |recs: &[(TaskRecord, TaskClose)]| {
             recs.iter()
-                .filter(|rec| {
+                .filter(|(rec, close)| {
                     let id = &rec.signed.task.task_id;
                     let hot = {
                         let held = self.held();
@@ -2949,19 +2949,19 @@ impl TaskStore {
                         }
                         held.hot.get(id).copied().unwrap_or_default()
                     };
-                    let closed = self.close_written(id, rec, close, hot);
+                    let closed = self.close_written(id, rec, *close, hot);
                     left += usize::from(!closed);
                     closed
                 })
                 .count()
         };
-        let dropped = close(&queued, TaskClose::Dropped);
+        let dropped = close(&queued);
         let aborted = pending.iter().filter(|id| self.withdraw_locked(id)).count();
         self.bump();
         log.store(&cuts).map_err(|why| {
             TaskRefusal::Unavailable(format!("{OUTCOME_UNKNOWN}the stop is not stored: {why}"))
         })?;
-        let stopped = close(&working, TaskClose::Stopped);
+        let stopped = close(&working);
         self.bump();
         if left > 0 {
             return Err(TaskRefusal::Unavailable(format!(

@@ -1173,6 +1173,45 @@ fn a_submission_due_a_hold_is_left_to_its_hold_and_not_withdrawn() {
     assert!(w.store.held().holding.contains_key(&pending));
 }
 
+#[test]
+fn a_task_already_closing_keeps_its_cause_when_the_person_stops_all_their_work() {
+    let w = wired(&components());
+    let working = working_task(&w.store, Tasker::Uid(BOB));
+    let queued = queued_for(&w.store, "hobi", HOBI, BOB);
+    let moved = FixedEnrollment(
+        [
+            (id("hobi"), HOBI + 50),
+            (id("jin"), JIN),
+            (id("suga"), SUGA),
+        ]
+        .into(),
+    );
+    w.store.mark_unenrolled(&moved);
+    for t in [&working, &queued] {
+        assert_eq!(w.store.held().closing.get(t), Some(&TaskClose::AgentGone));
+    }
+
+    let all = w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &moved,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!((all.stopped, all.dropped), (1, 1));
+    let gone = Some((TaskState::Closed, Some(TaskClose::AgentGone)));
+    assert_eq!(state(&w.store, &working), gone);
+    assert_eq!(state(&w.store, &queued), gone);
+    assert_eq!(
+        w.desired.stored_cuts(),
+        [(run(working, 1), CutCause::Close(TaskClose::AgentGone))]
+    );
+}
+
 /// The control state, running `meanwhile` once inside the first publish of a person's stop.
 struct Meanwhile {
     desired: Arc<Desired>,
