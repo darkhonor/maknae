@@ -245,6 +245,9 @@ enum Command {
     BaselineShow,
     /// Accept the pending baseline change set named by HASH (from `maknae baseline-show`).
     BaselineAccept { hash: String },
+    /// Stop all of your own work, with every agent: what `/stop all` does in an agent
+    /// session. Granted by session.task or session.prompt.
+    StopAll,
     /// Contain a subject: deny it everything until released. Granted by admin.contain.
     Contain {
         /// The account to contain.
@@ -1891,6 +1894,7 @@ pub async fn run_cli() -> ExitCode {
             operand_exit(release_verb(user, uid), &mut std::io::stderr()).await
         }
         Command::Held(args) => operand_exit(held_verb(args), &mut std::io::stderr()).await,
+        Command::StopAll => crate::agent_session::run_stop_all().await,
         Command::AuditReaders { stopped } => {
             crate::audit_readers::run(nix::unistd::geteuid().as_raw(), stopped)
         }
@@ -3113,6 +3117,16 @@ mod tests {
             route(Cli::try_parse_from(["maknae", "ping"]).unwrap()),
             Some(Route::Command(Command::Ping))
         ));
+    }
+
+    #[test]
+    fn stop_all_takes_no_argument() {
+        assert!(matches!(
+            route(Cli::try_parse_from(["maknae", "stop-all"]).unwrap()),
+            Some(Route::Command(Command::StopAll))
+        ));
+        assert!(Cli::try_parse_from(["maknae", "stop-all", "1000"]).is_err());
+        assert!(Cli::try_parse_from(["maknae", "stop-all", "--uid", "1000"]).is_err());
     }
 
     #[test]

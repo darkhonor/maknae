@@ -84,6 +84,9 @@ pub enum Unknown {
     Collect,
 }
 
+pub const STOP_ALL_UNKNOWN: &str =
+    "stopping all of your work was refused or its outcome is unknown";
+
 pub fn outcome_unknown_line(op: Unknown) -> String {
     match op {
         Unknown::Submit => {
@@ -98,9 +101,7 @@ pub fn outcome_unknown_line(op: Unknown) -> String {
         Unknown::Drop(n) => format!(
             "dropping #{n} was refused or its outcome is unknown; the kernel is asked again"
         ),
-        Unknown::StopAll => {
-            "stopping all of your work was refused or its outcome is unknown; the kernel is asked again".into()
-        }
+        Unknown::StopAll => format!("{STOP_ALL_UNKNOWN}; the kernel is asked again"),
         Unknown::Collect => {
             "collecting reports was refused or its outcome is unknown; reports already shown may be shown again".into()
         }

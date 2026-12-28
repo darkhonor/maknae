@@ -403,6 +403,54 @@ pub(crate) async fn run_list() -> ExitCode {
     }
 }
 
+/// `maknae stop-all`: the stop `/stop all` sends, on a session of its own.
+pub(crate) async fn run_stop_all() -> ExitCode {
+    let plane = match connect().await {
+        Ok(plane) => plane,
+        Err(e) => {
+            errln!("maknae: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stopped = plane.tasker.stop_all().await;
+    retire(&plane.client).await;
+    print_stopped_all(
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+        stopped,
+    )
+}
+
+fn print_stopped_all(
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+    stopped: Result<StoppedAllView, TaskerError>,
+) -> ExitCode {
+    let failed = |why: Option<&str>| match why {
+        Some(why) => format!("maknae: {}: {why}", text::STOP_ALL_UNKNOWN),
+        None => format!("maknae: {}", text::STOP_ALL_UNKNOWN),
+    };
+    let said = match &stopped {
+        Ok(all) => {
+            let written = text::stopped_all_lines(all)
+                .iter()
+                .try_for_each(|line| writeln!(out, "{line}"))
+                .and_then(|()| out.flush());
+            return match written {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    let _ = writeln!(err, "maknae: the stop's outcome could not be written: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Err(TaskerError::Refused { .. }) => failed(None),
+        Err(TaskerError::Unreachable { why, .. } | TaskerError::Protocol(why)) => failed(Some(why)),
+    };
+    let _ = writeln!(err, "{said}");
+    ExitCode::FAILURE
+}
+
 fn print_list(out: &mut impl std::io::Write, roster: &AgentRoster) -> ExitCode {
     let written = text::agent_list_lines(&roster.entries, roster.undecided)
         .iter()
@@ -2382,6 +2430,70 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(print_list(&mut out, &roster), ExitCode::SUCCESS);
         assert_eq!(out, b"hobi\n");
+    }
+
+    #[test]
+    fn the_stop_all_command_says_what_stopped_and_fails_on_a_refusal_or_an_unknown_outcome() {
+        let all = StoppedAllView {
+            stopped: 2,
+            dropped: 1,
+            aborted: 0,
+            applied: false,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            print_stopped_all(&mut out, &mut err, Ok(all)),
+            ExitCode::SUCCESS
+        );
+        let lines = text::stopped_all_lines(&all);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n{}\n", lines[0], lines[1])
+        );
+        assert!(err.is_empty());
+        for (failure, said) in [
+            (
+                TaskerError::Refused {
+                    outcome_unknown: true,
+                },
+                format!("maknae: {}\n", text::STOP_ALL_UNKNOWN),
+            ),
+            (
+                TaskerError::Unreachable {
+                    after_write: true,
+                    why: "sentinel-881-gone".into(),
+                },
+                format!("maknae: {}: sentinel-881-gone\n", text::STOP_ALL_UNKNOWN),
+            ),
+            (
+                TaskerError::Protocol("sentinel-881-protocol".into()),
+                format!(
+                    "maknae: {}: sentinel-881-protocol\n",
+                    text::STOP_ALL_UNKNOWN
+                ),
+            ),
+        ] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                print_stopped_all(&mut out, &mut err, Err(failure)),
+                ExitCode::FAILURE
+            );
+            assert!(out.is_empty());
+            assert_eq!(String::from_utf8(err).unwrap(), said);
+        }
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            print_stopped_all(&mut Closed, &mut Vec::new(), Ok(all)),
+            ExitCode::FAILURE
+        );
     }
 
     #[test]
