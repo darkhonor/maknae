@@ -2913,11 +2913,11 @@ impl TaskStore {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for rec in mine {
                 let id = rec.signed.task.task_id;
-                if rec.pending {
-                    pending.push(id);
+                if held.holding.contains_key(&id) {
                     continue;
                 }
-                if held.holding.contains_key(&id) {
+                if rec.pending {
+                    pending.push(id);
                     continue;
                 }
                 match rec.state {

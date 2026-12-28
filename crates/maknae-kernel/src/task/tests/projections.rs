@@ -1133,6 +1133,46 @@ fn a_stop_all_leaves_held_tasks_and_tasks_due_a_hold_exactly_as_they_are() {
     }
 }
 
+#[test]
+fn a_submission_due_a_hold_is_left_to_its_hold_and_not_withdrawn() {
+    let w = wired(&components());
+    let pending = w
+        .store
+        .mint(
+            signer(),
+            &three(),
+            at(w.store.generation(&id("jin")), JIN),
+            Tasker::Uid(BOB),
+            None,
+            sub("jin"),
+            Vec::new(),
+            w.desired.since(),
+        )
+        .unwrap()
+        .task
+        .task_id;
+    let contained = Containing(three(), [JIN].into());
+    w.store.mark_unenrolled(&contained);
+    assert!(w.store.held().holding.contains_key(&pending));
+    let before = w.tasks.records().get(&name_of(&pending)).cloned();
+    assert!(before.is_some());
+
+    let all = w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &contained,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!(all.aborted, 0);
+    assert_eq!(w.tasks.records().get(&name_of(&pending)), before.as_ref());
+    assert!(w.store.held().holding.contains_key(&pending));
+}
+
 /// The control state, running `meanwhile` once inside the first publish of a person's stop.
 struct Meanwhile {
     desired: Arc<Desired>,
