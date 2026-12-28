@@ -102,6 +102,13 @@ fn group_lookup_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
     Arc::clone(GROUP_LOOKUP_BREAKER.get_or_init(|| Arc::new(Default::default())))
 }
 
+static PRESENCE_LOOKUP_BREAKER: OnceLock<Arc<tokio::sync::Mutex<BlockingBreaker>>> =
+    OnceLock::new();
+
+fn presence_lookup_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
+    Arc::clone(PRESENCE_LOOKUP_BREAKER.get_or_init(|| Arc::new(Default::default())))
+}
+
 fn egress_send_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
     Arc::clone(EGRESS_SEND_BREAKER.get_or_init(|| Arc::new(Default::default())))
 }
@@ -548,8 +555,8 @@ fn handler_drain_bound(
     // One connection's bounded work, in the order the handler performs it:
     // the TLS handshake (inside the handler, not on the loop), the connect-time
     // session-fact gather, the admission audit append, the frame read, the
-    // request's session-fact gather (#115), the requester home's resolution (filesystem
-    // verbs only), the PDP decision, the verb's own blocking step under the
+    // request's session-fact gather (#115), a cited task's root presence lookup, the
+    // requester home's resolution (filesystem verbs only), the PDP decision, the verb's own blocking step under the
     // same bound (the subject enumeration — a second `AUTHZ_DECIDE_TIMEOUT`,
     // review round 6), the provider call or a reach, the response write (bounded by the
     // read timeout), the close — then the margin for the audit appends.
@@ -557,6 +564,7 @@ fn handler_drain_bound(
         + Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS)
         + Duration::from_millis(maknae_config::ADMISSION_AUDIT_TIMEOUT_MS)
         + Duration::from_millis(cfg.read_timeout_ms)
+        + Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS)
         + Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS)
         + HOME_RESOLVE_TIMEOUT
         + crate::handler::AUTHZ_DECIDE_TIMEOUT
@@ -14180,6 +14188,7 @@ where
             directory_canary: deployment.directory_canary.clone(),
         }),
         breaker: group_lookup_breaker(),
+        presence: presence_lookup_breaker(),
         bound: Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS),
     });
     let lifetime = handler_drain_bound(&transport, egress.deadline(), live.reach().deadline_ms());
@@ -14441,6 +14450,7 @@ fn control_side(
     let gate = Arc::new(FactsGate {
         facts: Arc::clone(&gate.facts),
         breaker: Arc::clone(&agents.control.lookup),
+        presence: Arc::clone(&gate.presence),
         bound: gate.bound,
     });
     (gate, agents)
@@ -17429,23 +17439,23 @@ mod tests {
     /// `Unavailable` backend's zero deadline) the bound is the old one.
     #[test]
     fn the_handler_drain_bound_covers_the_egress_deadline() {
-        // at the transport defaults (5 s handshake, 5 s read): 5 + 5 + 5 + 5 + 5
-        // + 5 + 5 + 5 + 5 + 1 + 10 = 56 s, plus the longer of the egress deadline and a
+        // at the transport defaults (5 s handshake, 5 s read): 5 + 5 + 5 + 5 + 5 + 5
+        // + 5 + 5 + 5 + 5 + 1 + 10 = 61 s, plus the longer of the egress deadline and a
         // submission's reach (the reach deadline, a forge call, the margin and 8 stages)
         let cfg = maknae_config::transport_from_section(None).unwrap();
         let egress = maknae_config::EgressConfig::default();
         let reach = egress.reach_deadline_ms;
         assert_eq!(
             handler_drain_bound(&cfg, Duration::ZERO, reach),
-            Duration::from_secs(236)
+            Duration::from_secs(241)
         );
         assert_eq!(
             handler_drain_bound(&cfg, Duration::from_millis(egress.deadline_ms), reach),
-            Duration::from_secs(336)
+            Duration::from_secs(341)
         );
         assert_eq!(
             handler_drain_bound(&cfg, Duration::ZERO, maknae_config::REACH_DEADLINE_MS_MAX),
-            Duration::from_secs(516)
+            Duration::from_secs(521)
         );
         assert_eq!(
             handler_drain_bound(
@@ -17453,7 +17463,7 @@ mod tests {
                 Duration::from_millis(maknae_config::EGRESS_DEADLINE_MS_MAX),
                 maknae_config::REACH_DEADLINE_MS_MAX
             ),
-            Duration::from_secs(656)
+            Duration::from_secs(661)
         );
     }
 
@@ -35072,6 +35082,7 @@ mod agent_listener_tests {
         Arc::new(FactsGate {
             facts: Arc::new(AgentAccount),
             breaker,
+            presence: Arc::default(),
             bound: Duration::from_secs(5),
         })
     }
@@ -36158,6 +36169,7 @@ mod agent_listener_tests {
         let gate = Arc::new(FactsGate {
             facts: Arc::clone(&lookups) as _,
             breaker: Arc::default(),
+            presence: Arc::default(),
             bound: Duration::from_secs(10),
         });
         let agents = admission(&fx);
@@ -36437,6 +36449,7 @@ mod agent_listener_tests {
         let gate = Arc::new(FactsGate {
             facts: Arc::clone(&lookups) as _,
             breaker: Arc::default(),
+            presence: Arc::default(),
             bound: Duration::from_secs(10),
         });
         let lifetime = Duration::from_secs(2);
@@ -36686,6 +36699,7 @@ mod agent_listener_tests {
         let gate = Arc::new(FactsGate {
             facts: Arc::clone(&lookups) as _,
             breaker: Arc::default(),
+            presence: Arc::default(),
             bound: Duration::from_secs(10),
         });
         let transport = maknae_config::transport_from_section(None).unwrap();

@@ -45,6 +45,8 @@ impl Facts {
 pub struct FactsGate {
     pub facts: Arc<dyn SessionFacts>,
     pub breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
+    /// The directory lookups' own, so a stalled directory never refuses a session.
+    pub presence: Arc<tokio::sync::Mutex<BlockingBreaker>>,
     pub bound: Duration,
 }
 
@@ -54,6 +56,7 @@ impl FactsGate {
         Arc::new(FactsGate {
             facts,
             breaker: Arc::new(tokio::sync::Mutex::new(BlockingBreaker::default())),
+            presence: Arc::new(tokio::sync::Mutex::new(BlockingBreaker::default())),
             bound,
         })
     }
@@ -91,11 +94,16 @@ impl SessionFacts for AllowFacts {
     }
 }
 
-/// The presence of `uid`'s account, asked on the gate's blocking path under its breaker
-/// and bound; a lookup the gate refuses, that fails or that times out is `Unknown`.
+/// The presence of `uid`'s account, asked on the gate's blocking path under its presence
+/// breaker and its bound; a lookup refused, that fails or that times out is `Unknown`.
 pub(crate) async fn root_presence(gate: &FactsGate, uid: u32) -> Presence {
     on_gate(
         gate,
+        (
+            &gate.presence,
+            "directory presence lookup",
+            "stopping nothing",
+        ),
         (uid, "its presence is unknown, so nothing is stopped"),
         |why| Presence::Unknown(why.to_string()),
         move |facts| facts.root_presence(uid),
@@ -108,6 +116,7 @@ pub(crate) async fn root_presence(gate: &FactsGate, uid: u32) -> Presence {
 pub(crate) async fn gather(gate: &FactsGate, admission: Admission, uid: u32) -> Facts {
     on_gate(
         gate,
+        (&gate.breaker, "session fact lookup", "failing closed"),
         (uid, "failing closed (deny)"),
         Facts::unanswered,
         move |facts| Facts {
@@ -121,48 +130,49 @@ pub(crate) async fn gather(gate: &FactsGate, admission: Admission, uid: u32) -> 
 
 async fn on_gate<T: Send + 'static>(
     gate: &FactsGate,
+    (breaker, what, refused): (&Arc<tokio::sync::Mutex<BlockingBreaker>>, &str, &str),
     (uid, stalled): (u32, &str),
     unanswered: fn(&str) -> T,
     lookup: impl FnOnce(&dyn SessionFacts) -> T + Send + 'static,
 ) -> T {
     let now = Instant::now();
-    let admitted = gate.breaker.lock().await.begin_attempt_at(now);
+    let admitted = breaker.lock().await.begin_attempt_at(now);
     match admitted {
         BreakerAdmission::RefuseOpen => {
-            if gate.breaker.lock().await.should_log_refusal_at(now) {
+            if breaker.lock().await.should_log_refusal_at(now) {
                 eprintln!(
-                    "maknaed: session fact lookup circuit breaker open for uid={uid} — failing closed without spawning more lookups"
+                    "maknaed: {what} circuit breaker open for uid={uid} — {refused} without spawning more lookups"
                 );
             }
-            unanswered("session fact lookup circuit breaker open")
+            unanswered(&format!("{what} circuit breaker open"))
         }
         BreakerAdmission::RefuseAtCapacity => {
-            unanswered("session fact lookup blocking worker budget exhausted")
+            unanswered(&format!("{what} blocking worker budget exhausted"))
         }
         BreakerAdmission::Admit => {
             let facts = Arc::clone(&gate.facts);
             let settled = settle_admitted(
-                Arc::clone(&gate.breaker),
+                Arc::clone(breaker),
                 gate.bound,
                 move || lookup(&*facts),
                 |_| false,
             )
             .await;
             match settled.result {
-                Ok(joined) => joined.unwrap_or_else(|_| unanswered("session fact lookup failed")),
+                Ok(joined) => joined.unwrap_or_else(|_| unanswered(&format!("{what} failed"))),
                 Err(_elapsed) => {
                     if settled.tripped {
                         eprintln!(
-                            "maknaed: session fact lookup circuit breaker tripped after repeated {}ms blocking timeouts — failing closed without spawning more lookups",
+                            "maknaed: {what} circuit breaker tripped after repeated {}ms blocking timeouts — {refused} without spawning more lookups",
                             gate.bound.as_millis()
                         );
                     } else {
                         eprintln!(
-                            "maknaed: session fact lookup for uid={uid} stalled past {}ms — {stalled}",
+                            "maknaed: {what} for uid={uid} stalled past {}ms — {stalled}",
                             gate.bound.as_millis()
                         );
                     }
-                    unanswered("session fact lookup timed out")
+                    unanswered(&format!("{what} timed out"))
                 }
             }
         }
@@ -557,29 +567,47 @@ mod tests {
         let g = gate(&probe, Duration::from_secs(5));
         assert_eq!(root_presence(&g, 4242).await, Presence::Absent);
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(g.breaker.lock().await.in_flight(), 0);
+        assert_eq!(g.presence.lock().await.in_flight(), 0);
+    }
+
+    /// A directory whose presence lookups stall while membership answers at once.
+    struct StalledDirectory(AtomicUsize);
+    impl SessionFacts for StalledDirectory {
+        fn membership(&self, _admission: Admission, _uid: u32) -> Result<Membership, AuthzError> {
+            resolved("ann")
+        }
+        fn account(&self, _uid: u32) -> AccountFact {
+            AccountFact::Checked(AccountState::Active)
+        }
+        fn root_presence(&self, _uid: u32) -> Presence {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            Presence::Absent
+        }
     }
 
     #[tokio::test]
-    async fn a_stalled_presence_lookup_is_unknown_and_trips_the_gates_breaker() {
-        let probe = Probe::new(Duration::from_millis(200), resolved("slow"));
-        let g = gate(&probe, Duration::from_millis(20));
+    async fn stalled_presence_lookups_trip_their_own_breaker_and_the_session_checks_still_answer() {
+        let directory = Arc::new(StalledDirectory(AtomicUsize::new(0)));
+        let g = FactsGate::for_test(
+            Arc::clone(&directory) as Arc<dyn SessionFacts>,
+            Duration::from_millis(20),
+        );
         for _ in 0..crate::blocking_guard::BLOCKING_BREAKER_TRIP_AFTER {
             assert_eq!(
                 root_presence(&g, 4242).await,
-                unknown("session fact lookup timed out")
+                unknown("directory presence lookup timed out")
             );
         }
-        let spawned = probe.calls.load(Ordering::SeqCst);
+        let spawned = directory.0.load(Ordering::SeqCst);
         assert_eq!(
             root_presence(&g, 4242).await,
-            unknown("session fact lookup circuit breaker open")
+            unknown("directory presence lookup circuit breaker open")
         );
-        assert_eq!(
-            ask(&g).await,
-            Facts::unanswered("session fact lookup circuit breaker open")
-        );
-        assert_eq!(probe.calls.load(Ordering::SeqCst), spawned);
+        assert_eq!(directory.0.load(Ordering::SeqCst), spawned);
+        let facts = ask(&g).await;
+        assert!(facts.answered, "{facts:?}");
+        assert_eq!(facts.membership, resolved("ann"));
     }
 
     #[tokio::test]
@@ -587,18 +615,18 @@ mod tests {
         let probe = Probe::new(Duration::ZERO, resolved("x"));
         let g = gate(&probe, Duration::from_secs(5));
         {
-            let mut b = g.breaker.lock().await;
+            let mut b = g.presence.lock().await;
             while b.begin_attempt_at(Instant::now()) == BreakerAdmission::Admit {}
         }
         assert_eq!(
             root_presence(&g, 4242).await,
-            unknown("session fact lookup blocking worker budget exhausted")
+            unknown("directory presence lookup blocking worker budget exhausted")
         );
         assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
         let g = FactsGate::for_test(Arc::new(Panics), Duration::from_secs(5));
         assert_eq!(
             root_presence(&g, 4242).await,
-            unknown("session fact lookup failed")
+            unknown("directory presence lookup failed")
         );
     }
 

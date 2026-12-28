@@ -68,14 +68,16 @@ async fn read_reply<S: tokio::io::AsyncRead + Unpin>(
 }
 
 // Beyond the egress deadline and the reply write: the connect-time session-fact gather
-// (5 s), the admission audit (5 s), the request's gather (5 s), the PDP decision (5 s)
-// and two audit appends (10 s) are 30 s; 10 s of slack.
-const PROMPT_REPLY_MARGIN: std::time::Duration = std::time::Duration::from_secs(40);
+// (5 s), the admission audit (5 s), the request's gather (5 s), the cited task's root
+// presence lookup (5 s), the PDP decision (5 s) and two audit appends (10 s) are 35 s;
+// 10 s of slack.
+const PROMPT_REPLY_MARGIN: std::time::Duration = std::time::Duration::from_secs(45);
 
 // A small frame finishes writing right after the handshake, so both session-fact
-// gathers and the admission audit run inside the reply wait.
+// gathers, the admission audit and a cited task's root presence lookup run inside the
+// reply wait.
 const SESSION_CHECKS_MS: u64 =
-    2 * maknae_config::GROUP_LOOKUP_TIMEOUT_MS + maknae_config::ADMISSION_AUDIT_TIMEOUT_MS;
+    3 * maknae_config::GROUP_LOOKUP_TIMEOUT_MS + maknae_config::ADMISSION_AUDIT_TIMEOUT_MS;
 
 fn reply_wait(
     verb: &maknae_proto::Verb,
@@ -1655,7 +1657,7 @@ mod tests {
         let err = reply_after(delay, maknae_proto::FrameClass::Prompt, 5_000)
             .await
             .unwrap_err();
-        assert_eq!(err, "no response from daemon within 700000ms (stalled?)");
+        assert_eq!(err, "no response from daemon within 705000ms (stalled?)");
     }
 
     const READ_TIMEOUT_MS: u64 = 5_000;
@@ -2030,8 +2032,8 @@ mod tests {
             ..Default::default()
         };
         let session =
-            2 * maknae_config::GROUP_LOOKUP_TIMEOUT_MS + maknae_config::ADMISSION_AUDIT_TIMEOUT_MS;
-        assert_eq!(session, 15_000);
+            3 * maknae_config::GROUP_LOOKUP_TIMEOUT_MS + maknae_config::ADMISSION_AUDIT_TIMEOUT_MS;
+        assert_eq!(session, 20_000);
         assert_eq!(
             class_wait(maknae_proto::FrameClass::Control, &transport),
             std::time::Duration::from_millis(READ_TIMEOUT_MS + session)
@@ -2042,7 +2044,7 @@ mod tests {
                 READ_TIMEOUT_MS + maknae_config::HOME_RESOLVE_TIMEOUT_MS + session
             )
         );
-        assert_eq!(PROMPT_REPLY_MARGIN, std::time::Duration::from_secs(40));
+        assert_eq!(PROMPT_REPLY_MARGIN, std::time::Duration::from_secs(45));
     }
 
     #[tokio::test(start_paused = true)]
