@@ -864,12 +864,12 @@ fn a_person_with_nothing_running_is_answered_zeroes_and_their_stop_is_still_stor
     assert_eq!(w.cuts.commits(), [crate::desired::Initiator::Person]);
     assert!(stopped_of(&w.desired, &Component::Egress).contains(&work_of(BOB, through)));
     assert!(
-        all.due.contains_key(&Component::PersonHelper(BOB))
-            && all.due.contains_key(&Component::Egress),
+        owing(&w).contains_key(&Component::PersonHelper(BOB))
+            && owing(&w).contains_key(&Component::Egress),
         "{:?}",
-        all.due
+        owing(&w)
     );
-    assert!(!all.due.contains_key(&Component::PersonHelper(1001)));
+    assert!(!owing(&w).contains_key(&Component::PersonHelper(1001)));
 }
 
 #[test]
@@ -1237,8 +1237,14 @@ fn a_stop_whose_one_record_write_fails_says_one_is_left_to_the_sweep() {
     assert_eq!(on_disk(&w.tasks, &working), Some(TaskState::Closed));
 }
 
-async fn applied(w: &Wired, due: &BTreeMap<Component, u64>) -> bool {
-    w.desired.applied_within(due, Duration::from_secs(2)).await
+async fn applied(w: &Wired) -> bool {
+    w.desired
+        .person_applied_within(&w.store, BOB, Duration::from_secs(2))
+        .await
+}
+
+fn owing(w: &Wired) -> BTreeMap<Component, u64> {
+    w.desired.owing_person(&w.store, BOB)
 }
 
 #[tokio::test(start_paused = true)]
@@ -1247,8 +1253,7 @@ async fn a_second_stop_all_waits_for_a_runner_that_has_not_applied_the_first_one
     let runner = Component::Runner(maknae_vault::Audience::Agents);
     w.desired.opened(&runner, true);
     working_task(&w.store, Tasker::Uid(BOB));
-    let first = w
-        .store
+    w.store
         .stop_all_of(
             &*w.desired,
             &three(),
@@ -1257,10 +1262,9 @@ async fn a_second_stop_all_waits_for_a_runner_that_has_not_applied_the_first_one
             LIFE,
         )
         .unwrap();
-    assert!(!applied(&w, &first.due).await);
+    assert!(!applied(&w).await);
 
-    let second = w
-        .store
+    w.store
         .stop_all_of(
             &*w.desired,
             &three(),
@@ -1270,10 +1274,10 @@ async fn a_second_stop_all_waits_for_a_runner_that_has_not_applied_the_first_one
         )
         .unwrap();
 
-    assert!(second.due.contains_key(&runner), "{:?}", second.due);
-    assert!(!applied(&w, &second.due).await);
+    assert!(owing(&w).contains_key(&runner), "{:?}", owing(&w));
+    assert!(!applied(&w).await);
     apply_all(&w.desired, &runner, w.desired.epoch());
-    assert!(applied(&w, &second.due).await);
+    assert!(applied(&w).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1296,8 +1300,7 @@ async fn a_stop_all_after_one_that_was_not_stored_waits_for_a_runner_owed_its_cu
         .is_err());
     w.cuts.fail(None);
 
-    let again = w
-        .store
+    w.store
         .stop_all_of(
             &*w.desired,
             &three(),
@@ -1307,10 +1310,10 @@ async fn a_stop_all_after_one_that_was_not_stored_waits_for_a_runner_owed_its_cu
         )
         .unwrap();
 
-    assert!(again.due.contains_key(&runner), "{:?}", again.due);
-    assert!(!applied(&w, &again.due).await);
+    assert!(owing(&w).contains_key(&runner), "{:?}", owing(&w));
+    assert!(!applied(&w).await);
     apply_all(&w.desired, &runner, w.desired.epoch());
-    assert!(applied(&w, &again.due).await);
+    assert!(applied(&w).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1328,8 +1331,7 @@ async fn another_agents_mute_helper_owed_only_another_persons_cut_is_not_waited_
     w.desired.opened(&helper, true);
     let mine = working_task(&w.store, Tasker::Uid(BOB));
 
-    let all = w
-        .store
+    w.store
         .stop_all_of(
             &*w.desired,
             &three(),
@@ -1340,8 +1342,8 @@ async fn another_agents_mute_helper_owed_only_another_persons_cut_is_not_waited_
         .unwrap();
 
     assert_eq!(state(&w.store, &mine).map(|s| s.0), Some(TaskState::Closed));
-    assert!(!all.due.contains_key(&helper), "{:?}", all.due);
-    assert!(applied(&w, &all.due).await);
+    assert!(!owing(&w).contains_key(&helper), "{:?}", owing(&w));
+    assert!(applied(&w).await);
 }
 
 #[test]

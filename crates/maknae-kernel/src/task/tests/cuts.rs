@@ -78,10 +78,7 @@ impl CutLog for Recorder {
         _: std::time::Duration,
         _: Initiator,
     ) -> crate::desired::PersonStop {
-        crate::desired::PersonStop {
-            through: 0,
-            due: BTreeMap::new(),
-        }
+        crate::desired::PersonStop { through: 0 }
     }
 }
 

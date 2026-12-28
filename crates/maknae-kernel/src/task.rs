@@ -157,14 +157,12 @@ pub trait CutLog: Send + Sync {
     ) -> crate::desired::PersonStop;
 }
 
-/// What a person's stop of all their work did to their tasks, and the generation it was
-/// published at to each component the person's work reaches.
+/// What a person's stop of all their work did to their tasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoppedAll {
     pub stopped: u32,
     pub dropped: u32,
     pub aborted: u32,
-    pub due: BTreeMap<crate::desired::Component, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2937,7 +2935,7 @@ impl TaskStore {
             }
             (cuts, working, queued, pending)
         };
-        let stop = log.stop_person(self, view, uid, &cuts, life, by);
+        log.stop_person(self, view, uid, &cuts, life, by);
         self.bump();
         let mut left = 0usize;
         let mut close = |recs: &[TaskRecord], close: TaskClose| {
@@ -2975,7 +2973,6 @@ impl TaskStore {
             stopped: count(stopped),
             dropped: count(dropped),
             aborted: count(aborted),
-            due: stop.due,
         })
     }
 

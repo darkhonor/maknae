@@ -698,7 +698,28 @@ impl Desired {
         due: &BTreeMap<Component, u64>,
         within: Duration,
     ) -> bool {
+        self.settled_within(|| due.clone(), within).await
+    }
+
+    /// [`Desired::applied_within`] over what is owed for `uid`'s stop, read again at each
+    /// wake, so a component that comes to owe it during the wait is waited for too.
+    pub(crate) async fn person_applied_within(
+        &self,
+        tasks: &TaskStore,
+        uid: u32,
+        within: Duration,
+    ) -> bool {
+        self.settled_within(|| self.owing_person(tasks, uid), within)
+            .await
+    }
+
+    async fn settled_within(
+        &self,
+        due: impl Fn() -> BTreeMap<Component, u64>,
+        within: Duration,
+    ) -> bool {
         let settled = || {
+            let due = due();
             let inner = self.lock();
             due.iter().all(|(c, g)| {
                 inner
@@ -927,7 +948,6 @@ impl Desired {
             inner.enter_person(uid, at.saturating_add(life), by)
         };
         self.refresh_at(tasks, view, at);
-        let due = self.owing_person(tasks, uid);
         let later = now().saturating_add(life);
         {
             let mut inner = self.lock();
@@ -941,12 +961,12 @@ impl Desired {
             }
         }
         self.unsaved.notify_one();
-        PersonStop { through, due }
+        PersonStop { through }
     }
 
     /// Each held component, at its published generation, that still owes `uid`'s entry, a cut
     /// of a task `uid` roots or whose record is gone, or a backlog entry.
-    fn owing_person(&self, tasks: &TaskStore, uid: u32) -> BTreeMap<Component, u64> {
+    pub(crate) fn owing_person(&self, tasks: &TaskStore, uid: u32) -> BTreeMap<Component, u64> {
         let (entry, cuts, backlog) = {
             let inner = self.lock();
             let entry = inner
@@ -1366,7 +1386,6 @@ pub struct PersonEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersonStop {
     pub through: u64,
-    pub due: BTreeMap<Component, u64>,
 }
 
 /// Unix milliseconds by the wall clock.

@@ -1553,9 +1553,10 @@ fn a_person_stop_is_published_to_each_component_their_work_reaches_and_named_due
         uid: BOB,
         through: stop.through,
     };
-    let due: BTreeSet<Component> = stop.due.keys().cloned().collect();
+    let owing = d.owing_person(&TaskStore::new(), BOB);
+    let due: BTreeSet<Component> = owing.keys().cloned().collect();
     assert_eq!(due, bobs());
-    for (c, g) in &stop.due {
+    for (c, g) in &owing {
         assert_eq!(state(&d, c), (*g, vec![work.clone()]), "{c:?}");
     }
     for c in [
@@ -1595,16 +1596,17 @@ async fn the_reply_waits_for_connected_components_and_no_longer_than_the_bound()
         .into_iter()
         .map(|c| (c.clone(), d.generation(&c)))
         .collect();
-    let stop = stop_bob(&d, &[]);
-    assert_eq!(stop.due.len(), 4, "{:?}", stop.due);
-    for (c, g) in &stop.due {
+    stop_bob(&d, &[]);
+    let due = d.owing_person(&TaskStore::new(), BOB);
+    assert_eq!(due.len(), 4, "{due:?}");
+    for (c, g) in &due {
         assert!(*g > before[c], "the entry alone is published to {c:?}");
     }
 
     d.acknowledged(&egress, &through(&d, &egress));
     let began = tokio::time::Instant::now();
     assert!(
-        !d.applied_within(&stop.due, BOUND).await,
+        !d.person_applied_within(&TaskStore::new(), BOB, BOUND).await,
         "the runner is mute"
     );
     assert_eq!(began.elapsed(), BOUND);
@@ -1616,7 +1618,7 @@ async fn the_reply_waits_for_connected_components_and_no_longer_than_the_bound()
     });
     let began = tokio::time::Instant::now();
     assert!(
-        d.applied_within(&stop.due, BOUND).await,
+        d.person_applied_within(&TaskStore::new(), BOB, BOUND).await,
         "the helper has no session and the proxy is lost"
     );
     assert_eq!(began.elapsed(), Duration::from_millis(300));
@@ -1631,7 +1633,7 @@ async fn a_component_dropped_after_the_stop_is_not_waited_for() {
     for c in bobs() {
         d.opened(&c, true);
     }
-    let stop = stop_bob(&d, &[]);
+    stop_bob(&d, &[]);
     let rest: BTreeSet<Component> = bobs()
         .into_iter()
         .filter(|c| *c != Component::Egress)
@@ -1641,7 +1643,10 @@ async fn a_component_dropped_after_the_stop_is_not_waited_for() {
     }
     d.reconcile(rest);
     let began = tokio::time::Instant::now();
-    assert!(d.applied_within(&stop.due, Duration::from_secs(2)).await);
+    assert!(
+        d.person_applied_within(&TaskStore::new(), BOB, Duration::from_secs(2))
+            .await
+    );
     assert_eq!(began.elapsed(), Duration::ZERO);
 }
 
@@ -1684,11 +1689,7 @@ fn a_component_owed_a_backlog_entry_is_waited_for_by_a_persons_stop() {
     held.insert(runner.clone());
     d.reconcile(held);
     d.lock().backlog.0.insert((runner.clone(), id("jin")));
-    let stop = stop_bob(&d, &[]);
-    assert_eq!(
-        stop.due.get(&runner),
-        Some(&d.generation(&runner)),
-        "{:?}",
-        stop.due
-    );
+    stop_bob(&d, &[]);
+    let due = d.owing_person(&TaskStore::new(), BOB);
+    assert_eq!(due.get(&runner), Some(&d.generation(&runner)), "{due:?}");
 }

@@ -614,16 +614,77 @@ mod tests {
 
     /// A stop of `uid`'s work, and the components it is due at.
     fn stop_of(links: &Links, uid: u32) -> std::collections::BTreeMap<Component, u64> {
+        let tasks = crate::task::TaskStore::new();
         crate::task::CutLog::stop_person(
             &**links.desired(),
-            &crate::task::TaskStore::new(),
+            &tasks,
             &crate::enrollment::FixedEnrollment(Default::default()),
             uid,
             &[],
             Duration::from_secs(60),
             crate::desired::Initiator::Person,
-        )
-        .due
+        );
+        links.desired().owing_person(&tasks, uid)
+    }
+
+    async fn applied(links: &Links, uid: u32, within: Duration) -> bool {
+        links
+            .desired()
+            .person_applied_within(&crate::task::TaskStore::new(), uid, within)
+            .await
+    }
+
+    /// Polls `f` once; its answer if it has one.
+    async fn now<T>(f: &mut std::pin::Pin<&mut impl std::future::Future<Output = T>>) -> Option<T> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match f.as_mut().poll(cx) {
+                std::task::Poll::Ready(v) => Some(v),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_seats_during_the_wait_and_does_not_acknowledge_has_not_applied() {
+        use maknae_proto::desired::Resource;
+        let f = fixture();
+        let egress = Component::Egress;
+        f.links.reconcile([egress.clone()].into());
+        f.links.desired().connect_for_test(&[egress.clone()].into());
+        let due = stop_of(&f.links, nobody());
+        assert_eq!(due.keys().collect::<Vec<_>>(), [&egress], "{due:?}");
+        let mut waiting = std::pin::pin!(applied(&f.links, nobody(), Duration::from_secs(60)));
+        assert_eq!(now(&mut waiting).await, None, "egress has not applied");
+        let helper = as_helper(nobody());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let client = async {
+            let seated = state_of(&mut ours).await;
+            let theirs =
+                |r: &Resource| matches!(r, Resource::UserWork { uid, .. } if *uid == nobody());
+            assert!(seated.stopped.iter().any(theirs), "{seated:?}");
+            let g = f.links.desired().generation(&egress);
+            let acked = f.links.desired().acknowledged(
+                &egress,
+                &maknae_proto::desired::Ack {
+                    epoch: f.links.desired().epoch(),
+                    received: g,
+                    applied: maknae_proto::desired::Applied::Through(g),
+                },
+            );
+            assert!(
+                matches!(acked, crate::desired::Acked::Retired(_)),
+                "{acked:?}"
+            );
+            assert_eq!(
+                now(&mut waiting).await,
+                None,
+                "the helper seated during the wait owes the stop"
+            );
+            drop(ours);
+        };
+        tokio::join!(serving, client);
     }
 
     #[tokio::test(start_paused = true)]
@@ -639,12 +700,7 @@ mod tests {
                 due.contains_key(&Component::PersonHelper(nobody())),
                 "{due:?}"
             );
-            assert!(
-                !f.links
-                    .desired()
-                    .applied_within(&due, Duration::from_secs(2))
-                    .await
-            );
+            assert!(!applied(&f.links, nobody(), Duration::from_secs(2)).await);
             drop(ours);
         };
         tokio::join!(serving, client);
@@ -665,12 +721,7 @@ mod tests {
                 Some(&generation)
             );
             up(&mut ours, &ack_of(&f.links, generation)).await;
-            assert!(
-                f.links
-                    .desired()
-                    .applied_within(&due, Duration::from_secs(20))
-                    .await
-            );
+            assert!(applied(&f.links, nobody(), Duration::from_secs(20)).await);
             drop(ours);
         };
         tokio::join!(serving, client);

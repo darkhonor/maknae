@@ -5774,7 +5774,7 @@ async fn serve_task_verb<S, E, P>(
                 let applied = tasks
                     .agents
                     .desired
-                    .applied_within(&all.due, REMOVAL_APPLIED_WITHIN)
+                    .person_applied_within(store, uid, REMOVAL_APPLIED_WITHIN)
                     .await;
                 let said = format!(
                     "stopped {}, dropped {}, withdrew {}, {}",
