@@ -5781,8 +5781,8 @@ async fn serve_task_verb<S, E, P>(
                     all.dropped,
                     all.aborted,
                     match applied {
-                        true => "applied by every component",
-                        false => "not yet applied by every component",
+                        true => "applied by every connected component",
+                        false => "not yet applied by every connected component",
                     }
                 );
                 let outcome = trail.outcome(&intent, &said, "authorized");

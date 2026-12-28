@@ -93,15 +93,15 @@ pub fn outcome_unknown_line(op: Unknown) -> String {
             "your request was refused or its outcome is unknown; it was not sent again, and the kernel is asked what it holds".into()
         }
         Unknown::Add(n) => format!(
-            "adding to #{n} was refused or its outcome is unknown; it was not sent again, and the kernel is asked again"
+            "adding to #{n} was refused or its outcome is unknown; it was not sent again, and your tasks are read again"
         ),
         Unknown::Stop(n) => format!(
-            "stopping #{n} was refused or its outcome is unknown; the kernel is asked again"
+            "stopping #{n} was refused or its outcome is unknown; your tasks are read again"
         ),
         Unknown::Drop(n) => format!(
-            "dropping #{n} was refused or its outcome is unknown; the kernel is asked again"
+            "dropping #{n} was refused or its outcome is unknown; your tasks are read again"
         ),
-        Unknown::StopAll => format!("{STOP_ALL_UNKNOWN}; the kernel is asked again"),
+        Unknown::StopAll => format!("{STOP_ALL_UNKNOWN}; your tasks are read again"),
         Unknown::Collect => {
             "collecting reports was refused or its outcome is unknown; reports already shown may be shown again".into()
         }
@@ -122,9 +122,9 @@ pub fn stopped_all_lines(all: &maknae_proto::StoppedAllView) -> [String; 2] {
             count(all.aborted, "submission", "submissions"),
         ),
         match all.applied {
-            true => "every component confirmed the stop".into(),
+            true => "every connected component confirmed the stop".into(),
             false => {
-                "some components have not yet confirmed the stop; the kernel keeps sending it until they do".into()
+                "some connected components have not yet confirmed the stop; the kernel keeps sending it until they do".into()
             }
         },
     ]

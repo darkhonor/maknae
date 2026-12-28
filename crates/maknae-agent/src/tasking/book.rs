@@ -1457,10 +1457,10 @@ mod tests {
         let mut run = Run::new(Standing::Enrolled);
         run.submit("one", 1, 1);
         for (applied, last) in [
-            (true, "every component confirmed the stop"),
+            (true, "every connected component confirmed the stop"),
             (
                 false,
-                "some components have not yet confirmed the stop; the kernel keeps sending it until they do",
+                "some connected components have not yet confirmed the stop; the kernel keeps sending it until they do",
             ),
         ] {
             run.enter("/stop all");
@@ -1500,7 +1500,7 @@ mod tests {
         }));
         assert_eq!(
             run.last_text(),
-            "stopping all of your work was refused or its outcome is unknown; the kernel is asked again"
+            "stopping all of your work was refused or its outcome is unknown; your tasks are read again"
         );
         assert_eq!(run.book.not_taken(), 1);
     }
@@ -2457,7 +2457,7 @@ mod tests {
         let texts = run.texts();
         let said: Vec<_> = texts
             .iter()
-            .filter(|t| t.ends_with("the kernel is asked again"))
+            .filter(|t| t.ends_with("your tasks are read again"))
             .collect();
         assert_eq!(said.len(), UNSAID_CAP, "{texts:?}");
         assert!(said[0].starts_with("stopping") && said[UNSAID_CAP - 1].starts_with("dropping"));
