@@ -13361,6 +13361,72 @@ mod heartbeats {
     }
 
     #[tokio::test]
+    async fn a_renewal_claiming_more_than_was_handed_is_recorded_with_the_claimed_value() {
+        let w = world("hb-claims-more", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        for (seen, said) in [
+            (u32::MAX, "permit heartbeat: 0 follow-ups after 4294967295"),
+            (3, "permit heartbeat: 0 follow-ups after 3"),
+        ] {
+            let records = Records::new(0);
+            let renewed = w
+                .agent_with("hobi", beat(seen), None, &records)
+                .await
+                .unwrap();
+            assert_eq!(follow_ups(renewed), (seen, vec![]));
+            assert_eq!(reasons(&records), [said]);
+        }
+        assert_eq!(counted(&w)[2], "lease_renewal=0");
+    }
+
+    #[tokio::test]
+    async fn the_same_renewal_claim_repeated_writes_nothing() {
+        let w = world("hb-claims-same", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let first = Records::new(0);
+        w.agent_with("hobi", beat(9), None, &first).await.unwrap();
+        assert_eq!(reasons(&first), ["permit heartbeat: 0 follow-ups after 9"]);
+        let again = Records::new(0);
+        let renewed = w.agent_with("hobi", beat(9), None, &again).await.unwrap();
+        assert_eq!(follow_ups(renewed), (9, vec![]));
+        assert!(reasons(&again).is_empty(), "{:?}", again.snapshot());
+        assert_eq!(counted(&w)[2], "lease_renewal=1");
+    }
+
+    #[tokio::test]
+    async fn a_renewal_claim_whose_append_was_refused_is_recorded_on_the_retry() {
+        let w = world("hb-claims-refused", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let refusing = Records::new(2);
+        assert_eq!(w.agent_with("hobi", beat(9), None, &refusing).await, None);
+        let retry = Records::new(0);
+        let renewed = w.agent_with("hobi", beat(9), None, &retry).await.unwrap();
+        assert_eq!(follow_ups(renewed), (9, vec![]));
+        assert_eq!(reasons(&retry), ["permit heartbeat: 0 follow-ups after 9"]);
+        assert_eq!(counted(&w)[2], "lease_renewal=0");
+    }
+
+    #[tokio::test]
+    async fn a_new_claim_of_the_task_forgets_its_last_heartbeats_claim() {
+        let w = world("hb-claims-reclaim", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let first = Records::new(0);
+        w.agent_with("hobi", beat(9), None, &first).await.unwrap();
+        assert_eq!(reasons(&first), ["permit heartbeat: 0 follow-ups after 9"]);
+        assert_eq!(w.claimed("hobi").await, id);
+        let unmoved = Records::new(0);
+        w.agent_with("hobi", beat(0), None, &unmoved).await.unwrap();
+        assert!(reasons(&unmoved).is_empty(), "{:?}", unmoved.snapshot());
+        let again = Records::new(0);
+        w.agent_with("hobi", beat(9), None, &again).await.unwrap();
+        assert_eq!(reasons(&again), ["permit heartbeat: 0 follow-ups after 9"]);
+    }
+
+    #[tokio::test]
     async fn a_heartbeat_that_hands_a_follow_up_or_reports_a_close_is_recorded() {
         let w = world("hb-recorded", "user", true);
         let id = w.submit("hobi", "a").await;

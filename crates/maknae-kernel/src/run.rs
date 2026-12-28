@@ -5936,12 +5936,15 @@ async fn serve_task_verb<S, E, P>(
             let exempt = |why| (why, liveness);
             if let Some(seen) = seen {
                 let budget = maknae_proto::prompt_request_cap(tasks.text_max);
-                let (outcome, payload) = match store.heartbeat(&agent, trail.uid, seen, budget) {
+                let (outcome, payload, beat) = match store
+                    .heartbeat(&agent, trail.uid, seen, budget)
+                {
                     crate::task::Heartbeat::FollowUps {
                         task,
                         from,
                         items,
                         addendum: None,
+                        moved: false,
                         ..
                     } if items.is_empty() => {
                         let renewed = Payload::TaskFollowUps(maknae_proto::TaskFollowUps {
@@ -5969,6 +5972,7 @@ async fn serve_task_verb<S, E, P>(
                         from,
                         items,
                         addendum,
+                        moved: _,
                     } => {
                         let addendum =
                             match addendum.map(|a| crate::task_store::encode(&*a)).transpose() {
@@ -5999,6 +6003,7 @@ async fn serve_task_verb<S, E, P>(
                                 items,
                                 addendum,
                             }),
+                            Some(task),
                         )
                     }
                     crate::task::Heartbeat::Closed(view) => {
@@ -6014,7 +6019,7 @@ async fn serve_task_verb<S, E, P>(
                             &view.task.to_id(),
                             None,
                         );
-                        (rec, Payload::TaskState(view))
+                        (rec, Payload::TaskState(view), None)
                     }
                     crate::task::Heartbeat::Idle => {
                         trail
@@ -6031,7 +6036,7 @@ async fn serve_task_verb<S, E, P>(
                         return;
                     }
                 };
-                trail
+                let delivered = trail
                     .deliver_stamped(
                         stream,
                         &outcome,
@@ -6042,6 +6047,9 @@ async fn serve_task_verb<S, E, P>(
                         stamp(),
                     )
                     .await;
+                if let (true, Some(task)) = (delivered, beat) {
+                    store.heartbeat_recorded(&task, seen);
+                }
                 return;
             }
             let decided_on = match store.next_for(&agent, trail.uid) {

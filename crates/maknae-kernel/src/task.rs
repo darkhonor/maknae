@@ -309,12 +309,14 @@ pub(crate) enum RunNow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heartbeat {
     /// `addendum` when the agent has not seen it.
+    /// `moved` when `from` differs from the last recorded heartbeat's.
     FollowUps {
         task: TaskId,
         tasker: Tasker,
         from: u32,
         items: Vec<SecretText>,
         addendum: Option<Arc<maknae_proto::SignedAddendum>>,
+        moved: bool,
     },
     Closed(TaskView),
     Idle,
@@ -540,6 +542,7 @@ impl Held {
         self.starts += 1;
         let hot = self.hot.entry(id).or_default();
         (hot.lease_until, hot.cited, hot.start) = (lease, false, self.starts);
+        hot.heartbeat_seen = 0;
     }
 
     fn generation(&self, agent: &AgentId) -> u64 {
@@ -2320,7 +2323,8 @@ impl TaskStore {
                     .ok_or_else(moved)?;
                 let cited = held.hot.get(&id).is_some_and(|h| h.cited);
                 let handed = delivered(rec, rec.unseen && !cited, run_of(&held, &id));
-                held.hot.entry(id).or_default().lease_until = lease;
+                let hot = held.hot.entry(id).or_default();
+                (hot.lease_until, hot.heartbeat_seen) = (lease, 0);
                 Ok(handed)
             }
             TaskState::Queued => {
@@ -2395,13 +2399,15 @@ impl TaskStore {
                 (*id, r.tasker.clone(), items, addendum)
             });
         if let Some((task, tasker, items, addendum)) = working {
-            held.hot.entry(task).or_default().lease_until = now + CLAIM_LEASE.as_secs() as i64;
+            let hot = held.hot.entry(task).or_default();
+            hot.lease_until = now + CLAIM_LEASE.as_secs() as i64;
             return Heartbeat::FollowUps {
                 task,
                 tasker,
                 from: seen,
                 items,
                 addendum,
+                moved: hot.heartbeat_seen != seen,
             };
         }
         let last = held
@@ -2416,6 +2422,13 @@ impl TaskStore {
                 Heartbeat::Closed(self.view_of(&held, rec))
             }
             Some(_) | None => Heartbeat::Idle,
+        }
+    }
+
+    /// Notes `seen` as the task's last recorded heartbeat's, once its record is appended.
+    pub fn heartbeat_recorded(&self, id: &TaskId, seen: u32) {
+        if let Some(hot) = self.held().hot.get_mut(id) {
+            hot.heartbeat_seen = seen;
         }
     }
 
@@ -8463,6 +8476,22 @@ mod tests {
     }
 
     #[test]
+    fn a_heartbeat_moves_until_its_claim_is_recorded_and_a_new_start_forgets_it() {
+        let (_blobs, _clock, store) = clocked();
+        let task = held_by(&store, Tasker::Uid(1000));
+        store.start_for_test(&task);
+        let moved = |seen| match store.heartbeat(&id("hobi"), HOBI, seen, usize::MAX) {
+            Heartbeat::FollowUps { moved, .. } => moved,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((moved(0), moved(9), moved(9)), (false, true, true));
+        store.heartbeat_recorded(&task, 9);
+        assert_eq!((moved(9), moved(0)), (false, true));
+        store.start_for_test(&task);
+        assert_eq!((moved(0), moved(9)), (false, true));
+    }
+
+    #[test]
     fn a_lapsed_lease_is_read_and_closed_in_one_step() {
         let (_blobs, clock, store) = clocked();
         let task = held_by(&store, Tasker::Uid(1000));
@@ -8477,6 +8506,7 @@ mod tests {
                 from: 0,
                 items: Vec::new(),
                 addendum: None,
+                moved: false,
             }
         );
         clock.set(1_000 + 2 * lease);
