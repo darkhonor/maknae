@@ -13854,3 +13854,83 @@ async fn a_stop_all_permitted_only_with_an_obligation_the_kernel_cannot_honour_s
         0
     ));
 }
+
+impl World {
+    /// A person's connection, accepted and stamped, on which nothing has been sent yet.
+    async fn accepted(
+        &self,
+        records: &Arc<Records>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (session, gate) = self.person_session();
+        let wiring = self.wiring();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let serving = tokio::spawn(maknae_kernel::handle_with_attempt_caps(
+            server,
+            Some("spiffe://d/plane/cli".into()),
+            Arc::new(session),
+            gate,
+            Arc::clone(records),
+            self.cfg.clone(),
+            serde_json::json!({}),
+            Arc::clone(&self.pdp),
+            wiring.live,
+            Arc::new("basic+ceiling".into()),
+            Arc::new("US".into()),
+            Arc::new("ml-dsa-87".to_string()),
+            Arc::new(None),
+            wiring.egress,
+            Duration::from_secs(2),
+            maknae_io::DelegatedFds::new(4),
+            common::no_baseline(),
+            maknae_kernel::AttemptCaps::default(),
+            wiring.conversations,
+            self.agents.clone(),
+        ));
+        let admitted = tokio::time::Instant::now() + Duration::from_secs(5);
+        while records.snapshot().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < admitted,
+                "no admission record"
+            );
+            tokio::task::yield_now().await;
+        }
+        (client, serving)
+    }
+}
+
+#[tokio::test]
+async fn a_connection_accepted_before_a_committed_stop_all_is_stopped_and_one_after_it_is_served() {
+    use tokio::io::AsyncReadExt;
+    let w = world("stopall_stamp", "user", true);
+    let records = Records::new(0);
+    let (mut before, serving) = {
+        let _shared = STORE.read().await;
+        w.accepted(&records).await
+    };
+    stopped_all(&w.ask(Verb::StopAll).await);
+
+    common::write_frame(&mut before, &request_body(submit("hobi", "before"), None))
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), before.read_to_end(&mut raw))
+        .await
+        .expect("the daemon closes within 5s")
+        .unwrap();
+    serving.await.unwrap();
+    let mut cursor = &raw[..];
+    let frame = common::read_answer(&mut cursor, 1 << 20)
+        .await
+        .expect("one frame");
+    let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&resp.result), "{:?}", resp.result);
+    let said = reasons(&records);
+    assert!(
+        said.iter()
+            .any(|r| r.ends_with("stopped (control-stop-user-work)")),
+        "{said:?}"
+    );
+
+    let after = w.submit("hobi", "after").await;
+    assert_eq!(w.store().record(&after).unwrap().state, TaskState::Queued);
+}
