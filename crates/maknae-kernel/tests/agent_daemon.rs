@@ -2447,6 +2447,14 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
     assert_eq!(p.polls(), [Duration::ZERO]);
     assert!(d.endings().is_empty());
     let before = d.stops.ack().received;
+    let control = |sent: &[(ChannelPlane, Option<TaskId>)]| {
+        sent.iter()
+            .enumerate()
+            .filter(|(_, (plane, _))| *plane == ChannelPlane::Control)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let polled_before = control(&w.tap.sent().await).len();
     let asked = std::time::Instant::now();
     let stopped = w
         .ask(Verb::TaskStop {
@@ -2479,20 +2487,38 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
         ]
     );
     let sent = w.tap.sent().await;
-    let poll_2 = sent
-        .iter()
-        .enumerate()
-        .filter(|(_, (plane, _))| *plane == ChannelPlane::Control)
-        .nth(1)
-        .map(|(i, _)| i)
-        .expect("poll 2 was written");
+    let rung_poll = *control(&sent)
+        .get(polled_before)
+        .expect("the rung poll was written");
     assert!(
-        sent[..poll_2].contains(&(ChannelPlane::Data, Some(id))),
+        sent[..rung_poll].contains(&(ChannelPlane::Data, Some(id))),
         "{sent:?}"
     );
     nothing_cites(&w, &id, from).await;
     assert!(p.failures.lock().unwrap().is_empty());
     assert_eq!(violations(&w), Vec::<String>::new());
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_all_is_confirmed_by_a_connected_agent_inside_the_bound_with_no_tick() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("stop-all-applied", HOBI_POLICY);
+    let id = w.submit("sentinel-881-stopped-by-all").await;
+    let (model, release) = holding(vec![answer("sentinel-881-answer")]);
+    let d = working_and_polled(&w, &model).await;
+    let all = match w.ask(Verb::StopAll).await {
+        RespResult::Ok(Payload::StoppedAll(v)) => v,
+        other => panic!("not a stop-all answer: {other:?}"),
+    };
+    assert_eq!((all.stopped, all.applied), (1, true), "{all:?}");
+    assert_eq!(
+        *d.poller.clock.now.lock().unwrap(),
+        Duration::ZERO,
+        "the agent's clock was never stepped"
+    );
+    d.until("the stop ends the task", |d| d.ended(&id)).await;
+    drop(release);
     d.stop().await;
 }
 

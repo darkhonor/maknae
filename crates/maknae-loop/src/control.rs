@@ -172,6 +172,7 @@ where
         .map_err(|_| PollFailure::Timeout)?
         .map_err(|_| PollFailure::Write)?;
         let rung = &mut self.rung;
+        *rung = false;
         let reply = tokio::time::timeout(class_wait(FrameClass::Control, t), async {
             loop {
                 match session.downs.recv().await {
