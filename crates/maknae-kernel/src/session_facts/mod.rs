@@ -47,6 +47,7 @@ pub enum NotCheckedWhy {
 /// The facts as this host's own sources report them.
 pub struct HostSessionFacts {
     pub account_source: maknae_config::AccountSource,
+    pub directory_canary: Option<String>,
 }
 
 impl crate::session::SessionFacts for HostSessionFacts {
@@ -64,6 +65,10 @@ impl crate::session::SessionFacts for HostSessionFacts {
     fn account(&self, uid: u32) -> AccountFact {
         host_account(self.account_source, uid)
     }
+
+    fn root_presence(&self, uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::presence(uid, self.directory_canary.as_deref())
+    }
 }
 
 #[cfg(test)]
@@ -73,7 +78,10 @@ mod tests {
     use maknae_config::AccountSource;
 
     fn host(account_source: AccountSource) -> HostSessionFacts {
-        HostSessionFacts { account_source }
+        HostSessionFacts {
+            account_source,
+            directory_canary: None,
+        }
     }
 
     #[test]
@@ -91,6 +99,32 @@ mod tests {
             host(AccountSource::None)
                 .membership(crate::handler::Admission::MaknaeGroupMember, 4_000_000_000),
             Err(crate::groupres::AuthzError::NoUser)
+        );
+    }
+
+    #[test]
+    fn a_hosts_root_presence_asks_its_configured_canary() {
+        use maknae_io::account::Presence;
+        let me = nix::unistd::geteuid();
+        let name = nix::unistd::User::from_uid(me)
+            .expect("NSS")
+            .expect("the test euid has a passwd entry")
+            .name;
+        let with = |directory_canary| HostSessionFacts {
+            account_source: AccountSource::None,
+            directory_canary,
+        };
+        assert_eq!(
+            with(Some(name.clone())).root_presence(4_000_000_000),
+            Presence::Absent
+        );
+        assert!(matches!(
+            with(None).root_presence(4_000_000_000),
+            Presence::Unknown(_)
+        ));
+        assert_eq!(
+            with(Some(name)).root_presence(me.as_raw()),
+            Presence::Present
         );
     }
 

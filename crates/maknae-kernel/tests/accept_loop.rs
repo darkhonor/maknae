@@ -285,6 +285,7 @@ fn host_gate() -> Arc<FactsGate> {
     FactsGate::for_test(
         Arc::new(maknae_kernel::session_facts::HostSessionFacts {
             account_source: maknae_config::AccountSource::None,
+            directory_canary: None,
         }),
         Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS),
     )
@@ -1657,6 +1658,10 @@ impl maknae_kernel::SessionFacts for AlwaysActiveMember {
     fn account(&self, _uid: u32) -> AccountFact {
         common::active_member().account
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 #[tokio::test]
@@ -1747,6 +1752,10 @@ impl maknae_kernel::SessionFacts for AccountFacts {
 
     fn account(&self, _uid: u32) -> AccountFact {
         AccountFact::NotChecked(NotCheckedWhy::Platform)
+    }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
     }
 }
 

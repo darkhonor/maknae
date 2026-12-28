@@ -120,6 +120,10 @@ impl maknae_kernel::SessionFacts for AgentFacts {
             maknae_kernel::session_facts::NotCheckedWhy::Platform,
         )
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 const ROLES: &str = "roles:\n  user:\n    allow: [\"session.task\", \"session.prompt\", \"session.new\", \"session.close\"]\ndestinations:\n  user:\n    allow: [\"provider:openai\"]\n";

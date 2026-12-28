@@ -1884,6 +1884,10 @@ impl maknae_kernel::SessionFacts for ScriptedFacts {
             None => AccountFact::Checked(AccountState::Unknown("scripted: no answer".into())),
         }
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 /// A member whose account state is `account`.

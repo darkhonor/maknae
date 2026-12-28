@@ -108,6 +108,10 @@ impl maknae_kernel::SessionFacts for AgentFacts {
             maknae_kernel::session_facts::NotCheckedWhy::Platform,
         )
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 /// An agent to enroll: its id, uid, account and `policy.yaml`.

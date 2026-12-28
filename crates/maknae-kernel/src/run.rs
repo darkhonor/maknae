@@ -14095,6 +14095,7 @@ where
     let gate = Arc::new(FactsGate {
         facts: Arc::new(crate::session_facts::HostSessionFacts {
             account_source: deployment.account_source,
+            directory_canary: deployment.directory_canary.clone(),
         }),
         breaker: group_lookup_breaker(),
         bound: Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS),
@@ -33976,6 +33977,10 @@ mod agent_listener_tests {
                 crate::session_facts::NotCheckedWhy::Platform,
             )
         }
+
+        fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+            maknae_io::account::Presence::Present
+        }
     }
 
     fn hobi() -> maknae_config::AgentId {
@@ -36580,6 +36585,10 @@ mod agent_listener_tests {
 
         fn account(&self, uid: u32) -> crate::session_facts::AccountFact {
             AgentAccount.account(uid)
+        }
+
+        fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+            maknae_io::account::Presence::Present
         }
     }
 
