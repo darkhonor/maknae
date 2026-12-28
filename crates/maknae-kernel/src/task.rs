@@ -2407,7 +2407,7 @@ impl TaskStore {
     }
 
     /// The follow-ups after index `seen` on the agent's working task, as many as fit
-    /// `budget` bytes and always the first; the lease runs from now. Without a working
+    /// `budget` bytes and always the first; a live lease runs from now. Without a working
     /// task, the agent's most recently claimed one when the kernel or its tasker closed it.
     pub fn heartbeat(&self, agent: &AgentId, uid: u32, seen: u32, budget: usize) -> Heartbeat {
         let now = self.clock.now_secs();
