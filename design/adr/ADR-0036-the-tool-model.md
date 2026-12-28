@@ -251,7 +251,7 @@ Three approaches were surveyed: a host fence (bubblewrap or systemd sandboxing o
 
     *Amended 2026-11-27: see the amendment of that date after decision 21.*
 
-20. **macOS is a supported platform, and its tool execution is a staged gap, not a reduced profile.** Tool execution, the uid network rule and the relay are Linux-first for Rabbithole. macOS tool execution is tracked in [#478](https://github.com/darkhonor/maknae/issues/478).
+20. **macOS is a supported platform, and its tool execution is a staged gap, not a reduced profile.** Tool execution, the uid network rule and the relay are Linux-first for Rabbithole. macOS tool execution is tracked in [#478](https://github.com/darkhonor/maknae/issues/478). *(Corrected 2026-12-28, maintainer, [ADR-0018](ADR-0018-local-plane-authorization-deployment-model.md) decision 7: macOS is a supported server with reduced assurance, so "not a reduced profile" no longer holds for the platform. Tool execution and the uid network rule stay staged gaps under #478.)*
 
 21. **The model gets one new tool that requests a tool invocation.** It is an additive verb. The action it is decided as is `tool.invoke`; the verb's name, and making `tool.invoke` grantable, are settled with [#479](https://github.com/darkhonor/maknae/issues/479) (`design/egress-and-tool-execution.md` §10 item 3). It joins [ADR-0023](ADR-0023-runtime-loop-role-and-placement.md) decision 6's list of tools when #479 lands. Not built.
 
