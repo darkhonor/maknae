@@ -87,6 +87,16 @@ resource "vault_pki_secret_backend_intermediate_set_signed" "maknae_int" {
   certificate = "${vault_pki_secret_backend_root_sign_intermediate.maknae_int.certificate}\n${vault_pki_secret_backend_root_cert.maknae_root.certificate}"
 }
 
+# The kernel fetches this list whole and sends it to every member, so it is rebuilt at each
+# revoke, never as a delta.
+resource "vault_pki_secret_backend_crl_config" "maknae_int" {
+  backend         = vault_mount.maknae_int.path
+  disable         = false
+  auto_rebuild    = false
+  enable_delta    = false
+  max_crl_entries = 100000
+}
+
 # ---- Plane roles — every SAN channel but the plane URI-SAN is closed ------------
 # The provider DEFAULTS allow_ip_sans / allow_localhost / allow_wildcard_certificates
 # to TRUE; omitting them is a real SAN escape. Pin them all off on BOTH roles.

@@ -20,6 +20,9 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
   Maknae intermediate. Dev-only; production would instead chain the intermediate
   under the operator's enterprise root.
 - **Intermediate CA** (`maknae-pki-int`, the same algorithm, ~5y) — issues all plane leaves.
+- **The intermediate's CRL** — published whole at `<int>/crl`, rebuilt at each revoke, never as a
+  delta, and holding up to 100000 entries. `maknaed` fetches it and sends it to every component
+  (runbook: "Revoke a plane leaf").
 - **Roles** `maknae-kernel` / `maknae-cli` — 72h leaves of the same algorithm whose **only**
   identity is the plane URI-SAN `spiffe://<deployment_id>/plane/{kernel,cli}`
   (`deployment_id` is the SPIFFE trust domain); leaves carry `DigitalSignature` key usage.
