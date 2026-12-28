@@ -1505,6 +1505,32 @@ fn the_retire_time_is_set_at_insert_and_only_moves_later_after_the_publish() {
 }
 
 #[test]
+fn a_persons_later_retire_time_saved_after_a_save_between_the_readings_is_the_persons() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    d.save().unwrap();
+    let readings = Arc::new(std::sync::Mutex::new(vec![4_000, 1_000]));
+    let weak = Arc::downgrade(&d);
+    let left = Arc::clone(&readings);
+    d.set_clock(Arc::new(move || {
+        let reading = left.lock().unwrap().pop().unwrap();
+        if reading == 4_000 {
+            weak.upgrade().unwrap().save().unwrap();
+        }
+        reading
+    }));
+    stop_bob(&d, &[]);
+    d.set_clock(at(0));
+    let before = mem.commits().len();
+    d.save().unwrap();
+    assert_eq!(
+        stored_entry(&mem).map(|e| e.retire_at),
+        Some(4_000 + LIFE_MS)
+    );
+    assert_eq!(mem.commits()[before..], [Initiator::Person]);
+}
+
+#[test]
 fn the_entry_and_its_cuts_enter_together() {
     let (mem, d) = fresh();
     let mut held = bobs();

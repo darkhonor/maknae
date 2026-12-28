@@ -941,6 +941,10 @@ impl Desired {
             if let Some(e) = inner.work.get_mut(&uid).filter(|e| e.retire_at < later) {
                 e.retire_at = later;
                 inner.changed();
+                match by {
+                    Initiator::Person => inner.person = Some(inner.version),
+                    Initiator::Kernel => {}
+                }
             }
         }
         self.unsaved.notify_one();
