@@ -25412,11 +25412,16 @@ mod graph_writer_tests {
         id
     }
 
-    fn on_disk(blobs: &crate::task_store::MemTaskBlobs, id: &TaskId) -> maknae_proto::TaskState {
+    fn record_on_disk(
+        blobs: &crate::task_store::MemTaskBlobs,
+        id: &TaskId,
+    ) -> crate::task_store::TaskRecord {
         let b = blobs.records()[&crate::task_store::name_of(id)].clone();
-        ciborium::from_reader::<crate::task_store::TaskRecord, _>(b.as_slice())
-            .unwrap()
-            .state
+        ciborium::from_reader(b.as_slice()).unwrap()
+    }
+
+    fn on_disk(blobs: &crate::task_store::MemTaskBlobs, id: &TaskId) -> maknae_proto::TaskState {
+        record_on_disk(blobs, id).state
     }
 
     fn intents(fx: &Fx) -> Vec<String> {
@@ -25482,7 +25487,12 @@ mod graph_writer_tests {
             },
         )
         .await;
-        assert_ne!(on_disk(&blobs, &id), maknae_proto::TaskState::Working);
+        let reopened = crate::task::TaskStore::open(
+            Box::new(blobs.clone()),
+            Arc::new(crate::task_store::SystemClock),
+        )
+        .unwrap();
+        assert!(reopened.record(&id).unwrap().close.is_some(), "swept");
         assert!(control(&fx).cuts.contains_key(&id.0));
     }
 
@@ -25877,7 +25887,7 @@ mod graph_writer_tests {
         fx.on_tasks(move |t| t.stop(&id, &maknae_proto::Tasker::Uid(TASKER)))
             .await
             .unwrap();
-        assert_ne!(on_disk(&blobs, &id), maknae_proto::TaskState::Working);
+        assert!(record_on_disk(&blobs, &id).close.is_some(), "stopped");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26125,7 +26135,7 @@ mod graph_writer_tests {
         assert_eq!(on_disk(&blobs, &id), maknae_proto::TaskState::Working);
         blobs.slow(None);
         bounded(stopping).await.unwrap().unwrap();
-        assert_ne!(on_disk(&blobs, &id), maknae_proto::TaskState::Working);
+        assert!(record_on_disk(&blobs, &id).close.is_some(), "stopped");
         assert_eq!(fx.seen().len(), from + 2, "one transition");
     }
 }
