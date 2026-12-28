@@ -37315,6 +37315,38 @@ mod agent_listener_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_repeated_poll_that_takes_a_new_generation_with_nothing_to_retire_is_recorded() {
+            let fx = enrolled_hobi("state-ahead-applied").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, _) = held_now(&fx);
+            let ahead = Ack {
+                applied: Applied::Through(held.generation + 1),
+                ..seen(&held)
+            };
+            assert_eq!(state_on(&mut hobi, ahead).await.unwrap(), held);
+            assert_eq!(state_on(&mut hobi, ahead).await.unwrap(), held);
+            fx.reloader.desired.inject_site(true);
+            published(&fx);
+            let told = state_on(&mut hobi, ahead).await.unwrap();
+            assert_eq!(told.generation, held.generation + 1);
+            assert_eq!(told.stopped, [AgentResource::Site]);
+            stop_listening(run).await;
+            assert_eq!(
+                state_polls(&emit)
+                    .into_iter()
+                    .map(|(.., c)| c)
+                    .collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ahead),
+                    delivered(told.generation, ahead),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_contained_agents_first_poll_and_its_later_applied_or_still_running_acknowledgement_are_recorded_and_an_identical_repeat_is_not(
         ) {
             use maknae_proto::desired::ApplyFailure;
