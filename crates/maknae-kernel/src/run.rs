@@ -9408,8 +9408,8 @@ impl Revocation {
             maknae_vault::Vouched::Clear => {}
             maknae_vault::Vouched::KernelLeafListed => journal(
                 "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
-                 and sent, and members and agents refuse the kernel until a restart mints a new \
-                 leaf"
+                 and sent, and members and agents refuse the kernel until a restart or the leaf's \
+                 next rotation mints a new one"
                     .into(),
             ),
         }
@@ -33539,7 +33539,7 @@ mod revocation_tests {
     }
 
     #[tokio::test]
-    async fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_a_restart_mints_a_new_one() {
+    async fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_what_mints_a_new_one() {
         let crls = Arc::new(Crls::default());
         let r = revocation(&crls);
         let own = maknae_vault::test_pki::identity_serial(&pki().kernel);
@@ -33553,7 +33553,7 @@ mod revocation_tests {
         let lines = journaled(from, "the kernel's own leaf");
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
-            lines[0].contains("until a restart mints a new leaf"),
+            lines[0].contains("until a restart or the leaf's next rotation mints a new one"),
             "{lines:?}"
         );
     }
