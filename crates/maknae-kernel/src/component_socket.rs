@@ -687,6 +687,32 @@ mod tests {
         tokio::join!(serving, client);
     }
 
+    #[tokio::test]
+    async fn a_helper_that_leaves_during_the_wait_is_no_longer_waited_for() {
+        let f = fixture();
+        let helper = as_helper(nobody());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let mut serving = std::pin::pin!(serving);
+        let seated = async {
+            state_of(&mut ours).await;
+        };
+        tokio::select! {
+            () = seated => {}
+            () = &mut serving => panic!("the helper's connection ended before its state"),
+        }
+        let due = stop_of(&f.links, nobody());
+        assert!(
+            due.contains_key(&Component::PersonHelper(nobody())),
+            "{due:?}"
+        );
+        let mut waiting = std::pin::pin!(applied(&f.links, nobody(), Duration::from_secs(60)));
+        assert_eq!(now(&mut waiting).await, None, "the helper has not applied");
+        drop(ours);
+        serving.await;
+        assert_eq!(now(&mut waiting).await, Some(true));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_seated_helper_that_does_not_acknowledge_has_not_applied_its_persons_stop() {
         let f = fixture();

@@ -712,6 +712,8 @@ impl Links {
         if held.seated.get(&uid).is_some_and(|(id, _)| *id == seat) {
             held.seated.remove(&uid);
             self.settle(&mut held);
+            drop(held);
+            self.desired.opened(&Component::PersonHelper(uid), false);
         }
     }
 
