@@ -312,7 +312,8 @@ pub(crate) enum RunNow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heartbeat {
     /// `addendum` when the agent has not seen it.
-    /// `moved` when `from` differs from the last recorded heartbeat's.
+    /// `moved` when `from` differs from the last recorded heartbeat's, or the lease it renewed
+    /// had lapsed.
     FollowUps {
         task: TaskId,
         tasker: Tasker,
@@ -2415,6 +2416,7 @@ impl TaskStore {
             });
         if let Some((task, tasker, items, addendum)) = working {
             let hot = held.hot.entry(task).or_default();
+            let revived = hot.lease_until < now;
             hot.lease_until = now + CLAIM_LEASE.as_secs() as i64;
             return Heartbeat::FollowUps {
                 task,
@@ -2422,7 +2424,7 @@ impl TaskStore {
                 from: seen,
                 items,
                 addendum,
-                moved: hot.heartbeat_seen != seen,
+                moved: hot.heartbeat_seen != seen || revived,
             };
         }
         let last = held
@@ -8563,6 +8565,23 @@ mod tests {
         assert_eq!((moved(9), moved(0)), (false, true));
         store.start_for_test(&task);
         assert_eq!((moved(0), moved(9)), (false, true));
+    }
+
+    #[test]
+    fn a_heartbeat_that_revives_a_lapsed_lease_moves_and_one_inside_it_does_not() {
+        let (_blobs, clock, store) = clocked();
+        let task = held_by(&store, Tasker::Uid(1000));
+        store.start_for_test(&task);
+        let moved = |seen| match store.heartbeat(&id("hobi"), HOBI, seen, usize::MAX) {
+            Heartbeat::FollowUps { moved, .. } => moved,
+            other => panic!("{other:?}"),
+        };
+        let lease = CLAIM_LEASE.as_secs() as i64;
+        clock.set(1_000 + lease);
+        assert!(!moved(0), "at the lease's last second it has not lapsed");
+        clock.set(1_000 + 2 * lease + 1);
+        assert!(moved(0), "it takes the task back from the sweep");
+        assert!(!moved(0), "the lease it renewed holds");
     }
 
     #[test]
