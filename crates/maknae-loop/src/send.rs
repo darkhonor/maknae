@@ -29,6 +29,7 @@ fn reply_caps(verb: &maknae_proto::Verb, transport: &maknae_config::TransportCon
         | maknae_proto::Verb::TaskStop { .. }
         | maknae_proto::Verb::TaskDrop { .. }
         | maknae_proto::Verb::TaskCollect { .. }
+        | maknae_proto::Verb::StopAll
         | maknae_proto::Verb::AgentList { .. }
         | maknae_proto::Verb::BoardPost { .. }
         | maknae_proto::Verb::BoardRead { .. }
@@ -116,6 +117,12 @@ fn verb_wait(
         | maknae_proto::Verb::TaskDrop { .. }
         | maknae_proto::Verb::TaskCollect { .. } => {
             return class_wait(maknae_proto::FrameClass::Control, transport)
+        }
+        maknae_proto::Verb::StopAll => {
+            return class_wait(maknae_proto::FrameClass::Control, transport)
+                + std::time::Duration::from_millis(
+                    maknae_config::STOP_ALL_REPLY_STAGES * maknae_config::BLOCKING_STAGE_TIMEOUT_MS,
+                )
         }
         maknae_proto::Verb::AgentList { .. } => {
             return class_wait(maknae_proto::FrameClass::Control, transport)
@@ -1375,6 +1382,7 @@ mod tests {
                 seen_follow_ups: None,
             },
             Verb::AgentList { after: None },
+            Verb::StopAll,
         ]
     }
 
@@ -1400,6 +1408,11 @@ mod tests {
                     | maknae_proto::Verb::TaskDrop { .. }
             ) {
                 assert_eq!(reply_wait(&verb, &transport), control + counted, "{verb:?}");
+            } else if verb == maknae_proto::Verb::StopAll {
+                let stages = std::time::Duration::from_millis(
+                    maknae_config::STOP_ALL_REPLY_STAGES * maknae_config::BLOCKING_STAGE_TIMEOUT_MS,
+                );
+                assert_eq!(reply_wait(&verb, &transport), control + stages);
             } else {
                 assert_eq!(reply_wait(&verb, &transport), control, "{verb:?}");
             }

@@ -10,6 +10,7 @@ pub enum Parsed<'a> {
         text: &'a str,
     },
     Stop(Option<u32>),
+    StopAll,
     Drop(Option<u32>),
     Status(Option<u32>),
     List,
@@ -22,7 +23,7 @@ pub enum Parsed<'a> {
 }
 
 pub const ADD_USAGE: &str = "usage: /add [n] <text>";
-pub const STOP_USAGE: &str = "usage: /stop [n]";
+pub const STOP_USAGE: &str = "usage: /stop [n | all]";
 pub const DROP_USAGE: &str = "usage: /drop [n]";
 pub const STATUS_USAGE: &str = "usage: /status [n]";
 pub const LIST_USAGE: &str = "usage: /list";
@@ -42,6 +43,7 @@ pub fn parse(line: &str) -> Parsed<'_> {
     };
     match word {
         "add" => add(args),
+        "stop" if args == "all" => Parsed::StopAll,
         "stop" => number_only(args, Parsed::Stop, STOP_USAGE),
         "drop" => number_only(args, Parsed::Drop, DROP_USAGE),
         "status" => number_only(args, Parsed::Status, STATUS_USAGE),
@@ -120,6 +122,8 @@ mod tests {
         assert_eq!(parse("/stop"), Parsed::Stop(None));
         assert_eq!(parse("/stop 2"), Parsed::Stop(Some(2)));
         assert_eq!(parse("/stop #2"), Parsed::Stop(Some(2)));
+        assert_eq!(parse("/stop all"), Parsed::StopAll);
+        assert_eq!(parse("/stop  all "), Parsed::StopAll);
         assert_eq!(parse("/drop  3 "), Parsed::Drop(Some(3)));
         assert_eq!(parse("/drop"), Parsed::Drop(None));
         assert_eq!(parse("/status"), Parsed::Status(None));
@@ -157,6 +161,8 @@ mod tests {
         assert_eq!(parse("/stop 2 3"), Parsed::Usage(STOP_USAGE));
         assert_eq!(parse("/stop 99999999999"), Parsed::Usage(STOP_USAGE));
         assert_eq!(parse("/stop +2"), Parsed::Usage(STOP_USAGE));
+        assert_eq!(parse("/stop all now"), Parsed::Usage(STOP_USAGE));
+        assert_eq!(parse("/stop ALL"), Parsed::Usage(STOP_USAGE));
         assert_eq!(parse("/drop -1"), Parsed::Usage(DROP_USAGE));
         assert_eq!(parse("/status x"), Parsed::Usage(STATUS_USAGE));
         assert_eq!(parse("/add"), Parsed::Usage(ADD_USAGE));

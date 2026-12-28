@@ -6,8 +6,8 @@ use maknae_agent::hints::Forge;
 use maknae_config::AgentId;
 use maknae_proto::{
     AgentEntry, AgentPage, Ask, BannerSpec, BindingRequest, BoardUnseen, ForgeTokens, Labels,
-    Payload, SecretText, TaskCursor, TaskPage, TaskRef, TaskReportPage, TaskSubmission, TaskView,
-    Verb, TASK_SCHEMA, TASK_VERSION,
+    Payload, SecretText, StoppedAllView, TaskCursor, TaskPage, TaskRef, TaskReportPage,
+    TaskSubmission, TaskView, Verb, TASK_SCHEMA, TASK_VERSION,
 };
 use maknae_vault::{PlaneClient, TrustBundle};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -229,6 +229,14 @@ impl<D: Dial> TaskerClient<D> {
             .await
     }
 
+    /// Stops all of the caller's own work, with every agent.
+    pub async fn stop_all(&self) -> Result<StoppedAllView, TaskerError> {
+        match self.call(Verb::StopAll, true, Carry::Verb).await? {
+            Payload::StoppedAll(view) => Ok(view),
+            other => Err(unexpected("stop_all", &other)),
+        }
+    }
+
     pub async fn collect(
         &self,
         agent: &AgentId,
@@ -448,6 +456,39 @@ mod tests {
         c.status(&task_ref()).await.unwrap();
         assert!(c.status(&task_ref()).await.is_err());
         assert_eq!(c.take_board_unseen(), None);
+    }
+
+    #[tokio::test]
+    async fn stop_all_sends_the_verb_and_returns_what_the_kernel_stopped() {
+        let stopped = StoppedAllView {
+            stopped: 2,
+            dropped: 1,
+            aborted: 0,
+            applied: false,
+        };
+        let c = client(
+            Default::default(),
+            vec![RespResult::Ok(Payload::StoppedAll(stopped))],
+        );
+        assert_eq!(c.stop_all().await.unwrap(), stopped);
+        let seen = c.link.dial_for_test().finish().await;
+        assert_eq!(seen.requests[0].verb, Verb::StopAll);
+    }
+
+    #[tokio::test]
+    async fn a_refused_stop_all_is_of_unknown_outcome_and_another_payload_is_a_protocol_error() {
+        let c = client(Default::default(), vec![refused()]);
+        assert!(matches!(
+            c.stop_all().await,
+            Err(TaskerError::Refused {
+                outcome_unknown: true
+            })
+        ));
+        let c = client(
+            Default::default(),
+            vec![RespResult::Ok(Payload::TaskState(view(1)))],
+        );
+        assert!(matches!(c.stop_all().await, Err(TaskerError::Protocol(_))));
     }
 
     #[tokio::test]

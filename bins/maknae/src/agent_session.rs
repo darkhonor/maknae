@@ -16,8 +16,8 @@ use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
 use maknae_proto::{
-    Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, TaskCursor, TaskPage, TaskRef,
-    TaskReportPage, TaskView,
+    Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView, TaskCursor,
+    TaskPage, TaskRef, TaskReportPage, TaskView,
 };
 use maknae_vault::PlaneClient;
 use std::path::Path;
@@ -53,6 +53,7 @@ pub(crate) trait Tasker {
     async fn status(&self, task: &TaskRef) -> Result<TaskView, TaskerError>;
     async fn stop(&self, task: &TaskRef) -> Result<TaskView, TaskerError>;
     async fn drop(&self, task: &TaskRef) -> Result<TaskView, TaskerError>;
+    async fn stop_all(&self) -> Result<StoppedAllView, TaskerError>;
     async fn list_page(
         &self,
         agent: &AgentId,
@@ -102,6 +103,9 @@ impl Tasker for TaskerClient {
     }
     async fn drop(&self, task: &TaskRef) -> Result<TaskView, TaskerError> {
         TaskerClient::drop(self, task).await
+    }
+    async fn stop_all(&self) -> Result<StoppedAllView, TaskerError> {
+        TaskerClient::stop_all(self).await
     }
     async fn list_page(
         &self,
@@ -287,6 +291,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
             Op::Stop { task } => t.stop(&task).await.map(Answer::View),
             Op::Drop { task } => t.drop(&task).await.map(Answer::View),
             Op::Status { task } => t.status(&task).await.map(Answer::View),
+            Op::StopAll => t.stop_all().await.map(Answer::StoppedAll),
         };
         answer.map_err(failure)
     }
@@ -1081,6 +1086,21 @@ mod tests {
         async fn stop(&self, _: &TaskRef) -> Result<TaskView, TaskerError> {
             self.note("stop");
             Err(TaskerError::Protocol("unused".into()))
+        }
+        async fn stop_all(&self) -> Result<StoppedAllView, TaskerError> {
+            let mut s = self.call("stop_all");
+            let mut stopped = 0;
+            for t in s.tasks.iter_mut().filter(|t| t.state == TaskState::Working) {
+                t.state = TaskState::Closed;
+                t.close = Some(maknae_proto::TaskClose::Stopped);
+                stopped += 1;
+            }
+            Ok(StoppedAllView {
+                stopped,
+                dropped: 0,
+                aborted: 0,
+                applied: false,
+            })
         }
         async fn drop(&self, task: &TaskRef) -> Result<TaskView, TaskerError> {
             let mut s = self.call("drop");
@@ -2253,6 +2273,23 @@ mod tests {
         let out = io.output();
         assert!(out.contains("dropped #1\n"), "{out}");
         assert_eq!(fake.calls().iter().filter(|c| **c == "drop").count(), 1);
+    }
+
+    #[test]
+    fn stop_all_sends_the_verb_and_says_what_stopped_and_that_a_component_has_not_confirmed() {
+        let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
+        let mut io = pipes("tidy my downloads\n/stop all\n");
+        let (end, _) = in_turn(&fake, fresh_leaf(), u64::MAX, false, io.lines());
+        assert_eq!(end, End::Left);
+        let out = io.output();
+        assert!(
+            out.contains(
+                "stopped all of your work: 1 working task stopped, 0 queued or held tasks dropped, 0 submissions withdrawn\n\
+                 some components have not yet confirmed the stop; the kernel keeps sending it until they do\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(fake.calls().iter().filter(|c| **c == "stop_all").count(), 1);
     }
 
     #[test]

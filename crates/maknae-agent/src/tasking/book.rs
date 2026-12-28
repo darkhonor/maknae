@@ -73,6 +73,8 @@ pub enum Op {
     Status {
         task: TaskRef,
     },
+    /// All of the person's own work, with every agent.
+    StopAll,
 }
 
 #[derive(Debug)]
@@ -85,6 +87,7 @@ pub enum Answer {
     Submitted(TaskView, Vec<Unbound>),
     /// The kernel's view of a task its add bound, and the candidates the client did not bind.
     Added(TaskView, Vec<Unbound>),
+    StoppedAll(maknae_proto::StoppedAllView),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -141,6 +144,7 @@ enum Asked {
     Add(u32),
     Stop(u32),
     Drop(u32),
+    StopAll,
     Status(u32),
 }
 
@@ -153,11 +157,11 @@ impl Asked {
         )
     }
 
-    /// A submit, add, stop or drop: what is handed to the agent.
+    /// A submit, add, stop, drop or stop of all work: what is handed to the agents.
     fn steering(&self) -> bool {
         matches!(
             self,
-            Asked::Submit | Asked::Add(_) | Asked::Stop(_) | Asked::Drop(_)
+            Asked::Submit | Asked::Add(_) | Asked::Stop(_) | Asked::Drop(_) | Asked::StopAll
         )
     }
 }
@@ -414,7 +418,7 @@ impl Book {
     pub fn steering_in_flight(&self) -> bool {
         matches!(
             self.flight,
-            Some(Asked::Submit | Asked::Add(_) | Asked::Stop(_) | Asked::Drop(_))
+            Some(Asked::Submit | Asked::Add(_) | Asked::Stop(_) | Asked::Drop(_) | Asked::StopAll)
         )
     }
 
@@ -427,7 +431,11 @@ impl Book {
         if self.stopped && !matches!(parsed, Parsed::Empty | Parsed::Bye | Parsed::Help) {
             if matches!(
                 parsed,
-                Parsed::Request | Parsed::Add { .. } | Parsed::Stop(_) | Parsed::Drop(_)
+                Parsed::Request
+                    | Parsed::Add { .. }
+                    | Parsed::Stop(_)
+                    | Parsed::StopAll
+                    | Parsed::Drop(_)
             ) {
                 self.not_taken += 1;
             }
@@ -458,6 +466,10 @@ impl Book {
             }
             Parsed::Drop(number) => {
                 self.steer(number, conv, false);
+                Entered::Stay
+            }
+            Parsed::StopAll => {
+                self.queue.push_back((Op::StopAll, Asked::StopAll));
                 Entered::Stay
             }
             Parsed::Status(Some(n)) => {
@@ -750,6 +762,12 @@ impl Book {
                 }
                 self.say(conv, &format!("dropped #{n}"));
             }
+            (Asked::StopAll, Ok(Answer::StoppedAll(all))) => {
+                for line in text::stopped_all_lines(&all) {
+                    self.say(conv, &line);
+                }
+                self.reread = true;
+            }
             (Asked::Status(n), Ok(Answer::View(view))) => {
                 self.update(view, now, conv);
                 if let Some(at) = self.task_index(n) {
@@ -761,6 +779,7 @@ impl Book {
             (Asked::Add(n), Err(e)) => self.steer_failed(Unknown::Add(n), &e, conv),
             (Asked::Stop(n), Err(e)) => self.steer_failed(Unknown::Stop(n), &e, conv),
             (Asked::Drop(n), Err(e)) => self.steer_failed(Unknown::Drop(n), &e, conv),
+            (Asked::StopAll, Err(e)) => self.steer_failed(Unknown::StopAll, &e, conv),
             (_, Ok(_)) => {
                 self.connection = Connection::Unreadable;
                 self.say(
@@ -1431,6 +1450,59 @@ mod tests {
         run.enter("/stop");
         run.nothing_queued();
         assert_eq!(run.last_text(), "there is no open task to stop");
+    }
+
+    #[test]
+    fn stop_all_says_what_stopped_what_was_dropped_and_whether_every_component_confirmed() {
+        let mut run = Run::new(Standing::Enrolled);
+        run.submit("one", 1, 1);
+        for (applied, last) in [
+            (true, "every component confirmed the stop"),
+            (
+                false,
+                "some components have not yet confirmed the stop; the kernel keeps sending it until they do",
+            ),
+        ] {
+            run.enter("/stop all");
+            assert!(matches!(run.op(), Op::StopAll));
+            assert!(run.book.steering_in_flight());
+            run.answer(Ok(Answer::StoppedAll(maknae_proto::StoppedAllView {
+                stopped: 1,
+                dropped: 2,
+                aborted: 0,
+                applied,
+            })));
+            let texts = run.texts();
+            assert_eq!(
+                texts[texts.len() - 2..],
+                [
+                    "stopped all of your work: 1 working task stopped, 2 queued or held tasks dropped, 0 submissions withdrawn".to_owned(),
+                    last.to_owned()
+                ]
+            );
+            assert!(run.book.reread, "the tasks are read again");
+            run.book.reread = false;
+        }
+        assert_eq!(run.book.not_taken(), 0);
+    }
+
+    #[test]
+    fn a_stop_all_of_unknown_outcome_says_so_and_is_counted_not_taken() {
+        let mut run = Run::new(Standing::Contained);
+        run.enter("/stop all");
+        assert!(
+            matches!(run.op(), Op::StopAll),
+            "sent whatever this agent's standing"
+        );
+        assert!(run.book.steering_in_flight());
+        run.answer(Err(Failure::Refused {
+            outcome_unknown: true,
+        }));
+        assert_eq!(
+            run.last_text(),
+            "stopping all of your work was refused or its outcome is unknown; the kernel is asked again"
+        );
+        assert_eq!(run.book.not_taken(), 1);
     }
 
     #[test]
@@ -2483,6 +2555,18 @@ mod tests {
         assert_eq!(run.book.unsent(), 2);
         assert_eq!(run.book.unanswered(), 0, "nothing more will be sent");
         assert!(!run.book.busy());
+    }
+
+    #[test]
+    fn a_stop_all_queued_when_the_login_ends_is_counted_unsent() {
+        let mut run = behind_a_collect();
+        run.enter("/stop all");
+        assert_eq!(run.book.unsent(), 1);
+        run.book.stop(
+            "your Vault login expired: run `maknae login`",
+            &mut run.conv,
+        );
+        assert_eq!(run.book.unsent(), 1);
     }
 
     #[test]
