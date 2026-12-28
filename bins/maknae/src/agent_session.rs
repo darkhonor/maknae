@@ -2284,7 +2284,7 @@ mod tests {
         let out = io.output();
         assert!(
             out.contains(
-                "stopped all of your work: 1 working task stopped, 0 queued or held tasks dropped, 0 submissions withdrawn\n\
+                "stopped all of your work: 1 working task stopped, 0 queued tasks dropped, 0 submissions withdrawn\n\
                  some components have not yet confirmed the stop; the kernel keeps sending it until they do\n"
             ),
             "{out}"

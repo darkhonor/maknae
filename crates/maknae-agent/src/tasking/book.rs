@@ -1476,7 +1476,7 @@ mod tests {
             assert_eq!(
                 texts[texts.len() - 2..],
                 [
-                    "stopped all of your work: 1 working task stopped, 2 queued or held tasks dropped, 0 submissions withdrawn".to_owned(),
+                    "stopped all of your work: 1 working task stopped, 2 queued tasks dropped, 0 submissions withdrawn".to_owned(),
                     last.to_owned()
                 ]
             );

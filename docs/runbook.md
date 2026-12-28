@@ -2604,12 +2604,12 @@ The kernel closes a task itself in these cases, and keeps the closed record for 
 
 ### Stop all of your work
 
-`/stop all`, typed in any agent session, stops everything you have running or waiting, with every agent. Each working task you gave, or that an agent took on under one of yours, is closed `stopped`. Each queued or held task is closed `dropped`, and a later release does not start a held one. A submission still being stored is withdrawn. Reported tasks keep their reports, and a task an agent started on its own is not stopped. Your prompts, launches, tool runs, web calls and proxy tunnels are ended on every component, and their records read `stopped (control-stop-user-work)`. It acts on your own uid only and takes no argument. The kernel decides it as `session.task` and, when that is refused, as `session.prompt`, so a role granted either may use it. An agent cannot call it.
+`/stop all`, typed in any agent session, stops everything you have running or waiting, with every agent. Each working task you gave, or that an agent took on under one of yours, is closed `stopped`. Each queued task is closed `dropped`. A submission still being stored is withdrawn. Reported and closed tasks are left as they are, and so is a held task, or one about to be held, whatever it was held from: a held task does not run, and if an administrator releases it, it goes on from where it was held. A task an agent started on its own is not stopped. Your prompts, launches, tool runs, web calls and proxy tunnels are ended on every component, and their records read `stopped (control-stop-user-work)`. It acts on your own uid only and takes no argument. The kernel decides it as `session.task` and, when that is refused, as `session.prompt`, so a role granted either may use it. An agent cannot call it.
 
 The session says what it did:
 
 ```text
-stopped all of your work: 2 working tasks stopped, 1 queued or held task dropped, 0 submissions withdrawn
+stopped all of your work: 2 working tasks stopped, 1 queued task dropped, 0 submissions withdrawn
 every component confirmed the stop
 ```
 

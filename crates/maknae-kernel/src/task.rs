@@ -2888,10 +2888,11 @@ impl TaskStore {
         Ok(view)
     }
 
-    /// Stops every task whose chain `uid` roots: a working one is closed `Stopped`, a queued or
-    /// held one `Dropped`, a submission not yet confirmed is withdrawn, and a reported or closed
-    /// one is left. The person's stop of the rest of their work enters with the cuts, and no
-    /// record leaves `Working` before the transition that carries them has persisted.
+    /// Stops every task whose chain `uid` roots: a working one is closed `Stopped`, a queued one
+    /// `Dropped`, and a submission not yet confirmed is withdrawn. A reported, closed or held
+    /// task, and one due a hold, is left as it is. The person's stop of the rest of their work
+    /// enters with the cuts, and no record leaves `Working` before the transition that carries
+    /// them has persisted.
     pub fn stop_all_of(
         &self,
         view: &dyn EnrollmentView,
@@ -2921,16 +2922,17 @@ impl TaskStore {
                     pending.push(id);
                     continue;
                 }
+                if held.holding.contains_key(&id) {
+                    continue;
+                }
                 match state {
                     TaskState::Working => {
-                        held.holding.remove(&id);
-                        held.hold_said.remove(&id);
                         held.closing.insert(id, TaskClose::Stopped);
                         cuts.extend(held.working_cut(&id, CutCause::Close(TaskClose::Stopped), by));
                         working.push(id);
                     }
-                    TaskState::Queued | TaskState::Held => ended.push(id),
-                    TaskState::Reported | TaskState::Closed => {}
+                    TaskState::Queued => ended.push(id),
+                    TaskState::Reported | TaskState::Closed | TaskState::Held => {}
                 }
             }
             (cuts, working, ended, pending)
@@ -2947,8 +2949,9 @@ impl TaskStore {
                 .filter(|id| {
                     let (prior, hot) = {
                         let mut held = self.held();
-                        held.holding.remove(id);
-                        held.hold_said.remove(id);
+                        if held.holding.contains_key(id) {
+                            return false;
+                        }
                         if held.live(id).is_some_and(|r| r.state == TaskState::Queued) {
                             held.closing.insert(**id, close);
                         }

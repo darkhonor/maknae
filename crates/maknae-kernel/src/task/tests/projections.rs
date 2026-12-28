@@ -731,7 +731,7 @@ fn work_of(uid: u32, through: u64) -> Resource {
 }
 
 #[test]
-fn stop_all_stops_working_drops_queued_and_held_withdraws_pending_and_keeps_reported() {
+fn stop_all_stops_working_drops_queued_withdraws_pending_and_keeps_held_and_reported() {
     let w = wired(&components());
     let v = three();
     let held = queued_for(&w.store, "jin", JIN, BOB);
@@ -767,16 +767,11 @@ fn stop_all_stops_working_drops_queued_and_held_withdraws_pending_and_keeps_repo
         .stop_all_of(&v, BOB, crate::desired::Initiator::Person, LIFE)
         .unwrap();
 
-    assert_eq!((all.stopped, all.dropped, all.aborted), (1, 2, 1));
+    assert_eq!((all.stopped, all.dropped, all.aborted), (1, 1, 1));
     let closed = |c| Some((TaskState::Closed, Some(c)));
     assert_eq!(state(&w.store, &working), closed(TaskClose::Stopped));
     assert_eq!(state(&w.store, &queued), closed(TaskClose::Dropped));
-    assert_eq!(state(&w.store, &held), closed(TaskClose::Dropped));
-    assert_eq!(
-        w.store.release(&held, &v).map(|_| ()),
-        Err(ReleaseRefusal::NotHeld),
-        "a dropped held task is not started by a release"
-    );
+    assert_eq!(state(&w.store, &held), Some((TaskState::Held, None)));
     assert!(
         !w.tasks.records().contains_key(&name_of(&pending)),
         "the submission is withdrawn"
@@ -1007,47 +1002,163 @@ fn a_stop_whose_record_writes_fail_is_stored_and_says_how_many_are_left_to_the_s
 }
 
 #[test]
-fn a_task_due_a_hold_when_the_stop_lands_is_closed_and_never_held_after_it() {
-    let w = wired(&components());
-    let working = working_task(&w.store, Tasker::Uid(BOB));
-    let queued = queued_for(&w.store, "jin", JIN, BOB);
-    let contained = Containing(three(), [HOBI, JIN].into());
-    w.store.mark_unenrolled(&contained);
+fn a_stop_all_leaves_held_tasks_and_tasks_due_a_hold_exactly_as_they_are() {
+    for unstored in [false, true] {
+        let w = wired(&components());
+        let me = Tasker::Uid(BOB);
+        let from_queued = queued_for(&w.store, "hobi", HOBI, BOB);
+        let from_working = working_task(&w.store, me.clone());
+        let from_reported = working_task(&w.store, me.clone());
+        w.store
+            .publish_report(
+                &from_reported,
+                SecretText::new(String::from("sentinel-881-held-report")),
+                None,
+            )
+            .unwrap();
+        let from_closed = working_task(&w.store, me.clone());
+        w.store.stop(&from_closed, &me).unwrap();
+        w.store.close_all_due();
+        assert_eq!(
+            state(&w.store, &from_closed),
+            Some((TaskState::Closed, Some(TaskClose::Stopped)))
+        );
+        w.store.mark_unenrolled(&Containing(three(), [BOB].into()));
+        w.store.close_all_due();
+        let held = [from_queued, from_working, from_reported, from_closed];
+        for t in &held {
+            assert_eq!(state(&w.store, t).map(|s| s.0), Some(TaskState::Held));
+        }
+        let due_working = queued_for(&w.store, "jin", JIN, BOB);
+        w.store.start_for_test(&due_working);
+        let due_queued = queued_for(&w.store, "jin", JIN, BOB);
+        let contained = Containing(three(), [JIN].into());
+        w.store.mark_unenrolled(&contained);
+        let before = w.tasks.records();
+        let marks = |s: &TaskStore| {
+            let h = s.held();
+            (h.holding.clone(), h.hold_said.clone(), h.closing.clone())
+        };
+        let marked = marks(&w.store);
+        if unstored {
+            w.cuts
+                .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
+        }
 
-    let all = w
-        .store
-        .stop_all_of(&contained, BOB, crate::desired::Initiator::Person, LIFE)
-        .unwrap();
-    w.store.close_all_due();
+        let all = w
+            .store
+            .stop_all_of(&contained, BOB, crate::desired::Initiator::Person, LIFE);
 
-    assert_eq!((all.stopped, all.dropped), (1, 1));
-    let closed = |c| Some((TaskState::Closed, Some(c)));
-    assert_eq!(state(&w.store, &working), closed(TaskClose::Stopped));
-    assert_eq!(state(&w.store, &queued), closed(TaskClose::Dropped));
-    assert_eq!(on_disk(&w.tasks, &working), Some(TaskState::Closed));
-    assert_eq!(on_disk(&w.tasks, &queued), Some(TaskState::Closed));
+        match &all {
+            Ok(all) => assert_eq!((all.stopped, all.dropped, all.aborted), (0, 0, 0)),
+            Err(why) => assert!(unstored, "{why:?}"),
+        }
+        assert_eq!(marks(&w.store), marked, "unstored: {unstored}");
+        for t in held.iter().chain([&due_working, &due_queued]) {
+            assert_eq!(
+                w.tasks.records().get(&name_of(t)),
+                before.get(&name_of(t)),
+                "unstored: {unstored}"
+            );
+        }
+        w.cuts.fail(None);
+        w.store.close_all_due();
+        for t in held.iter().chain([&due_working, &due_queued]) {
+            assert_eq!(
+                state(&w.store, t).map(|s| s.0),
+                Some(TaskState::Held),
+                "unstored: {unstored}"
+            );
+        }
+        let report = w
+            .store
+            .record(&from_reported)
+            .and_then(|r| r.report)
+            .map(|(r, _)| r.expose().to_owned());
+        assert_eq!(report.as_deref(), Some("sentinel-881-held-report"));
+        assert_eq!(
+            state(&w.store, &from_closed).map(|s| s.0),
+            Some(TaskState::Held)
+        );
+        assert_eq!(
+            w.store.record(&from_closed).and_then(|r| r.close),
+            Some(TaskClose::Stopped)
+        );
+    }
+}
+
+/// The control state, running `meanwhile` once inside the first store.
+struct Meanwhile {
+    desired: Arc<Desired>,
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl CutLog for Meanwhile {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        self.desired.store(cuts)
+    }
+
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        self.desired.reported(agent, task);
+    }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.desired.stops_person(uid, since)
+    }
+
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: crate::desired::Initiator,
+    ) -> crate::desired::PersonStop {
+        CutLog::stop_person(&*self.desired, tasks, view, uid, cuts, life, by)
+    }
 }
 
 #[test]
-fn a_working_task_due_a_hold_whose_stop_was_not_stored_is_closed_stopped_by_the_sweep() {
+fn a_task_due_a_hold_marked_while_the_stop_is_stored_is_left_to_its_hold() {
     let w = wired(&components());
-    let working = working_task(&w.store, Tasker::Uid(BOB));
-    let contained = Containing(three(), [HOBI].into());
-    w.store.mark_unenrolled(&contained);
-    w.cuts
-        .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
-
-    assert!(w
-        .store
-        .stop_all_of(&contained, BOB, crate::desired::Initiator::Person, LIFE)
-        .is_err());
-    w.cuts.fail(None);
-    w.store.close_all_due();
-
-    assert_eq!(
-        state(&w.store, &working),
-        Some((TaskState::Closed, Some(TaskClose::Stopped)))
+    let log = Arc::new(Meanwhile {
+        desired: Arc::clone(&w.desired),
+        meanwhile: Mutex::new(None),
+    });
+    let store = Arc::new(
+        TaskStore::open(
+            Box::new(w.tasks.clone()),
+            Arc::new(crate::task_store::SystemClock),
+        )
+        .unwrap()
+        .with_cut_log(Arc::clone(&log) as Arc<dyn CutLog>),
     );
+    let queued = queued_for(&store, "jin", JIN, BOB);
+    let working = queued_for(&store, "jin", JIN, BOB);
+    store.start_for_test(&working);
+    let weak = Arc::downgrade(&store);
+    *log.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade()
+            .unwrap()
+            .mark_unenrolled(&Containing(three(), [JIN].into()));
+    }));
+
+    let all = store
+        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .unwrap();
+
+    assert_eq!((all.stopped, all.dropped), (0, 0));
+    assert_eq!(state(&store, &queued), Some((TaskState::Queued, None)));
+    assert_eq!(state(&store, &working), Some((TaskState::Working, None)));
+    store.close_all_due();
+    for t in [queued, working] {
+        assert_eq!(state(&store, &t).map(|s| s.0), Some(TaskState::Held));
+    }
 }
 
 #[test]

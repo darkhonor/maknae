@@ -117,7 +117,7 @@ pub fn stopped_all_lines(all: &maknae_proto::StoppedAllView) -> [String; 2] {
         format!(
             "stopped all of your work: {} stopped, {} dropped, {} withdrawn",
             count(all.stopped, "working task", "working tasks"),
-            count(all.dropped, "queued or held task", "queued or held tasks"),
+            count(all.dropped, "queued task", "queued tasks"),
             count(all.aborted, "submission", "submissions"),
         ),
         match all.applied {
