@@ -8060,6 +8060,7 @@ mod tests {
         let due = store.due(8);
         assert_eq!(due[0].why, DueFor::Close(TaskClose::AgentLost));
         store.heartbeat(&id("hobi"), HOBI, 0, 0);
+        store.heartbeat_recorded(&task, &id("hobi"), HOBI, 0);
         assert_eq!(
             store.perform(&due),
             0,
