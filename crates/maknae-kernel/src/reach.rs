@@ -1724,11 +1724,12 @@ mod tests {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn a_last_frame_that_outlives_the_deadline_refuses_the_task() {
             let lead = AgentId::parse("lead").unwrap();
             let mut w = World::new(Box::new(|req| {
-                std::thread::sleep(Duration::from_millis(req.deadline_ms() + 100));
+                let past = Duration::from_millis(req.deadline_ms() + 1);
+                tokio::runtime::Handle::current().block_on(tokio::time::advance(past));
                 observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
             }));
             w.settings = settings(Some("maknae/users"), 50);

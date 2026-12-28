@@ -13164,16 +13164,16 @@ mod tests {
             assert_eq!(stub.frames(), 0);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn the_reach_deadline_refuses_the_task() {
             let (_g, pdp) = reach_pdp("deadline");
-            let stub = Stub::new(Box::new(|req| {
+            let clock = tokio::runtime::Handle::current();
+            let stub = Stub::new(Box::new(move |req| {
                 let reply = observed(vec![seen(WRITE, None, true)]);
-                let delay = match req.side() {
-                    ReachSide::Tasker { .. } => Duration::from_millis(600),
-                    ReachSide::Agent { .. } => Duration::ZERO,
-                };
-                (delay, Some(EgressSocketReply::Reach(reply)))
+                if let ReachSide::Tasker { .. } = req.side() {
+                    clock.block_on(tokio::time::advance(Duration::from_millis(600)));
+                }
+                (Duration::ZERO, Some(EgressSocketReply::Reach(reply)))
             }));
             let store = Arc::new(TaskStore::new());
             let emit = Recorder::new();
@@ -13194,7 +13194,7 @@ mod tests {
             assert!(stub.seen.lock().unwrap()[0].deadline_ms() <= 300);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn a_slow_reach_still_stores_the_task() {
             let (g, pdp) = reach_pdp("slow-reach");
             crate::test_fixtures::write_agent(&g.0, "rm", "rm-svc", RM, "user");
@@ -13212,20 +13212,20 @@ mod tests {
             let decide_timeout = Duration::from_millis(200);
             let slow = decide_timeout * 3;
             let slot = crate::mutation::store_slots(RM);
+            let clock = tokio::runtime::Handle::current();
             let stub = Stub::new(Box::new(move |req| {
                 let reply = observed(vec![seen(WRITE, None, true)]);
-                let delay = match req.side() {
-                    ReachSide::Agent { agent, .. } if agent == "rm" => {
+                if let ReachSide::Agent { agent, .. } = req.side() {
+                    if agent == "rm" {
                         let held = Arc::clone(&slot).try_acquire_owned().unwrap();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(slow + decide_timeout / 2);
+                        clock.block_on(tokio::time::advance(slow));
+                        clock.spawn(async move {
+                            tokio::time::sleep(decide_timeout / 2).await;
                             drop(held);
                         });
-                        slow
                     }
-                    _ => Duration::ZERO,
-                };
-                (delay, Some(EgressSocketReply::Reach(reply)))
+                }
+                (Duration::ZERO, Some(EgressSocketReply::Reach(reply)))
             }));
             let store = Arc::new(TaskStore::new());
             let reaching = Reaching {
