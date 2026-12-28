@@ -204,6 +204,8 @@ struct Published {
     agent: Arc<State<AgentResource>>,
     /// A session to the component is open: its link, or an agent's seated control session.
     open: bool,
+    /// The token of the session that last opened it; only that session's close closes it.
+    session: u64,
     /// The highest generation the member has said it applied this run.
     applied: u64,
 }
@@ -225,6 +227,7 @@ impl Published {
                 stopped: Vec::new(),
             }),
             open: false,
+            session: 0,
             applied: 0,
         };
         p.send(epoch, c);
@@ -370,6 +373,8 @@ struct Inner {
     since: u64,
     /// The version at which the latest person's stop was entered.
     work_version: u64,
+    /// The last session token handed out.
+    sessions: u64,
 }
 
 impl Inner {
@@ -656,10 +661,41 @@ impl Desired {
         self.lock().published.get(c).is_some_and(|p| p.open)
     }
 
-    /// Whether a session to `c` is open.
+    /// Whether a session to `c` is open. The caller orders its opens and closes of `c`.
     pub(crate) fn opened(&self, c: &Component, open: bool) {
+        if open {
+            self.session_opened(c);
+            return;
+        }
         if let Some(p) = self.lock().published.get_mut(c) {
-            p.open = open;
+            p.open = false;
+        }
+        self.applied.notify_waiters();
+    }
+
+    /// Marks a session to `c` open; the token closes it, and no session opened after it.
+    pub(crate) fn session_opened(&self, c: &Component) -> u64 {
+        let token = {
+            let mut inner = self.lock();
+            inner.sessions += 1;
+            let token = inner.sessions;
+            if let Some(p) = inner.published.get_mut(c) {
+                (p.open, p.session) = (true, token);
+            }
+            token
+        };
+        self.applied.notify_waiters();
+        token
+    }
+
+    pub(crate) fn session_closed(&self, c: &Component, token: u64) {
+        if let Some(p) = self
+            .lock()
+            .published
+            .get_mut(c)
+            .filter(|p| p.session == token)
+        {
+            p.open = false;
         }
         self.applied.notify_waiters();
     }

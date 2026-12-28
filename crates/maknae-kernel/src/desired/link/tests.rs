@@ -1823,3 +1823,16 @@ async fn a_mute_agents_runner_owed_a_persons_cut_has_not_applied_their_stop_at_t
     m.ack(s.generation, Applied::Through(s.generation)).await;
     assert!(k.desired.person_applied_within(&tasks, 1000, WAIT).await);
 }
+
+#[test]
+fn a_replaced_links_late_close_leaves_its_successors_session_open() {
+    let desired = fresh();
+    let egress = Component::Egress;
+    desired.reconcile([egress.clone()].into());
+    let earlier = Open::new(&desired, &egress);
+    let later = Open::new(&desired, &egress);
+    drop(earlier);
+    assert!(desired.is_open(&egress));
+    drop(later);
+    assert!(!desired.is_open(&egress));
+}

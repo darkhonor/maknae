@@ -423,19 +423,19 @@ pub(crate) fn next_part(listing: &mut Option<Listing>) -> Option<CrlPart> {
     part
 }
 
-/// Marks `c`'s link session open for as long as it lives.
-struct Open<'a>(&'a Desired, &'a Component);
+/// Marks `c`'s link session open for as long as it lives, unless a later session opened it.
+struct Open<'a>(&'a Desired, &'a Component, u64);
 
 impl<'a> Open<'a> {
     fn new(desired: &'a Desired, c: &'a Component) -> Self {
-        desired.opened(c, true);
-        Open(desired, c)
+        let token = desired.session_opened(c);
+        Open(desired, c, token)
     }
 }
 
 impl Drop for Open<'_> {
     fn drop(&mut self) {
-        self.0.opened(self.1, false);
+        self.0.session_closed(self.1, self.2);
     }
 }
 
@@ -712,7 +712,6 @@ impl Links {
         if held.seated.get(&uid).is_some_and(|(id, _)| *id == seat) {
             held.seated.remove(&uid);
             self.settle(&mut held);
-            drop(held);
             self.desired.opened(&Component::PersonHelper(uid), false);
         }
     }
