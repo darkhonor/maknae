@@ -1326,6 +1326,10 @@ fn nobody_enrolled() -> crate::enrollment::FixedEnrollment {
 }
 
 fn stop_bob(d: &Desired, cuts: &[NewCut]) -> PersonStop {
+    stop_bob_at(d, cuts, &crate::desired::wall_ms)
+}
+
+fn stop_bob_at(d: &Desired, cuts: &[NewCut], now: &dyn Fn() -> u64) -> PersonStop {
     let tasks = TaskStore::new();
     d.stop_person(
         &tasks,
@@ -1334,6 +1338,7 @@ fn stop_bob(d: &Desired, cuts: &[NewCut]) -> PersonStop {
         cuts,
         LIFE,
         Initiator::Person,
+        now,
     )
 }
 
@@ -1347,10 +1352,6 @@ fn bobs_entry(d: &Desired) -> Option<PersonEntry> {
 
 fn stored_entry(mem: &MemControl) -> Option<maknae_graph::control::PersonStop> {
     mem.layer().person_stops.get(&BOB).cloned()
-}
-
-fn at(ms: u64) -> WallClock {
-    Arc::new(move || ms)
 }
 
 fn apply_all(d: &Desired, to: &BTreeSet<Component>) {
@@ -1389,9 +1390,8 @@ fn a_commit_read_before_the_entry_does_not_stamp_past_it() {
 #[test]
 fn a_restart_keeps_a_persons_stop_and_who_owes_it() {
     let (mem, d) = fresh();
-    d.set_clock(at(5_000));
     d.reconcile(bobs());
-    let stop = stop_bob(&d, &[]);
+    let stop = stop_bob_at(&d, &[], &|| 5_000);
     d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
     d.save().unwrap();
     let again = open(&mem, EPOCH + 1);
@@ -1416,9 +1416,8 @@ fn a_restart_keeps_a_persons_stop_and_who_owes_it() {
 #[test]
 fn the_entry_stays_in_the_graph_until_every_member_has_applied_and_its_retire_time_has_passed() {
     let (mem, d) = fresh();
-    d.set_clock(at(1_000));
     d.reconcile(bobs());
-    stop_bob(&d, &[]);
+    stop_bob_at(&d, &[], &|| 1_000);
     d.save().unwrap();
     let retire_at = 1_000 + LIFE_MS;
     let mut owing = bobs();
@@ -1448,9 +1447,8 @@ fn the_entry_stays_in_the_graph_until_every_member_has_applied_and_its_retire_ti
 #[test]
 fn a_restarted_kernel_keeps_an_applied_entry_until_its_stored_retire_time() {
     let (mem, d) = fresh();
-    d.set_clock(at(1_000));
     d.reconcile(bobs());
-    let stop = stop_bob(&d, &[]);
+    let stop = stop_bob_at(&d, &[], &|| 1_000);
     apply_all(&d, &bobs());
     d.save().unwrap();
     let again = open(&mem, EPOCH + 1);
@@ -1477,15 +1475,11 @@ fn the_retire_time_is_set_at_insert_and_only_moves_later_after_the_publish() {
         let (mem, d) = fresh();
         d.reconcile(bobs());
         let seen: Arc<std::sync::Mutex<Vec<Option<PersonEntry>>>> = Arc::default();
-        let readings = Arc::new(std::sync::Mutex::new(vec![second, first]));
-        let weak = Arc::downgrade(&d);
-        let (log, left) = (Arc::clone(&seen), Arc::clone(&readings));
-        d.set_clock(Arc::new(move || {
-            let d = weak.upgrade().unwrap();
-            log.lock().unwrap().push(bobs_entry(&d));
-            left.lock().unwrap().pop().unwrap()
-        }));
-        stop_bob(&d, &[]);
+        let readings = std::sync::Mutex::new(vec![second, first]);
+        stop_bob_at(&d, &[], &|| {
+            seen.lock().unwrap().push(bobs_entry(&d));
+            readings.lock().unwrap().pop().unwrap()
+        });
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!(seen[0], None, "no entry before the first reading");
@@ -1494,7 +1488,6 @@ fn the_retire_time_is_set_at_insert_and_only_moves_later_after_the_publish() {
             Some(first + LIFE_MS),
             "published with the first reading"
         );
-        d.set_clock(at(0));
         d.save().unwrap();
         assert_eq!(
             stored_entry(&mem).map(|e| e.retire_at),
@@ -1509,18 +1502,14 @@ fn a_persons_later_retire_time_saved_after_a_save_between_the_readings_is_the_pe
     let (mem, d) = fresh();
     d.reconcile(bobs());
     d.save().unwrap();
-    let readings = Arc::new(std::sync::Mutex::new(vec![4_000, 1_000]));
-    let weak = Arc::downgrade(&d);
-    let left = Arc::clone(&readings);
-    d.set_clock(Arc::new(move || {
-        let reading = left.lock().unwrap().pop().unwrap();
+    let readings = std::sync::Mutex::new(vec![4_000, 1_000]);
+    stop_bob_at(&d, &[], &|| {
+        let reading = readings.lock().unwrap().pop().unwrap();
         if reading == 4_000 {
-            weak.upgrade().unwrap().save().unwrap();
+            d.save().unwrap();
         }
         reading
-    }));
-    stop_bob(&d, &[]);
-    d.set_clock(at(0));
+    });
     let before = mem.commits().len();
     d.save().unwrap();
     assert_eq!(
@@ -1537,29 +1526,26 @@ fn the_entry_and_its_cuts_enter_together() {
     held.insert(Component::Runner(Audience::Agents));
     d.reconcile(held);
     d.save().unwrap();
-    let readings = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let weak = Arc::downgrade(&d);
-    let (store, log) = (mem.clone(), Arc::clone(&readings));
-    d.set_clock(Arc::new(move || {
-        weak.upgrade().unwrap().save().unwrap();
-        let layer = store.layer();
-        log.lock()
+    let readings = std::sync::Mutex::new(Vec::new());
+    stop_bob_at(&d, &[cut_of("hobi", 1, 1), cut_of("jin", 2, 1)], &|| {
+        d.save().unwrap();
+        let layer = mem.layer();
+        readings
+            .lock()
             .unwrap()
             .push((layer.cuts.len(), layer.person_stops.contains_key(&BOB)));
         1_000
-    }));
-    stop_bob(&d, &[cut_of("hobi", 1, 1), cut_of("jin", 2, 1)]);
+    });
     assert_eq!(*readings.lock().unwrap(), [(0, false), (2, true)]);
 }
 
 #[test]
 fn a_dropped_component_no_longer_owes_a_persons_stop_and_an_added_one_owes_it() {
     let (mem, d) = fresh();
-    d.set_clock(at(1_000));
     let mut held = bobs();
     held.remove(&Component::Proxy);
     d.reconcile(held.clone());
-    stop_bob(&d, &[]);
+    stop_bob_at(&d, &[], &|| 1_000);
     d.reconcile(bobs());
     assert_eq!(bobs_entry(&d).unwrap().owed, bobs(), "the proxy is added");
     let mut applying = bobs();
@@ -1677,4 +1663,35 @@ async fn a_component_dropped_after_the_stop_is_not_waited_for() {
     let began = tokio::time::Instant::now();
     assert!(d.applied_within(&stop.due, Duration::from_secs(2)).await);
     assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
+#[test]
+fn a_stop_through_the_cut_log_retires_by_the_wall_clock() {
+    let (_mem, d) = fresh();
+    d.reconcile(bobs());
+    let ms = || {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let before = ms();
+    crate::task::CutLog::stop_person(
+        &*d,
+        &TaskStore::new(),
+        &nobody_enrolled(),
+        BOB,
+        &[],
+        LIFE,
+        Initiator::Person,
+    );
+    let after = ms();
+    let retire_at = bobs_entry(&d).unwrap().retire_at;
+    assert!(
+        (before + LIFE_MS..=after + LIFE_MS).contains(&retire_at),
+        "{before} {retire_at} {after}"
+    );
 }

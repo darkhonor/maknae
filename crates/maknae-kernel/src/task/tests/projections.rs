@@ -674,7 +674,8 @@ impl CutLog for Stalls {
         life: Duration,
         by: crate::desired::Initiator,
     ) -> crate::desired::PersonStop {
-        self.desired.stop_person(tasks, view, uid, cuts, life, by)
+        self.desired
+            .stop_person(tasks, view, uid, cuts, life, by, &crate::desired::wall_ms)
     }
 }
 
@@ -907,17 +908,62 @@ fn when_the_transition_cannot_persist_no_record_leaves_working_and_the_orders_st
     assert_ne!(on_disk(&w.tasks, &t2), Some(TaskState::Working));
 }
 
+/// The control state, with its stop times read from `at`.
+struct Clocked {
+    desired: Arc<Desired>,
+    at: std::sync::atomic::AtomicU64,
+}
+
+impl CutLog for Clocked {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        self.desired.store(cuts)
+    }
+
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        self.desired.reported(agent, task);
+    }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.desired.stops_person(uid, since)
+    }
+
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: crate::desired::Initiator,
+    ) -> crate::desired::PersonStop {
+        let at = || self.at.load(std::sync::atomic::Ordering::SeqCst);
+        self.desired
+            .stop_person(tasks, view, uid, cuts, life, by, &at)
+    }
+}
+
 #[test]
 fn a_second_stop_all_replaces_the_first_entry_with_the_later_ordinal_and_retire_time() {
     let w = wired(&components());
     let first_at = 1_000_000;
-    w.desired.set_clock(Arc::new(move || first_at));
-    w.store
+    let clocked = Arc::new(Clocked {
+        desired: Arc::clone(&w.desired),
+        at: first_at.into(),
+    });
+    let store = TaskStore::open(
+        Box::new(w.tasks.clone()),
+        Arc::new(crate::task_store::SystemClock),
+    )
+    .unwrap()
+    .with_cut_log(Arc::clone(&clocked) as Arc<dyn CutLog>);
+    store
         .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
         .unwrap();
     let first = w.cuts.layer().person_stops[&BOB].clone();
-    w.desired.set_clock(Arc::new(move || first_at + 5_000));
-    w.store
+    clocked
+        .at
+        .store(first_at + 5_000, std::sync::atomic::Ordering::SeqCst);
+    store
         .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
         .unwrap();
     let layer = w.cuts.layer();

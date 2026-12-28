@@ -1873,6 +1873,7 @@ mod tests {
             &[],
             maknae_proto::launch::MAX_OBLIGATION_SPAN,
             crate::desired::Initiator::Person,
+            &crate::desired::wall_ms,
         );
         f.desired.save().unwrap();
         f.desired.refresh(&f.tasks, &enrolled());

@@ -575,7 +575,6 @@ impl Inner {
 /// and send, never across I/O.
 pub struct Desired {
     epoch: u64,
-    clock: std::sync::RwLock<WallClock>,
     state: Mutex<Inner>,
     store: Box<dyn ControlStore>,
     refreshing: Mutex<()>,
@@ -611,7 +610,6 @@ impl Desired {
         let kernel = watch::channel(Arc::new(inner.kernel())).0;
         Ok(Desired {
             epoch,
-            clock: std::sync::RwLock::new(wall_clock()),
             state: Mutex::new(inner),
             store,
             refreshing: Mutex::new(()),
@@ -805,8 +803,7 @@ impl Desired {
     /// One pass: the outbox merged, the landed cuts removed, every linked component's
     /// projection compared and, where it differs, published under its next generation.
     pub fn publish(&self, facts: &StopFacts, cuts: Vec<NewCut>) -> Vec<Change> {
-        let now = self.now();
-        self.pass(facts, cuts, u64::MAX, now)
+        self.pass(facts, cuts, u64::MAX, wall_ms())
     }
 
     /// A pass whose facts were read once every cut up to `read_after` was in; a cut stored
@@ -863,7 +860,7 @@ impl Desired {
     /// readings has them read again. Passes run one at a time, and each agent whose state
     /// changed is rung.
     pub fn refresh(&self, tasks: &TaskStore, view: &dyn EnrollmentView) -> Vec<Change> {
-        self.refresh_at(tasks, view, self.now())
+        self.refresh_at(tasks, view, wall_ms())
     }
 
     /// [`Desired::refresh`] at `now`, in unix milliseconds.
@@ -899,16 +896,6 @@ impl Desired {
         changes
     }
 
-    fn now(&self) -> u64 {
-        let clock = Arc::clone(&self.clock.read().unwrap_or_else(PoisonError::into_inner));
-        clock()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_clock(&self, clock: WallClock) {
-        *self.clock.write().unwrap_or_else(PoisonError::into_inner) = clock;
-    }
-
     /// The revision a unit of work accepted now is stamped with: that of the last durable
     /// control commit holding every person's stop entered so far.
     pub(crate) fn since(&self) -> u64 {
@@ -919,6 +906,7 @@ impl Desired {
     /// after it. The entry and `cuts` enter under one hold of the lock, the components are
     /// published, then `retire_at` moves later if the clock now reads later. Nothing is
     /// committed here: the caller's [`CutLog::store`] commits it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stop_person(
         &self,
         tasks: &TaskStore,
@@ -927,9 +915,10 @@ impl Desired {
         cuts: &[NewCut],
         life: Duration,
         by: Initiator,
+        now: &dyn Fn() -> u64,
     ) -> PersonStop {
         let life = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
-        let at = self.now();
+        let at = now();
         let through = {
             let mut inner = self.lock();
             for cut in cuts {
@@ -947,7 +936,7 @@ impl Desired {
                 .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
                 .collect()
         };
-        let later = self.now().saturating_add(life);
+        let later = now().saturating_add(life);
         {
             let mut inner = self.lock();
             if let Some(e) = inner.work.get_mut(&uid).filter(|e| e.retire_at < later) {
@@ -1286,7 +1275,7 @@ impl CutLog for Desired {
         life: Duration,
         by: Initiator,
     ) -> PersonStop {
-        Desired::stop_person(self, tasks, view, uid, cuts, life, by)
+        Desired::stop_person(self, tasks, view, uid, cuts, life, by, &wall_ms)
     }
 }
 
@@ -1356,12 +1345,8 @@ pub struct PersonStop {
 }
 
 /// Unix milliseconds by the wall clock.
-pub(crate) type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-fn wall_clock() -> WallClock {
-    Arc::new(|| {
-        maknae_io::now_since_epoch().map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-    })
+pub(crate) fn wall_ms() -> u64 {
+    maknae_io::now_since_epoch().map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Keeps a reload's removed agents stopped whole; dropped once it has installed.

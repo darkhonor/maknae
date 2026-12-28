@@ -546,6 +546,7 @@ fn a_guard_stamped_after_the_stop_does_not_trip_and_one_stamped_before_ends_stop
         &[],
         std::time::Duration::from_secs(60),
         crate::desired::Initiator::Person,
+        &crate::desired::wall_ms,
     );
     assert_eq!(stop.through, through);
     assert_eq!(before.check(), Some(Tripped::StoppedWork));

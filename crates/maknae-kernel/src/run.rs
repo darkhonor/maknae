@@ -23085,6 +23085,7 @@ mod home_resolution_tests {
                 &[],
                 Duration::from_secs(60),
                 crate::desired::Initiator::Person,
+                &crate::desired::wall_ms,
             );
         })
         .await;
@@ -25548,6 +25549,7 @@ mod graph_writer_tests {
             &[],
             Duration::from_secs(60),
             Initiator::Person,
+            &crate::desired::wall_ms,
         );
         assert_eq!(stop.through, opened);
         let committing = Arc::clone(&desired);
@@ -26151,7 +26153,8 @@ mod graph_writer_tests {
             life: Duration,
             by: crate::desired::Initiator,
         ) -> crate::desired::PersonStop {
-            self.desired.stop_person(tasks, view, uid, cuts, life, by)
+            self.desired
+                .stop_person(tasks, view, uid, cuts, life, by, &crate::desired::wall_ms)
         }
     }
 

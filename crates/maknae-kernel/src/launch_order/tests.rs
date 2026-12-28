@@ -2295,6 +2295,7 @@ async fn a_persons_stop_of_their_work_cuts_their_launch_as_stopped_work() {
             &[],
             Duration::from_secs(60),
             crate::desired::Initiator::Person,
+            &crate::desired::wall_ms,
         );
         let outcome = cut_within(TASK_TICK * 2, relaying, far, front).await;
         assert_eq!(outcome, cut_exit(StopCause::WorkStopped));

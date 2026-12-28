@@ -5001,6 +5001,7 @@ mod tests {
             &[],
             std::time::Duration::from_secs(60),
             crate::desired::Initiator::Person,
+            &crate::desired::wall_ms,
         );
         let mint_at = |tasker: Tasker, since: u64| {
             store.mint(
