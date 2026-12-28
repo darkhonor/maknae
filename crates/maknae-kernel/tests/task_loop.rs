@@ -13560,3 +13560,297 @@ mod heartbeats {
         );
     }
 }
+
+const STOP_ALL_TASK: &str = "roles:\n  user:\n    allow: [\"session.task\"]\n";
+const STOP_ALL_PROMPT: &str = "roles:\n  user:\n    allow: [\"session.prompt\", \"session.new\"]\n";
+const STOP_ALL_NEITHER: &str = "roles:\n  user:\n    allow: [\"board.read\"]\n";
+
+fn stopped_all(r: &RespResult) -> maknae_proto::StoppedAllView {
+    match r {
+        RespResult::Ok(Payload::StoppedAll(v)) => *v,
+        other => panic!("not a stop-all answer: {other:?}"),
+    }
+}
+
+/// The action and result of each record the stop-all request wrote.
+fn stop_all_records(records: &Records) -> Vec<(String, String, String)> {
+    records
+        .snapshot()
+        .iter()
+        .filter(|r| r.subject.task_op.as_deref() == Some("stop_all"))
+        .map(|r| {
+            (
+                r.action.clone(),
+                r.outcome.result.clone(),
+                r.outcome.reason.clone(),
+            )
+        })
+        .collect()
+}
+
+fn closed_as(w: &World, id: &TaskId) -> (TaskState, Option<TaskClose>) {
+    let rec = w.store().record(id).expect("the record is kept");
+    (rec.state, rec.close)
+}
+
+#[tokio::test]
+async fn a_permit_under_session_task_alone_or_under_session_prompt_alone_admits_stop_all_and_a_role_with_neither_is_refused(
+) {
+    for (tag, roles, admitted) in [
+        ("stopall_task", STOP_ALL_TASK, Some("session.task")),
+        ("stopall_prompt", STOP_ALL_PROMPT, Some("session.prompt")),
+        ("stopall_neither", STOP_ALL_NEITHER, None),
+    ] {
+        let w = world_in(tag, "user", roles, PLAIN, PLAIN);
+        let t = w.mine("hobi");
+        w.working(&t);
+        let records = Records::new(0);
+        let answer = w.ask_with(Verb::StopAll, &records).await;
+        let said = stop_all_records(&records);
+        match admitted {
+            Some(action) => {
+                let all = stopped_all(&answer);
+                assert_eq!((all.stopped, all.dropped, all.aborted), (1, 0, 0), "{tag}");
+                assert_eq!(
+                    closed_as(&w, &t),
+                    (TaskState::Closed, Some(TaskClose::Stopped))
+                );
+                assert_eq!(
+                    said.iter()
+                        .map(|(a, r, _)| (a.as_str(), r.as_str()))
+                        .collect::<Vec<_>>(),
+                    [(action, "permit"), (action, "permit")],
+                    "{tag}: {said:?}"
+                );
+            }
+            None => {
+                assert!(unauthorized(&answer), "{tag}: {answer:?}");
+                assert_eq!(closed_as(&w, &t), (TaskState::Working, None));
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert_eq!(
+                    (said[0].0.as_str(), said[0].1.as_str()),
+                    ("session.prompt", "deny")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_all_never_reaches_another_uids_work() {
+    let w = world("stopall_other", "user", true);
+    let mine = w.mine("hobi");
+    let theirs = w.anothers("suga");
+    w.working(&mine);
+    w.working(&theirs);
+    let all = stopped_all(&w.ask(Verb::StopAll).await);
+    assert_eq!(all.stopped, 1);
+    assert_eq!(
+        closed_as(&w, &mine),
+        (TaskState::Closed, Some(TaskClose::Stopped))
+    );
+    assert_eq!(closed_as(&w, &theirs), (TaskState::Working, None));
+    let desired = &*w.agents.desired;
+    assert!(maknae_kernel::CutLog::stops_person(desired, w.me, 0));
+    assert!(!maknae_kernel::CutLog::stops_person(desired, another(), 0));
+}
+
+#[tokio::test]
+async fn an_agents_stop_all_is_refused_and_stops_nothing() {
+    let w = world("stopall_agent", "user", true);
+    let mine = w.mine("hobi");
+    w.working(&mine);
+    let records = Records::new(0);
+    let raw = w.agent_raw("hobi", Verb::StopAll, None, &records).await;
+    let mut cursor = &raw[..];
+    let frame = common::read_answer(&mut cursor, 1 << 20)
+        .await
+        .expect("one frame");
+    let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&resp.result), "{:?}", resp.result);
+    assert_eq!(
+        stop_all_records(&records)
+            .into_iter()
+            .map(|(_, r, why)| (r, why))
+            .collect::<Vec<_>>(),
+        [("deny".to_string(), "not a person".to_string())]
+    );
+    assert_eq!(closed_as(&w, &mine), (TaskState::Working, None));
+    let desired = &*w.agents.desired;
+    assert!(!maknae_kernel::CutLog::stops_person(
+        desired,
+        HOBI_UID,
+        u64::MAX
+    ));
+    assert!(!maknae_kernel::CutLog::stops_person(desired, w.me, 0));
+}
+
+#[tokio::test]
+async fn a_new_submission_and_a_new_launch_right_after_the_reply_are_admitted() {
+    let w = world("stopall_after", "user", true);
+    w.agents
+        .desired
+        .reconcile([maknae_kernel::desired::Component::Egress].into());
+    let before = w.submit("hobi", "before").await;
+    let all = stopped_all(&w.ask(Verb::StopAll).await);
+    assert_eq!(all.dropped, 1);
+    assert!(all.applied, "a member with no session is not waited for");
+    let owed = w
+        .agents
+        .desired
+        .member(&maknae_kernel::desired::Component::Egress)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .any(
+            |r| matches!(r, maknae_proto::desired::Resource::UserWork { uid, .. } if *uid == w.me),
+        );
+    assert!(owed, "the member is still owed the stop");
+    let after = w.submit("hobi", "after").await;
+    assert_eq!(
+        closed_as(&w, &before),
+        (TaskState::Closed, Some(TaskClose::Dropped))
+    );
+    assert_eq!(w.store().record(&after).unwrap().state, TaskState::Queued);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_all_a_connected_member_has_not_applied_is_answered_not_applied_at_the_bound() {
+    let w = world("stopall_unapplied", "user", true);
+    let egress = maknae_kernel::desired::Component::Egress;
+    w.agents.desired.reconcile([egress.clone()].into());
+    w.agents.desired.connect_for_test(&[egress].into());
+    let began = tokio::time::Instant::now();
+    let all = stopped_all(&w.ask(Verb::StopAll).await);
+    assert!(!all.applied);
+    assert!(
+        began.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+type StopAllPdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
+
+/// Permits a person's `stop_all` under either action with an obligation the kernel cannot honour.
+struct ObligesStopAll(Arc<StopAllPdp>);
+
+impl ObligesStopAll {
+    fn decided(&self, req: &maknae_security::Request) -> maknae_security::Decided {
+        let stop_all = matches!(
+            req.context.0.get(maknae_security::CONTEXT_TASK_OP),
+            Some(maknae_security::AttrValue::Str(op)) if op == "stop_all"
+        );
+        if !stop_all {
+            return maknae_security::Authorizer::decide_cited(&*self.0, req);
+        }
+        let obligation = |id: &str| maknae_security::Obligation {
+            id: id.into(),
+            params: maknae_security::Attributes::new(),
+        };
+        maknae_security::Decided {
+            verdict: maknae_security::Verdict::Permit {
+                obligations: vec![obligation("audit"), obligation("sentinel-881-ob")],
+            },
+            role: Some("user"),
+            rule: None,
+        }
+    }
+}
+
+impl maknae_security::Authorizer for ObligesStopAll {
+    fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
+        self.decided(req).verdict
+    }
+    fn decide_reporting_role(
+        &self,
+        req: &maknae_security::Request,
+    ) -> (maknae_security::Verdict, Option<&'static str>) {
+        let d = self.decided(req);
+        (d.verdict, d.role)
+    }
+    fn decide_cited(&self, req: &maknae_security::Request) -> maknae_security::Decided {
+        self.decided(req)
+    }
+    fn decide_cited_all(&self, reqs: &[maknae_security::Request]) -> Vec<maknae_security::Decided> {
+        reqs.iter().map(|r| self.decided(r)).collect()
+    }
+    fn subjects(&self) -> Option<Vec<maknae_security::SubjectBinding>> {
+        self.0.subjects()
+    }
+    fn backend_name(&self) -> String {
+        self.0.backend_name()
+    }
+}
+
+impl maknae_kernel::CatalogNow for ObligesStopAll {
+    fn catalog_now(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Result<
+        Arc<maknae_authz_basic::catalog::SubjectCatalog>,
+        maknae_authz_basic::catalog::CatalogError,
+    > {
+        self.0.catalog_now(uid, forges)
+    }
+    fn catalog_stamp(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Option<maknae_proto::CatalogDigest> {
+        self.0.catalog_stamp(uid, forges)
+    }
+    fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
+        self.0.forge_credentials(agent_uid)
+    }
+}
+
+impl maknae_kernel::SensitiveNow for ObligesStopAll {
+    fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
+        self.0.sensitive_now()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_all_permitted_only_with_an_obligation_the_kernel_cannot_honour_stops_nothing() {
+    let w = world("stopall_obliged", "user", true);
+    let t = w.mine("hobi");
+    w.working(&t);
+    let records = Records::new(0);
+    let (session, gate) = w.person_session();
+    let raw = {
+        let _shared = STORE.read().await;
+        w.serve_as(
+            Arc::new(ObligesStopAll(Arc::clone(&w.pdp))),
+            session,
+            gate,
+            request_body(Verb::StopAll, None),
+            &records,
+            None,
+            w.wiring(),
+        )
+        .await
+    };
+    let mut cursor = &raw[..];
+    let frame = common::read_answer(&mut cursor, 1 << 20)
+        .await
+        .expect("one frame");
+    let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&resp.result), "{:?}", resp.result);
+    assert_eq!(
+        stop_all_records(&records),
+        [(
+            "session.prompt".to_string(),
+            "deny".to_string(),
+            "unhonorable obligation: sentinel-881-ob".to_string()
+        )]
+    );
+    assert_eq!(closed_as(&w, &t), (TaskState::Working, None));
+    assert!(!maknae_kernel::CutLog::stops_person(
+        &*w.agents.desired,
+        w.me,
+        0
+    ));
+}

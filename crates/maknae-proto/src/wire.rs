@@ -842,6 +842,8 @@ pub enum Verb {
     TaskDrop {
         task: crate::TaskRef,
     },
+    /// Stops all of the caller's own work; decided as `session.task`, else as `session.prompt`.
+    StopAll,
     /// `task`, when set, narrows the page and the acknowledgement to that one task.
     TaskCollect {
         agent: String,
@@ -992,6 +994,7 @@ pub enum Payload {
     TaskAccepted(crate::TaskView),
     TaskState(crate::TaskView),
     TaskAcknowledged(crate::TaskView),
+    StoppedAll(crate::StoppedAllView),
     TaskList(crate::TaskPage),
     TaskReports(crate::TaskReportPage),
     TaskDelivered(crate::TaskDelivery),
@@ -1776,6 +1779,7 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -1887,6 +1891,7 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::AgentList { .. }
         | Verb::BoardManage { .. }
         | Verb::ToolReattach { .. } => FrameClass::Control,
@@ -1982,6 +1987,7 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
             Payload::TaskAccepted(v) | Payload::TaskState(v) | Payload::TaskAcknowledged(v) => {
                 released(v)
             }
+            Payload::StoppedAll(v) => released(v),
             Payload::TaskList(v) => released(v),
             Payload::TaskReports(v) => released(v),
             Payload::TaskDelivered(v) => released(v),
@@ -5053,6 +5059,7 @@ mod tests {
                 },
                 Verb::TaskStop { task: task.clone() },
                 Verb::TaskDrop { task },
+                Verb::StopAll,
                 Verb::TaskCollect {
                     agent: "hobi".into(),
                     after: None,

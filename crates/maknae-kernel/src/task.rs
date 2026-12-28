@@ -144,6 +144,27 @@ pub trait CutLog: Send + Sync {
 
     /// Whether a person's stop held for `uid` covers work stamped at `since`.
     fn stops_person(&self, uid: u32, since: u64) -> bool;
+
+    /// Enters `uid`'s stop of their work with `cuts` and publishes it; stores nothing.
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: std::time::Duration,
+        by: Initiator,
+    ) -> crate::desired::PersonStop;
+}
+
+/// What a person's stop of all their work did to their tasks, and the generation it was
+/// published at to each component the person's work reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoppedAll {
+    pub stopped: u32,
+    pub dropped: u32,
+    pub aborted: u32,
+    pub due: BTreeMap<crate::desired::Component, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1513,6 +1534,12 @@ impl TaskStore {
             held.owe(id, format!("the cut is not stored: {why}"));
             return false;
         }
+        self.close_written(id, &prior, close, hot)
+    }
+
+    /// Writes `prior` closed as `close`, its cut already stored; memory follows only a synced
+    /// write. The caller holds the writer.
+    fn close_written(&self, id: &TaskId, prior: &TaskRecord, close: TaskClose, hot: Hot) -> bool {
         let written = self.issue_report(&prior.tasker).and_then(|rseq| {
             let mut next = prior.clone();
             next.state = TaskState::Closed;
@@ -1521,7 +1548,7 @@ impl TaskStore {
             next.report = Some((SecretText::new(String::new()), self.clock.now_secs()));
             next.actions = hot.actions;
             next.last_action = hot.last_action;
-            self.write(&next, Some(&prior)).map(|()| next)
+            self.write(&next, Some(prior)).map(|()| next)
         });
         let mut held = self.held();
         match written {
@@ -2859,6 +2886,96 @@ impl TaskStore {
         )?;
         let view = self.view_of(&self.held(), &next);
         Ok(view)
+    }
+
+    /// Stops every task whose chain `uid` roots: a working one is closed `Stopped`, a queued or
+    /// held one `Dropped`, a submission not yet confirmed is withdrawn, and a reported or closed
+    /// one is left. The person's stop of the rest of their work enters with the cuts, and no
+    /// record leaves `Working` before the transition that carries them has persisted.
+    pub fn stop_all_of(
+        &self,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        by: Initiator,
+        life: std::time::Duration,
+    ) -> Result<StoppedAll, TaskRefusal> {
+        let Some(log) = &self.cut_log else {
+            return Err(TaskRefusal::Unavailable(
+                "not done: no control state holds the stop".into(),
+            ));
+        };
+        let _w = self.writing();
+        let root = RootTasker::Person { uid };
+        let (cuts, working, ended, pending) = {
+            let mut held = self.held();
+            let mine: Vec<(TaskId, TaskState, bool)> = held
+                .tasks
+                .iter()
+                .filter(|(_, r)| r.root == root)
+                .map(|(id, r)| (*id, r.state, r.pending))
+                .collect();
+            let (mut cuts, mut working, mut ended, mut pending) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (id, state, unconfirmed) in mine {
+                if unconfirmed {
+                    pending.push(id);
+                    continue;
+                }
+                match state {
+                    TaskState::Working => {
+                        held.holding.remove(&id);
+                        held.hold_said.remove(&id);
+                        held.closing.insert(id, TaskClose::Stopped);
+                        cuts.extend(held.working_cut(&id, CutCause::Close(TaskClose::Stopped), by));
+                        working.push(id);
+                    }
+                    TaskState::Queued | TaskState::Held => ended.push(id),
+                    TaskState::Reported | TaskState::Closed => {}
+                }
+            }
+            (cuts, working, ended, pending)
+        };
+        let stop = log.stop_person(self, view, uid, &cuts, life, by);
+        self.bump();
+        log.store(&cuts).map_err(|why| {
+            TaskRefusal::Unavailable(format!("{OUTCOME_UNKNOWN}the stop is not stored: {why}"))
+        })?;
+        let aborted = pending.iter().filter(|id| self.withdraw_locked(id)).count();
+        let mut left = 0usize;
+        let mut close = |ids: &[TaskId], close: TaskClose| {
+            ids.iter()
+                .filter(|id| {
+                    let (prior, hot) = {
+                        let mut held = self.held();
+                        held.holding.remove(id);
+                        held.hold_said.remove(id);
+                        if held.live(id).is_some_and(|r| r.state == TaskState::Queued) {
+                            held.closing.insert(**id, close);
+                        }
+                        let hot = held.hot.get(id).copied().unwrap_or_default();
+                        (held.live(id).cloned(), hot)
+                    };
+                    let closed = prior.is_some_and(|p| self.close_written(id, &p, close, hot));
+                    left += usize::from(!closed);
+                    closed
+                })
+                .count()
+        };
+        let stopped = close(&working, TaskClose::Stopped);
+        let dropped = close(&ended, TaskClose::Dropped);
+        self.bump();
+        if left > 0 {
+            return Err(TaskRefusal::Unavailable(format!(
+                "{OUTCOME_UNKNOWN}{left} of the person's tasks are left to a later store write"
+            )));
+        }
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Ok(StoppedAll {
+            stopped: count(stopped),
+            dropped: count(dropped),
+            aborted: count(aborted),
+            due: stop.due,
+        })
     }
 
     /// Withdraws a queued task `by` reaches. Answered once the record is durably pending or

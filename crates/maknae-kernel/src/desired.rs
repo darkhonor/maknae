@@ -545,10 +545,6 @@ impl Inner {
 
     /// Enters `uid`'s stop through the revision last stamped, owed by every held component its
     /// work reaches; it replaces an earlier one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the stop-all verb (#881) calls it")
-    )]
     fn enter_person(&mut self, uid: u32, retire_at: u64, by: Initiator) -> u64 {
         let through = self.since;
         let owed = self
@@ -648,6 +644,15 @@ impl Desired {
         Ok(d)
     }
 
+    /// `members` tracked and each one's session open, as their links make them.
+    #[cfg(any(test, feature = "hermetic-test-seam"))]
+    pub fn connect_for_test(&self, members: &BTreeSet<Component>) {
+        self.status.track(members);
+        for c in members {
+            self.opened(c, true);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_open(&self, c: &Component) -> bool {
         self.lock().published.get(c).is_some_and(|p| p.open)
@@ -684,6 +689,17 @@ impl Desired {
                 .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
                 .collect()
         };
+        self.applied_within(&due, within).await;
+        guard
+    }
+
+    /// Waits, at most `within`, until each component in `due` with an open session, and not
+    /// lost, has applied the generation named; whether every one had.
+    pub(crate) async fn applied_within(
+        &self,
+        due: &BTreeMap<Component, u64>,
+        within: Duration,
+    ) -> bool {
         let settled = || {
             let inner = self.lock();
             due.iter().all(|(c, g)| {
@@ -694,7 +710,7 @@ impl Desired {
                     || self.status.lost(c) != Some(false)
             })
         };
-        let _ = tokio::time::timeout(within, async {
+        tokio::time::timeout(within, async {
             loop {
                 let applied = self.applied.notified();
                 if settled() {
@@ -703,8 +719,8 @@ impl Desired {
                 applied.await;
             }
         })
-        .await;
-        guard
+        .await
+        .is_ok()
     }
 
     /// One per kernel run: never stored, never 0.
@@ -903,10 +919,6 @@ impl Desired {
     /// after it. The entry and `cuts` enter under one hold of the lock, the components are
     /// published, then `retire_at` moves later if the clock now reads later. Nothing is
     /// committed here: the caller's [`CutLog::store`] commits it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the stop-all verb (#881) calls it")
-    )]
     pub(crate) fn stop_person(
         &self,
         tasks: &TaskStore,
@@ -1263,6 +1275,18 @@ impl CutLog for Desired {
             .work
             .get(&uid)
             .is_some_and(|e| since <= e.through)
+    }
+
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: Initiator,
+    ) -> PersonStop {
+        Desired::stop_person(self, tasks, view, uid, cuts, life, by)
     }
 }
 

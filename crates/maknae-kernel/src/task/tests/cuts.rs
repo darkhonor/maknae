@@ -68,6 +68,21 @@ impl CutLog for Recorder {
     fn stops_person(&self, _: u32, _: u64) -> bool {
         false
     }
+
+    fn stop_person(
+        &self,
+        _: &TaskStore,
+        _: &dyn EnrollmentView,
+        _: u32,
+        _: &[NewCut],
+        _: std::time::Duration,
+        _: Initiator,
+    ) -> crate::desired::PersonStop {
+        crate::desired::PersonStop {
+            through: 0,
+            due: BTreeMap::new(),
+        }
+    }
 }
 
 struct Fx {
@@ -92,7 +107,7 @@ fn fx() -> Fx {
     }
 }
 
-fn on_disk(blobs: &MemTaskBlobs, task: &TaskId) -> Option<TaskState> {
+pub(super) fn on_disk(blobs: &MemTaskBlobs, task: &TaskId) -> Option<TaskState> {
     blobs.records().get(&name_of(task)).map(|b| {
         ciborium::from_reader::<TaskRecord, _>(b.as_slice())
             .unwrap()
@@ -1154,4 +1169,24 @@ fn run_now_reads_an_ended_parent_with_no_mark_as_closed() {
     assert_eq!(again.record(&t2).unwrap().state, TaskState::Working);
     assert_eq!(again.hold_mark(&t2), None);
     assert_eq!(again.run_now(&t2, 0), RunNow::Closed);
+}
+
+#[test]
+fn a_stop_all_stores_each_cut_while_its_task_is_still_working_on_disk() {
+    let f = fx();
+    let working = working_task(&f.store, Tasker::Uid(BOB));
+    let all = f
+        .store
+        .stop_all_of(
+            &three(),
+            BOB,
+            Initiator::Person,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(all.stopped, 1);
+    assert_eq!(f.log.stored(&working), [Some(TaskState::Working)]);
+    assert_eq!(f.log.seen()[0].0.cause, stopped());
+    assert_eq!(f.log.seen()[0].0.by, Initiator::Person);
+    assert_eq!(on_disk(&f.blobs, &working), Some(TaskState::Closed));
 }

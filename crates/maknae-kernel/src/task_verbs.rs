@@ -87,6 +87,7 @@ pub(crate) enum TaskVerb<'a> {
     },
     Stop(TaskId),
     Drop(TaskId),
+    StopAll,
     Collect {
         agent: &'a str,
         after: Option<u64>,
@@ -128,6 +129,7 @@ pub(crate) fn task_verb(verb: &Verb) -> Option<TaskVerb<'_>> {
         }),
         Verb::TaskStop { task } => Some(TaskVerb::Stop(task.to_id())),
         Verb::TaskDrop { task } => Some(TaskVerb::Drop(task.to_id())),
+        Verb::StopAll => Some(TaskVerb::StopAll),
         Verb::TaskCollect { agent, after, task } => Some(TaskVerb::Collect {
             agent,
             after: after.as_ref().map(TaskCursor::seq),
@@ -233,6 +235,7 @@ impl TaskVerb<'_> {
             | TaskVerb::Collect { .. }
             | TaskVerb::Claim { .. }
             | TaskVerb::Report { .. }
+            | TaskVerb::StopAll
             | TaskVerb::Agents { .. } => None,
         }
     }
@@ -248,6 +251,7 @@ impl TaskVerb<'_> {
             | TaskVerb::Drop(_)
             | TaskVerb::Claim { .. }
             | TaskVerb::Report { .. }
+            | TaskVerb::StopAll
             | TaskVerb::Agents { .. } => None,
         }
     }

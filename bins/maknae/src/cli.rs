@@ -723,6 +723,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::TaskAccepted(_) => "task accepted",
         Payload::TaskState(_) => "task state",
         Payload::TaskAcknowledged(_) => "task acknowledged",
+        Payload::StoppedAll(_) => "stop of all work",
         Payload::TaskList(_) => "task list",
         Payload::TaskReports(_) => "task reports",
         Payload::TaskDelivered(_) => "task delivery",
@@ -1797,6 +1798,7 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::TaskAccepted(_))
         | (v, p @ Payload::TaskState(_))
         | (v, p @ Payload::TaskAcknowledged(_))
+        | (v, p @ Payload::StoppedAll(_))
         | (v, p @ Payload::TaskList(_))
         | (v, p @ Payload::TaskReports(_))
         | (v, p @ Payload::TaskDelivered(_))

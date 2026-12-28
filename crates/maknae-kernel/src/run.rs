@@ -572,10 +572,6 @@ fn handler_drain_bound(
 /// The longest a unit of work stamped before a person's stop can outlive it: a signed launch
 /// and a tool's proxy grant last to the obligation's deadline, a web grant `web_timeout_ms`, and
 /// a connection [`handler_drain_bound`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the stop-all verb (#881) calls it")
-)]
 pub(crate) fn longest_unit_life(
     cfg: &TransportConfig,
     egress_deadline: Duration,
@@ -1814,6 +1810,12 @@ async fn serve_connection<S, E, P>(
             peer_dir,
             caller: crate::task_verbs::caller(&stamp, peer_uid),
             text_max: cfg.prompt_max_bytes,
+            stop_life: longest_unit_life(
+                &cfg,
+                egress.deadline(),
+                live.reach().deadline_ms(),
+                agents.web.as_ref().map(|w| w.timeout_ms),
+            ),
         };
         serve_task_verb(
             &mut stream,
@@ -5471,6 +5473,16 @@ struct TaskCtx<'a> {
     peer_dir: Option<std::path::PathBuf>,
     caller: maknae_proto::Tasker,
     text_max: usize,
+    stop_life: Duration,
+}
+
+/// Whether a stop-all's verdict admits it: a permit whose obligations are discharged.
+fn stop_all_admitted(verdict: maknae_security::Verdict) -> Result<(), String> {
+    match finalize(verdict) {
+        Decision::Deny { reason } => Err(reason),
+        Decision::Permit { obligations } => discharge_plan(&obligations)
+            .map_err(|unhonorable| format!("unhonorable obligation: {}", unhonorable.0)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5674,6 +5686,89 @@ async fn serve_task_verb<S, E, P>(
         trail
             .deliver(stream, &outcome, Payload::Agents(page), None, None, action)
             .await;
+        return;
+    }
+
+    if let TaskVerb::StopAll = asked {
+        if tasks.channel_agent.is_some() {
+            let rec = stamped(trail.record(action, "deny", "not a person", "unauthorized"));
+            trail.unauthorized(stream, &rec).await;
+            return;
+        }
+        let (_, _, generation) = live.admission();
+        let mut sec_req = build_authz_request(verb, trail.uid, None, lane, None, None, stamp);
+        let mut settled = action;
+        let (mut verdict, mut role, mut rule) =
+            decide_bounded(authorizer, live, sec_req.clone(), generation, timeout).await;
+        let mut admitted = stop_all_admitted(verdict);
+        if admitted.is_err() {
+            settled = maknae_config::Action::SessionPrompt.as_str();
+            sec_req.action = maknae_security::Action(settled.into());
+            (verdict, role, rule) =
+                decide_bounded(authorizer, live, sec_req, generation, timeout).await;
+            admitted = stop_all_admitted(verdict);
+        }
+        let decided = |result: &str, reason: &str, posture: &str| {
+            decision_record(
+                stamped(trail.record(settled, result, reason, posture)),
+                role,
+                rule.as_ref(),
+            )
+        };
+        if let Err(reason) = admitted {
+            trail
+                .unauthorized(stream, &decided("deny", &reason, "unauthorized"))
+                .await;
+            return;
+        }
+        let intent = decided("permit", "intent recorded", "authorized");
+        if !trail.record_bounded(&intent).await {
+            return;
+        }
+        let (s, view, uid, life) = (
+            Arc::clone(store),
+            Arc::clone(&tasks.agents.view),
+            trail.uid,
+            tasks.stop_life,
+        );
+        let deadline = tokio::time::Instant::now() + timeout;
+        let done = crate::task::offload(uid, deadline, move || {
+            s.stop_all_of(&*view, uid, crate::desired::Initiator::Person, life)
+        })
+        .await;
+        match done {
+            Ok(all) => {
+                let applied = tasks
+                    .agents
+                    .desired
+                    .applied_within(&all.due, REMOVAL_APPLIED_WITHIN)
+                    .await;
+                let said = format!(
+                    "stopped {}, dropped {}, withdrew {}, {}",
+                    all.stopped,
+                    all.dropped,
+                    all.aborted,
+                    match applied {
+                        true => "applied by every component",
+                        false => "not yet applied by every component",
+                    }
+                );
+                let outcome = trail.outcome(&intent, &said, "authorized");
+                let payload = Payload::StoppedAll(maknae_proto::StoppedAllView {
+                    stopped: all.stopped,
+                    dropped: all.dropped,
+                    aborted: all.aborted,
+                    applied,
+                });
+                trail
+                    .deliver(stream, &outcome, payload, role, rule.as_ref(), settled)
+                    .await;
+            }
+            Err(r) => {
+                let outcome = trail.outcome(&intent, &r.to_string(), refusal_posture(&r));
+                trail.unauthorized(stream, &outcome).await;
+            }
+        }
         return;
     }
 
@@ -6284,7 +6379,7 @@ async fn serve_task_verb<S, E, P>(
             )
             .await;
         }
-        TaskVerb::Submit { .. } | TaskVerb::Agents { .. } => {
+        TaskVerb::Submit { .. } | TaskVerb::Agents { .. } | TaskVerb::StopAll => {
             trail
                 .unauthorized(
                     stream,
@@ -7455,9 +7550,13 @@ impl AgentAdmission {
 
     #[cfg(any(test, feature = "hermetic-test-seam"))]
     pub fn none() -> Self {
+        let desired = crate::desired::Desired::in_memory(1).expect("an empty store opens");
         AgentAdmission {
             view: Arc::new(crate::enrollment::FixedEnrollment(Default::default())),
-            tasks: Arc::new(crate::task::TaskStore::new()),
+            tasks: Arc::new(
+                crate::task::TaskStore::new()
+                    .with_cut_log(Arc::clone(&desired) as Arc<dyn crate::task::CutLog>),
+            ),
             signer: Arc::new(crate::task::UnverifiedSigner),
             banner: Banner::default(),
             reach: crate::egress_socket::no_reach("no egress socket in this test"),
@@ -7475,7 +7574,7 @@ impl AgentAdmission {
             },
             launches: Arc::default(),
             launching: Default::default(),
-            desired: crate::desired::Desired::in_memory(1).expect("an empty store opens"),
+            desired,
             crl: maknae_vault::Crl::none(),
             liveness: Default::default(),
         }
@@ -26042,6 +26141,48 @@ mod graph_writer_tests {
         fn stops_person(&self, uid: u32, since: u64) -> bool {
             self.desired.stops_person(uid, since)
         }
+
+        fn stop_person(
+            &self,
+            tasks: &crate::task::TaskStore,
+            view: &dyn crate::enrollment::EnrollmentView,
+            uid: u32,
+            cuts: &[NewCut],
+            life: Duration,
+            by: crate::desired::Initiator,
+        ) -> crate::desired::PersonStop {
+            self.desired.stop_person(tasks, view, uid, cuts, life, by)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_transition_of_a_stop_all_is_the_persons_and_the_graph_holds_it_all_when_the_reply_goes_out(
+    ) {
+        let fx = Fx::with_baseline("writer-stop-all").await;
+        let (a, b) = (working(&fx), working(&fx));
+        let from = intents(&fx).len();
+        let tasks = Arc::clone(&fx.reloader.tasks);
+        let all = tokio::task::spawn_blocking(move || {
+            tasks.stop_all_of(
+                &crate::enrollment::FixedEnrollment(Default::default()),
+                TASKER,
+                Initiator::Person,
+                Duration::from_secs(60),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(all.stopped, 2);
+        let layer = control(&fx);
+        assert!(layer.cuts.contains_key(&a.0) && layer.cuts.contains_key(&b.0));
+        assert!(layer.person_stops.contains_key(&TASKER));
+        let said = intents(&fx)[from..].to_vec();
+        assert!(!said.is_empty());
+        assert!(
+            said.iter().all(|r| r == "intent recorded (person)"),
+            "{said:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

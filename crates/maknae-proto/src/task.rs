@@ -825,6 +825,37 @@ pub enum TaskClose {
     ParentEnded,
 }
 
+/// What a person's stop of all their own work did: tasks closed `Stopped`, tasks closed
+/// `Dropped`, submissions withdrawn, and whether every connected component applied the stop
+/// before the reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoppedAllView {
+    pub stopped: u32,
+    pub dropped: u32,
+    pub aborted: u32,
+    pub applied: bool,
+}
+
+impl Whole for StoppedAllView {
+    const FIELDS: () = {
+        if let Some(Self {
+            stopped,
+            dropped,
+            aborted,
+            applied,
+        }) = None::<&Self>
+        {
+            // Counts of the caller's own tasks and submissions, never an id or a text.
+            let _: &&u32 = &stopped;
+            let _: &&u32 = &dropped;
+            let _: &&u32 = &aborted;
+            // Whether the components the caller's work reaches confirmed the stop in time.
+            let _: &&bool = &applied;
+        }
+    };
+}
+
 /// `reach` holds one summary per binding, or none for a task sealed before reach existed.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(try_from = "TaskViewWire")]
@@ -1941,6 +1972,7 @@ mod tests {
             },
             Verb::TaskStop { task: task_ref() },
             Verb::TaskDrop { task: task_ref() },
+            Verb::StopAll,
             Verb::TaskCollect {
                 agent: "hobi".into(),
                 after: Some(TaskCursor::from_seq(0)),
@@ -1991,6 +2023,12 @@ mod tests {
             Payload::TaskAccepted(task_view()),
             Payload::TaskState(closed),
             Payload::TaskAcknowledged(task_view()),
+            Payload::StoppedAll(StoppedAllView {
+                stopped: u32::MAX,
+                dropped: 2,
+                aborted: 1,
+                applied: true,
+            }),
             Payload::TaskList(TaskPage {
                 entries: vec![task_view()],
                 next: Some(TaskCursor::from_seq(1)),
@@ -2251,6 +2289,7 @@ mod tests {
                 | Verb::TaskList { .. }
                 | Verb::TaskStop { .. }
                 | Verb::TaskDrop { .. }
+                | Verb::StopAll
                 | Verb::AgentList { .. } => FrameClass::Control,
                 other => panic!("not a task verb: {other:?}"),
             };

@@ -4955,3 +4955,72 @@ async fn a_sealed_order_is_not_released_to_a_contained_person() {
         "{recs:?}"
     );
 }
+
+fn since_of(ob: &WireObligation) -> u64 {
+    match ob.params.get(maknae_proto::launch::SINCE) {
+        Some(WireAttr::Int(since)) => u64::try_from(*since).unwrap(),
+        other => panic!("no since: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_submission_and_a_new_launch_right_after_the_reply_are_admitted() {
+    let (_ca, signer) = ca_signer();
+    let fx = Fixture::with_rules(
+        "ti881-stop-all",
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.task\"]\n    permissions:\n      allow: [{GRANTS_771}]\n"
+        ),
+    )
+    .with_tools(common::TOOLS_771)
+    .with_signer(signer);
+    let runner = maknae_kernel::desired::Component::Runner(maknae_vault::Audience::People);
+    fx.admission().desired.reconcile([runner.clone()].into());
+    let launch = || in_conversation(argv_call("sentinel-771-open", &["build"]));
+    let (bytes, recs) = raw_answer(&fx, launch()).await;
+    let before = since_of(&permitted_launch(&decoded(&bytes).await, &recs));
+
+    let (bytes, _) = raw_answer(&fx, Verb::StopAll).await;
+    assert!(
+        matches!(
+            decoded(&bytes).await.result,
+            RespResult::Ok(Payload::StoppedAll(_))
+        ),
+        "the stop is answered"
+    );
+    let entry = fx
+        .admission()
+        .desired
+        .member(&runner)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .find_map(|r| match r {
+            maknae_proto::desired::Resource::UserWork { uid, .. } if *uid == fx.peer_uid => {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .expect("the runner still owes the stop");
+
+    let (bytes, recs) = raw_answer(&fx, launch()).await;
+    let after = since_of(&permitted_launch(&decoded(&bytes).await, &recs));
+    let scope = |since| maknae_proto::desired::WorkScope {
+        uid: fx.peer_uid,
+        agent: None,
+        task: None,
+        since,
+    };
+    assert!(scope(before)
+        .covering(std::slice::from_ref(&entry))
+        .is_some());
+    assert!(
+        scope(after)
+            .covering(std::slice::from_ref(&entry))
+            .is_none(),
+        "{before} {after} {entry:?}"
+    );
+}

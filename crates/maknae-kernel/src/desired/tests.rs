@@ -1602,3 +1602,79 @@ fn a_person_stop_is_published_to_each_component_their_work_reaches_and_named_due
     assert!(!d.stops_person(BOB, stop.through + 1));
     assert!(!d.stops_person(BOB + 1, 0));
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_reply_waits_for_connected_components_and_no_longer_than_the_bound() {
+    const BOUND: Duration = Duration::from_secs(2);
+    let (_mem, d) = fresh();
+    d.reconcile(bobs());
+    let (runner, helper, egress, proxy) = (
+        Component::Runner(Audience::People),
+        Component::PersonHelper(BOB),
+        Component::Egress,
+        Component::Proxy,
+    );
+    d.status().track(&bobs());
+    for _ in 0..maknae_proto::desired::CONTROL_MISSED_MAX {
+        for c in [&runner, &helper, &egress] {
+            d.status().exchanged(c);
+        }
+        d.status().tick();
+    }
+    assert_eq!(d.status().lost(&proxy), Some(true));
+    for c in [&runner, &egress, &proxy] {
+        d.opened(c, true);
+    }
+    let before: BTreeMap<Component, u64> = bobs()
+        .into_iter()
+        .map(|c| (c.clone(), d.generation(&c)))
+        .collect();
+    let stop = stop_bob(&d, &[]);
+    assert_eq!(stop.due.len(), 4, "{:?}", stop.due);
+    for (c, g) in &stop.due {
+        assert!(*g > before[c], "the entry alone is published to {c:?}");
+    }
+
+    d.acknowledged(&egress, &through(&d, &egress));
+    let began = tokio::time::Instant::now();
+    assert!(
+        !d.applied_within(&stop.due, BOUND).await,
+        "the runner is mute"
+    );
+    assert_eq!(began.elapsed(), BOUND);
+
+    let (applying, d2) = (runner.clone(), Arc::clone(&d));
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        d2.acknowledged(&applying, &through(&d2, &applying));
+    });
+    let began = tokio::time::Instant::now();
+    assert!(
+        d.applied_within(&stop.due, BOUND).await,
+        "the helper has no session and the proxy is lost"
+    );
+    assert_eq!(began.elapsed(), Duration::from_millis(300));
+    late.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_component_dropped_after_the_stop_is_not_waited_for() {
+    let (_mem, d) = fresh();
+    d.reconcile(bobs());
+    d.status().track(&bobs());
+    for c in bobs() {
+        d.opened(&c, true);
+    }
+    let stop = stop_bob(&d, &[]);
+    let rest: BTreeSet<Component> = bobs()
+        .into_iter()
+        .filter(|c| *c != Component::Egress)
+        .collect();
+    for c in &rest {
+        d.acknowledged(c, &through(&d, c));
+    }
+    d.reconcile(rest);
+    let began = tokio::time::Instant::now();
+    assert!(d.applied_within(&stop.due, Duration::from_secs(2)).await);
+    assert_eq!(began.elapsed(), Duration::ZERO);
+}

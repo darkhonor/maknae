@@ -225,6 +225,7 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -250,6 +251,7 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -336,6 +338,7 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         Verb::TaskList { .. } => Some("list"),
         Verb::TaskStop { .. } => Some("stop"),
         Verb::TaskDrop { .. } => Some("drop"),
+        Verb::StopAll => Some("stop_all"),
         Verb::TaskCollect { .. } => Some("collect"),
         Verb::TaskClaim { .. } => Some("claim"),
         Verb::TaskReport { .. } => Some("report"),
@@ -438,6 +441,7 @@ pub(crate) fn ordered(verb: Verb) -> Option<Ordered> {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -705,6 +709,7 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::TaskList { .. } => Action::SessionTask,
         Verb::TaskStop { .. } => Action::SessionTask,
         Verb::TaskDrop { .. } => Action::SessionTask,
+        Verb::StopAll => Action::SessionTask,
         Verb::TaskCollect { .. } => Action::SessionTask,
         Verb::TaskClaim { .. } => Action::SessionTask,
         Verb::TaskReport { .. } => Action::SessionTask,
