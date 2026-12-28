@@ -703,6 +703,7 @@ impl Links {
             older.notify_one();
         }
         self.settle(&mut held);
+        self.desired.opened(&Component::PersonHelper(uid), true);
         seat
     }
 

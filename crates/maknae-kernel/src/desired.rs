@@ -692,7 +692,7 @@ impl Desired {
     }
 
     /// Waits, at most `within`, until each component in `due` with an open session, and not
-    /// lost, has applied the generation named; whether every one had.
+    /// tracked as lost, has applied the generation named; whether every one had.
     pub(crate) async fn applied_within(
         &self,
         due: &BTreeMap<Component, u64>,
@@ -705,7 +705,7 @@ impl Desired {
                     .published
                     .get(c)
                     .is_none_or(|p| !p.open || p.applied >= *g)
-                    || self.status.lost(c) != Some(false)
+                    || self.status.lost(c) == Some(true)
             })
         };
         tokio::time::timeout(within, async {
@@ -919,12 +919,17 @@ impl Desired {
     ) -> PersonStop {
         let life = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
         let at = now();
-        let through = {
+        let (through, before) = {
             let mut inner = self.lock();
             for cut in cuts {
                 inner.insert(cut);
             }
-            inner.enter_person(uid, at.saturating_add(life), by)
+            let before: BTreeMap<Component, u64> = inner
+                .published
+                .iter()
+                .map(|(c, p)| (c.clone(), p.generation))
+                .collect();
+            (inner.enter_person(uid, at.saturating_add(life), by), before)
         };
         self.refresh_at(tasks, view, at);
         let due = {
@@ -932,8 +937,8 @@ impl Desired {
             inner
                 .held
                 .iter()
-                .filter(|c| project::routes_person(c, uid))
                 .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
+                .filter(|(c, g)| before.get(c) != Some(g))
                 .collect()
         };
         let later = now().saturating_add(life);

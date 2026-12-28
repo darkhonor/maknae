@@ -1772,3 +1772,44 @@ fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
     later.join().unwrap();
     assert_eq!(desired.published_for_test(), [Component::Proxy].into());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_mute_agents_runner_owed_a_persons_cut_has_not_applied_their_stop_at_the_bound() {
+    let (dial, mut rx) = Dial::new();
+    let runner = Component::Runner(Audience::Agents);
+    let k = kit(&[(runner.clone(), dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &runner).await;
+    assert_eq!(m.state().await.generation, 0);
+    k.cut(2);
+    assert!(m.state().await.generation > 0);
+    let stop = |cuts: &[NewCut]| {
+        crate::task::CutLog::stop_person(
+            &*k.desired,
+            &TaskStore::new(),
+            &*nobody(),
+            1000,
+            cuts,
+            Duration::from_secs(60),
+            crate::desired::Initiator::Person,
+        )
+    };
+    let untouched = stop(&[]);
+    assert!(!untouched.due.contains_key(&runner), "{:?}", untouched.due);
+    assert!(
+        k.desired
+            .applied_within(&untouched.due, Duration::from_secs(2))
+            .await,
+        "a stop that does not change the runner does not wait for it"
+    );
+    let stop = stop(&[cut_of(1)]);
+    assert!(stop.due.contains_key(&runner), "{:?}", stop.due);
+    assert!(
+        !k.desired
+            .applied_within(&stop.due, Duration::from_secs(2))
+            .await
+    );
+    let s = m.state().await;
+    m.ack(s.generation, Applied::Through(s.generation)).await;
+    assert!(k.desired.applied_within(&stop.due, WAIT).await);
+}

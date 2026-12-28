@@ -612,6 +612,70 @@ mod tests {
             .contains(&Component::PersonHelper(nobody())));
     }
 
+    /// A stop of `uid`'s work, and the components it is due at.
+    fn stop_of(links: &Links, uid: u32) -> std::collections::BTreeMap<Component, u64> {
+        crate::task::CutLog::stop_person(
+            &**links.desired(),
+            &crate::task::TaskStore::new(),
+            &crate::enrollment::FixedEnrollment(Default::default()),
+            uid,
+            &[],
+            Duration::from_secs(60),
+            crate::desired::Initiator::Person,
+        )
+        .due
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seated_helper_that_does_not_acknowledge_has_not_applied_its_persons_stop() {
+        let f = fixture();
+        let helper = as_helper(nobody());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            let due = stop_of(&f.links, nobody());
+            assert!(
+                due.contains_key(&Component::PersonHelper(nobody())),
+                "{due:?}"
+            );
+            assert!(
+                !f.links
+                    .desired()
+                    .applied_within(&due, Duration::from_secs(2))
+                    .await
+            );
+            drop(ours);
+        };
+        tokio::join!(serving, client);
+    }
+
+    #[tokio::test]
+    async fn a_seated_helper_that_acknowledges_has_applied_its_persons_stop() {
+        let f = fixture();
+        let helper = as_helper(nobody());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let client = async {
+            assert_eq!(state_of(&mut ours).await.generation, 0);
+            let due = stop_of(&f.links, nobody());
+            let generation = state_of(&mut ours).await.generation;
+            assert_eq!(
+                due.get(&Component::PersonHelper(nobody())),
+                Some(&generation)
+            );
+            up(&mut ours, &ack_of(&f.links, generation)).await;
+            assert!(
+                f.links
+                    .desired()
+                    .applied_within(&due, Duration::from_secs(20))
+                    .await
+            );
+            drop(ours);
+        };
+        tokio::join!(serving, client);
+    }
+
     #[tokio::test]
     async fn a_persons_helper_that_exits_is_not_reported_lost() {
         let f = fixture();
