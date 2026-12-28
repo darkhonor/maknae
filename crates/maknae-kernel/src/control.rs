@@ -714,9 +714,7 @@ where
         }
     };
     if kept && *last == Some(answered) {
-        if !may_respond_unrecorded(Exempt::UnchangedStatePoll) {
-            return Flow::End;
-        }
+        may_respond_unrecorded(Exempt::UnchangedStatePoll);
         agents.liveness.count(agent, Exempt::UnchangedStatePoll);
     } else {
         let rec = record((result, &reason, posture), Some(control.clone()));

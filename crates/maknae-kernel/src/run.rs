@@ -4420,9 +4420,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if !crate::handler::may_respond_unrecorded(why) {
-            return false;
-        }
+        crate::handler::may_respond_unrecorded(why);
         liveness.count(agent, why);
         self.reply(stream, payload, role, rule, action, catalog_digest, None)
             .await

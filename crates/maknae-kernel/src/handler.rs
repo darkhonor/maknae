@@ -551,9 +551,9 @@ pub enum Exempt {
 }
 
 /// The only release besides [`may_respond`]: a reply on the closed list, sent unrecorded.
-pub fn may_respond_unrecorded(why: Exempt) -> bool {
+pub fn may_respond_unrecorded(why: Exempt) {
     match why {
-        Exempt::UnchangedStatePoll | Exempt::IdleClaim | Exempt::LeaseRenewal => true,
+        Exempt::UnchangedStatePoll | Exempt::IdleClaim | Exempt::LeaseRenewal => {}
     }
 }
 
