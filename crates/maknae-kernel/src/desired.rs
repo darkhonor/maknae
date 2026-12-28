@@ -734,24 +734,31 @@ impl Desired {
         due: &BTreeMap<Component, u64>,
         within: Duration,
     ) -> bool {
-        self.settled_within(|| due.clone(), within).await
+        self.settled_within(
+            || due.clone(),
+            |c| self.status.lost(c) == Some(true),
+            within,
+        )
+        .await
     }
 
-    /// [`Desired::applied_within`] over what is owed for `uid`'s stop, read again at each
-    /// wake, so a component that comes to owe it during the wait is waited for too.
+    /// Whether, at most `within` later, each component with an open session has applied what
+    /// it owes of `uid`'s stop, read again at each wake. One tracked as lost with its session
+    /// still open has not.
     pub(crate) async fn person_applied_within(
         &self,
         tasks: &TaskStore,
         uid: u32,
         within: Duration,
     ) -> bool {
-        self.settled_within(|| self.owing_person(tasks, uid), within)
+        self.settled_within(|| self.owing_person(tasks, uid), |_| false, within)
             .await
     }
 
     async fn settled_within(
         &self,
         due: impl Fn() -> BTreeMap<Component, u64>,
+        excused: impl Fn(&Component) -> bool,
         within: Duration,
     ) -> bool {
         let settled = || {
@@ -762,7 +769,7 @@ impl Desired {
                     .published
                     .get(c)
                     .is_none_or(|p| !p.open || p.applied >= *g)
-                    || self.status.lost(c) == Some(true)
+                    || excused(c)
             })
         };
         tokio::time::timeout(within, async {

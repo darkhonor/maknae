@@ -1611,7 +1611,15 @@ async fn the_reply_waits_for_connected_components_and_no_longer_than_the_bound()
     );
     assert_eq!(began.elapsed(), BOUND);
 
-    let (applying, d2) = (runner.clone(), Arc::clone(&d));
+    d.acknowledged(&runner, &through(&d, &runner));
+    let began = tokio::time::Instant::now();
+    assert!(
+        !d.person_applied_within(&TaskStore::new(), BOB, BOUND).await,
+        "the proxy is lost and its session is open"
+    );
+    assert_eq!(began.elapsed(), BOUND);
+
+    let (applying, d2) = (proxy.clone(), Arc::clone(&d));
     let late = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
         d2.acknowledged(&applying, &through(&d2, &applying));
@@ -1619,7 +1627,7 @@ async fn the_reply_waits_for_connected_components_and_no_longer_than_the_bound()
     let began = tokio::time::Instant::now();
     assert!(
         d.person_applied_within(&TaskStore::new(), BOB, BOUND).await,
-        "the helper has no session and the proxy is lost"
+        "the helper has no session"
     );
     assert_eq!(began.elapsed(), Duration::from_millis(300));
     late.await.unwrap();
