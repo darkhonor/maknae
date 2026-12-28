@@ -5698,12 +5698,44 @@ async fn serve_task_verb<S, E, P>(
         let (_, _, generation) = live.admission();
         let mut sec_req = build_authz_request(verb, trail.uid, None, lane, None, None, stamp);
         let mut settled = action;
-        let (mut verdict, mut role, mut rule) =
-            decide_bounded(authorizer, live, sec_req.clone(), generation, timeout).await;
+        let (verdict, mut role, mut rule, faulted) = match decide_on(
+            &authz_decide_breaker(),
+            authorizer,
+            live,
+            sec_req.clone(),
+            generation,
+            timeout,
+        )
+        .await
+        {
+            Ok((v, role, rule)) => {
+                let faulted = maknae_security::undecided(&v);
+                (v, role, rule, faulted)
+            }
+            Err((reason, role)) => (
+                maknae_security::Verdict::Deny {
+                    reason: reason.into(),
+                },
+                role,
+                None,
+                true,
+            ),
+        };
         let mut admitted = stop_all_admitted(verdict);
+        if let (Err(reason), true) = (&admitted, faulted) {
+            let fault = decision_record(
+                stamped(trail.record(action, "deny", reason, "unauthorized")),
+                role,
+                rule.as_ref(),
+            );
+            if !trail.record_bounded(&fault).await {
+                return;
+            }
+        }
         if admitted.is_err() {
             settled = maknae_config::Action::SessionPrompt.as_str();
             sec_req.action = maknae_security::Action(settled.into());
+            let verdict;
             (verdict, role, rule) =
                 decide_bounded(authorizer, live, sec_req, generation, timeout).await;
             admitted = stop_all_admitted(verdict);

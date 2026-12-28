@@ -13733,17 +13733,46 @@ async fn a_stop_all_a_connected_member_has_not_applied_is_answered_not_applied_a
 
 type StopAllPdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
 
-/// Permits a person's `stop_all` under either action with an obligation the kernel cannot honour.
-struct ObligesStopAll(Arc<StopAllPdp>);
+/// How a person's `stop_all` is decided; every other request goes to the real PDP.
+enum Rig {
+    /// Permitted under either action with an obligation the kernel cannot honour.
+    Obliges,
+    /// `Indeterminate` under `session.task`.
+    Indeterminate,
+    /// A panic under `session.task`.
+    Panics,
+    /// Under `session.task`, no answer until the sender is dropped.
+    Blocks(std::sync::Mutex<std::sync::mpsc::Receiver<()>>),
+}
 
-impl ObligesStopAll {
+struct RiggedStopAll(Arc<StopAllPdp>, Rig);
+
+impl RiggedStopAll {
     fn decided(&self, req: &maknae_security::Request) -> maknae_security::Decided {
         let stop_all = matches!(
             req.context.0.get(maknae_security::CONTEXT_TASK_OP),
             Some(maknae_security::AttrValue::Str(op)) if op == "stop_all"
         );
+        let real = || maknae_security::Authorizer::decide_cited(&*self.0, req);
         if !stop_all {
-            return maknae_security::Authorizer::decide_cited(&*self.0, req);
+            return real();
+        }
+        let under_task = req.action.0 == "session.task";
+        match &self.1 {
+            Rig::Obliges => {}
+            Rig::Indeterminate if under_task => {
+                return maknae_security::Decided {
+                    verdict: maknae_security::Verdict::Indeterminate,
+                    role: Some("user"),
+                    rule: None,
+                }
+            }
+            Rig::Panics if under_task => panic!("sentinel-881-operand-panic"),
+            Rig::Blocks(until) if under_task => {
+                let _ = until.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                return real();
+            }
+            Rig::Indeterminate | Rig::Panics | Rig::Blocks(_) => return real(),
         }
         let obligation = |id: &str| maknae_security::Obligation {
             id: id.into(),
@@ -13759,7 +13788,7 @@ impl ObligesStopAll {
     }
 }
 
-impl maknae_security::Authorizer for ObligesStopAll {
+impl maknae_security::Authorizer for RiggedStopAll {
     fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
         self.decided(req).verdict
     }
@@ -13784,7 +13813,7 @@ impl maknae_security::Authorizer for ObligesStopAll {
     }
 }
 
-impl maknae_kernel::CatalogNow for ObligesStopAll {
+impl maknae_kernel::CatalogNow for RiggedStopAll {
     fn catalog_now(
         &self,
         uid: u32,
@@ -13807,7 +13836,7 @@ impl maknae_kernel::CatalogNow for ObligesStopAll {
     }
 }
 
-impl maknae_kernel::SensitiveNow for ObligesStopAll {
+impl maknae_kernel::SensitiveNow for RiggedStopAll {
     fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
         self.0.sensitive_now()
     }
@@ -13823,7 +13852,7 @@ async fn a_stop_all_permitted_only_with_an_obligation_the_kernel_cannot_honour_s
     let raw = {
         let _shared = STORE.read().await;
         w.serve_as(
-            Arc::new(ObligesStopAll(Arc::clone(&w.pdp))),
+            Arc::new(RiggedStopAll(Arc::clone(&w.pdp), Rig::Obliges)),
             session,
             gate,
             request_body(Verb::StopAll, None),
@@ -13933,4 +13962,117 @@ async fn a_connection_accepted_before_a_committed_stop_all_is_stopped_and_one_af
 
     let after = w.submit("hobi", "after").await;
     assert_eq!(w.store().record(&after).unwrap().state, TaskState::Queued);
+}
+
+#[tokio::test]
+async fn a_fault_at_the_first_decision_of_a_stop_all_is_recorded_before_the_second_permits_it() {
+    let (release, blocked) = std::sync::mpsc::channel();
+    for (tag, rig, why) in [
+        (
+            "stopall_indeterminate",
+            Rig::Indeterminate,
+            maknae_security::INDETERMINATE_BLOCKS,
+        ),
+        (
+            "stopall_panics",
+            Rig::Panics,
+            maknae_security::INDETERMINATE_BLOCKS,
+        ),
+        (
+            "stopall_blocks",
+            Rig::Blocks(std::sync::Mutex::new(blocked)),
+            "authorization decision timed out",
+        ),
+    ] {
+        let w = world_in(tag, "user", STOP_ALL_PROMPT, PLAIN, PLAIN);
+        let t = w.mine("hobi");
+        w.working(&t);
+        let records = Records::new(0);
+        let (session, gate) = w.person_session();
+        let raw = {
+            let _shared = STORE.read().await;
+            w.serve_as(
+                Arc::new(RiggedStopAll(Arc::clone(&w.pdp), rig)),
+                session,
+                gate,
+                request_body(Verb::StopAll, None),
+                &records,
+                None,
+                w.wiring(),
+            )
+            .await
+        };
+        let mut cursor = &raw[..];
+        let frame = common::read_answer(&mut cursor, 1 << 20)
+            .await
+            .expect("one frame");
+        let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+        assert!(
+            matches!(resp.result, RespResult::Ok(_)),
+            "{tag}: {:?}",
+            resp.result
+        );
+        let said = stop_all_records(&records);
+        assert_eq!(
+            said.iter()
+                .map(|(a, r, why)| (a.as_str(), r.as_str(), why.as_str()))
+                .take(2)
+                .collect::<Vec<_>>(),
+            [
+                ("session.task", "deny", why),
+                ("session.prompt", "permit", "intent recorded")
+            ],
+            "{tag}: {said:?}"
+        );
+        assert_eq!(said.len(), 3, "{tag}: {said:?}");
+        assert_eq!(
+            records.snapshot()[1].outcome.reason,
+            why,
+            "{tag}: the fault is the record after admission"
+        );
+        assert_eq!(
+            closed_as(&w, &t),
+            (TaskState::Closed, Some(TaskClose::Stopped))
+        );
+    }
+    drop(release);
+}
+
+#[tokio::test]
+async fn a_stop_all_whose_fault_record_cannot_be_written_stops_nothing() {
+    let w = world_in(
+        "stopall_fault_unrecorded",
+        "user",
+        STOP_ALL_PROMPT,
+        PLAIN,
+        PLAIN,
+    );
+    let t = w.mine("hobi");
+    w.working(&t);
+    let records = Records::new(2);
+    let (session, gate) = w.person_session();
+    let raw = {
+        let _shared = STORE.read().await;
+        w.serve_as(
+            Arc::new(RiggedStopAll(Arc::clone(&w.pdp), Rig::Indeterminate)),
+            session,
+            gate,
+            request_body(Verb::StopAll, None),
+            &records,
+            None,
+            w.wiring(),
+        )
+        .await
+    };
+    assert_eq!(
+        stop_all_records(&records),
+        [(
+            "session.task".to_string(),
+            "deny".to_string(),
+            maknae_security::INDETERMINATE_BLOCKS.to_string()
+        )],
+        "only the fault, whose append failed"
+    );
+    assert!(raw.is_empty(), "{raw:?}");
+    assert_eq!(closed_as(&w, &t), (TaskState::Working, None));
 }
