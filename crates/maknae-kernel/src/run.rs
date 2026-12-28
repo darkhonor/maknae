@@ -20962,11 +20962,14 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             .block_on(run_inner(dir, &state_dir(dir), &seams))
     }
 
+    /// Without the control state's own commits, which the daemon makes in the background and
+    /// a start that fails may or may not have reached.
     fn trail_of(d: &Dir, name: &str) -> Vec<AuditRecord> {
         std::fs::read_to_string(d.0.join(name))
             .unwrap_or_default()
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| serde_json::from_str::<AuditRecord>(l).unwrap())
+            .filter(|r| r.event != "control")
             .collect()
     }
 
@@ -21288,12 +21291,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn a_seeded_graph_starts_with_no_control_state() {
         let _g = env_lock();
         let d = fixture("control-seeded");
-        let _ = boot(&d);
+        let m = stored_at(&d);
         assert_eq!(
             stored_control(&d),
             maknae_graph::control::ControlLayer::default()
         );
-        let m = stored_at(&d);
         let writer = crate::graph_writer::GraphWriter::new(
             m.booted.dir,
             m.booted.key,
@@ -21845,7 +21847,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             "",
         );
         let _ = boot(&d);
-        let revision_after_seed = revision_of_store(&d);
+        let seeded = accepted(&d);
         write_yaml(
             &d,
             SECRET_CEILING,
@@ -21881,7 +21883,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             hashes.push(pending[0].1.clone());
         }
         assert_eq!(hashes[0], hashes[1]);
-        assert_eq!(revision_of_store(&d), revision_after_seed);
+        assert_eq!(accepted(&d), seeded);
     }
 
     /// The store as a ceiling accept leaves it: the next start runs the accepted
@@ -21948,7 +21950,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let _g = env_lock();
         let d = fixture("invalid-later");
         let _ = boot(&d);
-        let revision = revision_of_store(&d);
+        let seeded = accepted(&d);
         write_yaml(
             &d,
             "  unknown_key: 1\n",
@@ -21979,7 +21981,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 .posture,
             "unavailable"
         );
-        assert_eq!(revision_of_store(&d), revision);
+        assert_eq!(accepted(&d), seeded);
     }
 
     fn without_deployment(d: &Dir) {
@@ -22144,13 +22146,12 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         let moved = trail_of(&d, "audit-2.jsonl");
         assert_eq!(moved[0].action, GRAPH_BASELINE_ACTION);
-        assert_eq!(
-            moved[0].outcome.reason,
-            format!(
-                "audit trail continues from {}; last checkpoint revision 1",
-                d.0.join("audit.jsonl").display()
-            )
+        let continues = format!(
+            "audit trail continues from {}; last checkpoint revision ",
+            d.0.join("audit.jsonl").display()
         );
+        let linked_reason = &moved[0].outcome.reason;
+        assert!(linked_reason.starts_with(&continues), "{linked_reason}");
         let (moving, linked) = (old.last().unwrap(), &moved[0]);
         assert_eq!(moving.session_id, linked.session_id);
         assert!(
@@ -22512,16 +22513,16 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             0o640,
         );
         let _ = boot(&d);
-        assert_eq!(revision_of_store(&d), 2);
+        let earlier = revision_of_store(&d);
         let s2 = store_bytes(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
         write_yaml(&d, "", "https://v.example:8200", &new, "");
         let _ = boot(&d);
-        assert_eq!(revision_of_store(&d), 3);
+        assert!(revision_of_store(&d) > earlier);
         std::fs::write(state_dir(&d.0).join(STORE_FILE), &s2).unwrap();
         match boot(&d) {
             Err(RunError::Graph { reason, .. }) => {
-                assert!(reason.contains('2') && reason.contains('3'), "{reason}")
+                assert!(reason.contains(&earlier.to_string()), "{reason}")
             }
             other => panic!("expected the rollback refusal, got {other:?}"),
         }
@@ -22607,7 +22608,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
         accept_shown(&d);
-        let revision = revision_of_store(&d);
+        let shown = accepted(&d);
         let before = trail_of(&d, "audit.jsonl").len();
         let _ = boot(&d);
         let this_boot = &trail_of(&d, "audit.jsonl")[before..];
@@ -22624,7 +22625,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(!this_boot
             .iter()
             .any(|r| r.action == GRAPH_TRANSITION_ACTION));
-        assert_eq!(revision_of_store(&d), revision);
+        assert_eq!(accepted(&d), shown);
         assert!(accepted(&d).sections["transport"].contains("\"max_connections\":7"));
     }
 

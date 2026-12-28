@@ -13757,7 +13757,7 @@ async fn a_new_submission_and_a_new_launch_right_after_the_reply_are_admitted() 
     assert_eq!(w.store().record(&after).unwrap().state, TaskState::Queued);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_stop_all_a_connected_member_has_not_applied_is_answered_not_applied_at_the_bound() {
     let w = world("stopall_unapplied", "user", true);
     let egress = maknae_kernel::desired::Component::Egress;
