@@ -150,6 +150,11 @@ impl Guard {
         &self.scope
     }
 
+    /// Work begun under an earlier stamp keeps it when a later connection takes it up.
+    pub(crate) fn began(&mut self, since: u64) {
+        self.scope.since = self.scope.since.min(since);
+    }
+
     pub(crate) fn check(&mut self) -> Option<Tripped> {
         let run = self.cited.map(|(id, start)| self.tasks.run_now(&id, start));
         match run {

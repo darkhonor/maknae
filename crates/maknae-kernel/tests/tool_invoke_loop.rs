@@ -3512,6 +3512,42 @@ async fn after_a_kernel_restart_the_subject_reattaches_to_its_held_output() {
 }
 
 #[tokio::test]
+async fn a_reattach_on_a_new_connection_gets_nothing_of_a_launch_its_person_stopped() {
+    let (ca, signer) = ca_signer();
+    let fx = Fixture::with_rules(
+        "ti881-reattach-stopped",
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.task\"]\n    permissions:\n      allow: [{GRANTS_771}]\n"
+        ),
+    )
+    .with_tools(common::TOOLS_771)
+    .with_signer(signer)
+    .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let (fx, _ca, runner, invocation) =
+        held_after_restart_of(fx, ca, run("sentinel-771-open", &["build"])).await;
+    let (bytes, recs) = raw_answer(&fx, Verb::StopAll).await;
+    assert!(
+        matches!(
+            decoded(&bytes).await.result,
+            RespResult::Ok(Payload::StoppedAll(_))
+        ),
+        "{recs:?}"
+    );
+
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert!(ran.output.is_empty(), "{:?}", ran.output);
+    assert_eq!(
+        recs.last().unwrap().outcome.reason,
+        "tool.invoke: stopped (user-work)",
+        "{recs:?}"
+    );
+    assert!(runner.held().contains(&invocation));
+}
+
+#[tokio::test]
 async fn after_a_kernel_restart_a_bound_launch_is_reattached_on_its_conversations_binding() {
     let (ca, signer) = ca_signer();
     let fx = bound_fixture("ti874-reattach-bound")

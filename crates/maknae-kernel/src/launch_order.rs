@@ -1495,6 +1495,14 @@ fn launch_record<E: AuditEmit + Send + Sync>(
     rec
 }
 
+/// The stamp the launch was signed under; one with none is covered by every stop.
+fn began_at(ob: &WireObligation) -> u64 {
+    match ob.params.get(key::SINCE) {
+        Some(WireAttr::Int(since)) => u64::try_from(*since).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// A `ToolReattach`: the launch's own subject, decided again, gets its running or held output.
 pub(crate) async fn serve_tool_reattach<S, E, P>(
     stream: &mut S,
@@ -1602,6 +1610,7 @@ where
         trail.unauthorized(stream, &rec).await;
         return None;
     }
+    guard.began(began_at(&ob));
     let authorizer = Arc::clone(&reattaching.authorizer);
     let conversations = Arc::clone(&reattaching.conversations);
     let (stamped, home, lane) = (
