@@ -90,22 +90,24 @@ impl<B: Baseline> Clone for SnapshotEnrollment<B> {
     }
 }
 
+/// Every agent `snapshot` enrolls and its uid, by id.
+pub(crate) fn enrolled(snapshot: &maknae_authz_basic::snapshot::Snapshot) -> Vec<(AgentId, u32)> {
+    let mut agents: Vec<(AgentId, u32)> = snapshot
+        .agents()
+        .into_iter()
+        .filter_map(|(uid, name)| AgentId::parse(&name).ok().map(|id| (id, uid)))
+        .collect();
+    agents.sort();
+    agents
+}
+
 impl<B: Baseline> EnrollmentView for SnapshotEnrollment<B> {
     fn agent_uid(&self, id: &AgentId) -> Option<u32> {
         self.0.baseline().snapshot().agent_uid(id.as_str())
     }
 
     fn agents(&self) -> Vec<(AgentId, u32)> {
-        let mut agents: Vec<(AgentId, u32)> = self
-            .0
-            .baseline()
-            .snapshot()
-            .agents()
-            .into_iter()
-            .filter_map(|(uid, name)| AgentId::parse(&name).ok().map(|id| (id, uid)))
-            .collect();
-        agents.sort();
-        agents
+        enrolled(&self.0.baseline().snapshot())
     }
 
     fn is_enrolled(&self, uid: u32) -> bool {

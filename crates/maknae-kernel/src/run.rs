@@ -9919,9 +9919,13 @@ where
     fn install_and_reconcile(&self, snapshot: Option<Arc<maknae_authz_basic::snapshot::Snapshot>>) {
         let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&self.authorizer));
         match snapshot {
-            Some(snapshot) => self
-                .board
-                .install_and_mark(|| self.authorizer.baseline().install(snapshot), &view),
+            Some(snapshot) => {
+                let arriving = crate::enrollment::enrolled(&snapshot);
+                self.links.follow_install(&arriving, || {
+                    self.board
+                        .install_and_mark(|| self.authorizer.baseline().install(snapshot), &view);
+                });
+            }
             None => self.board.mark(&view),
         }
         self.tasks.mark_unenrolled(&view);
@@ -40192,7 +40196,7 @@ mod task_sweep_tests {
         });
         let m = boot_members(&launch, &Ok(Some(4300)), true, &proxy, &host);
         assert_eq!((m.egress, m.proxy), (Some(4300), Some(4301)));
-        let wanted = m.wanted(&*no_one());
+        let wanted = m.wanted(&no_one().agents());
         assert!(wanted.contains(&crate::desired::Component::Egress));
         assert!(wanted.contains(&crate::desired::Component::Proxy));
         let (_, from) = journal_capture::since(usize::MAX, "");

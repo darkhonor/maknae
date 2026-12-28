@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maknae_audit_append::AuditEmit;
-use maknae_config::RuntimeMode;
+use maknae_config::{AgentId, RuntimeMode};
 use maknae_proto::desired::{
     Ack, Applied, ApplyFailure, CrlPart, Resource, StandingDown, StandingUp, State,
     APPLY_LATE_AFTER,
@@ -93,7 +93,7 @@ pub(crate) fn launcher_here() -> bool {
 pub(crate) fn wanted(
     launcher: bool,
     mode: RuntimeMode,
-    view: &dyn EnrollmentView,
+    enrolled: &[(AgentId, u32)],
     egress: bool,
     proxy: bool,
 ) -> BTreeSet<Component> {
@@ -106,8 +106,9 @@ pub(crate) fn wanted(
             }
             RuntimeMode::Rootless => {
                 wanted.extend(
-                    view.agents()
-                        .into_iter()
+                    enrolled
+                        .iter()
+                        .cloned()
                         .map(|(agent, uid)| Component::Helper { agent, uid }),
                 );
             }
@@ -144,7 +145,7 @@ fn helper_dial(
 
 /// What the links follow: the components held now.
 pub(crate) trait Wanting: Send + Sync {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component>;
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> BTreeSet<Component>;
 }
 
 /// How a held component is dialled; given to the links once the control plane's client exists.
@@ -214,25 +215,26 @@ impl Members {
 }
 
 impl Wanting for Members {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component> {
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> BTreeSet<Component> {
         let served = self.proxy_served.load(std::sync::atomic::Ordering::SeqCst);
         let mut wanted = wanted(
             self.launcher,
             self.mode(),
-            view,
+            enrolled,
             self.egress.is_some() && self.egress_used,
             self.proxy.is_some() && served,
         );
         if self.agents {
-            wanted.extend(agents(view));
+            wanted.extend(agents(enrolled));
         }
         wanted
     }
 }
 
-fn agents(view: &dyn EnrollmentView) -> impl Iterator<Item = Component> {
-    view.agents()
-        .into_iter()
+fn agents(enrolled: &[(AgentId, u32)]) -> impl Iterator<Item = Component> + '_ {
+    enrolled
+        .iter()
+        .cloned()
         .map(|(agent, uid)| Component::Agent { agent, uid })
 }
 
@@ -242,8 +244,8 @@ pub(crate) struct Fixed(pub(crate) BTreeMap<Component, Arc<dyn StandingDial>>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl Wanting for Fixed {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component> {
-        self.0.keys().cloned().chain(agents(view)).collect()
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> BTreeSet<Component> {
+        self.0.keys().cloned().chain(agents(enrolled)).collect()
     }
 }
 
@@ -613,8 +615,27 @@ impl Links {
     pub(crate) fn follow(&self) {
         self.desired.refresh(&self.tasks, &*self.view);
         let mut held = self.lock();
-        let wanted = self.wanting.wanted(&*self.view);
+        let wanted = self.wanting.wanted(&self.view.agents());
         self.hold(&mut held, wanted);
+    }
+
+    /// Runs `install`, which makes `arriving` visible as enrolled, then follows it. The
+    /// arriving agents are held first, under the same lock, so a session one of them opens is
+    /// never to a component `Desired` does not yet publish to.
+    pub(crate) fn follow_install<T>(
+        &self,
+        arriving: &[(AgentId, u32)],
+        install: impl FnOnce() -> T,
+    ) -> T {
+        let installed = {
+            let mut held = self.lock();
+            let arriving = self.wanting.wanted(arriving);
+            held.wanted.extend(arriving);
+            self.settle(&mut held);
+            install()
+        };
+        self.follow();
+        installed
     }
 
     /// Gives the links their dials; a held component is dialled from the next `follow`.

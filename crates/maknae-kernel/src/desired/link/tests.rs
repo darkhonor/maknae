@@ -979,14 +979,14 @@ fn hobi_view() -> FixedEnrollment {
 fn no_runner_or_helper_is_wanted_where_there_is_no_launcher() {
     let view = hobi_view();
     for mode in [RuntimeMode::Rootful, RuntimeMode::Rootless] {
-        assert!(wanted(false, mode, &view, false, false).is_empty());
+        assert!(wanted(false, mode, &view.agents(), false, false).is_empty());
         assert_eq!(
-            wanted(false, mode, &view, true, true),
+            wanted(false, mode, &view.agents(), true, true),
             [Component::Egress, Component::Proxy].into()
         );
     }
     assert_eq!(
-        wanted(true, RuntimeMode::Rootful, &view, false, false),
+        wanted(true, RuntimeMode::Rootful, &view.agents(), false, false),
         [
             Component::Runner(Audience::People),
             Component::Runner(Audience::Agents)
@@ -994,7 +994,7 @@ fn no_runner_or_helper_is_wanted_where_there_is_no_launcher() {
         .into()
     );
     assert_eq!(
-        wanted(true, RuntimeMode::Rootless, &view, false, false),
+        wanted(true, RuntimeMode::Rootless, &view.agents(), false, false),
         [Component::helper_named("hobi")].into()
     );
     assert_eq!(launcher_here(), cfg!(target_os = "linux"));
@@ -1006,17 +1006,17 @@ fn no_member_is_wanted_where_no_client_is_served() {
         maknae_config::LaunchFile::default(),
     )));
     let m = Members::new((true, false, false), launch, Some(1), true, Some(2));
-    assert!(m.wanted(&hobi_view()).is_empty());
+    assert!(m.wanted(&hobi_view().agents()).is_empty());
 }
 
 #[test]
 fn an_agents_own_session_is_held_only_where_the_agent_listener_is_bound() {
     let mut m = unready(RuntimeMode::Rootful, None, None);
     m.launcher = false;
-    assert!(m.wanted(&hobi_view()).is_empty());
+    assert!(m.wanted(&hobi_view().agents()).is_empty());
     m.agents = true;
     assert_eq!(
-        m.wanted(&hobi_view()),
+        m.wanted(&hobi_view().agents()),
         [Component::agent_named("hobi")].into()
     );
 }
@@ -1205,17 +1205,17 @@ fn egress_is_linked_only_while_used_and_the_proxy_only_while_served() {
     let m = unready(RuntimeMode::Rootless, Some(1), Some(2));
     m.proxy_served.store(false, Ordering::SeqCst);
     let view = FixedEnrollment(BTreeMap::new());
-    assert!(m.wanted(&view).is_empty());
+    assert!(m.wanted(&view.agents()).is_empty());
     m.proxy_served.store(true, Ordering::SeqCst);
-    assert_eq!(m.wanted(&view), [Component::Proxy].into());
+    assert_eq!(m.wanted(&view.agents()), [Component::Proxy].into());
     let mut m = m;
     m.egress_used = true;
     assert_eq!(
-        m.wanted(&view),
+        m.wanted(&view.agents()),
         [Component::Egress, Component::Proxy].into()
     );
     assert_eq!(
-        m.wanted(&hobi_view()),
+        m.wanted(&hobi_view().agents()),
         [
             Component::helper_named("hobi"),
             Component::Egress,
@@ -1546,7 +1546,7 @@ struct EgressWhile {
 }
 
 impl Wanting for EgressWhile {
-    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+    fn wanted(&self, _: &[(AgentId, u32)]) -> BTreeSet<Component> {
         let mut wanted = BTreeSet::from([Component::Proxy]);
         if self.on.load(Ordering::SeqCst) {
             wanted.insert(Component::Egress);
@@ -1722,7 +1722,7 @@ struct Racing {
 const HOLD: Duration = Duration::from_millis(300);
 
 impl Wanting for Racing {
-    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+    fn wanted(&self, _: &[(AgentId, u32)]) -> BTreeSet<Component> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             let _ = self.other_done.lock().unwrap().recv_timeout(HOLD);
             BTreeSet::from([Component::Egress])
@@ -1850,6 +1850,22 @@ async fn a_member_connected_but_not_yet_sent_its_state_has_not_applied_a_persons
             .person_applied_within(&tasks, 1000, Duration::from_secs(2))
             .await
     );
+}
+
+#[test]
+fn an_agent_that_opens_its_session_as_its_enrollment_lands_is_waited_for() {
+    let k = Kit::fixed(
+        fresh(),
+        Arc::new(FixedEnrollment([(id("hobi"), 2001)].into())),
+        fixed(&[]),
+    );
+    let hobi = Component::Agent {
+        agent: id("hobi"),
+        uid: 2001,
+    };
+    k.links
+        .follow_install(&[(id("hobi"), 2001)], || k.desired.opened(&hobi, true));
+    assert!(k.desired.is_open(&hobi));
 }
 
 #[test]

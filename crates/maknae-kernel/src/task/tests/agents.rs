@@ -397,9 +397,10 @@ impl crate::desired::link::StandingDial for Silent {
 }
 
 impl crate::desired::link::Wanting for Helpers {
-    fn wanted(&self, view: &dyn EnrollmentView) -> std::collections::BTreeSet<Component> {
-        view.agents()
-            .into_iter()
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> std::collections::BTreeSet<Component> {
+        enrolled
+            .iter()
+            .cloned()
             .flat_map(|(agent, uid)| {
                 [
                     Component::Helper {
