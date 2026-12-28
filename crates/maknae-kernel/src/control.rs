@@ -670,7 +670,7 @@ where
             au3_1,
         )
     };
-    let (rec, payload, result, answered, kept) = match reply {
+    let ((control, posture), payload, result, answered, kept) = match reply {
         ControlReply::State(ack) | ControlReply::Contained(ack) => {
             let seat = seated.then_some((&*agents.control.sessions, session_id));
             let taken = acknowledged_state(&agents.desired, (agent, uid, seat), &ack);
@@ -688,9 +688,8 @@ where
                 .seen(agent, u64::try_from(agents.tasks.now()).unwrap_or(0));
             let (result, posture) = state_outcome(reply);
             let control = state_audit((agent, uid), state.generation, (&ack, stale), None);
-            let rec = record((result, &reason, posture), Some(control));
             let answered = (reply, state.generation);
-            (rec, state, result, answered, kept)
+            ((control, posture), state, result, answered, kept)
         }
         ControlReply::Unauthorized => {
             let rec = record(("deny", &reason, "unauthorized"), None);
@@ -719,10 +718,12 @@ where
             return Flow::End;
         }
         agents.liveness.count(agent, Exempt::UnchangedStatePoll);
-    } else if may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
-        *last = Some(answered);
     } else {
-        return Flow::End;
+        let rec = record((result, &reason, posture), Some(control.clone()));
+        if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
+            return Flow::End;
+        }
+        *last = Some(answered);
     }
     let handed = Outgoing {
         result: Ok(payload),
@@ -731,7 +732,7 @@ where
             op,
             role,
             result,
-            control: rec.control.map(|c| *c),
+            control: Some(control),
         }),
     };
     if let Some(ending) = session.expiry() {

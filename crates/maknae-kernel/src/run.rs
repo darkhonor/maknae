@@ -37243,6 +37243,28 @@ mod agent_listener_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unrecorded_poll_takes_no_sequence_number() {
+            let fx = enrolled_hobi("state-unrecorded-seq").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            for _ in 0..3 {
+                assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            }
+            assert_eq!(state_on(&mut hobi, applying(&held)).await.unwrap(), held);
+            stop_listening(run).await;
+            let records = control_records(&emit);
+            let seqs: Vec<u64> = records.iter().map(|r| r.seq).collect();
+            assert_eq!(state_polls(&emit).len(), 2, "{records:?}");
+            assert!(
+                seqs.windows(2).all(|w| w[1] == w[0] + 1),
+                "a gap in {seqs:?} means a refused append"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_poll_whose_acknowledgement_moved_is_recorded() {
             use maknae_proto::desired::ApplyFailure;
             let fx = enrolled_hobi("state-ack-moved").await;
