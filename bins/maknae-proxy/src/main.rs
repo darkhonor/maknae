@@ -105,7 +105,11 @@ fn main() {
                 Err(code) => std::process::exit(code),
             };
         eprintln!("maknae-proxy: listening on {:?}", file.listen);
-        let ctl = Arc::new(control::Control::new(kernel, &proxy, Arc::clone(&journal)));
+        let ctl = Arc::new(control::Control::new(
+            (kernel, Arc::clone(&plane.crl)),
+            &proxy,
+            Arc::clone(&journal),
+        ));
         let serving = control::serve(endpoint, ctl);
         boot::run(proxy, listeners, serving, stop, |serving, stop, halt| {
             control::until_ended(plane.client, serving, stop, halt, &journal)

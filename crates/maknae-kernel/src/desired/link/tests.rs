@@ -7,11 +7,12 @@ use crate::launch_order::{HelperTarget, LaunchError, LaunchTarget, RunnerTarget}
 use crate::task::{CutCause, NewCut, StopFacts};
 
 use maknae_config::AgentId;
+use maknae_proto::desired::{CrlPart, CRL_PART_MAX};
 use maknae_proto::desired::{TaskRun, CONTROL_MISSED_MAX};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -141,14 +142,53 @@ impl Member {
     async fn state(&mut self) -> State<Resource> {
         match self.down().await {
             StandingDown::State(s) => s,
-            beat @ StandingDown::Beat { .. } => panic!("{beat:?} where a state was due"),
+            other => panic!("{other:?} where a state was due"),
         }
     }
 
     async fn beat(&mut self) -> (u64, u64) {
         match self.down().await {
             StandingDown::Beat { epoch, generation } => (epoch, generation),
-            StandingDown::State(s) => panic!("{s:?} where a beat was due"),
+            other => panic!("{other:?} where a beat was due"),
+        }
+    }
+
+    async fn part(&mut self) -> CrlPart {
+        match self.down().await {
+            StandingDown::CrlPart(part) => part,
+            other => panic!("{other:?} where a list part was due"),
+        }
+    }
+
+    /// The next frame, read with the kernel held after its length prefix while `between` runs.
+    async fn down_split(&mut self, between: impl FnOnce()) -> StandingDown {
+        let mut frame = vec![0u8; 4];
+        timeout(WAIT, self.io.read_exact(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        between();
+        let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        frame.resize(4 + len, 0);
+        timeout(WAIT, self.io.read_exact(&mut frame[4..]))
+            .await
+            .unwrap()
+            .unwrap();
+        maknae_proto::launch_wire::decode_frame(&frame).unwrap()
+    }
+
+    /// Parts from `first` on, to the last, put back together.
+    async fn rest_of_list(&mut self, first: CrlPart) -> Vec<u8> {
+        let mut part = first;
+        let mut whole = Vec::new();
+        loop {
+            whole.extend_from_slice(&part.bytes.0);
+            if part.last {
+                return whole;
+            }
+            let next = self.part().await;
+            assert_eq!(next.index, part.index + 1);
+            part = next;
         }
     }
 
@@ -185,6 +225,7 @@ struct Kit {
     desired: Arc<Desired>,
     links: Links,
     notes: mpsc::Receiver<Note>,
+    crl: Arc<maknae_vault::Crl>,
 }
 
 impl Kit {
@@ -195,12 +236,14 @@ impl Kit {
         dialing: Option<Arc<dyn Dialing>>,
     ) -> Kit {
         let (tx, notes) = Notes::channel();
+        let crl = maknae_vault::Crl::none();
         let links = Links::new(
             Arc::clone(&desired),
             Arc::new(TaskStore::new()),
             view,
             wanting,
             tx,
+            Arc::clone(&crl),
         );
         if let Some(dialing) = dialing {
             links.dial(dialing);
@@ -209,6 +252,7 @@ impl Kit {
             desired,
             links,
             notes,
+            crl,
         }
     }
 
@@ -315,6 +359,87 @@ async fn a_stop_reaches_every_member_concurrently_and_a_stalled_one_delays_none(
         assert_eq!(s.stopped, vec![Resource::Site]);
     }
     assert_eq!(Instant::now(), at, "no member waited on the stalled one");
+}
+
+/// The CA's list naming `count` serials from `first`, several parts long at 400 or more.
+fn listing(ca: &maknae_vault::test_pki::TestCa, first: u16, count: u16) -> Vec<u8> {
+    let serials: Vec<[u8; 20]> = (first..first + count)
+        .map(|n| {
+            let mut s = [0x40; 20];
+            s[18..].copy_from_slice(&n.to_be_bytes());
+            s
+        })
+        .collect();
+    let refs: Vec<&[u8]> = serials.iter().map(|s| s.as_slice()).collect();
+    ca.crl(&refs)
+}
+
+fn test_ca() -> maknae_vault::test_pki::TestCa {
+    maknae_crypto::init().unwrap();
+    maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_connects_is_sent_its_state_then_the_list_in_parts() {
+    let ca = test_ca();
+    let der = listing(&ca, 0, 600);
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, dial)]);
+    k.crl.install(&der).unwrap();
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    let first = m.part().await;
+    assert_eq!(first.index, 0);
+    assert!(!first.last, "the list takes more than one part");
+    assert_eq!(m.rest_of_list(first).await, der);
+    assert_eq!(m.beat().await, (EPOCH, 0), "the list is sent once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_published_while_a_list_is_being_sent_goes_out_before_the_next_part() {
+    let ca = test_ca();
+    let der = listing(&ca, 0, 600);
+    let (dial, mut rx) = Dial::sized(64);
+    let k = kit(&[(Component::Egress, dial)]);
+    k.crl.install(&der).unwrap();
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    let StandingDown::CrlPart(first) = m.down_split(|| k.site()).await else {
+        panic!("part 0 was due");
+    };
+    assert_eq!(first.index, 0);
+    let s = m.state().await;
+    assert_eq!(
+        s.stopped,
+        vec![Resource::Site],
+        "the stop goes before the next part"
+    );
+    let next = m.part().await;
+    assert_eq!(next.index, 1, "the list goes on where it was");
+    let mut whole = first.bytes.0.to_vec();
+    whole.extend(m.rest_of_list(next).await);
+    assert_eq!(whole, der);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_installed_while_another_is_being_sent_starts_again_at_part_0() {
+    let ca = test_ca();
+    let (older, newer) = (listing(&ca, 0, 600), listing(&ca, 1000, 700));
+    let (dial, mut rx) = Dial::sized(64);
+    let k = kit(&[(Component::Egress, dial)]);
+    k.crl.install(&older).unwrap();
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    let StandingDown::CrlPart(first) = m.down_split(|| k.crl.install(&newer).unwrap()).await else {
+        panic!("part 0 was due");
+    };
+    assert_eq!(first.bytes.0.as_slice(), &older[..CRL_PART_MAX]);
+    let restart = m.part().await;
+    assert_eq!(restart.index, 0, "the newer list starts again at part 0");
+    assert_eq!(m.rest_of_list(restart).await, newer);
 }
 
 #[tokio::test(start_paused = true)]
@@ -706,7 +831,7 @@ async fn only_this_runs_answer_for_the_generation_last_received_can_be_late() {
     let s = loop {
         match m.down().await {
             StandingDown::State(s) if s.stopped.contains(&Resource::Task(run(2))) => break s,
-            StandingDown::State(_) | StandingDown::Beat { .. } => {}
+            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
         }
     };
     let g = s.generation;
@@ -739,7 +864,7 @@ async fn an_applied_later_than_thirty_seconds_is_recorded_once() {
     let s = loop {
         match m.down().await {
             StandingDown::State(s) if s.stopped == vec![Resource::Task(run(2))] => break s,
-            StandingDown::State(_) | StandingDown::Beat { .. } => {}
+            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
         }
     };
     let g = s.generation;
@@ -1480,7 +1605,16 @@ async fn passed_ahead_returns_at_its_number() {
     let (kernel, member) = tokio::io::duplex(1 << 16);
     let earlier = tokio::spawn({
         let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
-        async move { serve_standing(member, &seat, apply, LINK_IO_WITHIN).await }
+        async move {
+            serve_standing(
+                member,
+                &seat,
+                apply,
+                &maknae_vault::Crl::none(),
+                LINK_IO_WITHIN,
+            )
+            .await
+        }
     });
     let mut earlier_kernel = Member {
         io: kernel,
@@ -1508,7 +1642,10 @@ async fn passed_ahead_returns_at_its_number() {
                 let opening: EgressOrder = read_framed(&mut io).await.unwrap();
                 assert_eq!(opening, EgressOrder::Control);
                 let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
-                tokio::spawn(async move { serve_standing(io, &seat, apply, LINK_IO_WITHIN).await });
+                tokio::spawn(async move {
+                    serve_standing(io, &seat, apply, &maknae_vault::Crl::none(), LINK_IO_WITHIN)
+                        .await
+                });
             }
         }
     });
@@ -1610,6 +1747,7 @@ fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
         nobody(),
         Arc::clone(&racing) as _,
         tx,
+        maknae_vault::Crl::none(),
     ));
     let earlier = std::thread::spawn({
         let links = Arc::clone(&links);

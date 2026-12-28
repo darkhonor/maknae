@@ -394,6 +394,7 @@ async fn unenrolled_while_a_tool_runs(
             None,
         )),
         crate::desired::status::Notes::channel().0,
+        maknae_vault::Crl::none(),
     );
     links.dial(Arc::new(Unanswered));
     links.follow();
@@ -1177,7 +1178,7 @@ fn each_helper_is_dialled_on_its_uids_production_sockets_as_its_agent() {
     );
     let (dir, client) = offline_client(&ca);
     let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
-    let built = Launching::member_helper(&client, &pin).unwrap();
+    let built = Launching::member_helper(&client, &pin, &maknae_vault::Crl::none()).unwrap();
     assert!(built(&hobi, 2001).is_some());
 }
 
@@ -1361,7 +1362,8 @@ fn the_boot_member_runner_builds_both_rootful_runners() {
     let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
     let (dir, client) = offline_client(&ca);
     let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
-    let runner = Launching::member_runner(&client, &pin);
+    let crl = maknae_vault::Crl::none();
+    let runner = Launching::member_runner(&client, &pin, &crl);
     for audience in [
         maknae_vault::Audience::People,
         maknae_vault::Audience::Agents,
@@ -1660,8 +1662,13 @@ fn a_ca_pin_the_control_plane_cannot_trust_builds_no_member() {
         root_der: vec![0x30],
         int_der: vec![0x30],
     };
-    assert!(Launching::member_runner(&client, &pin)(maknae_vault::Audience::People).is_err());
-    assert!(Launching::member_helper(&client, &pin).is_err());
+    assert!(
+        Launching::member_runner(&client, &pin, &maknae_vault::Crl::none())(
+            maknae_vault::Audience::People
+        )
+        .is_err()
+    );
+    assert!(Launching::member_helper(&client, &pin, &maknae_vault::Crl::none()).is_err());
 }
 
 #[test]

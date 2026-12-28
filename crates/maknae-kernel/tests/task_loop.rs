@@ -287,6 +287,7 @@ fn world_under(
         launches: std::sync::Arc::default(),
         launching: Default::default(),
         desired,
+        crl: maknae_vault::Crl::none(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -386,6 +387,7 @@ impl World {
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: maknae_config::AgentId::parse(agent).unwrap(),
             leaf_expires: std::time::Instant::now() + Duration::from_secs(3600),
+            serial: Vec::new(),
         };
         let gate = maknae_kernel::FactsGate::for_test(
             Arc::new(AgentFacts {
@@ -601,6 +603,7 @@ impl World {
                 launches: std::sync::Arc::default(),
                 launching: Default::default(),
                 desired: maknae_kernel::AgentAdmission::none().desired,
+                crl: maknae_vault::Crl::none(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -4832,6 +4835,7 @@ impl World {
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: hobi(),
             leaf_expires: std::time::Instant::now() + Duration::from_secs(3600),
+            serial: Vec::new(),
         };
         let gate = maknae_kernel::FactsGate::for_test(
             Arc::new(AgentFacts {
@@ -11018,6 +11022,7 @@ mod control_plane {
         match maknae_proto::decode_control_down(&body).expect("a control frame") {
             maknae_proto::ControlDown::State(reply) => Some(reply),
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+            maknae_proto::ControlDown::CrlPart(_) => panic!("a list part, not a reply"),
         }
     }
 

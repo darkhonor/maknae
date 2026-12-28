@@ -205,7 +205,7 @@ fn main() {
     let serving = control::serve(
         control_listener,
         Arc::new(control::Control::new(
-            kernel,
+            (kernel, Arc::clone(&plane.crl)),
             frames.mint.clone(),
             frames.turns.clone(),
             Arc::clone(&say),

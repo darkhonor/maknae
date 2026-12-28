@@ -6,6 +6,8 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const REPORT_TEXT_MAX: usize = 512;
 pub const COMPONENT_FRAME_MAX: usize = 1024;
+/// Room for a person's state or one part of the CA's revocation list.
+pub const COMPONENT_REPLY_MAX: usize = COMPONENT_FRAME_MAX + desired::CRL_PART_MAX;
 pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
 
 /// At most [`REPORT_TEXT_MAX`] bytes with no control character; it renders `{:?}`.
@@ -109,6 +111,7 @@ impl RuntimeStep {
 pub enum ComponentReply {
     State(State<desired::Resource>),
     Beat { epoch: u64, generation: u64 },
+    CrlPart(desired::CrlPart),
 }
 
 /// What a member sends up the component socket.
@@ -125,11 +128,12 @@ impl Framed for ComponentUp {
 
 impl Framed for ComponentReply {
     const NAME: &'static str = "component reply";
-    const MAX: usize = COMPONENT_FRAME_MAX;
+    const MAX: usize = COMPONENT_REPLY_MAX;
     fn over_bound(&self) -> Option<&'static str> {
         match self {
             ComponentReply::State(state) => state.over_bound(),
             ComponentReply::Beat { .. } => None,
+            ComponentReply::CrlPart(part) => part.over_bound(),
         }
     }
 }
@@ -179,16 +183,36 @@ mod tests {
 
     #[test]
     fn a_frame_over_its_cap_is_refused_before_it_is_read() {
-        let over = u32::try_from(COMPONENT_FRAME_MAX + 1)
-            .unwrap()
-            .to_be_bytes();
-        assert!(frame_len::<ComponentUp>(over).is_err());
-        assert!(frame_len::<ComponentReply>(over).is_err());
-        let at = u32::try_from(COMPONENT_FRAME_MAX).unwrap().to_be_bytes();
-        assert_eq!(frame_len::<ComponentUp>(at).unwrap(), COMPONENT_FRAME_MAX);
+        let prefix = |len: usize| u32::try_from(len).unwrap().to_be_bytes();
+        assert!(frame_len::<ComponentUp>(prefix(COMPONENT_FRAME_MAX + 1)).is_err());
+        assert!(frame_len::<ComponentReply>(prefix(COMPONENT_REPLY_MAX + 1)).is_err());
         assert_eq!(
-            frame_len::<ComponentReply>(at).unwrap(),
+            frame_len::<ComponentUp>(prefix(COMPONENT_FRAME_MAX)).unwrap(),
             COMPONENT_FRAME_MAX
+        );
+        assert_eq!(
+            frame_len::<ComponentReply>(prefix(COMPONENT_REPLY_MAX)).unwrap(),
+            COMPONENT_REPLY_MAX
+        );
+    }
+
+    #[test]
+    fn a_list_part_at_its_bound_fits_the_reply_cap_and_one_byte_over_is_not_written() {
+        let part = |len| {
+            ComponentReply::CrlPart(desired::CrlPart {
+                index: u32::MAX,
+                last: true,
+                bytes: crate::Bytes::new(vec![0xa5; len].into()),
+            })
+        };
+        let at = part(desired::CRL_PART_MAX);
+        let frame = encode_frame(&at).unwrap();
+        assert!(frame.len() - 4 <= COMPONENT_REPLY_MAX, "{}", frame.len());
+        assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), at);
+        let over = encode_frame(&part(desired::CRL_PART_MAX + 1)).unwrap_err();
+        assert!(
+            format!("{over:?}").contains("a CRL part over its bound"),
+            "{over:?}"
         );
     }
 

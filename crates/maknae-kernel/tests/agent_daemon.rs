@@ -546,6 +546,7 @@ fn admission(
         launches: std::sync::Arc::default(),
         launching: Default::default(),
         desired,
+        crl: maknae_vault::Crl::none(),
     };
     (agents, refresher)
 }
@@ -932,6 +933,7 @@ impl KernelDial {
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: maknae_config::AgentId::parse(self.agent).unwrap(),
             leaf_expires: std::time::Instant::now() + Duration::from_secs(3600),
+            serial: Vec::new(),
         };
         let gate = maknae_kernel::FactsGate::for_test(
             Arc::new(AgentFacts {
@@ -2293,6 +2295,7 @@ fn start_poller(w: &World, agent: &'static str, model: &Arc<Model>, stops: Stops
     let mut link = maknae_loop::control::ControlLink::new(
         dial_for(w, agent, model, ChannelPlane::Control),
         w.cfg.clone(),
+        maknae_vault::Crl::none(),
     );
     let clock = Stepped {
         now: Arc::default(),

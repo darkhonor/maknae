@@ -1,7 +1,7 @@
 //! Desired state (#875): what a component holds stopped, and what it answers.
 use crate::board::{bounded, AGENT_ID_MAX_BYTES};
 use crate::launch_wire::Framed;
-use crate::TaskId;
+use crate::{Bytes, TaskId};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::time::Duration;
 
@@ -19,6 +19,8 @@ const STANDING_DOWN_ENVELOPE: usize = 54;
 pub const STANDING_DOWN_MAX: usize =
     MEMBER_STOPPED_MAX * STOPPED_ENTRY_MAX + STANDING_DOWN_ENVELOPE;
 pub const STANDING_UP_MAX: usize = 94;
+/// The most of the CA's revocation list one [`CrlPart`] carries.
+pub const CRL_PART_MAX: usize = 8 * 1024;
 
 fn checked_agent_id<E: de::Error>(id: String) -> Result<String, E> {
     match (1..=AGENT_ID_MAX_BYTES).contains(&id.len()) {
@@ -206,11 +208,51 @@ impl WorkScope {
     }
 }
 
+fn part_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
+    let bytes = Bytes::deserialize(d)?;
+    match bytes.0.len() <= CRL_PART_MAX {
+        true => Ok(bytes),
+        false => Err(de::Error::custom(CRL_PART_OVER)),
+    }
+}
+
+const CRL_PART_OVER: &str = "a CRL part over its bound";
+
+/// One part of the CA's revocation list: parts 0 to the one marked `last`, in order, are the
+/// whole list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrlPart {
+    pub index: u32,
+    pub last: bool,
+    #[serde(deserialize_with = "part_bytes")]
+    pub bytes: Bytes,
+}
+
+impl CrlPart {
+    /// Part `index` of the list `der`, or `None` past its end.
+    pub fn of(der: &[u8], index: u32) -> Option<Self> {
+        let at = usize::try_from(index).ok()?.checked_mul(CRL_PART_MAX)?;
+        let end = der.len().min(at.checked_add(CRL_PART_MAX)?);
+        let bytes = der.get(at..end).filter(|b| !b.is_empty())?;
+        Some(Self {
+            index,
+            last: end == der.len(),
+            bytes: Bytes::new(bytes.to_vec().into()),
+        })
+    }
+
+    pub(crate) fn over_bound(&self) -> Option<&'static str> {
+        (self.bytes.0.len() > CRL_PART_MAX).then_some(CRL_PART_OVER)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum StandingDown {
     State(State<Resource>),
     Beat { epoch: u64, generation: u64 },
+    CrlPart(CrlPart),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +268,7 @@ impl Framed for StandingDown {
         match self {
             StandingDown::State(state) => state.over_bound(),
             StandingDown::Beat { .. } => None,
+            StandingDown::CrlPart(part) => part.over_bound(),
         }
     }
 }
@@ -457,6 +500,94 @@ mod tests {
             decode_frame::<StandingDown>(&frame),
             "4097 stopped entries are too many",
         );
+    }
+
+    fn part(len: usize) -> CrlPart {
+        CrlPart {
+            index: u32::MAX,
+            last: true,
+            bytes: Bytes::new(vec![0xa5; len].into()),
+        }
+    }
+
+    #[test]
+    fn a_list_is_cut_into_parts_at_the_bound_and_only_the_final_one_is_last() {
+        for len in [
+            1,
+            CRL_PART_MAX - 1,
+            CRL_PART_MAX,
+            CRL_PART_MAX + 1,
+            2 * CRL_PART_MAX,
+        ] {
+            let der: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let parts: Vec<CrlPart> = (0..).map_while(|i| CrlPart::of(&der, i)).collect();
+            assert_eq!(parts.len(), len.div_ceil(CRL_PART_MAX), "{len}");
+            let (last, rest) = parts.split_last().unwrap();
+            assert!(last.last && rest.iter().all(|p| !p.last), "{len}");
+            assert!(
+                rest.iter().all(|p| p.bytes.0.len() == CRL_PART_MAX),
+                "{len}"
+            );
+            for (i, p) in parts.iter().enumerate() {
+                assert_eq!(p.index as usize, i);
+            }
+            let whole: Vec<u8> = parts
+                .iter()
+                .flat_map(|p| p.bytes.0.iter().copied())
+                .collect();
+            assert_eq!(whole, der, "{len}");
+        }
+        assert_eq!(CrlPart::of(&[], 0), None);
+    }
+
+    #[test]
+    fn a_part_at_its_bound_fits_both_lanes_and_one_byte_over_is_refused() {
+        assert_eq!(CRL_PART_MAX, 8 * 1024);
+        let member = StandingDown::CrlPart(part(CRL_PART_MAX));
+        let frame = encode_frame(&member).unwrap();
+        assert!(frame.len() - 4 <= STANDING_DOWN_MAX);
+        assert_eq!(decode_frame::<StandingDown>(&frame).unwrap(), member);
+        let agent = ControlDown::CrlPart(part(CRL_PART_MAX));
+        let body = encode_control_down(&agent).unwrap();
+        assert!(body.len() <= control_state_cap(), "{}", body.len());
+        assert_eq!(decode_control_down(&body).unwrap(), agent);
+
+        let over = part(CRL_PART_MAX + 1);
+        refused(
+            encode_frame(&StandingDown::CrlPart(over.clone())),
+            "a CRL part over its bound",
+        );
+        refused(
+            encode_control_down(&ControlDown::CrlPart(over.clone())),
+            "a CRL part over its bound",
+        );
+        let body = encoded(&StandingDown::CrlPart(over.clone()));
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend(body);
+        refused(
+            decode_frame::<StandingDown>(&frame),
+            "a CRL part over its bound",
+        );
+        refused(
+            decode_control_down(&encoded(&ControlDown::CrlPart(over))),
+            "a CRL part over its bound",
+        );
+    }
+
+    #[test]
+    fn a_part_takes_no_other_field() {
+        let fields = || {
+            vec![
+                ("index", Value::from(0)),
+                ("last", Value::from(true)),
+                ("bytes", Value::Bytes(vec![1, 2])),
+            ]
+        };
+        let down = |v| map(vec![("CrlPart", v)]);
+        assert!(reads::<StandingDown>(&down(map(fields()))));
+        assert!(!reads::<StandingDown>(&down(with_stray(fields()))));
+        assert!(reads::<ControlDown>(&down(map(fields()))));
+        assert!(!reads::<ControlDown>(&down(with_stray(fields()))));
     }
 
     #[test]

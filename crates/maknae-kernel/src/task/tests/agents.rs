@@ -53,6 +53,7 @@ fn follow_with_egress(d: &Arc<Desired>, store: &Arc<TaskStore>, v: impl Enrollme
             [(Component::Egress, egress)].into(),
         )),
         crate::desired::status::Notes::channel().0,
+        maknae_vault::Crl::none(),
     )
     .follow();
 }
@@ -435,6 +436,7 @@ fn unenrolled_with_a_working_run() -> (
         Arc::clone(&view) as Arc<dyn EnrollmentView>,
         Arc::new(Helpers),
         crate::desired::status::Notes::channel().0,
+        maknae_vault::Crl::none(),
     );
     links.follow();
     assert!(desired.held().contains(&helper("hobi")));

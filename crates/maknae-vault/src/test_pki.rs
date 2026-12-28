@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub const TRUST_DOMAIN: &str = "d";
 
+#[derive(Clone)]
 pub struct TestCa {
     pem: String,
     der: Vec<u8>,

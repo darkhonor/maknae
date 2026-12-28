@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::desired::link::{Exchange, HelperSeat, Links};
+use crate::desired::link::{next_part, Exchange, HelperSeat, Links, Listing};
 use crate::desired::{Acked, Component};
 
 pub(crate) const HELPER_DOMAIN: &str = "maknae_launch_user_t";
@@ -143,6 +143,9 @@ async fn serve_seated(
     let Some(mut states) = desired.member(&c) else {
         return;
     };
+    let crl = links.crl();
+    let mut lists = crl.changed();
+    let mut listing = Listing::of(crl, &mut lists);
     let mut state = Arc::clone(&states.borrow_and_update());
     let (r, mut w) = stream.into_split();
     let reading = read_one(r, bounds);
@@ -191,6 +194,15 @@ async fn serve_seated(
                     pending = Some(Arc::clone(&state));
                 } else {
                     let reply = ComponentReply::Beat { epoch: state.epoch, generation: state.generation };
+                    if write_reply(&mut w, &reply, bounds.io).await.is_none() {
+                        break;
+                    }
+                }
+            }
+            Ok(()) = lists.changed() => listing = Listing::of(crl, &mut lists),
+            () = std::future::ready(()), if listing.is_some() => {
+                if let Some(part) = next_part(&mut listing) {
+                    let reply = ComponentReply::CrlPart(part);
                     if write_reply(&mut w, &reply, bounds.io).await.is_none() {
                         break;
                     }
@@ -256,13 +268,79 @@ mod tests {
     }
 
     fn links_over(desired: Arc<crate::desired::Desired>) -> Arc<Links> {
+        links_with(desired, maknae_vault::Crl::none())
+    }
+
+    fn links_with(
+        desired: Arc<crate::desired::Desired>,
+        crl: Arc<maknae_vault::Crl>,
+    ) -> Arc<Links> {
         Arc::new(Links::new(
             desired,
             Arc::new(crate::task::TaskStore::new()),
             Arc::new(crate::enrollment::FixedEnrollment(Default::default())),
             Arc::new(crate::desired::link::Fixed(Default::default())),
             crate::desired::status::Notes::channel().0,
+            crl,
         ))
+    }
+
+    #[tokio::test]
+    async fn a_persons_helper_is_sent_its_state_then_the_list_in_parts() {
+        maknae_crypto::init().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let serials: Vec<[u8; 20]> = (0u16..600)
+            .map(|n| {
+                let mut s = [0x40; 20];
+                s[18..].copy_from_slice(&n.to_be_bytes());
+                s
+            })
+            .collect();
+        let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+        let crl = maknae_vault::Crl::none();
+        crl.install(&der).unwrap();
+        let f = Fixture {
+            channel: ComponentChannel::default(),
+            links: links_with(crate::desired::Desired::in_memory(7).unwrap(), crl),
+        };
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let reading = async move {
+            let mut replies = Vec::new();
+            loop {
+                let mut prefix = [0u8; 4];
+                ours.read_exact(&mut prefix).await.unwrap();
+                let len = frame_len::<ComponentReply>(prefix).unwrap();
+                let mut frame = prefix.to_vec();
+                frame.resize(4 + len, 0);
+                ours.read_exact(&mut frame[4..]).await.unwrap();
+                let reply = decode_frame::<ComponentReply>(&frame).unwrap();
+                let last = matches!(&reply, ComponentReply::CrlPart(p) if p.last);
+                replies.push(reply);
+                if last {
+                    return replies;
+                }
+            }
+        };
+        let helper = as_helper(nobody());
+        let serving = serve_connection(theirs, &f.channel, &helper, bounds(), &f.links, None);
+        let (replies, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(reading, serving)
+        })
+        .await
+        .expect("the list is read and the closed connection ends");
+        let Some((ComponentReply::State(_), parts)) = replies.split_first() else {
+            panic!("its state first: {replies:?}");
+        };
+        let mut whole = Vec::new();
+        for (i, reply) in parts.iter().enumerate() {
+            let ComponentReply::CrlPart(part) = reply else {
+                panic!("only the list's parts after the state: {reply:?}");
+            };
+            assert_eq!(part.index as usize, i);
+            whole.extend_from_slice(&part.bytes.0);
+        }
+        assert!(parts.len() > 1);
+        assert_eq!(whole, der);
     }
 
     struct Fixture {

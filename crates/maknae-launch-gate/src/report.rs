@@ -5,6 +5,7 @@ use maknae_proto::desired::{Ack, StandingDown, StandingUp};
 use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len};
 use maknae_vault::framed::read_framed;
 use maknae_vault::standing::{serve_standing, Apply, Seat};
+use maknae_vault::Crl;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,23 +31,24 @@ impl Standing {
     /// Connects to the component socket at `path` at once and holds the connection, applying
     /// the stop state the kernel sends on it through `apply`; must be called within a Tokio
     /// runtime.
-    pub fn connect(path: PathBuf, say: Say, apply: Arc<dyn Apply>) -> Self {
+    /// Each list of the CA's the kernel sends is installed in `crl`.
+    pub fn connect(path: PathBuf, say: Say, apply: Arc<dyn Apply>, crl: Arc<Crl>) -> Self {
         Self {
-            _task: crate::AbortOnDrop::spawn(hold_forever(path, say, apply)),
+            _task: crate::AbortOnDrop::spawn(hold_forever(path, say, apply, crl)),
         }
     }
 }
 
 /// Journals the first connect failure after each connection the kernel spoke on, not every
 /// retry.
-async fn hold_forever(path: PathBuf, say: Say, apply: Arc<dyn Apply>) {
+async fn hold_forever(path: PathBuf, say: Say, apply: Arc<dyn Apply>, crl: Arc<Crl>) {
     let seat = Arc::new(Seat::new());
     let mut backoff = BACKOFF_MIN;
     let mut journaled = false;
     loop {
         let heard = match tokio::time::timeout(REPORT_IO_TIMEOUT, UnixStream::connect(&path)).await
         {
-            Ok(Ok(stream)) => hold(stream, &seat, &apply).await,
+            Ok(Ok(stream)) => hold(stream, &seat, &apply, &crl).await,
             Ok(Err(e)) => {
                 unconnected(&mut journaled, &say, &path, &e.to_string());
                 false
@@ -92,7 +94,7 @@ async fn write_up<W: AsyncWrite + Unpin>(w: &mut W, up: &ComponentUp) -> bool {
 
 /// One connection, until it closes or its standing session ends, carrying each of the
 /// session's acks. Whether the kernel sent anything.
-async fn hold<S>(stream: S, seat: &Arc<Seat>, apply: &Arc<dyn Apply>) -> bool
+async fn hold<S>(stream: S, seat: &Arc<Seat>, apply: &Arc<dyn Apply>, crl: &Arc<Crl>) -> bool
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -101,9 +103,9 @@ where
     let (from_session, to_session) = tokio::io::split(session);
     let heard = Arc::new(AtomicBool::new(false));
     let _standing = {
-        let (seat, apply) = (Arc::clone(seat), Arc::clone(apply));
+        let (seat, apply, crl) = (Arc::clone(seat), Arc::clone(apply), Arc::clone(crl));
         crate::AbortOnDrop::spawn(async move {
-            serve_standing(member, &seat, apply, REPORT_IO_TIMEOUT).await;
+            serve_standing(member, &seat, apply, &crl, REPORT_IO_TIMEOUT).await;
         })
     };
     let _reading =
@@ -181,6 +183,7 @@ where
         let standing = match down {
             ComponentReply::State(state) => StandingDown::State(state),
             ComponentReply::Beat { epoch, generation } => StandingDown::Beat { epoch, generation },
+            ComponentReply::CrlPart(part) => StandingDown::CrlPart(part),
         };
         let Ok(frame) = encode_frame(&standing) else {
             return;
@@ -247,7 +250,7 @@ mod tests {
     }
 
     fn standing(path: PathBuf, say: Say) -> Standing {
-        Standing::connect(path, say, fake())
+        Standing::connect(path, say, fake(), Crl::none())
     }
 
     fn stop_state(generation: u64) -> State<desired::Resource> {
@@ -384,13 +387,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_persons_helper_given_a_list_refuses_an_obligation_signed_by_a_listed_leaf() {
+        let rig = crate::suite::rig();
+        let crl = Crl::none();
+        let gate = rig.open_gate_revoking(Arc::clone(&crl)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (say, lines) = recording();
+        let _standing = Standing::connect(path, say, fake(), Arc::clone(&crl));
+        let mut conn = accepted(&listener).await;
+        applied(&mut conn, 1).await;
+        let signed = rig.signed(1, None);
+        let admit = |seq| {
+            let reg = gate
+                .register(
+                    maknae_proto::LauncherId([1; 16]),
+                    maknae_proto::LaunchSeq(seq),
+                )
+                .unwrap();
+            let credentials = maknae_io::credential::LaunchCredentials::new(
+                crate::invocation_of(&signed).unwrap().0,
+            );
+            gate.admit(&reg, &signed, &credentials, &Default::default(), None)
+        };
+        assert!(
+            !matches!(admit(1), Err(crate::Refusal::BadSignature(_))),
+            "the kernel's signature holds before the list names it"
+        );
+        let mut changed = crl.changed();
+        let der = rig.listing_the_kernel();
+        for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&der, i)) {
+            send_down(&mut conn, &ComponentReply::CrlPart(part)).await;
+        }
+        tokio::time::timeout(REPORT_IO_TIMEOUT, changed.changed())
+            .await
+            .expect("the list is installed")
+            .unwrap();
+        assert!(matches!(admit(2), Err(crate::Refusal::BadSignature(_))));
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_dropped_standing_session_reconnects_and_applies_the_next_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("component.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let (say, lines) = recording();
         let apply = fake();
-        let _standing = Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>);
+        let _standing =
+            Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>, Crl::none());
         let mut conn = accepted(&listener).await;
         applied(&mut conn, 1).await;
         drop(conn);
@@ -434,10 +480,11 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let (say, _) = recording();
         let apply = fake();
-        let _standing = Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>);
+        let _standing =
+            Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>, Crl::none());
         for garbage in [
             vec![0, 0, 0, 2, 0xff, 0xff],
-            u32::try_from(COMPONENT_FRAME_MAX + 1)
+            u32::try_from(maknae_proto::component::COMPONENT_REPLY_MAX + 1)
                 .unwrap()
                 .to_be_bytes()
                 .to_vec(),
@@ -474,7 +521,8 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let (say, _) = recording();
         let apply = fake();
-        let _standing = Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>);
+        let _standing =
+            Standing::connect(path, say, Arc::clone(&apply) as Arc<dyn Apply>, Crl::none());
         let mut conn = accepted(&listener).await;
         send_down(&mut conn, &ComponentReply::State(stop_state(1))).await;
         let mut last = read_ack(&mut conn).await;
@@ -505,7 +553,8 @@ mod tests {
         let seat = Arc::new(Seat::new());
         let (mut kernel, member) = tokio::io::duplex(4096);
         let applying: Arc<dyn Apply> = Arc::clone(&apply) as Arc<dyn Apply>;
-        let holding = tokio::spawn(async move { hold(member, &seat, &applying).await });
+        let holding =
+            tokio::spawn(async move { hold(member, &seat, &applying, &Crl::none()).await });
         send_down(&mut kernel, &ComponentReply::State(stop_state(2))).await;
         assert_eq!(read_ack(&mut kernel).await.applied, Applied::Nothing);
         let began = tokio::time::Instant::now();

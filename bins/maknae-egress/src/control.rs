@@ -34,13 +34,16 @@ pub struct Plane {
     pub client: Arc<PlaneClient>,
     pub trust: Arc<ControlTrust>,
     pub kernel: SanRule,
+    /// The CA's list `trust` checks against, which the kernel's standing session fills.
+    pub crl: Arc<maknae_vault::Crl>,
 }
 
 /// The CA pins and the plane client; nothing is minted.
 pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
     let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
         .map_err(|e| format!("the plane CA pins: {e}"))?;
-    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none())
+    let crl = maknae_vault::Crl::none();
+    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl))
         .map_err(|e| format!("the plane CA pins: {e}"))?;
     let client = PlaneClient::for_egress(login, credentials_dir)
         .map_err(|e| format!("the plane client: {e}"))?;
@@ -48,6 +51,7 @@ pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane
         client: Arc::new(client),
         trust,
         kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &login.trust_domain),
+        crl,
     })
 }
 
@@ -107,6 +111,7 @@ pub async fn start<S: std::future::Future<Output = ()> + Unpin>(
 /// Who the endpoint answers, and with what.
 pub struct Control {
     kernel: KernelOnly,
+    crl: Arc<maknae_vault::Crl>,
     mint: Option<Arc<dyn MintFrames>>,
     seat: Seat,
     apply: Arc<dyn Apply>,
@@ -237,8 +242,9 @@ async fn retired(client: &PlaneClient, failed: Option<String>, say: &Say) -> i32
 }
 
 impl Control {
+    /// The kernel's standing session installs each list it sends in `crl`.
     pub fn new(
-        kernel: KernelOnly,
+        (kernel, crl): (KernelOnly, Arc<maknae_vault::Crl>),
         mint: Option<Arc<dyn MintFrames>>,
         turns: Turns,
         say: Say,
@@ -246,6 +252,7 @@ impl Control {
     ) -> Self {
         Self {
             kernel,
+            crl,
             mint,
             seat: Seat::new(),
             apply: Arc::new(turns),
@@ -282,8 +289,8 @@ impl Control {
         drop(opening);
         let (reply, _slot) = match order {
             EgressOrder::Control => {
-                let end =
-                    serve_standing(stream, &self.seat, Arc::clone(&self.apply), self.within).await;
+                let apply = Arc::clone(&self.apply);
+                let end = serve_standing(stream, &self.seat, apply, &self.crl, self.within).await;
                 return (self.say)(&format!("control session ended: {end:?}"));
             }
             EgressOrder::Revoke(req) => {
@@ -773,6 +780,7 @@ mod tests {
                 )
                 .unwrap(),
                 kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
+                crl: maknae_vault::Crl::none(),
             };
             (dir, creds, plane)
         };
@@ -1216,7 +1224,10 @@ mod tests {
             )
             .unwrap();
             let control = Arc::new(Control::new(
-                KernelOnly::new(rig.kernel_uid, false),
+                (
+                    KernelOnly::new(rig.kernel_uid, false),
+                    maknae_vault::Crl::none(),
+                ),
                 None,
                 Turns::default(),
                 Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
@@ -1304,7 +1315,7 @@ mod tests {
             )
             .unwrap();
             let control = Arc::new(Control::new(
-                KernelOnly::new(me, false),
+                (KernelOnly::new(me, false), maknae_vault::Crl::none()),
                 Some(Arc::new(Gone(deploy()))),
                 Turns::default(),
                 Arc::new(|_: &str| {}),
@@ -1325,5 +1336,90 @@ mod tests {
             reply.unwrap(),
             EgressOrderReply::Revoke(RevokeReply::AlreadyGone)
         );
+    }
+
+    #[test]
+    fn a_member_given_a_crl_refuses_a_listed_kernel_leaf_at_its_next_handshake() {
+        use maknae_proto::desired::{CrlPart, StandingDown, StandingUp, State};
+        use tokio::io::AsyncReadExt;
+        let rig = Rig::new();
+        let (_dir, _creds, kernel) = offline_client(&rig);
+        let leaf = rig.int.leaf(
+            &maknae_vault::Plane::Kernel.uri_san(DOMAIN),
+            PlaneKey::MlDsa87,
+            None,
+        );
+        let listed = rig
+            .int
+            .crl(&[&maknae_vault::test_pki::identity_serial(&leaf)]);
+        kernel.install_identity_for_test(leaf);
+        let pin = rig.root.pin_over(&rig.int);
+        let dialer = ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap();
+        let crl = maknae_vault::Crl::none();
+        let trust = ControlTrust::from_pin(&pin, Arc::clone(&crl)).unwrap();
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let path = sockets.path().join("control.sock");
+        let me = maknae_io::effective_uid();
+        let (chain, key) = rig.as_plane(maknae_vault::Plane::Egress);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let fd =
+                std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o660))
+                .unwrap();
+            let listener = PlaneListener::control_from_inherited(
+                fd,
+                ServerIdentity::from_leaf_for_test(chain, key),
+                trust,
+                SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
+            )
+            .unwrap();
+            let control = Arc::new(Control::new(
+                (KernelOnly::new(me, false), Arc::clone(&crl)),
+                None,
+                Turns::default(),
+                Arc::new(|_: &str| {}),
+                rig.within,
+            ));
+            let _serving = tokio::spawn(serve(listener, control));
+            let member = maknae_vault::MemberEnd::egress(me).with_walk_for_test(sockets.path(), me);
+            let dial = || member.connect(&path, &kernel, &dialer);
+            let mut session = dial().await.unwrap();
+            write_framed(&mut session, &EgressOrder::Control)
+                .await
+                .unwrap();
+            let state = StandingDown::State(State {
+                epoch: 7,
+                generation: 1,
+                stopped: Vec::new(),
+            });
+            write_framed(&mut session, &state).await.unwrap();
+            loop {
+                let StandingUp::Ack(ack) = read_framed(&mut session).await.unwrap();
+                if ack.applied == maknae_proto::desired::Applied::Through(1) {
+                    break;
+                }
+            }
+            for part in (0..).map_while(|i| CrlPart::of(&listed, i)) {
+                write_framed(&mut session, &StandingDown::CrlPart(part))
+                    .await
+                    .unwrap();
+            }
+            let mut byte = [0u8; 1];
+            let ended = tokio::time::timeout(Duration::from_secs(30), session.read(&mut byte))
+                .await
+                .expect("the listed kernel's session is ended");
+            assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+            if let Ok(mut again) = dial().await {
+                let _ = write_framed(&mut again, &EgressOrder::Control).await;
+                let refused = tokio::time::timeout(Duration::from_secs(30), again.read(&mut byte))
+                    .await
+                    .expect("the listed leaf's handshake is answered");
+                assert!(matches!(refused, Ok(0) | Err(_)), "{refused:?}");
+            }
+        });
     }
 }

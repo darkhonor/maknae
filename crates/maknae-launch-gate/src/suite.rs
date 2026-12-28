@@ -197,6 +197,37 @@ impl Rig {
         )
     }
 
+    /// The rig's CA, which issues the leaf it signs as the kernel with.
+    pub fn ca(&self) -> &TestCa {
+        &self.ca
+    }
+
+    /// The rig's CA as both root and intermediate.
+    pub fn pin(&self) -> maknae_vault::CaBundle {
+        maknae_vault::CaBundle {
+            root_der: self.ca.der().to_vec(),
+            int_der: self.ca.der().to_vec(),
+        }
+    }
+
+    /// A gate whose trust checks the kernel's signature against `crl`.
+    pub fn open_gate_revoking(&self, crl: Arc<maknae_vault::Crl>) -> Result<Gate, GateError> {
+        let trust = TrustBundle::from_pins(&[&self.pin()], crl).expect("the rig's pin");
+        Gate::open(
+            &self.state_dir(),
+            trust,
+            TRUST_DOMAIN,
+            self.euid,
+            self.clock(),
+        )
+    }
+
+    /// The CA's list naming the leaf the rig signs as the kernel with.
+    pub fn listing_the_kernel(&self) -> Vec<u8> {
+        self.ca
+            .crl(&[&maknae_vault::test_pki::identity_serial(&self.kernel)])
+    }
+
     pub fn open_fed_gate(&self) -> Result<(Arc<Gate>, crate::StopFeed), GateError> {
         Gate::open_fed(
             &self.state_dir(),
@@ -376,8 +407,12 @@ impl FakeKernel {
             .expect("a private directory");
         let path = dir.path().join("component.sock");
         let listener = tokio::net::UnixListener::bind(&path).expect("a component socket");
-        let standing =
-            crate::report::Standing::connect(path, Arc::new(|_: &str| {}), Arc::new(stops));
+        let standing = crate::report::Standing::connect(
+            path,
+            Arc::new(|_: &str| {}),
+            Arc::new(stops),
+            maknae_vault::Crl::none(),
+        );
         let link = tokio::spawn(async move {
             let (mut link, _) = tokio::time::timeout(WAIT, listener.accept())
                 .await

@@ -227,7 +227,7 @@ impl Revocation {
         }
     }
 
-    /// Once the list names the peer the stream stays refused, whatever a later list says.
+    /// Latches when the stream first sees the list name its peer.
     fn refuses(&mut self, peer: &ChannelPeer) -> bool {
         self.refused |= leaf_serial(peer).is_some_and(|serial| self.crl.lists(serial));
         self.refused

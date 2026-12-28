@@ -88,6 +88,8 @@ pub struct Member<'a> {
     pub ca_dir: &'a Path,
     pub trust_domain: &'a str,
     pub tick: Tick,
+    /// The CA's list the member's gate checks against, which the kernel's session fills.
+    pub crl: Arc<maknae_vault::Crl>,
 }
 
 /// A member under systemd: admits `maknaed` alone on the two sockets its unit passes, mints its
@@ -99,12 +101,12 @@ pub fn serve_from_systemd(
     client: impl FnOnce() -> Result<PlaneClient, String>,
 ) -> Result<(), End> {
     let kernel = kernel_only(host_uid)?;
-    let control = control_trust(member.ca_dir)?;
+    let control = control_trust(member.ca_dir, &member.crl)?;
     let names = std::env::var("LISTEN_FDNAMES").ok();
     let mut fds = listenfd::ListenFd::from_env();
     let (order, relay) = inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
     let say = Arc::clone(&member.say);
-    let server = order_server(member.orders, kernel, member.held, member.say);
+    let server = order_server(member.orders, kernel, member.held, member.say, member.crl);
     let (trust_domain, tick) = (member.trust_domain, member.tick);
     runtime.block_on(async move {
         let client = client()?;
@@ -230,10 +232,11 @@ pub fn order_server(
     kernel: KernelOnly,
     held: Arc<HeldStore>,
     say: Say,
+    crl: Arc<maknae_vault::Crl>,
 ) -> Arc<OrderServer> {
     OrderServer::new(
         orders,
-        kernel,
+        (kernel, crl),
         held,
         Arc::new(maknae_io::RamLocks::process().clone()),
         say,
@@ -258,9 +261,12 @@ pub fn host_uid(name: &str) -> io::Result<Option<u32>> {
 }
 
 /// The control-plane trust anchors pinned in `ca_dir`.
-pub fn control_trust(ca_dir: &Path) -> Result<Arc<ControlTrust>, String> {
+pub fn control_trust(
+    ca_dir: &Path,
+    crl: &Arc<maknae_vault::Crl>,
+) -> Result<Arc<ControlTrust>, String> {
     maknae_vault::load_ca_pin(ca_dir)
-        .and_then(|ca| ControlTrust::from_pin(&ca, maknae_vault::Crl::none()))
+        .and_then(|ca| ControlTrust::from_pin(&ca, Arc::clone(crl)))
         .map_err(|e| e.to_string())
 }
 

@@ -1,6 +1,8 @@
 //! The agent control channel's wire types (#746, #875): the state poll, with no task object
 //! and no credential.
-use crate::desired::{AgentResource, Applied, State, AGENT_STOPPED_MAX, STOPPED_ENTRY_MAX};
+use crate::desired::{
+    AgentResource, Applied, CrlPart, State, AGENT_STOPPED_MAX, STOPPED_ENTRY_MAX,
+};
 use crate::{ProtoCodecError, ProtoError, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +39,7 @@ pub struct StateResponse {
 pub enum ControlDown {
     State(StateResponse),
     Ring,
+    CrlPart(CrlPart),
 }
 
 const CONTROL_DOWN_TAG: usize = 8;
@@ -58,13 +61,18 @@ pub fn decode_control_request(b: &[u8]) -> Result<ControlRequest, ProtoCodecErro
     Ok(r)
 }
 
-fn over_stopped(d: &ControlDown) -> bool {
-    matches!(d, ControlDown::State(r) if matches!(&r.result, Ok(s) if s.stopped.len() > AGENT_STOPPED_MAX))
+fn over_bound(d: &ControlDown) -> Option<&'static str> {
+    match d {
+        ControlDown::State(r) => matches!(&r.result, Ok(s) if s.stopped.len() > AGENT_STOPPED_MAX)
+            .then_some("too many stopped entries"),
+        ControlDown::Ring => None,
+        ControlDown::CrlPart(part) => part.over_bound(),
+    }
 }
 
 pub fn encode_control_down(d: &ControlDown) -> Result<Vec<u8>, ProtoCodecError> {
-    if over_stopped(d) {
-        return Err(ProtoCodecError::Encode("too many stopped entries".into()));
+    if let Some(why) = over_bound(d) {
+        return Err(ProtoCodecError::Encode(why.into()));
     }
     let buf = crate::wire::enc(d)?;
     if buf.len() > control_state_cap() {
@@ -78,7 +86,7 @@ pub fn decode_control_down(b: &[u8]) -> Result<ControlDown, ProtoCodecError> {
         ciborium::from_reader(b).map_err(|e| ProtoCodecError::Decode(e.to_string()))?;
     let version = match &d {
         ControlDown::State(r) => Some(r.protocol_version),
-        ControlDown::Ring => None,
+        ControlDown::Ring | ControlDown::CrlPart(_) => None,
     };
     if let Some(other) = version.filter(|v| *v != PROTOCOL_VERSION) {
         return Err(ProtoCodecError::UnsupportedVersion(other));

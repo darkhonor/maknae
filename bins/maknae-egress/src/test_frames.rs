@@ -390,7 +390,10 @@ impl Rig {
         let said = Arc::new(Mutex::new(Vec::new()));
         let journal = Arc::clone(&said);
         let control = Arc::new(Control::new(
-            KernelOnly::new(self.kernel_uid, self.selinux),
+            (
+                KernelOnly::new(self.kernel_uid, self.selinux),
+                maknae_vault::Crl::none(),
+            ),
             mint,
             turns,
             Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),

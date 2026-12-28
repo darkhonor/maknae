@@ -148,6 +148,7 @@ pub enum SessionChannel {
     Agent {
         agent: maknae_config::AgentId,
         leaf_expires: Instant,
+        serial: Vec<u8>,
     },
 }
 
@@ -170,7 +171,10 @@ impl SessionChannel {
             (
                 Admission::EnrolledAgent,
                 ChannelPeer::Agent {
-                    agent, not_after, ..
+                    agent,
+                    not_after,
+                    serial,
+                    ..
                 },
             ) => not_after
                 .duration_since(std::time::SystemTime::now())
@@ -180,6 +184,7 @@ impl SessionChannel {
                 .map(|leaf_expires| SessionChannel::Agent {
                     agent: agent.clone(),
                     leaf_expires,
+                    serial: serial.clone(),
                 })
                 .ok_or(Ending::LeafExpired),
             (Admission::EnrolledAgent, ChannelPeer::Certless | ChannelPeer::Certified { .. }) => {
@@ -210,6 +215,8 @@ pub struct SessionRecord {
     pub(crate) task: OnceLock<(String, String)>,
     /// The peer's SELinux context, read from its socket at accept.
     pub context: Option<String>,
+    /// The CA's revocation list the agent listener checks leaves against.
+    pub revocation: std::sync::Arc<maknae_vault::Crl>,
 }
 
 impl SessionRecord {
@@ -225,6 +232,7 @@ impl SessionRecord {
             | Ending::Revisit
             | Ending::Lifetime
             | Ending::LeafExpired
+            | Ending::LeafRevoked
             | Ending::Denied(_) => {
                 let _ = self.ending.set(e);
             }
@@ -235,8 +243,12 @@ impl SessionRecord {
         self.ending.get().cloned().unwrap_or(Ending::Disconnect)
     }
 
-    /// Why the session may serve no more: the visit clock or the leaf, whichever ran out first.
+    /// Why the session may serve no more: its leaf listed, or the visit clock or the leaf,
+    /// whichever ran out first.
     pub fn expiry(&self) -> Option<Ending> {
+        if self.revoked() {
+            return Some(Ending::LeafRevoked);
+        }
         let now = Instant::now();
         let visit = self
             .opened_at
@@ -283,6 +295,14 @@ impl SessionRecord {
         }
     }
 
+    /// Whether the revocation list names the leaf of the agent this session is for.
+    pub fn revoked(&self) -> bool {
+        match &self.channel {
+            SessionChannel::Client => false,
+            SessionChannel::Agent { serial, .. } => self.revocation.lists(serial),
+        }
+    }
+
     pub fn agent(&self) -> Option<&maknae_config::AgentId> {
         match &self.channel {
             SessionChannel::Client => None,
@@ -309,6 +329,7 @@ impl SessionRecord {
             ending: OnceLock::new(),
             task: OnceLock::new(),
             context: None,
+            revocation: maknae_vault::Crl::none(),
         }
     }
 
@@ -546,11 +567,36 @@ mod tests {
             s.channel = SessionChannel::Agent {
                 agent: agent.clone(),
                 leaf_expires: leaf,
+                serial: Vec::new(),
             };
             assert_eq!(s.expires_at(), Some(first));
         }
         s.lifetime = Duration::MAX;
         assert_eq!(s.expires_at(), Some(visit + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn only_an_agent_session_whose_serial_the_list_names_is_revoked() {
+        maknae_crypto::init().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let mut s = SessionRecord::for_test(1, None);
+        s.revocation.install(&ca.crl(&[&[0x5e; 20]])).unwrap();
+        assert!(!s.revoked(), "a client session has no leaf to list");
+        assert_eq!(s.expiry(), None);
+        for (serial, listed) in [([0x5e; 20], true), ([0x5f; 20], false)] {
+            s.channel = SessionChannel::Agent {
+                agent: maknae_config::AgentId::parse("hobi").unwrap(),
+                leaf_expires: Instant::now() - Duration::from_secs(1),
+                serial: serial.to_vec(),
+            };
+            assert_eq!(s.revoked(), listed, "{serial:?}");
+            let ending = [Ending::LeafExpired, Ending::LeafRevoked][usize::from(listed)].clone();
+            assert_eq!(
+                s.expiry(),
+                Some(ending),
+                "a listed leaf ends before it expires"
+            );
+        }
     }
 
     #[test]

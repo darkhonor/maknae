@@ -1,9 +1,10 @@
 //! A member's end of the standing control session (#875): it applies the kernel's stop state
 //! beside the read loop and answers what it has read and applied.
 use crate::framed::write_framed;
+use crate::{Crl, CrlParts};
 use maknae_proto::desired::{
-    Ack, Applied, ApplyFailure, Resource, ResourceKind, StandingDown, StandingUp, State, TaskRun,
-    WorkScope, APPLY_WITHIN, CONTROL_MISSED_MAX, MEMBER_STOPPED_MAX,
+    Ack, Applied, ApplyFailure, CrlPart, Resource, ResourceKind, StandingDown, StandingUp, State,
+    TaskRun, WorkScope, APPLY_WITHIN, CONTROL_MISSED_MAX, MEMBER_STOPPED_MAX,
 };
 use maknae_proto::launch_wire::{decode_frame, frame_len};
 use maknae_proto::{TaskId, CONTROL_POLL_EVERY};
@@ -305,12 +306,24 @@ enum Event<R, W> {
     Read(R, Read),
 }
 
+/// Gathers `part` and installs the whole list into `crl`; why a list that cannot be gathered or
+/// installed is dropped, once, at its last part. The list held stays.
+pub fn take_part(parts: &mut CrlParts, crl: &Crl, part: &CrlPart) -> Option<String> {
+    match parts.push(part.index, part.last, &part.bytes.0) {
+        Some(der) => crl.install(&der).err().map(|e| e.to_string()),
+        None if part.last => Some("its parts did not arrive in order or within its cap".into()),
+        None => None,
+    }
+}
+
 /// Serves one standing session on `seat` until it is displaced, closed, stalled or sent a frame
-/// it cannot read. Each write is bounded by `io_within`.
+/// it cannot read. The revocation list it is sent is installed into `crl`. Each write is bounded
+/// by `io_within`.
 pub async fn serve_standing<S>(
     stream: S,
     seat: &Seat,
     apply: Arc<dyn Apply>,
+    crl: &Crl,
     io_within: Duration,
 ) -> StandingEnd
 where
@@ -325,6 +338,7 @@ where
     let mut queued: Option<Ack> = None;
     let mut pending: Option<BoxFuture<'_, Outcome>> = None;
     let mut in_hand: Option<(u64, u64)> = None;
+    let mut parts = CrlParts::default();
     loop {
         if let Some(ack) = queued {
             if let Some(w) = idle.take() {
@@ -381,6 +395,15 @@ where
                             pending = Some(Box::pin(applying(seat, id, &*apply, state)));
                         }
                         Some(ack)
+                    }
+                    Read::Frame(StandingDown::CrlPart(part)) => {
+                        if let Some(why) = take_part(&mut parts, crl, &part) {
+                            eprintln!(
+                                "maknae-vault: the kernel's revocation list was dropped ({why}); \
+                                 the list held stays"
+                            );
+                        }
+                        continue;
                     }
                     Read::Frame(StandingDown::Beat { .. }) => {
                         let running = match in_hand {

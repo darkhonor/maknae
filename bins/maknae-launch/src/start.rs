@@ -74,7 +74,8 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     let inputs = boot::trust_inputs(&source, config_dir, maknae_config::load_agent_client)
         .map_err(|e| e.to_string())?;
     let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+    let crl = maknae_vault::Crl::none();
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(&crl))
         .map_err(|e| e.to_string())?;
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
@@ -178,6 +179,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             ca_dir: &inputs.ca_dir,
             trust_domain: &login.trust_domain,
             tick: Arc::new(move || gate.tick()),
+            crl,
         };
         return ordered::serve_from_systemd(&runtime, member, || {
             maknae_vault::PlaneClient::for_helper(&login).map_err(|e| e.to_string())
@@ -195,6 +197,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             maknae_proto::component::COMPONENT_SOCKET.into(),
             Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
             Arc::new(stops),
+            crl,
         );
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
             .map_err(|e| format!("systemd cannot be told the helper is ready: {e}"))?;

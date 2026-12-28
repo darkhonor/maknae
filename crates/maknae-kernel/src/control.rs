@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::authz::{admission_facts, ending_reason, revalidate, DenyCause, Ending, Revalidation};
 use crate::blocking_guard::BlockingBreaker;
+use crate::desired::link::{next_part, Listing};
 use crate::desired::{Acked, Component};
 use crate::handler::{
     build_control_request, control_op, control_reply, discharge_plan, may_respond, ControlOutcome,
@@ -214,31 +215,53 @@ where
         state: Arc<State<AgentResource>>,
         control: ControlAudit,
     ) {
+        let (ready, queue) = oneshot::channel();
+        let (done, finish) = oneshot::channel();
+        let _ = (ready.send(()), done.send(()));
+        self.write_state_when_for_test(w, session, state, control, (queue, finish))
+            .await;
+    }
+
+    /// As `write_state_for_test`, with `state` queued once `queue` resolves and the queue
+    /// closed once `finish` does.
+    #[cfg(test)]
+    pub(crate) async fn write_state_when_for_test<W: AsyncWrite + Unpin>(
+        &self,
+        w: &mut W,
+        session: &SessionRecord,
+        state: Arc<State<AgentResource>>,
+        control: ControlAudit,
+        (queue, finish): (oneshot::Receiver<()>, oneshot::Receiver<()>),
+    ) {
         let (out_tx, out_rx) = mpsc::channel(1);
-        out_tx
-            .send(Outgoing {
-                result: Ok(state),
-                undelivered: Some(Undelivered {
-                    user: session.user.clone(),
-                    op: maknae_security::CONTROL_OP_STATE_POLL,
-                    role: Some("user"),
-                    result: "permit",
-                    control: Some(control),
-                }),
-            })
-            .await
-            .unwrap_or_else(|_| unreachable!("the receiver is held"));
-        drop(out_tx);
+        let outgoing = Outgoing {
+            result: Ok(state),
+            undelivered: Some(Undelivered {
+                user: session.user.clone(),
+                op: maknae_security::CONTROL_OP_STATE_POLL,
+                role: Some("user"),
+                result: "permit",
+                control: Some(control),
+            }),
+        };
+        let feeding = async move {
+            let _ = queue.await;
+            out_tx
+                .send(outgoing)
+                .await
+                .unwrap_or_else(|_| unreachable!("the receiver is held"));
+            let _ = finish.await;
+        };
         let (_ringer, rings) = watch::channel(0);
         let phase = watch::channel(Phase::Open).0;
-        write_frames(
+        let writing = write_frames(
             w,
             (session, true),
             self,
             (out_rx, rings),
             (&phase, Lifeline::detached()),
-        )
-        .await;
+        );
+        tokio::join!(writing, feeding);
     }
 }
 
@@ -822,6 +845,7 @@ fn seated_end(ending: Ending) -> Ending {
         | Ending::Shutdown
         | Ending::Revisit
         | Ending::LeafExpired
+        | Ending::LeafRevoked
         | Ending::Denied(_) => ending,
     }
 }
@@ -938,6 +962,7 @@ async fn conduct<E, P>(
         seated,
         lifeline,
         displaced,
+        lists: session.revocation.changed(),
         expires,
     };
     let end = loop {
@@ -1001,15 +1026,18 @@ struct Interrupts<'a, D> {
     seated: bool,
     lifeline: &'a mut Lifeline,
     displaced: D,
+    lists: watch::Receiver<u64>,
     expires: Option<tokio::time::Instant>,
 }
 
 impl<D: std::future::Future + Unpin> Interrupts<'_, D> {
     async fn next(&mut self) -> Ending {
+        let session = self.session;
         tokio::select! {
             biased;
             () = self.lifeline.ended() => Ending::Shutdown,
             _ = &mut self.displaced => Ending::Displaced,
+            Ok(_) = self.lists.wait_for(|_| session.revoked()) => Ending::LeafRevoked,
             () = until(self.expires) => {
                 end_as(self.seated, self.session.expiry().unwrap_or(Ending::Lifetime))
             }
@@ -1092,6 +1120,8 @@ async fn write_frames<W, E, P>(
 {
     let mut watching = phase.subscribe();
     let mut ring = false;
+    let mut lists = session.revocation.changed();
+    let mut listing = Listing::of(&session.revocation, &mut lists).filter(|_| seated);
     loop {
         if std::mem::take(&mut ring) {
             let still = tokio::select! {
@@ -1156,6 +1186,25 @@ async fn write_frames<W, E, P>(
                 }
                 None => break,
             },
+            Ok(()) = lists.changed(), if seated => {
+                listing = Listing::of(&session.revocation, &mut lists);
+            }
+            () = std::future::ready(()), if listing.is_some() => {
+                let Some(part) = next_part(&mut listing).map(ControlDown::CrlPart) else {
+                    continue;
+                };
+                let written = tokio::select! {
+                    biased;
+                    stopped = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => {
+                        halt(session, stopped);
+                        false
+                    }
+                    written = write_down(w, ctx.cfg, &part) => written,
+                };
+                if !written {
+                    break;
+                }
+            }
         }
     }
     phase.send_replace(Phase::Closed);

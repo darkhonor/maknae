@@ -203,6 +203,7 @@ pub struct OrderServer {
     say: Say,
     relay_peer: RelayPeer,
     within: Duration,
+    crl: Arc<maknae_vault::Crl>,
     running: Mutex<Registry>,
     seat: Seat,
     tickets: Mutex<BTreeMap<InvocationId, Pending>>,
@@ -312,9 +313,11 @@ fn held_reply(outcome: &HeldLaunch) -> RunDown {
 }
 
 impl OrderServer {
+    /// `crl` is the CA's list the kernel's standing session fills, and the order listener's
+    /// trust checks the kernel's leaf against.
     pub fn new(
         orders: Arc<dyn Orders>,
-        kernel: KernelOnly,
+        (kernel, crl): (KernelOnly, Arc<maknae_vault::Crl>),
         held: Arc<HeldStore>,
         locks: Arc<RamLocks>,
         say: Say,
@@ -329,6 +332,7 @@ impl OrderServer {
             say,
             relay_peer,
             within,
+            crl,
             running: Mutex::default(),
             seat: Seat::new(),
             tickets: Mutex::default(),
@@ -548,7 +552,7 @@ impl OrderServer {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let apply: Arc<dyn Apply> = Arc::clone(self) as Arc<dyn Apply>;
-        let end = serve_standing(stream, &self.seat, apply, self.within).await;
+        let end = serve_standing(stream, &self.seat, apply, &self.crl, self.within).await;
         (self.say)(&format!("the kernel's control session ended: {end:?}"));
         end
     }

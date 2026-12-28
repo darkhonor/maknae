@@ -84,6 +84,8 @@ pub struct Assembly<'a> {
     pub client: Arc<PlaneClient>,
     pub trust: Arc<TrustBundle>,
     pub control_trust: Arc<ControlTrust>,
+    /// The CA's list both trusts check against, which the kernel's control session fills.
+    pub crl: Arc<maknae_vault::Crl>,
     pub seal_key: maknae_seal::SealPublicKey,
     pub home: PathBuf,
     pub owner: u32,
@@ -123,6 +125,7 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
             a.control_trust,
         ),
         transport.clone(),
+        Arc::clone(&a.crl),
     );
     let plane = LoopPlane::for_agent(
         transport,

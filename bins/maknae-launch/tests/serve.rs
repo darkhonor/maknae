@@ -1881,6 +1881,7 @@ mod ordered_874 {
             KernelOnly::new(kernel_uid, false),
             Arc::new(held),
             say,
+            maknae_vault::Crl::none(),
         );
         let order = sockets.path().join("order.sock");
         let relay = sockets.path().join("relay.sock");

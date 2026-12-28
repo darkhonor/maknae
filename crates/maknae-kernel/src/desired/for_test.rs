@@ -163,6 +163,7 @@ pub fn follow_once(desired: &Arc<Desired>, tasks: &Arc<TaskStore>, view: Arc<dyn
         view,
         Arc::new(Fixed(BTreeMap::new())),
         notes,
+        maknae_vault::Crl::none(),
     )
     .follow();
 }
@@ -192,6 +193,7 @@ pub fn control_for_test(
         Arc::clone(&view),
         Arc::clone(&fixed) as _,
         notes,
+        maknae_vault::Crl::none(),
     ));
     links.dial(fixed);
     links.follow();

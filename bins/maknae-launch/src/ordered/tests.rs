@@ -124,7 +124,10 @@ fn serving(
     let held = HeldStore::open(anchor(held_dir.path()), rig.clock(), Arc::clone(&say)).unwrap();
     let server = OrderServer::new(
         Arc::new(Nobody),
-        maknae_vault::KernelOnly::new(maknae_io::effective_uid(), false),
+        (
+            maknae_vault::KernelOnly::new(maknae_io::effective_uid(), false),
+            maknae_vault::Crl::none(),
+        ),
         Arc::new(held),
         Arc::new(maknae_io::RamLocks::process().clone()),
         say,
@@ -403,12 +406,14 @@ fn the_control_trust_is_the_pin_in_the_ca_dir() {
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let missing = control_trust(dir.path()).err().unwrap();
+    let missing = control_trust(dir.path(), &maknae_vault::Crl::none())
+        .err()
+        .unwrap();
     assert!(!missing.is_empty());
     std::fs::create_dir(dir.path().join("tls")).unwrap();
     std::fs::write(dir.path().join("tls/maknae-root-ca.crt"), root.pem()).unwrap();
     std::fs::write(dir.path().join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
-    assert!(control_trust(dir.path()).is_ok());
+    assert!(control_trust(dir.path(), &maknae_vault::Crl::none()).is_ok());
 }
 
 #[tokio::test]

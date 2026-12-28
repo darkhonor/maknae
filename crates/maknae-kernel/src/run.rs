@@ -7293,6 +7293,8 @@ pub struct AgentAdmission {
     pub launches: Arc<crate::launch_ledger::LaunchLedger>,
     pub launching: crate::launch_order::Launching,
     pub desired: Arc<crate::desired::Desired>,
+    /// The CA's revocation list every leaf this listener admits is checked against.
+    pub crl: Arc<maknae_vault::Crl>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -7365,6 +7367,7 @@ impl AgentAdmission {
             launches: Arc::default(),
             launching: Default::default(),
             desired: crate::desired::Desired::in_memory(1).expect("an empty store opens"),
+            crl: maknae_vault::Crl::none(),
         }
     }
 }
@@ -7888,6 +7891,7 @@ where
                                                         ending: std::sync::OnceLock::new(),
                                                         task: std::sync::OnceLock::new(),
                                                         context,
+                                                        revocation: Arc::clone(&agents.crl),
                                                     });
                                                     // The one production binding of the
                                                     // T1-pinned decide-timeout const —
@@ -9227,6 +9231,100 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     #[cfg(test)]
     before_commit: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     web: Option<Arc<maknae_config::WebConfig>>,
+    revocation: Arc<Revocation>,
+}
+
+/// Where the kernel reads the CA's revocation list, and the leaf it vouches for one with.
+pub(crate) trait CrlSource: Send + Sync {
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>>;
+    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity>;
+}
+
+impl CrlSource for maknae_vault::PlaneClient {
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
+        Box::pin(self.fetch_crl())
+    }
+
+    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
+        self.current_identity()
+    }
+}
+
+/// The kernel's copy of the CA's revocation list, which every trust it builds checks leaves
+/// against: fetched at boot, at each reload and after each rotation of the kernel's leaf.
+pub(crate) struct Revocation {
+    pub(crate) crl: Arc<maknae_vault::Crl>,
+    source: Arc<dyn CrlSource>,
+    pin: maknae_vault::CaBundle,
+    trust_domain: String,
+    wanted: tokio::sync::Notify,
+}
+
+impl Revocation {
+    pub(crate) fn new(
+        crl: Arc<maknae_vault::Crl>,
+        source: Arc<dyn CrlSource>,
+        pin: &maknae_vault::CaBundle,
+        trust_domain: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            crl,
+            source,
+            pin: maknae_vault::CaBundle {
+                root_der: pin.root_der.clone(),
+                int_der: pin.int_der.clone(),
+            },
+            trust_domain: trust_domain.to_string(),
+            wanted: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn fetch(&self) -> Result<(), maknae_vault::VaultError> {
+        let der = self.source.fetch().await?;
+        let kernel = self.source.kernel().ok_or_else(|| {
+            maknae_vault::VaultError::Handshake("no minted identity to vouch with".into())
+        })?;
+        maknae_vault::vouch(&der, &self.pin, &kernel, &self.trust_domain)?;
+        self.crl.install(&der)
+    }
+
+    /// A boot with no list to fetch starts without one, and says so.
+    async fn at_boot(&self) {
+        if let Err(e) = self.fetch().await {
+            journal(format!(
+                "maknaed: crl: no revocation list at boot ({e}); starting without one"
+            ));
+        }
+    }
+
+    /// Asks for a fetch; asks made while one runs are answered by one more.
+    fn want(&self) {
+        self.wanted.notify_one();
+    }
+
+    /// One fetch. A fetch that fails, or a list that is not vouched for or does not install,
+    /// keeps the list held, and says why.
+    async fn refetch(&self) {
+        if let Err(e) = self.fetch().await {
+            journal(format!(
+                "maknaed: crl: the revocation list was not fetched ({e}); the list held stays"
+            ));
+        }
+    }
+
+    /// Fetches once for each ask.
+    async fn follow(self: Arc<Self>) {
+        loop {
+            self.wanted.notified().await;
+            self.refetch().await;
+        }
+    }
+}
+
+/// What the credential supervisor calls after it rotates the kernel's leaf.
+fn on_rotation(revocation: &Arc<Revocation>) -> impl Fn() + Send + 'static {
+    let revocation = Arc::clone(revocation);
+    move || revocation.want()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9267,6 +9365,7 @@ where
     E: AuditEmit + Send + Sync + 'static,
 {
     async fn run(self: &Arc<Self>) -> Result<crate::reload::Applied, crate::reload::Refusal> {
+        self.revocation.want();
         let reloaded = self.reload_in_turn().await;
         self.settle_tasks().await;
         reloaded
@@ -9367,6 +9466,7 @@ where
             launches: Arc::default(),
             launching: Default::default(),
             desired: Arc::clone(&self.desired),
+            crl: Arc::clone(&self.revocation.crl),
         }
     }
 
@@ -11670,10 +11770,10 @@ fn member_dials(
     members: &crate::desired::link::Members,
     launching: &crate::launch_order::Launching,
     client: &Arc<maknae_vault::PlaneClient>,
-    ca: &maknae_vault::CaBundle,
+    (ca, crl): (&maknae_vault::CaBundle, &Arc<maknae_vault::Crl>),
 ) -> Result<crate::desired::link::Dials, String> {
-    let trust = maknae_vault::ControlTrust::from_pin(ca, maknae_vault::Crl::none())
-        .map_err(|e| e.to_string())?;
+    let trust =
+        maknae_vault::ControlTrust::from_pin(ca, Arc::clone(crl)).map_err(|e| e.to_string())?;
     Ok(crate::desired::link::Dials {
         launching: launching.clone(),
         egress: members.egress.map(|uid| {
@@ -13296,12 +13396,14 @@ async fn boot_after_sink(
         crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
     );
     let (notes, noted) = crate::desired::status::Notes::channel();
+    let crl = maknae_vault::Crl::none();
     let links = Arc::new(crate::desired::link::Links::new(
         Arc::clone(&desired),
         Arc::clone(&tasks),
         Arc::clone(&view),
         Arc::clone(&members) as Arc<dyn crate::desired::link::Wanting>,
         notes,
+        Arc::clone(&crl),
     ));
     boot_control(
         &links,
@@ -13352,8 +13454,14 @@ async fn boot_after_sink(
         .map_err(|e| RunError::Other(e.to_string()))?
         .deployment_id;
     let ca = maknae_vault::load_ca_pin(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(&crl))
         .map_err(|e| RunError::Other(e.to_string()))?;
+    let revocation = Revocation::new(
+        crl,
+        Arc::clone(&client) as Arc<dyn CrlSource>,
+        &ca,
+        &trust_domain,
+    );
 
     // --- BOOT POSTURE RECORD (spec §5.2/§5.3): stated BEFORE mint, right after the
     // plane client resolved which SecretID source it actually used. An append
@@ -13413,12 +13521,13 @@ async fn boot_after_sink(
         .mint()
         .await
         .map_err(|e| RunError::Other(e.to_string()))?;
+    revocation.at_boot().await;
     // Retained (not `let _`, codex round-5 P1): the serve loop selects on this handle
     // alongside the accept path and shutdown, so a supervisor exit (renewal/rotation
     // retry window exhausted → `RenewalExpired`, or a panic/cancellation) stops the
     // daemon instead of leaving the accept loop running as a zombie against a listener
     // whose cert slot the supervisor already cleared.
-    let supervisor = client.spawn_supervisor();
+    let supervisor = client.spawn_supervisor_then(on_rotation(&revocation));
     // #240 (review round 4): the abort that MUST precede `client.shutdown()`
     // lives here, on the one path every exit takes — the accept loop's own
     // abort-and-reap covers the graceful path and the ordering; this covers
@@ -13499,7 +13608,9 @@ async fn boot_after_sink(
         #[cfg(test)]
         before_commit: std::sync::Mutex::new(None),
         web: boot.web().cloned().map(Arc::new),
+        revocation: Arc::clone(&revocation),
     };
+    let _fetching = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&revocation).follow());
     let outcome = serve_after_mint(
         &client,
         &trust,
@@ -13633,8 +13744,9 @@ where
                 Some(agents_gid),
             )
             .map_err(|e| e.to_string())?;
-            let control_trust = maknae_vault::ControlTrust::from_pin(ca, maknae_vault::Crl::none())
-                .map_err(|e| e.to_string())?;
+            let control_trust =
+                maknae_vault::ControlTrust::from_pin(ca, Arc::clone(&reloader.revocation.crl))
+                    .map_err(|e| e.to_string())?;
             let control_class = crate::handler::control_class(socket, trust_domain);
             let control = match &control_class.peer_auth {
                 PeerAuth::PlaneLeaf { accept } => PlaneListener::bind_control(
@@ -13698,9 +13810,10 @@ where
         reach,
         &proxy_cfg,
     );
+    let crl = &reloader.revocation.crl;
     agents.launching = crate::launch_order::Launching::at_boot(
-        crate::launch_order::Launching::member_runner(client, ca),
-        crate::launch_order::Launching::member_helper(client, ca)?,
+        crate::launch_order::Launching::member_runner(client, ca, crl),
+        crate::launch_order::Launching::member_helper(client, ca, crl)?,
         trust,
         trust_domain,
         &transport,
@@ -13709,7 +13822,7 @@ where
         &members,
         &agents.launching,
         client,
-        ca,
+        (ca, crl),
     )?));
     let launches = transport.relay_max_launches;
     let needed = agents.launching.locks.pinned_bound(launches);
@@ -14852,6 +14965,7 @@ mod record_widths {
                 s.channel = crate::session::SessionChannel::Agent {
                     agent: AgentId::parse(&widest_agent_id()).expect("the widest id parses"),
                     leaf_expires: std::time::Instant::now(),
+                    serial: Vec::new(),
                 };
                 s.cite(&TaskStamp {
                     id: TASK,
@@ -23631,9 +23745,64 @@ mod reload_fixture {
     pub(super) const ROOT_ADMIN: &str = "schema_version: 1\nbindings:\n  admin: [\"root\"]\n";
     const VAULT_ADDR_MARKER: &str = "vault_addr_marker: ";
 
+    /// The CA the fixture's kernel is issued by, and its kernel leaf.
+    pub(super) struct Pki {
+        pub(super) root: maknae_vault::test_pki::TestCa,
+        pub(super) int: maknae_vault::test_pki::TestCa,
+        pub(super) kernel: maknae_vault::PlaneIdentity,
+    }
+
+    pub(super) fn pki() -> &'static Pki {
+        static PKI: std::sync::OnceLock<Pki> = std::sync::OnceLock::new();
+        PKI.get_or_init(|| {
+            maknae_crypto::init().unwrap();
+            let key = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+            let root = maknae_vault::test_pki::TestCa::new(key);
+            let int = root.intermediate("int", key.rcgen_algorithm());
+            let kernel = int.kernel(key, None);
+            Pki { root, int, kernel }
+        })
+    }
+
+    /// Vault's list as the fixture's kernel fetches it: each fetch takes the next answer, and
+    /// one with none queued is refused.
+    #[derive(Default)]
+    pub(super) struct Crls {
+        pub(super) answers: std::sync::Mutex<std::collections::VecDeque<Result<Vec<u8>, String>>>,
+        pub(super) fetched: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CrlSource for Crls {
+        fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
+            self.fetched
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = self.answers.lock().unwrap().pop_front();
+            let answer = next.unwrap_or_else(|| Err("sentinel-881-nothing-queued".into()));
+            Box::pin(std::future::ready(
+                answer.map_err(maknae_vault::VaultError::Handshake),
+            ))
+        }
+
+        fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
+            Some(pki().kernel.clone())
+        }
+    }
+
+    pub(super) fn revocation(crls: &Arc<Crls>) -> Arc<Revocation> {
+        let pki = pki();
+        Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(crls) as Arc<dyn CrlSource>,
+            &pki.root.pin_over(&pki.int),
+            maknae_vault::test_pki::TRUST_DOMAIN,
+        )
+    }
+
     pub(super) struct Fx {
         pub(super) dir: PathBuf,
         pub(super) reloader: Arc<Reloader<HermeticAuthorizer, ReloadSink>>,
+        pub(super) crls: Arc<Crls>,
+        _fetching: maknae_launch_gate::AbortOnDrop,
         pub(super) status: KernelGraphStatus,
         pub(super) booted_released: usize,
         pub(super) _guard: Guard,
@@ -24822,12 +24991,15 @@ mod reload_fixture {
             crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
         );
         let fixed = Arc::new(crate::desired::link::Fixed(opts.dials));
+        let crls = Arc::new(Crls::default());
+        let revocation = revocation(&crls);
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
             Arc::clone(&tasks),
             Arc::clone(&view),
             Arc::clone(&fixed) as _,
             crate::desired::status::Notes::channel().0,
+            Arc::clone(&revocation.crl),
         ));
         links.dial(fixed);
         let reloader = Arc::new(Reloader {
@@ -24885,6 +25057,7 @@ mod reload_fixture {
             held_between: std::sync::Mutex::new(None),
             before_commit: std::sync::Mutex::new(None),
             web: None,
+            revocation: Arc::clone(&revocation),
         });
         boot_control(
             &reloader.links,
@@ -24901,6 +25074,8 @@ mod reload_fixture {
         Fx {
             _guard: Guard(owned),
             _committer: committer,
+            crls,
+            _fetching: maknae_launch_gate::AbortOnDrop::spawn(revocation.follow()),
             dir,
             reloader,
             status,
@@ -32943,6 +33118,119 @@ pub(crate) mod journal_capture {
 
 #[cfg(unix)]
 #[cfg(test)]
+mod revocation_tests {
+    use super::reload_fixture::*;
+    use super::*;
+
+    async fn bounded<T>(f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), f)
+            .await
+            .expect("within 30 s")
+    }
+
+    fn the_issuers(serial: u8) -> Vec<u8> {
+        pki().int.crl(&[&[serial; 20]])
+    }
+
+    fn journaled(from: usize, needle: &str) -> Vec<String> {
+        journal_capture::since(from, needle).0
+    }
+
+    fn mark() -> usize {
+        journal_capture::since(0, "").1
+    }
+
+    #[tokio::test]
+    async fn a_boot_with_no_crl_to_fetch_starts_and_says_so() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let from = mark();
+        r.at_boot().await;
+        assert_eq!(r.crl.der(), None);
+        let lines = journaled(from, "sentinel-881-nothing-queued");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("no revocation list at boot"), "{lines:?}");
+        assert!(lines[0].contains("starting without one"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_keeps_the_list_and_is_journaled() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let good = the_issuers(0x11);
+        crls.answers.lock().unwrap().extend([
+            Ok(good.clone()),
+            Err("sentinel-881-vault-down".into()),
+            Ok(pki().root.crl(&[&[0x22; 20]])),
+            Ok(b"sentinel-881-not-a-crl".to_vec()),
+        ]);
+        r.at_boot().await;
+        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
+        for needle in ["sentinel-881-vault-down", "does not verify", "not a CRL"] {
+            let from = mark();
+            r.refetch().await;
+            assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()), "{needle}");
+            let lines = journaled(from, needle);
+            assert_eq!(lines.len(), 1, "{needle}: {lines:?}");
+            assert!(lines[0].contains("the list held stays"), "{lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_the_kernels_leaf_does_not_verify_through_is_neither_installed_nor_sent() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let other =
+            maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        crls.answers.lock().unwrap().push_back(Ok(other.crl(&[])));
+        let changed = r.crl.changed();
+        r.refetch().await;
+        assert_eq!(r.crl.der(), None);
+        assert!(
+            !changed.has_changed().unwrap(),
+            "nothing for a session to send"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_installs_the_new_list() {
+        let fx = Fx::with_baseline("crl-reload").await;
+        let crl = Arc::clone(&fx.reloader.revocation.crl);
+        let listed = the_issuers(0x33);
+        fx.crls
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(Ok(listed.clone()));
+        let mut changed = crl.changed();
+        bounded(fx.reloader.run()).await.unwrap();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(crl.der().as_deref(), Some(listed.as_slice()));
+        assert!(crl.lists(&[0x33; 20]));
+        assert!(
+            Arc::ptr_eq(fx.reloader.links.crl(), &crl),
+            "the links send this list"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotation_of_the_kernels_leaf_fetches_again() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow());
+        let rotated = on_rotation(&r);
+        let listed = the_issuers(0x44);
+        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
+        let mut changed = r.crl.changed();
+        rotated();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
+        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
 mod agent_listener_tests {
     use super::reload_fixture::*;
     use super::*;
@@ -34065,6 +34353,7 @@ mod agent_listener_tests {
         match maknae_proto::decode_control_down(&body).unwrap() {
             maknae_proto::ControlDown::State(reply) => reply,
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+            maknae_proto::ControlDown::CrlPart(_) => panic!("a list part, not a reply"),
         }
     }
 
@@ -35536,6 +35825,41 @@ mod agent_listener_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agents_held_session_ends_leaf_revoked_when_the_new_list_names_its_leaf() {
+        let fx = enrolled_hobi("control-leaf-revoked").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut peer = leaf_of("hobi", Duration::from_secs(3600));
+        let maknae_vault::ChannelPeer::Agent { serial, .. } = &mut peer else {
+            unreachable!("leaf_of is an agent's")
+        };
+        *serial = [0x5e; 20].to_vec();
+        let mut hobi = knock.with(peer, HOBI_UID, 1 << 16);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        agents.crl.install(&ca.crl(&[&[0x5f; 20]])).unwrap();
+        agents.crl.install(&ca.crl(&[&[0x5e; 20]])).unwrap();
+        loop {
+            match next_down(&mut hobi).await {
+                Some(maknae_proto::ControlDown::CrlPart(_)) => {}
+                Some(other) => panic!("{other:?} after the list named the leaf"),
+                None => break,
+            }
+        }
+        until("the session has ended", || endings(&emit).len() == 1).await;
+        stop_listening(run).await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::LeafRevoked).into_owned()]
+        );
+    }
+
     /// Hobi's lookups: the one taking the arm counts itself in flight and holds until released.
     #[derive(Default)]
     struct HeldLookups {
@@ -36703,6 +37027,99 @@ mod agent_listener_tests {
                 )]
             );
             assert_eq!(session.ending(), Ending::Revisit);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_reply_ready_while_a_list_is_being_sent_goes_out_before_the_next_part() {
+            use tokio::io::AsyncReadExt;
+            let fx = enrolled_hobi("state-before-part").await;
+            let emit = Arc::new(Recorder::default());
+            let agents = admission(&fx);
+            let state = fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap();
+            let session = crate::session::SessionRecord::for_test(HOBI_UID, None);
+            let ca =
+                maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+            let serials: Vec<[u8; 20]> = (0u16..600)
+                .map(|n| {
+                    let mut s = [0x40; 20];
+                    s[18..].copy_from_slice(&n.to_be_bytes());
+                    s
+                })
+                .collect();
+            let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+            session.revocation.install(&der).unwrap();
+            let gate = agent_gate(Arc::default());
+            let cfg = maknae_config::transport_from_section(None).unwrap();
+            let ctx = crate::control::ControlCtx {
+                emit: &emit,
+                host: "h",
+                socket: "s",
+                peer_uri: None,
+                gate: &gate,
+                cfg: &cfg,
+                au3_1: &serde_json::Value::Null,
+                authorizer: &fx.reloader.authorizer,
+                live: fx.live_config(),
+                timeout: Duration::from_secs(5),
+                agents: &agents,
+            };
+            let (mut client, mut server) = tokio::io::duplex(64);
+            let control = delivered(state.generation, first_poll()).unwrap();
+            let (ready, queue) = tokio::sync::oneshot::channel();
+            let (done, finish) = tokio::sync::oneshot::channel();
+            let writing = ctx.write_state_when_for_test(
+                &mut server,
+                &session,
+                state,
+                control,
+                (queue, finish),
+            );
+            let reading = async {
+                let mut first = [0u8; 1];
+                client.read_exact(&mut first).await.unwrap();
+                ready.send(()).unwrap();
+                let mut rest = (&first[..]).chain(&mut client);
+                let downs: Vec<Down> = vec![down_from(&mut rest).await, down_from(&mut rest).await];
+                let mut client = rest.into_inner().1;
+                let [Down::CrlPart(part_0), Down::State(_)] = &downs[..] else {
+                    panic!("part 0, then the reply that was ready: {downs:?}");
+                };
+                let mut whole = part_0.bytes.0.to_vec();
+                let mut index = 0;
+                loop {
+                    let Down::CrlPart(part) = down_from(&mut client).await else {
+                        panic!("the rest of the list");
+                    };
+                    index += 1;
+                    assert_eq!(part.index, index, "the list goes on where it was");
+                    whole.extend_from_slice(&part.bytes.0);
+                    if part.last {
+                        break;
+                    }
+                }
+                assert_eq!(whole, der);
+                done.send(()).unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(writing, reading)
+            })
+            .await
+            .expect("the writer and the reader finish");
+        }
+
+        async fn down_from<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Down {
+            let caps = maknae_proto::FrameCaps {
+                control: maknae_proto::control_state_cap(),
+                attempt: 0,
+                prompt: 0,
+                launch_input: 0,
+            };
+            let (class, body) = maknae_proto::read_next_frame_zeroizing(r, &caps)
+                .await
+                .unwrap()
+                .expect("a frame");
+            assert_eq!(class, FrameClass::Control);
+            maknae_proto::decode_control_down(&body).unwrap()
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -38496,6 +38913,7 @@ mod task_sweep_tests {
             Arc::clone(&view),
             Arc::clone(&fixed) as _,
             crate::desired::status::Notes::channel().0,
+            maknae_vault::Crl::none(),
         );
         links.dial(fixed);
         Booting {
@@ -38641,7 +39059,7 @@ mod task_sweep_tests {
             StandingDown::State(s) => {
                 assert_eq!(s.stopped, [Resource::Agent("hobi".into())]);
             }
-            beat @ StandingDown::Beat { .. } => panic!("{beat:?}"),
+            other @ (StandingDown::Beat { .. } | StandingDown::CrlPart(_)) => panic!("{other:?}"),
         }
     }
 

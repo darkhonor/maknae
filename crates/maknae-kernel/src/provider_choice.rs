@@ -394,6 +394,7 @@ mod tests {
         SessionChannel::Agent {
             agent: maknae_config::AgentId::parse(id).unwrap(),
             leaf_expires: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            serial: Vec::new(),
         }
     }
 

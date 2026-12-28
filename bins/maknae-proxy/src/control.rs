@@ -62,13 +62,16 @@ pub struct Plane {
     pub client: Arc<PlaneClient>,
     trust: Arc<ControlTrust>,
     kernel: SanRule,
+    /// The CA's list `trust` checks against, which the kernel's standing session fills.
+    pub crl: Arc<maknae_vault::Crl>,
 }
 
 /// The CA pins and the plane client; nothing is minted.
 pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
     let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
         .map_err(|e| format!("the plane CA pins: {e}"))?;
-    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none())
+    let crl = maknae_vault::Crl::none();
+    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl))
         .map_err(|e| format!("the plane CA pins: {e}"))?;
     let client = PlaneClient::for_proxy(login, credentials_dir)
         .map_err(|e| format!("the plane client: {e}"))?;
@@ -76,6 +79,7 @@ pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane
         client: Arc::new(client),
         trust,
         kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &login.trust_domain),
+        crl,
     })
 }
 
@@ -243,6 +247,7 @@ impl Apply for Stops {
 /// Who the endpoint answers, and the one seat its standing session takes.
 pub struct Control {
     kernel: KernelOnly,
+    crl: Arc<maknae_vault::Crl>,
     seat: Seat,
     stops: Arc<dyn Apply>,
     journal: Journal,
@@ -253,13 +258,23 @@ pub struct Control {
 }
 
 impl Control {
-    pub fn new(kernel: KernelOnly, proxy: &Proxy, journal: Journal) -> Self {
+    /// The kernel's standing session installs each list it sends in the list `kernel` names.
+    pub fn new(
+        kernel: (KernelOnly, Arc<maknae_vault::Crl>),
+        proxy: &Proxy,
+        journal: Journal,
+    ) -> Self {
         Self::over(kernel, Arc::clone(&proxy.tickets), journal)
     }
 
-    pub(crate) fn over(kernel: KernelOnly, tickets: Arc<Tickets>, journal: Journal) -> Self {
+    pub(crate) fn over(
+        (kernel, crl): (KernelOnly, Arc<maknae_vault::Crl>),
+        tickets: Arc<Tickets>,
+        journal: Journal,
+    ) -> Self {
         Self {
             kernel,
+            crl,
             seat: Seat::new(),
             stops: Arc::new(Stops(tickets)),
             journal,
@@ -287,9 +302,8 @@ impl Control {
             self.refused(Some(stream.peer_creds().uid), &format!("{why:?}"));
             return;
         }
-        let ended = match serve_standing(stream, &self.seat, Arc::clone(&self.stops), WRITE_WITHIN)
-            .await
-        {
+        let stops = Arc::clone(&self.stops);
+        let ended = match serve_standing(stream, &self.seat, stops, &self.crl, WRITE_WITHIN).await {
             StandingEnd::Displaced => return,
             StandingEnd::Closed => "closed",
             StandingEnd::Undecodable => "sent a frame it could not read; every tunnel is closed",
