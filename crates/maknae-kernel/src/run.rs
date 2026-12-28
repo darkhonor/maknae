@@ -20836,68 +20836,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(desired.held().is_empty());
     }
 
-    static SWEPT_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
-        std::sync::OnceLock::new();
-
-    /// A record `Working` for hobi, whom nothing enrolls.
-    fn swept_at_boot() -> &'static (crate::task_store::MemTaskBlobs, String) {
-        SWEPT_AT_BOOT.get_or_init(|| {
-            let b = crate::task_store::MemTaskBlobs::default();
-            let store = crate::task::TaskStore::open(
-                Box::new(b.clone()),
-                Arc::new(crate::task_store::SystemClock),
-            )
-            .unwrap();
-            let signed = maknae_proto::SignedTask {
-                task: <maknae_proto::TaskObject as crate::task::TaskObjectForTest>::for_test(
-                    "hobi", 1000,
-                ),
-                signature: maknae_proto::TaskSignature {
-                    alg: "test".into(),
-                    leaf: maknae_proto::Bytes(maknae_io::Zeroizing::new(vec![1])),
-                    chain: Vec::new(),
-                    sig: maknae_proto::Bytes(maknae_io::Zeroizing::new(vec![2])),
-                },
-            };
-            let id = store.insert_for_test(signed, 2001).task.task_id;
-            store.start_for_test(&id);
-            (b, id.to_string())
-        })
-    }
-
-    fn tasks_swept_at_boot(
-        _: &Path,
-        _: u32,
-        _: WrappingKey,
-    ) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
-        crate::task::TaskStore::open(
-            Box::new(swept_at_boot().0.clone()),
-            Arc::new(crate::task_store::SystemClock),
-        )
-    }
-
-    #[test]
-    fn the_boot_sweeps_cut_is_stored_before_any_listener_serves() {
-        let _g = env_lock();
-        let d = fixture("control-swept");
-        let (blobs, id) = swept_at_boot();
-        let _ = block_on_run_inner_with(
-            &d.0,
-            BootSeams {
-                tasks_open: tasks_swept_at_boot,
-                ..seams_with(TestEnv::default())
-            },
-        );
-        let id: maknae_proto::TaskId = id.parse().unwrap();
-        let reopened = crate::task::TaskStore::open(
-            Box::new(blobs.clone()),
-            Arc::new(crate::task_store::SystemClock),
-        )
-        .unwrap();
-        assert!(reopened.record(&id).unwrap().close.is_some(), "swept");
-        assert!(stored_control(&d).cuts.contains_key(&id.0));
-    }
-
     static FOUND_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
         std::sync::OnceLock::new();
 
@@ -25237,6 +25175,31 @@ mod graph_writer_tests {
             .filter(|s| s.action == GRAPH_TRANSITION_ACTION)
             .map(|s| s.reason)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_boot_sweeps_cut_is_stored_before_any_listener_serves() {
+        let blobs = crate::task_store::MemTaskBlobs::default();
+        let id = {
+            let tasks = crate::task::TaskStore::open(
+                Box::new(blobs.clone()),
+                Arc::new(crate::task_store::SystemClock),
+            )
+            .unwrap();
+            let id = tasks.insert_for_test(signed(), HOBI_UID).task.task_id;
+            tasks.start_for_test(&id);
+            id
+        };
+        let fx = fixture_with(
+            "writer-boot-sweep",
+            Opts {
+                task_blobs: Some(blobs.clone()),
+                ..Opts::default()
+            },
+        )
+        .await;
+        assert_ne!(on_disk(&blobs, &id), maknae_proto::TaskState::Working);
+        assert!(control(&fx).cuts.contains_key(&id.0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
