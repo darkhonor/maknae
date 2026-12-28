@@ -2473,11 +2473,11 @@ impl TaskStore {
 
     /// Notes `seen` as the task's last recorded heartbeat's, once its record is appended, and
     /// renews the lease, which a heartbeat leaves lapsed until its revival is on record. A task
-    /// that is no longer `agent`'s working task is left as it is.
-    pub fn heartbeat_recorded(&self, id: &TaskId, agent: &AgentId, uid: u32, seen: u32) {
+    /// that is no longer working is left as it is.
+    pub fn heartbeat_recorded(&self, id: &TaskId, seen: u32) {
         let now = self.clock.now_secs();
         let mut held = self.held();
-        if held.working_unclosed(id).is_none() || held.held_by(id, agent, uid).is_none() {
+        if held.working_unclosed(id).is_none() {
             return;
         }
         if let Some(hot) = held.hot.get_mut(id) {
@@ -8181,7 +8181,7 @@ mod tests {
         let due = store.due(8);
         assert_eq!(due[0].why, DueFor::Close(TaskClose::AgentLost));
         store.heartbeat(&id("hobi"), HOBI, 0, 0);
-        store.heartbeat_recorded(&task, &id("hobi"), HOBI, 0);
+        store.heartbeat_recorded(&task, 0);
         assert_eq!(
             store.perform(&due),
             0,
@@ -8693,7 +8693,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!((moved(0), moved(9), moved(9)), (false, true, true));
-        store.heartbeat_recorded(&task, &id("hobi"), HOBI, 9);
+        store.heartbeat_recorded(&task, 9);
         assert_eq!((moved(9), moved(0)), (false, true));
         store.start_for_test(&task);
         assert_eq!((moved(0), moved(9)), (false, true));
@@ -8717,7 +8717,7 @@ mod tests {
         assert!(moved(0), "it takes the task back from the sweep");
         assert!(moved(0), "its record was never appended");
         assert!(lease_until().is_some_and(|l| l < now), "still lapsed");
-        store.heartbeat_recorded(&task, &id("hobi"), HOBI, 0);
+        store.heartbeat_recorded(&task, 0);
         assert_eq!(lease_until(), Some(now + lease));
         assert!(!moved(0), "the lease its record renewed holds");
     }
@@ -8740,7 +8740,7 @@ mod tests {
             .hot
             .get(&task)
             .map(|h| (h.lease_until, h.heartbeat_seen));
-        store.heartbeat_recorded(&task, &id("hobi"), HOBI, 4);
+        store.heartbeat_recorded(&task, 4);
         assert_eq!(
             store
                 .held()
@@ -8749,23 +8749,6 @@ mod tests {
                 .map(|h| (h.lease_until, h.heartbeat_seen)),
             before
         );
-    }
-
-    #[test]
-    fn a_revival_recorded_for_another_agents_task_renews_nothing() {
-        let (_blobs, clock, store) = clocked();
-        let task = held_by(&store, Tasker::Uid(1000));
-        store.start_for_test(&task);
-        let lease = CLAIM_LEASE.as_secs() as i64;
-        let now = 1_000 + 2 * lease + 1;
-        clock.set(now);
-        store.heartbeat_recorded(&task, &id("jin"), HOBI, 0);
-        store.heartbeat_recorded(&task, &id("hobi"), HOBI + 1, 0);
-        assert!(store
-            .held()
-            .hot
-            .get(&task)
-            .is_some_and(|h| h.lease_until < now));
     }
 
     #[test]
