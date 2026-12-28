@@ -25,6 +25,14 @@ impl Liveness {
             .insert(agent.clone(), now);
     }
 
+    /// Drops the last-seen time of every agent not in `enrolled`.
+    pub fn keep_only(&self, enrolled: std::collections::BTreeSet<AgentId>) {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|agent, _| enrolled.contains(agent));
+    }
+
     /// One reply released unrecorded for `why`.
     pub fn count(&self, why: Exempt) {
         self.counter(why).fetch_add(1, Ordering::Relaxed);

@@ -9307,6 +9307,7 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     before_commit: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     web: Option<Arc<maknae_config::WebConfig>>,
     revocation: Arc<Revocation>,
+    liveness: Arc<crate::liveness::Liveness>,
 }
 
 /// Where the kernel reads the CA's revocation list, and the leaf it vouches for one with.
@@ -9583,7 +9584,7 @@ where
             launching: Default::default(),
             desired: Arc::clone(&self.desired),
             crl: Arc::clone(&self.revocation.crl),
-            liveness: Default::default(),
+            liveness: Arc::clone(&self.liveness),
         }
     }
 
@@ -11457,6 +11458,14 @@ where
         );
         self.reloader
             .install_and_reconcile(Some(candidate.snapshot));
+        self.reloader.liveness.keep_only(
+            crate::enrollment::EnrollmentView::agents(&crate::enrollment::SnapshotEnrollment(
+                Arc::clone(&self.reloader.authorizer),
+            ))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect(),
+        );
         drop(
             self.removing
                 .lock()
@@ -13726,6 +13735,7 @@ async fn boot_after_sink(
         before_commit: std::sync::Mutex::new(None),
         web: boot.web().cloned().map(Arc::new),
         revocation: Arc::clone(&revocation),
+        liveness: Default::default(),
     };
     let _fetching =
         maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&revocation).follow(crl_retry));
@@ -25114,6 +25124,7 @@ mod reload_fixture {
             before_commit: std::sync::Mutex::new(None),
             web: None,
             revocation: Arc::clone(&revocation),
+            liveness: Default::default(),
         });
         boot_control(
             &reloader.links,
@@ -27615,6 +27626,39 @@ mod reload_tests {
                     "agents/hobi is skipped: it holds no enrollment.yaml".to_string()
                 )
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_removes_an_agent_drops_its_last_seen_time_and_keeps_the_others() {
+        let fx = fixture("liveness_pruned", AUTHZ, Some(ROOT_ADMIN)).await;
+        fx.baseline()
+            .set_hosts(crate::test_fixtures::HOBI_AND_JIN_HOSTS);
+        fx.write_agent("hobi", "hobi-svc", 2001, "user");
+        fx.write_agent("jin", "jin-svc", 2002, "user");
+        bounded(fx.reloader.run()).await.unwrap();
+        let agents = fx.reloader.agent_admission(
+            Arc::new(crate::task::UnverifiedSigner),
+            crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
+        );
+        let id = |s: &str| maknae_config::AgentId::parse(s).unwrap();
+        agents.liveness.seen(&id("hobi"), 7);
+        agents.liveness.seen(&id("jin"), 9);
+
+        fx.remove_enrollment("hobi");
+        bounded(fx.reloader.run()).await.unwrap();
+        assert_eq!(fx.baseline().snapshot().agent_uid("hobi"), None);
+        assert_eq!(
+            agents.liveness.view()[3..],
+            ["seen:jin=9".to_string()],
+            "{:?}",
+            agents.liveness.view()
         );
     }
 
