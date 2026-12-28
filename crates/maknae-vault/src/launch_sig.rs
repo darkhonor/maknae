@@ -223,6 +223,25 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_obligation_signed_by_a_listed_leaf_does_not_verify() {
+        let root = TestCa::new(KEY);
+        let int = root.intermediate("int", KEY.rcgen_algorithm());
+        let trust = TrustBundle::from_pins(&[&root.pin_over(&int)]).unwrap();
+        let (listed, unlisted) = (int.kernel(KEY, None), int.kernel(KEY, None));
+        let crl = crate::Crl::none();
+        trust.revoking(std::sync::Arc::clone(&crl));
+        let check = |identity: &PlaneIdentity| {
+            let signed = sign_launch(identity, launch()).unwrap();
+            verify_launch(&trust, TRUST_DOMAIN, &signed, now())
+        };
+        assert_eq!(check(&listed), Ok(()));
+        crl.install(&int.crl(&[&crate::test_pki::identity_serial(&listed)]))
+            .unwrap();
+        assert_eq!(check(&listed), Err(LaunchSignatureError::NotKernel));
+        assert_eq!(check(&unlisted), Ok(()));
+    }
+
+    #[test]
     fn an_unsigned_or_foreign_obligation_is_refused() {
         let ca = TestCa::new(KEY);
         assert_eq!(verify(&ca, &launch()), Err(LaunchSignatureError::Unsigned));

@@ -252,6 +252,8 @@ files = [
   # #875: a member's standing session and stop state; a wrong arm skips a stop, reports one applied
   # that is not, or admits work a kept entry refuses.
   "crates/maknae-vault/src/standing.rs",
+  # #881: the CA's CRL and its parts; a wrong arm admits a listed leaf or drops a list unrefused.
+  "crates/maknae-vault/src/crl.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
   "crates/maknae-crypto/src/plane_key.rs",
   # PR-J1 Task 4: per-plane SecretID credential-SOURCE resolution (spec §5.1) —

@@ -33012,6 +33012,7 @@ mod agent_listener_tests {
             san: maknae_vault::agent_uri_san("d", &hobi()),
             agent: hobi(),
             not_after: std::time::SystemTime::now() + Duration::from_secs(3600),
+            serial: vec![],
         }
     }
 
@@ -34376,6 +34377,7 @@ mod agent_listener_tests {
             san: maknae_vault::agent_uri_san("d", &agent),
             agent,
             not_after: std::time::SystemTime::now() + left,
+            serial: vec![],
         }
     }
 

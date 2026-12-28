@@ -386,6 +386,27 @@ mod tests {
     }
 
     #[test]
+    fn a_task_signed_by_a_listed_leaf_does_not_verify() {
+        for k in PlaneKey::ALL {
+            let root = TestCa::new(k);
+            let int = root.intermediate("int", k.rcgen_algorithm());
+            let trust = TrustBundle::from_pins(&[&root.pin_over(&int)]).unwrap();
+            let (listed, unlisted) = (int.kernel(k, None), int.kernel(k, None));
+            let crl = crate::Crl::none();
+            trust.revoking(std::sync::Arc::clone(&crl));
+            let check = |identity: &PlaneIdentity| {
+                let signed = sign_task(identity, task("suga")).unwrap();
+                verify_task(&trust, TRUST_DOMAIN, &agent("suga"), &signed, now())
+            };
+            assert_eq!(check(&listed), Ok(()), "{k:?}");
+            crl.install(&int.crl(&[&crate::test_pki::identity_serial(&listed)]))
+                .unwrap();
+            assert_eq!(check(&listed), Err(TaskSignatureError::NotKernel), "{k:?}");
+            assert_eq!(check(&unlisted), Ok(()), "{k:?}");
+        }
+    }
+
+    #[test]
     fn another_agents_task_fails() {
         for k in PlaneKey::ALL {
             let ca = TestCa::new(k);

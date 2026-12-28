@@ -225,7 +225,10 @@ fn class_on(socket: &str) -> ChannelClass {
 }
 
 fn certified(san: &str) -> ChannelPeer {
-    ChannelPeer::Certified(san.to_string())
+    ChannelPeer::Certified {
+        san: san.to_string(),
+        serial: vec![],
+    }
 }
 
 fn capacity(cfg: &maknae_config::TransportConfig) -> Arc<tokio::sync::Semaphore> {
@@ -1693,6 +1696,7 @@ fn agent_leaf(id: &str) -> ChannelPeer {
         san: maknae_vault::agent_uri_san(TD, &agent_id(id)),
         agent: agent_id(id),
         not_after: std::time::SystemTime::now() + Duration::from_secs(3600),
+        serial: vec![],
     }
 }
 

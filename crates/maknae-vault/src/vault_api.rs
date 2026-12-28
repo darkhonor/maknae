@@ -1,6 +1,6 @@
 use crate::api_request::{
-    approle_login_body, approle_login_request, delete_metadata_request, kv_write_body, login_body,
-    login_request, lookup_body, lookup_request, revoke_self_request, transit_sign_body,
+    approle_login_body, approle_login_request, crl_request, delete_metadata_request, kv_write_body,
+    login_body, login_request, lookup_body, lookup_request, revoke_self_request, transit_sign_body,
     transit_sign_request, unwrap_request, wrapped_read_request, wrapped_write_request, ApiBase,
 };
 use crate::api_shape::{admit_response, append_bounded, oversize, VaultOp, MAX_VAULT_BODY_BYTES};
@@ -144,16 +144,34 @@ impl VaultApi {
         parse_sign_reply(&body)
     }
 
+    /// The complete CRL of `pki_int_mount`, DER, read without a token.
+    pub async fn read_crl(&self, pki_int_mount: &str) -> Result<Vec<u8>, VaultError> {
+        let req = crl_request(&self.http, &self.base, pki_int_mount)?;
+        let mut body = self
+            .execute_within(VaultOp::CrlRead, req, crate::CRL_MAX_BYTES)
+            .await?;
+        Ok(std::mem::take(&mut *body))
+    }
+
     async fn execute(
         &self,
         op: VaultOp,
         req: reqwest::Request,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        self.execute_within(op, req, MAX_VAULT_BODY_BYTES).await
+    }
+
+    async fn execute_within(
+        &self,
+        op: VaultOp,
+        req: reqwest::Request,
+        cap: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let mut resp = self.http.execute(req).await.map_err(|e| transport(op, e))?;
-        admit_response(op, resp.status().as_u16(), resp.content_length())?;
-        let mut body = Zeroizing::new(Vec::with_capacity(MAX_VAULT_BODY_BYTES));
+        admit_response(op, resp.status().as_u16(), resp.content_length(), cap)?;
+        let mut body = Zeroizing::new(Vec::with_capacity(cap));
         while let Some(chunk) = resp.chunk().await.map_err(|e| transport(op, e))? {
-            append_bounded(&mut body, &chunk).map_err(|_| oversize(op))?;
+            append_bounded(&mut body, &chunk).map_err(|_| oversize(op, cap))?;
         }
         Ok(body)
     }

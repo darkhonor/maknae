@@ -29,7 +29,7 @@ impl fmt::Debug for ServiceLogin {
     }
 }
 
-fn service_mount(what: &'static str, mount: &str) -> Result<(), VaultError> {
+pub(crate) fn service_mount(what: &'static str, mount: &str) -> Result<(), VaultError> {
     maknae_config::mount_path_is_acceptable(mount)
         .map_err(|why| VaultError::InvalidMount(format!("{what} {why}")))?;
     if !url_path_is_safe(mount) {

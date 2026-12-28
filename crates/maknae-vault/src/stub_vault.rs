@@ -5,6 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub type Seen = (String, String);
 type Logs = (Arc<Mutex<Vec<Seen>>>, Arc<Mutex<Vec<Seen>>>);
+type Route = dyn Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync;
 
 pub struct StubVault {
     pub addr: String,
@@ -16,6 +17,16 @@ pub struct StubVault {
 impl StubVault {
     /// Starts the server on its own thread. `route` maps a request to `(status, json body)`.
     pub fn start(route: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        Self::start_bytes(move |method, path| {
+            let (status, body) = route(method, path);
+            (status, body.into_bytes())
+        })
+    }
+
+    /// As [`Self::start`], with a body of any bytes.
+    pub fn start_bytes(
+        route: impl Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
         maknae_crypto::init().expect("the FIPS provider installs");
         let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -89,7 +100,7 @@ async fn serve(
     acceptor: tokio_rustls::TlsAcceptor,
     tcp: tokio::net::TcpStream,
     log: &Logs,
-    route: &(dyn Fn(&str, &str) -> (u16, String) + Send + Sync),
+    route: &Route,
 ) -> std::io::Result<()> {
     let mut tls = acceptor.accept(tcp).await?;
     let mut req = Vec::new();
@@ -134,10 +145,10 @@ async fn serve(
     }
     let (status, body) = route(&method, &path);
     log.0.lock().unwrap().push((method, path));
-    let reply = format!(
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+    let head = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
-    tls.write_all(reply.as_bytes()).await?;
+    tls.write_all(&[head.into_bytes(), body].concat()).await?;
     tls.shutdown().await
 }

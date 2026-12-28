@@ -160,9 +160,10 @@ impl SessionChannel {
     ) -> Result<SessionChannel, Ending> {
         use maknae_vault::ChannelPeer;
         match (admission, peer) {
-            (Admission::MaknaeGroupMember, ChannelPeer::Certless | ChannelPeer::Certified(_)) => {
-                Ok(SessionChannel::Client)
-            }
+            (
+                Admission::MaknaeGroupMember,
+                ChannelPeer::Certless | ChannelPeer::Certified { .. },
+            ) => Ok(SessionChannel::Client),
             (Admission::MaknaeGroupMember, ChannelPeer::Agent { .. }) => {
                 Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled))
             }
@@ -181,7 +182,7 @@ impl SessionChannel {
                     leaf_expires,
                 })
                 .ok_or(Ending::LeafExpired),
-            (Admission::EnrolledAgent, ChannelPeer::Certless | ChannelPeer::Certified(_)) => {
+            (Admission::EnrolledAgent, ChannelPeer::Certless | ChannelPeer::Certified { .. }) => {
                 Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled))
             }
         }

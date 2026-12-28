@@ -513,7 +513,7 @@ pub(crate) fn ordered(verb: Verb) -> Option<Ordered> {
 
 pub fn peer_san(peer: &ChannelPeer) -> Option<&str> {
     match peer {
-        ChannelPeer::Certified(san) | ChannelPeer::Agent { san, .. } => Some(san),
+        ChannelPeer::Certified { san, .. } | ChannelPeer::Agent { san, .. } => Some(san),
         ChannelPeer::Certless => None,
     }
 }
@@ -2488,7 +2488,10 @@ mod tests {
     #[test]
     fn peer_san_is_the_san_or_none() {
         assert_eq!(
-            peer_san(&ChannelPeer::Certified("spiffe://d/plane/cli".to_string())),
+            peer_san(&ChannelPeer::Certified {
+                san: "spiffe://d/plane/cli".to_string(),
+                serial: vec![],
+            }),
             Some("spiffe://d/plane/cli")
         );
         assert_eq!(peer_san(&ChannelPeer::Certless), None);
@@ -2500,6 +2503,7 @@ mod tests {
             san: "spiffe://d/plane/agent/hobi".to_string(),
             agent: maknae_vault::agent_enroll::AgentId::parse("hobi").unwrap(),
             not_after: std::time::UNIX_EPOCH,
+            serial: vec![],
         };
         assert_eq!(peer_san(&peer), Some("spiffe://d/plane/agent/hobi"));
     }

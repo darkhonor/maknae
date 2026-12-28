@@ -1,4 +1,4 @@
-use crate::{CaBundle, VaultError};
+use crate::{CaBundle, Crl, VaultError};
 use arc_swap::ArcSwap;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::pki_types::CertificateDer;
@@ -21,27 +21,45 @@ fn roots_of(pins: &[&CaBundle]) -> Result<RootCertStore, VaultError> {
 }
 
 #[derive(Debug)]
-pub struct TrustBundle(ArcSwap<RootCertStore>);
+pub struct TrustBundle {
+    roots: ArcSwap<RootCertStore>,
+    crl: ArcSwap<Crl>,
+}
 
 impl TrustBundle {
     pub fn from_pins(pins: &[&CaBundle]) -> Result<Arc<Self>, VaultError> {
-        Ok(Arc::new(Self(ArcSwap::from_pointee(roots_of(pins)?))))
+        Ok(Arc::new(Self {
+            roots: ArcSwap::from_pointee(roots_of(pins)?),
+            crl: ArcSwap::new(Crl::none()),
+        }))
     }
 
     pub fn replace(&self, pins: &[&CaBundle]) -> Result<(), VaultError> {
-        self.0.store(Arc::new(roots_of(pins)?));
+        self.roots.store(Arc::new(roots_of(pins)?));
         Ok(())
     }
 
+    /// Checks every later handshake and signature against `crl`.
+    pub fn revoking(&self, crl: Arc<Crl>) {
+        self.crl.store(crl);
+    }
+
     pub(crate) fn roots(&self) -> Arc<RootCertStore> {
-        self.0.load_full()
+        self.roots.load_full()
+    }
+
+    pub(crate) fn crl(&self) -> Arc<Crl> {
+        self.crl.load_full()
     }
 }
 
 /// The control plane's trust: the Maknae intermediate alone, never the root above it (#772).
 /// A distinct type from [`TrustBundle`], so a data-plane anchor cannot reach a control listener.
 #[derive(Debug)]
-pub struct ControlTrust(ArcSwap<RootCertStore>);
+pub struct ControlTrust {
+    roots: ArcSwap<RootCertStore>,
+    crl: ArcSwap<Crl>,
+}
 
 fn control_roots(pin: &CaBundle) -> Result<RootCertStore, VaultError> {
     let (_, int) = X509Certificate::from_der(&pin.int_der)
@@ -59,16 +77,28 @@ fn control_roots(pin: &CaBundle) -> Result<RootCertStore, VaultError> {
 
 impl ControlTrust {
     pub fn from_pin(pin: &CaBundle) -> Result<Arc<Self>, VaultError> {
-        Ok(Arc::new(Self(ArcSwap::from_pointee(control_roots(pin)?))))
+        Ok(Arc::new(Self {
+            roots: ArcSwap::from_pointee(control_roots(pin)?),
+            crl: ArcSwap::new(Crl::none()),
+        }))
     }
 
     pub fn replace(&self, pin: &CaBundle) -> Result<(), VaultError> {
-        self.0.store(Arc::new(control_roots(pin)?));
+        self.roots.store(Arc::new(control_roots(pin)?));
         Ok(())
     }
 
+    /// Checks every later handshake against `crl`.
+    pub fn revoking(&self, crl: Arc<Crl>) {
+        self.crl.store(crl);
+    }
+
     pub(crate) fn roots(&self) -> Arc<RootCertStore> {
-        self.0.load_full()
+        self.roots.load_full()
+    }
+
+    pub(crate) fn crl(&self) -> Arc<Crl> {
+        self.crl.load_full()
     }
 }
 

@@ -91,7 +91,7 @@ pub fn admit(
     match class {
         Admission::EnrolledAgent => match peer {
             ChannelPeer::Agent { agent, .. } if view.agent_uid(agent) == Some(uid) => Ok(()),
-            ChannelPeer::Agent { .. } | ChannelPeer::Certless | ChannelPeer::Certified(_) => {
+            ChannelPeer::Agent { .. } | ChannelPeer::Certless | ChannelPeer::Certified { .. } => {
                 Err(DenyCause::NotEnrolled)
             }
         },
@@ -1109,6 +1109,7 @@ mod tests {
             san: maknae_vault::agent_uri_san("d", &agent(id)),
             agent: agent(id),
             not_after,
+            serial: vec![],
         }
     }
 
@@ -1150,8 +1151,14 @@ mod tests {
         );
         for peer in [
             ChannelPeer::Certless,
-            ChannelPeer::Certified("spiffe://d/plane/cli".into()),
-            ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into()),
+            ChannelPeer::Certified {
+                san: "spiffe://d/plane/cli".into(),
+                serial: vec![],
+            },
+            ChannelPeer::Certified {
+                san: "spiffe://d/plane/helper/hobi".into(),
+                serial: vec![],
+            },
         ] {
             assert_eq!(
                 admit(
@@ -1581,7 +1588,10 @@ mod tests {
             Err(Ending::Denied(DenyCause::NotEnrolled)),
             "an agent leaf never opens a client channel"
         );
-        let helper = ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into());
+        let helper = ChannelPeer::Certified {
+            san: "spiffe://d/plane/helper/hobi".into(),
+            serial: vec![],
+        };
         assert_eq!(
             SessionChannel::of(Admission::EnrolledAgent, &helper),
             Err(Ending::Denied(DenyCause::NotEnrolled)),

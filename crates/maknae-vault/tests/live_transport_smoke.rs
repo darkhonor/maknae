@@ -82,7 +82,7 @@ async fn plane_to_plane_roundtrip() {
         .await
         .expect("connect");
     // Deployment-agnostic: assert the plane suffix, not a hard-coded deployment_id.
-    let maknae_vault::ChannelPeer::Certified(csan) = c.peer() else {
+    let maknae_vault::ChannelPeer::Certified { san: csan, .. } = c.peer() else {
         panic!("cli must see a certified kernel peer, got {:?}", c.peer());
     };
     assert!(

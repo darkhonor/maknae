@@ -79,6 +79,11 @@ fn agent_from_san(trust_domain: &str, san: &str) -> Option<AgentId> {
     (agent_uri_san(trust_domain, &agent) == san).then_some(agent)
 }
 
+pub(crate) fn leaf_serial(der: &[u8]) -> Result<Vec<u8>, VerifyError> {
+    let (_, cert) = X509Certificate::from_der(der).map_err(|_| VerifyError::ParseError)?;
+    Ok(cert.tbs_certificate.raw_serial().to_vec())
+}
+
 pub fn leaf_not_after(der: &[u8]) -> Result<SystemTime, VerifyError> {
     let (_, cert) = X509Certificate::from_der(der).map_err(|_| VerifyError::ParseError)?;
     let secs = u64::try_from(cert.validity().not_after.timestamp())

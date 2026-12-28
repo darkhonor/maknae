@@ -4,16 +4,18 @@
 use crate::peer_auth::{decide, PeerAuthRefusal};
 use crate::resolver::PlaneCertResolver;
 use crate::{
-    socket, tls, ChannelPeer, ControlTrust, PeerAuth, Plane, PlaneClient, SanRule, TrustBundle,
-    VaultError,
+    socket, tls, ChannelPeer, ControlTrust, Crl, PeerAuth, Plane, PlaneClient, SanRule,
+    TrustBundle, VaultError,
 };
 use maknae_io::peercred::{self, PeerCreds};
+use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Why `PlaneListener::accept()` refused a connection — carries the SAME captured
@@ -150,6 +152,15 @@ pub(crate) enum Anchor {
     },
 }
 
+impl Anchor {
+    fn crl(&self) -> Arc<Crl> {
+        match self {
+            Anchor::Data(trust) => trust.crl(),
+            Anchor::Control { trust, .. } => trust.crl(),
+        }
+    }
+}
+
 enum TlsStream {
     Server(tokio_rustls::server::TlsStream<maknae_plane::FdCollector>),
     Client(tokio_rustls::client::TlsStream<maknae_plane::FdSender>),
@@ -183,10 +194,47 @@ impl RawPlaneConn {
     }
 }
 
-/// A connected plane channel, authenticated as its channel class requires.
+type CrlChange = Pin<Box<dyn Future<Output = watch::Receiver<u64>> + Send + Sync>>;
+
+fn next_change(mut changed: watch::Receiver<u64>) -> CrlChange {
+    Box::pin(async move {
+        let _ = changed.changed().await;
+        changed
+    })
+}
+
+struct Revocation {
+    crl: Arc<Crl>,
+    change: CrlChange,
+}
+
+impl Revocation {
+    fn of(crl: Arc<Crl>) -> Self {
+        let change = next_change(crl.changed());
+        Self { crl, change }
+    }
+}
+
+fn leaf_serial(peer: &ChannelPeer) -> Option<&[u8]> {
+    match peer {
+        ChannelPeer::Certless => None,
+        ChannelPeer::Certified { serial, .. } | ChannelPeer::Agent { serial, .. } => Some(serial),
+    }
+}
+
+fn aborted() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "the CRL lists the peer's leaf",
+    )
+}
+
+/// A connected plane channel, authenticated as its channel class requires. Once the trust's CRL
+/// lists the peer's leaf, every read and write fails with `ConnectionAborted`.
 pub struct AuthenticatedStream {
     inner: TlsStream,
     peer: ChannelPeer,
+    revocation: Revocation,
     peer_creds: PeerCreds,
     peer_context: Option<String>,
     delegated: maknae_io::DelegatedFds,
@@ -229,6 +277,17 @@ impl AuthenticatedStream {
     pub fn sender_verdict(&self) -> maknae_plane::SenderVerdict {
         self.sender_verdict.clone()
     }
+
+    fn revoked(&self) -> bool {
+        leaf_serial(&self.peer).is_some_and(|serial| self.revocation.crl.lists(serial))
+    }
+
+    fn revoked_waking(&mut self, cx: &mut Context<'_>) -> bool {
+        while let Poll::Ready(changed) = self.revocation.change.as_mut().poll(cx) {
+            self.revocation.change = next_change(changed);
+        }
+        self.revoked()
+    }
 }
 
 impl AsyncRead for AuthenticatedStream {
@@ -237,6 +296,9 @@ impl AsyncRead for AuthenticatedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.revoked_waking(cx) {
+            return Poll::Ready(Err(aborted()));
+        }
         match &mut self.inner {
             TlsStream::Server(s) => Pin::new(s).poll_read(cx, buf),
             TlsStream::Client(s) => Pin::new(s).poll_read(cx, buf),
@@ -250,6 +312,9 @@ impl AsyncWrite for AuthenticatedStream {
         cx: &mut Context<'_>,
         b: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.revoked() {
+            return Poll::Ready(Err(aborted()));
+        }
         match &mut self.inner {
             TlsStream::Server(s) => Pin::new(s).poll_write(cx, b),
             TlsStream::Client(s) => Pin::new(s).poll_write(cx, b),
@@ -601,6 +666,7 @@ pub(crate) async fn finish_handshake_on(
             return Ok(AuthenticatedStream {
                 inner: TlsStream::Server(tls),
                 peer,
+                revocation: Revocation::of(anchor.crl()),
                 peer_creds,
                 peer_context,
                 delegated,
@@ -645,7 +711,7 @@ impl PlaneConnector {
     ) -> Result<AuthenticatedStream, VaultError> {
         let accept = SanRule::for_plane(Plane::Kernel, client.deployment_id());
         let cfg = tls::client_config(client, trust, accept.clone())?;
-        Self::connect_over(path, cfg, accept, |_| Ok(None)).await
+        Self::connect_over(path, cfg, accept, trust.crl(), |_| Ok(None)).await
     }
 
     /// Connect to a control-plane listener (#772): `cnsa2` with the chain rule, the server's leaf
@@ -657,7 +723,7 @@ impl PlaneConnector {
         expect: SanRule,
     ) -> Result<AuthenticatedStream, VaultError> {
         let cfg = tls::control_client_config(client, trust, expect.clone())?;
-        Self::connect_over(path, cfg, expect, read_peer_context).await
+        Self::connect_over(path, cfg, expect, trust.crl(), read_peer_context).await
     }
 
     /// [`Self::connect_control`] presenting a test leaf, `TestCa::leaf_der`'s chain and key.
@@ -671,13 +737,14 @@ impl PlaneConnector {
     ) -> Result<AuthenticatedStream, VaultError> {
         let key = maknae_crypto::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into());
         let cfg = tls::control_client_config_with(trust, expect.clone(), chain, key)?;
-        Self::connect_over(path, cfg, expect, read_peer_context).await
+        Self::connect_over(path, cfg, expect, trust.crl(), read_peer_context).await
     }
 
     pub(crate) async fn connect_over(
         path: &Path,
         cfg: Arc<maknae_crypto::rustls::ClientConfig>,
         accept: SanRule,
+        crl: Arc<Crl>,
         read_context: impl FnOnce(&tokio::net::UnixStream) -> std::io::Result<Option<String>>,
     ) -> Result<AuthenticatedStream, VaultError> {
         let server = PeerAuth::PlaneLeaf { accept };
@@ -700,6 +767,7 @@ impl PlaneConnector {
         Ok(AuthenticatedStream {
             inner: TlsStream::Client(tls),
             peer,
+            revocation: Revocation::of(crl),
             peer_creds,
             peer_context,
             // Cap 0, not merely empty: delegation is one-directional (subject to

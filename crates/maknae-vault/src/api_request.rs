@@ -1,6 +1,7 @@
 use crate::api_shape::{addr_refusal, VaultOp};
 use crate::transit::{
-    approle_credential, approle_login_path, transit_sign_path, TRANSIT_SIGN_INPUT_MAX_BYTES,
+    approle_credential, approle_login_path, service_mount, transit_sign_path,
+    TRANSIT_SIGN_INPUT_MAX_BYTES,
 };
 use crate::user_login::login_path;
 use crate::wrap::{
@@ -373,6 +374,19 @@ pub(crate) fn transit_sign_request(
     let token = client_token(VaultOp::TransitSign, None, None, Some(token))?;
     let builder = authed(start(http, Method::POST, base.url(&path)), token)?;
     finish(body_request(builder, body))
+}
+
+pub(crate) fn crl_request(
+    http: &Client,
+    base: &ApiBase,
+    pki_int_mount: &str,
+) -> Result<Request, VaultError> {
+    service_mount("PKI mount", pki_int_mount)?;
+    let token = client_token(VaultOp::CrlRead, None, None, None)?;
+    finish(authed(
+        start(http, Method::GET, base.url(&format!("{pki_int_mount}/crl"))),
+        token,
+    )?)
 }
 
 #[cfg(test)]
