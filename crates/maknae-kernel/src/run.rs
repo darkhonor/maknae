@@ -102,6 +102,36 @@ fn group_lookup_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
     Arc::clone(GROUP_LOOKUP_BREAKER.get_or_init(|| Arc::new(Default::default())))
 }
 
+/// The start's journal line for a configured canary that does not resolve; `None` when it does.
+fn unresolved_canary(canary: &str, found: Result<bool, String>) -> Option<String> {
+    let why = match found {
+        Ok(true) => return None,
+        Ok(false) => "does not resolve".to_string(),
+        Err(e) => format!("could not be looked up ({e})"),
+    };
+    Some(format!(
+        "maknaed: deployment.directory_canary '{canary}' {why}; a removed person's work is not stopped until it resolves"
+    ))
+}
+
+async fn note_canary(canary: Option<String>) {
+    let Some(canary) = canary else {
+        return;
+    };
+    let name = canary.clone();
+    let bound = Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS);
+    let lookup = tokio::task::spawn_blocking(move || maknae_io::user_by_name(&name));
+    let found = match tokio::time::timeout(bound, lookup).await {
+        Ok(Ok(Ok(user))) => Ok(user.is_some()),
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        Ok(Err(_)) => Err("the lookup panicked".into()),
+        Err(_) => Err(format!("no answer within {}ms", bound.as_millis())),
+    };
+    if let Some(line) = unresolved_canary(&canary, found) {
+        eprintln!("{line}");
+    }
+}
+
 static PRESENCE_LOOKUP_BREAKER: OnceLock<Arc<tokio::sync::Mutex<BlockingBreaker>>> =
     OnceLock::new();
 
@@ -1439,7 +1469,7 @@ async fn serve_connection<S, E, P>(
         crate::task_store::RootTasker::Agent { .. } => None,
     }) {
         match crate::session::root_presence(&gate, uid).await {
-            maknae_io::account::Presence::Present | maknae_io::account::Presence::Unknown(_) => {}
+            maknae_io::account::Presence::Present | maknae_io::account::Presence::Unknown => {}
             maknae_io::account::Presence::Absent => {
                 let trail = Trail {
                     emit: &emit,
@@ -14182,6 +14212,7 @@ where
     );
     let live = Arc::clone(authorizer.live());
     let ops: Arc<dyn AdminOps> = Arc::clone(&reloader) as _;
+    note_canary(deployment.directory_canary.clone()).await;
     let gate = Arc::new(FactsGate {
         facts: Arc::new(crate::session_facts::HostSessionFacts {
             account_source: deployment.account_source,
@@ -17430,6 +17461,19 @@ mod tests {
         assert!(
             handlers.is_empty(),
             "aborted handlers must be reaped so shutdown proceeds"
+        );
+    }
+
+    #[test]
+    fn a_canary_that_does_not_resolve_at_start_is_journaled() {
+        assert_eq!(unresolved_canary("probe", Ok(true)), None);
+        assert_eq!(
+            unresolved_canary("probe", Ok(false)).as_deref(),
+            Some("maknaed: deployment.directory_canary 'probe' does not resolve; a removed person's work is not stopped until it resolves")
+        );
+        assert_eq!(
+            unresolved_canary("probe", Err("sentinel-881-nss".into())).as_deref(),
+            Some("maknaed: deployment.directory_canary 'probe' could not be looked up (sentinel-881-nss); a removed person's work is not stopped until it resolves")
         );
     }
 

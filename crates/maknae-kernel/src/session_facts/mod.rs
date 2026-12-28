@@ -120,7 +120,7 @@ mod tests {
         );
         assert!(matches!(
             with(None).root_presence(4_000_000_000),
-            Presence::Unknown(_)
+            Presence::Unknown
         ));
         assert_eq!(
             with(Some(name)).root_presence(me.as_raw()),

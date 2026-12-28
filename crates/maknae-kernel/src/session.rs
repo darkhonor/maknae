@@ -105,7 +105,7 @@ pub(crate) async fn root_presence(gate: &FactsGate, uid: u32) -> Presence {
             "stopping nothing",
         ),
         (uid, "its presence is unknown, so nothing is stopped"),
-        |why| Presence::Unknown(why.to_string()),
+        |_| Presence::Unknown,
         move |facts| facts.root_presence(uid),
     )
     .await
@@ -557,10 +557,6 @@ mod tests {
         }
     }
 
-    fn unknown(why: &str) -> Presence {
-        Presence::Unknown(why.into())
-    }
-
     #[tokio::test]
     async fn a_root_presence_is_the_sources_answer_asked_on_the_gate() {
         let probe = Probe::new(Duration::ZERO, resolved("ann"));
@@ -594,16 +590,10 @@ mod tests {
             Duration::from_millis(20),
         );
         for _ in 0..crate::blocking_guard::BLOCKING_BREAKER_TRIP_AFTER {
-            assert_eq!(
-                root_presence(&g, 4242).await,
-                unknown("directory presence lookup timed out")
-            );
+            assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
         }
         let spawned = directory.0.load(Ordering::SeqCst);
-        assert_eq!(
-            root_presence(&g, 4242).await,
-            unknown("directory presence lookup circuit breaker open")
-        );
+        assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
         assert_eq!(directory.0.load(Ordering::SeqCst), spawned);
         let facts = ask(&g).await;
         assert!(facts.answered, "{facts:?}");
@@ -618,16 +608,10 @@ mod tests {
             let mut b = g.presence.lock().await;
             while b.begin_attempt_at(Instant::now()) == BreakerAdmission::Admit {}
         }
-        assert_eq!(
-            root_presence(&g, 4242).await,
-            unknown("directory presence lookup blocking worker budget exhausted")
-        );
+        assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
         assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
         let g = FactsGate::for_test(Arc::new(Panics), Duration::from_secs(5));
-        assert_eq!(
-            root_presence(&g, 4242).await,
-            unknown("directory presence lookup failed")
-        );
+        assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
     }
 
     #[test]

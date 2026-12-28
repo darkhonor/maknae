@@ -14267,10 +14267,8 @@ async fn a_directory_outage_stops_nothing_and_the_request_is_served() {
     let w = world("outage_root", "user", true);
     let cited = w.theirs("hobi");
     w.working(&cited);
-    w.directory.answer(
-        OTHER,
-        maknae_io::account::Presence::Unknown("sentinel-881-outage".into()),
-    );
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Unknown);
     let before = w.control.commits().len();
     let records = Records::new(0);
 

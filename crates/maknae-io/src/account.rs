@@ -152,11 +152,11 @@ pub fn maknae_agents_gid() -> Result<Option<u32>, AccountLookupError> {
 }
 
 /// Whether the directory holds `uid`'s account.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presence {
     Present,
     Absent,
-    Unknown(String),
+    Unknown,
 }
 
 /// `Absent` only when `uid` has no entry, then `canary` resolves, then `uid` has no entry
@@ -177,26 +177,17 @@ fn presence_with(
     let entry = || match not_found_is_none(user(uid)) {
         Ok(Some(_)) => Some(Presence::Present),
         Ok(None) => None,
-        Err(e) => Some(Presence::Unknown(format!(
-            "the lookup of uid {uid} failed: {e}"
-        ))),
+        Err(_) => Some(Presence::Unknown),
     };
     if let Some(answer) = entry() {
         return answer;
     }
     let Some(canary) = canary else {
-        return Presence::Unknown("no directory canary is configured".into());
+        return Presence::Unknown;
     };
     match not_found_is_none(named(canary)) {
         Ok(Some(_)) => {}
-        Ok(None) => {
-            return Presence::Unknown(format!("the directory canary {canary} does not resolve"))
-        }
-        Err(e) => {
-            return Presence::Unknown(format!(
-                "the lookup of the directory canary {canary} failed: {e}"
-            ))
-        }
+        Ok(None) | Err(_) => return Presence::Unknown,
     }
     entry().unwrap_or(Presence::Absent)
 }
@@ -355,7 +346,7 @@ mod tests {
     }
 
     fn unknown(p: Presence) -> bool {
-        matches!(p, Presence::Unknown(_))
+        p == Presence::Unknown
     }
 
     #[test]
