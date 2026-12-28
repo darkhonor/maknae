@@ -174,13 +174,21 @@ pub(crate) fn control_client_config_with(
 ) -> Result<Arc<ClientConfig>, VaultError> {
     assert_fips_provider()?;
     let p = &maknae_crypto::control_policy()?.tls;
-    let builder = server_cert_verifier_builder(trust.roots(), p)?;
-    let verifier = server_verifier_over(builder, &trust.crl(), accept)?;
+    let verifier = control_server_verifier(trust, accept)?;
     let mut config = maknae_crypto::tls::strict_client_builder(p, verifier)?
         .with_client_auth_cert(chain, key)
         .map_err(|e| VaultError::Handshake(format!("client auth cert: {e}")))?;
     config.resumption = Resumption::disabled();
     Ok(Arc::new(config))
+}
+
+pub(crate) fn control_server_verifier(
+    trust: &ControlTrust,
+    accept: SanRule,
+) -> Result<Arc<ServerVerifierHandle>, VaultError> {
+    let builder =
+        server_cert_verifier_builder(trust.roots(), &maknae_crypto::control_policy()?.tls)?;
+    server_verifier_over(builder, &trust.crl(), accept)
 }
 
 fn without_resumption(mut config: ServerConfig) -> ServerConfig {

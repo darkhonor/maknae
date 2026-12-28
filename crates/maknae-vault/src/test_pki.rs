@@ -12,7 +12,7 @@ pub const TRUST_DOMAIN: &str = "d";
 pub struct TestCa {
     pem: String,
     der: Vec<u8>,
-    kp: rcgen::KeyPair,
+    kp: Arc<rcgen::KeyPair>,
     params: rcgen::CertificateParams,
 }
 
@@ -33,22 +33,38 @@ impl TestCa {
         TestCa {
             pem: cert.pem(),
             der: cert.der().to_vec(),
-            kp,
+            kp: Arc::new(kp),
             params,
         }
     }
 
-    /// A CA certificate with its own subject, issued by this one.
+    /// A CA certificate with its own subject, issued by this one, for signing certificates
+    /// and CRLs as Vault's intermediate is.
     pub fn intermediate(&self, cn: &str, alg: &'static rcgen::SignatureAlgorithm) -> Self {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, cn);
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+        self.issued(params, Arc::new(kp))
+    }
+
+    /// This intermediate's subject and key, reissued by `parent` for signing certificates only.
+    pub fn reissued_without_crl_sign(&self, parent: &TestCa) -> Self {
+        let mut params = self.params.clone();
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        parent.issued(params, Arc::clone(&self.kp))
+    }
+
+    fn issued(&self, params: rcgen::CertificateParams, kp: Arc<rcgen::KeyPair>) -> Self {
         let cert = params
-            .signed_by(&kp, &rcgen::Issuer::from_params(&self.params, &self.kp))
+            .signed_by(&*kp, &rcgen::Issuer::from_params(&self.params, &*self.kp))
             .unwrap();
         TestCa {
             pem: cert.pem(),
@@ -132,7 +148,7 @@ impl TestCa {
             p.not_after = rcgen::date_time_ymd(to, 1, 1);
         }
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
-        let issuer = rcgen::Issuer::from_params(&self.params, &self.kp);
+        let issuer = rcgen::Issuer::from_params(&self.params, &*self.kp);
         (p.signed_by(&kp, &issuer).unwrap().pem(), kp)
     }
 
@@ -143,7 +159,7 @@ impl TestCa {
 
     pub fn sign_crl(&self, params: &rcgen::CertificateRevocationListParams) -> Vec<u8> {
         params
-            .signed_by(&rcgen::Issuer::from_params(&self.params, &self.kp))
+            .signed_by(&rcgen::Issuer::from_params(&self.params, &*self.kp))
             .unwrap()
             .der()
             .to_vec()
