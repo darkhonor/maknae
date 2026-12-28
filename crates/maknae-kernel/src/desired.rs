@@ -57,10 +57,14 @@ pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
 pub const ACKED_RUNS_MAX: usize = 256;
 /// Readings of the facts tried while a reload keeps replacing the view.
 const READINGS: usize = 4;
-/// The wait before a failed save is retried; it doubles after each failure to
-/// `SAVE_RETRY_MAX`, and starts over after a save that lands.
 const SAVE_RETRY_FIRST: Duration = maknae_proto::CONTROL_POLL_EVERY;
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The wait before a failed attempt is tried again, after `waited` before this one: it doubles
+/// after each failure to `SAVE_RETRY_MAX`, and the caller starts over after one that lands.
+pub(crate) fn retry_after(waited: Option<Duration>) -> Duration {
+    waited.map_or(SAVE_RETRY_FIRST, |wait| (wait * 2).min(SAVE_RETRY_MAX))
+}
 const EPOCH_DRAWS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1074,13 +1078,10 @@ impl Desired {
                 }
                 Err(e) => format!("maknaed: control state commit did not finish: {e}"),
             };
-            retry = Some(match retry {
-                None => {
-                    crate::run::journal(failed);
-                    SAVE_RETRY_FIRST
-                }
-                Some(wait) => (wait * 2).min(SAVE_RETRY_MAX),
-            });
+            if retry.is_none() {
+                crate::run::journal(failed);
+            }
+            retry = Some(retry_after(retry));
         }
     }
 }

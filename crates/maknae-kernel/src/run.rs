@@ -9288,13 +9288,14 @@ impl Revocation {
         self.crl.install(&der)
     }
 
-    /// A boot with no list to fetch starts without one, and says so.
-    async fn at_boot(&self) {
-        if let Err(e) = self.fetch().await {
-            journal(format!(
-                "maknaed: crl: no revocation list at boot ({e}); starting without one"
-            ));
-        }
+    /// A boot with no list to fetch starts without one, says so, and returns the wait before
+    /// the fetch is tried again.
+    async fn at_boot(&self) -> Option<Duration> {
+        let e = self.fetch().await.err()?;
+        journal(format!(
+            "maknaed: crl: no revocation list at boot ({e}); starting without one"
+        ));
+        Some(crate::desired::retry_after(None))
     }
 
     /// Asks for a fetch; asks made while one runs are answered by one more.
@@ -9302,21 +9303,38 @@ impl Revocation {
         self.wanted.notify_one();
     }
 
-    /// One fetch. A fetch that fails, or a list that is not vouched for or does not install,
-    /// keeps the list held, and says why.
-    async fn refetch(&self) {
-        if let Err(e) = self.fetch().await {
-            journal(format!(
-                "maknaed: crl: the revocation list was not fetched ({e}); the list held stays"
-            ));
+    /// One fetch, after `waited` if it retries one that failed; the wait before the next try.
+    /// A fetch that fails, or a list that is not vouched for or does not install, keeps the
+    /// list held, and says why.
+    async fn refetch(&self, waited: Option<Duration>) -> Option<Duration> {
+        match (self.fetch().await, waited) {
+            (Ok(()), None) => None,
+            (Ok(()), Some(_)) => {
+                journal("maknaed: crl: the revocation list was fetched again".into());
+                None
+            }
+            (Err(e), None) => {
+                journal(format!(
+                    "maknaed: crl: the revocation list was not fetched ({e}); the list held \
+                     stays, and the fetch is retried"
+                ));
+                Some(crate::desired::retry_after(None))
+            }
+            (Err(_), Some(wait)) => Some(crate::desired::retry_after(Some(wait))),
         }
     }
 
-    /// Fetches once for each ask.
-    async fn follow(self: Arc<Self>) {
+    /// Fetches once for each ask, and after `retry` while the last fetch failed.
+    async fn follow(self: Arc<Self>, mut retry: Option<Duration>) {
         loop {
-            self.wanted.notified().await;
-            self.refetch().await;
+            match retry {
+                None => self.wanted.notified().await,
+                Some(wait) => tokio::select! {
+                    () = self.wanted.notified() => {}
+                    () = tokio::time::sleep(wait) => {}
+                },
+            }
+            retry = self.refetch(retry).await;
         }
     }
 }
@@ -13521,7 +13539,7 @@ async fn boot_after_sink(
         .mint()
         .await
         .map_err(|e| RunError::Other(e.to_string()))?;
-    revocation.at_boot().await;
+    let crl_retry = revocation.at_boot().await;
     // Retained (not `let _`, codex round-5 P1): the serve loop selects on this handle
     // alongside the accept path and shutdown, so a supervisor exit (renewal/rotation
     // retry window exhausted → `RenewalExpired`, or a panic/cancellation) stops the
@@ -13610,7 +13628,8 @@ async fn boot_after_sink(
         web: boot.web().cloned().map(Arc::new),
         revocation: Arc::clone(&revocation),
     };
-    let _fetching = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&revocation).follow());
+    let _fetching =
+        maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&revocation).follow(crl_retry));
     let outcome = serve_after_mint(
         &client,
         &trust,
@@ -25075,7 +25094,7 @@ mod reload_fixture {
             _guard: Guard(owned),
             _committer: committer,
             crls,
-            _fetching: maknae_launch_gate::AbortOnDrop::spawn(revocation.follow()),
+            _fetching: maknae_launch_gate::AbortOnDrop::spawn(revocation.follow(None)),
             dir,
             reloader,
             status,
@@ -33168,7 +33187,7 @@ mod revocation_tests {
         assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
         for needle in ["sentinel-881-vault-down", "does not verify", "not a CRL"] {
             let from = mark();
-            r.refetch().await;
+            r.refetch(None).await;
             assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()), "{needle}");
             let lines = journaled(from, needle);
             assert_eq!(lines.len(), 1, "{needle}: {lines:?}");
@@ -33184,12 +33203,110 @@ mod revocation_tests {
             maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         crls.answers.lock().unwrap().push_back(Ok(other.crl(&[])));
         let changed = r.crl.changed();
-        r.refetch().await;
+        r.refetch(None).await;
         assert_eq!(r.crl.der(), None);
         assert!(
             !changed.has_changed().unwrap(),
             "nothing for a session to send"
         );
+    }
+
+    fn journaled_count(from: usize, needle: &str) -> usize {
+        journaled(from, needle).len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_boot_fetch_is_installed_by_a_retry_with_no_new_ask() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let good = the_issuers(0x55);
+        crls.answers.lock().unwrap().extend([
+            Err("sentinel-881-boot-down".into()),
+            Err("sentinel-881-still-down".into()),
+            Ok(good.clone()),
+        ]);
+        let from = mark();
+        let started = tokio::time::Instant::now();
+        let retry = r.at_boot().await;
+        let mut changed = r.crl.changed();
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
+        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
+        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(journaled_count(from, "sentinel-881-boot-down"), 1);
+        assert_eq!(
+            journaled_count(from, "sentinel-881-still-down"),
+            0,
+            "not every retry"
+        );
+        assert_eq!(
+            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_during_the_retry_wait_fetches_at_once() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let good = the_issuers(0x66);
+        crls.answers
+            .lock()
+            .unwrap()
+            .extend([Err("sentinel-881-boot-down".into()), Ok(good.clone())]);
+        let retry = r.at_boot().await;
+        assert_eq!(retry, Some(Duration::from_secs(5)));
+        let mut changed = r.crl.changed();
+        let started = tokio::time::Instant::now();
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
+        r.want();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_after_a_fetch_that_landed_is_journaled_and_retried_from_5_s() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let first = the_issuers(0x77);
+        let second = the_issuers(0x78);
+        crls.answers.lock().unwrap().extend([
+            Ok(first.clone()),
+            Err("sentinel-881-glitch".into()),
+            Err("sentinel-881-glitch".into()),
+            Ok(second.clone()),
+        ]);
+        assert_eq!(r.at_boot().await, None);
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
+        let from = mark();
+        let mut changed = r.crl.changed();
+        let started = tokio::time::Instant::now();
+        r.want();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
+        assert_eq!(r.crl.der().as_deref(), Some(second.as_slice()));
+        assert_eq!(
+            journaled_count(from, "sentinel-881-glitch"),
+            1,
+            "the first failure only"
+        );
+        assert_eq!(
+            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
+            1
+        );
+    }
+
+    #[test]
+    fn the_retry_wait_doubles_from_5_s_to_300_s() {
+        let waits: Vec<u64> = std::iter::successors(Some(crate::desired::retry_after(None)), |w| {
+            Some(crate::desired::retry_after(Some(*w)))
+        })
+        .take(9)
+        .map(|w| w.as_secs())
+        .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
     }
 
     #[tokio::test]
@@ -33217,7 +33334,7 @@ mod revocation_tests {
     async fn a_rotation_of_the_kernels_leaf_fetches_again() {
         let crls = Arc::new(Crls::default());
         let r = revocation(&crls);
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow());
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
         let rotated = on_rotation(&r);
         let listed = the_issuers(0x44);
         crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
