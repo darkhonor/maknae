@@ -3548,6 +3548,36 @@ async fn a_reattach_on_a_new_connection_gets_nothing_of_a_launch_its_person_stop
 }
 
 #[tokio::test]
+async fn a_launch_begun_after_its_persons_stop_is_reattached() {
+    let (ca, signer) = ca_signer();
+    let fx = Fixture::with_rules(
+        "ti881-reattach-later",
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.task\"]\n    permissions:\n      allow: [{GRANTS_771}]\n"
+        ),
+    )
+    .with_tools(common::TOOLS_771)
+    .with_signer(signer)
+    .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let (bytes, recs) = raw_answer(&fx, Verb::StopAll).await;
+    assert!(
+        matches!(
+            decoded(&bytes).await.result,
+            RespResult::Ok(Payload::StoppedAll(_))
+        ),
+        "{recs:?}"
+    );
+    let (fx, _ca, _runner, invocation) =
+        held_after_restart_of(fx, ca, run("sentinel-771-open", &["build"])).await;
+
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert_eq!(started(&ran.answer), invocation, "{recs:?}");
+    assert_eq!(ran.exit, Some(RunDown::Exit(WireExit::Code(7))));
+}
+
+#[tokio::test]
 async fn after_a_kernel_restart_a_bound_launch_is_reattached_on_its_conversations_binding() {
     let (ca, signer) = ca_signer();
     let fx = bound_fixture("ti874-reattach-bound")
