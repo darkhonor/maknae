@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (maintainer-ruled: the UI-neutral core 2026-12-23, [#882](https://github.com/darkhonor/maknae/issues/882); no lock-in to a UI library 2026-12-25; the details on the merge of this ADR)
 - **Date:** 2026-12-25
+- **Amended:** 2026-12-28 by maintainer ruling ([#885](https://github.com/darkhonor/maknae/issues/885)): the core depends on `maknae-proto` and not on `maknae-agent`, so it runs on every client platform; an iPhone client in Swift may re-implement the core, held to shared test cases. Decision 2 is corrected and decision 8 is added.
 - **Deciders:** Alex Ackerman (maintainer)
 - **Raised by:** [#883](https://github.com/darkhonor/maknae/issues/883), part of [#882](https://github.com/darkhonor/maknae/issues/882)
 - **Builds on:** [ADR-0006](ADR-0006-client-authentication-model.md) (how a local and a remote person authenticate); [ADR-0026](ADR-0026-memory-hygiene-boundary.md) (secret-class buffers and the residual list); [ADR-0035](ADR-0035-policy-enforcement-points-placement-and-trust-tiers.md) (`maknaed` the sole PDP; a front end is outside the TCB); [ADR-0036](ADR-0036-the-tool-model.md) (the same programs enforce toward the model's tool calls; this record is about what a person sees and does, and changes none of that)
@@ -33,10 +34,11 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
    - *Failure it prevents:* a second front end re-implementing the acknowledgement and unknown-outcome rules, and getting one wrong.
 
 2. **The core is a new crate, `maknae-client`, and no UI library is reachable from it.**
-   - `maknae-agent` is not the place: `maknae-agentd` links it and has no user interface. `maknae-client` may depend on `maknae-agent`; `maknae-agent` never depends on `maknae-client`.
+   - `maknae-agent` is not the place: `maknae-agentd` links it and has no user interface. `maknae-agent` never depends on `maknae-client`.
+   - **`maknae-client` depends on `maknae-proto` and on no other Maknae crate.** Small platform-neutral utility crates, such as `zeroize`, are allowed. *(Corrected 2026-12-28, maintainer: this said `maknae-client` may depend on `maknae-agent`. That crate reaches `maknae-forge`, `maknae-config`, `maknae-io` and `nix`, so the core could not have compiled for Windows, and the whole chain served three small types for a repository that could not be bound.)* Matching a repository to a forge stays in the local client, which gives the core the result as plain data.
    - **What is about a terminal goes to `bins/maknae`:** the frame composer, the key decoder, the editor, row wrapping, and the record of which rows were drawn. So do printing, prompting and terminal escaping, wherever they sit today, `board.rs` and `tasking/text.rs` included.
    - **What is about the session goes to `maknae-client`:** the logic in `tasking/` and the store of entries, which is split from the row code it shares `screen/blocks.rs` with.
-   - A type both sides need that is not about a terminal, such as `FixedText`, stays in `maknae-agent`.
+   - A type both sides need that is not about a terminal, such as `FixedText`, goes to `maknae-client`, and the front end uses it from there. *(Corrected 2026-12-28: this said it stays in `maknae-agent`, which the core no longer depends on. The agent loop does not use it.)*
    - `maknae-client` is untrusted code. It joins `LOOP_CRATES` in `ci/gates/lib.sh`, so the gate fails if a member of `TRUSTED_ROOTS` reaches it.
    - **The change that adopts a UI library confines it in `deny.toml`** to the front end that uses it, as the cryptographic libraries are confined (ADR-0030). It bans every crate whose types the library exposes, not only the library's own name, and shows the ban red once. A ban on the main crate alone does not hold: a library split into crates can be reached through its core crate (measured with cargo-deny on one candidate, 2026-12-25; #886).
    - *Failure it prevents:* library types returning to the core one convenient import at a time, until replacing the library means rewriting the session.
@@ -65,11 +67,18 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
 
 7. **No local front end serves its interface on a network port.** A local front end links the core and reaches `maknaed` over the client socket, where the kernel attests the person's uid (ADR-0006 decision 4). An HTTP listener on loopback would put its own uid in place of the person's, and would be reachable by every account on the host and by web pages in the person's browser. A remote front end goes through the gateway ([#117](https://github.com/darkhonor/maknae/issues/117)), never through a listener of its own.
 
+8. **The core runs wherever a client can** *(added 2026-12-28, maintainer)*. The server runs on Linux or macOS. Clients are meant for macOS, Linux and Windows desktops, iPhone and Android.
+   - **The core makes no operating-system call and compiles for Windows, iOS and Android.** Its public interface is owned, plain data, with no lifetimes and no generic parameters, so that another language can call it.
+   - **`maknae-io` is not made portable.** Its guarantees rest on Unix descriptors, owners and modes, and a version for every platform would have to weaken them or pretend to them. It stays below the programs that run on a Maknae host. Each client brings its own connection, credential storage and screen for its platform.
+   - **An iPhone client is written in Swift, to use Apple's own libraries and feel native, and may re-implement the core instead of linking it.** Access control does not depend on the choice, because `maknaed` decides every request and trusts no client. Drift does: a second implementation can resend an unknown outcome, or call a report seen too early. So a re-implementation passes the same test cases as the Rust core, kept as data that both can run. Whether the iPhone client links the core or re-implements it is chosen with the gateway ([#117](https://github.com/darkhonor/maknae/issues/117)), whose design settles how much of the session a phone holds.
+   - *Failure it prevents:* a host-only dependency entering the core and closing a platform nobody was building for that day.
+
 ## Alternatives considered
 
 - **Name the terminal library in this record.** Rejected by the maintainer, 2026-12-25: the interface should outlive the library.
 - **An abstract widget layer over every UI library,** so that one description of the screen draws anywhere. Rejected: it is a UI library of our own, limited to what all of them share. The seam is the session's state, not the screen's contents.
 - **Put the core in `maknae-agent`.** No new crate. Rejected by decision 2: the Agent Daemon would carry a person's session logic.
+- **A cross-platform abstraction over `maknae-io` and `nix`,** so that the core could keep depending on `maknae-agent`. Rejected by decision 8 (2026-12-28): the core needs none of what it would abstract.
 - **A local HTTP API that every interface calls.** One API for all of them. Rejected by decision 7.
 
 ## Consequences
@@ -83,4 +92,4 @@ This is the reasoning of AGENTS.md's core principle 7, modular by contract where
 ## Not decided here
 
 - Which library draws the terminal session (#886), its layout (#884) and its themes (#889).
-- Any web, desktop or mobile interface, its toolkit or its language.
+- Any web, desktop or mobile interface, its toolkit or its language, except that an iPhone client is written in Swift (decision 8).
