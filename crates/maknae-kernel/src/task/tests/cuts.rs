@@ -1178,6 +1178,7 @@ fn a_stop_all_stores_each_cut_while_its_task_is_still_working_on_disk() {
     let all = f
         .store
         .stop_all_of(
+            &*f.log,
             &three(),
             BOB,
             Initiator::Person,

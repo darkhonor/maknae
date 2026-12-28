@@ -5757,15 +5757,16 @@ async fn serve_task_verb<S, E, P>(
         if !trail.record_bounded(&intent).await {
             return;
         }
-        let (s, view, uid, life) = (
+        let (s, log, view, uid, life) = (
             Arc::clone(store),
+            Arc::clone(&tasks.agents.desired),
             Arc::clone(&tasks.agents.view),
             trail.uid,
             tasks.stop_life,
         );
         let deadline = tokio::time::Instant::now() + timeout;
         let done = crate::task::offload(uid, deadline, move || {
-            s.stop_all_of(&*view, uid, crate::desired::Initiator::Person, life)
+            s.stop_all_of(&*log, &*view, uid, crate::desired::Initiator::Person, life)
         })
         .await;
         match done {
@@ -26196,9 +26197,13 @@ mod graph_writer_tests {
         let fx = Fx::with_baseline("writer-stop-all").await;
         let (a, b) = (working(&fx), working(&fx));
         let from = intents(&fx).len();
-        let tasks = Arc::clone(&fx.reloader.tasks);
+        let (tasks, log) = (
+            Arc::clone(&fx.reloader.tasks),
+            Arc::clone(&fx.reloader.desired),
+        );
         let all = tokio::task::spawn_blocking(move || {
             tasks.stop_all_of(
+                &*log,
                 &crate::enrollment::FixedEnrollment(Default::default()),
                 TASKER,
                 Initiator::Person,

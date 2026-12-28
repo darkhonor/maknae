@@ -764,7 +764,13 @@ fn stop_all_stops_working_drops_queued_withdraws_pending_and_keeps_held_and_repo
 
     let all = w
         .store
-        .stop_all_of(&v, BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &v,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
 
     assert_eq!((all.stopped, all.dropped, all.aborted), (1, 1, 1));
@@ -814,7 +820,13 @@ fn a_sub_task_an_agent_gave_under_the_persons_root_is_stopped_and_an_agent_roote
 
     let all = w
         .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
 
     assert_eq!((all.stopped, all.dropped, all.aborted), (2, 0, 0));
@@ -839,7 +851,13 @@ fn a_person_with_nothing_running_is_answered_zeroes_and_their_stop_is_still_stor
     let through = w.desired.since();
     let all = w
         .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
     assert_eq!((all.stopped, all.dropped, all.aborted), (0, 0, 0));
     assert_eq!(w.cuts.layer().person_stops[&BOB].through, through);
@@ -863,9 +881,13 @@ fn when_the_transition_cannot_persist_no_record_leaves_working_and_the_orders_st
         "sentinel-881-stop-all-unstored".into(),
     )));
 
-    let refused = w
-        .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE);
+    let refused = w.store.stop_all_of(
+        &*w.desired,
+        &three(),
+        BOB,
+        crate::desired::Initiator::Person,
+        LIFE,
+    );
 
     assert!(
         matches!(&refused, Err(TaskRefusal::Unavailable(why))
@@ -956,14 +978,26 @@ fn a_second_stop_all_replaces_the_first_entry_with_the_later_ordinal_and_retire_
     .unwrap()
     .with_cut_log(Arc::clone(&clocked) as Arc<dyn CutLog>);
     store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*clocked,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
     let first = w.cuts.layer().person_stops[&BOB].clone();
     clocked
         .at
         .store(first_at + 5_000, std::sync::atomic::Ordering::SeqCst);
     store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*clocked,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
     let layer = w.cuts.layer();
     assert_eq!(layer.person_stops.len(), 1);
@@ -985,9 +1019,13 @@ fn a_stop_whose_record_writes_fail_is_stored_and_says_how_many_are_left_to_the_s
     let queued = queued_for(&w.store, "suga", SUGA, BOB);
     w.tasks.fail(Some(crate::task_store::Fail::Records));
 
-    let refused = w
-        .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE);
+    let refused = w.store.stop_all_of(
+        &*w.desired,
+        &three(),
+        BOB,
+        crate::desired::Initiator::Person,
+        LIFE,
+    );
 
     assert!(
         matches!(&refused, Err(TaskRefusal::Unavailable(why))
@@ -1049,9 +1087,13 @@ fn a_stop_all_leaves_held_tasks_and_tasks_due_a_hold_exactly_as_they_are() {
                 .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
         }
 
-        let all = w
-            .store
-            .stop_all_of(&contained, BOB, crate::desired::Initiator::Person, LIFE);
+        let all = w.store.stop_all_of(
+            &*w.desired,
+            &contained,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        );
 
         match &all {
             Ok(all) => assert_eq!((all.stopped, all.dropped, all.aborted), (0, 0, 0)),
@@ -1153,7 +1195,13 @@ fn a_task_due_a_hold_marked_while_the_stop_is_published_is_left_to_its_hold() {
     }));
 
     let all = store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*log,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
 
     assert_eq!((all.stopped, all.dropped), (0, 0));
@@ -1171,9 +1219,13 @@ fn a_stop_whose_one_record_write_fails_says_one_is_left_to_the_sweep() {
     let working = working_task(&w.store, Tasker::Uid(BOB));
     w.tasks.fail(Some(crate::task_store::Fail::Records));
 
-    let refused = w
-        .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE);
+    let refused = w.store.stop_all_of(
+        &*w.desired,
+        &three(),
+        BOB,
+        crate::desired::Initiator::Person,
+        LIFE,
+    );
 
     assert!(
         matches!(&refused, Err(TaskRefusal::Unavailable(why))
@@ -1197,13 +1249,25 @@ async fn a_second_stop_all_waits_for_a_runner_that_has_not_applied_the_first_one
     working_task(&w.store, Tasker::Uid(BOB));
     let first = w
         .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
     assert!(!applied(&w, &first.due).await);
 
     let second = w
         .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
 
     assert!(second.due.contains_key(&runner), "{:?}", second.due);
@@ -1222,13 +1286,25 @@ async fn a_stop_all_after_one_that_was_not_stored_waits_for_a_runner_owed_its_cu
         .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
     assert!(w
         .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE
+        )
         .is_err());
     w.cuts.fail(None);
 
     let again = w
         .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
 
     assert!(again.due.contains_key(&runner), "{:?}", again.due);
@@ -1254,7 +1330,13 @@ async fn another_agents_mute_helper_owed_only_another_persons_cut_is_not_waited_
 
     let all = w
         .store
-        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
         .unwrap();
 
     assert_eq!(state(&w.store, &mine).map(|s| s.0), Some(TaskState::Closed));
@@ -1275,7 +1357,13 @@ fn a_stop_all_that_cannot_be_stored_hands_out_nothing_queued() {
 
         assert!(w
             .store
-            .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+            .stop_all_of(
+                &*w.desired,
+                &three(),
+                BOB,
+                crate::desired::Initiator::Person,
+                LIFE
+            )
             .is_err());
 
         assert!(idle(&w.store, "suga", SUGA), "records failing: {records}");

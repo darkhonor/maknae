@@ -2895,45 +2895,42 @@ impl TaskStore {
     /// leaves `Working` before the transition that carries the cuts has persisted.
     pub fn stop_all_of(
         &self,
+        log: &dyn CutLog,
         view: &dyn EnrollmentView,
         uid: u32,
         by: Initiator,
         life: std::time::Duration,
     ) -> Result<StoppedAll, TaskRefusal> {
-        let Some(log) = &self.cut_log else {
-            return Err(TaskRefusal::Unavailable(
-                "not done: no control state holds the stop".into(),
-            ));
-        };
         let _w = self.writing();
         let root = RootTasker::Person { uid };
         let (cuts, working, queued, pending) = {
             let mut held = self.held();
-            let mine: Vec<(TaskId, TaskState, bool)> = held
+            let mine: Vec<TaskRecord> = held
                 .tasks
-                .iter()
-                .filter(|(_, r)| r.root == root)
-                .map(|(id, r)| (*id, r.state, r.pending))
+                .values()
+                .filter(|r| r.root == root)
+                .cloned()
                 .collect();
             let (mut cuts, mut working, mut queued, mut pending) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            for (id, state, unconfirmed) in mine {
-                if unconfirmed {
+            for rec in mine {
+                let id = rec.signed.task.task_id;
+                if rec.pending {
                     pending.push(id);
                     continue;
                 }
                 if held.holding.contains_key(&id) {
                     continue;
                 }
-                match state {
+                match rec.state {
                     TaskState::Working => {
                         held.closing.insert(id, TaskClose::Stopped);
                         cuts.extend(held.working_cut(&id, CutCause::Close(TaskClose::Stopped), by));
-                        working.push(id);
+                        working.push(rec);
                     }
                     TaskState::Queued => {
                         held.closing.insert(id, TaskClose::Dropped);
-                        queued.push(id);
+                        queued.push(rec);
                     }
                     TaskState::Reported | TaskState::Closed | TaskState::Held => {}
                 }
@@ -2943,18 +2940,18 @@ impl TaskStore {
         let stop = log.stop_person(self, view, uid, &cuts, life, by);
         self.bump();
         let mut left = 0usize;
-        let mut close = |ids: &[TaskId], close: TaskClose| {
-            ids.iter()
-                .filter(|id| {
-                    let (prior, hot) = {
+        let mut close = |recs: &[TaskRecord], close: TaskClose| {
+            recs.iter()
+                .filter(|rec| {
+                    let id = &rec.signed.task.task_id;
+                    let hot = {
                         let held = self.held();
                         if held.holding.contains_key(id) {
                             return false;
                         }
-                        let hot = held.hot.get(id).copied().unwrap_or_default();
-                        (held.live(id).cloned(), hot)
+                        held.hot.get(id).copied().unwrap_or_default()
                     };
-                    let closed = prior.is_some_and(|p| self.close_written(id, &p, close, hot));
+                    let closed = self.close_written(id, rec, close, hot);
                     left += usize::from(!closed);
                     closed
                 })
