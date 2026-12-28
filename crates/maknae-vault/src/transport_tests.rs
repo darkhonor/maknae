@@ -2872,4 +2872,89 @@ mod revocation {
             .unwrap();
         assert_eq!(&buf, b"up");
     }
+
+    #[tokio::test]
+    async fn a_stream_refused_for_its_peer_stays_refused_when_a_later_list_omits_it() {
+        let p = control_pki();
+        let listed = ml(&p.int, AGENT);
+        let listed_serial = serial_of(&listed);
+        let crl = Crl::none();
+        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        let (to_listed, _listed_end) = server.dial(listed, &p.trust).await;
+        let mut to_listed = to_listed.unwrap();
+        let mut buf = [0u8; 1];
+        for list in [p.int.crl(&[&listed_serial]), p.int.crl(&[])] {
+            crl.install(&list).unwrap();
+            let read = tokio::time::timeout(WITHIN, to_listed.read(&mut buf)).await;
+            assert_eq!(
+                read.expect("the read is refused, not left waiting")
+                    .map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::ConnectionAborted)
+            );
+            assert_eq!(
+                to_listed.write_all(b"no").await.map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::ConnectionAborted)
+            );
+        }
+    }
+
+    /// Writes to `stream` until the peer's unread backlog blocks it, then waits on a write, or on
+    /// a flush when `flush`. `blocked` is sent once the wait is pending.
+    async fn stalled(
+        mut stream: AuthenticatedStream,
+        flush: bool,
+        blocked: tokio::sync::oneshot::Sender<()>,
+    ) -> std::io::Result<()> {
+        use std::task::Poll;
+        let chunk = vec![0u8; 64 * 1024];
+        let (mut blocked, mut full) = (Some(blocked), false);
+        std::future::poll_fn(|cx| {
+            let mut s = std::pin::Pin::new(&mut stream);
+            for _ in 0..4096 {
+                let polled = match full && flush {
+                    true => tokio::io::AsyncWrite::poll_flush(s.as_mut(), cx),
+                    false => tokio::io::AsyncWrite::poll_write(s.as_mut(), cx, &chunk).map_ok(drop),
+                };
+                match polled {
+                    Poll::Ready(Ok(())) if !full => continue,
+                    Poll::Pending if !full && flush => full = true,
+                    Poll::Pending => {
+                        full = true;
+                        if let Some(blocked) = blocked.take() {
+                            blocked.send(()).unwrap();
+                        }
+                        return Poll::Pending;
+                    }
+                    done => return done,
+                }
+            }
+            panic!("the peer's backlog never blocked the writer");
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_write_or_a_flush_blocked_on_backpressure_returns_once_the_peer_is_listed() {
+        let p = control_pki();
+        for flush in [false, true] {
+            let listed = ml(&p.int, AGENT);
+            let listed_serial = serial_of(&listed);
+            let crl = Crl::none();
+            let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+            let (to_listed, _unread) = server.dial(listed, &p.trust).await;
+            let (blocked, blocked_rx) = tokio::sync::oneshot::channel();
+            let writer = tokio::spawn(stalled(to_listed.unwrap(), flush, blocked));
+            blocked_rx.await.unwrap();
+            crl.install(&p.int.crl(&[&listed_serial])).unwrap();
+            let got = tokio::time::timeout(WITHIN, writer)
+                .await
+                .unwrap_or_else(|_| panic!("flush {flush}: the blocked writer is woken"))
+                .unwrap();
+            assert_eq!(
+                got.map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::ConnectionAborted),
+                "flush {flush}"
+            );
+        }
+    }
 }

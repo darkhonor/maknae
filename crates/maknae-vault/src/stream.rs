@@ -203,15 +203,34 @@ fn next_change(mut changed: watch::Receiver<u64>) -> CrlChange {
     })
 }
 
+fn wake_on(change: &mut CrlChange, cx: &mut Context<'_>) {
+    while let Poll::Ready(changed) = change.as_mut().poll(cx) {
+        *change = next_change(changed);
+    }
+}
+
 struct Revocation {
     crl: Arc<Crl>,
-    change: CrlChange,
+    read: CrlChange,
+    write: CrlChange,
+    refused: bool,
 }
 
 impl Revocation {
     fn of(crl: Arc<Crl>) -> Self {
-        let change = next_change(crl.changed());
-        Self { crl, change }
+        let (read, write) = (next_change(crl.changed()), next_change(crl.changed()));
+        Self {
+            crl,
+            read,
+            write,
+            refused: false,
+        }
+    }
+
+    /// Once the list names the peer the stream stays refused, whatever a later list says.
+    fn refuses(&mut self, peer: &ChannelPeer) -> bool {
+        self.refused |= leaf_serial(peer).is_some_and(|serial| self.crl.lists(serial));
+        self.refused
     }
 }
 
@@ -230,7 +249,7 @@ fn aborted() -> std::io::Error {
 }
 
 /// A connected plane channel, authenticated as its channel class requires. Once the trust's CRL
-/// lists the peer's leaf, every read and write fails with `ConnectionAborted`.
+/// lists the peer's leaf, every read, write and flush fails with `ConnectionAborted`.
 pub struct AuthenticatedStream {
     inner: TlsStream,
     peer: ChannelPeer,
@@ -278,15 +297,14 @@ impl AuthenticatedStream {
         self.sender_verdict.clone()
     }
 
-    fn revoked(&self) -> bool {
-        leaf_serial(&self.peer).is_some_and(|serial| self.revocation.crl.lists(serial))
+    fn read_refused(&mut self, cx: &mut Context<'_>) -> bool {
+        wake_on(&mut self.revocation.read, cx);
+        self.revocation.refuses(&self.peer)
     }
 
-    fn revoked_waking(&mut self, cx: &mut Context<'_>) -> bool {
-        while let Poll::Ready(changed) = self.revocation.change.as_mut().poll(cx) {
-            self.revocation.change = next_change(changed);
-        }
-        self.revoked()
+    fn write_refused(&mut self, cx: &mut Context<'_>) -> bool {
+        wake_on(&mut self.revocation.write, cx);
+        self.revocation.refuses(&self.peer)
     }
 }
 
@@ -296,7 +314,7 @@ impl AsyncRead for AuthenticatedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.revoked_waking(cx) {
+        if self.read_refused(cx) {
             return Poll::Ready(Err(aborted()));
         }
         match &mut self.inner {
@@ -312,7 +330,7 @@ impl AsyncWrite for AuthenticatedStream {
         cx: &mut Context<'_>,
         b: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.revoked() {
+        if self.write_refused(cx) {
             return Poll::Ready(Err(aborted()));
         }
         match &mut self.inner {
@@ -321,6 +339,9 @@ impl AsyncWrite for AuthenticatedStream {
         }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.write_refused(cx) {
+            return Poll::Ready(Err(aborted()));
+        }
         match &mut self.inner {
             TlsStream::Server(s) => Pin::new(s).poll_flush(cx),
             TlsStream::Client(s) => Pin::new(s).poll_flush(cx),
