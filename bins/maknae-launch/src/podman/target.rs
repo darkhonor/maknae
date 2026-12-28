@@ -720,22 +720,16 @@ impl Runner {
 }
 
 impl Launch {
-    /// After exit 122, the class byte `maknae-confine` wrote to its status pipe, read without
-    /// waiting, with confine's own text from `capture` journaled. No byte, or a byte no class
-    /// names, is the tool's own exit.
+    /// The class byte `maknae-confine` wrote to its status pipe, read without waiting, with
+    /// confine's own text from `capture` journaled. Only `maknae-confine` holds the write end,
+    /// so any byte is a refusal, whatever the exit; no byte leaves the exit as it is.
     fn confine_refusal(&mut self, capture: Option<&Capture>) -> Option<TargetError> {
         let mut byte = [0u8; 1];
         let read = self.status.as_mut().map(|p| io::Read::read(p, &mut byte));
         let class = match (read, byte[0]) {
             (Some(Ok(1)), CONFINE_SPEC) => "spec",
             (Some(Ok(1)), CONFINE_MISSING) => "missing",
-            (Some(Ok(1)), other) => {
-                (self.say)(&format!(
-                    "maknae-launch: launch {}: its confine status pipe holds {other:#04x}, which no refusal class names; read as the tool's own exit",
-                    self.podman.name.trim_start_matches("maknae-")
-                ));
-                return None;
-            }
+            (Some(Ok(1)), _) => "unknown",
             _ => return None,
         };
         let held = capture.map(Capture::held);
@@ -923,12 +917,10 @@ impl Running for Started {
             if let Some(capture) = &mut self.capture {
                 capture.drained().await;
             }
-            let exit = match self.launch.podman.exit().await {
-                Ok(code) if code == i32::from(maknae_confine::REFUSED) => {
-                    let capture = self.capture.as_ref();
-                    self.launch.confine_refusal(capture).map_or(Ok(code), Err)
-                }
-                exit => exit,
+            let exit = self.launch.podman.exit().await;
+            let exit = match self.launch.confine_refusal(self.capture.as_ref()) {
+                Some(refused) => Err(refused),
+                None => exit,
             };
             let exit = exit.map_err(|e| e.redacted(&self.launch.podman.filter));
             if exit.is_err() {
@@ -3757,13 +3749,34 @@ mod tests {
                 )]
             );
         }
-        let b = bench();
-        let r = b.request(&[], false);
-        let mut running = b.start(&r).await.unwrap();
-        io::Write::write_all(&mut status_writer(&b), &[CONFINE_SPEC]).unwrap();
-        *b.state.lock().unwrap() = "exited false 7\n";
-        assert_eq!(running.wait().await, Ok(7), "only exit 122 reads the pipe");
-        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_class_byte_is_a_refusal_whatever_the_exit_says() {
+        for (id, state, fail) in [
+            (94, "exited false 7\n", None),
+            (95, "exited false 122\n", Some("inspect")),
+            (96, "exited true 137\n", None),
+        ] {
+            let mut b = bench();
+            b.id = id;
+            let r = b.request(&[], false);
+            let mut running = b.start(&r).await.unwrap();
+            io::Write::write_all(&mut status_writer(&b), &[CONFINE_SPEC]).unwrap();
+            *b.state.lock().unwrap() = state;
+            if fail.is_some() {
+                *b.pids.lock().unwrap() = vec![];
+                *b.fail.lock().unwrap() = fail;
+            }
+            assert_eq!(
+                running.wait().await,
+                Err(TargetError::Confine {
+                    reason: ReportText::scrub(b"spec")
+                }),
+                "{state:?} {fail:?}"
+            );
+            b.assert_ended();
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3790,14 +3803,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unknown_byte_is_the_tools_own_exit_and_is_journaled() {
+    async fn a_byte_no_class_names_is_a_refusal_of_its_own_class() {
         let mut b = bench();
         b.id = 90;
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("start", Vec::new(), b"sentinel-881-unnamed\n".to_vec()));
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
         io::Write::write_all(&mut status_writer(&b), b"x").unwrap();
-        *b.state.lock().unwrap() = "exited false 122\n";
-        assert_eq!(running.wait().await, Ok(122));
+        *b.state.lock().unwrap() = "exited false 0\n";
+        assert_eq!(
+            running.wait().await,
+            Err(TargetError::Confine {
+                reason: ReportText::scrub(b"unknown")
+            })
+        );
         b.assert_ended();
         let hex = b.hex();
         let said: Vec<String> = SAID
@@ -3810,7 +3832,7 @@ mod tests {
         assert_eq!(
             said,
             [format!(
-                "maknae-launch: launch {hex}: its confine status pipe holds 0x78, which no refusal class names; read as the tool's own exit"
+                "maknae-launch: launch {hex}: maknae-confine refused to start the tool (unknown): sentinel-881-unnamed"
             )]
         );
     }

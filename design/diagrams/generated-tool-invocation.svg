@@ -72,7 +72,7 @@
 <path d="M 372 2416 h 38 v 9 l -5 5 h -33 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
 <text x="378" y="2426.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">loop</text>
 <text x="418" y="2426.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">[each connection the tool opens]</text>
-<rect data-frag="8" x="547" y="2766" width="659.1999999999998" height="128" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
+<rect data-frag="8" x="547" y="2766" width="648.0" height="128" fill="none" stroke="#2C2C2A" stroke-width="0.9"/>
 <path d="M 547 2766 h 32 v 9 l -5 5 h -27 z" fill="#FFFFFF" stroke="#2C2C2A" stroke-width="0.9"/>
 <text x="553" y="2776.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">opt</text>
 <text x="587" y="2776.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">[accepted, then not started: Confine or Runtime]</text>
@@ -239,7 +239,7 @@
 <text x="529.5" y="2718" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">then the exit</text>
 <text x="529.5" y="2735" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0036 amendment 2026-12-18 · bins/maknae-launch/src/podman/exec.rs</text>
 <path d="M 617 2790 h 30 v 20 h -30" fill="none" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
-<text x="657" y="2794" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">36. «live» after exit 122, read the status pipe: a class byte ends the launch NotStarted(Confine)</text>
+<text x="657" y="2794" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">36. «live» after every exit, read the status pipe: any byte ends the launch NotStarted(Confine)</text>
 <text x="657" y="2811" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">ADR-0036 amendment 2026-12-15 · bins/maknae-launch/src/podman/target.rs</text>
 <path d="M 617 2834 h 30 v 20 h -30" fill="none" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
 <text x="657" y="2838" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">37. «live» a person's rootless helper: journals why it did not start</text>
@@ -321,5 +321,5 @@
 <text x="60" y="3985" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Only turns that advance the conversation are checked: another uid's or conversation's launch refuses the prompt; a held one is recorded bound, an unheld one unbound. Nothing acts on it.</text>
 <text x="40" y="4012" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">42.</text>
 <text x="60" y="4012" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The ceiling sees tool output as unmarked: category detection is not built (#147).</text>
-<text x="24" y="4044" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/tool-invocation.toml@7d280bdf3f · maknae 4f036bba · 2026-12-26</text><text x="1218" y="4044" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+<text x="24" y="4044" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/tool-invocation.toml@d5f851d491 · maknae d459de31 · 2026-12-28</text><text x="1218" y="4044" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>
