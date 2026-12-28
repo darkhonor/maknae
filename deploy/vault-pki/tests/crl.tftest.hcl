@@ -22,4 +22,8 @@ run "the_intermediate_publishes_one_whole_crl" {
     condition     = vault_pki_secret_backend_crl_config.maknae_int.max_crl_entries == 100000
     error_message = "the list holds up to 100000 entries"
   }
+  assert {
+    condition     = toset(vault_mount.maknae_int.audit_non_hmac_response_keys) == toset(["certificate", "serial_number"])
+    error_message = "the audit log records an issued certificate in clear, and nothing else of the response"
+  }
 }

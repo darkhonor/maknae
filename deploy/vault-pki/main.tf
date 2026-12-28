@@ -45,6 +45,9 @@ resource "vault_mount" "maknae_int" {
   description           = "Maknae Intermediate CA (issues plane leaves)"
   max_lease_ttl_seconds = var.int_ttl_seconds # >= leaf_ttl_seconds (enforced below)
 
+  # Revoking a no_store leaf takes its certificate, and the audit log is its only record (#881).
+  audit_non_hmac_response_keys = ["certificate", "serial_number"]
+
   # Fail closed at PLAN time if an override inverts the lifetime hierarchy. Vault would
   # otherwise reject the apply or silently cap leaves below their configured role TTL,
   # leaving the PKI immediately unusable. Preconditions (TF >= 1.2) reference vars only.
