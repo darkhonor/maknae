@@ -6081,7 +6081,7 @@ async fn serve_task_verb<S, E, P>(
                     )
                     .await;
                 if let (true, Some(task)) = (delivered, beat) {
-                    store.heartbeat_recorded(&task, seen);
+                    store.heartbeat_recorded(&task, &agent, trail.uid, seen);
                 }
                 return;
             }
