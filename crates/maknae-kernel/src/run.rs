@@ -960,8 +960,10 @@ where
     E: AuditEmit + Send + Sync + 'static,
     P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
 {
+    let since = agents.desired.since();
     Box::pin(serve_connection(
         stream,
+        since,
         peer_uri,
         session,
         gate,
@@ -1009,8 +1011,10 @@ where
 {
     let backend_name = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
     let detached = crate::control::Lifeline::detached();
+    let since = agents.desired.since();
     Box::pin(serve_connection(
         stream,
+        since,
         Some("spiffe://d/plane/cli".into()),
         session,
         gate,
@@ -1037,6 +1041,8 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection<S, E, P>(
     mut stream: S,
+    // Read when the connection was accepted: a stop committed since then covers its work.
+    since: u64,
     peer_uri: Option<String>,
     // `session.user` (client channel) or `session.channel`'s agent id (agent channel) names
     // the key path's owner segment (ADR-0028 §3), never the request.
@@ -1152,7 +1158,6 @@ async fn serve_connection<S, E, P>(
     }
 
     // 2. Read exactly one request frame, bounded by read_timeout + the frame cap.
-    let since = agents.desired.since();
     let person = match session.channel {
         SessionChannel::Client => Some(agents.guards().guard(peer_uid, None, None, since)),
         SessionChannel::Agent { .. } => None,
@@ -8147,6 +8152,7 @@ where
                         eprintln!("maknaed: raw accept failed (continuing): {e}");
                     }
                     Ok((raw, peer_creds)) => {
+                        let since = agents.desired.since();
                         let session_id = session_ids.next_session();
                         if !crate::handler::admits(*drain.borrow()) {
                             drop(raw);
@@ -8295,6 +8301,7 @@ where
                                                     // proven in the handle() suite).
                                                     Box::pin(serve_connection(
                                                         stream,
+                                                        since,
                                                         peer_uri.clone(),
                                                         Arc::clone(&session),
                                                         gate,
@@ -33778,25 +33785,40 @@ mod unencodable_tests {
 
 #[cfg(test)]
 pub(crate) mod journal_capture {
-    static JOURNAL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    type Line = (std::thread::ThreadId, String);
+    static JOURNAL: std::sync::Mutex<Vec<Line>> = std::sync::Mutex::new(Vec::new());
 
-    fn lines() -> std::sync::MutexGuard<'static, Vec<String>> {
+    fn lines() -> std::sync::MutexGuard<'static, Vec<Line>> {
         JOURNAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn push(line: &str) {
-        lines().push(line.to_string());
+        lines().push((std::thread::current().id(), line.to_string()));
     }
 
     /// The lines written since `from` that contain `needle`, and the count now.
     pub(crate) fn since(from: usize, needle: &str) -> (Vec<String>, usize) {
+        found(from, needle, |_| true)
+    }
+
+    /// [`since`], of this thread's lines only: `cargo test` runs other tests in the process.
+    pub(super) fn on_this_thread(from: usize, needle: &str) -> Vec<String> {
+        let own = std::thread::current().id();
+        found(from, needle, |t| *t == own).0
+    }
+
+    fn found(
+        from: usize,
+        needle: &str,
+        by: impl Fn(&std::thread::ThreadId) -> bool,
+    ) -> (Vec<String>, usize) {
         let all = lines();
         let found = all[from.min(all.len())..]
             .iter()
-            .filter(|l| l.contains(needle))
-            .cloned()
+            .filter(|(t, l)| by(t) && l.contains(needle))
+            .map(|(_, l)| l.clone())
             .collect();
         (found, all.len())
     }
@@ -33819,7 +33841,7 @@ mod revocation_tests {
     }
 
     fn journaled(from: usize, needle: &str) -> Vec<String> {
-        journal_capture::since(from, needle).0
+        journal_capture::on_this_thread(from, needle)
     }
 
     fn mark() -> usize {
