@@ -209,15 +209,21 @@ mod tests {
 
     #[test]
     fn descriptor_3_holds_the_pipe_only_when_it_is_that_pipe() {
+        use std::io::Read;
         use std::os::fd::AsFd;
         let waiting = |at_3: Option<OwnedFd>| {
             let mut cmd = crate::program::command(crate::program::Program::Env);
-            cmd.args(["/bin/sh", "-c", "read x"])
-                .stdin(std::process::Stdio::piped());
+            cmd.args(["/bin/sh", "-c", "echo; read x"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
             if let Some(fd) = at_3 {
                 crate::program::pass_descriptor_3(&mut cmd, fd);
             }
-            cmd.spawn().unwrap()
+            let mut child = cmd.spawn().unwrap();
+            // spawn can return before the exec has closed what the child inherited.
+            let started = child.stdout.as_mut().unwrap().read_exact(&mut [0]);
+            started.unwrap();
+            child
         };
         let (ours, theirs) = std::io::pipe().unwrap();
         let (other, _kept) = std::io::pipe().unwrap();
