@@ -423,3 +423,9 @@ A component name is `agent-<id>-<uid>`, `helper-<id>-<uid>`, `runner-people`, `r
 **3. Removed.** The `notices` field of a record, and the `stop notice not queued` record, are gone with the notices.
 
 **4. Volume.** A component's liveness writes no record. A change of state writes one `control.state` record for each component whose content changed. An agent's state poll keeps one request record per poll, as statement 1 of the amendment of 2026-12-21 describes. No new figure was measured.
+
+## Amendment (2026-12-28, #881) — a revoked leaf
+
+Dated as-built amendment; rides [#881](https://github.com/darkhonor/maknae/issues/881) ([ADR-0041](ADR-0041-control-plane-transport-and-identity.md), amendment 2026-12-28, "Revocation through the configured CA"). One statement.
+
+**1. `leaf-revoked`** is a new termination reason, `deny`, posture `stopped`: an agent's session whose leaf the CA's revocation list now names. A held control session ends with it once a new list names its leaf. A data-plane session ends with it at its next request. The kernel's fetch of the list writes journal lines, not records (ADR-0041, amendment 2026-12-28, statement 1). Asserted by `each_ending_has_its_termination_reason_result_and_posture` in `crates/maknae-kernel/src/authz.rs` and `an_agents_held_session_ends_leaf_revoked_when_the_new_list_names_its_leaf` in `crates/maknae-kernel/src/run.rs`.

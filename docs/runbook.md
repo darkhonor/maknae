@@ -1772,6 +1772,26 @@ A user's own entries go in `~/.maknae/sensitive.yaml`, which needs no reload: it
 
 ---
 
+## Revoke a plane leaf
+
+To withdraw trust from a leaf before it expires, revoke it on the intermediate mount, then reload `maknaed`. The kernel never revokes a leaf itself.
+
+```bash
+vault write maknae-pki-int/revoke certificate=@leaf.pem   # member, helper and agent leaves
+vault write maknae-pki-int/revoke serial_number=<serial>  # kernel and CLI leaves
+sudo systemctl reload maknaed                          # Linux
+sudo launchctl kill SIGHUP system/io.maknae.maknaed    # macOS
+```
+
+Use your intermediate mount (`int_mount_path` in `deploy/vault-pki`) in place of `maknae-pki-int`. Your Vault token needs `update` on `<mount>/revoke`.
+
+- **Getting the certificate.** The kernel's and the CLI's roles store what they issue, so `vault list maknae-pki-int/certs` lists their serials and `vault read -field=certificate maknae-pki-int/cert/<serial>` prints one. The member, helper and agent roles are `no_store`: Vault revokes one of their leaves only when given the certificate, and Maknae neither records nor exports it. If you do not hold a leaf's certificate, you cannot list it. Stop the component instead, and withdraw its login (the AppRole SecretID, or the agent's entity), so it mints no new leaf. Its leaf expires within its TTL: `leaf_ttl_seconds` (72 hours) for a member, `agent_leaf_ttl_seconds` (1 hour) for an agent and its helper.
+- **When the kernel fetches the list.** At boot, at each reload and after each rotation of its own leaf. It keeps a list only if its own leaf verifies through it. A failed fetch keeps the list it holds and journals `maknaed: crl: the revocation list was not fetched (<why>); the list held stays`. A boot without one journals `maknaed: crl: no revocation list at boot (<why>); starting without one`, and starts.
+- **What the list does.** The kernel sends it to every member, to each Agent Daemon and to each person's helper. Each one refuses a listed leaf at its next handshake and in each signature check. An open session whose peer is listed ends, and an agent's ends with the termination reason `leaf-revoked`. A member that cannot install a list it is sent keeps the one it holds and writes one line to standard error. The `maknae` CLI is not sent the list.
+- **What it does not do.** A component restarted while `maknaed` is down holds no list until `maknaed` reaches it again. A list closes only the sessions whose peer it names.
+
+---
+
 ## Change the configuration
 
 `/etc/maknae/maknae.yaml` and `config.d/` are the **baseline** ([configuration §3.2](configuration.md#32-the-baseline)). `maknaed` runs the baseline it last accepted, and an edit to the files changes nothing until an administrator accepts it. A restart does not accept it. Every file and both directories must stay owned by root and not group- or world-writable.
