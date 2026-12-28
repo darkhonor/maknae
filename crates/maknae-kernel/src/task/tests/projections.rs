@@ -964,7 +964,7 @@ impl CutLog for Clocked {
 }
 
 #[test]
-fn a_second_stop_all_replaces_the_first_entry_with_the_later_ordinal_and_retire_time() {
+fn a_second_stop_all_replaces_the_first_entry_with_the_later_revision_and_retire_time() {
     let w = wired(&components());
     let first_at = 1_000_000;
     let clocked = Arc::new(Clocked {

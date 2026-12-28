@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn a_user_work_entry_covers_the_uids_work_at_or_before_its_ordinal_and_nothing_after_it_or_of_another_uid(
+    fn a_user_work_entry_covers_the_uids_work_at_or_before_its_revision_and_nothing_after_it_or_of_another_uid(
     ) {
         let stop = [Resource::UserWork {
             uid: 1000,

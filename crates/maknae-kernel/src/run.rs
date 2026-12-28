@@ -9891,6 +9891,12 @@ where
             None => self.board.mark(&view),
         }
         self.tasks.mark_unenrolled(&view);
+        self.liveness.keep_only(
+            crate::enrollment::EnrollmentView::agents(&view)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+        );
         self.links.follow();
     }
 
@@ -11751,14 +11757,6 @@ where
         );
         self.reloader
             .install_and_reconcile(Some(candidate.snapshot));
-        self.reloader.liveness.keep_only(
-            crate::enrollment::EnrollmentView::agents(&crate::enrollment::SnapshotEnrollment(
-                Arc::clone(&self.reloader.authorizer),
-            ))
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect(),
-        );
         drop(
             self.removing
                 .lock()

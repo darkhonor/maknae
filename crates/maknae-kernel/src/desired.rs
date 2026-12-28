@@ -1417,8 +1417,7 @@ pub struct PersonEntry {
     pub owed: BTreeSet<Component>,
 }
 
-/// What [`Desired::stop_person`] did: the revision it stops through, and the generation it
-/// published to each component the person's work reaches.
+/// What [`Desired::stop_person`] did: the revision it stops through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersonStop {
     pub through: u64,
