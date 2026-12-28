@@ -117,7 +117,7 @@ Every committed transition and every start emits a `graph.checkpoint` audit reco
 | Wrapping key | systemd encrypted credential sealed to the TPM2 *(Amended 2026-10-07 (#488): this said "TPM2 where present"; TPM2 is required)* | System keychain item, ACL trusting only `maknaed` |
 | Opt-in sync | `maknae-policy-sync.path` + `.service`, disabled | `launchd` job, not loaded *(Noted 2026-10-10, #491: the job `io.maknae.policy-sync` is installed in `/Library/LaunchDaemons` and `launchctl disable`d, not merely left unloaded; it logs to the root-owned `/Library/Logs/maknae-policy-sync.log`)* |
 
-macOS on Apple Silicon is a production target, so each provider and path ships on both platforms in the same slice. SELinux file contexts and type enforcement for the state directory, an AppArmor deny for the egress binary on it, and an isolation-contract row keep the Egress Daemon from reading the store or the mirror (#488).
+macOS on Apple Silicon is a production target, so each provider and path ships on both platforms in the same slice. *(2026-12-28, maintainer, [ADR-0018](ADR-0018-local-plane-authorization-deployment-model.md) decision 7: macOS is a supported server with reduced assurance. Shipping on both platforms stands.)* SELinux file contexts and type enforcement for the state directory, an AppArmor deny for the egress binary on it, and an isolation-contract row keep the Egress Daemon from reading the store or the mirror (#488).
 
 ## Consequences
 

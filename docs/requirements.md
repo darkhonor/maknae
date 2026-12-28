@@ -15,7 +15,7 @@ What a host needs before Maknae is installed on it. Each requirement says where 
 | Linux | amd64 (`x86_64`), arm64 (`aarch64`) | everything: `maknaed`, the CLI, the Egress Daemon, `maknae-proxy`, `maknae-agentd` and tool launches | the build targets in CI |
 | macOS | Apple Silicon (arm64) only; there are no x86 macOS builds | `maknaed`, the CLI, the Egress Daemon, `maknae-proxy` and `maknae-agentd`, under launchd. **Tool launches are Linux-only**: on macOS the launch helper refuses to start with `tool execution is not built on macOS (#478)`, and every tool launch is refused | `bins/maknae-launch/src/main.rs` |
 
-macOS is a production target, not a developer convenience: a macOS gap is a supported-platform gap. Its posture differences from Linux are listed in [`packaging/macos/README.md`](../packaging/macos/README.md) and the [isolation contract](../packaging/isolation-contract.md).
+**Linux gives full assurance; a macOS server gives reduced assurance.** macOS does not offer the daemon confinement, system call filter or mandatory access control that Maknae uses on Linux, so less stands in the way of a daemon or agent process that is compromised. A macOS server suits one trusted person on their own machine. Use Linux for several users, or for autonomous agents doing sensitive work ([ADR-0018](../design/adr/ADR-0018-local-plane-authorization-deployment-model.md) decision 7). The differences from Linux are listed in [`packaging/macos/README.md`](../packaging/macos/README.md) and the [isolation contract](../packaging/isolation-contract.md).
 
 ## Operating systems
 

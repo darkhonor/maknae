@@ -94,7 +94,7 @@ Where it does hold, the consequence for supply-chain risk management is the inte
 
 **(b) is rejected, and the rejection is recorded so that it is not proposed again.** Five reasons, any one sufficient:
 
-1. **[ADR-0002](adr/ADR-0002-kernel-is-rust.md), on a shipping platform.** Inference is C++/CUDA/Metal at the bottom. Rust runtimes exist, but GPU acceleration binds to cuBLAS or Metal Performance Shaders — and macOS is a production target under ADR-0002's full force. (b) puts GPU drivers and BLAS kernels inside the TCB with no dev-box exemption to appeal to.
+1. **[ADR-0002](adr/ADR-0002-kernel-is-rust.md), on a shipping platform.** Inference is C++/CUDA/Metal at the bottom. Rust runtimes exist, but GPU acceleration binds to cuBLAS or Metal Performance Shaders — and macOS is a supported server under ADR-0002's full force. (b) puts GPU drivers and BLAS kernels inside the TCB with no dev-box exemption to appeal to.
 2. **It inverts the trust boundary.** The weights are the single most untrusted object in the system — that is the entire Threat B premise. Moving the forward pass into the TCB moves the prisoner into the guardhouse.
 3. **Weight files are attack surface.** GGUF and safetensors parsers have shipped real CVEs. Today a malicious weight file compromises at most an out-of-TCB process; under (b) it is a direct attack on `maknaed`.
 4. **It does not solve the problem.** A forward pass does not reach the network; the *process hosting it* does. The thing to control is the process, not the arithmetic.
@@ -114,17 +114,17 @@ Where it does hold, the consequence for supply-chain risk management is the inte
 - **The audit gap narrows.** With no network fd, a host-originated exfiltration fails at the syscall — and can be logged there. *"Exposure, not leakage"* becomes *"exposure, and leakage is structurally impossible on this conduit."*
 - **The inversion becomes architectural — for supervised conduits only.** The [#280](https://github.com/darkhonor/maknae/pull/280) objection answered by mechanism rather than by prose.
 
-**Platform reality.** Confinement primitives are not portable, and macOS is production:
+**Platform reality.** Confinement primitives are not portable, and macOS is a supported server with reduced assurance ([ADR-0018](adr/ADR-0018-local-plane-authorization-deployment-model.md) decision 7):
 
 | | Linux (amd64/arm64) | macOS (arm64) |
 |---|---|---|
-| No network | network namespace — structural; no interface exists to open | no namespaces; `pf` rule keyed on uid (`block out … user _maknae-infer`) — kernel-enforced, root-changeable |
-| Syscall filter | seccomp-bpf | Seatbelt (`sandbox_init`) — functional, officially undocumented |
+| No network | network namespace — structural; no interface exists to open | no namespaces; `pf` rule keyed on uid (`block out … user _maknae-infer`) — kernel-enforced, root-changeable, unmeasured here |
+| Syscall filter | seccomp-bpf | none: `sandbox_init` accepts only Apple's named profiles |
 | Supervisor | direct spawn / systemd | launchd — [#227](https://github.com/darkhonor/maknae/issues/227), already in Cooky's sequence |
 | Filesystem | `openat2` `RESOLVE_BENEATH` (in use) | `O_NOFOLLOW` portable lane (in use) |
 | GPU | device fd, delegatable | in-process Metal; not a network path |
 
-One design, two enforcement lanes — [ADR-0009](adr/ADR-0009-subject-side-os-dac-evaluation.md)'s lane-conditional applicability again. Linux gets structural isolation; macOS gets a uid-keyed kernel firewall plus Seatbelt: weaker, real, and to be stated as weaker rather than papered over.
+One design, two enforcement lanes — [ADR-0009](adr/ADR-0009-subject-side-os-dac-evaluation.md)'s lane-conditional applicability again. Linux gets structural isolation; macOS gets a uid-keyed kernel firewall: weaker, real, and to be stated as weaker rather than papered over.
 
 **What (a) still does not move:**
 
