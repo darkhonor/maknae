@@ -39,6 +39,8 @@ struct World {
     user: String,
     cfg: maknae_config::TransportConfig,
     forges: maknae_config::ForgeSet,
+    control: maknae_kernel::desired::MemControl,
+    directory: Arc<Directory>,
 }
 
 /// The uid of `nobody`, whom every test world binds to `user`.
@@ -97,6 +99,25 @@ impl maknae_kernel::TaskSigner for FixedSigner {
 struct AgentFacts {
     user: String,
     dir: PathBuf,
+    directory: Arc<Directory>,
+}
+
+/// What the directory answers for each uid, `Present` unless told otherwise, and each uid
+/// it was asked for.
+#[derive(Default)]
+struct Directory {
+    answers: std::sync::Mutex<std::collections::BTreeMap<u32, maknae_io::account::Presence>>,
+    asked: std::sync::Mutex<Vec<u32>>,
+}
+
+impl Directory {
+    fn answer(&self, uid: u32, presence: maknae_io::account::Presence) {
+        self.answers.lock().unwrap().insert(uid, presence);
+    }
+
+    fn asked(&self) -> Vec<u32> {
+        self.asked.lock().unwrap().clone()
+    }
 }
 
 impl maknae_kernel::SessionFacts for AgentFacts {
@@ -118,8 +139,13 @@ impl maknae_kernel::SessionFacts for AgentFacts {
         )
     }
 
-    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
-        maknae_io::account::Presence::Present
+    fn root_presence(&self, uid: u32) -> maknae_io::account::Presence {
+        self.directory.asked.lock().unwrap().push(uid);
+        let answers = self.directory.answers.lock().unwrap();
+        answers
+            .get(&uid)
+            .cloned()
+            .unwrap_or(maknae_io::account::Presence::Present)
     }
 }
 
@@ -259,7 +285,9 @@ fn world_under(
     ));
     let clock = Arc::new(ManualClock::at(T0));
     let blobs = MemTaskBlobs::default();
-    let desired = maknae_kernel::desired::Desired::in_memory(1).expect("an empty control store");
+    let control = maknae_kernel::desired::MemControl::default();
+    let desired =
+        maknae_kernel::desired::Desired::over(&control, 1).expect("an empty control store");
     let tasks = Arc::new(
         TaskStore::open(Box::new(blobs.clone()), clock.clone())
             .expect("an empty store")
@@ -307,6 +335,8 @@ fn world_under(
         user,
         cfg,
         forges: maknae_config::ForgeSet::empty(),
+        control,
+        directory: Arc::default(),
     }
 }
 
@@ -398,6 +428,7 @@ impl World {
             Arc::new(AgentFacts {
                 user: format!("{agent}-svc"),
                 dir: PathBuf::from(&*self.root),
+                directory: Arc::clone(&self.directory),
             }),
             Duration::from_secs(5),
         );
@@ -618,6 +649,8 @@ impl World {
             user: self.user.clone(),
             cfg: self.cfg.clone(),
             forges: self.forges.clone(),
+            control: maknae_kernel::desired::MemControl::default(),
+            directory: Arc::clone(&self.directory),
         }
     }
 
@@ -4846,6 +4879,7 @@ impl World {
             Arc::new(AgentFacts {
                 user: "hobi-svc".into(),
                 dir: PathBuf::from(&*self.root),
+                directory: Arc::clone(&self.directory),
             }),
             Duration::from_secs(5),
         );
@@ -14083,4 +14117,203 @@ async fn a_stop_all_whose_fault_record_cannot_be_written_stops_nothing() {
     );
     assert!(raw.is_empty(), "{raw:?}");
     assert_eq!(closed_as(&w, &t), (TaskState::Working, None));
+}
+
+const NO_ACCOUNT: &str = "the task's root tasker has no account";
+
+fn no_account(records: &Records) -> Vec<(String, Option<String>, String)> {
+    records
+        .snapshot()
+        .iter()
+        .filter(|r| r.outcome.reason == NO_ACCOUNT)
+        .map(|r| {
+            (
+                r.outcome.result.clone(),
+                r.subject.task_id.clone(),
+                r.outcome.posture.clone(),
+            )
+        })
+        .collect()
+}
+
+fn told_of_work(w: &World, c: &maknae_kernel::desired::Component, of: u32) -> bool {
+    w.agents
+        .desired
+        .member(c)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .any(|r| matches!(r, maknae_proto::desired::Resource::UserWork { uid, .. } if *uid == of))
+}
+
+#[tokio::test]
+async fn a_cited_request_whose_root_has_no_account_is_refused_and_all_their_work_stops() {
+    use maknae_kernel::desired::Component;
+    let w = world("removed_root", "user", true);
+    let routed = [
+        Component::PersonHelper(OTHER),
+        Component::Runner(maknae_vault::Audience::People),
+        Component::Egress,
+        Component::Proxy,
+    ];
+    let own = Component::Agent {
+        agent: hobi(),
+        uid: HOBI_UID,
+    };
+    w.agents
+        .desired
+        .reconcile(routed.iter().cloned().chain([own.clone()]).collect());
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    let elsewhere = w.theirs("suga");
+    w.working(&elsewhere);
+    let queued = w.theirs("suga");
+    let mine = w.mine("suga");
+    w.working(&mine);
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let before = w.control.commits().len();
+    let records = Records::new(0);
+
+    let answer = w
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await
+        .expect("an answer");
+
+    assert!(unauthorized(&answer), "{answer:?}");
+    assert_eq!(
+        no_account(&records),
+        [(
+            "deny".to_string(),
+            Some(cited.to_string()),
+            "unauthorized".to_string()
+        )]
+    );
+    assert_eq!(w.directory.asked(), [OTHER]);
+    let stopped = (TaskState::Closed, Some(TaskClose::Stopped));
+    assert_eq!(closed_as(&w, &cited), stopped);
+    assert_eq!(closed_as(&w, &elsewhere), stopped);
+    assert_eq!(
+        closed_as(&w, &queued),
+        (TaskState::Closed, Some(TaskClose::Dropped))
+    );
+    assert_eq!(closed_as(&w, &mine), (TaskState::Working, None));
+    let commits = w.control.commits();
+    assert!(commits.len() > before, "{commits:?}");
+    assert!(
+        commits[before..]
+            .iter()
+            .all(|i| *i == maknae_kernel::desired::Initiator::Kernel),
+        "{commits:?}"
+    );
+    for c in &routed {
+        assert!(told_of_work(&w, c, OTHER), "{c:?}");
+    }
+    assert!(!told_of_work(&w, &own, OTHER));
+}
+
+#[tokio::test]
+async fn a_directory_outage_stops_nothing_and_the_request_is_served() {
+    let w = world("outage_root", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    w.directory.answer(
+        OTHER,
+        maknae_io::account::Presence::Unknown("sentinel-881-outage".into()),
+    );
+    let before = w.control.commits().len();
+    let records = Records::new(0);
+
+    let answer = w
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await
+        .expect("an answer");
+
+    assert!(matches!(answer, RespResult::Ok(_)), "{answer:?}");
+    assert_eq!(w.directory.asked(), [OTHER]);
+    assert!(no_account(&records).is_empty());
+    assert_eq!(closed_as(&w, &cited), (TaskState::Working, None));
+    assert_eq!(w.control.commits().len(), before);
+    assert!(!maknae_kernel::CutLog::stops_person(
+        &*w.agents.desired,
+        OTHER,
+        0
+    ));
+}
+
+#[tokio::test]
+async fn nothing_of_a_removed_person_is_deleted() {
+    let w = world("removed_kept", "user", true);
+    let reported = w.theirs("suga");
+    w.working(&reported);
+    w.report(&reported, "sentinel-881-kept-report");
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    let partition = w.root.join("tasks").join("users").join(OTHER.to_string());
+    std::fs::create_dir_all(&partition).unwrap();
+    std::fs::write(partition.join("notes"), "sentinel-881-kept-file").unwrap();
+    let name = maknae_kernel::task_store::name_of(&reported);
+    let on_disk = w.blobs.records().get(&name).cloned();
+    assert!(on_disk.is_some());
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+
+    let answer = w.agent("hobi", Verb::Ping, Some(cited)).await;
+
+    assert!(unauthorized(&answer), "{answer:?}");
+    assert_eq!(
+        closed_as(&w, &cited),
+        (TaskState::Closed, Some(TaskClose::Stopped))
+    );
+    assert_eq!(w.blobs.records().get(&name), on_disk.as_ref());
+    let rec = w.store().record(&reported).unwrap();
+    assert_eq!(rec.state, TaskState::Reported);
+    assert_eq!(
+        rec.report.map(|(r, _)| r.expose().to_owned()).as_deref(),
+        Some("sentinel-881-kept-report")
+    );
+    assert!(w.blobs.has(&maknae_kernel::task_store::name_of(&cited)));
+    assert_eq!(
+        std::fs::read_to_string(partition.join("notes")).unwrap(),
+        "sentinel-881-kept-file"
+    );
+}
+
+#[tokio::test]
+async fn a_person_whose_work_is_idle_is_not_looked_up() {
+    let w = world("idle_root", "user", true);
+    let queued = w.theirs("hobi");
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+
+    assert!(matches!(
+        w.agent("hobi", Verb::Ping, None).await,
+        RespResult::Ok(_)
+    ));
+
+    assert!(w.directory.asked().is_empty());
+    assert_eq!(w.store().record(&queued).unwrap().state, TaskState::Queued);
+}
+
+#[tokio::test]
+async fn an_agent_rooted_task_asks_for_no_account() {
+    let w = world("agent_root", "user", true);
+    let cited = w.insert(
+        "hobi",
+        HOBI_UID,
+        Tasker::Agent {
+            agent: "suga".into(),
+            uid: SUGA_UID,
+        },
+    );
+    w.working(&cited);
+    w.directory
+        .answer(SUGA_UID, maknae_io::account::Presence::Absent);
+
+    let answer = w.agent("hobi", Verb::Ping, Some(cited)).await;
+
+    assert!(matches!(answer, RespResult::Ok(_)), "{answer:?}");
+    assert!(w.directory.asked().is_empty());
+    assert_eq!(closed_as(&w, &cited), (TaskState::Working, None));
 }

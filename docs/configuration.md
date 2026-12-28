@@ -819,7 +819,7 @@ registries:
 > | `providers` (each entry) | `name`, `endpoint`, `models`, `reasoning_effort`, `output_tokens_field` (§6.1) |
 > | `forges` (each entry) | `name`, `kind`, `host`, `provider` (§6.6) |
 > | `egress` | `socket_path`, `deadline_ms` (§6.2) |
-> | `deployment` | `mode`, `account_source` (§6.5) |
+> | `deployment` | `mode`, `account_source`, `directory_canary` (§6.5) |
 > | `board` | `enabled` (§6.7) |
 > | `proxy` | `socket_path`, `address`, `max_identities`, `max_identities_per_subject` (§6.8) |
 > | `web` | `proxy`, `sites`, `max_bytes`, `timeout_ms`, `search` (§6.9) |
@@ -1560,9 +1560,10 @@ It ends by telling you to reload `maknaed`. The reload stops the agent on every 
 deployment:
   mode: linux-host          # linux-host, macos-host or container
   account_source: userdb    # userdb or none; linux-host only
+  directory_canary: maknae-canary   # optional; a directory account that always exists
 ```
 
-`maknaed` refuses to start without it. `maknae enroll` writes it: `mode: macos-host` on macOS; on Linux `mode: linux-host` and `account_source: userdb`, or `account_source: none` with a warning when the host has no `systemd-userdbd.socket` unit (el9 ships none). It follows the file at start (§3.2); a reload never applies it. `admin.config.show` discloses both keys.
+`maknaed` refuses to start without it. `maknae enroll` writes it: `mode: macos-host` on macOS; on Linux `mode: linux-host` and `account_source: userdb`, or `account_source: none` with a warning when the host has no `systemd-userdbd.socket` unit (el9 ships none). It follows the file at start (§3.2); a reload never applies it. `admin.config.show` discloses all three keys.
 
 **`mode`** names the host, and the daemon checks it against the host at boot, refusing (exit 1) when they disagree. It never infers the mode from what it finds.
 
@@ -1575,6 +1576,8 @@ deployment:
 A marker that cannot be examined refuses the boot. The check applies to the baseline the start runs (§3.2): over an accepted baseline whose mode the host confirms, a file whose mode it contradicts is recorded as an invalid change and the accepted mode runs. The environment variables only ever let `container` start; they never refuse `linux-host`. On `linux-host` and `macos-host` the daemon binds the client socket and checks every session as the runbook's "Session checks" describes. On `container` it binds no client socket at all and logs `maknaed: deployment.mode is container; no client listener is bound`; the human path in a container deployment is the gateway (#117).
 
 **`account_source`** is where the daemon asks a local account's state on every request. `userdb` (the default on `linux-host`) asks `systemd-userdbd` (`/run/systemd/userdb/io.systemd.Multiplexer`) about each account listed in `/etc/passwd`; a locked, expired or not-yet-valid account is refused, and a userdbd that does not answer refuses every local account. `none` checks no account state, and each admission record says so (`admitted (account: not-checked:configured)`). Set `none` only on a host without `systemd-userdbd`, and set `userdb` once it is installed. On `macos-host` only `none` is accepted (omit the key); `container` mode checks no account state, so on `container` the key may not be set at all. A directory-backed account (SSSD, LDAP, AD) is never asked; its admission record reads `not-checked:directory` (#117).
+
+**`directory_canary`** (optional, `linux-host` and `macos-host`) names an account in your user directory that always exists, so the daemon can tell a person removed from the directory from a directory that is not answering. When an agent's request cites a task whose chain a person started, the daemon looks up that person's uid. When the uid has no entry, it looks up the canary, then the uid again. Only when the uid is missing both times and the canary resolves in between is the person taken as removed: the agent's request is refused (`the task's root tasker has no account`) and the kernel stops all of that person's work, as `/stop all` would ([runbook](runbook.md#a-person-removed-from-the-directory)). A failed lookup, a canary that does not resolve, or no canary at all means the answer is unknown: the request goes on and nothing is stopped, so agents keep working through a directory outage. Without a canary, a removed person's tasks are never stopped this way, on Linux or macOS; contain the person instead (`adversary:` in `bindings.yaml`, §2.3). Name a directory account, not a local one: a local account resolves while the directory is down, so it proves nothing. An empty name, or one containing `:`, `,` or a control character, refuses the start; so does the key on `container`.
 
 ### 6.6 The `forges` section
 
@@ -1762,7 +1765,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | `tools.yaml` (§2.8): a document that does not parse or is not a mapping, a `schema_version` other than `1`, a top-level key other than `schema_version`, `credential_classes` and `tools`, or a credential class named `none`. Reads `tools.yaml: <reason>`. A missing file is an empty catalog, and an entry that fails its own checks is disabled alone | `ToolsError` (`Invalid`, or `Config` wrapping the loader's error, such as `UnknownKey`) |
 | `vault.kv_mount` or `vault.user_prefix` in the root `maknae.yaml`, shadowed `config.d/` blocks included: `vault.kv_mount in the root maknae.yaml is not read by maknaed: set kv_mount in egress-bounds.yaml` | `RootVaultKeyRefused` (kernel) |
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |
-| The `deployment` section (§6.5) absent or not a map, `mode` missing, not a string or not one of the three: `invalid deployment config: deployment.mode: <what was found>; it must be one of linux-host, macos-host, container`. An `account_source` other than `userdb` or `none`, `userdb` on `macos-host`, or any `account_source` on `container`: `invalid deployment config: deployment.account_source: <reason>` | `InvalidDeployment` |
+| The `deployment` section (§6.5) absent or not a map, `mode` missing, not a string or not one of the three: `invalid deployment config: deployment.mode: <what was found>; it must be one of linux-host, macos-host, container`. An `account_source` other than `userdb` or `none`, `userdb` on `macos-host`, or any `account_source` on `container`: `invalid deployment config: deployment.account_source: <reason>`. A `directory_canary` that is not a string, is empty, contains `:`, `,` or a control character, or is set on `container`: `invalid deployment config: deployment.directory_canary: <reason>` | `InvalidDeployment` |
 | The `board` section (§6.7) not a map, or `board.enabled` not a boolean: `invalid board config: board: not a map` or `invalid board config: board.enabled: not a boolean` | `InvalidBoard` |
 | The `proxy` section (§6.8) not a map; `socket_path` not an absolute path or not a string; `address` not `127.0.0.1:<port>` with a non-zero port; `max_identities` or `max_identities_per_subject` missing, not an integer or below 1: `invalid proxy config: proxy.<key>: <reason>`, for example `invalid proxy config: proxy.max_identities: required` | `InvalidProxy` |
 | The `web` section (§6.9) not a map; `proxy` missing, not a loopback `ip:port` or port 0; `sites` missing, empty or holding an entry that is not a site; `max_bytes` or `timeout_ms` missing, not an integer or not positive; `search` not a map, `engine` missing or not `searxng` or `duckduckgo`, a `searxng` engine without an `http` or `https` `url` with a host and no userinfo, query or fragment, or a `duckduckgo` engine with a `url`: `invalid web config: web.<key>: <reason>`, for example `invalid web config: web.sites: empty` | `InvalidWeb` |

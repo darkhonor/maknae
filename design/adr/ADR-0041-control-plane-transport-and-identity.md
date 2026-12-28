@@ -464,6 +464,32 @@ Dated as-built amendment; rides [#881](https://github.com/darkhonor/maknae/issue
 - **A commit that cannot be made durable.** While a stop's commit cannot be made durable, the stamp does not move past the entry, so the person's new requests are refused as stopped work; they are accepted again once the store writes. This fails closed, as intended. The journal repeats `maknaed: control state not committed, retried with backoff: <why>`.
 - **Agents as taskers.** An agent cannot stop all of its own work: its call is refused.
 
+## Amendment 2026-12-29 (#881): a person removed from the directory
+
+Dated as-built amendment; rides [#881](https://github.com/darkhonor/maknae/issues/881). Before it, a person deleted from the user directory kept every task they had given running: an agent's request citing one was decided on the agent's own standing, and nothing asked whether the person at the root of the chain still existed. A directory outage reads the same as a deletion to the C library, so the answer has to be definite before it stops anything. Five statements.
+
+**1. The canary.** `deployment.directory_canary` names an account that always exists in the directory, optional on `linux-host` and `macos-host` and refused on `container`; `admin.config.show` discloses it. `maknae_io::account::presence(uid, canary)` is `Absent` only when the uid has no entry, the canary then resolves, and the uid then has no entry a second time; any lookup error, a canary that does not resolve, or no canary is `Unknown`, and a uid that resolves either time is `Present`. With two lookups, a directory that came back between them would make a real person look deleted.
+
+- *Asserted by:* `absence_is_definite_only_while_the_canary_resolves`, `a_uid_that_resolves_after_the_canary_is_present` and `the_host_holds_the_tests_own_account_and_names_its_canary` in `crates/maknae-io/src/account.rs`; `a_host_takes_a_directory_canary_and_has_none_unless_one_is_named` and `a_canary_in_container_mode_or_one_that_is_no_account_name_is_refused_at_load` in `crates/maknae-config/src/deployment.rs`.
+
+**2. The lookup is bounded.** `SessionFacts::root_presence` runs on the facts gate's blocking path, under its breaker and its bound, as the session checks do. A lookup the gate refuses, that panics or that outlasts the bound is `Unknown`, and a stalled one trips the breaker like any other.
+
+- *Asserted by:* `a_root_presence_is_the_sources_answer_asked_on_the_gate`, `a_stalled_presence_lookup_is_unknown_and_trips_the_gates_breaker` and `a_presence_lookup_past_the_worker_budget_or_that_panics_is_unknown` in `crates/maknae-kernel/src/session.rs`; `a_hosts_root_presence_asks_its_configured_canary` in `crates/maknae-kernel/src/session_facts/mod.rs`.
+
+**3. The check.** An agent-channel request that cites a working task whose root is a person asks that person's presence once the task is resolved and before the request acts. `Present` and `Unknown` go on. `Absent` is refused, its `deny` record naming the task with the reason `the task's root tasker has no account`, and the kernel stops all of the person's work through the same `stop_all_of` as the person's own stop (statement 2 of the amendment above), as `Initiator::Kernel`: held tasks and tasks due a hold stay as they are, and a task already due a close keeps it. The stop's counts or its failure go to the journal. A request that cites no task, and a task an agent roots, ask nothing.
+
+- *Asserted by:* `a_cited_request_whose_root_has_no_account_is_refused_and_all_their_work_stops`, `a_directory_outage_stops_nothing_and_the_request_is_served`, `a_person_whose_work_is_idle_is_not_looked_up` and `an_agent_rooted_task_asks_for_no_account` in `crates/maknae-kernel/tests/task_loop.rs`.
+
+**4. Nothing is deleted.** A removed person has no state of their own here: their reports, task records and partition files stay where they are.
+
+- *Asserted by:* `nothing_of_a_removed_person_is_deleted` in `crates/maknae-kernel/tests/task_loop.rs`.
+
+**5. Residuals.**
+- **No canary, no stop.** Without `directory_canary`, absence is never definite, so a removed person's work is never stopped this way, on Linux or macOS. The operator documents say so; containment (`adversary:`) is the control there.
+- **Idle work is never discovered.** Only an agent's request citing a task asks; a removed person's task no agent cites, such as a report waiting to be collected, is never found.
+- **A reused uid inherits the work.** An account given the removed person's uid resolves, so the old tasks go on.
+- **The directory's cache.** SSSD may answer from its offline cache during a directory outage (runbook, Session checks). A canary answered from that cache resolves without the directory being asked, so a person missing from the cache reads as removed during that outage and their work is stopped. Nothing is deleted, and the stop is a kernel stop like any other.
+
 ## Related
 
 [ADR-0005](ADR-0005-enforcement-locus-tcb-boundary.md), [ADR-0006](ADR-0006-client-authentication-model.md), [ADR-0019](ADR-0019-audit-record-model.md), [ADR-0025](ADR-0025-fips-validation-is-a-goal-not-a-constraint.md), [ADR-0030](ADR-0030-cryptographic-libraries-are-confined-to-maknae-crypto.md), [ADR-0031](ADR-0031-maknaes-cryptography-comes-from-crypto-profile.md), [ADR-0033](ADR-0033-agent-identity-admission-and-tasks.md), [ADR-0040](ADR-0040-the-agent-message-board.md); #574, #746, #772, #808, #874, #875, #876, #881.

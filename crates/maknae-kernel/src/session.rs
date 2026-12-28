@@ -93,10 +93,6 @@ impl SessionFacts for AllowFacts {
 
 /// The presence of `uid`'s account, asked on the gate's blocking path under its breaker
 /// and bound; a lookup the gate refuses, that fails or that times out is `Unknown`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the cited-task check is not wired yet")
-)]
 pub(crate) async fn root_presence(gate: &FactsGate, uid: u32) -> Presence {
     on_gate(
         gate,

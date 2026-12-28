@@ -1426,6 +1426,72 @@ async fn serve_connection<S, E, P>(
     if let Some(t) = &task {
         session.cite(t);
     }
+    if let Some(uid) = cited.as_ref().and_then(|c| match c.root {
+        crate::task_store::RootTasker::Person { uid } => Some(uid),
+        crate::task_store::RootTasker::Agent { .. } => None,
+    }) {
+        match crate::session::root_presence(&gate, uid).await {
+            maknae_io::account::Presence::Present | maknae_io::account::Presence::Unknown(_) => {}
+            maknae_io::account::Presence::Absent => {
+                let id = cited.as_ref().map(|c| c.signed.task.task_id);
+                let mut rec = request_outcome_record(
+                    &host,
+                    &socket,
+                    session.uid,
+                    peer_uri.as_deref(),
+                    peer_user.as_deref(),
+                    None,
+                    None,
+                    session_id,
+                    seq.next(),
+                    (action, None, None),
+                    ("deny", NO_ROOT_ACCOUNT, "unauthorized"),
+                    &au3_1,
+                );
+                rec.subject.task_id = id.map(|t| t.to_string());
+                let appended = emit_outcome_record(
+                    &emit,
+                    &rec,
+                    action,
+                    "deny",
+                    peer_uid,
+                    peer_uri.as_deref(),
+                    session_id,
+                )
+                .await;
+                stop_removed_person(
+                    &agents,
+                    uid,
+                    longest_unit_life(
+                        &cfg,
+                        egress.deadline(),
+                        live.reach().deadline_ms(),
+                        agents.web.as_ref().map(|w| w.timeout_ms),
+                    ),
+                    authz_decide_timeout,
+                )
+                .await;
+                if may_respond(appended) {
+                    write_error_bounded(
+                        &mut stream,
+                        &cfg,
+                        class,
+                        ProtoErrCode::Unauthorized,
+                        "not authorized",
+                    )
+                    .await;
+                }
+                if let Some(cited) = id {
+                    session.end(Ending::Denied(DenyCause::Task {
+                        refusal: crate::task::TaskRefusal::Denied(NO_ROOT_ACCOUNT.into()),
+                        cited,
+                    }));
+                }
+                close_bounded(&mut stream).await;
+                return;
+            }
+        }
+    }
     let mut guard = agents
         .guards()
         .guard(peer_uid, session.agent(), task.as_ref(), since);
@@ -7352,6 +7418,32 @@ async fn contained(guard: Option<crate::desired::guard::Guard>) {
 
 /// The event of a request an agent made under a stop it had acknowledged applying.
 pub(crate) const CONTROL_VIOLATION_EVENT: &str = "control.violation";
+
+const NO_ROOT_ACCOUNT: &str = "the task's root tasker has no account";
+
+/// Stops all of the work of `uid`, whom the directory no longer holds, as the kernel; the
+/// outcome goes to the journal.
+async fn stop_removed_person(agents: &AgentAdmission, uid: u32, life: Duration, within: Duration) {
+    let (s, log, view) = (
+        Arc::clone(&agents.tasks),
+        Arc::clone(&agents.desired),
+        Arc::clone(&agents.view),
+    );
+    let deadline = tokio::time::Instant::now() + within;
+    let done = crate::task::offload(uid, deadline, move || {
+        s.stop_all_of(&*log, &*view, uid, crate::desired::Initiator::Kernel, life)
+    })
+    .await;
+    match done {
+        Ok(all) => eprintln!(
+            "maknaed: uid {uid} has no account; stopped all of their work: stopped {}, dropped {}, withdrew {}",
+            all.stopped, all.dropped, all.aborted
+        ),
+        Err(why) => eprintln!(
+            "maknaed: uid {uid} has no account; stopping all of their work failed: {why}"
+        ),
+    }
+}
 
 /// The stop an agent-channel request acts under, judged against what the agent acknowledged
 /// applying and what is still in force, never against its live state.
