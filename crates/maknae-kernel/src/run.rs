@@ -12034,7 +12034,7 @@ fn boot_members(
     egress: &Result<Option<u32>, String>,
     egress_used: bool,
     proxy: &Result<maknae_config::ReaderAccount, String>,
-    deployment: maknae_config::Deployment,
+    deployment: &maknae_config::Deployment,
 ) -> crate::desired::link::Members {
     let egress = match egress {
         Ok(uid) => *uid,
@@ -13443,7 +13443,7 @@ async fn boot_after_sink(
         deployment,
         ..
     } = validated;
-    if let Some(line) = account_source_diag(deployment, || {
+    if let Some(line) = account_source_diag(&deployment, || {
         matches!(
             maknae_io::presence(Path::new(crate::session_facts::USERDB_MULTIPLEXER)),
             Ok(true)
@@ -13683,7 +13683,7 @@ async fn boot_after_sink(
         &egress_account,
         boot.egress_used(),
         &proxy_account,
-        deployment,
+        &deployment,
     ));
     let view: Arc<dyn crate::enrollment::EnrollmentView> = Arc::new(
         crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
@@ -14619,7 +14619,7 @@ fn install_shutdown_signal() -> Result<impl Future<Output = ()> + Send, String> 
 
 /// A boot diagnostic only: what the probe sees never changes the declared source.
 fn account_source_diag(
-    d: maknae_config::Deployment,
+    d: &maknae_config::Deployment,
     multiplexer_present: impl FnOnce() -> bool,
 ) -> Option<&'static str> {
     match (d.mode, d.account_source) {
@@ -17181,10 +17181,11 @@ mod tests {
         let d = |mode, account_source| Deployment {
             mode,
             account_source,
+            directory_canary: None,
         };
         for present in [true, false] {
             let line =
-                account_source_diag(d(DeploymentMode::LinuxHost, AccountSource::None), || {
+                account_source_diag(&d(DeploymentMode::LinuxHost, AccountSource::None), || {
                     present
                 })
                 .unwrap();
@@ -17194,10 +17195,12 @@ mod tests {
             d(DeploymentMode::MacosHost, AccountSource::None),
             d(DeploymentMode::Container, AccountSource::None),
         ] {
-            assert_eq!(account_source_diag(quiet, || false), None, "{quiet:?}");
+            assert_eq!(account_source_diag(&quiet, || false), None, "{quiet:?}");
         }
         assert_eq!(
-            account_source_diag(d(DeploymentMode::LinuxHost, AccountSource::Userdb), || true),
+            account_source_diag(&d(DeploymentMode::LinuxHost, AccountSource::Userdb), || {
+                true
+            }),
             None
         );
     }
@@ -17206,9 +17209,10 @@ mod tests {
     fn a_declared_userdb_without_its_socket_says_what_will_be_refused() {
         use maknae_config::{AccountSource, Deployment, DeploymentMode};
         let line = account_source_diag(
-            Deployment {
+            &Deployment {
                 mode: DeploymentMode::LinuxHost,
                 account_source: AccountSource::Userdb,
+                directory_canary: None,
             },
             || false,
         )
@@ -39956,6 +39960,7 @@ mod task_sweep_tests {
         let host = maknae_config::Deployment {
             mode: maknae_config::DeploymentMode::LinuxHost,
             account_source: maknae_config::AccountSource::None,
+            directory_canary: None,
         };
         let proxy = Ok(maknae_config::ReaderAccount {
             name: "maknae-proxy".into(),
@@ -39963,7 +39968,7 @@ mod task_sweep_tests {
             gid: 4301,
             groups: Vec::new(),
         });
-        let m = boot_members(&launch, &Ok(Some(4300)), true, &proxy, host);
+        let m = boot_members(&launch, &Ok(Some(4300)), true, &proxy, &host);
         assert_eq!((m.egress, m.proxy), (Some(4300), Some(4301)));
         let wanted = m.wanted(&*no_one());
         assert!(wanted.contains(&crate::desired::Component::Egress));
@@ -39974,7 +39979,7 @@ mod task_sweep_tests {
             &Err("sentinel-875-nss".into()),
             false,
             &Err("the proxy's account could not be resolved: down".into()),
-            host,
+            &host,
         );
         assert_eq!((m.egress, m.proxy), (None, None));
         let (lines, _) = journal_capture::since(from, "sentinel-875-nss");

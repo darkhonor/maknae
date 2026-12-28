@@ -7,7 +7,7 @@ use crate::{Decision, Disclose, Field};
 
 pub const DEPLOYMENT_SECTION: &str = "deployment";
 
-pub(crate) const DEPLOYMENT_KEYS: [&str; 2] = ["mode", "account_source"];
+pub(crate) const DEPLOYMENT_KEYS: [&str; 3] = ["mode", "account_source", "directory_canary"];
 
 const MODES: &str = "linux-host, macos-host, container";
 
@@ -36,10 +36,11 @@ pub enum AccountSource {
     None,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deployment {
     pub mode: DeploymentMode,
     pub account_source: AccountSource,
+    pub directory_canary: Option<String>,
 }
 
 impl Disclose for Deployment {
@@ -47,10 +48,12 @@ impl Disclose for Deployment {
         if let Some(Self {
             mode,
             account_source,
+            directory_canary,
         }) = None::<&Self>
         {
             let _: &&DeploymentMode = &mode;
             let _: &&AccountSource = &account_source;
+            let _: &&Option<String> = &directory_canary;
         }
         &[
             // Which kind of host the daemon runs on (#115); boot verifies it against the host.
@@ -58,6 +61,7 @@ impl Disclose for Deployment {
             // Whether this host checks account state (#115); a declared gap the operator must be
             // able to see.
             Field::Leaf("account_source", Decision::Disclose),
+            Field::Leaf("directory_canary", Decision::Disclose),
         ]
     };
 }
@@ -110,10 +114,36 @@ pub fn deployment_from_section(v: Option<&Value>) -> Result<Deployment, ConfigEr
             Some(_) => return Err(invalid_source(CONTAINER_IGNORES)),
         },
     };
+    let directory_canary = match (mode, field("directory_canary")) {
+        (_, None) => None,
+        (DeploymentMode::Container, Some(_)) => return Err(invalid_canary(CONTAINER_IGNORES)),
+        (DeploymentMode::LinuxHost | DeploymentMode::MacosHost, Some(v)) => Some(canary(v)?),
+    };
     Ok(Deployment {
         mode,
         account_source,
+        directory_canary,
     })
+}
+
+fn invalid_canary(reason: &str) -> ConfigError {
+    ConfigError::InvalidDeployment(format!("deployment.directory_canary: {reason}"))
+}
+
+fn canary(v: &Value) -> Result<String, ConfigError> {
+    use crate::bindings::NameFault;
+    let Value::Str(name) = v else {
+        return Err(invalid_canary("not a string; quote the account name"));
+    };
+    match crate::bindings::name_fault(name) {
+        None => Ok(name.clone()),
+        Some(NameFault::Empty) => Err(invalid_canary("an empty account name; omit the key")),
+        Some(NameFault::Colon) => Err(invalid_canary("an account name cannot contain ':'")),
+        Some(NameFault::Comma) => Err(invalid_canary("an account name cannot contain ','")),
+        Some(NameFault::Control) => Err(invalid_canary(
+            "an account name cannot contain a control character",
+        )),
+    }
 }
 
 fn declared_source(v: Option<&Value>) -> Result<Option<AccountSource>, ConfigError> {
@@ -272,6 +302,64 @@ mod tests {
             deployment_from_section(Some(&not_a_string)),
             Err(ConfigError::InvalidDeployment(m)) if m.contains("container mode ignores it")
         ));
+    }
+
+    fn with_canary(mode: &str, canary: Value) -> Result<Deployment, ConfigError> {
+        deployment_from_section(Some(&Value::Map(vec![
+            ("mode".into(), Value::Str(mode.into())),
+            ("directory_canary".into(), canary),
+        ])))
+    }
+
+    #[test]
+    fn a_host_takes_a_directory_canary_and_has_none_unless_one_is_named() {
+        for mode in ["linux-host", "macos-host"] {
+            assert_eq!(
+                with_canary(mode, Value::Str("svc-canary@corp.example".into()))
+                    .unwrap()
+                    .directory_canary
+                    .as_deref(),
+                Some("svc-canary@corp.example"),
+                "{mode}"
+            );
+            assert_eq!(
+                parse(&[("mode", mode)]).unwrap().directory_canary,
+                None,
+                "{mode}"
+            );
+        }
+        assert_eq!(
+            parse(&[("mode", "container")]).unwrap().directory_canary,
+            None
+        );
+    }
+
+    #[test]
+    fn a_canary_in_container_mode_or_one_that_is_no_account_name_is_refused_at_load() {
+        let e = with_canary("container", Value::Str("svc-canary".into())).unwrap_err();
+        assert!(
+            matches!(&e, ConfigError::InvalidDeployment(m)
+                if m.contains("deployment.directory_canary") && m.contains("container mode ignores it")),
+            "{e:?}"
+        );
+        for bad in [
+            Value::Str(String::new()),
+            Value::Str("svc:canary".into()),
+            Value::Str("svc,canary".into()),
+            Value::Str("svc\u{1b}canary".into()),
+            Value::Str("svc\0canary".into()),
+            Value::Int(1000),
+            Value::Bool(true),
+            Value::Null,
+        ] {
+            for mode in ["linux-host", "macos-host"] {
+                let e = with_canary(mode, bad.clone()).unwrap_err();
+                assert!(
+                    matches!(&e, ConfigError::InvalidDeployment(m) if m.contains("deployment.directory_canary")),
+                    "{mode} {bad:?}: {e:?}"
+                );
+            }
+        }
     }
 
     #[test]

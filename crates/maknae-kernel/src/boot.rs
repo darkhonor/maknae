@@ -99,7 +99,7 @@ impl BootConfig {
     }
 
     pub fn deployment(&self) -> Deployment {
-        self.deployment
+        self.deployment.clone()
     }
 
     pub fn board(&self) -> BoardSite {
@@ -490,6 +490,7 @@ mod tests {
             maknae_config::Deployment {
                 mode: maknae_config::DeploymentMode::Container,
                 account_source: maknae_config::AccountSource::None,
+                directory_canary: None,
             }
         );
         assert!(format!("{cfg:?}").contains("Container"), "{cfg:?}");
