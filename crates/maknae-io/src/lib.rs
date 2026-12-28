@@ -45,7 +45,7 @@
 
 // `pub mod` lines accrete per commit — declaring a module before its file exists is E0583.
 
-mod account;
+pub mod account;
 mod account_facts;
 pub mod anchor;
 mod audit_append;
