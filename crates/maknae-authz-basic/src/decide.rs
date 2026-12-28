@@ -554,7 +554,8 @@ fn decide_session(
     }
 }
 
-/// A missing destination is a Deny, not a policy gap.
+/// A missing destination is a Deny, not a policy gap. `stop_all` reaches no model and needs
+/// the grant alone.
 fn decide_prompt(
     lp: &LoadedPolicy,
     req: &SecRequest,
@@ -562,8 +563,12 @@ fn decide_prompt(
     uid: u32,
     subject: Option<&SubjectEntry>,
 ) -> Decision {
-    if let Err(decision) = granted(lp, role_key, "session.prompt") {
-        return decision;
+    let source = match granted(lp, role_key, "session.prompt") {
+        Ok(source) => source,
+        Err(decision) => return decision,
+    };
+    if let Some(TaskOp::StopAll) = task_op(req) {
+        return grant_permit(role_key, source);
     }
     match conversation(req, uid) {
         Some(Conversation::Active { owned: true }) => {}
@@ -646,6 +651,7 @@ enum TaskOp {
     Collect,
     Claim,
     Report,
+    StopAll,
 }
 
 fn task_op(req: &SecRequest) -> Option<TaskOp> {
@@ -659,6 +665,7 @@ fn task_op(req: &SecRequest) -> Option<TaskOp> {
         "collect" => TaskOp::Collect,
         "claim" => TaskOp::Claim,
         "report" => TaskOp::Report,
+        "stop_all" => TaskOp::StopAll,
         _ => return None,
     })
 }
@@ -667,7 +674,8 @@ const NOT_THE_TASKER: &str = "session.task: the task is not the caller's";
 
 /// The `session.task` arm: the role's grant, then the operation's own rule. A submission
 /// needs an enrolled target whose `taskers:` admit the requester; an operation on a task
-/// needs the caller to be its tasker and the task in the state the operation acts on.
+/// needs the caller to be its tasker and the task in the state the operation acts on;
+/// `stop_all` acts on the caller's own uid only and needs the grant alone.
 fn decide_task(
     lp: &LoadedPolicy,
     req: &SecRequest,
@@ -715,6 +723,7 @@ fn decide_task(
         ),
         Some(TaskOp::List | TaskOp::Collect) => named_agent(req),
         Some(TaskOp::Claim | TaskOp::Report) => Err((Verdict::Indeterminate, None)),
+        Some(TaskOp::StopAll) => Ok(()),
     };
     if let Err(refused) = checked {
         return refused;
@@ -1202,7 +1211,8 @@ fn holding_arm(agents: &AgentUids, uid: u32, role: Role, req: &SecRequest) -> Op
         | TaskOp::List
         | TaskOp::Stop
         | TaskOp::Drop
-        | TaskOp::Collect => return None,
+        | TaskOp::Collect
+        | TaskOp::StopAll => return None,
     };
     let deny = |reason: String| Some(Verdict::Deny { reason });
     let on_agent_channel = matches!(
@@ -6471,6 +6481,109 @@ mod tests {
             decide_loaded_cited(&lp, &principal(), &on_task(None, None, None)).verdict,
             Verdict::NotApplicable { .. }
         ));
+    }
+
+    fn stop_all(uid: u32, action: &str) -> SecRequest {
+        let mut r = request(Some(i64::from(uid)), action, None);
+        r.context.0.insert(
+            maknae_security::CONTEXT_TASK_OP,
+            AttrValue::Str("stop_all".into()),
+        );
+        r
+    }
+
+    fn granted_by(role: &'static str, term: &str) -> Option<Cited> {
+        Some(Cited::Grant {
+            role,
+            term: term.into(),
+            effect: Effect::Allow,
+        })
+    }
+
+    #[test]
+    fn stop_all_is_permitted_on_either_grant_alone_and_on_neither_is_not() {
+        let task = lp_with_grants(
+            "roles:\n  user:\n    allow: [\"session.task\"]\n",
+            GRANT_UIDS,
+        );
+        let prompt = lp_with_grants(USER_PROMPT, GRANT_UIDS);
+        let neither = lp_with_grants("roles:\n  user:\n    allow: [\"board.read\"]\n", GRANT_UIDS);
+        let decided = |lp: &LoadedPolicy, action: &str| {
+            let d = decide_loaded_cited(lp, &principal(), &stop_all(1002, action));
+            (d.verdict, d.cited)
+        };
+        assert_eq!(
+            decided(&task, "session.task"),
+            (permit_with_audit(), granted_by("user", "session.task"))
+        );
+        assert_eq!(
+            decided(&prompt, "session.prompt"),
+            (permit_with_audit(), granted_by("user", "session.prompt"))
+        );
+        assert!(matches!(
+            decided(&task, "session.prompt").0,
+            Verdict::NotApplicable { .. }
+        ));
+        assert!(matches!(
+            decided(&prompt, "session.task").0,
+            Verdict::NotApplicable { .. }
+        ));
+        for action in ["session.task", "session.prompt"] {
+            assert!(
+                matches!(decided(&neither, action).0, Verdict::NotApplicable { .. }),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_denied_grant_refuses_stop_all_under_that_action_only() {
+        let lp = lp_with_grants(
+            "roles:\n  user:\n    allow: [\"session.*\"]\n    deny: [\"session.task\"]\n",
+            GRANT_UIDS,
+        );
+        let decided =
+            |action: &str| decide_loaded_cited(&lp, &principal(), &stop_all(1002, action)).verdict;
+        assert_eq!(
+            decided("session.task"),
+            deny("denied by role grant session.task")
+        );
+        assert_eq!(decided("session.prompt"), permit_with_audit());
+        let lp = lp_with_grants(
+            "roles:\n  user:\n    allow: [\"session.*\"]\n    deny: [\"session.prompt\"]\n",
+            GRANT_UIDS,
+        );
+        let decided =
+            |action: &str| decide_loaded_cited(&lp, &principal(), &stop_all(1002, action)).verdict;
+        assert_eq!(
+            decided("session.prompt"),
+            deny("denied by role grant session.prompt")
+        );
+        assert_eq!(decided("session.task"), permit_with_audit());
+    }
+
+    #[test]
+    fn only_stop_all_passes_a_prompt_without_its_conversation_and_destination() {
+        let lp = lp_prompt(USER_PROMPT, USER_OPENAI);
+        assert_eq!(
+            decide_loaded(
+                &lp,
+                &principal(),
+                &bare_prompt(1002, Some("provider:openai"))
+            ),
+            deny("prompt needs an active conversation")
+        );
+        for op in ["stop", "submit", "Stop_all", ""] {
+            let mut r = bare_prompt(1002, Some("provider:openai"));
+            r.context
+                .0
+                .insert(maknae_security::CONTEXT_TASK_OP, AttrValue::Str(op.into()));
+            assert_eq!(
+                decide_loaded(&lp, &principal(), &r),
+                deny("prompt needs an active conversation"),
+                "{op:?}"
+            );
+        }
     }
 
     fn holding(op: &str, held: Option<AttrValue>) -> SecRequest {
