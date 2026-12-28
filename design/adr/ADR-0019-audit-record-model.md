@@ -428,7 +428,7 @@ A component name is `agent-<id>-<uid>`, `helper-<id>-<uid>`, `runner-people`, `r
 
 Dated as-built amendment; rides [#881](https://github.com/darkhonor/maknae/issues/881) ([ADR-0041](ADR-0041-control-plane-transport-and-identity.md), amendment 2026-12-28, "Revocation through the configured CA"). One statement.
 
-**1. `leaf-revoked`** is a new termination reason, `deny`, posture `stopped`: an agent's session whose leaf the CA's revocation list now names. A held control session ends with it once a new list names its leaf. A data-plane session ends with it at its next request. The kernel's fetch of the list writes journal lines, not records (ADR-0041, amendment 2026-12-28, statement 1). Asserted by `each_ending_has_its_termination_reason_result_and_posture` in `crates/maknae-kernel/src/authz.rs` and `an_agents_held_session_ends_leaf_revoked_when_the_new_list_names_its_leaf` in `crates/maknae-kernel/src/run.rs`.
+**1. `leaf-revoked`** is a new termination reason, `deny`, posture `stopped`: an agent's session whose leaf the CA's revocation list now names. A held control session ends with it once a new list names its leaf. On the data plane, a request already read when the list lands ends its session with it; otherwise the stream refuses the read and the session ends as a failed read. The kernel's fetch of the list writes journal lines, not records (ADR-0041, amendment 2026-12-28, statement 1). Asserted by `each_ending_has_its_termination_reason_result_and_posture` in `crates/maknae-kernel/src/authz.rs` and `an_agents_held_session_ends_leaf_revoked_when_the_new_list_names_its_leaf` in `crates/maknae-kernel/src/run.rs`.
 
 ## Amendment (2026-12-28, #881) — replies that change nothing
 

@@ -9359,8 +9359,25 @@ impl Revocation {
         let kernel = self.source.kernel().ok_or_else(|| {
             maknae_vault::VaultError::Handshake("no minted identity to vouch with".into())
         })?;
-        maknae_vault::vouch(&der, &self.pin, &kernel, &self.trust_domain)?;
-        self.crl.install(&der)
+        let vouched = maknae_vault::vouch(&der, &self.pin, &kernel, &self.trust_domain)?;
+        let held = self.crl.der();
+        self.crl.install(&der)?;
+        if held.as_deref() != Some(&der[..]) {
+            journal(format!(
+                "maknaed: crl: a new revocation list is installed: {} entries",
+                self.crl.entries().unwrap_or(0)
+            ));
+        }
+        match vouched {
+            maknae_vault::Vouched::Clear => {}
+            maknae_vault::Vouched::KernelLeafListed => journal(
+                "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
+                 and sent, and members and agents refuse the kernel until a restart mints a new \
+                 leaf"
+                    .into(),
+            ),
+        }
+        Ok(())
     }
 
     /// A boot with no list to fetch starts without one, says so, and returns the wait before
@@ -9378,38 +9395,44 @@ impl Revocation {
         self.wanted.notify_one();
     }
 
-    /// One fetch, after `waited` if it retries one that failed; the wait before the next try.
-    /// A fetch that fails, or a list that is not vouched for or does not install, keeps the
-    /// list held, and says why.
-    async fn refetch(&self, waited: Option<Duration>) -> Option<Duration> {
+    /// One fetch, `asked` or after `waited` if it retries one that failed; the wait before
+    /// the next try. A fetch that fails, or a list that is not vouched for or does not install,
+    /// keeps the list held; an asked one says why and keeps the wait.
+    async fn refetch(&self, waited: Option<Duration>, asked: bool) -> Option<Duration> {
+        let held = self.crl.der().is_some();
         match (self.fetch().await, waited) {
             (Ok(()), None) => None,
             (Ok(()), Some(_)) => {
-                journal("maknaed: crl: the revocation list was fetched again".into());
+                if held {
+                    journal("maknaed: crl: the revocation list was fetched again".into());
+                }
                 None
             }
-            (Err(e), None) => {
+            (Err(e), waited) if asked => {
                 journal(format!(
                     "maknaed: crl: the revocation list was not fetched ({e}); the list held \
                      stays, and the fetch is retried"
                 ));
-                Some(crate::desired::retry_after(None))
+                Some(waited.unwrap_or_else(|| crate::desired::retry_after(None)))
             }
-            (Err(_), Some(wait)) => Some(crate::desired::retry_after(Some(wait))),
+            (Err(_), waited) => Some(crate::desired::retry_after(waited)),
         }
     }
 
     /// Fetches once for each ask, and after `retry` while the last fetch failed.
     async fn follow(self: Arc<Self>, mut retry: Option<Duration>) {
         loop {
-            match retry {
-                None => self.wanted.notified().await,
+            let asked = match retry {
+                None => {
+                    self.wanted.notified().await;
+                    true
+                }
                 Some(wait) => tokio::select! {
-                    () = self.wanted.notified() => {}
-                    () = tokio::time::sleep(wait) => {}
+                    () = self.wanted.notified() => true,
+                    () = tokio::time::sleep(wait) => false,
                 },
-            }
-            retry = self.refetch(retry).await;
+            };
+            retry = self.refetch(retry, asked).await;
         }
     }
 }
@@ -33226,7 +33249,7 @@ mod revocation_tests {
         assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
         for needle in ["sentinel-881-vault-down", "does not verify", "not a CRL"] {
             let from = mark();
-            r.refetch(None).await;
+            r.refetch(None, true).await;
             assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()), "{needle}");
             let lines = journaled(from, needle);
             assert_eq!(lines.len(), 1, "{needle}: {lines:?}");
@@ -33242,7 +33265,7 @@ mod revocation_tests {
             maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         crls.answers.lock().unwrap().push_back(Ok(other.crl(&[])));
         let changed = r.crl.changed();
-        r.refetch(None).await;
+        r.refetch(None, true).await;
         assert_eq!(r.crl.der(), None);
         assert!(
             !changed.has_changed().unwrap(),
@@ -33281,8 +33304,91 @@ mod revocation_tests {
         );
         assert_eq!(
             journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
+            0,
+            "no list was ever held"
+        );
+        assert_eq!(
+            journaled_count(
+                from,
+                "maknaed: crl: a new revocation list is installed: 1 entries"
+            ),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_a_restart_mints_a_new_one() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let own = maknae_vault::test_pki::identity_serial(&pki().kernel);
+        let listed = pki().int.crl(&[&own]);
+        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
+        let from = mark();
+        let changed = r.crl.changed();
+        r.refetch(None, true).await;
+        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
+        assert!(changed.has_changed().unwrap(), "it is sent");
+        let lines = journaled(from, "the kernel's own leaf");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("until a restart mints a new leaf"),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_that_differs_from_the_one_held_is_journaled_with_its_entries() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let one = the_issuers(0x12);
+        let two = pki().int.crl(&[&[0x12; 20], &[0x13; 20]]);
+        crls.answers
+            .lock()
+            .unwrap()
+            .extend([Ok(one.clone()), Ok(one), Ok(two)]);
+        let installed = "maknaed: crl: a new revocation list is installed: ";
+        let from = mark();
+        r.at_boot().await;
+        assert_eq!(
+            journaled(from, installed),
+            [format!("{installed}1 entries")]
+        );
+        let from = mark();
+        r.refetch(None, true).await;
+        assert_eq!(journaled_count(from, installed), 0, "the same list");
+        r.refetch(None, true).await;
+        assert_eq!(
+            journaled(from, installed),
+            [format!("{installed}2 entries")]
+        );
+        assert_eq!(journaled_count(from, "the kernel's own leaf"), 0);
+    }
+
+    #[tokio::test]
+    async fn each_failed_ask_is_journaled_and_keeps_the_wait_and_a_timer_retry_is_quiet_and_doubles_it(
+    ) {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        crls.answers.lock().unwrap().extend([
+            Err("sentinel-881-ask-1".into()),
+            Err("sentinel-881-ask-2".into()),
+            Err("sentinel-881-timer".into()),
+        ]);
+        let from = mark();
+        let five = Duration::from_secs(5);
+        assert_eq!(r.refetch(None, true).await, Some(five));
+        assert_eq!(r.refetch(Some(five), true).await, Some(five));
+        assert_eq!(
+            r.refetch(Some(five), false).await,
+            Some(Duration::from_secs(10))
+        );
+        for (needle, n) in [
+            ("sentinel-881-ask-1", 1),
+            ("sentinel-881-ask-2", 1),
+            ("sentinel-881-timer", 0),
+        ] {
+            assert_eq!(journaled_count(from, needle), n, "{needle}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

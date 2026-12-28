@@ -23,8 +23,9 @@ pub struct Crl {
 
 impl std::fmt::Debug for Crl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let listed = self.list.load().as_ref().map(|l| l.serials.len());
-        f.debug_struct("Crl").field("listed", &listed).finish()
+        f.debug_struct("Crl")
+            .field("listed", &self.entries())
+            .finish()
     }
 }
 
@@ -97,12 +98,25 @@ impl Crl {
         self.changed.subscribe()
     }
 
+    /// How many leaves the list held names, if one is held.
+    pub fn entries(&self) -> Option<usize> {
+        self.list.load().as_ref().map(|listed| listed.serials.len())
+    }
+
     pub fn der(&self) -> Option<Arc<[u8]>> {
         self.list
             .load()
             .as_ref()
             .map(|listed| Arc::clone(&listed.der))
     }
+}
+
+/// How a list [`vouch`] accepted stands to the kernel's own leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vouched {
+    Clear,
+    /// The only refusal was that the list names the kernel's leaf.
+    KernelLeafListed,
 }
 
 /// Refuses `der` unless the kernel's leaf `kernel` verifies through it under both of `pin`'s
@@ -113,7 +127,7 @@ pub fn vouch(
     pin: &CaBundle,
     kernel: &PlaneIdentity,
     trust_domain: &str,
-) -> Result<(), VaultError> {
+) -> Result<Vouched, VaultError> {
     use maknae_crypto::rustls::client::danger::ServerCertVerifier;
     use maknae_crypto::rustls::pki_types::{ServerName, UnixTime};
     use maknae_crypto::rustls::{CertificateError, Error};
@@ -127,16 +141,20 @@ pub fn vouch(
         .split_first()
         .ok_or(VaultError::Pem("the kernel's identity has no leaf"))?;
     let name = ServerName::try_from("maknae.invalid").map_err(|e| refused(&e.to_string()))?;
+    let mut vouched = Vouched::Clear;
     for verifier in [
         crate::tls::server_verifier(&data, rule())?,
         crate::tls::control_server_verifier(&control, rule())?,
     ] {
         match verifier.verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now()) {
-            Ok(_) | Err(Error::InvalidCertificate(CertificateError::Revoked)) => {}
+            Ok(_) => {}
+            Err(Error::InvalidCertificate(CertificateError::Revoked)) => {
+                vouched = Vouched::KernelLeafListed;
+            }
             Err(e) => return Err(refused(&format!("the kernel's leaf does not verify: {e}"))),
         }
     }
-    Ok(())
+    Ok(vouched)
 }
 
 #[derive(Debug)]
@@ -359,6 +377,25 @@ mod tests {
             (root.crl(&[]), "the root's list is not its intermediate's"),
         ] {
             assert!(check(&der).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_names_the_kernels_own_leaf_is_vouched_for_as_naming_it() {
+        maknae_crypto::init().unwrap();
+        let root = TestCa::new(K);
+        let int = root.intermediate("int", K.rcgen_algorithm());
+        let pin = root.pin_over(&int);
+        let kernel = int.kernel(K, None);
+        let own = crate::test_pki::identity_serial(&kernel);
+        let check = |der: &[u8]| vouch(der, &pin, &kernel, crate::test_pki::TRUST_DOMAIN);
+        for (listed, vouched) in [
+            (vec![], Vouched::Clear),
+            (vec![&[0x22u8; 20][..]], Vouched::Clear),
+            (vec![&own[..]], Vouched::KernelLeafListed),
+            (vec![&[0x22u8; 20][..], &own[..]], Vouched::KernelLeafListed),
+        ] {
+            assert_eq!(check(&int.crl(&listed)).unwrap(), vouched, "{listed:?}");
         }
     }
 
