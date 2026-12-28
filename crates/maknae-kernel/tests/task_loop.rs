@@ -14227,9 +14227,9 @@ async fn a_cited_request_whose_root_has_no_account_is_refused_and_all_their_work
     assert!(!told_of_work(&w, &own, OTHER));
 }
 
-#[tokio::test]
-async fn a_removal_whose_deny_record_cannot_be_written_stops_nothing() {
-    let probe = world("removed_probe", "user", true);
+/// Which record of a removed person's cited request is the deny, counted from one.
+async fn removal_deny_position(name: &str) -> usize {
+    let probe = world(name, "user", true);
     let cited = probe.theirs("hobi");
     probe.working(&cited);
     probe
@@ -14239,11 +14239,65 @@ async fn a_removal_whose_deny_record_cannot_be_written_stops_nothing() {
     probe
         .agent_with("hobi", Verb::Ping, Some(cited), &records)
         .await;
-    let nth = 1 + records
+    1 + records
         .snapshot()
         .iter()
         .position(|r| r.outcome.reason == NO_ACCOUNT)
-        .expect("the deny record");
+        .expect("the deny record")
+}
+
+#[tokio::test]
+async fn a_removal_whose_outcome_cannot_be_recorded_is_not_answered() {
+    let nth = removal_deny_position("removed_outcome_probe").await + 1;
+    let w = world("removed_outcome_unrecorded", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let records = Records::new(nth);
+
+    let raw = w.agent_raw("hobi", Verb::Ping, Some(cited), &records).await;
+
+    assert!(raw.is_empty(), "{raw:?}");
+    assert_eq!(
+        closed_as(&w, &cited),
+        (TaskState::Closed, Some(TaskClose::Stopped))
+    );
+}
+
+#[tokio::test]
+async fn a_removal_the_store_cannot_prove_is_recorded_as_outcome_unknown() {
+    let w = world("removed_unproven", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    w.control
+        .fail(Some(maknae_kernel::task_store::StoreError::Io(
+            "the disk is gone".into(),
+        )));
+    let records = Records::new(0);
+
+    let answer = w
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await
+        .expect("an answer");
+
+    assert!(unauthorized(&answer), "{answer:?}");
+    let recs = removal(&records, OTHER);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    assert!(
+        recs[1]
+            .1
+            .starts_with("outcome unknown: the stop is not stored"),
+        "{recs:?}"
+    );
+    assert_eq!(recs[1].2, "unavailable");
+}
+
+#[tokio::test]
+async fn a_removal_whose_deny_record_cannot_be_written_stops_nothing() {
+    let nth = removal_deny_position("removed_probe").await;
 
     let w = world("removed_unrecorded", "user", true);
     let cited = w.theirs("hobi");

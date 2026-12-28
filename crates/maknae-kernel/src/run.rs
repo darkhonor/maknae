@@ -1510,7 +1510,7 @@ async fn serve_connection<S, E, P>(
                     )
                     .await;
                     trail
-                        .unauthorized(&mut stream, &trail.outcome(&deny, &said, posture))
+                        .stop_refused(&mut stream, &trail.outcome(&deny, &said, posture), uid)
                         .await;
                 }
                 session.end(Ending::Denied(DenyCause::Task {
@@ -4243,6 +4243,26 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         }
     }
 
+    /// Records what a stop of all of `of`'s work did, or journals it when the trail refuses,
+    /// and answers a refusal only when it was recorded.
+    async fn stop_refused<S>(&self, stream: &mut S, rec: &AuditRecord, of: u32)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if self.record_bounded(rec).await {
+            write_error_bounded(
+                stream,
+                self.cfg,
+                self.class,
+                ProtoErrCode::Unauthorized,
+                "not authorized",
+            )
+            .await;
+        } else {
+            journal_stop(of, &rec.outcome.reason);
+        }
+    }
+
     pub(crate) async fn unauthorized<S>(&self, stream: &mut S, rec: &AuditRecord)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -5887,13 +5907,16 @@ async fn serve_task_verb<S, E, P>(
                     aborted: all.aborted,
                     applied,
                 });
-                trail
+                if !trail
                     .deliver(stream, &outcome, payload, role, rule.as_ref(), settled)
-                    .await;
+                    .await
+                {
+                    journal_stop(uid, &said);
+                }
             }
             Err(r) => {
                 let outcome = trail.outcome(&intent, &r.to_string(), refusal_posture(&r));
-                trail.unauthorized(stream, &outcome).await;
+                trail.stop_refused(stream, &outcome, uid).await;
             }
         }
         return;
@@ -7448,6 +7471,10 @@ async fn contained(guard: Option<crate::desired::guard::Guard>) {
 pub(crate) const CONTROL_VIOLATION_EVENT: &str = "control.violation";
 
 const NO_ROOT_ACCOUNT: &str = "the task's root tasker has no account";
+
+fn journal_stop(uid: u32, said: &str) {
+    eprintln!("maknaed: the stop of all of uid {uid}'s work: {said}");
+}
 
 /// Stops all of the work of `uid`, whom the directory no longer holds, as the kernel: what it
 /// did, or why it did not, and the posture to record it under.
