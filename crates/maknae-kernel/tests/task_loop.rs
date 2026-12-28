@@ -13313,7 +13313,7 @@ mod heartbeats {
                 "unchanged_state_poll=0".to_string(),
                 "idle_claim=2".into(),
                 "lease_renewal=0".into(),
-                format!("seen:hobi={T0}"),
+                format!("seen:hobi={T0} unchanged_state_poll=0 idle_claim=2 lease_renewal=0"),
             ]
         );
     }
@@ -13358,7 +13358,13 @@ mod heartbeats {
             T0 + 60 + CLAIM_LEASE.as_secs() as i64
         );
         assert_eq!(counted(&w)[2], "lease_renewal=1");
-        assert_eq!(counted(&w)[3], format!("seen:hobi={}", T0 + 60));
+        assert_eq!(
+            counted(&w)[3],
+            format!(
+                "seen:hobi={} unchanged_state_poll=0 idle_claim=0 lease_renewal=1",
+                T0 + 60
+            )
+        );
     }
 
     #[tokio::test]
@@ -13530,8 +13536,11 @@ mod heartbeats {
                     "unchanged_state_poll=0".to_string(),
                     "idle_claim=2".into(),
                     "lease_renewal=0".into(),
-                    format!("seen:hobi={T0}"),
-                    format!("seen:suga={}", T0 + 30),
+                    format!("seen:hobi={T0} unchanged_state_poll=0 idle_claim=1 lease_renewal=0"),
+                    format!(
+                        "seen:suga={} unchanged_state_poll=0 idle_claim=1 lease_renewal=0",
+                        T0 + 30
+                    ),
                 ]
             ),
             other => panic!("{other:?}: {:?}", records.snapshot()),
