@@ -1434,52 +1434,40 @@ async fn serve_connection<S, E, P>(
             maknae_io::account::Presence::Present | maknae_io::account::Presence::Unknown(_) => {}
             maknae_io::account::Presence::Absent => {
                 let id = cited.as_ref().map(|c| c.signed.task.task_id);
-                let mut rec = request_outcome_record(
-                    &host,
-                    &socket,
-                    session.uid,
-                    peer_uri.as_deref(),
-                    peer_user.as_deref(),
-                    None,
-                    None,
+                let trail = Trail {
+                    emit: &emit,
+                    cfg: &cfg,
+                    class,
+                    host: &host,
+                    socket: &socket,
+                    uid: peer_uid,
+                    peer_uri: peer_uri.as_deref(),
+                    peer_user: peer_user.as_deref(),
                     session_id,
-                    seq.next(),
-                    (action, None, None),
-                    ("deny", NO_ROOT_ACCOUNT, "unauthorized"),
-                    &au3_1,
-                );
-                rec.subject.task_id = id.map(|t| t.to_string());
-                let appended = emit_outcome_record(
-                    &emit,
-                    &rec,
-                    action,
-                    "deny",
-                    peer_uid,
-                    peer_uri.as_deref(),
-                    session_id,
-                )
-                .await;
-                stop_removed_person(
-                    &agents,
-                    uid,
-                    longest_unit_life(
-                        &cfg,
-                        egress.deadline(),
-                        live.reach().deadline_ms(),
-                        agents.web.as_ref().map(|w| w.timeout_ms),
-                    ),
-                    authz_decide_timeout,
-                )
-                .await;
-                if may_respond(appended) {
-                    write_error_bounded(
-                        &mut stream,
-                        &cfg,
-                        class,
-                        ProtoErrCode::Unauthorized,
-                        "not authorized",
+                    seq,
+                    au3_1: &au3_1,
+                    unseen: std::sync::Mutex::new(None),
+                    since,
+                };
+                let mut deny = trail.record(action, "deny", NO_ROOT_ACCOUNT, "unauthorized");
+                deny.subject.task_id = id.map(|t| t.to_string());
+                deny.object = Some(format!("uid:{uid}"));
+                if trail.record_bounded(&deny).await {
+                    let (said, posture) = stop_removed_person(
+                        &agents,
+                        uid,
+                        longest_unit_life(
+                            &cfg,
+                            egress.deadline(),
+                            live.reach().deadline_ms(),
+                            agents.web.as_ref().map(|w| w.timeout_ms),
+                        ),
+                        authz_decide_timeout,
                     )
                     .await;
+                    trail
+                        .unauthorized(&mut stream, &trail.outcome(&deny, &said, posture))
+                        .await;
                 }
                 if let Some(cited) = id {
                     session.end(Ending::Denied(DenyCause::Task {
@@ -7421,9 +7409,14 @@ pub(crate) const CONTROL_VIOLATION_EVENT: &str = "control.violation";
 
 const NO_ROOT_ACCOUNT: &str = "the task's root tasker has no account";
 
-/// Stops all of the work of `uid`, whom the directory no longer holds, as the kernel; the
-/// outcome goes to the journal.
-async fn stop_removed_person(agents: &AgentAdmission, uid: u32, life: Duration, within: Duration) {
+/// Stops all of the work of `uid`, whom the directory no longer holds, as the kernel: what it
+/// did, or why it did not, and the posture to record it under.
+async fn stop_removed_person(
+    agents: &AgentAdmission,
+    uid: u32,
+    life: Duration,
+    within: Duration,
+) -> (String, &'static str) {
     let (s, log, view) = (
         Arc::clone(&agents.tasks),
         Arc::clone(&agents.desired),
@@ -7435,13 +7428,14 @@ async fn stop_removed_person(agents: &AgentAdmission, uid: u32, life: Duration, 
     })
     .await;
     match done {
-        Ok(all) => eprintln!(
-            "maknaed: uid {uid} has no account; stopped all of their work: stopped {}, dropped {}, withdrew {}",
-            all.stopped, all.dropped, all.aborted
+        Ok(all) => (
+            format!(
+                "stopped {}, dropped {}, withdrew {}",
+                all.stopped, all.dropped, all.aborted
+            ),
+            "unauthorized",
         ),
-        Err(why) => eprintln!(
-            "maknaed: uid {uid} has no account; stopping all of their work failed: {why}"
-        ),
+        Err(r) => (r.to_string(), refusal_posture(&r)),
     }
 }
 

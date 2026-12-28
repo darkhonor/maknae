@@ -14121,16 +14121,19 @@ async fn a_stop_all_whose_fault_record_cannot_be_written_stops_nothing() {
 
 const NO_ACCOUNT: &str = "the task's root tasker has no account";
 
-fn no_account(records: &Records) -> Vec<(String, Option<String>, String)> {
+/// The records naming the removed uid: result, reason, posture and cited task, in order.
+fn removal(records: &Records, uid: u32) -> Vec<(String, String, String, Option<String>)> {
+    let named = format!("uid:{uid}");
     records
         .snapshot()
         .iter()
-        .filter(|r| r.outcome.reason == NO_ACCOUNT)
+        .filter(|r| r.object.as_deref() == Some(&*named))
         .map(|r| {
             (
                 r.outcome.result.clone(),
-                r.subject.task_id.clone(),
+                r.outcome.reason.clone(),
                 r.outcome.posture.clone(),
+                r.subject.task_id.clone(),
             )
         })
         .collect()
@@ -14182,13 +14185,23 @@ async fn a_cited_request_whose_root_has_no_account_is_refused_and_all_their_work
         .expect("an answer");
 
     assert!(unauthorized(&answer), "{answer:?}");
+    let s = |v: &str| v.to_string();
     assert_eq!(
-        no_account(&records),
-        [(
-            "deny".to_string(),
-            Some(cited.to_string()),
-            "unauthorized".to_string()
-        )]
+        removal(&records, OTHER),
+        [
+            (
+                s("deny"),
+                s(NO_ACCOUNT),
+                s("unauthorized"),
+                Some(cited.to_string())
+            ),
+            (
+                s("deny"),
+                s("stopped 2, dropped 1, withdrew 0"),
+                s("unauthorized"),
+                Some(cited.to_string())
+            ),
+        ]
     );
     assert_eq!(w.directory.asked(), [OTHER]);
     let stopped = (TaskState::Closed, Some(TaskClose::Stopped));
@@ -14214,6 +14227,41 @@ async fn a_cited_request_whose_root_has_no_account_is_refused_and_all_their_work
 }
 
 #[tokio::test]
+async fn a_removal_whose_deny_record_cannot_be_written_stops_nothing() {
+    let probe = world("removed_probe", "user", true);
+    let cited = probe.theirs("hobi");
+    probe.working(&cited);
+    probe
+        .directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let records = Records::new(0);
+    probe
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await;
+    let nth = 1 + records
+        .snapshot()
+        .iter()
+        .position(|r| r.outcome.reason == NO_ACCOUNT)
+        .expect("the deny record");
+
+    let w = world("removed_unrecorded", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    let queued = w.theirs("suga");
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let before = w.control.commits().len();
+    let records = Records::new(nth);
+    let raw = w.agent_raw("hobi", Verb::Ping, Some(cited), &records).await;
+
+    assert!(raw.is_empty(), "{raw:?}");
+    assert_eq!(records.snapshot().len(), nth, "nothing after the deny");
+    assert_eq!(closed_as(&w, &cited), (TaskState::Working, None));
+    assert_eq!(closed_as(&w, &queued), (TaskState::Queued, None));
+    assert_eq!(w.control.commits().len(), before);
+}
+
+#[tokio::test]
 async fn a_directory_outage_stops_nothing_and_the_request_is_served() {
     let w = world("outage_root", "user", true);
     let cited = w.theirs("hobi");
@@ -14232,7 +14280,7 @@ async fn a_directory_outage_stops_nothing_and_the_request_is_served() {
 
     assert!(matches!(answer, RespResult::Ok(_)), "{answer:?}");
     assert_eq!(w.directory.asked(), [OTHER]);
-    assert!(no_account(&records).is_empty());
+    assert!(removal(&records, OTHER).is_empty());
     assert_eq!(closed_as(&w, &cited), (TaskState::Working, None));
     assert_eq!(w.control.commits().len(), before);
     assert!(!maknae_kernel::CutLog::stops_person(
