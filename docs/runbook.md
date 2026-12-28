@@ -1935,7 +1935,7 @@ A task that is stopped, held or closed by the kernel, and a containment, stop wo
 
 `maknaed` does not wait for them: it checks again before it releases a launch, a file, a reply or a credential. A contained person's waiting `maknae` session is closed, and their new connections are refused. Unenrolling an agent stops it on every component, waits at most 2 seconds for those connected, then removes it ([configuration §6.4](configuration.md#64-enrolling-an-agent-daemon)). Releasing a containment admits the work again; held tasks wait for an administrator ([Release held tasks](#release-held-tasks)).
 
-The record of a request that `maknaed` cut reads `stopped (<name>)`, where `<name>` is `task-closed`, `control-stop-task`, `control-stop-agent`, `control-stop-user` or `control-stop-site`, or `egress` when the Egress Daemon stopped it first. A launch it stopped is recorded `launch.outcome: stopped`, with the name in `launch.step`, or `member` there when the helper or runner stopped it first. A launch that had already ended by itself keeps its own outcome, with the stop named in `launch.step`; its output is not delivered.
+The record of a request that `maknaed` cut reads `stopped (<name>)`, where `<name>` is `task-closed`, `control-stop-task`, `control-stop-agent`, `control-stop-user`, `control-stop-user-work` (the person stopped all of their own work: [Stop all of your work](#stop-all-of-your-work)) or `control-stop-site`, or `egress` when the Egress Daemon stopped it first. A launch it stopped is recorded `launch.outcome: stopped`, with the name in `launch.step`, or `member` there when the helper or runner stopped it first. A launch that had already ended by itself keeps its own outcome, with the stop named in `launch.step`; its output is not delivered.
 
 Some things can still happen after a stop:
 
@@ -2531,6 +2531,7 @@ Your session sends one sealed token per GitHub server the task binds. Without a 
 |---|---|
 | `/add [n] <text>` | add to task n, or the newest open task; links in the text bind to the task while it is working (8 bindings at most in all), and when anything bound the session echoes `added to #n` and the task's bindings |
 | `/stop [n]` | stop task n, or the newest open task |
+| `/stop all` | stop all of your own work, with every agent ([Stop all of your work](#stop-all-of-your-work)) |
 | `/drop [n]` | drop task n, or the newest open task |
 | `/status [n]` | one task in full (`#n <state> · m:ss elapsed · <k> action(s)`, then ` · bound: <binding>, …` when it has bindings), or every open task |
 | `/list` | every task you have with this agent |
@@ -2601,6 +2602,21 @@ The kernel closes a task itself in these cases, and keeps the closed record for 
 - **`withdrawn`:** a queued task's tasker may no longer task the agent, found when the task was about to be handed out.
 - **`parent-ended`:** a sub-task whose parent stopped working: the parent was stopped, reported, lapsed, removed, or released to start again. Nothing waits for it any more, so the kernel closes it and keeps no record for anyone to collect (`closed:parent-ended` in the trail), and removes a sub-task that had already reported or closed (`removed:parent-ended`). It is never handed out, and its agent's next request citing it is refused.
 
+### Stop all of your work
+
+`/stop all`, typed in any agent session, stops everything you have running or waiting, with every agent. Each working task you gave, or that an agent took on under one of yours, is closed `stopped`. Each queued or held task is closed `dropped`, and a later release does not start a held one. A submission still being stored is withdrawn. Reported tasks keep their reports, and a task an agent started on its own is not stopped. Your prompts, launches, tool runs, web calls and proxy tunnels are ended on every component, and their records read `stopped (control-stop-user-work)`. It acts on your own uid only and takes no argument. The kernel decides it as `session.task` and, when that is refused, as `session.prompt`, so a role granted either may use it. An agent cannot call it.
+
+The session says what it did:
+
+```text
+stopped all of your work: 2 working tasks stopped, 1 queued or held task dropped, 0 submissions withdrawn
+every component confirmed the stop
+```
+
+The kernel waits at most 2 seconds for the components that are connected. When one has not confirmed by then, the second line reads `some components have not yet confirmed the stop; the kernel keeps sending it until they do`. Work you start after the answer is admitted at once: the stop covers only what was running or waiting when it was made.
+
+**When the stop cannot be stored.** When the graph store cannot commit the stop, every component has still been told to stop your work, but your tasks stay `working`. The session says `stopping all of your work was refused or its outcome is unknown; the kernel is asked again`, and the trail's outcome reads `outcome unknown: the stop is not stored: <why>`. Until the store writes, your new requests are refused as stopped work (`stopped (control-stop-user-work)`), and the journal repeats `maknaed: control state not committed, retried with backoff: <why>`. Free or repair the store's disk; once a commit lands, the next sweep closes the tasks, within a minute, and your new requests are accepted again. When a task's own record cannot be written, the outcome reads `outcome unknown: <n> of the person's tasks are left to a later store write`, and the sweep closes them once the disk writes.
+
 ### Agents task agents
 
 An agent gives another enrolled agent a task with its model's `task_agent` tool, while it works a task of its own. The target's `taskers:` must list it (`agent:<id>`), its role must grant `session.task`, as for a person, and its own `policy.yaml` must allow `session.task` when it has an `actions:` list; otherwise every call answers the uniform refusal and the trail reads `session.task is not in agents.<id>.policy.actions allow`.
@@ -2613,12 +2629,13 @@ An agent gives another enrolled agent a task with its model's `task_agent` tool,
 
 ### What the trail shows
 
-Every task verb is `action: session.task`. A request record names its operation in `subject.task_op` and its tasker in `subject.tasker`; an agent's also carries `subject.agent`, and a record about one task carries `subject.task_id` and `object: task:<hex>`.
+Every task verb is `action: session.task`, except a `stop_all` that only `session.prompt` permitted or that both refused, whose records are `action: session.prompt`. A request record names its operation in `subject.task_op` and its tasker in `subject.tasker`; an agent's also carries `subject.agent`, and a record about one task carries `subject.task_id` and `object: task:<hex>`.
 
 | Operation | Records | Reasons |
 |---|---|---|
 | `submit` | `task stored` (the decision, `object: agent:<id>`), then `task queued` (`object: task:<hex>`). When the tasker, the root of the chain or the agent was contained while the task was being stored: `task stored`, then `task held: …` (`deny`, written by the submission as `event: request`), then `task held` | a refusal names its cause, for example `the tasker holds 32 live tasks with agent hobi` |
 | `add`, `stop`, `drop` | `intent recorded`, then `done` or the refusal | |
+| `stop_all` | `intent recorded`, then the outcome, or the refusal. An agent's call is one record, `not a person` | `stopped <n>, dropped <n>, withdrew <n>, applied by every component`, or `not yet applied by every component` in place of the last clause; `outcome unknown: the stop is not stored: <why>` |
 | `status`, `list` | one | `listed <n> tasks` for a list |
 | `collect` | with a cursor, `acknowledge through <n>; intent recorded`, then `acknowledged <n>: <ids>; collected <n> reports: <ids>`; without one, `collected <n> reports: <ids>`. Each list names at most 32 task ids, then `and <n> more` | |
 | `claim` with nothing to hand out | none: it is answered `idle` and counted ([Poll cadence and trail volume](#poll-cadence-and-trail-volume)) | |
