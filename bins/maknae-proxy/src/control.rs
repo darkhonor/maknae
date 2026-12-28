@@ -68,7 +68,8 @@ pub struct Plane {
 pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
     let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
         .map_err(|e| format!("the plane CA pins: {e}"))?;
-    let trust = ControlTrust::from_pin(&ca).map_err(|e| format!("the plane CA pins: {e}"))?;
+    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none())
+        .map_err(|e| format!("the plane CA pins: {e}"))?;
     let client = PlaneClient::for_proxy(login, credentials_dir)
         .map_err(|e| format!("the plane client: {e}"))?;
     Ok(Plane {

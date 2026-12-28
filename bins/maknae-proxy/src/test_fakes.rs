@@ -124,7 +124,11 @@ impl Pki {
     }
 
     pub(crate) fn trust(&self) -> Arc<maknae_vault::ControlTrust> {
-        maknae_vault::ControlTrust::from_pin(&self.root.pin_over(&self.int)).unwrap()
+        maknae_vault::ControlTrust::from_pin(
+            &self.root.pin_over(&self.int),
+            maknae_vault::Crl::none(),
+        )
+        .unwrap()
     }
 
     /// The proxy's control listener on a socket bound at `path`, under a proxy leaf; on the runtime.

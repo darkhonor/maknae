@@ -1472,7 +1472,11 @@ mod tests {
     }
 
     fn trust(dir: &std::path::Path) -> Arc<TrustBundle> {
-        TrustBundle::from_pins(&[&maknae_vault::load_ca_pin(dir).unwrap()]).unwrap()
+        TrustBundle::from_pins(
+            &[&maknae_vault::load_ca_pin(dir).unwrap()],
+            maknae_vault::Crl::none(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]

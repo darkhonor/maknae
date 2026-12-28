@@ -563,7 +563,8 @@ pub fn trust_bundle(
             .map_err(|e| format!("the CA pin {} cannot be trusted: {e}", path.display()))?;
     }
     let ca = maknae_vault::load_ca_pin(ca_dir).map_err(|e| e.to_string())?;
-    maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())
+    maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+        .map_err(|e| e.to_string())
 }
 
 /// The uid every launch's pulls must reach the proxy as.

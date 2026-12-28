@@ -1989,7 +1989,9 @@ mod tests {
             use crate::desired::link::StandingDial;
             let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-            let trust = maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let trust =
+                maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int), maknae_vault::Crl::none())
+                    .unwrap();
             let (_dir, client) = offline_client(&ca);
             let me = maknae_io::effective_uid();
             let control = EgressControl::new(me, client, Arc::clone(&trust));
@@ -2018,7 +2020,9 @@ mod tests {
         async fn the_kernel_refuses_a_control_server_without_the_egress_role() {
             let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-            let trust = maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let trust =
+                maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int), maknae_vault::Crl::none())
+                    .unwrap();
             let (_dir, client) = offline_client(&ca);
             let me = maknae_io::effective_uid();
             let control = EgressControl::new(me, client, Arc::clone(&trust));

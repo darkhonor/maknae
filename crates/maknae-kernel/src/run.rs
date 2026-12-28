@@ -11672,7 +11672,8 @@ fn member_dials(
     client: &Arc<maknae_vault::PlaneClient>,
     ca: &maknae_vault::CaBundle,
 ) -> Result<crate::desired::link::Dials, String> {
-    let trust = maknae_vault::ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::ControlTrust::from_pin(ca, maknae_vault::Crl::none())
+        .map_err(|e| e.to_string())?;
     Ok(crate::desired::link::Dials {
         launching: launching.clone(),
         egress: members.egress.map(|uid| {
@@ -13351,8 +13352,8 @@ async fn boot_after_sink(
         .map_err(|e| RunError::Other(e.to_string()))?
         .deployment_id;
     let ca = maknae_vault::load_ca_pin(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
-    let trust =
-        maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| RunError::Other(e.to_string()))?;
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+        .map_err(|e| RunError::Other(e.to_string()))?;
 
     // --- BOOT POSTURE RECORD (spec §5.2/§5.3): stated BEFORE mint, right after the
     // plane client resolved which SecretID source it actually used. An append
@@ -13632,8 +13633,8 @@ where
                 Some(agents_gid),
             )
             .map_err(|e| e.to_string())?;
-            let control_trust =
-                maknae_vault::ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+            let control_trust = maknae_vault::ControlTrust::from_pin(ca, maknae_vault::Crl::none())
+                .map_err(|e| e.to_string())?;
             let control_class = crate::handler::control_class(socket, trust_domain);
             let control = match &control_class.peer_auth {
                 PeerAuth::PlaneLeaf { accept } => PlaneListener::bind_control(

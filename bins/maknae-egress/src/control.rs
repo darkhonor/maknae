@@ -40,7 +40,8 @@ pub struct Plane {
 pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
     let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
         .map_err(|e| format!("the plane CA pins: {e}"))?;
-    let trust = ControlTrust::from_pin(&ca).map_err(|e| format!("the plane CA pins: {e}"))?;
+    let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none())
+        .map_err(|e| format!("the plane CA pins: {e}"))?;
     let client = PlaneClient::for_egress(login, credentials_dir)
         .map_err(|e| format!("the plane client: {e}"))?;
     Ok(Plane {
@@ -766,7 +767,11 @@ mod tests {
             ));
             let plane = Plane {
                 client,
-                trust: ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap(),
+                trust: ControlTrust::from_pin(
+                    &rig.root.pin_over(&rig.int),
+                    maknae_vault::Crl::none(),
+                )
+                .unwrap(),
                 kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
             };
             (dir, creds, plane)
@@ -1195,7 +1200,8 @@ mod tests {
         let journal = Arc::clone(&said);
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let bound = std::os::unix::net::UnixListener::bind(dir.path().join("c.sock")).unwrap();
-        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap();
+        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int), maknae_vault::Crl::none())
+            .unwrap();
         let (chain, key) = rig.as_plane(maknae_vault::Plane::Egress);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1275,7 +1281,8 @@ mod tests {
             PlaneKey::MlDsa87,
             None,
         ));
-        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int)).unwrap();
+        let trust = ControlTrust::from_pin(&rig.root.pin_over(&rig.int), maknae_vault::Crl::none())
+            .unwrap();
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         let path = sockets.path().join("control.sock");
         let me = maknae_io::effective_uid();

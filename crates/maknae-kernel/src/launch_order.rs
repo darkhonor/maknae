@@ -486,7 +486,8 @@ impl Launching {
         ca: &'a maknae_vault::CaBundle,
     ) -> impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String> + 'a {
         move |audience| {
-            let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+            let control =
+                ControlTrust::from_pin(ca, maknae_vault::Crl::none()).map_err(|e| e.to_string())?;
             let dial = MemberSockets::runner(audience, Arc::clone(client), control);
             Ok(Arc::new(RunnerTarget::new(audience, Arc::new(dial))))
         }
@@ -497,7 +498,8 @@ impl Launching {
         client: &Arc<PlaneClient>,
         ca: &maknae_vault::CaBundle,
     ) -> Result<HelperTargets, String> {
-        let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+        let control =
+            ControlTrust::from_pin(ca, maknae_vault::Crl::none()).map_err(|e| e.to_string())?;
         let client = Arc::clone(client);
         Ok(Arc::new(move |agent: &AgentId, uid: u32| {
             let dial = MemberSockets::helper(

@@ -390,10 +390,11 @@ mod tests {
         for k in PlaneKey::ALL {
             let root = TestCa::new(k);
             let int = root.intermediate("int", k.rcgen_algorithm());
-            let trust = TrustBundle::from_pins(&[&root.pin_over(&int)]).unwrap();
-            let (listed, unlisted) = (int.kernel(k, None), int.kernel(k, None));
             let crl = crate::Crl::none();
-            trust.revoking(std::sync::Arc::clone(&crl));
+            let trust =
+                TrustBundle::from_pins(&[&root.pin_over(&int)], std::sync::Arc::clone(&crl))
+                    .unwrap();
+            let (listed, unlisted) = (int.kernel(k, None), int.kernel(k, None));
             let check = |identity: &PlaneIdentity| {
                 let signed = sign_task(identity, task("suga")).unwrap();
                 verify_task(&trust, TRUST_DOMAIN, &agent("suga"), &signed, now())

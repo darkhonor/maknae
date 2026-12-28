@@ -910,7 +910,8 @@ pub(crate) async fn minted_plane(
     let client = PlaneClient::for_user(document, dir, crate::agent::token_copy(token)?)
         .map_err(|e| e.to_string())?;
     let ca = load_ca_pin(dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+        .map_err(|e| e.to_string())?;
     client.mint().await.map_err(|e| e.to_string())?;
     Ok((client, trust))
 }

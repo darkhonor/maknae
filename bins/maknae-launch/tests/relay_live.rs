@@ -802,7 +802,7 @@ async fn invoke(entry: &str, script: &str) -> Permit {
     let client = PlaneClient::for_user(&doc, &dir, token).unwrap();
     client.mint().await.unwrap();
     let ca = load_ca_pin(&dir).unwrap();
-    let trust = TrustBundle::from_pins(&[&ca]).unwrap();
+    let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
     let mut stream = PlaneConnector::connect(&transport.socket_path, &client, &trust)
         .await
         .unwrap();
@@ -1025,7 +1025,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         &[],
         true,
         GateInputs {
-            trust: TrustBundle::from_pins(&[&ca]).unwrap(),
+            trust: TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap(),
             trust_domain: inputs.trust_domain,
             uid,
             is_agent: false,

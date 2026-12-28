@@ -166,7 +166,7 @@ fn pki() -> Pki {
     maknae_crypto::init().unwrap();
     let root = TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+    let trust = ControlTrust::from_pin(&root.pin_over(&int), maknae_vault::Crl::none()).unwrap();
     Pki { int, trust }
 }
 

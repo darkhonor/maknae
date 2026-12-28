@@ -260,7 +260,7 @@ pub fn host_uid(name: &str) -> io::Result<Option<u32>> {
 /// The control-plane trust anchors pinned in `ca_dir`.
 pub fn control_trust(ca_dir: &Path) -> Result<Arc<ControlTrust>, String> {
     maknae_vault::load_ca_pin(ca_dir)
-        .and_then(|ca| ControlTrust::from_pin(&ca))
+        .and_then(|ca| ControlTrust::from_pin(&ca, maknae_vault::Crl::none()))
         .map_err(|e| e.to_string())
 }
 

@@ -74,7 +74,8 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
     let inputs = boot::trust_inputs(&source, config_dir, maknae_config::load_agent_client)
         .map_err(|e| e.to_string())?;
     let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+        .map_err(|e| e.to_string())?;
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;

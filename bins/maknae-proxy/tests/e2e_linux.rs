@@ -332,7 +332,7 @@ async fn mint() -> ProxyIdentityHex {
     let client = PlaneClient::for_user(&doc, &dir, token).unwrap();
     client.mint().await.unwrap();
     let ca = load_ca_pin(&dir).unwrap();
-    let trust = TrustBundle::from_pins(&[&ca]).unwrap();
+    let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
     let mut stream = PlaneConnector::connect(&transport.socket_path, &client, &trust)
         .await
         .unwrap();

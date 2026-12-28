@@ -75,10 +75,13 @@ impl TestCa {
     }
 
     pub fn trust(&self) -> Arc<TrustBundle> {
-        TrustBundle::from_pins(&[&CaBundle {
-            root_der: self.der.clone(),
-            int_der: self.der.clone(),
-        }])
+        TrustBundle::from_pins(
+            &[&CaBundle {
+                root_der: self.der.clone(),
+                int_der: self.der.clone(),
+            }],
+            crate::Crl::none(),
+        )
         .unwrap()
     }
 

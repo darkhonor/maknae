@@ -129,7 +129,7 @@ fn mk_intermediate_with(root: &Ca, alg: PlaneKey) -> Ca {
 }
 
 fn trust(ca: &CaBundle) -> Arc<TrustBundle> {
-    TrustBundle::from_pins(&[ca]).unwrap()
+    TrustBundle::from_pins(&[ca], crate::Crl::none()).unwrap()
 }
 
 fn client_verifier(ca: &CaBundle, expect: Plane) -> Arc<maknae_crypto::tls::ClientVerifierHandle> {
@@ -977,7 +977,7 @@ fn control_pki_under(root: TestCa) -> ControlPki {
     provider();
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
     let pin = root.pin_over(&int);
-    let trust = ControlTrust::from_pin(&pin).unwrap();
+    let trust = ControlTrust::from_pin(&pin, crate::Crl::none()).unwrap();
     ControlPki {
         root,
         int,
@@ -2537,15 +2537,11 @@ mod revocation {
     }
 
     fn control_trust(p: &ControlPki, crl: &Arc<Crl>) -> Arc<ControlTrust> {
-        let trust = ControlTrust::from_pin(&p.pin).unwrap();
-        trust.revoking(Arc::clone(crl));
-        trust
+        ControlTrust::from_pin(&p.pin, Arc::clone(crl)).unwrap()
     }
 
     fn data_trust(p: &ControlPki, crl: &Arc<Crl>) -> Arc<TrustBundle> {
-        let trust = TrustBundle::from_pins(&[&p.pin]).unwrap();
-        trust.revoking(Arc::clone(crl));
-        trust
+        TrustBundle::from_pins(&[&p.pin], Arc::clone(crl)).unwrap()
     }
 
     struct Listening {

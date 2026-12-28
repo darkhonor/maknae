@@ -226,10 +226,10 @@ mod tests {
     fn a_launch_obligation_signed_by_a_listed_leaf_does_not_verify() {
         let root = TestCa::new(KEY);
         let int = root.intermediate("int", KEY.rcgen_algorithm());
-        let trust = TrustBundle::from_pins(&[&root.pin_over(&int)]).unwrap();
-        let (listed, unlisted) = (int.kernel(KEY, None), int.kernel(KEY, None));
         let crl = crate::Crl::none();
-        trust.revoking(std::sync::Arc::clone(&crl));
+        let trust =
+            TrustBundle::from_pins(&[&root.pin_over(&int)], std::sync::Arc::clone(&crl)).unwrap();
+        let (listed, unlisted) = (int.kernel(KEY, None), int.kernel(KEY, None));
         let check = |identity: &PlaneIdentity| {
             let signed = sign_launch(identity, launch()).unwrap();
             verify_launch(&trust, TRUST_DOMAIN, &signed, now())
