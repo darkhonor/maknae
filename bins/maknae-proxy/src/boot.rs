@@ -424,6 +424,7 @@ mod tests {
                             uid: PEER_UID,
                             agent: None,
                             task: None,
+                            since: 0,
                         },
                     })
                 }
@@ -889,6 +890,7 @@ mod tests {
                         uid: PEER_UID,
                         agent: None,
                         task: None,
+                        since: 0,
                     },
                 }),
                 ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
@@ -1272,6 +1274,7 @@ mod tests {
                             uid: PEER_UID,
                             agent: Some("hobi".into()),
                             task: Some(run_of(identity)),
+                            since: 0,
                         },
                     })
                 }

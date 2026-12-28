@@ -203,6 +203,7 @@ mod tests {
                 uid: 1000,
                 agent: None,
                 task: None,
+                since: 0,
             },
             turns: vec![Turn::User {
                 content: vec![ContentBlock::Text {

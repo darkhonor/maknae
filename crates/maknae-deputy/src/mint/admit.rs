@@ -179,6 +179,7 @@ mod tests {
                     task: maknae_proto::TaskId([1; 16]),
                     run: 1,
                 }),
+                since: 0,
             },
             class: "github".into(),
             kind: KIND.into(),

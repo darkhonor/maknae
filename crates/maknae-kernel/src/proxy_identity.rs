@@ -73,6 +73,8 @@ pub struct ProxyGrant {
     pub stamp: GrantStamp,
     pub lane: Lane,
     pub run_as_uid: u32,
+    /// The stamp of the request that minted it; every connection under it carries it.
+    pub since: u64,
     pub sites: Vec<Site>,
     pub expires_at: SystemTime,
 }
@@ -221,6 +223,7 @@ mod tests {
             stamp: GrantStamp::Client,
             lane: Lane::Local,
             run_as_uid: 501,
+            since: 0,
             sites: vec![Site::parse("github.com").unwrap()],
             expires_at: at(expires),
         }

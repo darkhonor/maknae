@@ -405,6 +405,7 @@ fn the_launch_keys_the_gate_checks_are_the_keys_the_kernel_signs() {
         (proto::ISSUED, signed::ISSUED),
         (proto::TASK, signed::TASK),
         (proto::SUBJECT_UID, signed::SUBJECT_UID),
+        (proto::SINCE, signed::SINCE),
         (proto::WORKSPACE_ROOT, signed::WORKSPACE_ROOT),
         (proto::WORKSPACE_DEV, signed::WORKSPACE_DEV),
         (proto::WORKSPACE_INO, signed::WORKSPACE_INO),

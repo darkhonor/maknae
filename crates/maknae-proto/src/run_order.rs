@@ -14,7 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const RELAY_TICKET_LEN: usize = 32;
 /// `RunUp::Order`'s CBOR around its obligation, with both identities present.
-pub const RUN_ORDER_ENVELOPE: usize = 328;
+pub const RUN_ORDER_ENVELOPE: usize = 343;
 pub const RUN_UP_MAX: usize = LAUNCH_FRAME_MAX + RUN_ORDER_ENVELOPE;
 /// `RunDown::Held`'s CBOR around its obligation, with the longest exit and step.
 pub const RUN_DOWN_ENVELOPE: usize = 83;
@@ -250,6 +250,7 @@ mod tests {
                 task: crate::TaskId([0xff; 16]),
                 run: u64::MAX,
             }),
+            since: u64::MAX,
         }
     }
 
@@ -258,6 +259,7 @@ mod tests {
             uid: 1000,
             agent: None,
             task: None,
+            since: 0,
         }
     }
 

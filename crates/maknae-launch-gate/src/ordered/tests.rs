@@ -380,6 +380,7 @@ impl H {
             uid: me(),
             agent: None,
             task: None,
+            since: 0,
         };
         Self::scoped_order(ob, ticket, proxy, scope)
     }
@@ -1763,6 +1764,7 @@ fn scope(uid: u32, agent: Option<&str>, task: Option<(TaskId, u64)>) -> WorkScop
         uid,
         agent: agent.map(str::to_owned),
         task: task.map(|(task, run)| TaskRun { task, run }),
+        since: 0,
     }
 }
 
@@ -2082,6 +2084,41 @@ async fn each_resource_kind_stops_exactly_its_launches() {
         }
         output_of(&mut la.relay).await;
     }
+}
+
+#[tokio::test]
+async fn a_user_work_entry_cuts_the_launch_begun_before_it_and_admits_one_begun_after() {
+    let h = harness(holding()).await;
+    let at = |since| WorkScope {
+        since,
+        ..scope(me(), None, None)
+    };
+    let (early, later) = (h.for_subject(1, me(), None), h.for_subject(2, me(), None));
+    let mut early = h.launch_scoped(&early, at(5)).await;
+    let mut later = h.launch_scoped(&later, at(6)).await;
+    assert_eq!(
+        (&early.reply, &later.reply),
+        (&RunDown::Accepted, &RunDown::Accepted)
+    );
+    let mut control = h.control().await;
+    let stop = Resource::UserWork {
+        uid: me(),
+        through: 5,
+    };
+    h.stop(&mut control, 1, vec![stop]).await;
+    assert_eq!(
+        reply(&mut early.order).await,
+        RunDown::Exit(WireExit::Stopped)
+    );
+    assert!(no_frame(&mut later.order, Duration::from_millis(200)).await);
+    let ob = h.for_subject(3, me(), None);
+    assert_eq!(
+        h.launch_scoped(&ob, at(5)).await.reply,
+        RunDown::Refused(LaunchRefusalCode::Stopped)
+    );
+    let ob = h.for_subject(4, me(), None);
+    assert_eq!(h.launch_scoped(&ob, at(6)).await.reply, RunDown::Accepted);
+    output_of(&mut early.relay).await;
 }
 
 #[tokio::test]

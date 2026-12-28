@@ -68,6 +68,7 @@ pub(crate) trait PinnedPolicy {
 pub(crate) struct SubjectFacts<'a> {
     pub(crate) lane: Lane,
     pub(crate) uid: u32,
+    pub(crate) since: u64,
     pub(crate) home: Option<&'a Path>,
     pub(crate) conversation: Option<&'a ConversationFacts>,
     pub(crate) personal: Option<&'a AttrValue>,

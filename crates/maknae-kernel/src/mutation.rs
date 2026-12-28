@@ -1438,7 +1438,7 @@ pub(crate) async fn incomplete<E: AuditEmit>(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     fn unstopped() -> crate::desired::guard::Guard {
-        crate::desired::guard::Guards::unstopped().guard(0, None, None)
+        crate::desired::guard::Guards::unstopped().guard(0, None, None, 0)
     }
 
     fn test_mutations() -> &'static Mutations {
@@ -1982,6 +1982,7 @@ mod tests {
             2001,
             Some(&hobi),
             Some(&crate::handler::TaskStamp::of(&cited)),
+            0,
         );
         let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = {

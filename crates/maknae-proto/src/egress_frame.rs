@@ -852,6 +852,7 @@ mod tests {
             uid: 1000,
             agent: Some(agent.into()),
             task,
+            since: 0,
         }
     }
 
@@ -1736,7 +1737,7 @@ mod tests {
     fn mint_debug_shows_lengths_and_counts_only() {
         assert_eq!(
             format!("{:?}", mint()),
-            r#"MintRequest { task: "task-1", agent: "coder", scope: WorkScope { uid: 1000, agent: Some("coder"), task: Some(TaskRun { task: TaskId([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]), run: 3 }) }, class: "github", kind: "github-app-installation", app: "maknae-bot", sets: <2 sets> }"#
+            r#"MintRequest { task: "task-1", agent: "coder", scope: WorkScope { uid: 1000, agent: Some("coder"), task: Some(TaskRun { task: TaskId([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]), run: 3 }), since: 0 }, class: "github", kind: "github-app-installation", app: "maknae-bot", sets: <2 sets> }"#
         );
         let cred = SealedCredential {
             set: 0,
@@ -1864,6 +1865,7 @@ mod tests {
                 uid: 1000,
                 agent: None,
                 task: None,
+                since: 0,
             },
             ReachSide::Agent { agent, .. } => scope(agent, None),
         }
@@ -2153,7 +2155,7 @@ mod tests {
         let shown = format!("{f:?}");
         assert_eq!(
             shown,
-            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<127 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }], scope: WorkScope { uid: 1000, agent: None, task: None } })"#
+            r#"Reach(ReachRequest { server: "forge.example", provider: "p", deadline_ms: 20000, side: Tasker { tasker: "alice", expected_path: "<omitted>", key_field: "<omitted>", nonce: "<omitted>", sealed: SealedKey(<127 bytes>) }, asks: [RepoAsk { base: "o/r", change: Some(7), head: None }], scope: WorkScope { uid: 1000, agent: None, task: None, since: 0 } })"#
         );
         for secret in [VAULT_PATH, KEY_FIELD, NONCE, "a7", "167"] {
             assert!(!shown.contains(secret), "{secret} leaked: {shown}");
@@ -2215,6 +2217,7 @@ mod tests {
             "scope",
             "uid",
             "task",
+            "since",
             "server",
             "provider",
             "deadline_ms",

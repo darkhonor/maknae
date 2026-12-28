@@ -844,6 +844,7 @@ fn grace() -> tokio::time::Instant {
 pub(crate) enum StopCause {
     TaskClosed,
     Control(ResourceKind),
+    WorkStopped,
     Deadline,
     FrontGone,
     OrderFailed,
@@ -855,6 +856,7 @@ impl StopCause {
         match self {
             StopCause::TaskClosed => Tripped::Closed.name(),
             StopCause::Control(kind) => Tripped::Stopped(kind).name(),
+            StopCause::WorkStopped => Tripped::StoppedWork.name(),
             StopCause::Deadline => "deadline",
             StopCause::FrontGone => "front-end-gone",
             StopCause::OrderFailed => "order-failed",
@@ -866,13 +868,14 @@ impl StopCause {
         match tripped {
             Tripped::Closed => StopCause::TaskClosed,
             Tripped::Stopped(kind) => StopCause::Control(kind),
+            Tripped::StoppedWork => StopCause::WorkStopped,
         }
     }
 
     /// A stop of the run itself ends the launch at once; an ordinary ending has its grace.
     fn frame(self) -> &'static RunUp {
         match self {
-            StopCause::TaskClosed | StopCause::Control(_) => &RunUp::Cut,
+            StopCause::TaskClosed | StopCause::Control(_) | StopCause::WorkStopped => &RunUp::Cut,
             StopCause::Deadline
             | StopCause::FrontGone
             | StopCause::OrderFailed
@@ -886,6 +889,7 @@ pub(crate) fn stopped_reason(tripped: Tripped) -> Cow<'static, str> {
     match tripped {
         Tripped::Closed => Cow::Borrowed(crate::tool_invoke::NOT_WORKING),
         Tripped::Stopped(kind) => Cow::Owned(format!("tool.invoke: stopped ({})", kind.as_str())),
+        Tripped::StoppedWork => Cow::Borrowed("tool.invoke: stopped (user-work)"),
     }
 }
 

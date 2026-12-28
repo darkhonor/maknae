@@ -543,7 +543,7 @@ where
     };
     let named = Named::of(&req);
     let names = Some(&named);
-    let uid = trail.uid;
+    let (uid, since) = (trail.uid, trail.since);
     let Deciding {
         authorizer,
         conversations,
@@ -607,6 +607,7 @@ where
         let subject = SubjectFacts {
             lane,
             uid,
+            since,
             home: Some(&home),
             conversation: gathered.as_ref().map(|(facts, _)| facts),
             personal: personal.as_ref(),
@@ -658,6 +659,7 @@ where
             uid,
             lane,
             stamp: grant_stamp,
+            since,
         };
         let outcome = minted(outcome, &proxies, who, std::time::SystemTime::now());
         (outcome, delegated, hold)
@@ -742,6 +744,7 @@ pub(crate) struct Grantee {
     uid: u32,
     lane: Lane,
     stamp: GrantStamp,
+    since: u64,
 }
 
 /// A signed launch on the local lane gets a pull identity and, for a proxy entry, the tool's,
@@ -787,6 +790,7 @@ fn minted(
         stamp: who.stamp.clone(),
         lane: who.lane,
         run_as_uid: who.uid,
+        since: who.since,
         sites,
         expires_at: std::time::UNIX_EPOCH + Duration::from_millis(deadline_ms),
     };
@@ -1614,6 +1618,7 @@ mod tests {
             uid: 501,
             lane: Lane::Local,
             stamp: GrantStamp::Client,
+            since: 9,
         }
     }
 
@@ -1923,6 +1928,27 @@ mod tests {
             std::time::UNIX_EPOCH + Duration::from_millis(301_000)
         );
         assert_ne!(pull.origin, tool.origin);
+    }
+
+    #[test]
+    fn each_grant_a_launch_mints_carries_the_requests_since() {
+        let proxies = ProxyIdentities::new(64, 64);
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
+        let outcome = sealed_outcome(proxy_launch(&["github.com"]), &Recording::default());
+        let Outcome::Sealed {
+            bearers:
+                Bearers::Local {
+                    pull,
+                    tool: Some(tool),
+                },
+            ..
+        } = minted(outcome, &proxies, who(), now)
+        else {
+            panic!("both identities");
+        };
+        for id in [pull, tool] {
+            assert_eq!(proxies.resolve(&id, now).unwrap().since, who().since);
+        }
     }
 
     #[test]

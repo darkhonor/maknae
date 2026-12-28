@@ -230,6 +230,7 @@ fn an_undecodable_state_closes_every_tunnel() {
                 task: TaskId([3; 16]),
                 run: 1,
             }),
+            since: 0,
         };
         let person = held(&tickets, "person", a_person());
         let task = held(&tickets, "task", agent.clone());

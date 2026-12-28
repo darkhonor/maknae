@@ -338,6 +338,7 @@ pub(crate) fn resource_name(r: &Resource) -> String {
         Resource::Task(run) => format!("task {} run {}", run.task, run.run),
         Resource::Agent(a) => format!("agent {a}"),
         Resource::User(uid) => format!("user {uid}"),
+        Resource::UserWork { uid, through } => format!("user {uid} through {through}"),
         Resource::Site => "site".into(),
     }
 }
@@ -363,6 +364,12 @@ struct Inner {
     unrecorded: BTreeMap<Component, Unrecorded>,
     /// Agents a reload is removing, each at the uid it leaves, stopped whole until it installs.
     removing: BTreeSet<(AgentId, u32)>,
+    /// Each person's stop, by uid.
+    work: BTreeMap<u32, PersonEntry>,
+    /// The revision of the last durable control commit that held every person's stop entered.
+    since: u64,
+    /// The version at which the latest person's stop was entered.
+    work_version: u64,
 }
 
 impl Inner {
@@ -454,7 +461,8 @@ impl Inner {
     }
 
     fn publish_to(&mut self, epoch: u64, c: &Component, cuts: &[Cut]) -> Option<Change> {
-        let next = project(&self.facts, cuts, &self.backlog, c);
+        let work: BTreeMap<u32, u64> = self.work.iter().map(|(u, e)| (*u, e.through)).collect();
+        let next = project(&self.facts, cuts, &self.backlog, &work, c);
         if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &next) {
             if let Some(acked) = self.acked.get_mut(a) {
                 acked.lifted(set);
@@ -525,10 +533,45 @@ impl Inner {
                 .map(|a| Resource::Agent(a.as_str().to_owned())),
         );
         set.extend(self.facts.people.iter().copied().map(Resource::User));
+        set.extend(self.work.iter().map(|(uid, e)| Resource::UserWork {
+            uid: *uid,
+            through: e.through,
+        }));
         if self.facts.site {
             set.insert(Resource::Site);
         }
         set.into_iter().collect()
+    }
+
+    /// Enters `uid`'s stop through the revision last stamped, owed by every held component its
+    /// work reaches; it replaces an earlier one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the stop-all verb (#881) calls it")
+    )]
+    fn enter_person(&mut self, uid: u32, retire_at: u64, by: Initiator) -> u64 {
+        let through = self.since;
+        let owed = self
+            .held
+            .iter()
+            .filter(|c| project::routes_person(c, uid))
+            .cloned()
+            .collect();
+        self.work.insert(
+            uid,
+            PersonEntry {
+                through,
+                retire_at,
+                owed,
+            },
+        );
+        self.changed();
+        self.work_version = self.version;
+        match by {
+            Initiator::Person => self.person = Some(self.version),
+            Initiator::Kernel => {}
+        }
+        through
     }
 }
 
@@ -536,6 +579,7 @@ impl Inner {
 /// and send, never across I/O.
 pub struct Desired {
     epoch: u64,
+    clock: std::sync::RwLock<WallClock>,
     state: Mutex<Inner>,
     store: Box<dyn ControlStore>,
     refreshing: Mutex<()>,
@@ -560,6 +604,8 @@ impl Desired {
             ordinal: loaded.ordinal,
             generations: loaded.generations,
             stored: loaded.components,
+            work: loaded.work,
+            since: loaded.revision,
             ..Inner::default()
         };
         let stored: Vec<Component> = inner.stored.keys().cloned().collect();
@@ -569,6 +615,7 @@ impl Desired {
         let kernel = watch::channel(Arc::new(inner.kernel())).0;
         Ok(Desired {
             epoch,
+            clock: std::sync::RwLock::new(wall_clock()),
             state: Mutex::new(inner),
             store,
             refreshing: Mutex::new(()),
@@ -695,6 +742,9 @@ impl Desired {
                 for cut in inner.cuts.values_mut() {
                     cut.owed.remove(c);
                 }
+                for e in inner.work.values_mut() {
+                    e.owed.remove(c);
+                }
                 inner.backlog.0.retain(|(b, _)| b != c);
                 if let Component::Agent { agent: a, .. } = c {
                     inner.acked.remove(a);
@@ -704,6 +754,11 @@ impl Desired {
                 for cut in inner.cuts.values_mut() {
                     if project::routes_agent(c, &cut.agent) {
                         cut.owed.insert(c.clone());
+                    }
+                }
+                for (uid, e) in inner.work.iter_mut() {
+                    if project::routes_person(c, *uid) {
+                        e.owed.insert(c.clone());
                     }
                 }
             }
@@ -734,12 +789,14 @@ impl Desired {
     /// One pass: the outbox merged, the landed cuts removed, every linked component's
     /// projection compared and, where it differs, published under its next generation.
     pub fn publish(&self, facts: &StopFacts, cuts: Vec<NewCut>) -> Vec<Change> {
-        self.pass(facts, cuts, u64::MAX)
+        let now = self.now();
+        self.pass(facts, cuts, u64::MAX, now)
     }
 
     /// A pass whose facts were read once every cut up to `read_after` was in; a cut stored
-    /// after that is not removed, whatever the facts say of its run.
-    fn pass(&self, facts: &StopFacts, cuts: Vec<NewCut>, read_after: u64) -> Vec<Change> {
+    /// after that is not removed, whatever the facts say of its run. A person's stop nobody owes
+    /// is removed once `now` has reached its `retire_at`.
+    fn pass(&self, facts: &StopFacts, cuts: Vec<NewCut>, read_after: u64, now: u64) -> Vec<Change> {
         let changes = {
             let mut inner = self.lock();
             let facts = self.injected(facts);
@@ -760,7 +817,11 @@ impl Desired {
             for task in &landed {
                 inner.cuts.remove(task);
             }
-            if !landed.is_empty() {
+            let retired = inner.work.len();
+            inner
+                .work
+                .retain(|_, e| !e.owed.is_empty() || e.retire_at >= now);
+            if !landed.is_empty() || inner.work.len() != retired {
                 inner.changed();
             }
             inner.facts = facts;
@@ -786,6 +847,16 @@ impl Desired {
     /// readings has them read again. Passes run one at a time, and each agent whose state
     /// changed is rung.
     pub fn refresh(&self, tasks: &TaskStore, view: &dyn EnrollmentView) -> Vec<Change> {
+        self.refresh_at(tasks, view, self.now())
+    }
+
+    /// [`Desired::refresh`] at `now`, in unix milliseconds.
+    pub(crate) fn refresh_at(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        now: u64,
+    ) -> Vec<Change> {
         let _one = self
             .refreshing
             .lock()
@@ -807,9 +878,73 @@ impl Desired {
                 break;
             }
         }
-        let changes = self.pass(&facts, cuts, read_after);
+        let changes = self.pass(&facts, cuts, read_after, now);
         ring(tasks, &changes);
         changes
+    }
+
+    fn now(&self) -> u64 {
+        let clock = Arc::clone(&self.clock.read().unwrap_or_else(PoisonError::into_inner));
+        clock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, clock: WallClock) {
+        *self.clock.write().unwrap_or_else(PoisonError::into_inner) = clock;
+    }
+
+    /// The revision a unit of work accepted now is stamped with: that of the last durable
+    /// control commit holding every person's stop entered so far.
+    pub(crate) fn since(&self) -> u64 {
+        self.lock().since
+    }
+
+    /// Stops the work `uid` began at or before the revision last stamped, and nothing begun
+    /// after it. The entry and `cuts` enter under one hold of the lock, the components are
+    /// published, then `retire_at` moves later if the clock now reads later. Nothing is
+    /// committed here: the caller's [`CutLog::store`] commits it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the stop-all verb (#881) calls it")
+    )]
+    pub(crate) fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: Initiator,
+    ) -> PersonStop {
+        let life = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
+        let at = self.now();
+        let through = {
+            let mut inner = self.lock();
+            for cut in cuts {
+                inner.insert(cut);
+            }
+            inner.enter_person(uid, at.saturating_add(life), by)
+        };
+        self.refresh_at(tasks, view, at);
+        let due = {
+            let inner = self.lock();
+            inner
+                .held
+                .iter()
+                .filter(|c| project::routes_person(c, uid))
+                .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
+                .collect()
+        };
+        let later = self.now().saturating_add(life);
+        {
+            let mut inner = self.lock();
+            if let Some(e) = inner.work.get_mut(&uid).filter(|e| e.retire_at < later) {
+                e.retire_at = later;
+                inner.changed();
+            }
+        }
+        self.unsaved.notify_one();
+        PersonStop { through, due }
     }
 
     pub fn stored_cuts(&self) -> Vec<(TaskRun, CutCause)> {
@@ -895,6 +1030,12 @@ impl Desired {
                     .0
                     .retain(|(b, agent)| b != c || !content.stops_agent(agent));
                 n += before - inner.backlog.0.len();
+                for (uid, e) in inner.work.iter_mut() {
+                    if e.owed.contains(c) && content.stops_person(*uid, e.through) {
+                        e.owed.remove(c);
+                        n += 1;
+                    }
+                }
                 if n == 0 {
                     return Acked::Kept;
                 }
@@ -1112,6 +1253,13 @@ impl CutLog for Desired {
             acked.runs.retain(|(r, _)| r.task != task);
         }
     }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.lock()
+            .work
+            .get(&uid)
+            .is_some_and(|e| since <= e.through)
+    }
 }
 
 impl ControlSource for Desired {
@@ -1137,6 +1285,8 @@ impl ControlSource for Desired {
             ordinal: inner.ordinal,
             generations: inner.generations,
             held: inner.held.clone(),
+            work: inner.work.clone(),
+            revision: inner.since,
         };
         Some(Unsaved {
             layer: store::layer_of(&loaded),
@@ -1148,13 +1298,42 @@ impl ControlSource for Desired {
         })
     }
 
-    fn saved(&self, version: u64) {
+    fn saved(&self, version: u64, revision: u64) {
         let mut inner = self.lock();
         inner.saved = inner.saved.max(version);
+        if inner.work_version <= version {
+            inner.since = inner.since.max(revision);
+        }
         if inner.person.is_some_and(|p| p <= version) {
             inner.person = None;
         }
     }
+}
+
+/// A person's stop of their work stamped at or before `through`, held until every component in
+/// `owed` has applied it and `retire_at`, in unix milliseconds, has passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonEntry {
+    pub through: u64,
+    pub retire_at: u64,
+    pub owed: BTreeSet<Component>,
+}
+
+/// What [`Desired::stop_person`] did: the revision it stops through, and the generation it
+/// published to each component the person's work reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonStop {
+    pub through: u64,
+    pub due: BTreeMap<Component, u64>,
+}
+
+/// Unix milliseconds by the wall clock.
+pub(crate) type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn wall_clock() -> WallClock {
+    Arc::new(|| {
+        maknae_io::now_since_epoch().map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    })
 }
 
 /// Keeps a reload's removed agents stopped whole; dropped once it has installed.

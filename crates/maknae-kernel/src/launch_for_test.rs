@@ -132,6 +132,7 @@ pub fn sealed_launch_for_test(l: &LaunchForTest) -> WireObligation {
         workspace_root: l.workspace_root.to_string(),
         task: task.as_ref().map(|c| c.signed.task.task_id.to_string()),
         subject_uid: l.subject_uid,
+        since: 0,
         stamp: &stamp,
         work: task.as_ref().map_or(Work::Uncited, Work::Task),
         server: None,

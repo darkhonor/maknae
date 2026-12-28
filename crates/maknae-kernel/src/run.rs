@@ -569,6 +569,24 @@ fn handler_drain_bound(
         + HANDLER_DRAIN_SHUTDOWN_TIMEOUT
 }
 
+/// The longest a unit of work stamped before a person's stop can outlive it: a signed launch
+/// and a tool's proxy grant last to the obligation's deadline, a web grant `web_timeout_ms`, and
+/// a connection [`handler_drain_bound`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the stop-all verb (#881) calls it")
+)]
+pub(crate) fn longest_unit_life(
+    cfg: &TransportConfig,
+    egress_deadline: Duration,
+    reach_deadline_ms: u64,
+    web_timeout_ms: Option<u64>,
+) -> Duration {
+    maknae_proto::launch::MAX_OBLIGATION_SPAN
+        .max(Duration::from_millis(web_timeout_ms.unwrap_or(0)))
+        .max(handler_drain_bound(cfg, egress_deadline, reach_deadline_ms))
+}
+
 /// Bound on the final TLS close (`AsyncWriteExt::shutdown` → close_notify write) of a
 /// connection stream. A peer that stops reading can otherwise block the close on a
 /// full socket buffer forever, holding the handler (and its semaphore permit) — the
@@ -1092,8 +1110,9 @@ async fn serve_connection<S, E, P>(
     }
 
     // 2. Read exactly one request frame, bounded by read_timeout + the frame cap.
+    let since = agents.desired.since();
     let person = match session.channel {
-        SessionChannel::Client => Some(agents.guards().guard(peer_uid, None, None)),
+        SessionChannel::Client => Some(agents.guards().guard(peer_uid, None, None, since)),
         SessionChannel::Agent { .. } => None,
     };
     let caps = request_caps(&cfg, attempt_caps);
@@ -1413,7 +1432,7 @@ async fn serve_connection<S, E, P>(
     }
     let mut guard = agents
         .guards()
-        .guard(peer_uid, session.agent(), task.as_ref());
+        .guard(peer_uid, session.agent(), task.as_ref(), since);
 
     // 2½. THE PDP (spec D2, #77): every request is decided through the seam
     // before the audit-then-respond step. For a Read, the lexical pre-gate
@@ -1590,6 +1609,7 @@ async fn serve_connection<S, E, P>(
                 seq,
                 au3_1: &au3_1,
                 unseen: std::sync::Mutex::new(None),
+                since,
             };
             let deciding = crate::tool_invoke::Deciding {
                 authorizer: Arc::clone(&authorizer),
@@ -1635,6 +1655,7 @@ async fn serve_connection<S, E, P>(
             seq,
             au3_1: &au3_1,
             unseen: std::sync::Mutex::new(None),
+            since,
         };
         let home = crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await;
         let stamped = session.agent().map(|agent| (agent.clone(), task.clone()));
@@ -1739,6 +1760,7 @@ async fn serve_connection<S, E, P>(
                     stamp: &stamp,
                 },
             )),
+            since,
         };
         serve_conversation_verb(
             &mut stream,
@@ -1783,6 +1805,7 @@ async fn serve_connection<S, E, P>(
                     stamp: &stamp,
                 },
             )),
+            since,
         };
         let tasks = TaskCtx {
             agents: &agents,
@@ -1822,6 +1845,7 @@ async fn serve_connection<S, E, P>(
             seq,
             au3_1: &au3_1,
             unseen: std::sync::Mutex::new(None),
+            since,
         };
         let deciding = crate::web_verb::WebDeciding {
             authorizer: Arc::clone(&authorizer),
@@ -1851,6 +1875,7 @@ async fn serve_connection<S, E, P>(
             seq,
             au3_1: &au3_1,
             unseen: std::sync::Mutex::new(None),
+            since,
         };
         serve_board_verb(
             &mut stream,
@@ -4028,6 +4053,8 @@ pub(crate) struct Trail<'a, E> {
     pub(crate) seq: &'a Seq,
     pub(crate) au3_1: &'a serde_json::Value,
     pub(crate) unseen: std::sync::Mutex<Option<Pending<'a>>>,
+    /// The revision the connection's work is stamped at.
+    pub(crate) since: u64,
 }
 
 pub(crate) type Pending<'a> = std::pin::Pin<
@@ -5525,6 +5552,7 @@ async fn serve_task_verb<S, E, P>(
                 permits: crate::reach::kernel_reach_permits(),
                 credentials: &|uid| authorizer.forge_credentials(uid),
                 guards: &tasks.agents.guards(),
+                since: trail.since,
             },
         };
         let submitted = crate::task::submit_task(
@@ -5742,6 +5770,7 @@ async fn serve_task_verb<S, E, P>(
                         permits: crate::reach::kernel_reach_permits(),
                         credentials: &|uid| authorizer.forge_credentials(uid),
                         guards: &tasks.agents.guards(),
+                        since: trail.since,
                     },
                 };
                 let added = crate::task::add_task_bindings(
@@ -6171,6 +6200,7 @@ async fn serve_task_verb<S, E, P>(
                         uid: trail.uid,
                         agent: Some(agent_named.as_str().to_owned()),
                         task: Some(maknae_proto::desired::TaskRun { task: id, run }),
+                        since: trail.since,
                     };
                     let mut guard = tasks.agents.guards().scoped(scope, Some((id, start)));
                     let outcome = of(
@@ -7180,6 +7210,7 @@ async fn contained(guard: Option<crate::desired::guard::Guard>) {
         match guard.ended().await {
             Tripped::Stopped(ResourceKind::User) => return,
             Tripped::Closed
+            | Tripped::StoppedWork
             | Tripped::Stopped(ResourceKind::Site | ResourceKind::Agent | ResourceKind::Task) => {
                 tokio::time::sleep(crate::desired::guard::TASK_TICK).await;
             }
@@ -16775,12 +16806,12 @@ mod tests {
             Arc::new(view),
         );
         let mut stream = Watched::default();
-        close_unless_tripped(&mut stream, &mut guards.guard(7, None, None)).await;
+        close_unless_tripped(&mut stream, &mut guards.guard(7, None, None, 0)).await;
         assert!(
             !stream.flushed && !stream.shut,
             "a tripped guard's stream is not closed"
         );
-        close_unless_tripped(&mut stream, &mut guards.guard(8, None, None)).await;
+        close_unless_tripped(&mut stream, &mut guards.guard(8, None, None, 0)).await;
         assert!(stream.shut, "an untripped guard's stream is closed");
     }
     use maknae_audit_append::ConnectionAudit;
@@ -22887,6 +22918,111 @@ mod home_resolution_tests {
         records
     }
 
+    /// The reasons recorded on a client connection of `uid` that sends no frame, after `then`
+    /// has run on its desired state once the admission is recorded.
+    async fn waiting_reasons(
+        uid: u32,
+        then: impl FnOnce(&crate::run::AgentAdmission),
+    ) -> Vec<String> {
+        let raw = std::env::temp_dir().join(format!("run_wait_{}_{uid}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw);
+        std::fs::create_dir(&raw).unwrap();
+        let dir = Dir(raw.canonicalize().unwrap());
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let policy = dir.0.join("authz.yaml");
+        std::fs::write(
+            &policy,
+            "schema_version: 1\npermissions:\n  allow: []\n  deny: []\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o640)).unwrap();
+        crate::test_fixtures::write_empty_sensitive(&dir.0);
+        let authorizer = authorizer_in(&dir.0, uid);
+        let agents = crate::run::AgentAdmission::none();
+        let (_client, server) = tokio::io::duplex(1 << 20);
+        let emit = Arc::new(Recorder::default());
+        let backend_name = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
+        let serving = tokio::spawn(handle(
+            server,
+            Some("spiffe://d/plane/cli".to_string()),
+            SessionRecord::for_test(uid, Some("u".to_string())).into(),
+            FactsGate::allow_as(Some("u".to_string()), Some(dir.0.clone())),
+            emit.clone(),
+            maknae_config::transport_from_section(None).unwrap(),
+            serde_json::json!({}),
+            authorizer,
+            std::sync::Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
+            backend_name,
+            Arc::new("US".to_string()),
+            Arc::new("ml-dsa-87".to_string()),
+            Arc::new(None),
+            crate::egress::unavailable_egress(),
+            Duration::from_secs(10),
+            maknae_io::DelegatedFds::new(1),
+            baseline_stub::no_baseline(),
+            Arc::new(crate::conversation::mem_store::MemStore::default()),
+            agents.clone(),
+        ));
+        while emit.0.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        then(&agents);
+        serving.await.unwrap();
+        let records = emit.0.lock().unwrap().clone();
+        records.into_iter().map(|r| r.outcome.reason).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persons_stop_does_not_end_their_waiting_connection_as_contained() {
+        let stopped = waiting_reasons(4321, |agents| {
+            agents.desired.stop_person(
+                &agents.tasks,
+                &*agents.view,
+                4321,
+                &[],
+                Duration::from_secs(60),
+                crate::desired::Initiator::Person,
+            );
+        })
+        .await;
+        assert!(!stopped.iter().any(|r| r == "contained"), "{stopped:?}");
+        assert_eq!(stopped.last().map(String::as_str), Some("read timeout"));
+        let contained = waiting_reasons(4322, |agents| {
+            let view = crate::enrollment::Containing(
+                crate::enrollment::FixedEnrollment(Default::default()),
+                [4322].into(),
+            );
+            agents.desired.refresh(&agents.tasks, &view);
+        })
+        .await;
+        assert_eq!(contained.last().map(String::as_str), Some("contained"));
+    }
+
+    #[test]
+    fn the_retire_time_is_the_stop_plus_the_longest_of_the_three_lives() {
+        let cfg = maknae_config::transport_from_section(None).unwrap();
+        let egress = maknae_config::EgressConfig::default();
+        let deadline = Duration::from_millis(egress.deadline_ms);
+        let reach = egress.reach_deadline_ms;
+        let span = maknae_proto::launch::MAX_OBLIGATION_SPAN;
+        let life = |cfg: &TransportConfig, web| longest_unit_life(cfg, deadline, reach, web);
+        assert_eq!(life(&cfg, None), span, "a signed launch");
+        assert_eq!(life(&cfg, Some(1_000)), span);
+        let web = u64::try_from(span.as_millis()).unwrap() + 1;
+        assert_eq!(
+            life(&cfg, Some(web)),
+            Duration::from_millis(web),
+            "a web grant"
+        );
+        let slow = TransportConfig {
+            read_timeout_ms: web,
+            ..cfg.clone()
+        };
+        let drain = handler_drain_bound(&slow, deadline, reach);
+        assert!(drain > span);
+        assert_eq!(life(&slow, Some(web)), drain, "a connection");
+    }
+
     #[tokio::test]
     async fn a_non_task_prompt_class_verb_over_the_prompt_cap_is_refused() {
         let transport = TransportConfig {
@@ -25288,6 +25424,40 @@ mod graph_writer_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_is_stamped_with_the_stores_revision_and_a_persons_stop_through_it() {
+        let fx = fixture("writer-stamp", CONTAIN_AND_RELEASE, Some(ROOT_ADMIN)).await;
+        let desired = Arc::clone(&fx.reloader.desired);
+        let opened = fx.reloader.writer.base().1;
+        assert!(opened > 0);
+        assert_eq!(desired.since(), opened, "the revision at open");
+        agreed(&fx, 4242).await;
+        assert_eq!(desired.since(), opened, "an identity commit stamps nothing");
+        let tasks = Arc::clone(&fx.reloader.tasks);
+        let stop = desired.stop_person(
+            &tasks,
+            &crate::enrollment::FixedEnrollment(Default::default()),
+            TASKER,
+            &[],
+            Duration::from_secs(60),
+            Initiator::Person,
+        );
+        assert_eq!(stop.through, opened);
+        let committing = Arc::clone(&desired);
+        tokio::task::spawn_blocking(move || committing.store(&[]))
+            .await
+            .unwrap()
+            .unwrap();
+        let committed = fx.reloader.writer.base().1;
+        assert_eq!(stored(&fx).revision(), committed);
+        assert!(committed > stop.through);
+        assert_eq!(desired.since(), committed);
+        assert_eq!(
+            control(&fx).person_stops.get(&TASKER).map(|p| p.through),
+            Some(stop.through)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_boot_sweeps_cut_is_stored_before_any_listener_serves() {
         let blobs = crate::task_store::MemTaskBlobs::default();
         let id = {
@@ -25853,6 +26023,10 @@ mod graph_writer_tests {
 
         fn reported(&self, agent: &maknae_config::AgentId, task: TaskId) {
             self.desired.reported(agent, task);
+        }
+
+        fn stops_person(&self, uid: u32, since: u64) -> bool {
+            self.desired.stops_person(uid, since)
         }
     }
 

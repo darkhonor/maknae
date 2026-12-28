@@ -54,11 +54,12 @@ pub const RENDERED: [&str; 22] = [
     tool_launch::CONVERSATION,
 ];
 
-pub const CHECKED: [&str; 14] = [
+pub const CHECKED: [&str; 15] = [
     tool_launch::INVOCATION_ID,
     tool_launch::DEADLINE,
     tool_launch::ISSUED,
     tool_launch::SUBJECT_UID,
+    tool_launch::SINCE,
     tool_launch::SUBJECT_CONTEXT,
     tool_launch::WORKSPACE_DEV,
     tool_launch::WORKSPACE_INO,

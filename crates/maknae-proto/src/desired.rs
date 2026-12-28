@@ -55,6 +55,11 @@ pub enum Resource {
     Task(TaskRun),
     Agent(#[serde(deserialize_with = "agent_id")] String),
     User(u32),
+    /// The work of `uid` stamped at or before `through`.
+    UserWork {
+        uid: u32,
+        through: u64,
+    },
     Site,
 }
 
@@ -184,6 +189,9 @@ pub struct WorkScope {
     // Without it serde reads an absent key as `None`, which no task stop covers.
     #[serde(deserialize_with = "Option::deserialize")]
     pub task: Option<TaskRun>,
+    /// The kernel graph's revision the unit was stamped at.
+    #[serde(default)]
+    pub since: u64,
 }
 
 impl WorkScope {
@@ -201,6 +209,10 @@ impl WorkScope {
                     ResourceKind::Agent,
                 ),
                 Resource::User(u) => (self.uid == *u, ResourceKind::User),
+                Resource::UserWork { uid, through } => (
+                    self.uid == *uid && self.since <= *through,
+                    ResourceKind::User,
+                ),
                 Resource::Site => (true, ResourceKind::Site),
             };
             covered.then_some(kind)
@@ -301,6 +313,7 @@ mod tests {
             uid,
             agent: agent.map(str::to_owned),
             task,
+            since: 0,
         }
     }
 
@@ -365,6 +378,68 @@ mod tests {
             let s = scope(uid, Some("hobi"), Some(run(T, 3)));
             assert_eq!(s.covering(&stop), None, "{uid}");
         }
+    }
+
+    #[test]
+    fn a_user_work_entry_covers_the_uids_work_at_or_before_its_ordinal_and_nothing_after_it_or_of_another_uid(
+    ) {
+        let stop = [Resource::UserWork {
+            uid: 1000,
+            through: 5,
+        }];
+        let at = |uid, since| WorkScope {
+            since,
+            ..scope(uid, Some("hobi"), Some(run(T, 3)))
+        };
+        for (s, want) in [
+            (at(1000, 0), Some(ResourceKind::User)),
+            (at(1000, 4), Some(ResourceKind::User)),
+            (at(1000, 5), Some(ResourceKind::User)),
+            (at(1000, 6), None),
+            (at(1000, u64::MAX), None),
+            (at(999, 5), None),
+            (at(1001, 0), None),
+        ] {
+            assert_eq!(s.covering(&stop), want, "{s:?}");
+        }
+        let person = WorkScope {
+            since: 5,
+            ..scope(1000, None, None)
+        };
+        assert_eq!(person.covering(&stop), Some(ResourceKind::User));
+    }
+
+    #[test]
+    fn the_widest_user_work_entry_fits_the_entry_bound() {
+        let widest = Resource::UserWork {
+            uid: u32::MAX,
+            through: u64::MAX,
+        };
+        assert_eq!(encoded(&widest).len(), 37);
+        assert!(encoded(&widest).len() <= STOPPED_ENTRY_MAX);
+        let full = StandingDown::State(widest_state(widest, MEMBER_STOPPED_MAX));
+        assert_eq!(
+            decode_frame::<StandingDown>(&encode_frame(&full).unwrap()).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn a_scope_without_since_decodes_as_zero() {
+        let fields = vec![
+            ("uid", Value::from(1000)),
+            ("agent", Value::Null),
+            ("task", Value::Null),
+        ];
+        let read: WorkScope = ciborium::from_reader(encoded(&map(fields)).as_slice()).unwrap();
+        assert_eq!(read.since, 0);
+        assert_eq!(read, scope(1000, None, None));
+        let stamped = WorkScope {
+            since: u64::MAX,
+            ..scope(1000, None, None)
+        };
+        let back: WorkScope = ciborium::from_reader(encoded(&stamped).as_slice()).unwrap();
+        assert_eq!(back, stamped);
     }
 
     #[test]
@@ -477,6 +552,10 @@ mod tests {
         for other in [
             Resource::Agent("a".repeat(32)),
             Resource::User(u32::MAX),
+            Resource::UserWork {
+                uid: u32::MAX,
+                through: u64::MAX,
+            },
             Resource::Site,
         ] {
             assert!(encoded(&other).len() <= encoded(&entry).len(), "{other:?}");
@@ -672,6 +751,10 @@ mod tests {
                     Resource::Task(run(T, 4)),
                     Resource::Agent("hobi".into()),
                     Resource::User(1000),
+                    Resource::UserWork {
+                        uid: 1000,
+                        through: 9,
+                    },
                     Resource::Site,
                 ],
             }),

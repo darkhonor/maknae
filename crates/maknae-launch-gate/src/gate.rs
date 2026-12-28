@@ -9,8 +9,8 @@ use maknae_io::IoError;
 use maknae_proto::desired::{ApplyFailure, Resource, State as StopState, WorkScope, APPLY_WITHIN};
 use maknae_proto::launch::{
     CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA256, IMAGE_CREDENTIAL,
-    IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, STDIN_SHA256, SUBJECT_UID,
-    VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
+    IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, SINCE, STDIN_SHA256,
+    SUBJECT_UID, VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
 };
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{
@@ -127,13 +127,18 @@ impl CutHandle {
     }
 }
 
-/// Holds one of the gate's [`MAX_CONCURRENT_LAUNCHES`] places until it is dropped.
+/// Each launch holding one of the gate's [`MAX_CONCURRENT_LAUNCHES`] places, with its `since`.
+type Places = watch::Sender<BTreeMap<InvocationId, u64>>;
+
+/// Holds one of the gate's places until it is dropped.
 #[derive(Debug)]
-struct Place(Arc<watch::Sender<usize>>);
+struct Place(Arc<Places>, InvocationId);
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.send_modify(|n| *n -= 1);
+        self.0.send_modify(|held| {
+            held.remove(&self.1);
+        });
     }
 }
 
@@ -160,6 +165,7 @@ struct Running {
     #[cfg(any(test, feature = "test-support"))]
     task: Option<TaskId>,
     deadline: u64,
+    since: u64,
     cut: watch::Sender<Option<Cut>>,
 }
 
@@ -201,8 +207,9 @@ impl Journal {
 /// waits behind a launch's fsync.
 struct State {
     running: BTreeMap<InvocationId, Running>,
-    /// Launches already cut and not yet finished, which a [`Cut::Isolated`] still reaches.
-    stopping: BTreeMap<InvocationId, watch::Sender<Option<Cut>>>,
+    /// Launches already cut and not yet finished, with their `since`, which a [`Cut::Isolated`]
+    /// still reaches.
+    stopping: BTreeMap<InvocationId, (u64, watch::Sender<Option<Cut>>)>,
     launchers: BTreeMap<LauncherId, LauncherState>,
     stops: StopSet,
     journal: Journal,
@@ -210,7 +217,7 @@ struct State {
 
 impl State {
     fn stop_where(&mut self, why: Cut, stop: impl Fn(&InvocationId, &Running) -> bool) {
-        self.stopping.retain(|_, cut| !cut.is_closed());
+        self.stopping.retain(|_, (_, cut)| !cut.is_closed());
         let ids: Vec<InvocationId> = self
             .running
             .iter()
@@ -222,7 +229,7 @@ impl State {
                 self.journal
                     .note(|o| o.exits.push((id, LaunchExit::Stopped)));
                 r.cut.send_replace(Some(why));
-                self.stopping.insert(id, r.cut);
+                self.stopping.insert(id, (r.since, r.cut));
             }
         }
     }
@@ -231,7 +238,7 @@ impl State {
     /// ending under an ordinary cut to it.
     fn isolate_where(&mut self, isolate: impl Fn(&InvocationId) -> bool) {
         self.stop_where(Cut::Isolated, |id, _| isolate(id));
-        for (_, cut) in self.stopping.iter().filter(|(id, _)| isolate(id)) {
+        for (_, (_, cut)) in self.stopping.iter().filter(|(id, _)| isolate(id)) {
             cut.send_if_modified(|cut| {
                 let ordinary = *cut != Some(Cut::Isolated);
                 *cut = Some(Cut::Isolated);
@@ -275,7 +282,7 @@ pub struct Gate {
     trust_domain: String,
     uid: u32,
     clock: Clock,
-    places: Arc<watch::Sender<usize>>,
+    places: Arc<Places>,
     applied: watch::Sender<bool>,
     seen: Mutex<FileState>,
     state: Mutex<State>,
@@ -348,7 +355,7 @@ impl Gate {
             trust_domain: trust_domain.to_owned(),
             uid,
             clock,
-            places: Arc::new(watch::Sender::new(0)),
+            places: Arc::new(watch::Sender::new(BTreeMap::new())),
             applied: watch::Sender::new(applied),
             seen: Mutex::new(seen),
             state: Mutex::new(State {
@@ -480,6 +487,9 @@ impl Gate {
         if signed_int(signed, SUBJECT_UID) != Some(uid) {
             return Err(Refusal::NotMine);
         }
+        let since = signed_int(signed, SINCE)
+            .and_then(|s| u64::try_from(s).ok())
+            .unwrap_or(0);
         if signed.params.contains_key(WORKSPACE_ROOT) && !same_directory(signed, workspace) {
             return Err(Refusal::WorkspaceMismatch);
         }
@@ -488,15 +498,17 @@ impl Gate {
         }
         let place = {
             let st = self.lock();
-            self.not_stopped(&st)?;
+            self.not_stopped(&st, since)?;
             match st.cut(reg) {
                 true => None,
-                false if *self.places.borrow() >= MAX_CONCURRENT_LAUNCHES => {
+                false if self.places.borrow().len() >= MAX_CONCURRENT_LAUNCHES => {
                     return Err(Refusal::Busy);
                 }
                 false => {
-                    self.places.send_modify(|n| *n += 1);
-                    Some(Place(Arc::clone(&self.places)))
+                    self.places.send_modify(|held| {
+                        held.insert(invocation, since);
+                    });
+                    Some(Place(Arc::clone(&self.places), invocation))
                 }
             }
         };
@@ -529,7 +541,7 @@ impl Gate {
                 _place: None,
             });
         };
-        self.not_stopped(&st)?;
+        self.not_stopped(&st, since)?;
         match (self.clock)() {
             Some(now) if deadline > now => {}
             Some(_) => return Err(Refusal::Expired),
@@ -548,6 +560,7 @@ impl Gate {
                     _ => None,
                 },
                 deadline,
+                since,
                 cut: tx,
             },
         );
@@ -561,8 +574,8 @@ impl Gate {
 
     /// Refuses while no first stop state has been applied, or while one covers this gate's uid;
     /// checked before the seen id is published and again after.
-    fn not_stopped(&self, st: &State) -> Result<(), Refusal> {
-        match !*self.applied.borrow() || st.stops.refusing(&self.scope()).is_some() {
+    fn not_stopped(&self, st: &State, since: u64) -> Result<(), Refusal> {
+        match !*self.applied.borrow() || st.stops.refusing(&self.scope(since)).is_some() {
             true => Err(Refusal::Stopped),
             false => Ok(()),
         }
@@ -615,12 +628,14 @@ impl Gate {
         }
     }
 
-    /// What a person's helper runs is the gate's uid, for no agent and no task.
-    fn scope(&self) -> WorkScope {
+    /// What a person's helper runs is the gate's uid, for no agent and no task, stamped at the
+    /// obligation's `since`.
+    fn scope(&self, since: u64) -> WorkScope {
         WorkScope {
             uid: self.uid,
             agent: None,
             task: None,
+            since,
         }
     }
 
@@ -642,21 +657,27 @@ impl Gate {
     }
 
     fn cut_covered(&self, st: &mut State) -> usize {
-        if st.stops.cutting(&self.scope()).is_none() {
-            return 0;
-        }
-        let cut = st.running.len();
-        st.isolate_where(|_| true);
+        let covered = |since| st.stops.cutting(&self.scope(since)).is_some();
+        let cut = st.running.values().filter(|r| covered(r.since)).count();
+        let reached: std::collections::BTreeSet<InvocationId> = st
+            .running
+            .iter()
+            .map(|(id, r)| (id, r.since))
+            .chain(st.stopping.iter().map(|(id, (since, _))| (id, *since)))
+            .filter(|(_, since)| covered(*since))
+            .map(|(id, _)| *id)
+            .collect();
+        st.isolate_where(|id| reached.contains(id));
         cut
     }
 
     /// The launches the stops in force cover that still hold their place.
     pub fn covered_running(&self) -> usize {
         let st = self.lock();
-        match st.stops.cutting(&self.scope()) {
-            Some(_) => *self.places.borrow(),
-            None => 0,
-        }
+        let held = self.places.borrow();
+        held.values()
+            .filter(|since| st.stops.cutting(&self.scope(**since)).is_some())
+            .count()
     }
 
     /// Whether every covered launch ended within [`APPLY_WITHIN`].
@@ -1234,6 +1255,67 @@ mod tests {
             let after = go(&g, 1, 3, &next, &bare(&next)).unwrap();
             assert!(ran(&g, &after), "a release admits at once: {stop:?}");
         }
+    }
+
+    fn stamped(r: &Rig, id: u8, since: u64) -> WireObligation {
+        let mut ob = r.unsigned(id, None);
+        ob.params
+            .insert(SINCE.into(), WireAttr::Int(i64::try_from(since).unwrap()));
+        r.sign(ob)
+    }
+
+    #[test]
+    fn a_user_work_entry_cuts_the_launch_begun_before_it_and_admits_one_begun_after() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let (before, at, unstamped) = (stamped(&r, 1, 4), stamped(&r, 2, 5), r.signed(3, None));
+        let before = go(&g, 1, 1, &before, &bare(&before)).unwrap();
+        let at = go(&g, 1, 2, &at, &bare(&at)).unwrap();
+        let unstamped = go(&g, 1, 3, &unstamped, &bare(&unstamped)).unwrap();
+        let after = stamped(&r, 4, 6);
+        let after = go(&g, 1, 4, &after, &bare(&after)).unwrap();
+        let stop = Resource::UserWork {
+            uid: maknae_io::effective_uid(),
+            through: 5,
+        };
+        assert_eq!(g.replace_stops(vec![stop.clone()]), 3);
+        for cut in [&before, &at, &unstamped] {
+            assert_eq!(cut.cut.now(), Some(Cut::Isolated));
+        }
+        assert_eq!(after.cut.now(), None);
+        assert!(ran(&g, &after));
+        assert_eq!(g.covered_running(), 3, "a cut launch runs until it ends");
+        let late = stamped(&r, 5, 5);
+        assert_eq!(
+            go(&g, 1, 5, &late, &bare(&late)).unwrap_err(),
+            Refusal::Stopped
+        );
+        let new = stamped(&r, 6, 6);
+        assert!(ran(&g, &go(&g, 1, 6, &new, &bare(&new)).unwrap()));
+        drop((before, at, unstamped));
+        assert_eq!(g.covered_running(), 0);
+        assert_eq!(g.replace_stops(vec![stop]), 0, "nothing left to cut");
+        assert!(ran(&g, &after));
+    }
+
+    #[test]
+    fn a_user_work_entry_isolates_a_launch_already_ending_under_an_ordinary_cut_only_if_it_covers_it(
+    ) {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let (old, new) = (stamped(&r, 1, 2), stamped(&r, 2, 9));
+        let old = go(&g, 1, 1, &old, &bare(&old)).unwrap();
+        let new = go(&g, 1, 2, &new, &bare(&new)).unwrap();
+        g.stop_all(launcher(1), LaunchSeq(2));
+        assert_eq!(old.cut.now(), Some(Cut::Stopped));
+        assert_eq!(new.cut.now(), Some(Cut::Stopped));
+        let stop = Resource::UserWork {
+            uid: maknae_io::effective_uid(),
+            through: 2,
+        };
+        assert_eq!(g.replace_stops(vec![stop]), 0, "neither is running");
+        assert_eq!(old.cut.now(), Some(Cut::Isolated));
+        assert_eq!(new.cut.now(), Some(Cut::Stopped));
     }
 
     #[test]

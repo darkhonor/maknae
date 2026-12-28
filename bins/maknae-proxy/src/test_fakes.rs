@@ -87,6 +87,7 @@ pub(crate) fn a_person() -> maknae_proto::desired::WorkScope {
         uid: 1000,
         agent: None,
         task: None,
+        since: 0,
     }
 }
 

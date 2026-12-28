@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 
 use maknae_config::AgentId;
-use maknae_graph::control::{Cause, ComponentState, ControlLayer, CutEntry};
+use maknae_graph::control::{Cause, ComponentState, ControlLayer, CutEntry, PersonStop};
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 
 use super::project::Projection;
-use super::{resource_name, Backlog, Component, Cut};
+use super::{resource_name, Backlog, Component, Cut, PersonEntry};
 use crate::task::{Contained, CutCause};
 use crate::task_store::StoreError;
 
@@ -32,7 +32,8 @@ pub(crate) struct Unsaved {
 pub(crate) trait ControlSource: Send + Sync {
     /// `None` when every change it holds is saved.
     fn layer(&self) -> Option<Unsaved>;
-    fn saved(&self, version: u64);
+    /// What was read at `version` is durable in the store at `revision`.
+    fn saved(&self, version: u64, revision: u64);
 }
 
 pub(crate) trait ControlStore: Send + Sync {
@@ -58,6 +59,9 @@ pub(crate) struct Loaded {
     pub(crate) ordinal: u64,
     pub(crate) generations: u64,
     pub(crate) held: BTreeSet<Component>,
+    pub(crate) work: BTreeMap<u32, PersonEntry>,
+    /// The store's revision at open; not part of the layer.
+    pub(crate) revision: u64,
 }
 
 pub(crate) fn cause_of(c: CutCause) -> Cause {
@@ -155,8 +159,15 @@ fn member_resource(entry: &str) -> Result<Option<Resource>, String> {
     if let Some(a) = entry.strip_prefix("agent ") {
         return Ok(Some(Resource::Agent(agent(a)?.as_str().to_owned())));
     }
-    if let Some(uid) = entry.strip_prefix("user ") {
-        return Ok(uid.parse().ok().map(Resource::User));
+    if let Some(rest) = entry.strip_prefix("user ") {
+        return Ok(match rest.split_once(" through ") {
+            Some((uid, through)) => uid
+                .parse()
+                .ok()
+                .zip(through.parse().ok())
+                .map(|(uid, through)| Resource::UserWork { uid, through }),
+            None => rest.parse().ok().map(Resource::User),
+        });
     }
     Ok(match entry {
         "site" => Some(Resource::Site),
@@ -227,7 +238,8 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
         .held
         .iter()
         .chain(loaded.cuts.values().flat_map(|cut| cut.owed.iter()))
-        .chain(loaded.backlog.0.iter().map(|(c, _)| c));
+        .chain(loaded.backlog.0.iter().map(|(c, _)| c))
+        .chain(loaded.work.values().flat_map(|e| e.owed.iter()));
     for c in owing {
         components.entry(c.name()).or_insert_with(|| state(c, None));
     }
@@ -254,7 +266,18 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
             .iter()
             .map(|(c, a)| (c.name(), a.as_str().to_owned()))
             .collect(),
-        person_stops: BTreeMap::new(),
+        person_stops: loaded
+            .work
+            .iter()
+            .map(|(uid, e)| {
+                let stop = PersonStop {
+                    through: e.through,
+                    retire_at: e.retire_at,
+                    owed: names(&e.owed),
+                };
+                (*uid, stop)
+            })
+            .collect(),
     }
 }
 
@@ -310,6 +333,14 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
         );
         loaded.backlog.0.insert(entry);
     }
+    for (uid, p) in &layer.person_stops {
+        let entry = PersonEntry {
+            through: p.through,
+            retire_at: p.retire_at,
+            owed: components(&p.owed).map_err(refused)?,
+        };
+        loaded.work.insert(*uid, entry);
+    }
     Ok(loaded)
 }
 
@@ -330,6 +361,7 @@ pub struct MemInner {
     commits: std::sync::Mutex<Vec<Initiator>>,
     attempts: std::sync::Mutex<Vec<tokio::time::Instant>>,
     writing: std::sync::Mutex<()>,
+    revision: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(any(test, feature = "hermetic-test-seam"))]
@@ -372,6 +404,11 @@ impl MemControl {
         }
     }
 
+    /// The revision of the last commit stored, as a graph store counts it.
+    pub fn revision(&self) -> u64 {
+        self.0.revision.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The initiator of each transition stored, in order.
     pub fn commits(&self) -> Vec<Initiator> {
         locked(&self.0.commits).clone()
@@ -386,7 +423,10 @@ impl MemControl {
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 impl ControlStore for MemControl {
     fn load(&self) -> Result<Loaded, StoreError> {
-        loaded(&self.layer())
+        Ok(Loaded {
+            revision: self.revision(),
+            ..loaded(&self.layer())?
+        })
     }
 
     fn serve(&self, source: Weak<dyn ControlSource>) {
@@ -419,7 +459,11 @@ impl ControlStore for MemControl {
         }
         *locked(&self.0.layer) = unsaved.layer;
         locked(&self.0.commits).push(unsaved.by);
-        source.saved(unsaved.version);
+        let revision = 1 + self
+            .0
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        source.saved(unsaved.version, revision);
         Ok(())
     }
 }
@@ -519,6 +563,10 @@ mod tests {
                             Resource::Task(run(1, 2)),
                             Resource::Agent("hobi".into()),
                             Resource::User(u32::MAX),
+                            Resource::UserWork {
+                                uid: u32::MAX,
+                                through: u64::MAX,
+                            },
                             Resource::Site,
                         ]
                         .into(),
@@ -547,7 +595,17 @@ mod tests {
             backlog: Backlog([(Component::Egress, hobi)].into()),
             ordinal: 4,
             generations: 11,
+            work: [(
+                1000,
+                PersonEntry {
+                    through: 3,
+                    retire_at: 86_400_000,
+                    owed: [Component::PersonHelper(1000), Component::Proxy].into(),
+                },
+            )]
+            .into(),
             held: all,
+            revision: 0,
         }
     }
 
@@ -559,7 +617,8 @@ mod tests {
                 &a.backlog,
                 a.ordinal,
                 a.generations,
-                &a.held
+                &a.held,
+                &a.work
             ),
             (
                 &b.components,
@@ -567,7 +626,8 @@ mod tests {
                 &b.backlog,
                 b.ordinal,
                 b.generations,
-                &b.held
+                &b.held,
+                &b.work
             )
         );
     }

@@ -165,6 +165,7 @@ fn scope(run: TaskRun) -> WorkScope {
         uid: u32::MAX,
         agent: Some(ME.to_owned()),
         task: Some(run),
+        since: 0,
     }
 }
 

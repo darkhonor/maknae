@@ -50,12 +50,31 @@ impl Projection {
         self.covering(agent, None)
     }
 
+    /// Whether a component holding this has cut the work `uid` began at or before `through`.
+    pub(crate) fn stops_person(&self, uid: u32, through: u64) -> bool {
+        let scope = WorkScope {
+            uid,
+            agent: None,
+            task: None,
+            since: through,
+        };
+        match self {
+            Projection::Agent(_) => false,
+            Projection::Member(set) => scope
+                .covering(&set.iter().cloned().collect::<Vec<_>>())
+                .is_some(),
+        }
+    }
+
     fn covering(&self, agent: &AgentId, task: Option<TaskRun>) -> bool {
         let entries: Vec<Resource> = match self {
             Projection::Agent(set) => set.iter().map(|r| r.for_member(agent.as_str())).collect(),
             Projection::Member(set) => set
                 .iter()
-                .filter(|r| !matches!(r, Resource::User(_)))
+                .filter(|r| match r {
+                    Resource::User(_) | Resource::UserWork { .. } => false,
+                    Resource::Task(_) | Resource::Agent(_) | Resource::Site => true,
+                })
                 .cloned()
                 .collect(),
         };
@@ -63,6 +82,7 @@ impl Projection {
             uid: 0,
             agent: Some(agent.as_str().to_owned()),
             task,
+            since: 0,
         };
         scope.covering(&entries).is_some()
     }
@@ -80,7 +100,7 @@ pub(crate) fn routes_agent(to: &Component, agent: &AgentId) -> bool {
 
 /// Whether `to` is told of a person's work: the people's runner, that person's helper,
 /// egress and the proxy.
-fn routes_person(to: &Component, uid: u32) -> bool {
+pub(crate) fn routes_person(to: &Component, uid: u32) -> bool {
     match to {
         Component::PersonHelper(u) => *u == uid,
         Component::Runner(Audience::People) | Component::Egress | Component::Proxy => true,
@@ -90,7 +110,14 @@ fn routes_person(to: &Component, uid: u32) -> bool {
     }
 }
 
-pub fn project(facts: &StopFacts, cuts: &[Cut], backlog: &Backlog, to: &Component) -> Projection {
+/// `work` is each person's stop held, by uid, at its `through`.
+pub fn project(
+    facts: &StopFacts,
+    cuts: &[Cut],
+    backlog: &Backlog,
+    work: &BTreeMap<u32, u64>,
+    to: &Component,
+) -> Projection {
     match to {
         Component::Agent { agent, .. } => {
             Projection::Agent(agent_projection(facts, cuts, backlog, to, agent))
@@ -99,7 +126,7 @@ pub fn project(facts: &StopFacts, cuts: &[Cut], backlog: &Backlog, to: &Componen
         | Component::Runner(_)
         | Component::PersonHelper(_)
         | Component::Egress
-        | Component::Proxy => Projection::Member(member_projection(facts, cuts, backlog, to)),
+        | Component::Proxy => Projection::Member(member_projection(facts, cuts, backlog, work, to)),
     }
 }
 
@@ -144,6 +171,7 @@ fn member_projection(
     facts: &StopFacts,
     cuts: &[Cut],
     backlog: &Backlog,
+    work: &BTreeMap<u32, u64>,
     to: &Component,
 ) -> BTreeSet<Resource> {
     let mut tasks: BTreeMap<AgentId, BTreeSet<TaskRun>> = BTreeMap::new();
@@ -179,10 +207,19 @@ fn member_projection(
         .copied()
         .filter(|u| routes_person(to, *u))
         .collect();
+    let stopped: Vec<Resource> = work
+        .iter()
+        .filter(|(uid, _)| routes_person(to, **uid))
+        .map(|(uid, through)| Resource::UserWork {
+            uid: *uid,
+            through: *through,
+        })
+        .collect();
     let len = |tasks: &BTreeMap<AgentId, BTreeSet<TaskRun>>, whole: &BTreeSet<AgentId>| {
         tasks.values().map(BTreeSet::len).sum::<usize>()
             + whole.len()
             + people.len()
+            + stopped.len()
             + usize::from(facts.site)
     };
     while len(&tasks, &whole) > MEMBER_STOPPED_MAX {
@@ -207,6 +244,7 @@ fn member_projection(
             .map(|a| Resource::Agent(a.as_str().to_owned())),
     );
     set.extend(people.into_iter().map(Resource::User));
+    set.extend(stopped);
     if facts.site {
         set.insert(Resource::Site);
     }
@@ -281,7 +319,7 @@ mod tests {
             run: 1,
         };
         for to in every_component() {
-            let got = project(&facts, &[], &Backlog::default(), &to);
+            let got = project(&facts, &[], &Backlog::default(), &BTreeMap::new(), &to);
             let told = match (&to, &got) {
                 (Component::Agent { .. }, Projection::Agent(set)) => {
                     set.contains(&AgentResource::Task(run))
@@ -303,6 +341,7 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Helper {
                 agent: id("jin"),
                 uid: UID,
@@ -312,13 +351,131 @@ mod tests {
     }
 
     #[test]
+    fn a_persons_stop_reaches_the_peoples_runner_their_helper_egress_and_the_proxy_and_no_agents_component(
+    ) {
+        let work = BTreeMap::from([(1000, 7)]);
+        let entry = Resource::UserWork {
+            uid: 1000,
+            through: 7,
+        };
+        for to in every_component() {
+            let got = project(&StopFacts::default(), &[], &Backlog::default(), &work, &to);
+            let told = match &got {
+                Projection::Member(set) => {
+                    assert!(set.iter().all(|r| *r == entry), "{set:?}");
+                    set.contains(&entry)
+                }
+                Projection::Agent(set) => {
+                    assert!(set.is_empty(), "{set:?}");
+                    false
+                }
+            };
+            let want = matches!(
+                to,
+                Component::Runner(Audience::People)
+                    | Component::PersonHelper(1000)
+                    | Component::Egress
+                    | Component::Proxy
+            );
+            assert_eq!(told, want, "{to:?}");
+        }
+        let other = project(
+            &StopFacts::default(),
+            &[],
+            &Backlog::default(),
+            &work,
+            &Component::PersonHelper(1001),
+        );
+        assert_eq!(member(other), BTreeSet::new(), "another person's helper");
+    }
+
+    #[test]
+    fn an_agent_is_not_covered_by_a_persons_stop_of_either_kind() {
+        let held = Projection::Member(
+            [0, 1000]
+                .into_iter()
+                .flat_map(|uid| {
+                    [
+                        Resource::User(uid),
+                        Resource::UserWork {
+                            uid,
+                            through: u64::MAX,
+                        },
+                    ]
+                })
+                .collect(),
+        );
+        assert!(!held.stops_agent(&id("hobi")));
+        let cut = Cut {
+            ordinal: 0,
+            run: TaskRun {
+                task: task(1),
+                run: 1,
+            },
+            agent: id("hobi"),
+            cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
+            owed: BTreeSet::new(),
+        };
+        assert!(!held.covers(&cut));
+        assert!(held.stops_person(1000, u64::MAX));
+    }
+
+    #[test]
+    fn a_projection_stops_a_persons_work_through_what_it_holds_for_them() {
+        let work = |through| Projection::Member([Resource::UserWork { uid: 1000, through }].into());
+        assert!(work(7).stops_person(1000, 7));
+        assert!(work(8).stops_person(1000, 7));
+        assert!(!work(6).stops_person(1000, 7), "an earlier stop");
+        assert!(!work(7).stops_person(1001, 7), "another person");
+        let contained = Projection::Member([Resource::User(1000)].into());
+        assert!(contained.stops_person(1000, u64::MAX));
+        assert!(Projection::Member([Resource::Site].into()).stops_person(1000, 7));
+        assert!(!Projection::Member(BTreeSet::new()).stops_person(1000, 0));
+        let agent = Projection::Agent([AgentResource::Site].into());
+        assert!(
+            !agent.stops_person(1000, 0),
+            "an agent holds no person's stop"
+        );
+    }
+
+    #[test]
+    fn a_persons_stop_counts_toward_a_members_cap() {
+        let facts = StopFacts {
+            held: held("hobi", 0..MEMBER_STOPPED_MAX as u32 - 1),
+            ..StopFacts::default()
+        };
+        let work = BTreeMap::from([(1000, 7)]);
+        let got = member(project(
+            &facts,
+            &[],
+            &Backlog::default(),
+            &work,
+            &Component::Egress,
+        ));
+        assert_eq!(got.len(), MEMBER_STOPPED_MAX);
+        let two = BTreeMap::from([(1000, 7), (1001, 7)]);
+        let got = member(project(
+            &facts,
+            &[],
+            &Backlog::default(),
+            &two,
+            &Component::Egress,
+        ));
+        assert!(
+            got.contains(&Resource::Agent("hobi".into())),
+            "{}",
+            got.len()
+        );
+    }
+
+    #[test]
     fn a_contained_person_reaches_the_peoples_runner_their_helper_egress_and_the_proxy() {
         let facts = StopFacts {
             people: [1000].into(),
             ..StopFacts::default()
         };
         for to in every_component() {
-            let got = project(&facts, &[], &Backlog::default(), &to);
+            let got = project(&facts, &[], &Backlog::default(), &BTreeMap::new(), &to);
             let told = match &got {
                 Projection::Member(set) => set.contains(&Resource::User(1000)),
                 Projection::Agent(set) => {
@@ -339,6 +496,7 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::PersonHelper(1001),
         );
         assert_eq!(member(other), BTreeSet::new(), "another person's helper");
@@ -354,6 +512,7 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Agent {
                 agent: id("hobi"),
                 uid: UID,
@@ -364,6 +523,7 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Agent {
                 agent: id("jin"),
                 uid: UID,
@@ -379,7 +539,13 @@ mod tests {
             Component::Egress,
             Component::Proxy,
         ] {
-            let got = member(project(&facts, &[], &Backlog::default(), &to));
+            let got = member(project(
+                &facts,
+                &[],
+                &Backlog::default(),
+                &BTreeMap::new(),
+                &to,
+            ));
             assert_eq!(got, [Resource::Agent("hobi".into())].into(), "{to:?}");
         }
         for to in [
@@ -391,7 +557,13 @@ mod tests {
             },
         ] {
             assert_eq!(
-                member(project(&facts, &[], &Backlog::default(), &to)),
+                member(project(
+                    &facts,
+                    &[],
+                    &Backlog::default(),
+                    &BTreeMap::new(),
+                    &to
+                )),
                 BTreeSet::new(),
                 "{to:?}"
             );
@@ -410,7 +582,7 @@ mod tests {
                 _ => Projection::Member([Resource::Site].into()),
             };
             assert_eq!(
-                project(&facts, &[], &Backlog::default(), &to),
+                project(&facts, &[], &Backlog::default(), &BTreeMap::new(), &to),
                 want,
                 "{to:?}"
             );
@@ -435,6 +607,7 @@ mod tests {
             &facts,
             std::slice::from_ref(&cut),
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert_eq!(egress, [Resource::Task(run)].into());
@@ -442,6 +615,7 @@ mod tests {
             &facts,
             &[cut],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Proxy,
         ));
         assert_eq!(proxy, BTreeSet::new());
@@ -463,19 +637,32 @@ mod tests {
             .into(),
         );
         let facts = StopFacts::default();
-        let proxy = member(project(&facts, &[], &backlog, &Component::Proxy));
+        let proxy = member(project(
+            &facts,
+            &[],
+            &backlog,
+            &BTreeMap::new(),
+            &Component::Proxy,
+        ));
         assert_eq!(proxy, [Resource::Agent("hobi".into())].into());
         let own = project(
             &facts,
             &[],
             &backlog,
+            &BTreeMap::new(),
             &Component::Agent {
                 agent: id("hobi"),
                 uid: UID,
             },
         );
         assert_eq!(own, Projection::Agent([AgentResource::Agent].into()));
-        let egress = member(project(&facts, &[], &backlog, &Component::Egress));
+        let egress = member(project(
+            &facts,
+            &[],
+            &backlog,
+            &BTreeMap::new(),
+            &Component::Egress,
+        ));
         assert_eq!(egress, BTreeSet::new());
     }
 
@@ -489,7 +676,7 @@ mod tests {
             agent: id("hobi"),
             uid: UID,
         };
-        match project(&at_cap, &[], &Backlog::default(), &to) {
+        match project(&at_cap, &[], &Backlog::default(), &BTreeMap::new(), &to) {
             Projection::Agent(set) => assert_eq!(set.len(), AGENT_STOPPED_MAX),
             other => panic!("{other:?}"),
         }
@@ -499,7 +686,7 @@ mod tests {
             ..StopFacts::default()
         };
         assert_eq!(
-            project(&past, &[], &Backlog::default(), &to),
+            project(&past, &[], &Backlog::default(), &BTreeMap::new(), &to),
             Projection::Agent([AgentResource::Agent, AgentResource::Site].into())
         );
     }
@@ -517,6 +704,7 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert!(
@@ -542,6 +730,7 @@ mod tests {
             &at_cap,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert_eq!(
@@ -566,6 +755,7 @@ mod tests {
             &people,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert_eq!(got, [Resource::Site].into());
@@ -580,6 +770,7 @@ mod tests {
             &mixed,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert_eq!(got, [Resource::Site].into());
@@ -587,13 +778,20 @@ mod tests {
             people: (0..MEMBER_STOPPED_MAX as u32).collect(),
             ..StopFacts::default()
         };
-        let got = member(project(&fits, &[], &Backlog::default(), &Component::Egress));
+        let got = member(project(
+            &fits,
+            &[],
+            &Backlog::default(),
+            &BTreeMap::new(),
+            &Component::Egress,
+        ));
         assert_eq!(got.len(), MEMBER_STOPPED_MAX, "at the cap");
         assert!(!got.contains(&Resource::Site));
         let elsewhere = member(project(
             &people,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Helper {
                 agent: id("hobi"),
                 uid: UID,
@@ -622,6 +820,7 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert_eq!(got, [Resource::Site].into(), "from task entries");
@@ -634,6 +833,7 @@ mod tests {
             &StopFacts::default(),
             &[],
             &backlog,
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert_eq!(got, [Resource::Site].into(), "from a backlog");
@@ -647,6 +847,7 @@ mod tests {
             &StopFacts::default(),
             &[],
             &one_short,
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert_eq!(got.len(), MEMBER_STOPPED_MAX);
@@ -665,6 +866,7 @@ mod tests {
             &facts,
             &[],
             &Backlog::default(),
+            &BTreeMap::new(),
             &Component::Egress,
         ));
         assert!(

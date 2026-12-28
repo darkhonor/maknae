@@ -2121,6 +2121,7 @@ async fn intake_reach(port: u16, opened_to: &str) -> maknae_proto::ReachReply {
             uid: maknae_io::effective_uid(),
             agent: None,
             task: None,
+            since: 0,
         },
     )
     .unwrap();

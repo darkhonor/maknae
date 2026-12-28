@@ -658,6 +658,10 @@ impl CutLog for Stalls {
     fn reported(&self, agent: &AgentId, task: TaskId) {
         self.desired.reported(agent, task);
     }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.desired.stops_person(uid, since)
+    }
 }
 
 #[tokio::test]

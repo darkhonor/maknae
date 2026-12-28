@@ -3319,12 +3319,14 @@ async fn an_order_names_the_uid_agent_task_and_run_it_is_for() {
     let d = start(&w, &model);
     d.until("the report", |d| d.ended(&id)).await;
     d.stop().await;
+    let [order] = ordered(&w).try_into().unwrap();
+    let since = order.scope.since;
     let hobis = |task| WorkScope {
         uid: HOBI_UID,
         agent: Some("hobi".into()),
         task: Some(TaskRun { task, run: 1 }),
+        since,
     };
-    let [order] = ordered(&w).try_into().unwrap();
     assert_eq!(order.scope, hobis(id));
     assert_eq!(model.scopes(), [hobis(earlier), hobis(id), hobis(id)]);
 }

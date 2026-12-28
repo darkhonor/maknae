@@ -495,6 +495,7 @@ fn decide_pinned(
         workspace_root: workspace_root.to_owned(),
         task: work.task().map(|c| c.signed.task.task_id.to_string()),
         subject_uid: subject.uid,
+        since: subject.since,
         stamp: subject.stamp,
         work,
         server,
@@ -681,6 +682,7 @@ mod tests {
         let subject = SubjectFacts {
             lane: Lane::Local,
             uid,
+            since: 0,
             home: Some(Path::new(home)),
             conversation: None,
             personal: None,
@@ -1684,6 +1686,7 @@ mod tests {
             workspace_root: ROOT.into(),
             task: None,
             subject_uid: operator(),
+            since: 0,
             stamp: &Stamp::Client,
             work: Work::Uncited,
             server: None,

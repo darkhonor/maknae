@@ -1306,3 +1306,273 @@ async fn a_refused_control_commit_is_journaled_once_and_the_next_one_stores_ever
         "the acknowledgement"
     );
 }
+
+const BOB: u32 = 1000;
+const LIFE: Duration = Duration::from_secs(24 * 60 * 60);
+const LIFE_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn bobs() -> BTreeSet<Component> {
+    [
+        Component::Runner(Audience::People),
+        Component::PersonHelper(BOB),
+        Component::Egress,
+        Component::Proxy,
+    ]
+    .into()
+}
+
+fn nobody_enrolled() -> crate::enrollment::FixedEnrollment {
+    crate::enrollment::FixedEnrollment(Default::default())
+}
+
+fn stop_bob(d: &Desired, cuts: &[NewCut]) -> PersonStop {
+    let tasks = TaskStore::new();
+    d.stop_person(
+        &tasks,
+        &nobody_enrolled(),
+        BOB,
+        cuts,
+        LIFE,
+        Initiator::Person,
+    )
+}
+
+fn refresh_at(d: &Desired, now: u64) {
+    d.refresh_at(&TaskStore::new(), &nobody_enrolled(), now);
+}
+
+fn bobs_entry(d: &Desired) -> Option<PersonEntry> {
+    d.lock().work.get(&BOB).cloned()
+}
+
+fn stored_entry(mem: &MemControl) -> Option<maknae_graph::control::PersonStop> {
+    mem.layer().person_stops.get(&BOB).cloned()
+}
+
+fn at(ms: u64) -> WallClock {
+    Arc::new(move || ms)
+}
+
+fn apply_all(d: &Desired, to: &BTreeSet<Component>) {
+    for c in to {
+        d.acknowledged(c, &through(d, c));
+    }
+}
+
+#[test]
+fn work_accepted_after_the_stop_is_stamped_past_it() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    d.save().unwrap();
+    let before = d.since();
+    assert_eq!(before, mem.revision());
+    let stop = stop_bob(&d, &[]);
+    assert_eq!(stop.through, before);
+    assert_eq!(d.since(), stop.through, "read before the commit persists");
+    d.save().unwrap();
+    assert_eq!(d.since(), stop.through + 1, "read after the commit");
+    assert_eq!(d.since(), mem.revision());
+}
+
+#[test]
+fn a_commit_read_before_the_entry_does_not_stamp_past_it() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    let unsaved = d.layer().unwrap();
+    let stop = stop_bob(&d, &[]);
+    d.saved(unsaved.version, 7);
+    assert_eq!(d.since(), stop.through, "a layer without the entry");
+    d.save().unwrap();
+    assert_eq!(d.since(), mem.revision());
+}
+
+#[test]
+fn a_restart_keeps_a_persons_stop_and_who_owes_it() {
+    let (mem, d) = fresh();
+    d.set_clock(at(5_000));
+    d.reconcile(bobs());
+    let stop = stop_bob(&d, &[]);
+    d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
+    d.save().unwrap();
+    let again = open(&mem, EPOCH + 1);
+    let mut owed = bobs();
+    owed.remove(&Component::Egress);
+    assert_eq!(
+        bobs_entry(&again),
+        Some(PersonEntry {
+            through: stop.through,
+            retire_at: 5_000 + LIFE_MS,
+            owed,
+        })
+    );
+    assert_eq!(again.since(), mem.revision());
+    let work = Resource::UserWork {
+        uid: BOB,
+        through: stop.through,
+    };
+    assert!(again.lock().kernel().contains(&work));
+}
+
+#[test]
+fn the_entry_stays_in_the_graph_until_every_member_has_applied_and_its_retire_time_has_passed() {
+    let (mem, d) = fresh();
+    d.set_clock(at(1_000));
+    d.reconcile(bobs());
+    stop_bob(&d, &[]);
+    d.save().unwrap();
+    let retire_at = 1_000 + LIFE_MS;
+    let mut owing = bobs();
+    owing.remove(&Component::Proxy);
+    apply_all(&d, &owing);
+    refresh_at(&d, retire_at + 1);
+    d.save().unwrap();
+    assert!(stored_entry(&mem).is_some(), "the proxy has not applied");
+    d.acknowledged(&Component::Proxy, &through(&d, &Component::Proxy));
+    d.save().unwrap();
+    assert!(stored_entry(&mem).is_some_and(|e| e.owed.is_empty()));
+    refresh_at(&d, retire_at);
+    d.save().unwrap();
+    assert!(
+        stored_entry(&mem).is_some(),
+        "its retire time has not passed"
+    );
+    let commits = mem.commits().len();
+    refresh_at(&d, retire_at + 1);
+    d.save().unwrap();
+    assert_eq!(stored_entry(&mem), None);
+    assert_eq!(mem.commits()[commits..], [Initiator::Kernel]);
+    let (_, egress) = state(&d, &Component::Egress);
+    assert!(egress.is_empty(), "{egress:?}");
+}
+
+#[test]
+fn a_restarted_kernel_keeps_an_applied_entry_until_its_stored_retire_time() {
+    let (mem, d) = fresh();
+    d.set_clock(at(1_000));
+    d.reconcile(bobs());
+    let stop = stop_bob(&d, &[]);
+    apply_all(&d, &bobs());
+    d.save().unwrap();
+    let again = open(&mem, EPOCH + 1);
+    again.reconcile(bobs());
+    let retire_at = 1_000 + LIFE_MS;
+    refresh_at(&again, retire_at);
+    again.save().unwrap();
+    assert!(stored_entry(&mem).is_some());
+    let guards = crate::desired::guard::Guards::new(
+        Arc::clone(&again),
+        Arc::new(TaskStore::new()),
+        Arc::new(nobody_enrolled()),
+    );
+    let tripped = guards.guard(BOB, None, None, stop.through).check();
+    assert_eq!(tripped, Some(crate::desired::guard::Tripped::StoppedWork));
+    refresh_at(&again, retire_at + 1);
+    again.save().unwrap();
+    assert_eq!(stored_entry(&mem), None);
+}
+
+#[test]
+fn the_retire_time_is_set_at_insert_and_only_moves_later_after_the_publish() {
+    for (first, second, want) in [(1_000, 4_000, 4_000), (4_000, 1_000, 4_000)] {
+        let (mem, d) = fresh();
+        d.reconcile(bobs());
+        let seen: Arc<std::sync::Mutex<Vec<Option<PersonEntry>>>> = Arc::default();
+        let readings = Arc::new(std::sync::Mutex::new(vec![second, first]));
+        let weak = Arc::downgrade(&d);
+        let (log, left) = (Arc::clone(&seen), Arc::clone(&readings));
+        d.set_clock(Arc::new(move || {
+            let d = weak.upgrade().unwrap();
+            log.lock().unwrap().push(bobs_entry(&d));
+            left.lock().unwrap().pop().unwrap()
+        }));
+        stop_bob(&d, &[]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0], None, "no entry before the first reading");
+        assert_eq!(
+            seen[1].as_ref().map(|e| e.retire_at),
+            Some(first + LIFE_MS),
+            "published with the first reading"
+        );
+        d.set_clock(at(0));
+        d.save().unwrap();
+        assert_eq!(
+            stored_entry(&mem).map(|e| e.retire_at),
+            Some(want + LIFE_MS),
+            "{first} then {second}"
+        );
+    }
+}
+
+#[test]
+fn the_entry_and_its_cuts_enter_together() {
+    let (mem, d) = fresh();
+    let mut held = bobs();
+    held.insert(Component::Runner(Audience::Agents));
+    d.reconcile(held);
+    d.save().unwrap();
+    let readings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let weak = Arc::downgrade(&d);
+    let (store, log) = (mem.clone(), Arc::clone(&readings));
+    d.set_clock(Arc::new(move || {
+        weak.upgrade().unwrap().save().unwrap();
+        let layer = store.layer();
+        log.lock()
+            .unwrap()
+            .push((layer.cuts.len(), layer.person_stops.contains_key(&BOB)));
+        1_000
+    }));
+    stop_bob(&d, &[cut_of("hobi", 1, 1), cut_of("jin", 2, 1)]);
+    assert_eq!(*readings.lock().unwrap(), [(0, false), (2, true)]);
+}
+
+#[test]
+fn a_dropped_component_no_longer_owes_a_persons_stop_and_an_added_one_owes_it() {
+    let (mem, d) = fresh();
+    d.set_clock(at(1_000));
+    let mut held = bobs();
+    held.remove(&Component::Proxy);
+    d.reconcile(held.clone());
+    stop_bob(&d, &[]);
+    d.reconcile(bobs());
+    assert_eq!(bobs_entry(&d).unwrap().owed, bobs(), "the proxy is added");
+    let mut applying = bobs();
+    applying.remove(&Component::PersonHelper(BOB));
+    apply_all(&d, &applying);
+    refresh_at(&d, 1_000 + LIFE_MS + 1);
+    assert!(bobs_entry(&d).is_some(), "the helper never applied");
+    d.reconcile(applying);
+    assert!(bobs_entry(&d).unwrap().owed.is_empty());
+    refresh_at(&d, 1_000 + LIFE_MS + 1);
+    d.save().unwrap();
+    assert_eq!(bobs_entry(&d), None);
+    assert_eq!(stored_entry(&mem), None);
+}
+
+#[test]
+fn a_person_stop_is_published_to_each_component_their_work_reaches_and_named_due() {
+    let (_mem, d) = fresh();
+    let mut held = bobs();
+    held.insert(Component::Runner(Audience::Agents));
+    held.insert(Component::PersonHelper(BOB + 1));
+    d.reconcile(held);
+    let stop = stop_bob(&d, &[]);
+    let work = Resource::UserWork {
+        uid: BOB,
+        through: stop.through,
+    };
+    let due: BTreeSet<Component> = stop.due.keys().cloned().collect();
+    assert_eq!(due, bobs());
+    for (c, g) in &stop.due {
+        assert_eq!(state(&d, c), (*g, vec![work.clone()]), "{c:?}");
+    }
+    for c in [
+        Component::Runner(Audience::Agents),
+        Component::PersonHelper(BOB + 1),
+    ] {
+        assert!(state(&d, &c).1.is_empty(), "{c:?}");
+    }
+    assert!(d.stops_person(BOB, stop.through));
+    assert!(!d.stops_person(BOB, stop.through + 1));
+    assert!(!d.stops_person(BOB + 1, 0));
+}

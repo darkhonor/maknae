@@ -278,7 +278,7 @@ impl<E: AuditEmit + Send + Sync + 'static> GraphWriter<E> {
                 "the control layer may not survive a crash: {e}"
             ))),
             None => {
-                source.saved(unsaved.version);
+                source.saved(unsaved.version, committed.revision);
                 Ok(())
             }
         }
@@ -362,10 +362,13 @@ impl<E: AuditEmit + Send + Sync + 'static> ControlStore for GraphControl<E> {
     fn load(&self) -> Result<Loaded, StoreError> {
         let writer = self.writer.upgrade();
         let writer = writer.ok_or_else(|| StoreError::Io("the graph writer is gone".into()))?;
-        let (graph, _) = writer.base();
+        let (graph, revision) = writer.base();
         let stored = maknae_graph::identity::extract(&graph)
             .map_err(|e| StoreError::Io(format!("the control layer cannot be read: {e}")))?;
-        crate::desired::loaded(&stored.control)
+        Ok(crate::desired::Loaded {
+            revision,
+            ..crate::desired::loaded(&stored.control)?
+        })
     }
 
     fn serve(&self, source: Weak<dyn ControlSource>) {

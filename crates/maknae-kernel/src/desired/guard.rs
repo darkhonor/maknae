@@ -18,11 +18,13 @@ use crate::task::{RunNow, TaskStore};
 /// How often a waiting guard reads again with no wake.
 pub(crate) const TASK_TICK: Duration = Duration::from_secs(1);
 
-/// What stopped a unit of work: its task's close, or a stop of the kind named.
+/// What stopped a unit of work: its task's close, a stop of the kind named, or its person's stop
+/// of the work they had begun, which is not a containment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tripped {
     Closed,
     Stopped(ResourceKind),
+    StoppedWork,
 }
 
 impl Tripped {
@@ -33,6 +35,7 @@ impl Tripped {
             Tripped::Stopped(ResourceKind::Agent) => "control-stop-agent",
             Tripped::Stopped(ResourceKind::User) => "control-stop-user",
             Tripped::Stopped(ResourceKind::Site) => "control-stop-site",
+            Tripped::StoppedWork => "control-stop-user-work",
         }
     }
 }
@@ -59,11 +62,13 @@ impl Guards {
         }
     }
 
+    /// `since` is the unit's stamp, read where its connection was accepted.
     pub(crate) fn guard(
         &self,
         uid: u32,
         agent: Option<&AgentId>,
         task: Option<&TaskStamp>,
+        since: u64,
     ) -> Guard {
         let scope = WorkScope {
             uid,
@@ -72,6 +77,7 @@ impl Guards {
                 task: t.id,
                 run: t.run,
             }),
+            since,
         };
         self.scoped(scope, task.map(|t| (t.id, t.start)))
     }
@@ -121,20 +127,22 @@ impl std::fmt::Debug for Guard {
     }
 }
 
-fn kind_of(r: &Resource) -> ResourceKind {
+fn tripped_by(r: &Resource) -> Tripped {
     match r {
-        Resource::Task(_) => ResourceKind::Task,
-        Resource::Agent(_) => ResourceKind::Agent,
-        Resource::User(_) => ResourceKind::User,
-        Resource::Site => ResourceKind::Site,
+        Resource::Task(_) => Tripped::Stopped(ResourceKind::Task),
+        Resource::Agent(_) => Tripped::Stopped(ResourceKind::Agent),
+        Resource::User(_) => Tripped::Stopped(ResourceKind::User),
+        Resource::UserWork { .. } => Tripped::StoppedWork,
+        Resource::Site => Tripped::Stopped(ResourceKind::Site),
     }
 }
 
-const WIDEST_FIRST: [ResourceKind; 4] = [
-    ResourceKind::Site,
-    ResourceKind::User,
-    ResourceKind::Agent,
-    ResourceKind::Task,
+const WIDEST_FIRST: [Tripped; 5] = [
+    Tripped::Stopped(ResourceKind::Site),
+    Tripped::Stopped(ResourceKind::User),
+    Tripped::StoppedWork,
+    Tripped::Stopped(ResourceKind::Agent),
+    Tripped::Stopped(ResourceKind::Task),
 ];
 
 impl Guard {
@@ -164,12 +172,13 @@ impl Guard {
             }
         }
         let scope = &self.scope;
-        let covered = WIDEST_FIRST.into_iter().find(|kind| {
-            set.iter()
-                .any(|r| kind_of(r) == *kind && scope.covering(std::slice::from_ref(r)).is_some())
+        let covered = WIDEST_FIRST.into_iter().find(|tripped| {
+            set.iter().any(|r| {
+                tripped_by(r) == *tripped && scope.covering(std::slice::from_ref(r)).is_some()
+            })
         });
-        if let Some(kind) = covered {
-            return Some(Tripped::Stopped(kind));
+        if covered.is_some() {
+            return covered;
         }
         match run {
             Some(RunNow::Cut) => Some(Tripped::Stopped(ResourceKind::Task)),

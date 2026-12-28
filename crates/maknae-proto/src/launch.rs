@@ -46,6 +46,8 @@ pub const DEADLINE: &str = "deadline";
 pub const ISSUED: &str = "issued";
 pub const TASK: &str = "task";
 pub const SUBJECT_UID: &str = "subject.uid";
+/// The kernel graph revision the launch's work was stamped at, which a person's stop compares.
+pub const SINCE: &str = "since";
 /// The caller's SELinux context, read from its own connection and stamped by the kernel.
 pub const SUBJECT_CONTEXT: &str = "subject.context";
 pub const WORKSPACE_ROOT: &str = "workspace.root";

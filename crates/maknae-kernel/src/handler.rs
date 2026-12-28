@@ -746,8 +746,8 @@ pub enum Stamp<'a> {
 }
 
 impl Stamp<'_> {
-    /// Who a unit of work decided for `uid` on this stamp is for.
-    pub(crate) fn scope(&self, uid: u32) -> WorkScope {
+    /// Who a unit of work decided for `uid` on this stamp is for, stamped at `since`.
+    pub(crate) fn scope(&self, uid: u32, since: u64) -> WorkScope {
         let (agent, task) = match self {
             Stamp::Client => (None, None),
             Stamp::Agent { agent, task } => (Some(agent), *task),
@@ -759,6 +759,7 @@ impl Stamp<'_> {
                 task: t.id,
                 run: t.run,
             }),
+            since,
         }
     }
 }

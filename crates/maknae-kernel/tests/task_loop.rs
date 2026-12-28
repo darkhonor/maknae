@@ -3586,6 +3586,7 @@ async fn pending_records_are_invisible_to_claim_list_and_status() {
             None,
             sub,
             Vec::new(),
+            0,
         )
         .unwrap()
         .task

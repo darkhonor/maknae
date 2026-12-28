@@ -264,6 +264,7 @@ async fn a_permitted_prompt_writes_the_intent_before_the_send_and_the_outcome_af
             uid: fx.peer_uid,
             agent: None,
             task: None,
+            since: 0,
         }]
     );
     let trail = records.snapshot();

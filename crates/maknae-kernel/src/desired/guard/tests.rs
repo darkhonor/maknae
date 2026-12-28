@@ -49,7 +49,7 @@ impl Fx {
 
     fn guard_on(&self, cited: &CitedTask) -> Guard {
         let stamp = TaskStamp::of(cited);
-        self.guards.guard(HOBI, Some(&hobi()), Some(&stamp))
+        self.guards.guard(HOBI, Some(&hobi()), Some(&stamp), 0)
     }
 
     fn publish(&self, view: &dyn EnrollmentView) {
@@ -77,26 +77,28 @@ fn a_guard_scopes_what_it_was_made_for() {
                 task: cited.signed.task.task_id,
                 run: cited.run,
             }),
+            since: 0,
         }
     );
-    let person = f.guards.guard(BOB, None, None);
+    let person = f.guards.guard(BOB, None, None, 0);
     assert_eq!(
         person.scope(),
         &WorkScope {
             uid: BOB,
             agent: None,
             task: None,
+            since: 0,
         }
     );
 }
 
 #[test]
 fn a_guards_debug_output_names_its_scope() {
-    let shown = format!("{:?}", fx().guards.guard(BOB, None, None));
+    let shown = format!("{:?}", fx().guards.guard(BOB, None, None, 0));
     assert_eq!(
         shown,
         format!(
-            "Guard {{ scope: WorkScope {{ uid: {BOB}, agent: None, task: None }}, cited: None, .. }}"
+            "Guard {{ scope: WorkScope {{ uid: {BOB}, agent: None, task: None, since: 0 }}, cited: None, .. }}"
         )
     );
 }
@@ -107,7 +109,7 @@ fn a_guard_trips_on_the_cited_run_the_containment_and_the_set_and_on_nothing_els
     let cited = f.working();
     let other = f.working();
     let mut g = f.guard_on(&cited);
-    let mut person = f.guards.guard(BOB, None, None);
+    let mut person = f.guards.guard(BOB, None, None, 0);
     assert_eq!(g.check(), None);
     assert_eq!(person.check(), None);
 
@@ -235,7 +237,7 @@ fn when_several_entries_cover_the_widest_kind_is_named() {
     let f = fx();
     let cited = f.working();
     let mut g = f.guard_on(&cited);
-    let mut person = f.guards.guard(BOB, None, None);
+    let mut person = f.guards.guard(BOB, None, None, 0);
     let both = containing(&[HOBI, BOB]);
     f.tasks.mark_unenrolled(&both);
     f.publish(&both);
@@ -256,7 +258,7 @@ fn a_kernel_entry_alone_trips_a_guard_whose_view_and_run_say_nothing() {
     let f = fx();
     let cited = f.working();
     let mut g = f.guard_on(&cited);
-    let mut person = f.guards.guard(BOB, None, None);
+    let mut person = f.guards.guard(BOB, None, None, 0);
     f.publish(&containing(&[HOBI, BOB]));
     assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
     assert_eq!(person.check(), Some(Tripped::Stopped(ResourceKind::User)));
@@ -265,8 +267,8 @@ fn a_kernel_entry_alone_trips_a_guard_whose_view_and_run_say_nothing() {
 #[test]
 fn work_with_no_task_trips_once_its_agent_is_not_enrolled_at_its_uid() {
     let f = fx();
-    let mut g = f.guards.guard(HOBI, Some(&hobi()), None);
-    let mut person = f.guards.guard(BOB, None, None);
+    let mut g = f.guards.guard(HOBI, Some(&hobi()), None, 0);
+    let mut person = f.guards.guard(BOB, None, None, 0);
     assert_eq!(g.check(), None);
     f.view.set(FixedEnrollment(Default::default()));
     assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
@@ -344,7 +346,7 @@ async fn a_removal_that_finishes_between_the_guards_reads_still_trips_it() {
         gone: Default::default(),
     });
     let guards = Guards::new(Arc::clone(&desired), tasks, view.clone());
-    let mut g = guards.guard(HOBI, Some(&hobi()), None);
+    let mut g = guards.guard(HOBI, Some(&hobi()), None, 0);
     assert_eq!(g.check(), Some(Tripped::Stopped(ResourceKind::Agent)));
     assert!(view.gone.load(std::sync::atomic::Ordering::SeqCst));
     assert!(
@@ -528,4 +530,43 @@ fn each_tripped_cause_has_its_name() {
     ] {
         assert_eq!(t.name(), name);
     }
+}
+
+#[test]
+fn a_guard_stamped_after_the_stop_does_not_trip_and_one_stamped_before_ends_stopped_work() {
+    let f = fx();
+    let through = f.desired.since();
+    let mut before = f.guards.guard(BOB, None, None, through);
+    let mut after = f.guards.guard(BOB, None, None, through + 1);
+    let mut hobis = f.guards.guard(HOBI, Some(&hobi()), None, through);
+    let stop = f.desired.stop_person(
+        &f.tasks,
+        &enrolled(),
+        BOB,
+        &[],
+        std::time::Duration::from_secs(60),
+        crate::desired::Initiator::Person,
+    );
+    assert_eq!(stop.through, through);
+    assert_eq!(before.check(), Some(Tripped::StoppedWork));
+    assert_eq!(Tripped::StoppedWork.name(), "control-stop-user-work");
+    assert_eq!(after.check(), None, "stamped after the stop");
+    assert_eq!(hobis.check(), None, "another uid's work");
+
+    f.view.set(containing(&[BOB]));
+    assert_eq!(
+        before.check(),
+        Some(Tripped::Stopped(ResourceKind::User)),
+        "a containment from the view"
+    );
+    f.publish(&containing(&[BOB]));
+    f.view.set(enrolled());
+    assert_eq!(
+        before.check(),
+        Some(Tripped::Stopped(ResourceKind::User)),
+        "a containment in the kernel's set ranks before the stop of their work"
+    );
+    f.desired.inject_site(true);
+    f.publish(&enrolled());
+    assert_eq!(before.check(), Some(Tripped::Stopped(ResourceKind::Site)));
 }

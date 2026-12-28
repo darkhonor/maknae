@@ -55,7 +55,7 @@ fn far_future() -> SystemTime {
 }
 
 fn free() -> Guard {
-    Guards::unstopped().guard(1000, None, None)
+    Guards::unstopped().guard(1000, None, None, 0)
 }
 
 /// A guard on `cited` over `tasks`, linked to no control store.
@@ -64,7 +64,7 @@ fn on_task(tasks: &Arc<TaskStore>, cited: &CitedTask) -> Guard {
     let hobi = maknae_config::AgentId::parse("hobi").unwrap();
     let view = FixedEnrollment([(hobi.clone(), 2001)].into());
     let guards = Guards::new(desired, Arc::clone(tasks), Arc::new(view));
-    guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(cited)))
+    guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(cited)), 0)
 }
 
 fn unwatched() -> Watch {
@@ -408,7 +408,7 @@ async fn unenrolled_while_a_tool_runs(
         Arc::clone(&view) as Arc<dyn crate::enrollment::EnrollmentView>,
     );
     let watch = Watch {
-        guard: guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(&cited))),
+        guard: guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(&cited)), 0),
         ..unwatched()
     };
     let relaying = tokio::spawn(async move {
@@ -1641,6 +1641,7 @@ async fn an_unreachable_runner_refuses_both_an_order_and_a_reattach() {
                 uid: 1000,
                 agent: None,
                 task: None,
+                since: 0,
             },
         };
         for result in [target.order(order, None).await, target.reattach(ID).await] {
@@ -2158,7 +2159,7 @@ impl Ctl {
 
     fn on(&self, cited: &CitedTask) -> Guard {
         self.guards
-            .guard(HOBI_UID, Some(&hobi()), Some(&TaskStamp::of(cited)))
+            .guard(HOBI_UID, Some(&hobi()), Some(&TaskStamp::of(cited)), 0)
     }
 
     fn publish(&self, view: &dyn crate::enrollment::EnrollmentView) {
@@ -2272,13 +2273,44 @@ async fn a_tasker_stop_still_stops_its_launch_as_task_closed() {
 async fn containing_a_person_stops_their_launch_that_cites_no_task() {
     bounded(async move {
         let c = ctl();
-        let (relaying, far, front) = relaying_under(c.guards.guard(BOB, None, None), None);
+        let (relaying, far, front) = relaying_under(c.guards.guard(BOB, None, None, 0), None);
         tokio::time::sleep(Duration::from_millis(50)).await;
         c.view.set(containing(&[BOB]));
         let outcome = cut_within(TASK_TICK * 2, relaying, far, front).await;
         assert_eq!(outcome, cut_exit(StopCause::Control(ResourceKind::User)));
     })
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_persons_stop_of_their_work_cuts_their_launch_as_stopped_work() {
+    bounded(async move {
+        let c = ctl();
+        let (relaying, far, front) = relaying_under(c.guards.guard(BOB, None, None, 0), None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.desired.stop_person(
+            &c.tasks,
+            &enrolled(),
+            BOB,
+            &[],
+            Duration::from_secs(60),
+            crate::desired::Initiator::Person,
+        );
+        let outcome = cut_within(TASK_TICK * 2, relaying, far, front).await;
+        assert_eq!(outcome, cut_exit(StopCause::WorkStopped));
+    })
+    .await;
+}
+
+#[test]
+fn a_stop_of_a_persons_work_names_itself_and_cuts() {
+    assert_eq!(StopCause::of(Tripped::StoppedWork), StopCause::WorkStopped);
+    assert_eq!(StopCause::WorkStopped.as_str(), "control-stop-user-work");
+    assert_eq!(StopCause::WorkStopped.frame(), &RunUp::Cut);
+    assert_eq!(
+        stopped_reason(Tripped::StoppedWork),
+        "tool.invoke: stopped (user-work)"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2338,7 +2370,7 @@ async fn cuts_a_covered_launch(kind: ResourceKind) {
     let c = ctl();
     let cited = c.working();
     let guard = match kind {
-        ResourceKind::User => c.guards.guard(BOB, None, None),
+        ResourceKind::User => c.guards.guard(BOB, None, None, 0),
         ResourceKind::Site | ResourceKind::Agent | ResourceKind::Task => c.on(&cited),
     };
     let (relaying, far, front) = relaying_under(guard, None);
@@ -2484,7 +2516,7 @@ async fn a_containment_after_the_deadline_still_cuts_the_launch_and_releases_not
     bounded(async move {
         let c = ctl();
         let watch = Watch {
-            guard: c.guards.guard(BOB, None, None),
+            guard: c.guards.guard(BOB, None, None, 0),
             deadline: SystemTime::now(),
             ..unwatched()
         };
@@ -2503,7 +2535,7 @@ async fn a_containment_after_the_deadline_still_cuts_the_launch_and_releases_not
 async fn a_containment_after_the_front_end_closed_still_cuts_the_launch() {
     bounded(async move {
         let c = ctl();
-        let (relaying, mut far, front) = relaying_under(c.guards.guard(BOB, None, None), None);
+        let (relaying, mut far, front) = relaying_under(c.guards.guard(BOB, None, None, 0), None);
         drop(front);
         assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
         c.view.set(containing(&[BOB]));

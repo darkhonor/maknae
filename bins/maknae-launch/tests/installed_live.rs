@@ -499,6 +499,7 @@ fn answer(
                         uid: peer_uid.unwrap_or_else(maknae_io::effective_uid),
                         agent: None,
                         task: None,
+                        since: 0,
                     },
                 },
                 format!(

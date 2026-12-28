@@ -196,6 +196,31 @@ mod tests {
     }
 
     #[test]
+    fn the_launch_obligation_carries_since_and_a_changed_one_does_not_verify() {
+        let ca = TestCa::new(KEY);
+        let mut ob = launch();
+        ob.params
+            .insert(maknae_proto::launch::SINCE.into(), WireAttr::Int(41));
+        let signed = sign_launch(&ca.kernel(KEY, None), ob).unwrap();
+        assert_eq!(verify(&ca, &signed), Ok(()));
+        assert_eq!(
+            signed.params.get(maknae_proto::launch::SINCE),
+            Some(&WireAttr::Int(41))
+        );
+        let mut later = signed.clone();
+        later
+            .params
+            .insert(maknae_proto::launch::SINCE.into(), WireAttr::Int(42));
+        assert_eq!(verify(&ca, &later), Err(LaunchSignatureError::BadSignature));
+        let mut dropped = signed;
+        dropped.params.remove(maknae_proto::launch::SINCE);
+        assert_eq!(
+            verify(&ca, &dropped),
+            Err(LaunchSignatureError::BadSignature)
+        );
+    }
+
+    #[test]
     fn adding_a_param_breaks_the_signature() {
         let ca = TestCa::new(KEY);
         let mut signed = sign_launch(&ca.kernel(KEY, None), launch()).unwrap();

@@ -515,7 +515,10 @@ impl StopSet {
                         self.keep(t);
                     }
                 }
-                Resource::Agent(_) | Resource::User(_) | Resource::Site => {}
+                Resource::Agent(_)
+                | Resource::User(_)
+                | Resource::UserWork { .. }
+                | Resource::Site => {}
             }
         }
         for (task, run) in highest {

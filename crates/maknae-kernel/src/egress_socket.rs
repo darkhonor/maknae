@@ -694,6 +694,7 @@ mod tests {
                 uid: 1000,
                 agent: None,
                 task: None,
+                since: 0,
             },
             menu: maknae_proto::forms::MenuFrame {
                 index: vec![maknae_proto::forms::IndexLine::Entry("gh".into())],
@@ -717,7 +718,7 @@ mod tests {
             agent: &agent,
             task: Some(&task),
         }
-        .scope(2001);
+        .scope(2001, 0);
         let f = frame_of(r, Duration::from_secs(1), maknae_proto::WebTools::default());
         assert_eq!(
             f.scope,
@@ -728,6 +729,7 @@ mod tests {
                     task: task.id,
                     run: 3
                 }),
+                since: 0,
             }
         );
     }
@@ -1729,6 +1731,7 @@ mod tests {
                 uid: 1000,
                 agent: Some("hobi".into()),
                 task: None,
+                since: 0,
             },
         )
         .unwrap()

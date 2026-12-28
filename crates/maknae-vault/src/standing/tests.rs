@@ -822,6 +822,7 @@ fn scope(task: TaskId, run: u64) -> WorkScope {
         uid: 1000,
         agent: Some("hobi".into()),
         task: Some(TaskRun { task, run }),
+        since: 0,
     }
 }
 
@@ -882,10 +883,15 @@ fn an_agent_user_or_site_entry_that_leaves_is_not_kept() {
         uid: 1000,
         agent: None,
         task: None,
+        since: 0,
     };
     for entry in [
         Resource::Agent("hobi".into()),
         Resource::User(1000),
+        Resource::UserWork {
+            uid: 1000,
+            through: 0,
+        },
         Resource::Site,
     ] {
         set.replace(vec![entry.clone()]);
@@ -955,6 +961,7 @@ fn stop_everything_cuts_and_refuses_all_work_until_the_next_replace() {
         uid: 1000,
         agent: None,
         task: None,
+        since: 0,
     };
     let mut set = StopSet::new();
     set.replace(vec![task(T, 3)]);

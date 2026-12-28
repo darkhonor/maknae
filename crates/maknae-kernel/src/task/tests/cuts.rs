@@ -64,6 +64,10 @@ impl CutLog for Recorder {
     }
 
     fn reported(&self, _: &AgentId, _: TaskId) {}
+
+    fn stops_person(&self, _: u32, _: u64) -> bool {
+        false
+    }
 }
 
 struct Fx {
@@ -724,6 +728,7 @@ fn a_sub_task_submitted_before_its_parent_is_stopped_is_withdrawn_unconfirmed() 
             Some(t1),
             sub("jin"),
             Vec::new(),
+            0,
         )
         .unwrap()
         .task

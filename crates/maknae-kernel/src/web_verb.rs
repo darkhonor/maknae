@@ -62,6 +62,7 @@ impl WebAsk<'_> {
 /// Who asks: the grant's subject, uid, lane and stamp, as a tool call's grantee is built.
 pub(crate) struct Asker {
     pub(crate) uid: u32,
+    pub(crate) since: u64,
     pub(crate) subject: String,
     pub(crate) lane: Lane,
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
@@ -287,6 +288,7 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
         stamp: grant_stamp(&asker.stamped),
         lane: asker.lane,
         run_as_uid: asker.uid,
+        since: asker.since,
         sites: vec![site],
         expires_at,
     };
@@ -392,6 +394,7 @@ pub(crate) async fn serve_web_verb<S, E, P>(
     }
     let asker = Asker {
         uid: trail.uid,
+        since: trail.since,
         subject: trail
             .peer_user
             .map_or_else(|| format!("uid:{}", trail.uid), str::to_owned),
@@ -503,6 +506,7 @@ mod tests {
     fn client() -> Asker {
         Asker {
             uid: nobody(),
+            since: 0,
             subject: SUBJECT.into(),
             lane: Lane::Local,
             stamped: None,
@@ -647,6 +651,25 @@ mod tests {
         assert_eq!(grant.run_as_uid, nobody());
         assert_eq!(grant.expires_at, now() + Duration::from_millis(15_000));
         assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn a_web_grant_carries_the_requests_since() {
+        let (_g, pdp) = pdp();
+        let ids = ProxyIdentities::new(64, 64);
+        let asker = Asker {
+            since: 23,
+            ..client()
+        };
+        let h = asked(
+            &pdp,
+            Some(&web(None)),
+            &ids,
+            &asker,
+            WebAsk::Fetch("https://example.com/"),
+        );
+        let (identity, ..) = permitted(h);
+        assert_eq!(ids.resolve(&identity, now()).unwrap().since, 23);
     }
 
     #[test]
@@ -1362,7 +1385,7 @@ mod tests {
         let view = crate::enrollment::FixedEnrollment([(hobi.clone(), 2001)].into());
         let guards =
             crate::desired::guard::Guards::new(desired, Arc::clone(&store), Arc::new(view));
-        let mut guard = guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(&cited)));
+        let mut guard = guards.guard(2001, Some(&hobi), Some(&TaskStamp::of(&cited)), 0);
         let asker = Asker {
             uid: 2001,
             stamped: Some((hobi.clone(), Some(TaskStamp::of(&cited)))),
@@ -1428,6 +1451,7 @@ mod tests {
             seq: &seq,
             au3_1: &au,
             unseen: std::sync::Mutex::new(None),
+            since: 0,
         };
         let ids = Arc::new(ProxyIdentities::new(64, 64));
         let deciding = WebDeciding {
@@ -1436,7 +1460,7 @@ mod tests {
             proxies: Arc::clone(&ids),
             lane: Lane::Local,
             stamped: None,
-            guard: crate::desired::guard::Guards::unstopped().guard(nobody(), None, None),
+            guard: crate::desired::guard::Guards::unstopped().guard(nobody(), None, None, 0),
             timeout: Duration::from_secs(5),
         };
         let (mut ours, mut theirs) = tokio::io::duplex(1 << 16);
@@ -1530,6 +1554,7 @@ mod tests {
             seq: &seq,
             au3_1: &au,
             unseen: std::sync::Mutex::new(None),
+            since: 0,
         };
         let stamp = TaskStamp::of(&cited);
         let deciding = WebDeciding {
@@ -1538,7 +1563,7 @@ mod tests {
             proxies: Arc::new(ProxyIdentities::new(64, 64)),
             lane: Lane::Local,
             stamped: Some((hobi.clone(), Some(stamp.clone()))),
-            guard: guards.guard(2001, Some(&hobi), Some(&stamp)),
+            guard: guards.guard(2001, Some(&hobi), Some(&stamp), 0),
             timeout: Duration::from_secs(5),
         };
         let verb = Verb::WebFetch {

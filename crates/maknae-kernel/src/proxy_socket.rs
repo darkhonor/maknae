@@ -592,10 +592,10 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             return refused(&grant, target, Stage::Grant, why, Cited::default());
         }
         let guard = match &grant.stamp {
-            GrantStamp::Client => self.guards.guard(grant.run_as_uid, None, None),
+            GrantStamp::Client => self.guards.guard(grant.run_as_uid, None, None, grant.since),
             GrantStamp::Agent { agent, task } => {
                 self.guards
-                    .guard(grant.run_as_uid, Some(agent), task.as_ref())
+                    .guard(grant.run_as_uid, Some(agent), task.as_ref(), grant.since)
             }
         };
         let authorizer = Arc::clone(&self.authorizer);
@@ -974,7 +974,7 @@ mod tests {
     use crate::test_fixtures::{shipped_composition_with, DirGuard};
     use maknae_audit_append::AuditRecord;
     use maknae_authz_basic::HermeticAuthorizer;
-    use maknae_proto::desired::WorkScope;
+    use maknae_proto::desired::{Resource, WorkScope};
     use maknae_security::{guarded_decide_cited, Authorizer, Decided, Verdict};
     use std::time::UNIX_EPOCH;
 
@@ -1030,6 +1030,7 @@ mod tests {
             stamp: GrantStamp::Client,
             lane: maknae_security::Lane::Local,
             run_as_uid: nobody(),
+            since: 0,
             sites: GRANTED.iter().map(|s| Site::parse(s).unwrap()).collect(),
             expires_at: at(2_000),
         }
@@ -1792,6 +1793,7 @@ mod tests {
                     task: cited.signed.task.task_id,
                     run: cited.run,
                 }),
+                since: 0,
             }
         );
     }
@@ -1856,6 +1858,56 @@ mod tests {
             .answer(connect(&identity, "example.com", 443), now())
             .await;
         assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_under_a_grant_minted_before_the_stop_is_refused_after_it() {
+        let f = fixture(USER_BINDINGS);
+        let mut before = grant();
+        before.since = f.desired.since();
+        let old = f.identities.mint(before, now()).unwrap();
+        let stop = f.desired.stop_person(
+            &f.tasks,
+            &enrolled(),
+            nobody(),
+            &[],
+            maknae_proto::launch::MAX_OBLIGATION_SPAN,
+            crate::desired::Initiator::Person,
+        );
+        f.desired.save().unwrap();
+        f.desired.refresh(&f.tasks, &enrolled());
+        let entry = Resource::UserWork {
+            uid: nobody(),
+            through: stop.through,
+        };
+        assert_eq!(*f.desired.kernel().borrow().as_ref(), [entry]);
+        let a = f
+            .channel
+            .answer(connect(&old, "example.com", 443), now())
+            .await;
+        assert_eq!(
+            refusal(&a),
+            (403, "stopped", "stopped (control-stop-user-work)")
+        );
+        assert!(a.admitted.is_none());
+        let mut after = grant();
+        after.invocation = InvocationId([0x57; 16]);
+        after.since = f.desired.since();
+        assert!(after.since > stop.through);
+        let new = f.identities.mint(after, now()).unwrap();
+        let a = f
+            .channel
+            .answer(connect(&new, "example.com", 443), now())
+            .await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[tokio::test]
+    async fn every_connection_under_a_grant_is_stamped_with_the_grants_since() {
+        let f = fixture(USER_BINDINGS);
+        let (mut g, _cited) = f.agents_grant();
+        g.since = 41;
+        assert_eq!(admitted_scope(&f, g, 2001).await.since, 41);
     }
 
     #[test]
@@ -1940,6 +1992,7 @@ mod tests {
                 uid: nobody(),
                 agent: None,
                 task: None,
+                since: 0,
             }
         );
     }

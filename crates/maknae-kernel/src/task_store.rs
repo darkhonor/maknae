@@ -888,6 +888,7 @@ mod tests {
             None,
             sub,
             Vec::new(),
+            0,
         )?;
         store.confirm(&t.task.task_id, None, crate::task::Confirm::Queued)?;
         Ok(t)

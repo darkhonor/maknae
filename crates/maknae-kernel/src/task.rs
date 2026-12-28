@@ -141,6 +141,9 @@ pub trait CutLog: Send + Sync {
 
     /// `agent`'s report of `task` was taken.
     fn reported(&self, agent: &AgentId, task: TaskId);
+
+    /// Whether a person's stop held for `uid` covers work stamped at `since`.
+    fn stops_person(&self, uid: u32, since: u64) -> bool;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1785,7 +1788,8 @@ impl TaskStore {
     }
 
     /// Signs before storing, outside the store lock; an unsigned task is never stored.
-    /// The record is written pending; [`TaskStore::confirm`] makes it visible.
+    /// The record is written pending; [`TaskStore::confirm`] makes it visible. `since` is the
+    /// submission's stamp.
     #[allow(clippy::too_many_arguments)]
     pub fn mint(
         &self,
@@ -1796,6 +1800,7 @@ impl TaskStore {
         parent: Option<TaskId>,
         sub: TaskSubmission,
         bindings: Vec<Binding>,
+        since: u64,
     ) -> Result<Arc<SignedTask>, TaskRefusal> {
         let under = parent.map(|p| (p, run_of(&self.held(), &p)));
         self.mint_with(
@@ -1808,6 +1813,7 @@ impl TaskStore {
             sub,
             (bindings, Vec::new()),
             None,
+            since,
         )
     }
 
@@ -1823,6 +1829,7 @@ impl TaskStore {
         sub: TaskSubmission,
         (bindings, reach): (Vec<Binding>, Vec<maknae_proto::BindingReach>),
         ticket: Option<&Ticket>,
+        since: u64,
     ) -> Result<Arc<SignedTask>, TaskRefusal> {
         let agent = target(&sub)?;
         let mut task = TaskObject {
@@ -1839,7 +1846,7 @@ impl TaskStore {
         };
         for attempt in 1..=ID_DRAWS {
             let signed = Arc::new(signer.sign(task)?);
-            match self.place(view, &agent, enrolled, &signed, under, ticket)? {
+            match self.place(view, &agent, enrolled, &signed, under, ticket, since)? {
                 Placed::Stored => return Ok(signed),
                 Placed::Collided if attempt < ID_DRAWS => {
                     task = signed.task.clone();
@@ -1851,6 +1858,7 @@ impl TaskStore {
         Err(TaskRefusal::Random)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &self,
         view: &dyn EnrollmentView,
@@ -1859,6 +1867,7 @@ impl TaskStore {
         task: &Arc<SignedTask>,
         under: Option<(TaskId, u64)>,
         ticket: Option<&Ticket>,
+        since: u64,
     ) -> Result<Placed, TaskRefusal> {
         let Enrolled {
             generation,
@@ -1867,6 +1876,12 @@ impl TaskStore {
         let _w = self.writing();
         if ticket.is_some_and(Ticket::abandoned) {
             return Err(abandoned());
+        }
+        if let (Tasker::Uid(uid), Some(log)) = (&task.task.tasker, &self.cut_log) {
+            if log.stops_person(*uid, since) {
+                let stopped = crate::desired::guard::Tripped::StoppedWork.name();
+                return Err(TaskRefusal::Denied(format!("stopped ({stopped})")));
+            }
         }
         if view.agent_uid(agent) != Some(agent_uid) {
             return Err(TaskRefusal::AgentGone);
@@ -3087,7 +3102,7 @@ impl TaskStore {
         sub: TaskSubmission,
         bindings: Vec<Binding>,
     ) -> Result<Arc<SignedTask>, TaskRefusal> {
-        let t = self.mint(signer, view, enrolled, tasker, parent, sub, bindings)?;
+        let t = self.mint(signer, view, enrolled, tasker, parent, sub, bindings, 0)?;
         self.confirm(&t.task.task_id, None, Confirm::Queued)?;
         Ok(t)
     }
@@ -3116,6 +3131,7 @@ impl TaskStore {
             sub,
             (bindings, Vec::new()),
             None,
+            0,
         )?;
         self.confirm(&t.task.task_id, None, Confirm::Queued)?;
         Ok(t)
@@ -3930,11 +3946,15 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
     };
     let agent_uid = enrolled.ok_or(TaskRefusal::AgentGone)?;
     let submitter = match by {
-        Submitter::User { .. } => ctx.reach.guards.guard(attempt.uid, None, None),
+        Submitter::User { .. } => ctx
+            .reach
+            .guards
+            .guard(attempt.uid, None, None, ctx.reach.since),
         Submitter::Agent { agent, uid, .. } => ctx.reach.guards.guard(
             *uid,
             Some(agent),
             parent.as_ref().map(crate::handler::TaskStamp::of).as_ref(),
+            ctx.reach.since,
         ),
     };
     let asker = match by {
@@ -3977,6 +3997,7 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
     *deadline = store_deadline(ctx.decide_timeout);
     let first = store.next_id()?;
     let ticket = Arc::clone(&attempt.ticket);
+    let since = ctx.reach.since;
     let (s, signer, view) = (Arc::clone(store), Arc::clone(signer), Arc::clone(view));
     let tasker = attempt.tasker.clone();
     let under = parent.as_ref().map(|p| (p.signed.task.task_id, p.start));
@@ -3999,6 +4020,7 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
             sub,
             (bindings, reach),
             Some(&ticket),
+            since,
         )
     })
     .await
@@ -4186,6 +4208,7 @@ pub(crate) async fn add_task_bindings<E: AuditEmit>(
         uid,
         submitter.as_ref(),
         parent.as_ref().map(crate::handler::TaskStamp::of).as_ref(),
+        ctx.reach.since,
     );
     let asker = match (&submitter, &parent) {
         (Some(_), Some(p)) => crate::reach::Asker::Parent(p.bound()),
@@ -4837,6 +4860,47 @@ mod tests {
     }
 
     #[test]
+    fn a_submission_accepted_before_the_stop_and_minted_after_it_is_refused_as_stopped_work() {
+        let desired = crate::desired::Desired::in_memory(1).unwrap();
+        let store = Arc::new(TaskStore::new().with_cut_log(desired.clone()));
+        let v = view(&[("hobi", HOBI)]);
+        let accepted = desired.since();
+        let stop = desired.stop_person(
+            &store,
+            &v,
+            1000,
+            &[],
+            std::time::Duration::from_secs(60),
+            crate::desired::Initiator::Person,
+        );
+        let mint_at = |tasker: Tasker, since: u64| {
+            store.mint(
+                signer(),
+                &v,
+                at(store.generation(&id("hobi")), HOBI),
+                tasker,
+                None,
+                sub("hobi"),
+                Vec::new(),
+                since,
+            )
+        };
+        assert_eq!(
+            mint_at(Tasker::Uid(1000), accepted).map(|_| ()),
+            Err(TaskRefusal::Denied(
+                "stopped (control-stop-user-work)".into()
+            ))
+        );
+        assert_eq!(store.len(), 0, "nothing is stored");
+        assert!(mint_at(Tasker::Uid(1000), stop.through + 1).is_ok());
+        assert!(
+            mint_at(Tasker::Uid(1001), accepted).is_ok(),
+            "another person"
+        );
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
     fn mint_assigns_a_fresh_id_and_the_authenticated_tasker() {
         let store = Arc::new(TaskStore::new());
         let v = view(&[("hobi", HOBI)]);
@@ -5285,6 +5349,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             )
             .unwrap()
             .task
@@ -5303,7 +5368,8 @@ mod tests {
                     me.clone(),
                     None,
                     sub("hobi"),
-                    Vec::new()
+                    Vec::new(),
+                    0
                 )
                 .unwrap_err(),
             TaskRefusal::TaskerLive {
@@ -5738,6 +5804,7 @@ mod tests {
             permits: &PERMITS,
             credentials: &no_credentials,
             guards: GUARDS.get_or_init(crate::desired::guard::Guards::unstopped),
+            since: 0,
         }
     }
 
@@ -6045,6 +6112,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             )
             .unwrap()
             .task
@@ -6083,6 +6151,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             )
             .unwrap()
             .task
@@ -6642,6 +6711,7 @@ mod tests {
                 Some(t1),
                 sub("jin"),
                 Vec::new(),
+                0,
             )
             .unwrap();
         assert!(store.record(&first.task.task_id).is_none(), "still pending");
@@ -6654,7 +6724,8 @@ mod tests {
                     by("jin", JIN),
                     Some(t3),
                     sub("hobi"),
-                    Vec::new()
+                    Vec::new(),
+                    0
                 )
                 .unwrap_err(),
             TaskRefusal::Denied("task chain already waits on agent hobi".into())
@@ -6683,6 +6754,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             );
             assert_eq!(
                 said.map(|t| t.task.task_id),
@@ -6707,6 +6779,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             )
             .unwrap()
             .task
@@ -6761,6 +6834,7 @@ mod tests {
                     None,
                     sub("hobi"),
                     Vec::new(),
+                    0,
                 )
                 .unwrap()
                 .task
@@ -9165,6 +9239,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             )
             .unwrap()
             .task
@@ -9203,6 +9278,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             )
             .unwrap()
             .task
@@ -9239,6 +9315,7 @@ mod tests {
                 None,
                 sub("hobi"),
                 Vec::new(),
+                0,
             )
             .unwrap()
             .task
@@ -9614,6 +9691,7 @@ mod tests {
                 sub("hobi"),
                 (bindings, reach),
                 None,
+                0,
             )
             .unwrap();
         store
@@ -11613,6 +11691,7 @@ mod tests {
                         permits: &self.permits,
                         credentials: &credentials,
                         guards: &self.guards(store),
+                        since: 0,
                     },
                 };
                 let pdp = Decider {
@@ -11643,6 +11722,7 @@ mod tests {
                 uid,
                 agent: agent.map(str::to_owned),
                 task: run.map(|(task, run)| maknae_proto::desired::TaskRun { task, run }),
+                since: 0,
             }
         }
 
@@ -11677,6 +11757,7 @@ mod tests {
                         permits: &self.permits,
                         credentials: &credentials,
                         guards: &self.guards(store),
+                        since: 0,
                     },
                 };
                 let record = |result: &str, reason: &str, posture: &str| {
