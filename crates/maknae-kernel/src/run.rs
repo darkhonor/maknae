@@ -102,6 +102,14 @@ fn group_lookup_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
     Arc::clone(GROUP_LOOKUP_BREAKER.get_or_init(|| Arc::new(Default::default())))
 }
 
+/// The session facts the deployment section names for this host.
+fn host_facts(d: &maknae_config::Deployment) -> crate::session_facts::HostSessionFacts {
+    crate::session_facts::HostSessionFacts {
+        account_source: d.account_source,
+        directory_canary: d.directory_canary.clone(),
+    }
+}
+
 /// The start's journal line for a configured canary that does not resolve; `None` when it does.
 fn unresolved_canary(canary: &str, found: Result<bool, String>) -> Option<String> {
     let why = match found {
@@ -14214,10 +14222,7 @@ where
     let ops: Arc<dyn AdminOps> = Arc::clone(&reloader) as _;
     note_canary(deployment.directory_canary.clone()).await;
     let gate = Arc::new(FactsGate {
-        facts: Arc::new(crate::session_facts::HostSessionFacts {
-            account_source: deployment.account_source,
-            directory_canary: deployment.directory_canary.clone(),
-        }),
+        facts: Arc::new(host_facts(&deployment)),
         breaker: group_lookup_breaker(),
         presence: presence_lookup_breaker(),
         bound: Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS),
@@ -17461,6 +17466,29 @@ mod tests {
         assert!(
             handlers.is_empty(),
             "aborted handlers must be reaped so shutdown proceeds"
+        );
+    }
+
+    #[test]
+    fn the_hosts_session_facts_ask_the_configured_canary() {
+        use crate::session::SessionFacts;
+        let me = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .expect("NSS")
+            .expect("the test euid has a passwd entry")
+            .name;
+        let deployment = |directory_canary| maknae_config::Deployment {
+            mode: maknae_config::DeploymentMode::LinuxHost,
+            account_source: maknae_config::AccountSource::None,
+            directory_canary,
+        };
+        let gone = 4_000_000_000;
+        assert_eq!(
+            host_facts(&deployment(Some(me))).root_presence(gone),
+            maknae_io::account::Presence::Absent
+        );
+        assert_eq!(
+            host_facts(&deployment(None)).root_presence(gone),
+            maknae_io::account::Presence::Unknown
         );
     }
 
