@@ -2049,14 +2049,16 @@ async fn each_resource_kind_stops_exactly_its_launches() {
     ] {
         let h = harness(Options {
             serves: Serves::Agents,
-            ..holding()
+            ..Options::default()
         })
         .await;
         let a = h.for_subject(1, me(), Some(t1));
         let b = h.for_subject(2, other(), Some(t2));
+        let _a_runs = h.released();
         let mut la = h
             .launch_scoped(&a, scope(me(), Some("hobi"), Some((t1, 1))))
             .await;
+        let b_ends = h.released();
         let mut lb = h
             .launch_scoped(&b, scope(other(), Some("jin"), Some((t2, 1))))
             .await;
@@ -2075,11 +2077,13 @@ async fn each_resource_kind_stops_exactly_its_launches() {
         match both {
             true => assert_eq!(reply(&mut lb.order).await, RunDown::Exit(WireExit::Stopped)),
             false => {
-                assert!(
-                    no_frame(&mut lb.order, Duration::from_millis(200)).await,
-                    "{stop:?}"
+                b_ends.send(()).unwrap();
+                output_of(&mut lb.relay).await;
+                assert_eq!(
+                    reply(&mut lb.order).await,
+                    RunDown::Exit(WireExit::Code(3)),
+                    "{stop:?}: never cut"
                 );
-                assert!(h.server.running_ids().contains(&invocation_of(&b).unwrap()));
             }
         }
         output_of(&mut la.relay).await;
@@ -2088,13 +2092,15 @@ async fn each_resource_kind_stops_exactly_its_launches() {
 
 #[tokio::test]
 async fn a_user_work_entry_cuts_the_launch_begun_before_it_and_admits_one_begun_after() {
-    let h = harness(holding()).await;
+    let h = harness(Options::default()).await;
     let at = |since| WorkScope {
         since,
         ..scope(me(), None, None)
     };
     let (early, later) = (h.for_subject(1, me(), None), h.for_subject(2, me(), None));
+    let _early_runs = h.released();
     let mut early = h.launch_scoped(&early, at(5)).await;
+    let later_ends = h.released();
     let mut later = h.launch_scoped(&later, at(6)).await;
     assert_eq!(
         (&early.reply, &later.reply),
@@ -2110,7 +2116,13 @@ async fn a_user_work_entry_cuts_the_launch_begun_before_it_and_admits_one_begun_
         reply(&mut early.order).await,
         RunDown::Exit(WireExit::Stopped)
     );
-    assert!(no_frame(&mut later.order, Duration::from_millis(200)).await);
+    later_ends.send(()).unwrap();
+    output_of(&mut later.relay).await;
+    assert_eq!(
+        reply(&mut later.order).await,
+        RunDown::Exit(WireExit::Code(3)),
+        "never cut"
+    );
     let ob = h.for_subject(3, me(), None);
     assert_eq!(
         h.launch_scoped(&ob, at(5)).await.reply,

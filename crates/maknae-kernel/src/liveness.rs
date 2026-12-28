@@ -191,7 +191,31 @@ mod tests {
         }
         let view = l.view();
         assert_eq!(view.len(), 3 + VIEW_AGENTS + 1);
-        let framed: usize = view.iter().map(|line| line.len() + 3).sum();
+        let status = maknae_proto::StatusView {
+            version: String::new(),
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            listener: String::new(),
+            authz_backend: String::new(),
+            classification_policy: String::new(),
+            plane_key: None,
+            kernel_graph_revision: None,
+            kernel_graph_anchor: None,
+            identity_problem_counts: Vec::new(),
+            baseline_pending: Vec::new(),
+            identity_sync: Vec::new(),
+            containment: Vec::new(),
+            control: Vec::new(),
+            liveness: view,
+        };
+        let framed = maknae_proto::encode_response(&maknae_proto::Response {
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            result: maknae_proto::RespResult::Ok(maknae_proto::Payload::Status(status)),
+            catalog_digest: None,
+            obligations: None,
+            board_unseen: None,
+        })
+        .unwrap()
+        .len();
         assert!(
             framed < maknae_proto::CONTROL_RESPONSE_MAX * 3 / 4,
             "{framed}"

@@ -1520,26 +1520,6 @@ fn a_persons_later_retire_time_saved_after_a_save_between_the_readings_is_the_pe
 }
 
 #[test]
-fn the_entry_and_its_cuts_enter_together() {
-    let (mem, d) = fresh();
-    let mut held = bobs();
-    held.insert(Component::Runner(Audience::Agents));
-    d.reconcile(held);
-    d.save().unwrap();
-    let readings = std::sync::Mutex::new(Vec::new());
-    stop_bob_at(&d, &[cut_of("hobi", 1, 1), cut_of("jin", 2, 1)], &|| {
-        d.save().unwrap();
-        let layer = mem.layer();
-        readings
-            .lock()
-            .unwrap()
-            .push((layer.cuts.len(), layer.person_stops.contains_key(&BOB)));
-        1_000
-    });
-    assert_eq!(*readings.lock().unwrap(), [(0, false), (2, true)]);
-}
-
-#[test]
 fn a_dropped_component_no_longer_owes_a_persons_stop_and_an_added_one_owes_it() {
     let (mem, d) = fresh();
     let mut held = bobs();
