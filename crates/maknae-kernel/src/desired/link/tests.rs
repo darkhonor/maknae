@@ -1782,15 +1782,36 @@ async fn a_mute_agents_runner_owed_a_persons_cut_has_not_applied_their_stop_at_t
     let mut m = Member::accept(&mut rx, &runner).await;
     assert_eq!(m.state().await.generation, 0);
     let tasks = TaskStore::new();
-    crate::task::CutLog::stop_person(
-        &*k.desired,
-        &tasks,
-        &*nobody(),
-        1000,
-        &[cut_of(1)],
-        Duration::from_secs(60),
-        crate::desired::Initiator::Person,
-    );
+    let hobi = tasks
+        .insert_for_test(
+            maknae_proto::SignedTask {
+                task: <maknae_proto::TaskObject as crate::task::TaskObjectForTest>::for_test(
+                    "hobi", 1000,
+                ),
+                signature: maknae_proto::TaskSignature {
+                    alg: "test".into(),
+                    leaf: maknae_proto::Bytes::new(vec![1].into()),
+                    chain: Vec::new(),
+                    sig: maknae_proto::Bytes::new(vec![2].into()),
+                },
+            },
+            2001,
+        )
+        .task
+        .task_id;
+    tasks.start_for_test(&hobi);
+    let view = FixedEnrollment([(id("hobi"), 2001)].into());
+    let all = tasks
+        .stop_all_of(
+            &*k.desired,
+            &view,
+            1000,
+            crate::desired::Initiator::Person,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(all.stopped, 1);
+    assert!(tasks.record(&hobi).is_some());
     let due = k.desired.owing_person(&tasks, 1000);
     assert!(due.contains_key(&runner), "{due:?}");
     assert!(
