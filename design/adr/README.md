@@ -21,7 +21,7 @@ Because this is a single-operator private project and every ADR carries its **to
 | 0009 | Subject-side OS DAC evaluation — fd delegation on the local lane, confinement from the daemon's own fd table, lane-conditional applicability | Accepted (operator-ratified 2026-08-30) |
 | 0010 | Action-scoped grants — the `roles:` surface, role-keyed and code-bounded; deny-overrides unchanged | **Proposed (2026-08-31)** — held Proposed by operator ruling; expected to change as the verb vocabulary is built out |
 | 0016 | Risk-tiered test coverage — tiers, mutation, fail-closed gate | Accepted (2026-08-04); amended 2026-12-25 (coverage reports nightly; mutation is a developer tool) |
-| 0018 | Local-plane authorization & deployment model — group+cert gate, `maknae enroll`, periodic-token continuous operation | Accepted (2026-08-11); amended 2026-10-01 by 0028 |
+| 0018 | Local-plane authorization & deployment model — group+cert gate, `maknae enroll`, periodic-token continuous operation | Accepted (2026-08-11); amended 2026-10-01 by 0028; decision 7 (server platform assurance) added 2026-12-28 |
 | 0019 | Audit record model — AU-3-complete content now, crypto integrity/non-repudiation deferred to ADR-0007 | Accepted (2026-08-11); amended 2026-11-22 by 0040; amended 2026-11-22 by #168 slice 4 PR A; amended 2026-12-21 by 0041 |
 | 0020 | Access-control model & vocabulary — CNSSI 4009-aligned RBAC/ABAC over DAC/MAC, deny-overrides, no clearance bypass | Accepted (2026-08-21) |
 | 0021 | Fail-closed storage I/O tightenings | Accepted (operator-ratified 2026-08-26) *(row added 2026-09-07)* |
