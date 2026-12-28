@@ -1781,28 +1781,15 @@ async fn a_mute_agents_runner_owed_a_persons_cut_has_not_applied_their_stop_at_t
     k.links.follow();
     let mut m = Member::accept(&mut rx, &runner).await;
     assert_eq!(m.state().await.generation, 0);
-    k.cut(2);
-    assert!(m.state().await.generation > 0);
-    let stop = |cuts: &[NewCut]| {
-        crate::task::CutLog::stop_person(
-            &*k.desired,
-            &TaskStore::new(),
-            &*nobody(),
-            1000,
-            cuts,
-            Duration::from_secs(60),
-            crate::desired::Initiator::Person,
-        )
-    };
-    let untouched = stop(&[]);
-    assert!(!untouched.due.contains_key(&runner), "{:?}", untouched.due);
-    assert!(
-        k.desired
-            .applied_within(&untouched.due, Duration::from_secs(2))
-            .await,
-        "a stop that does not change the runner does not wait for it"
+    let stop = crate::task::CutLog::stop_person(
+        &*k.desired,
+        &TaskStore::new(),
+        &*nobody(),
+        1000,
+        &[cut_of(1)],
+        Duration::from_secs(60),
+        crate::desired::Initiator::Person,
     );
-    let stop = stop(&[cut_of(1)]);
     assert!(stop.due.contains_key(&runner), "{:?}", stop.due);
     assert!(
         !k.desired

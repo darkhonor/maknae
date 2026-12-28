@@ -1180,3 +1180,80 @@ fn a_stop_whose_one_record_write_fails_says_one_is_left_to_the_sweep() {
     w.store.close_all_due();
     assert_eq!(on_disk(&w.tasks, &working), Some(TaskState::Closed));
 }
+
+async fn applied(w: &Wired, due: &BTreeMap<Component, u64>) -> bool {
+    w.desired.applied_within(due, Duration::from_secs(2)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_all_waits_for_a_runner_that_has_not_applied_the_first_ones_cut() {
+    let w = wired(&components());
+    let runner = Component::Runner(maknae_vault::Audience::Agents);
+    w.desired.opened(&runner, true);
+    working_task(&w.store, Tasker::Uid(BOB));
+    let first = w
+        .store
+        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .unwrap();
+    assert!(!applied(&w, &first.due).await);
+
+    let second = w
+        .store
+        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .unwrap();
+
+    assert!(second.due.contains_key(&runner), "{:?}", second.due);
+    assert!(!applied(&w, &second.due).await);
+    apply_all(&w.desired, &runner, w.desired.epoch());
+    assert!(applied(&w, &second.due).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_all_after_one_that_was_not_stored_waits_for_a_runner_owed_its_cut() {
+    let w = wired(&components());
+    let runner = Component::Runner(maknae_vault::Audience::Agents);
+    w.desired.opened(&runner, true);
+    working_task(&w.store, Tasker::Uid(BOB));
+    w.cuts
+        .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
+    assert!(w
+        .store
+        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .is_err());
+    w.cuts.fail(None);
+
+    let again = w
+        .store
+        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .unwrap();
+
+    assert!(again.due.contains_key(&runner), "{:?}", again.due);
+    assert!(!applied(&w, &again.due).await);
+    apply_all(&w.desired, &runner, w.desired.epoch());
+    assert!(applied(&w, &again.due).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_agents_mute_helper_owed_only_another_persons_cut_is_not_waited_for() {
+    let w = wired(&components());
+    let helper = Component::helper_named("jin");
+    let theirs = queued_for(&w.store, "jin", JIN, 1001);
+    w.store.start_for_test(&theirs);
+    w.store.stop(&theirs, &Tasker::Uid(1001)).unwrap();
+    assert!(w
+        .desired
+        .stored_cuts()
+        .iter()
+        .any(|(r, _)| r.task == theirs));
+    w.desired.opened(&helper, true);
+    let mine = working_task(&w.store, Tasker::Uid(BOB));
+
+    let all = w
+        .store
+        .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+        .unwrap();
+
+    assert_eq!(state(&w.store, &mine).map(|s| s.0), Some(TaskState::Closed));
+    assert!(!all.due.contains_key(&helper), "{:?}", all.due);
+    assert!(applied(&w, &all.due).await);
+}

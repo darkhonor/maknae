@@ -1695,3 +1695,20 @@ fn a_stop_through_the_cut_log_retires_by_the_wall_clock() {
         "{before} {retire_at} {after}"
     );
 }
+
+#[test]
+fn a_component_owed_a_backlog_entry_is_waited_for_by_a_persons_stop() {
+    let (_mem, d) = fresh();
+    let runner = Component::Runner(Audience::Agents);
+    let mut held = bobs();
+    held.insert(runner.clone());
+    d.reconcile(held);
+    d.lock().backlog.0.insert((runner.clone(), id("jin")));
+    let stop = stop_bob(&d, &[]);
+    assert_eq!(
+        stop.due.get(&runner),
+        Some(&d.generation(&runner)),
+        "{:?}",
+        stop.due
+    );
+}

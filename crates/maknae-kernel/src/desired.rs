@@ -919,28 +919,15 @@ impl Desired {
     ) -> PersonStop {
         let life = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
         let at = now();
-        let (through, before) = {
+        let through = {
             let mut inner = self.lock();
             for cut in cuts {
                 inner.insert(cut);
             }
-            let before: BTreeMap<Component, u64> = inner
-                .published
-                .iter()
-                .map(|(c, p)| (c.clone(), p.generation))
-                .collect();
-            (inner.enter_person(uid, at.saturating_add(life), by), before)
+            inner.enter_person(uid, at.saturating_add(life), by)
         };
         self.refresh_at(tasks, view, at);
-        let due = {
-            let inner = self.lock();
-            inner
-                .held
-                .iter()
-                .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
-                .filter(|(c, g)| before.get(c) != Some(g))
-                .collect()
-        };
+        let due = self.owing_person(tasks, uid);
         let later = now().saturating_add(life);
         {
             let mut inner = self.lock();
@@ -955,6 +942,39 @@ impl Desired {
         }
         self.unsaved.notify_one();
         PersonStop { through, due }
+    }
+
+    /// Each held component, at its published generation, that still owes `uid`'s entry, a cut
+    /// of a task `uid` roots or whose record is gone, or a backlog entry.
+    fn owing_person(&self, tasks: &TaskStore, uid: u32) -> BTreeMap<Component, u64> {
+        let (entry, cuts, backlog) = {
+            let inner = self.lock();
+            let entry = inner
+                .work
+                .get(&uid)
+                .map(|e| e.owed.clone())
+                .unwrap_or_default();
+            let cuts: Vec<(TaskId, BTreeSet<Component>)> = inner
+                .cuts
+                .iter()
+                .map(|(id, c)| (*id, c.owed.clone()))
+                .collect();
+            let backlog: Vec<Component> = inner.backlog.0.iter().map(|(c, _)| c.clone()).collect();
+            (entry, cuts, backlog)
+        };
+        let person = crate::task_store::RootTasker::Person { uid };
+        let mut owing: BTreeSet<Component> = entry;
+        owing.extend(backlog);
+        for (id, owed) in cuts {
+            if tasks.record(&id).is_none_or(|r| r.root == person) {
+                owing.extend(owed);
+            }
+        }
+        let inner = self.lock();
+        owing
+            .into_iter()
+            .filter_map(|c| Some((c.clone(), inner.published.get(&c)?.generation)))
+            .collect()
     }
 
     pub fn stored_cuts(&self) -> Vec<(TaskRun, CutCause)> {
