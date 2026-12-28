@@ -4308,7 +4308,11 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     async fn reply_unrecorded<S>(
         &self,
         stream: &mut S,
-        (why, liveness): (crate::handler::Exempt, &crate::liveness::Liveness),
+        (why, liveness, agent): (
+            crate::handler::Exempt,
+            &crate::liveness::Liveness,
+            &maknae_config::AgentId,
+        ),
         payload: Payload,
         role: Option<&'static str>,
         rule: Option<&RuleCitation>,
@@ -4321,7 +4325,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         if !crate::handler::may_respond_unrecorded(why) {
             return false;
         }
-        liveness.count(why);
+        liveness.count(agent, why);
         self.reply(stream, payload, role, rule, action, catalog_digest, None)
             .await
     }
@@ -5962,7 +5966,7 @@ async fn serve_task_verb<S, E, P>(
             let stamp = || authorizer.catalog_stamp(trail.uid, live.forges());
             let liveness = &*tasks.agents.liveness;
             liveness.seen(&agent, u64::try_from(store.now()).unwrap_or(0));
-            let exempt = |why| (why, liveness);
+            let exempt = |why| (why, liveness, &agent);
             if let Some(seen) = seen {
                 let budget = maknae_proto::prompt_request_cap(tasks.text_max);
                 let (outcome, payload, beat) = match store
@@ -27830,7 +27834,7 @@ mod reload_tests {
         assert_eq!(fx.baseline().snapshot().agent_uid("hobi"), None);
         assert_eq!(
             agents.liveness.view()[3..],
-            ["seen:jin=9".to_string()],
+            ["seen:jin=9 unchanged_state_poll=0 idle_claim=0 lease_renewal=0".to_string()],
             "{:?}",
             agents.liveness.view()
         );
@@ -37311,6 +37315,33 @@ mod agent_listener_tests {
                     delivered(held.generation, ack),
                     delivered(told.generation, ack),
                 ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agents_repeated_polls_count_under_its_own_name() {
+            let fx = enrolled_hobi("state-contained-counted").await;
+            let _refresher = fx.refresher();
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let first = state_on(&mut hobi, first_poll()).await.unwrap();
+            contain_hobi(&fx).await;
+            rang(&mut hobi).await;
+            let told = state_on(&mut hobi, seen(&first)).await.unwrap();
+            assert_eq!(told.stopped, [AgentResource::Agent]);
+            for _ in 0..3 {
+                state_on(&mut hobi, seen(&told)).await.unwrap();
+            }
+            stop_listening(run).await;
+            let view = agents.liveness.view();
+            assert_eq!(view[0], "unchanged_state_poll=2");
+            let line = view.iter().find(|l| l.starts_with("seen:hobi=")).unwrap();
+            assert!(
+                line.ends_with(" unchanged_state_poll=2 idle_claim=0 lease_renewal=0"),
+                "{line}"
             );
         }
 

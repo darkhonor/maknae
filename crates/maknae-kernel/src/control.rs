@@ -718,7 +718,7 @@ where
         if !may_respond_unrecorded(Exempt::UnchangedStatePoll) {
             return Flow::End;
         }
-        agents.liveness.count(Exempt::UnchangedStatePoll);
+        agents.liveness.count(agent, Exempt::UnchangedStatePoll);
     } else if may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
         *last = Some(answered);
     } else {

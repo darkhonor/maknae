@@ -1526,7 +1526,8 @@ pub struct StatusView {
     #[serde(default)]
     pub control: Vec<String>,
     /// What the replies released unrecorded leave instead (#881): one `<counter>=<n>` per
-    /// exemption and one `seen:<agent>=<unix seconds>` per agent answered since start.
+    /// exemption, then, for each of the 256 agents answered last, `seen:<agent>=<unix seconds>`
+    /// with that agent's own counts, then `agents_left_out=<n>` when more were answered.
     #[serde(default)]
     pub liveness: Vec<String>,
 }
