@@ -13,8 +13,8 @@ use common::{
 use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Cgroupfs};
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
-use maknae_io::placement::private_dir;
-use maknae_io::program::{command_clean, Program};
+use maknae_io::placement::{private_dir, status_pipe};
+use maknae_io::program::{command_clean, pass_descriptor_3, Program};
 use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
 use maknae_launch::boot::{
     boot, sweep, GateInputs, Host, CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, SOCKET,
@@ -364,6 +364,15 @@ fn podman_at(base: &Path, root: &str, runroot: &str, args: &[&OsStr]) -> std::pr
 
 /// `podman_at` from a case, in a runtime directory of its own whose pause process it ends.
 fn podman_once(root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Output {
+    podman_with(root, runroot, args, None)
+}
+
+fn podman_with(
+    root: &str,
+    runroot: &str,
+    args: &[&OsStr],
+    at_3: Option<std::os::fd::OwnedFd>,
+) -> std::process::Output {
     let base = &shared().base;
     let xdg = private();
     fs::create_dir_all(xdg.path().join("libpod/tmp")).unwrap();
@@ -374,12 +383,14 @@ fn podman_once(root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Outp
         }
     }
     let env: Vec<(&str, &OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
-    let out = command_clean(Program::Podman, &env)
-        .args(roots(base, root, runroot))
+    let mut cmd = command_clean(Program::Podman, &env);
+    cmd.args(roots(base, root, runroot))
         .args(["--cgroup-manager=cgroupfs", "--events-backend=none"])
-        .args(args)
-        .output()
-        .unwrap();
+        .args(args);
+    if let Some(fd) = at_3 {
+        pass_descriptor_3(&mut cmd, fd);
+    }
+    let out = cmd.output().unwrap();
     let _ = maknae_io::container::end_named(&xdg.path().join("libpod/tmp/pause.pid"), "catatonit");
     out
 }
@@ -2974,6 +2985,7 @@ fn run_direct(
     }
     match confine {
         Some(ruleset) => {
+            args.push("--preserve-fds=1".into());
             args.push("--entrypoint=/.maknae/maknae-confine".into());
             let mut v = std::ffi::OsString::from("--volume=");
             v.push(shared().confine.as_os_str());
@@ -2989,7 +3001,9 @@ fn run_direct(
     }
     args.extend(["sh", "-c", script].map(Into::into));
     let args: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
-    podman_once("store", "rr", &args)
+    let pipe = confine.map(|_| status_pipe().unwrap());
+    let (_read, write) = pipe.unzip();
+    podman_with("store", "rr", &args, write)
 }
 
 /// The ruleset the helper would place for `launch`, written beside it as the container reads it.
