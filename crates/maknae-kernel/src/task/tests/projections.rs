@@ -876,7 +876,11 @@ fn when_the_transition_cannot_persist_no_record_leaves_working_and_the_orders_st
         assert_eq!(state(&w.store, &t), Some((TaskState::Working, None)));
         assert_eq!(on_disk(&w.tasks, &t), Some(TaskState::Working));
     }
-    assert_eq!(state(&w.store, &queued), Some((TaskState::Queued, None)));
+    assert_eq!(
+        state(&w.store, &queued),
+        Some((TaskState::Closed, Some(TaskClose::Dropped)))
+    );
+    assert_eq!(on_disk(&w.tasks, &queued), Some(TaskState::Closed));
     for c in [
         Component::Egress,
         Component::Proxy,
@@ -1087,7 +1091,7 @@ fn a_stop_all_leaves_held_tasks_and_tasks_due_a_hold_exactly_as_they_are() {
     }
 }
 
-/// The control state, running `meanwhile` once inside the first store.
+/// The control state, running `meanwhile` once inside the first publish of a person's stop.
 struct Meanwhile {
     desired: Arc<Desired>,
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1095,10 +1099,6 @@ struct Meanwhile {
 
 impl CutLog for Meanwhile {
     fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
-        let meanwhile = self.meanwhile.lock().unwrap().take();
-        if let Some(meanwhile) = meanwhile {
-            meanwhile();
-        }
         self.desired.store(cuts)
     }
 
@@ -1119,12 +1119,16 @@ impl CutLog for Meanwhile {
         life: Duration,
         by: crate::desired::Initiator,
     ) -> crate::desired::PersonStop {
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
         CutLog::stop_person(&*self.desired, tasks, view, uid, cuts, life, by)
     }
 }
 
 #[test]
-fn a_task_due_a_hold_marked_while_the_stop_is_stored_is_left_to_its_hold() {
+fn a_task_due_a_hold_marked_while_the_stop_is_published_is_left_to_its_hold() {
     let w = wired(&components());
     let log = Arc::new(Meanwhile {
         desired: Arc::clone(&w.desired),
@@ -1256,4 +1260,39 @@ async fn another_agents_mute_helper_owed_only_another_persons_cut_is_not_waited_
     assert_eq!(state(&w.store, &mine).map(|s| s.0), Some(TaskState::Closed));
     assert!(!all.due.contains_key(&helper), "{:?}", all.due);
     assert!(applied(&w, &all.due).await);
+}
+
+#[test]
+fn a_stop_all_that_cannot_be_stored_hands_out_nothing_queued() {
+    for records in [false, true] {
+        let w = wired(&components());
+        let queued = queued_for(&w.store, "suga", SUGA, BOB);
+        w.cuts
+            .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
+        if records {
+            w.tasks.fail(Some(crate::task_store::Fail::Records));
+        }
+
+        assert!(w
+            .store
+            .stop_all_of(&three(), BOB, crate::desired::Initiator::Person, LIFE)
+            .is_err());
+
+        assert!(idle(&w.store, "suga", SUGA), "records failing: {records}");
+        if !records {
+            assert_eq!(
+                on_disk(&w.tasks, &queued),
+                Some(TaskState::Closed),
+                "closed before the commit"
+            );
+        }
+        w.tasks.fail(None);
+        w.store.close_all_due();
+        assert_eq!(
+            on_disk(&w.tasks, &queued),
+            Some(TaskState::Closed),
+            "records failing: {records}"
+        );
+        assert!(idle(&w.store, "suga", SUGA), "records failing: {records}");
+    }
 }
