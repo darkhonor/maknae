@@ -68,7 +68,7 @@ impl Liveness {
         latest.sort_by(|(a, x), (b, y)| y.at.cmp(&x.at).then_with(|| a.cmp(b)));
         let left_out = latest.len().saturating_sub(VIEW_AGENTS);
         latest.truncate(VIEW_AGENTS);
-        latest.sort_by(|(a, _), (b, _)| a.cmp(b));
+        latest.sort_by_key(|(a, _)| *a);
         lines.extend(latest.into_iter().map(|(agent, seen)| {
             let counts: Vec<String> = KINDS
                 .into_iter()
