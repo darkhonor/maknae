@@ -21,6 +21,8 @@ An `authz.yaml` you edited keeps its grants. Add these under `roles.admin.allow`
       - "admin.notice.acknowledge"
 ```
 
+A task stopped or held before the upgrade opens nothing by itself: `maknaed` did not yet store who had tasked it or who was contained. A contained agent that goes on sending requests opens an incident all the same.
+
 **Downgrading is not supported.** A `maknaed` older than this version refuses to start on a store that holds what this one adds.
 
 ---

@@ -535,6 +535,7 @@ An agent that obeys its containment opens none. Under a stop of itself it claims
 - *Asserted by:* `status_counts_incidents_and_notices_apart_and_a_role_with_status_alone_reads_no_detail`, `a_list_past_the_page_is_continued_from_its_last_id`, `an_acknowledgement_is_recorded_with_what_it_cleared_and_removes_it` and `acknowledging_an_id_with_nothing_open_says_so_and_is_recorded` in `crates/maknae-kernel/src/run.rs`; `an_acknowledged_notice_is_gone_and_acting_again_opens_a_new_one` in `crates/maknae-kernel/src/desired/tests.rs`.
 
 **Limits.**
+- **An acknowledged report of work a component still runs may not come back.** A component's answer is raised once for each run it names while the kernel keeps its link, so the report opens again only when the agent acts, another component names the run, the component names another run, or the kernel restarts. An acknowledgement is not a sign that the work ended.
 - **A report opened by a component's answer keeps that as what opened it** until the agent acts under a stop it acknowledged, even if the agent itself has since cited the run without acknowledging.
 - **Stopped work sent under another valid task is not seen.** The kernel judges what a request cites, not what it is for.
 - **An agent's own process log is written by the agent.** A compromised agent can lie in it. The audit trail is the record it cannot write.

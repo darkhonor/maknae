@@ -2016,7 +2016,7 @@ Once you have looked into one, clear it by its id:
 maknae notice-acknowledge 7
 ```
 
-It answers `incident 7 acknowledged` or `notice 8 acknowledged`, or `nothing is open under <id>` with a failing exit status. Notices and incidents share one id space. An id that was shown and not yet stored when `maknaed` died can be given again, so check the kind in the answer. The same thing happening again opens a new one.
+It answers `incident 7 acknowledged` or `notice 8 acknowledged`, or `nothing is open under <id>` with a failing exit status. Notices and incidents share one id space. An id that was shown and not yet stored when `maknaed` died can be given again, so check the kind in the answer. The agent acting again opens a new one. A component that already named a run does not open another for it until `maknaed` restarts, so nothing coming back is not proof that the work ended: check the host.
 
 - **Who may.** The list is `admin.notice.list` and the acknowledgement is `admin.notice.acknowledge`, both grantable to `admin` only, and both in the shipped `authz.yaml`. With `admin.status` alone, `maknae status` shows only the counts, as `containment incidents: <n> open (admin.notice.list shows them)` and `not stopping: <n> open (admin.notice.list shows them)`, and each run records a refused list request for each kind that is open.
 - **An edited `authz.yaml`** does not gain the two terms from a package upgrade. Add them under `roles.admin.allow`, then reload ([Reload the policy](#reload-the-policy)):
@@ -2049,10 +2049,18 @@ A compromise is possible, not proven. Check:
    ```
 
    A network connection a tool made is recorded as `proxy.connection.*` under the proxy's account. Its `connection.invocation` is the `object` of the agent's launch record, or the `web.invocation` of its web call.
-3. **The host:** what runs as the agent's account.
+3. **The host:** what runs as the agent's account. The account need not be named after the agent, so read its uid first:
 
    ```bash
-   ps -u hobi -o pid,lstart,command
+   sudo grep uid /etc/maknae/agents/hobi/enrollment.yaml
+   ps -u <uid> -o pid,lstart,command
+   ```
+
+   On Linux a tool's processes can run under the account's subordinate ids, which `ps -u` does not list. List them by unit:
+
+   ```bash
+   systemd-cgls -u maknae-agent@hobi.service
+   systemd-cgls -u maknae-launch@<uid>.service
    ```
 4. **Stop the agent's service**, and keep it down over a reboot:
 
