@@ -69,6 +69,15 @@ pub(crate) enum Raise<'a> {
     StillRunningContained(&'a Component),
 }
 
+/// What a raise did to the account it landed on: opened it, made it say the agent acted, or
+/// only counted on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Account {
+    Opened,
+    Acted,
+    Counted,
+}
+
 /// What the kernel holds of a run: a stop order, a hold for someone since its cut, or neither.
 enum Was {
     Stop(Order),
@@ -115,8 +124,16 @@ impl Inner {
         was(cause, order, held_for)
     }
 
-    /// Counts a request on the open incident of `agent` and `contained`, or opens one; whether
-    /// it opened.
+    /// Whether no control session of `agent`'s own is open.
+    fn session_down(&self, agent: &AgentId) -> bool {
+        !self
+            .published
+            .iter()
+            .any(|(c, p)| p.open && matches!(c, Component::Agent { agent: a, .. } if a == agent))
+    }
+
+    /// Counts a request on the open incident of `agent` and `contained`, which then says the
+    /// agent acted if this one did, or opens one.
     #[allow(clippy::too_many_arguments)]
     fn incident(
         &mut self,
@@ -128,14 +145,19 @@ impl Inner {
         task: Option<TaskRun>,
         refused: u64,
         session_down: bool,
-    ) -> bool {
+    ) -> Account {
         let open = self
             .incidents
             .values_mut()
             .find(|i| i.agent == *agent && i.contained == contained);
         if let Some(i) = open {
             i.refused = i.refused.saturating_add(refused);
-            return false;
+            if trigger != Trigger::Acted || i.trigger == Trigger::Acted {
+                return Account::Counted;
+            }
+            (i.trigger, i.session_down) = (Trigger::Acted, false);
+            self.changed();
+            return Account::Acted;
         }
         self.ordinal += 1;
         let incident = Incident {
@@ -153,7 +175,7 @@ impl Inner {
         self.incidents.insert(incident.id, incident.clone());
         self.opened_incidents.push(incident);
         self.changed();
-        true
+        Account::Opened
     }
 }
 
@@ -163,6 +185,17 @@ pub(crate) fn agent_subject(agent: &AgentId) -> String {
 }
 
 impl Desired {
+    fn wake(&self, account: Account) {
+        match account {
+            Account::Opened => {
+                self.unsaved.notify_one();
+                self.changed.notify_one();
+            }
+            Account::Acted => self.unsaved.notify_one(),
+            Account::Counted => {}
+        }
+    }
+
     /// What is open for `run` after the call: a hold, or a run of a contained agent, opens or
     /// counts an incident; a stop order a stop notice.
     #[cfg_attr(not(test), expect(dead_code, reason = "the triggers call it (#775)"))]
@@ -194,7 +227,13 @@ impl Desired {
             };
             let order = match was {
                 Was::Hold { held_for, since } => {
-                    let opened = inner.incident(
+                    let session_down = match by {
+                        Raise::Unacknowledged => inner.session_down(agent),
+                        Raise::Acted | Raise::StillRunning(_) | Raise::StillRunningContained(_) => {
+                            false
+                        }
+                    };
+                    let account = inner.incident(
                         agent,
                         &held_for,
                         since,
@@ -202,22 +241,24 @@ impl Desired {
                         component,
                         Some(run),
                         refused,
-                        false,
+                        session_down,
                     );
                     drop(inner);
-                    if opened {
-                        self.unsaved.notify_one();
-                        self.changed.notify_one();
-                    }
+                    self.wake(account);
                     return Some(Raised::Incident(held_for));
                 }
                 Was::Stop(order) => Some(order),
                 Was::Neither => None,
             };
-            if let Some(id) = open {
-                if let Some(n) = inner.notices.get_mut(&id) {
-                    n.refused = n.refused.saturating_add(refused);
+            if let Some(n) = open.and_then(|id| inner.notices.get_mut(&id)) {
+                n.refused = n.refused.saturating_add(refused);
+                if trigger != Trigger::Acted || n.trigger == Trigger::Acted {
+                    return Some(Raised::Notice);
                 }
+                n.trigger = Trigger::Acted;
+                inner.changed();
+                drop(inner);
+                self.wake(Account::Acted);
                 return Some(Raised::Notice);
             }
             let order = order?;
@@ -240,8 +281,7 @@ impl Desired {
             inner.opened.push(notice);
             inner.changed();
         }
-        self.unsaved.notify_one();
-        self.changed.notify_one();
+        self.wake(Account::Opened);
         Some(Raised::Notice)
     }
 
@@ -259,7 +299,7 @@ impl Desired {
         now: Instant,
         cited: Option<TaskRun>,
     ) {
-        let opened = {
+        let account = {
             let mut inner = self.lock();
             let Some(k) = inner.contained.get(agent) else {
                 return;
@@ -274,10 +314,7 @@ impl Desired {
                     if whole || !late {
                         return;
                     }
-                    let up = inner.published.iter().any(|(c, p)| {
-                        p.open && matches!(c, Component::Agent { agent: a, .. } if a == agent)
-                    });
-                    (Trigger::Unacknowledged, !up)
+                    (Trigger::Unacknowledged, inner.session_down(agent))
                 }
             };
             let since = k.since;
@@ -293,10 +330,7 @@ impl Desired {
                 session_down,
             )
         };
-        if opened {
-            self.unsaved.notify_one();
-            self.changed.notify_one();
-        }
+        self.wake(account);
     }
 
     /// Lowest id first.

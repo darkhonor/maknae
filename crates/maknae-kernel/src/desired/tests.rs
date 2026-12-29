@@ -1,5 +1,5 @@
 //! `Desired`: cuts, retirement, generations and the control store.
-use super::notice::{Kind, Raise, Raised, NOTICES_PER_AGENT_MAX};
+use super::notice::{Incident, Kind, Notice, Raise, Raised, NOTICES_PER_AGENT_MAX};
 use super::*;
 use crate::task::Contained;
 use crate::task_store::MemTaskBlobs;
@@ -2998,5 +2998,189 @@ fn a_run_acknowledged_before_its_hold_takes_who_the_hold_is_for() {
     assert_eq!(
         d.raise(run(1, 1), &hobi, Raise::Acted),
         Some(Raised::Incident("uid:1002".into()))
+    );
+}
+
+#[test]
+fn a_held_run_unacknowledged_says_whether_the_agents_session_is_down() {
+    let (_mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let cuts = vec![
+        held_cut(1, Contained::Tasker, "uid:1002"),
+        held_cut(2, Contained::Tasker, "uid:1003"),
+        held_cut(3, Contained::Tasker, "uid:1004"),
+        held_cut(4, Contained::Tasker, "uid:1005"),
+    ];
+    let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
+    d.publish(&working(&runs), cuts);
+    d.acknowledged(&own, &through(&d, &own));
+    let hobi = id("hobi");
+    let egress = Component::Egress;
+    d.opened(&own, true);
+    d.raise(run(1, 1), &hobi, Raise::Unacknowledged);
+    d.opened(&own, false);
+    d.raise(run(2, 1), &hobi, Raise::Unacknowledged);
+    d.raise(run(3, 1), &hobi, Raise::StillRunning(&egress));
+    d.raise(run(4, 1), &hobi, Raise::Acted);
+    let down: Vec<(String, Trigger, bool)> = d
+        .incidents()
+        .into_iter()
+        .map(|i| (i.contained, i.trigger, i.session_down))
+        .collect();
+    assert_eq!(
+        down,
+        [
+            ("uid:1002".into(), Trigger::Unacknowledged, false),
+            ("uid:1003".into(), Trigger::Unacknowledged, true),
+            ("uid:1004".into(), Trigger::StillRunning, false),
+            ("uid:1005".into(), Trigger::Acted, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_contained_agents_incident_opened_unacknowledged_takes_acted_from_its_next_acted_request()
+{
+    let (mem, d) = fresh();
+    d.reconcile([Component::agent_named("hobi")].into());
+    contain(&d, &[2001]);
+    let hobi = id("hobi");
+    let late = issued(&d, "hobi") + maknae_proto::desired::APPLY_LATE_AFTER;
+    d.contained_request(&hobi, None, late, None);
+    let first = d.incidents()[0].clone();
+    assert_eq!(
+        (first.trigger, first.session_down),
+        (Trigger::Unacknowledged, true)
+    );
+    assert_eq!(d.take_opened_incidents(), std::slice::from_ref(&first));
+    d.save().unwrap();
+    saver_woken(&d).await;
+    recorder_woken(&d).await;
+    let commits = mem.commits().len();
+    d.contained_request(&hobi, Some(AgentResource::Agent), late, None);
+    assert!(saver_woken(&d).await, "the saver is woken");
+    assert!(!recorder_woken(&d).await, "nothing new to record");
+    assert!(d.take_opened_incidents().is_empty());
+    assert_eq!(
+        d.incidents(),
+        [Incident {
+            trigger: Trigger::Acted,
+            session_down: false,
+            refused: 2,
+            ..first.clone()
+        }]
+    );
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    let stored = &mem.layer().incidents[&("hobi".to_owned(), "agent:hobi".to_owned())];
+    assert_eq!(
+        (stored.trigger, stored.session_down, stored.refused),
+        (Trigger::Acted, false, 2)
+    );
+    d.contained_request(&hobi, Some(AgentResource::Agent), late, None);
+    d.contained_request(&hobi, None, late, None);
+    assert!(!saver_woken(&d).await, "a count wakes no saver");
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1, "a count commits nothing");
+    assert_eq!(
+        (d.incidents()[0].trigger, d.incidents()[0].refused),
+        (Trigger::Acted, 4)
+    );
+}
+
+#[tokio::test]
+async fn a_held_runs_incident_and_a_stop_notice_take_acted_from_the_next_acted_request() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    d.publish(
+        &working(&[run(1, 1), run(2, 1)]),
+        vec![
+            cut_of("hobi", 1, 1),
+            held_cut(2, Contained::Tasker, "uid:1002"),
+        ],
+    );
+    let hobi = id("hobi");
+    let egress = Component::Egress;
+    d.raise(run(1, 1), &hobi, Raise::StillRunning(&egress));
+    d.raise(run(2, 1), &hobi, Raise::Unacknowledged);
+    let (notice, incident) = (d.notices()[0].clone(), d.incidents()[0].clone());
+    assert_eq!(
+        (notice.trigger, incident.trigger, incident.session_down),
+        (Trigger::StillRunning, Trigger::Unacknowledged, true)
+    );
+    d.take_opened();
+    d.take_opened_incidents();
+    d.acknowledged(&own, &through(&d, &own));
+    d.save().unwrap();
+    saver_woken(&d).await;
+    recorder_woken(&d).await;
+    let commits = mem.commits().len();
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
+    assert!(saver_woken(&d).await, "the saver is woken");
+    assert!(!recorder_woken(&d).await, "nothing new to record");
+    assert!(d.take_opened().is_empty());
+    assert_eq!(
+        d.notices(),
+        [Notice {
+            trigger: Trigger::Acted,
+            refused: 1,
+            ..notice.clone()
+        }]
+    );
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    assert_eq!(mem.layer().notices[&notice.id].trigger, Trigger::Acted);
+    assert_eq!(
+        d.raise(run(2, 1), &hobi, Raise::Acted),
+        Some(Raised::Incident("uid:1002".into()))
+    );
+    assert!(saver_woken(&d).await, "the saver is woken");
+    assert!(!recorder_woken(&d).await, "nothing new to record");
+    assert!(d.take_opened_incidents().is_empty());
+    assert_eq!(
+        d.incidents(),
+        [Incident {
+            trigger: Trigger::Acted,
+            session_down: false,
+            refused: 2,
+            ..incident.clone()
+        }]
+    );
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 2);
+    d.raise(run(1, 1), &hobi, Raise::Acted);
+    d.raise(run(2, 1), &hobi, Raise::Acted);
+    d.raise(run(1, 1), &hobi, Raise::Unacknowledged);
+    assert!(!saver_woken(&d).await, "a count wakes no saver");
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 2, "a count commits nothing");
+    assert_eq!(
+        (d.notices()[0].trigger, d.notices()[0].refused),
+        (Trigger::Acted, 3)
+    );
+}
+
+#[test]
+fn a_stored_containment_time_the_facts_no_longer_hold_is_dropped_from_the_store() {
+    let (mem, d) = fresh();
+    d.reconcile([Component::agent_named("hobi")].into());
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    d.save().unwrap();
+    let mut layer = mem.layer();
+    let own = layer.components.get_mut("agent-hobi-2001").unwrap();
+    assert_eq!((own.generation, own.contained_since), (1, None));
+    own.contained_since = Some(1_000);
+    let mem = MemControl::with_layer(layer);
+    let next = open(&mem, EPOCH + 1);
+    contain(&next, &[]);
+    next.save().unwrap();
+    assert_eq!(
+        mem.layer().components["agent-hobi-2001"].contained_since,
+        None
     );
 }

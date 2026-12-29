@@ -600,6 +600,7 @@ impl Inner {
             };
             contained.insert(a.clone(), k);
         }
+        moved |= !contained_stored.is_empty();
         contained_stored.clear();
         if moved {
             self.changed();
