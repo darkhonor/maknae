@@ -3314,6 +3314,52 @@ async fn an_incident_opened_with_the_session_down_is_up_from_the_next_late_reque
     }
 }
 
+fn notices_by(d: &Desired) -> Vec<(TaskRun, Option<String>)> {
+    d.notices()
+        .into_iter()
+        .map(|n| (n.run, n.component))
+        .collect()
+}
+
+#[test]
+fn a_reopen_over_unchanged_facts_counts_a_still_running_answer_at_the_stored_generation() {
+    let egress = Component::Egress;
+    let (mem, d) = fresh();
+    d.reconcile([egress.clone()].into());
+    let facts = working(&[run(1, 1)]);
+    d.publish(&facts, vec![cut_of("hobi", 1, 1)]);
+    let g = d.generation(&egress);
+    d.save().unwrap();
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    next.reconcile([egress.clone()].into());
+    next.publish(&facts, Vec::new());
+    assert_eq!(
+        next.generation(&egress),
+        g,
+        "the reopen publishes nothing new"
+    );
+    next.still_running(&egress, run(1, 1), g, &mut BTreeSet::new());
+    assert_eq!(notices_by(&next), [(run(1, 1), Some("egress".to_owned()))]);
+}
+
+#[test]
+fn a_run_cut_for_an_agent_folded_counts_a_still_running_answer_at_the_current_generation() {
+    let egress = Component::Egress;
+    let (_mem, d) = folded(std::slice::from_ref(&egress), &["hobi"]);
+    let g = d.generation(&egress);
+    let one_more = run(10_000 + OWED_FOLD_AT as u32 + 1, 1);
+    let mut runs: Vec<TaskRun> = d.lock().cuts.values().map(|c| c.run).collect();
+    runs.push(one_more);
+    let cut = NewCut {
+        run: one_more,
+        ..cut_of("hobi", 0, 1)
+    };
+    d.publish(&working(&runs), vec![cut]);
+    assert_eq!(d.generation(&egress), g, "folded, the cut changes nothing");
+    d.still_running(&egress, one_more, g, &mut BTreeSet::new());
+    assert_eq!(notices_by(&d), [(one_more, Some("egress".to_owned()))]);
+}
+
 #[test]
 fn a_component_let_go_is_no_longer_told_of_a_cut() {
     let (_mem, d) = fresh();
