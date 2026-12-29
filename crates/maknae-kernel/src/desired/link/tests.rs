@@ -2386,8 +2386,7 @@ async fn a_release_does_not_reopen_an_acknowledged_incident_for_a_run_held_with_
     let (k, _dial, mut m, _) = egress_with_a_cut().await;
     let runs = [run(1), run(2)];
     let held = held_of("hobi", 2, crate::task::Contained::Agent, "agent:hobi");
-    k.desired
-        .publish(&contained(&["hobi"], &runs), vec![held.clone()]);
+    k.desired.publish(&contained(&["hobi"], &runs), vec![held]);
     let g = m.state().await.generation;
     answered(&mut m, g, still(g, run(2))).await;
     let first = k.desired.incidents()[0].id;
