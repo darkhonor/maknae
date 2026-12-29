@@ -324,6 +324,8 @@ struct AckedStops {
 struct AckedRun {
     run: TaskRun,
     order: Option<Order>,
+    /// The cause of the cut of exactly this run, when the kernel held one.
+    cause: Option<CutCause>,
     at: Instant,
 }
 
@@ -344,16 +346,12 @@ impl AckedStops {
             let AgentResource::Task(run) = r else {
                 continue;
             };
-            let order = || {
-                cuts.get(&run.task)
-                    .filter(|c| c.run == *run)
-                    .and_then(|c| c.order.clone())
-            };
+            let cut = cuts.get(&run.task).filter(|c| c.run == *run);
             match self.runs.iter().position(|kept| kept.run.task == run.task) {
                 Some(i) if self.runs[i].run == *run => {
                     let kept = &mut self.runs[i];
-                    if kept.order.is_none() {
-                        kept.order = order();
+                    if let (None, Some(c)) = (kept.cause, cut) {
+                        (kept.order, kept.cause) = (c.order.clone(), Some(c.cause));
                     }
                     continue;
                 }
@@ -366,10 +364,10 @@ impl AckedStops {
             while self.runs.len() >= ACKED_RUNS_MAX {
                 self.runs.pop_front();
             }
-            let order = order();
             self.runs.push_back(AckedRun {
                 run: *run,
-                order,
+                order: cut.and_then(|c| c.order.clone()),
+                cause: cut.map(|c| c.cause),
                 at,
             });
         }
@@ -658,9 +656,10 @@ impl Desired {
             .map(|(a, runs)| {
                 let runs = runs
                     .into_iter()
-                    .map(|(run, order)| AckedRun {
+                    .map(|(run, order, cause)| AckedRun {
                         run,
                         order,
+                        cause,
                         at: now,
                     })
                     .collect();
@@ -1502,7 +1501,7 @@ impl ControlSource for Desired {
                 .acked
                 .iter()
                 .map(|(a, acked)| {
-                    let runs = acked.runs.iter().map(|r| (r.run, r.order.clone()));
+                    let runs = acked.runs.iter().map(|r| (r.run, r.order.clone(), r.cause));
                     (a.clone(), runs.collect())
                 })
                 .collect(),

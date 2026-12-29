@@ -1800,6 +1800,7 @@ fn an_acknowledged_run_is_stored_with_its_order_in_the_commit_that_takes_the_age
         let entry = maknae_graph::control::AckedEntry {
             run,
             order: order.map(store::stored_order),
+            cause: order.map(|_| maknae_graph::control::Cause::CloseStopped),
         };
         (("hobi".to_owned(), task(n).0), entry)
     };
@@ -1900,8 +1901,18 @@ fn a_run_acknowledged_before_its_cut_takes_the_cuts_order_and_keeps_when_it_was_
         let runs = &inner.acked[&hobi].runs;
         assert_eq!(runs.len(), 1);
         assert_eq!(
-            (runs[0].run, runs[0].order.as_ref(), runs[0].at),
-            (run(1, 1), Some(&order), first)
+            (
+                runs[0].run,
+                runs[0].order.as_ref(),
+                runs[0].cause,
+                runs[0].at
+            ),
+            (
+                run(1, 1),
+                Some(&order),
+                Some(CutCause::Close(TaskClose::Stopped)),
+                first
+            )
         );
     }
     d.save().unwrap();
@@ -1920,6 +1931,7 @@ fn a_stored_layer_past_the_acknowledged_run_bound_is_brought_back_to_it() {
                 let entry = maknae_graph::control::AckedEntry {
                     run: 1,
                     order: None,
+                    cause: None,
                 };
                 (("hobi".to_owned(), task(n).0), entry)
             })
@@ -1984,4 +1996,42 @@ async fn dropping_superseded_acknowledged_runs_wakes_the_saver_and_commits_only_
         mem.layer().acked.into_keys().collect::<Vec<_>>(),
         [("jin".to_owned(), task(3).0)]
     );
+}
+
+#[test]
+fn an_acknowledged_run_keeps_whether_its_cut_was_a_stop_a_hold_or_a_lapse() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let causes = [
+        CutCause::Close(TaskClose::Stopped),
+        CutCause::Hold(Contained::Tasker),
+        CutCause::Close(TaskClose::AgentLost),
+    ];
+    let cuts: Vec<NewCut> = (1..)
+        .zip(causes)
+        .map(|(n, cause)| NewCut {
+            cause,
+            ..cut_of("hobi", n, 1)
+        })
+        .collect();
+    let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
+    d.publish(&working(&runs), cuts);
+    d.acknowledged(&own, &through(&d, &own));
+    let kept = |d: &Desired| -> Vec<(TaskRun, Option<CutCause>)> {
+        d.lock().acked[&id("hobi")]
+            .runs
+            .iter()
+            .map(|r| (r.run, r.cause))
+            .collect()
+    };
+    let want: Vec<(TaskRun, Option<CutCause>)> =
+        runs.iter().copied().zip(causes.map(Some)).collect();
+    assert_eq!(kept(&d), want);
+    d.save().unwrap();
+    let stored: Vec<Option<maknae_graph::control::Cause>> =
+        mem.layer().acked.values().map(|e| e.cause).collect();
+    assert_eq!(stored, causes.map(|c| Some(store::cause_of(c))));
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    assert_eq!(kept(&next), want, "read back");
 }

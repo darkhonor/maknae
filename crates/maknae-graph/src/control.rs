@@ -131,6 +131,8 @@ pub struct CutEntry {
 pub struct AckedEntry {
     pub run: u64,
     pub order: Option<Order>,
+    /// The cause of the cut of that run, when the kernel held one.
+    pub cause: Option<Cause>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +263,10 @@ pub(crate) fn build(
         }
     }
     for ((agent, task), acked) in &c.acked {
-        let fields = attrs([(ATTR_RUN, AttrValue::U64(acked.run))]);
+        let mut fields = attrs([(ATTR_RUN, AttrValue::U64(acked.run))]);
+        if let Some(cause) = acked.cause {
+            fields.insert(ATTR_CAUSE.into(), AttrValue::Str(cause.name().into()));
+        }
         b = b.node(a.node(
             ACKED,
             entry_key(agent, &hex(task)),
@@ -443,6 +448,11 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         let acked = AckedEntry {
             run: u64_attr(n, ATTR_RUN)?,
             order: order_if_any(n)?,
+            cause: n
+                .attrs
+                .contains_key(ATTR_CAUSE)
+                .then(|| parsed_attr(n, ATTR_CAUSE, Cause::parse))
+                .transpose()?,
         };
         layer.acked.insert((agent.to_string(), task), acked);
     }
@@ -558,6 +568,7 @@ mod tests {
                     AckedEntry {
                         run: 4,
                         order: Some(order(1)),
+                        cause: Some(Cause::HoldRoot),
                     },
                 ),
                 (
@@ -565,6 +576,7 @@ mod tests {
                     AckedEntry {
                         run: u64::MAX,
                         order: None,
+                        cause: None,
                     },
                 ),
             ]
@@ -660,6 +672,7 @@ mod tests {
                 ("run", AttrValue::U64(4)),
                 ("tasker", text("uid:1001")),
                 ("stopped", AttrValue::U64(1_760_000_001)),
+                ("cause", text("hold.root")),
             ])
         );
         assert_eq!(
@@ -803,6 +816,28 @@ mod tests {
         ] {
             assert_eq!(
                 extract_graph(&with_attr(&g, CUT, &cut, ATTR_CAUSE, cause.clone())),
+                Err(IdentityError::ControlAttr {
+                    node: id,
+                    attr: ATTR_CAUSE
+                }),
+                "{cause:?}"
+            );
+        }
+        let acked = acked_key("hobi", 1);
+        let id = node(&g, ACKED, &acked).id.0;
+        for cause in [
+            AttrValue::Str("hold.vanished".into()),
+            AttrValue::Str(String::new()),
+            AttrValue::U64(0),
+        ] {
+            assert_eq!(
+                extract_graph(&with_attr(
+                    &g,
+                    ACKED,
+                    &acked,
+                    ATTR_CAUSE,
+                    Some(cause.clone())
+                )),
                 Err(IdentityError::ControlAttr {
                     node: id,
                     attr: ATTR_CAUSE

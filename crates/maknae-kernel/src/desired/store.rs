@@ -52,6 +52,9 @@ pub(crate) struct Stored {
     pub(crate) content: Projection,
 }
 
+/// An acknowledged run, with its cut's order and cause when the kernel held that cut.
+pub(crate) type StoredRun = (TaskRun, Option<Order>, Option<CutCause>);
+
 /// Everything at rest, read once at open.
 #[derive(Debug, Default)]
 pub(crate) struct Loaded {
@@ -62,7 +65,7 @@ pub(crate) struct Loaded {
     pub(crate) generations: u64,
     pub(crate) held: BTreeSet<Component>,
     pub(crate) work: BTreeMap<u32, PersonEntry>,
-    pub(crate) acked: BTreeMap<AgentId, Vec<(TaskRun, Option<Order>)>>,
+    pub(crate) acked: BTreeMap<AgentId, Vec<StoredRun>>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -300,10 +303,11 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
             .acked
             .iter()
             .flat_map(|(a, runs)| {
-                runs.iter().map(move |(run, order)| {
+                runs.iter().map(move |(run, order, cause)| {
                     let entry = AckedEntry {
                         run: run.run,
                         order: order.as_ref().map(stored_order),
+                        cause: cause.map(cause_of),
                     };
                     ((a.as_str().to_owned(), run.task.0), entry)
                 })
@@ -379,7 +383,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             task: TaskId(*task),
             run: e.run,
         };
-        let entry = (run, e.order.as_ref().map(order_of));
+        let entry = (run, e.order.as_ref().map(order_of), e.cause.map(cut_cause));
         loaded
             .acked
             .entry(agent(a).map_err(refused)?)
@@ -671,7 +675,19 @@ mod tests {
             )]
             .into(),
             held: all,
-            acked: [(hobi, vec![(run(1, 2), Some(order())), (run(3, 1), None)])].into(),
+            acked: [(
+                hobi,
+                vec![
+                    (
+                        run(1, 2),
+                        Some(order()),
+                        Some(CutCause::Hold(Contained::Root)),
+                    ),
+                    (run(3, 1), None, None),
+                    (run(4, 1), None, Some(CutCause::Close(TaskClose::AgentLost))),
+                ],
+            )]
+            .into(),
             revision: 0,
         }
     }
