@@ -17,6 +17,7 @@ mod auth;
 mod ca;
 mod client;
 mod config;
+mod crl;
 mod csr;
 mod csr_gen;
 mod env;
@@ -82,6 +83,7 @@ pub use config::{
     DEFAULT_PKI_INT_MOUNT, DEFAULT_RUNNER_APPROLE_MOUNT, DEFAULT_USERPASS_MOUNT,
     EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
+pub use crl::{vouch, Crl, CrlParts, Vouched, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;

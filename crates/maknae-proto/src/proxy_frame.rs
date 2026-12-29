@@ -203,6 +203,7 @@ mod tests {
                 task: crate::TaskId([7; 16]),
                 run: 2,
             }),
+            since: 7,
         }
     }
 

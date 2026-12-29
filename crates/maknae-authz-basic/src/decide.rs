@@ -221,9 +221,7 @@ pub(crate) fn expand(
     let (maknae_config::ActionPattern::Exact(name) | maknae_config::ActionPattern::Family(name)) =
         p;
     let class = match class_of(name) {
-        Some(Class::Kernel | Class::Liveness | Class::Launch) => {
-            return Err(UngrantableAction(source))
-        }
+        Some(Class::Kernel | Class::Liveness) => return Err(UngrantableAction(source)),
         Some(c) => c,
         None => return Err(UnknownAction(source)),
     };
@@ -364,7 +362,6 @@ pub(crate) enum Class {
     Board,
     Net,
     Web,
-    Launch,
 }
 
 /// Exact-segment class match (spec §5): `a == c` or `a.starts_with(c + ".")`,
@@ -398,8 +395,6 @@ pub(crate) fn class_of(action: &str) -> Option<Class> {
         Some(Class::Net)
     } else if in_class(action, "web") {
         Some(Class::Web)
-    } else if in_class(action, "launch") {
-        Some(Class::Launch)
     } else {
         None
     }
@@ -559,7 +554,8 @@ fn decide_session(
     }
 }
 
-/// A missing destination is a Deny, not a policy gap.
+/// A missing destination is a Deny, not a policy gap. `stop_all` reaches no model and needs
+/// the grant alone.
 fn decide_prompt(
     lp: &LoadedPolicy,
     req: &SecRequest,
@@ -567,8 +563,12 @@ fn decide_prompt(
     uid: u32,
     subject: Option<&SubjectEntry>,
 ) -> Decision {
-    if let Err(decision) = granted(lp, role_key, "session.prompt") {
-        return decision;
+    let source = match granted(lp, role_key, "session.prompt") {
+        Ok(source) => source,
+        Err(decision) => return decision,
+    };
+    if let Some(TaskOp::StopAll) = task_op(req) {
+        return grant_permit(role_key, source);
     }
     match conversation(req, uid) {
         Some(Conversation::Active { owned: true }) => {}
@@ -651,6 +651,7 @@ enum TaskOp {
     Collect,
     Claim,
     Report,
+    StopAll,
 }
 
 fn task_op(req: &SecRequest) -> Option<TaskOp> {
@@ -664,6 +665,7 @@ fn task_op(req: &SecRequest) -> Option<TaskOp> {
         "collect" => TaskOp::Collect,
         "claim" => TaskOp::Claim,
         "report" => TaskOp::Report,
+        "stop_all" => TaskOp::StopAll,
         _ => return None,
     })
 }
@@ -672,7 +674,8 @@ const NOT_THE_TASKER: &str = "session.task: the task is not the caller's";
 
 /// The `session.task` arm: the role's grant, then the operation's own rule. A submission
 /// needs an enrolled target whose `taskers:` admit the requester; an operation on a task
-/// needs the caller to be its tasker and the task in the state the operation acts on.
+/// needs the caller to be its tasker and the task in the state the operation acts on;
+/// `stop_all` acts on the caller's own uid only and needs the grant alone.
 fn decide_task(
     lp: &LoadedPolicy,
     req: &SecRequest,
@@ -720,6 +723,7 @@ fn decide_task(
         ),
         Some(TaskOp::List | TaskOp::Collect) => named_agent(req),
         Some(TaskOp::Claim | TaskOp::Report) => Err((Verdict::Indeterminate, None)),
+        Some(TaskOp::StopAll) => Ok(()),
     };
     if let Err(refused) = checked {
         return refused;
@@ -1011,12 +1015,6 @@ pub(crate) fn decide_loaded_cited(
         Role::Admin | Role::User if req.action.0 == "net.connect" => {
             decide_net(lp, req, role.key())
         }
-        Role::Admin | Role::User if req.action.0 == "launch.report" => {
-            match granted(lp, role.key(), "tool.invoke") {
-                Ok(source) => grant_permit(role.key(), source),
-                Err(decision) => decision,
-            }
-        }
         Role::Admin | Role::User if matches!(req.action.0.as_str(), "web.fetch" | "web.search") => {
             decide_web(lp, role.key(), &req.action.0, req)
         }
@@ -1122,7 +1120,6 @@ pub(crate) fn decide_loaded_cited(
             | Some(Class::Board)
             | Some(Class::Net)
             | Some(Class::Web)
-            | Some(Class::Launch)
             | None => (
                 Verdict::NotApplicable {
                     note: Some(format!(
@@ -1214,7 +1211,8 @@ fn holding_arm(agents: &AgentUids, uid: u32, role: Role, req: &SecRequest) -> Op
         | TaskOp::List
         | TaskOp::Stop
         | TaskOp::Drop
-        | TaskOp::Collect => return None,
+        | TaskOp::Collect
+        | TaskOp::StopAll => return None,
     };
     let deny = |reason: String| Some(Verdict::Deny { reason });
     let on_agent_channel = matches!(
@@ -1270,8 +1268,7 @@ fn agent_arm(agents: &AgentUids, uid: u32, role: Role, req: &SecRequest) -> Opti
             | Class::Tool
             | Class::Board
             | Class::Net
-            | Class::Web
-            | Class::Launch,
+            | Class::Web,
         )
         | None => None,
     }
@@ -1292,7 +1289,7 @@ fn action_limit(
     };
     let set = entry.actions.as_ref()?;
     match class_of(action) {
-        Some(Class::Liveness | Class::Kernel | Class::Launch) | None => return None,
+        Some(Class::Liveness | Class::Kernel) | None => return None,
         Some(Class::Admin) if action == "admin.whoami" => return None,
         Some(Class::Fs) if right_decides(lp, entry, req) => return None,
         Some(
@@ -6486,6 +6483,109 @@ mod tests {
         ));
     }
 
+    fn stop_all(uid: u32, action: &str) -> SecRequest {
+        let mut r = request(Some(i64::from(uid)), action, None);
+        r.context.0.insert(
+            maknae_security::CONTEXT_TASK_OP,
+            AttrValue::Str("stop_all".into()),
+        );
+        r
+    }
+
+    fn granted_by(role: &'static str, term: &str) -> Option<Cited> {
+        Some(Cited::Grant {
+            role,
+            term: term.into(),
+            effect: Effect::Allow,
+        })
+    }
+
+    #[test]
+    fn stop_all_is_permitted_on_either_grant_alone_and_on_neither_is_not() {
+        let task = lp_with_grants(
+            "roles:\n  user:\n    allow: [\"session.task\"]\n",
+            GRANT_UIDS,
+        );
+        let prompt = lp_with_grants(USER_PROMPT, GRANT_UIDS);
+        let neither = lp_with_grants("roles:\n  user:\n    allow: [\"board.read\"]\n", GRANT_UIDS);
+        let decided = |lp: &LoadedPolicy, action: &str| {
+            let d = decide_loaded_cited(lp, &principal(), &stop_all(1002, action));
+            (d.verdict, d.cited)
+        };
+        assert_eq!(
+            decided(&task, "session.task"),
+            (permit_with_audit(), granted_by("user", "session.task"))
+        );
+        assert_eq!(
+            decided(&prompt, "session.prompt"),
+            (permit_with_audit(), granted_by("user", "session.prompt"))
+        );
+        assert!(matches!(
+            decided(&task, "session.prompt").0,
+            Verdict::NotApplicable { .. }
+        ));
+        assert!(matches!(
+            decided(&prompt, "session.task").0,
+            Verdict::NotApplicable { .. }
+        ));
+        for action in ["session.task", "session.prompt"] {
+            assert!(
+                matches!(decided(&neither, action).0, Verdict::NotApplicable { .. }),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_denied_grant_refuses_stop_all_under_that_action_only() {
+        let lp = lp_with_grants(
+            "roles:\n  user:\n    allow: [\"session.*\"]\n    deny: [\"session.task\"]\n",
+            GRANT_UIDS,
+        );
+        let decided =
+            |action: &str| decide_loaded_cited(&lp, &principal(), &stop_all(1002, action)).verdict;
+        assert_eq!(
+            decided("session.task"),
+            deny("denied by role grant session.task")
+        );
+        assert_eq!(decided("session.prompt"), permit_with_audit());
+        let lp = lp_with_grants(
+            "roles:\n  user:\n    allow: [\"session.*\"]\n    deny: [\"session.prompt\"]\n",
+            GRANT_UIDS,
+        );
+        let decided =
+            |action: &str| decide_loaded_cited(&lp, &principal(), &stop_all(1002, action)).verdict;
+        assert_eq!(
+            decided("session.prompt"),
+            deny("denied by role grant session.prompt")
+        );
+        assert_eq!(decided("session.task"), permit_with_audit());
+    }
+
+    #[test]
+    fn only_stop_all_passes_a_prompt_without_its_conversation_and_destination() {
+        let lp = lp_prompt(USER_PROMPT, USER_OPENAI);
+        assert_eq!(
+            decide_loaded(
+                &lp,
+                &principal(),
+                &bare_prompt(1002, Some("provider:openai"))
+            ),
+            deny("prompt needs an active conversation")
+        );
+        for op in ["stop", "submit", "Stop_all", ""] {
+            let mut r = bare_prompt(1002, Some("provider:openai"));
+            r.context
+                .0
+                .insert(maknae_security::CONTEXT_TASK_OP, AttrValue::Str(op.into()));
+            assert_eq!(
+                decide_loaded(&lp, &principal(), &r),
+                deny("prompt needs an active conversation"),
+                "{op:?}"
+            );
+        }
+    }
+
     fn holding(op: &str, held: Option<AttrValue>) -> SecRequest {
         let mut r = as_hobi("session.task");
         r.context
@@ -9057,208 +9157,6 @@ mod tests {
             assert_eq!(
                 decided(&lp, &off).verdict,
                 deny("agent hobi: not on the agent channel")
-            );
-        }
-    }
-
-    mod launch_report {
-        use super::*;
-
-        const LAUNCH_SENTINEL: &str = "launch-848-sentinel";
-        const LAUNCH_SENTINEL_UID: u32 = 1848;
-        const LAUNCH_SITE: &str = "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\"]\nroles:\n  admin:\n    allow: [\"tool.invoke\"]\n  user:\n    allow: [\"tool.invoke\"]\n";
-
-        fn lp_launch(role: &str, subjects_block: &str) -> LoadedPolicy {
-            let policy =
-                maknae_config::parse_authz(&format!("{LAUNCH_SITE}{subjects_block}")).unwrap();
-            let lookups: crate::Lookups = [
-                ("operator", OPERATOR_UID),
-                (LAUNCH_SENTINEL, LAUNCH_SENTINEL_UID),
-            ]
-            .into_iter()
-            .map(|(n, u)| (n.to_string(), Some(u)))
-            .collect();
-            let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            bindings.insert("admin".into(), vec!["operator".into()]);
-            bindings
-                .entry(role.into())
-                .or_default()
-                .push(LAUNCH_SENTINEL.into());
-            let uid_map: UidMap = crate::found(&lookups);
-            LoadedPolicy {
-                roles: Roles::File(resolve(&Some(bindings), &uid_map).unwrap()),
-                action_grants: crate::validate_grants(&policy.action_grants).unwrap(),
-                destinations: crate::validate_destinations(&policy.destinations).unwrap(),
-                subjects: crate::validate_subjects(&policy, &lookups).unwrap(),
-                agents: Default::default(),
-                taskers: Default::default(),
-                boards: Default::default(),
-                policy,
-                sensitive: Default::default(),
-                tools: Default::default(),
-                fold: maknae_config::Fold::None,
-            }
-        }
-
-        fn report(uid: u32) -> SecRequest {
-            request(Some(i64::from(uid)), "launch.report", None)
-        }
-
-        fn decided(lp: &LoadedPolicy, r: &SecRequest) -> Decided {
-            decide_loaded_cited(lp, &principal(), r)
-        }
-
-        #[test]
-        fn the_class_carries_launch_report_and_no_list_or_grant_may_name_it() {
-            assert_eq!(class_of("launch.report"), Some(Class::Launch));
-            assert_eq!(class_of("launch"), Some(Class::Launch));
-            assert_eq!(class_of("launchx.report"), None);
-            for p in ["launch.report", "launch.*"] {
-                assert_eq!(
-                    expanded(p),
-                    Err(crate::AuthzBasicError::UngrantableAction(p.into())),
-                    "{p}"
-                );
-                let policy = maknae_config::parse_authz(&format!(
-                    "schema_version: 1\nroles:\n  user:\n    allow: [\"{p}\"]\n"
-                ))
-                .unwrap();
-                assert_eq!(
-                    crate::validate_grants(&policy.action_grants),
-                    Err(crate::AuthzBasicError::UnknownActionTerm(p.into())),
-                    "{p}"
-                );
-            }
-            assert!(!ACTION_VOCABULARY.contains(&"launch.report"));
-            assert!(!GRANTABLE_ACTIONS.contains(&"launch.report"));
-        }
-
-        #[test]
-        fn launch_report_rides_the_roles_tool_invoke_grant() {
-            for (role, uid) in [("user", LAUNCH_SENTINEL_UID), ("admin", OPERATOR_UID)] {
-                let d = decided(&lp_launch(role, ""), &report(uid));
-                assert_eq!(d.verdict, permit_with_audit(), "{role}");
-                assert_eq!(
-                    d.cited,
-                    grant_cite(Role::from_key(role).unwrap().key(), "tool.invoke")
-                );
-                assert_eq!(d.role, Some(Role::from_key(role).unwrap().key()));
-            }
-        }
-
-        #[test]
-        fn a_role_without_the_tool_grant_is_never_permitted_a_report() {
-            let mut ungranted = lp_launch("user", "");
-            ungranted.action_grants = ActionGrants::default();
-            assert_eq!(
-                decided(&ungranted, &report(LAUNCH_SENTINEL_UID)).verdict,
-                Verdict::NotApplicable {
-                    note: Some("role user: no rule for tool.invoke".into())
-                }
-            );
-            let mut denied = lp_launch("user", "");
-            denied.action_grants = crate::validate_grants(
-                &maknae_config::parse_authz(
-                    "schema_version: 1\nroles:\n  user:\n    allow: [\"tool.invoke\"]\n    deny: [\"tool.invoke\"]\n",
-                )
-                .unwrap()
-                .action_grants,
-            )
-            .unwrap();
-            assert_eq!(
-                decided(&denied, &report(LAUNCH_SENTINEL_UID)).verdict,
-                deny("denied by role grant tool.invoke")
-            );
-            for (role, verdict) in [
-                (
-                    "guest",
-                    Verdict::NotApplicable {
-                        note: Some("role guest: no rule for launch.report".into()),
-                    },
-                ),
-                ("adversary", deny(CONTAINED)),
-            ] {
-                assert_eq!(
-                    decided(&lp_launch(role, ""), &report(LAUNCH_SENTINEL_UID)).verdict,
-                    verdict,
-                    "{role}"
-                );
-            }
-            assert_eq!(
-                decided(&lp_launch("user", ""), &report(4242)).verdict,
-                Verdict::NotApplicable {
-                    note: Some("subject resolves to no role".into())
-                }
-            );
-        }
-
-        #[test]
-        fn a_subjects_actions_list_never_limits_launch_report() {
-            let limited = lp_launch(
-                "user",
-                &format!(
-                    "subjects:\n  {LAUNCH_SENTINEL}:\n    actions:\n      allow: [\"tool.invoke\"]\n"
-                ),
-            );
-            assert_eq!(
-                decided(&limited, &report(LAUNCH_SENTINEL_UID)).verdict,
-                permit_with_audit()
-            );
-            let none = lp_launch(
-                "user",
-                &format!(
-                    "subjects:\n  {LAUNCH_SENTINEL}:\n    actions:\n      allow: []\n      deny: [\"tool.invoke\"]\n"
-                ),
-            );
-            assert_eq!(
-                decided(&none, &report(LAUNCH_SENTINEL_UID)).verdict,
-                permit_with_audit()
-            );
-        }
-
-        #[test]
-        fn an_agent_reports_launch_with_an_actions_list_that_omits_it() {
-            let mut lp = lp_agent_over(
-                "user",
-                Some("schema_version: 1\nactions:\n  allow: [\"session.prompt\"]\n"),
-                true,
-            );
-            lp.action_grants = crate::validate_grants(
-                &maknae_config::parse_authz(
-                    "schema_version: 1\nroles:\n  user:\n    allow: [\"tool.invoke\"]\n",
-                )
-                .unwrap()
-                .action_grants,
-            )
-            .unwrap();
-            let on = on_channel(
-                report(HOBI_UID),
-                Some(maknae_security::CHANNEL_AGENT),
-                Some("hobi"),
-            );
-            assert_eq!(decided(&lp, &on).verdict, permit_with_audit());
-            assert_eq!(
-                decided(&lp, &report(HOBI_UID)).verdict,
-                deny("agent hobi: not on the agent channel")
-            );
-            let admin = lp_agent_over("admin", None, true);
-            assert_eq!(
-                decided(&admin, &on).verdict,
-                deny("agent hobi: an agent never holds admin")
-            );
-        }
-
-        #[test]
-        fn plane_refusal_admits_a_report_only_on_the_data_plane() {
-            assert_eq!(plane_refusal(&report(LAUNCH_SENTINEL_UID)), None);
-            let mut control = report(LAUNCH_SENTINEL_UID);
-            control.subject.0.insert(
-                maknae_security::SUBJECT_PLANE,
-                AttrValue::Str(maknae_security::PLANE_CONTROL.into()),
-            );
-            assert_eq!(
-                plane_refusal(&control),
-                Some("plane control: only agent.control".into())
             );
         }
     }

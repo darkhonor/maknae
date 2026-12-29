@@ -14,10 +14,13 @@ use crate::deployment::Platform;
 use crate::groupres::{AuthzError, Membership};
 use crate::handler::{Admission, ChannelPlane};
 use crate::session_facts::{AccountFact, AccountState};
+use maknae_io::account::Presence;
 
 pub trait SessionFacts: Send + Sync {
     fn membership(&self, admission: Admission, uid: u32) -> Result<Membership, AuthzError>;
     fn account(&self, uid: u32) -> AccountFact;
+    /// Whether the directory still holds the person who roots a cited task.
+    fn root_presence(&self, uid: u32) -> Presence;
 }
 
 /// The facts one decision is made on; `answered` is false when the gather as a
@@ -42,6 +45,8 @@ impl Facts {
 pub struct FactsGate {
     pub facts: Arc<dyn SessionFacts>,
     pub breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
+    /// The directory lookups' own, so a stalled directory never refuses a session.
+    pub presence: Arc<tokio::sync::Mutex<BlockingBreaker>>,
     pub bound: Duration,
 }
 
@@ -51,6 +56,7 @@ impl FactsGate {
         Arc::new(FactsGate {
             facts,
             breaker: Arc::new(tokio::sync::Mutex::new(BlockingBreaker::default())),
+            presence: Arc::new(tokio::sync::Mutex::new(BlockingBreaker::default())),
             bound,
         })
     }
@@ -82,59 +88,91 @@ impl SessionFacts for AllowFacts {
     fn account(&self, _uid: u32) -> AccountFact {
         AccountFact::NotChecked(crate::session_facts::NotCheckedWhy::Platform)
     }
+
+    fn root_presence(&self, _uid: u32) -> Presence {
+        Presence::Present
+    }
+}
+
+/// The presence of `uid`'s account, asked on the gate's blocking path under its presence
+/// breaker and its bound; a lookup refused, that fails or that times out is `Unknown`.
+pub(crate) async fn root_presence(gate: &FactsGate, uid: u32) -> Presence {
+    on_gate(
+        gate,
+        (
+            &gate.presence,
+            "directory presence lookup",
+            "stopping nothing",
+        ),
+        (uid, "its presence is unknown, so nothing is stopped"),
+        |_| Presence::Unknown,
+        move |facts| facts.root_presence(uid),
+    )
+    .await
 }
 
 /// Every lookup the decision needs, as one blocking unit under the gate's breaker
 /// and bound.
 pub(crate) async fn gather(gate: &FactsGate, admission: Admission, uid: u32) -> Facts {
+    on_gate(
+        gate,
+        (&gate.breaker, "session fact lookup", "failing closed"),
+        (uid, "failing closed (deny)"),
+        Facts::unanswered,
+        move |facts| Facts {
+            membership: facts.membership(admission, uid),
+            account: facts.account(uid),
+            answered: true,
+        },
+    )
+    .await
+}
+
+async fn on_gate<T: Send + 'static>(
+    gate: &FactsGate,
+    (breaker, what, refused): (&Arc<tokio::sync::Mutex<BlockingBreaker>>, &str, &str),
+    (uid, stalled): (u32, &str),
+    unanswered: fn(&str) -> T,
+    lookup: impl FnOnce(&dyn SessionFacts) -> T + Send + 'static,
+) -> T {
     let now = Instant::now();
-    let admitted = gate.breaker.lock().await.begin_attempt_at(now);
+    let admitted = breaker.lock().await.begin_attempt_at(now);
     match admitted {
         BreakerAdmission::RefuseOpen => {
-            if gate.breaker.lock().await.should_log_refusal_at(now) {
+            if breaker.lock().await.should_log_refusal_at(now) {
                 eprintln!(
-                    "maknaed: session fact lookup circuit breaker open for uid={uid} — failing closed without spawning more lookups"
+                    "maknaed: {what} circuit breaker open for uid={uid} — {refused} without spawning more lookups"
                 );
             }
-            Facts::unanswered("session fact lookup circuit breaker open")
+            unanswered(&format!("{what} circuit breaker open"))
         }
         BreakerAdmission::RefuseAtCapacity => {
-            Facts::unanswered("session fact lookup blocking worker budget exhausted")
+            unanswered(&format!("{what} blocking worker budget exhausted"))
         }
         BreakerAdmission::Admit => {
             let facts = Arc::clone(&gate.facts);
             let settled = settle_admitted(
-                Arc::clone(&gate.breaker),
+                Arc::clone(breaker),
                 gate.bound,
-                move || {
-                    let membership = facts.membership(admission, uid);
-                    let account = facts.account(uid);
-                    Facts {
-                        membership,
-                        account,
-                        answered: true,
-                    }
-                },
+                move || lookup(&*facts),
                 |_| false,
             )
             .await;
             match settled.result {
-                Ok(joined) => {
-                    joined.unwrap_or_else(|_| Facts::unanswered("session fact lookup failed"))
-                }
+                Ok(joined) => joined.unwrap_or_else(|_| unanswered(&format!("{what} failed"))),
                 Err(_elapsed) => {
                     if settled.tripped {
                         eprintln!(
-                            "maknaed: session fact lookup circuit breaker tripped after repeated {}ms blocking timeouts — failing closed without spawning more lookups",
+                            "maknaed: {what} circuit breaker tripped after repeated {}ms blocking timeouts — {refused} without spawning more lookups",
                             gate.bound.as_millis()
                         );
                     } else {
                         eprintln!(
-                            "maknaed: session fact lookup for uid={uid} stalled past {}ms — failing closed (deny)",
+                            "maknaed: {what} for uid={uid} stalled past {}ms — {stalled}",
                             gate.bound.as_millis()
                         );
                     }
-                    Facts::unanswered("session fact lookup timed out")
+                    unanswered(&format!("{what} timed out"))
                 }
             }
         }
@@ -148,6 +186,7 @@ pub enum SessionChannel {
     Agent {
         agent: maknae_config::AgentId,
         leaf_expires: Instant,
+        serial: Vec<u8>,
     },
 }
 
@@ -160,16 +199,20 @@ impl SessionChannel {
     ) -> Result<SessionChannel, Ending> {
         use maknae_vault::ChannelPeer;
         match (admission, peer) {
-            (Admission::MaknaeGroupMember, ChannelPeer::Certless | ChannelPeer::Certified(_)) => {
-                Ok(SessionChannel::Client)
-            }
+            (
+                Admission::MaknaeGroupMember,
+                ChannelPeer::Certless | ChannelPeer::Certified { .. },
+            ) => Ok(SessionChannel::Client),
             (Admission::MaknaeGroupMember, ChannelPeer::Agent { .. }) => {
                 Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled))
             }
             (
                 Admission::EnrolledAgent,
                 ChannelPeer::Agent {
-                    agent, not_after, ..
+                    agent,
+                    not_after,
+                    serial,
+                    ..
                 },
             ) => not_after
                 .duration_since(std::time::SystemTime::now())
@@ -179,9 +222,10 @@ impl SessionChannel {
                 .map(|leaf_expires| SessionChannel::Agent {
                     agent: agent.clone(),
                     leaf_expires,
+                    serial: serial.clone(),
                 })
                 .ok_or(Ending::LeafExpired),
-            (Admission::EnrolledAgent, ChannelPeer::Certless | ChannelPeer::Certified(_)) => {
+            (Admission::EnrolledAgent, ChannelPeer::Certless | ChannelPeer::Certified { .. }) => {
                 Err(Ending::Denied(crate::authz::DenyCause::NotEnrolled))
             }
         }
@@ -209,6 +253,8 @@ pub struct SessionRecord {
     pub(crate) task: OnceLock<(String, String)>,
     /// The peer's SELinux context, read from its socket at accept.
     pub context: Option<String>,
+    /// The CA's revocation list the agent listener checks leaves against.
+    pub revocation: std::sync::Arc<maknae_vault::Crl>,
 }
 
 impl SessionRecord {
@@ -224,6 +270,7 @@ impl SessionRecord {
             | Ending::Revisit
             | Ending::Lifetime
             | Ending::LeafExpired
+            | Ending::LeafRevoked
             | Ending::Denied(_) => {
                 let _ = self.ending.set(e);
             }
@@ -234,8 +281,12 @@ impl SessionRecord {
         self.ending.get().cloned().unwrap_or(Ending::Disconnect)
     }
 
-    /// Why the session may serve no more: the visit clock or the leaf, whichever ran out first.
+    /// Why the session may serve no more: its leaf listed, or the visit clock or the leaf,
+    /// whichever ran out first.
     pub fn expiry(&self) -> Option<Ending> {
+        if self.revoked() {
+            return Some(Ending::LeafRevoked);
+        }
         let now = Instant::now();
         let visit = self
             .opened_at
@@ -282,6 +333,14 @@ impl SessionRecord {
         }
     }
 
+    /// Whether the revocation list names the leaf of the agent this session is for.
+    pub fn revoked(&self) -> bool {
+        match &self.channel {
+            SessionChannel::Client => false,
+            SessionChannel::Agent { serial, .. } => self.revocation.lists(serial),
+        }
+    }
+
     pub fn agent(&self) -> Option<&maknae_config::AgentId> {
         match &self.channel {
             SessionChannel::Client => None,
@@ -308,6 +367,7 @@ impl SessionRecord {
             ending: OnceLock::new(),
             task: OnceLock::new(),
             context: None,
+            revocation: maknae_vault::Crl::none(),
         }
     }
 
@@ -361,6 +421,12 @@ mod tests {
 
         fn account(&self, _uid: u32) -> AccountFact {
             AccountFact::Checked(AccountState::Expired)
+        }
+
+        fn root_presence(&self, _uid: u32) -> Presence {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Presence::Absent
         }
     }
 
@@ -475,6 +541,9 @@ mod tests {
         fn account(&self, _uid: u32) -> AccountFact {
             AccountFact::Checked(AccountState::Active)
         }
+        fn root_presence(&self, _uid: u32) -> Presence {
+            panic!("lookup panicked")
+        }
     }
 
     #[tokio::test]
@@ -486,6 +555,63 @@ mod tests {
                 Facts::unanswered("session fact lookup failed")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_root_presence_is_the_sources_answer_asked_on_the_gate() {
+        let probe = Probe::new(Duration::ZERO, resolved("ann"));
+        let g = gate(&probe, Duration::from_secs(5));
+        assert_eq!(root_presence(&g, 4242).await, Presence::Absent);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(g.presence.lock().await.in_flight(), 0);
+    }
+
+    /// A directory whose presence lookups stall while membership answers at once.
+    struct StalledDirectory(AtomicUsize);
+    impl SessionFacts for StalledDirectory {
+        fn membership(&self, _admission: Admission, _uid: u32) -> Result<Membership, AuthzError> {
+            resolved("ann")
+        }
+        fn account(&self, _uid: u32) -> AccountFact {
+            AccountFact::Checked(AccountState::Active)
+        }
+        fn root_presence(&self, _uid: u32) -> Presence {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            Presence::Absent
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_presence_lookups_trip_their_own_breaker_and_the_session_checks_still_answer() {
+        let directory = Arc::new(StalledDirectory(AtomicUsize::new(0)));
+        let g = FactsGate::for_test(
+            Arc::clone(&directory) as Arc<dyn SessionFacts>,
+            Duration::from_millis(20),
+        );
+        for _ in 0..crate::blocking_guard::BLOCKING_BREAKER_TRIP_AFTER {
+            assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
+        }
+        let spawned = directory.0.load(Ordering::SeqCst);
+        assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
+        assert_eq!(directory.0.load(Ordering::SeqCst), spawned);
+        let facts = ask(&g).await;
+        assert!(facts.answered, "{facts:?}");
+        assert_eq!(facts.membership, resolved("ann"));
+    }
+
+    #[tokio::test]
+    async fn a_presence_lookup_past_the_worker_budget_or_that_panics_is_unknown() {
+        let probe = Probe::new(Duration::ZERO, resolved("x"));
+        let g = gate(&probe, Duration::from_secs(5));
+        {
+            let mut b = g.presence.lock().await;
+            while b.begin_attempt_at(Instant::now()) == BreakerAdmission::Admit {}
+        }
+        assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+        let g = FactsGate::for_test(Arc::new(Panics), Duration::from_secs(5));
+        assert_eq!(root_presence(&g, 4242).await, Presence::Unknown);
     }
 
     #[test]
@@ -545,11 +671,36 @@ mod tests {
             s.channel = SessionChannel::Agent {
                 agent: agent.clone(),
                 leaf_expires: leaf,
+                serial: Vec::new(),
             };
             assert_eq!(s.expires_at(), Some(first));
         }
         s.lifetime = Duration::MAX;
         assert_eq!(s.expires_at(), Some(visit + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn only_an_agent_session_whose_serial_the_list_names_is_revoked() {
+        maknae_crypto::init().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let mut s = SessionRecord::for_test(1, None);
+        s.revocation.install(&ca.crl(&[&[0x5e; 20]])).unwrap();
+        assert!(!s.revoked(), "a client session has no leaf to list");
+        assert_eq!(s.expiry(), None);
+        for (serial, listed) in [([0x5e; 20], true), ([0x5f; 20], false)] {
+            s.channel = SessionChannel::Agent {
+                agent: maknae_config::AgentId::parse("hobi").unwrap(),
+                leaf_expires: Instant::now() - Duration::from_secs(1),
+                serial: serial.to_vec(),
+            };
+            assert_eq!(s.revoked(), listed, "{serial:?}");
+            let ending = [Ending::LeafExpired, Ending::LeafRevoked][usize::from(listed)].clone();
+            assert_eq!(
+                s.expiry(),
+                Some(ending),
+                "a listed leaf ends before it expires"
+            );
+        }
     }
 
     #[test]

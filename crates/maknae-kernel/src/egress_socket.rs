@@ -694,6 +694,7 @@ mod tests {
                 uid: 1000,
                 agent: None,
                 task: None,
+                since: 0,
             },
             menu: maknae_proto::forms::MenuFrame {
                 index: vec![maknae_proto::forms::IndexLine::Entry("gh".into())],
@@ -717,7 +718,7 @@ mod tests {
             agent: &agent,
             task: Some(&task),
         }
-        .scope(2001);
+        .scope(2001, 0);
         let f = frame_of(r, Duration::from_secs(1), maknae_proto::WebTools::default());
         assert_eq!(
             f.scope,
@@ -728,6 +729,7 @@ mod tests {
                     task: task.id,
                     run: 3
                 }),
+                since: 0,
             }
         );
     }
@@ -1729,6 +1731,7 @@ mod tests {
                 uid: 1000,
                 agent: Some("hobi".into()),
                 task: None,
+                since: 0,
             },
         )
         .unwrap()
@@ -1989,7 +1992,9 @@ mod tests {
             use crate::desired::link::StandingDial;
             let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-            let trust = maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let trust =
+                maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int), maknae_vault::Crl::none())
+                    .unwrap();
             let (_dir, client) = offline_client(&ca);
             let me = maknae_io::effective_uid();
             let control = EgressControl::new(me, client, Arc::clone(&trust));
@@ -2015,10 +2020,101 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_member_link_whose_peer_is_listed_ends_and_is_not_re_established() {
+            use crate::desired::link::{Fixed, Links, StandingDial};
+            use crate::desired::Component;
+            use maknae_proto::desired::{Ack, Applied, StandingDown, StandingUp};
+            use maknae_vault::framed::{read_framed, write_framed};
+            let key = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+            let ca = TestCa::new(key);
+            let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
+            let pin = ca.pin_over(&int);
+            let (_dir, client) = offline_client(&ca);
+            client.install_identity_for_test(int.leaf(&Plane::Kernel.uri_san("dev-01"), key, None));
+            let me = maknae_io::effective_uid();
+            let sockets = tempfile::tempdir_in("/tmp").unwrap();
+            let path = sockets.path().join("e.sock");
+            let (chain, served) = int.leaf_der(&Plane::Egress.uri_san("dev-01"), &PKCS_ML_DSA_87);
+            let listed = maknae_vault::test_pki::serial(chain[0].as_ref());
+            let fd =
+                std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let listener = maknae_vault::PlaneListener::control_from_inherited(
+                fd,
+                maknae_vault::ServerIdentity::from_leaf_for_test(chain, served),
+                maknae_vault::ControlTrust::from_pin(&pin, maknae_vault::Crl::none()).unwrap(),
+                maknae_vault::SanRule::for_plane(Plane::Kernel, "dev-01"),
+            )
+            .unwrap();
+            let crl = maknae_vault::Crl::none();
+            let dial = Arc::new(EgressControl {
+                end: maknae_vault::MemberEnd::egress(me).with_walk_for_test(sockets.path(), me),
+                path,
+                client,
+                trust: maknae_vault::ControlTrust::from_pin(&pin, Arc::clone(&crl)).unwrap(),
+            }) as Arc<dyn StandingDial>;
+            let fixed = Arc::new(Fixed([(Component::Egress, dial)].into()));
+            let desired = crate::desired::Desired::in_memory(7).unwrap();
+            let links = Links::new(
+                Arc::clone(&desired),
+                Arc::new(crate::task::TaskStore::new()),
+                Arc::new(crate::enrollment::FixedEnrollment(Default::default())),
+                Arc::clone(&fixed) as _,
+                crate::desired::status::Notes::channel().0,
+                Arc::clone(&crl),
+            );
+            links.dial(fixed);
+            links.follow();
+            let within = Duration::from_secs(30);
+            let handshake = || async {
+                let (raw, creds) = listener.accept_raw().await.unwrap();
+                listener.finish_handshake(raw, creds, within).await
+            };
+            let mut session = tokio::time::timeout(within, handshake())
+                .await
+                .unwrap()
+                .unwrap();
+            let opened: maknae_proto::EgressOrder = read_framed(&mut session).await.unwrap();
+            assert_eq!(opened, maknae_proto::EgressOrder::Control);
+            let StandingDown::State(state) = read_framed(&mut session).await.unwrap() else {
+                panic!("the state first");
+            };
+            let ack = Ack {
+                epoch: state.epoch,
+                received: state.generation,
+                applied: Applied::Through(state.generation),
+            };
+            write_framed(&mut session, &StandingUp::Ack(ack))
+                .await
+                .unwrap();
+            tokio::time::timeout(within, async {
+                while !desired.is_open(&Component::Egress) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the session is open");
+            crl.install(&int.crl(&[&listed])).unwrap();
+            let ended = tokio::time::timeout(within, async {
+                loop {
+                    if read_framed::<StandingDown, _>(&mut session).await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "the kernel ends the listed member's session");
+            let again = tokio::time::timeout(within, handshake()).await.unwrap();
+            assert!(again.is_err(), "the kernel refuses the listed leaf");
+            assert!(!desired.is_open(&Component::Egress));
+        }
+
+        #[tokio::test]
         async fn the_kernel_refuses_a_control_server_without_the_egress_role() {
             let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
             let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
-            let trust = maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+            let trust =
+                maknae_vault::ControlTrust::from_pin(&ca.pin_over(&int), maknae_vault::Crl::none())
+                    .unwrap();
             let (_dir, client) = offline_client(&ca);
             let me = maknae_io::effective_uid();
             let control = EgressControl::new(me, client, Arc::clone(&trust));

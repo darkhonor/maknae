@@ -95,7 +95,6 @@ vocabulary! {
     KernelContain = "kernel.contain",
     KernelSessionTerminate = "kernel.session.terminate",
     NetConnect = "net.connect",
-    LaunchReport = "launch.report",
 }
 
 /// A term's recorded decision. It records that a decision was made, never that a
@@ -338,11 +337,6 @@ impl Action {
                 Listed,
                 "BUILT (#566): a maknae-proxy connection, on the grant it was minted for",
             ),
-            Action::LaunchReport => (
-                Channel,
-                Unlisted,
-                "BUILT (#848): a launch helper's NotStarted cause, on the tool.invoke grant",
-            ),
         };
         Disposition { grant, limit, why }
     }
@@ -440,7 +434,7 @@ mod tests {
                 Ok(crate::ActionPattern::Exact(a.as_str().into()))
             );
         }
-        assert_eq!(seen.len(), 70);
+        assert_eq!(seen.len(), 69);
     }
 
     #[test]
@@ -473,7 +467,7 @@ mod tests {
             View::Kernel.names(),
             ["kernel.contain", "kernel.session.terminate"]
         );
-        assert_eq!(View::Channel.names(), ["net.connect", "launch.report"]);
+        assert_eq!(View::Channel.names(), ["net.connect"]);
         assert_eq!(View::AsRead.names(), ["fs.stat", "fs.list"]);
         let grantable: [&str; 20] = View::Grantable.names();
         let listed: [&str; 25] = View::Listed.names();
@@ -496,7 +490,7 @@ mod tests {
         for t in View::Kernel
             .names::<2>()
             .iter()
-            .chain(&View::Channel.names::<2>())
+            .chain(&View::Channel.names::<1>())
         {
             assert!(!verbs.contains(t), "{t}");
         }

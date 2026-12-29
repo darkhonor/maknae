@@ -5,6 +5,7 @@ use crate::envelope::{
 };
 use crate::vocabulary::{self, Assessment};
 use maknae_graph::baseline::BaselineLayer;
+use maknae_graph::control::ControlLayer;
 use maknae_graph::format::{self, FormatError, FORMAT_VERSION};
 use maknae_graph::graph::Graph;
 use maknae_graph::identity::{self, Extracted, IdentityLayer};
@@ -36,6 +37,7 @@ pub const INITIATOR_ROOT_FILE: &str = "root-file";
 pub const INITIATOR_SEED: &str = "seed";
 pub const INITIATOR_OPERATOR: &str = "operator";
 pub const INITIATOR_KERNEL: &str = "kernel";
+pub const INITIATOR_PERSON: &str = "person";
 
 const STORE_MODE: Mode = Mode(0o600);
 
@@ -71,6 +73,12 @@ pub enum StoreError {
     SyncAbsent,
     SyncUnrecorded,
     MirrorNotRemoved(String),
+    TooLarge {
+        bytes: u64,
+        max: u64,
+    },
+    ControlChanged,
+    IdentityChanged,
 }
 
 impl fmt::Display for StoreError {
@@ -126,6 +134,16 @@ impl fmt::Display for StoreError {
                 f,
                 "the previous bindings mirror could not be removed before the commit: {cause}; nothing was applied"
             ),
+            Self::TooLarge { bytes, max } => write!(
+                f,
+                "the graph store would be {bytes} bytes, over its bound of {max}; nothing was applied"
+            ),
+            Self::ControlChanged => f.write_str(
+                "an identity transition would change the control layer; nothing was applied",
+            ),
+            Self::IdentityChanged => f.write_str(
+                "a control transition would change the identity layer, the baseline or the sync base; nothing was applied",
+            ),
         }
     }
 }
@@ -175,7 +193,10 @@ pub fn remedy(e: &StoreError) -> Remedy {
         | StoreError::SyncUnseen
         | StoreError::SyncBaseChanged
         | StoreError::SyncAbsent
-        | StoreError::SyncUnrecorded => Remedy::Investigate,
+        | StoreError::SyncUnrecorded
+        | StoreError::TooLarge { .. }
+        | StoreError::ControlChanged
+        | StoreError::IdentityChanged => Remedy::Investigate,
     }
 }
 
@@ -205,6 +226,28 @@ pub struct StateDir {
 struct Persisted {
     digest: [u8; 32],
     durability_error: Option<String>,
+}
+
+/// A graph sealed for the store, within its bound; sealed before any record of its
+/// transition is written.
+struct Sealed {
+    revision: u64,
+    file: Vec<u8>,
+}
+
+fn seal_bounded(key: &WrappingKey, graph: &Graph) -> Result<Sealed, StoreError> {
+    let file = seal(&format::encode(graph), key)?;
+    let bytes = u64::try_from(file.len()).unwrap_or(u64::MAX);
+    if bytes > MAX_STORE_BYTES {
+        return Err(StoreError::TooLarge {
+            bytes,
+            max: MAX_STORE_BYTES,
+        });
+    }
+    Ok(Sealed {
+        revision: graph.revision(),
+        file,
+    })
 }
 
 impl StateDir {
@@ -323,29 +366,31 @@ impl StateDir {
         *self.floor() = revision;
     }
 
-    /// The mirror goes first, so a crash before the next publish leaves none to install.
+    /// The mirror goes first, so a crash before the next publish leaves none to install;
+    /// a control transition keeps it, as it changes nothing the mirror shows.
     /// A publish that renamed but did not sync is committed: the store holds the new
     /// revision, so the floor advances and the failure is returned with the digest.
-    fn persist(&self, key: &WrappingKey, graph: &Graph) -> Result<Persisted, StoreError> {
+    fn persist(&self, sealed: &Sealed, remove_mirror: bool) -> Result<Persisted, StoreError> {
         let mut floor = self.floor();
-        let attempted = graph.revision();
+        let attempted = sealed.revision;
         if attempted <= *floor {
             return Err(StoreError::StaleRevision {
                 store: *floor,
                 attempted,
             });
         }
-        self.remove_mirror()
-            .map_err(|e| StoreError::MirrorNotRemoved(e.to_string()))?;
-        let file = seal(&format::encode(graph), key)?;
-        let durability_error = match self.publish(STORE_FILE, &file) {
+        if remove_mirror {
+            self.remove_mirror()
+                .map_err(|e| StoreError::MirrorNotRemoved(e.to_string()))?;
+        }
+        let durability_error = match self.publish(STORE_FILE, &sealed.file) {
             Ok(()) => None,
             Err(e @ IoError::PublishedNotDurable { .. }) => Some(e.to_string()),
             Err(e) => return Err(e.into()),
         };
         *floor = attempted;
         Ok(Persisted {
-            digest: ciphertext_digest(&file),
+            digest: ciphertext_digest(&sealed.file),
             durability_error,
         })
     }
@@ -583,6 +628,7 @@ pub fn initiator_name(p: ProvenanceKind) -> &'static str {
         ProvenanceKind::RootFile => INITIATOR_ROOT_FILE,
         ProvenanceKind::Operator => INITIATOR_OPERATOR,
         ProvenanceKind::Kernel => INITIATOR_KERNEL,
+        ProvenanceKind::Person => INITIATOR_PERSON,
     }
 }
 
@@ -590,6 +636,7 @@ pub fn initiator_name(p: ProvenanceKind) -> &'static str {
 pub enum LiveInitiator {
     Operator,
     Kernel,
+    Person,
 }
 
 impl LiveInitiator {
@@ -597,6 +644,7 @@ impl LiveInitiator {
         match self {
             Self::Operator => ProvenanceKind::Operator,
             Self::Kernel => ProvenanceKind::Kernel,
+            Self::Person => ProvenanceKind::Person,
         }
     }
 }
@@ -674,6 +722,7 @@ fn build(
     layer: &IdentityLayer,
     baseline: Option<&BaselineLayer>,
     sync: Option<&SyncBase>,
+    control: &ControlLayer,
     inputs: &BootInputs<'_>,
     revision: u64,
     initiator: ProvenanceKind,
@@ -682,6 +731,7 @@ fn build(
         layer,
         baseline,
         sync,
+        control,
         inputs.compiled,
         inputs.vocabulary_sha256,
         revision,
@@ -776,10 +826,12 @@ pub async fn boot(
             "assessed a store that was never decoded".into(),
         )),
         (BootAction::SeedFirstBoot, _) => {
-            seed(dir, key, audit, 1, false, Prior::Absent, inputs).await
+            let empty = ControlLayer::default();
+            seed(dir, key, audit, 1, false, Prior::Absent, &empty, inputs).await
         }
-        (BootAction::SeedAuthorized { revision }, _) => {
-            seed(dir, key, audit, revision, true, prior, inputs).await
+        (BootAction::SeedAuthorized { revision }, loaded) => {
+            let carried = loaded.map(|d| d.extracted.control).unwrap_or_default();
+            seed(dir, key, audit, revision, true, prior, &carried, inputs).await
         }
     }?;
     report.marker_ignored = marker_ignored;
@@ -812,6 +864,7 @@ fn is_canonical(
     layer: &IdentityLayer,
     baseline: Option<&BaselineLayer>,
     sync: Option<&SyncBase>,
+    control: &ControlLayer,
     inputs: &BootInputs<'_>,
 ) -> bool {
     graph
@@ -821,6 +874,7 @@ fn is_canonical(
                 layer,
                 baseline,
                 sync,
+                control,
                 inputs,
                 graph.revision(),
                 n.provenance.kind,
@@ -845,6 +899,7 @@ async fn load(
         facts,
     } = decoded;
     let stored_sync = extracted.sync;
+    let control = extracted.control;
     if stored_sync.is_none() {
         if let Some(m) = identity::drops_explicit_bindings(
             &extracted.layer,
@@ -879,6 +934,7 @@ async fn load(
                 &migrated,
                 stored_baseline.as_ref(),
                 stored_sync.as_ref(),
+                &control,
                 inputs,
                 revision,
                 ProvenanceKind::Kernel,
@@ -894,6 +950,7 @@ async fn load(
             &layer,
             stored_baseline.as_ref(),
             stored_sync.as_ref(),
+            &control,
             inputs,
         );
     let identity_changed = stale || sorted(&layer) != sorted(&file);
@@ -914,6 +971,7 @@ async fn load(
             &file,
             Some(inputs.baseline),
             Some(inputs.sync),
+            &control,
             inputs,
             revision,
             initiator,
@@ -939,10 +997,11 @@ async fn load(
         durability_error: None,
     };
     if let Some((m, next)) = migration {
+        let sealed = seal_bounded(key, &next)?;
         audit
             .intent_migrate(next.revision(), m.from, m.to, &m.unbound)
             .await?;
-        let persisted = dir.persist(key, &next)?;
+        let persisted = dir.persist(&sealed, true)?;
         audit
             .checkpoint(next.revision(), persisted.digest, ANCHOR_MIGRATED)
             .await?;
@@ -953,6 +1012,7 @@ async fn load(
         report.migration = Some(m);
     }
     if let Some(next) = transition {
+        let sealed = seal_bounded(key, &next)?;
         let released = identity::released(&layer, &file, inputs.bindings_lists_nobody);
         if !released.is_empty() {
             audit.released(next.revision(), &released).await?;
@@ -972,7 +1032,7 @@ async fn load(
         audit
             .intent_transition(next.revision(), initiator_name(initiator))
             .await?;
-        let persisted = dir.persist(key, &next)?;
+        let persisted = dir.persist(&sealed, true)?;
         audit
             .checkpoint(next.revision(), persisted.digest, ANCHOR_TRANSITIONED)
             .await?;
@@ -1052,6 +1112,78 @@ pub async fn commit_live(
     transition(dir, key, next, t, audit).await
 }
 
+/// A control transition: the identity layer, the baseline and the sync base stay as
+/// stored, so the bindings mirror stays. Intent, publish, checkpoint, as `commit`.
+pub async fn commit_control(
+    dir: &StateDir,
+    key: &WrappingKey,
+    next: &Graph,
+    audit: &mut impl BootAudit,
+    initiator: LiveInitiator,
+) -> Result<Committed, StoreError> {
+    let (proposed, stored) = proposed_over_stored(dir, key, next)?;
+    let identity = |e: &Extracted| {
+        (
+            e.layer.clone(),
+            e.vocabulary_sha256,
+            e.unbound.clone(),
+            e.baseline.clone(),
+            e.sync.clone(),
+        )
+    };
+    if stored.as_ref().map(identity) != Some(identity(&proposed)) {
+        return Err(StoreError::IdentityChanged);
+    }
+    let sealed = seal_bounded(key, next)?;
+    let initiator = initiator_name(initiator.provenance());
+    publish_transition(dir, &sealed, audit, initiator, false).await
+}
+
+/// `next` extracted, and the stored graph's layers; refused unless `next` advances the store.
+fn proposed_over_stored(
+    dir: &StateDir,
+    key: &WrappingKey,
+    next: &Graph,
+) -> Result<(Extracted, Option<Extracted>), StoreError> {
+    let store = dir.store_revision();
+    if next.revision() <= store {
+        return Err(StoreError::StaleRevision {
+            store,
+            attempted: next.revision(),
+        });
+    }
+    let proposed = identity::extract(next).map_err(|e| StoreError::Identity(e.to_string()))?;
+    let stored = match dir.read_store() {
+        Ok(None) => None,
+        Ok(Some(file)) => Some(decode_store(&file, key)?.extracted),
+        Err(e) => return Err(StoreError::StoreFileRefused(e.to_string())),
+    };
+    Ok((proposed, stored))
+}
+
+async fn publish_transition(
+    dir: &StateDir,
+    sealed: &Sealed,
+    audit: &mut impl BootAudit,
+    initiator: &'static str,
+    remove_mirror: bool,
+) -> Result<Committed, StoreError> {
+    let revision = sealed.revision;
+    audit.intent_transition(revision, initiator).await?;
+    let persisted = dir.persist(sealed, remove_mirror)?;
+    let checkpoint_error = audit
+        .checkpoint(revision, persisted.digest, ANCHOR_TRANSITIONED)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    Ok(Committed {
+        revision,
+        digest: persisted.digest,
+        durability_error: persisted.durability_error,
+        checkpoint_error,
+    })
+}
+
 enum SyncRule {
     Free,
     Unchanged,
@@ -1119,23 +1251,14 @@ async fn transition(
     audit: &mut impl BootAudit,
 ) -> Result<Committed, StoreError> {
     let revision = next.revision();
-    let store = dir.store_revision();
-    if revision <= store {
-        return Err(StoreError::StaleRevision {
-            store,
-            attempted: revision,
-        });
+    let (proposed, stored) = proposed_over_stored(dir, key, next)?;
+    let (stored_layer, stored_baseline, stored_sync, stored_control) = match stored {
+        Some(e) => (Some(e.layer), e.baseline, e.sync, e.control),
+        None => (None, None, None, ControlLayer::default()),
+    };
+    if proposed.control != stored_control {
+        return Err(StoreError::ControlChanged);
     }
-    let proposed = identity::extract(next).map_err(|e| StoreError::Identity(e.to_string()))?;
-    let stored = match dir.read_store() {
-        Ok(None) => None,
-        Ok(Some(file)) => Some(decode_store(&file, key)?.extracted),
-        Err(e) => return Err(StoreError::StoreFileRefused(e.to_string())),
-    };
-    let (stored_layer, stored_baseline, stored_sync) = match stored {
-        Some(e) => (Some(e.layer), e.baseline, e.sync),
-        None => (None, None, None),
-    };
     let unrecorded = if t.baseline_events.is_empty() {
         proposed.baseline != stored_baseline
     } else {
@@ -1145,6 +1268,7 @@ async fn transition(
         return Err(StoreError::BaselineUnrecorded);
     }
     check_sync(&t, stored_sync.as_ref(), proposed.sync.as_ref())?;
+    let sealed = seal_bounded(key, next)?;
     if !t.released.is_empty() {
         audit.released(revision, t.released).await?;
     }
@@ -1158,19 +1282,7 @@ async fn transition(
     if !t.sync_events.is_empty() {
         audit.sync(revision, t.sync_events).await?;
     }
-    audit.intent_transition(revision, t.initiator).await?;
-    let persisted = dir.persist(key, next)?;
-    let checkpoint_error = audit
-        .checkpoint(revision, persisted.digest, ANCHOR_TRANSITIONED)
-        .await
-        .err()
-        .map(|e| e.to_string());
-    Ok(Committed {
-        revision,
-        digest: persisted.digest,
-        durability_error: persisted.durability_error,
-        checkpoint_error,
-    })
+    publish_transition(dir, &sealed, audit, t.initiator, true).await
 }
 
 enum Prior {
@@ -1178,6 +1290,10 @@ enum Prior {
     Readable(Zeroizing<Vec<u8>>, u64),
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a reseed carries the control layer it replaces"
+)]
 async fn seed(
     dir: &StateDir,
     key: &WrappingKey,
@@ -1185,6 +1301,7 @@ async fn seed(
     revision: u64,
     authorized: bool,
     prior: Prior,
+    control: &ControlLayer,
     inputs: &BootInputs<'_>,
 ) -> Result<BootReport, StoreError> {
     if !authorized && inputs.accepted_seen.is_some() {
@@ -1200,10 +1317,12 @@ async fn seed(
         inputs.identity,
         Some(inputs.baseline),
         Some(inputs.sync),
+        control,
         inputs,
         revision,
         ProvenanceKind::Seed,
     )?;
+    let sealed = seal_bounded(key, &graph)?;
     let changes = identity::agent_changes(&IdentityLayer::default(), inputs.identity);
     if !changes.is_empty() {
         audit.agents(revision, &changes).await?;
@@ -1221,7 +1340,7 @@ async fn seed(
             Some(dir.preserve(&name, &bytes)?)
         }
     };
-    let persisted = dir.persist(key, &graph)?;
+    let persisted = dir.persist(&sealed, true)?;
     let digest = persisted.digest;
     if authorized {
         dir.anchor.remove(Path::new(MARKER_FILE), None)?;
@@ -1293,6 +1412,7 @@ mod tests {
             &file(),
             Some(&baseline),
             None,
+            &ControlLayer::default(),
             &persisted_compiled_set("UNOFFICIAL"),
             [9; 32],
             1,
@@ -1414,6 +1534,7 @@ mod tests {
             &l,
             None,
             None,
+            &ControlLayer::default(),
             &compiled,
             [0; 32],
             1,

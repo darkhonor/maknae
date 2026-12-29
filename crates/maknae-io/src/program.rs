@@ -108,6 +108,12 @@ pub fn command(program: Program) -> std::process::Command {
     command
 }
 
+/// The child `cmd` spawns has `fd` at descriptor 3, open across its exec.
+#[cfg(target_os = "linux")]
+pub fn pass_descriptor_3(cmd: &mut std::process::Command, fd: std::os::fd::OwnedFd) {
+    maknae_sys::pass_as_descriptor_3(cmd, fd);
+}
+
 /// `command` with an emptied environment and exactly `env` set.
 pub fn command_clean(program: Program, env: &[(&str, &std::ffi::OsStr)]) -> std::process::Command {
     let mut cmd = command(program);
@@ -277,6 +283,21 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(out.stdout, b"MAKNAE_ONLY=sentinel-807\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_passed_descriptor_is_the_programs_descriptor_3() {
+        use std::io::Read;
+        let (mut ours, theirs) = std::io::pipe().unwrap();
+        let mut cmd = command(Program::Env);
+        cmd.args(["/bin/sh", "-c", "printf sentinel-881-route >&3"]);
+        pass_descriptor_3(&mut cmd, theirs.into());
+        assert!(cmd.status().unwrap().success());
+        drop(cmd);
+        let mut got = String::new();
+        ours.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "sentinel-881-route");
     }
 
     #[test]

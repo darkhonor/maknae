@@ -5,7 +5,7 @@ use maknae_confine::{
     ConfineRefusal, Invocation, MAX_FORWARDS, MAX_RULESET_BYTES, READY, READY_WAIT, REFUSED,
 };
 use maknae_proto::launch::confine::{
-    Forward, LandlockMode, RulesetSpec, CONFINE_PATH, PROXY_SOCKET,
+    Forward, LandlockMode, RulesetSpec, CONFINE_MISSING, CONFINE_PATH, CONFINE_SPEC, PROXY_SOCKET,
 };
 use std::ffi::{CString, OsString};
 use std::io::{Read, Write};
@@ -101,6 +101,10 @@ const PORTABLE: &[Test] = &[
     (
         "the_refusal_code_is_none_of_podmans",
         the_refusal_code_is_none_of_podmans,
+    ),
+    (
+        "each_refusal_has_its_own_class_byte",
+        each_refusal_has_its_own_class_byte,
     ),
 ];
 
@@ -221,7 +225,6 @@ fn spec(landlock: LandlockMode) -> RulesetSpec {
         landlock,
         forward: None,
         abi_floor: 0,
-        status: false,
     }
 }
 
@@ -463,7 +466,6 @@ fn the_forwarder_reads_only_under_maknae_and_writes_nothing() {
             landlock: LandlockMode::Recorded,
             forward: None,
             abi_floor: 0,
-            status: false,
         }
     );
     assert_eq!(READY, b"ready\n");
@@ -807,6 +809,16 @@ fn the_refusal_code_is_none_of_podmans() {
     assert_ne!(REFUSED, 0);
 }
 
+fn each_refusal_has_its_own_class_byte() {
+    assert_eq!(ConfineRefusal::Spec("sentinel-881".into()).class(), b'S');
+    let missing = ConfineRefusal::Missing {
+        feature: "scoping",
+        abi: 5,
+    };
+    assert_eq!(missing.class(), b'M');
+    assert_eq!((CONFINE_SPEC, CONFINE_MISSING), (b'S', b'M'));
+}
+
 fn an_oversized_or_malformed_spec_refuses() {
     let good = spec(LandlockMode::Recorded);
     assert_eq!(decode(&cbor(&good)), Ok(good.clone()));
@@ -872,6 +884,7 @@ mod linux {
     use super::*;
     use maknae_confine::{rules, Forwarder};
     use maknae_sys::confine::*;
+    use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStringExt;
     use std::process::{Command, Output, Stdio};
 
@@ -933,10 +946,6 @@ mod linux {
             a_malformed_invocation_refuses_before_reading_the_ruleset,
         ),
         (
-            "the_binary_reports_on_stderr_without_its_status_file",
-            the_binary_reports_on_stderr_without_its_status_file,
-        ),
-        (
             "each_abi_handles_only_what_it_knows",
             each_abi_handles_only_what_it_knows,
         ),
@@ -984,36 +993,36 @@ mod linux {
             a_confined_tool_gets_the_default_sigpipe,
         ),
         (
-            "a_refusal_writes_its_reason_to_the_status_file",
-            a_refusal_writes_its_reason_to_the_status_file,
-        ),
-        (
-            "eloop_on_the_ruleset_is_reported_in_the_status_file",
-            eloop_on_the_ruleset_is_reported_in_the_status_file,
-        ),
-        (
-            "an_unreadable_ruleset_is_reported_in_the_status_file",
-            an_unreadable_ruleset_is_reported_in_the_status_file,
-        ),
-        (
-            "the_tool_cannot_write_the_status_file_under_landlock",
-            the_tool_cannot_write_the_status_file_under_landlock,
-        ),
-        (
-            "a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off",
-            a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off,
-        ),
-        (
-            "with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr",
-            with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr,
-        ),
-        (
-            "the_forwarder_refuses_on_stderr_and_never_writes_the_status_file",
-            the_forwarder_refuses_on_stderr_and_never_writes_the_status_file,
-        ),
-        (
             "run_reads_the_ruleset_the_container_mounts",
             run_reads_the_ruleset_the_container_mounts,
+        ),
+        (
+            "a_refusal_writes_its_class_byte_and_the_text_goes_to_standard_error",
+            a_refusal_writes_its_class_byte_and_the_text_goes_to_standard_error,
+        ),
+        (
+            "a_tool_that_cannot_be_execed_is_a_spec_refusal",
+            a_tool_that_cannot_be_execed_is_a_spec_refusal,
+        ),
+        (
+            "a_started_tool_has_no_descriptor_3_and_no_listen_fds",
+            a_started_tool_has_no_descriptor_3_and_no_listen_fds,
+        ),
+        (
+            "the_forwarder_does_not_inherit_the_pipe",
+            the_forwarder_does_not_inherit_the_pipe,
+        ),
+        (
+            "confine_without_a_fifo_at_3_runs_nothing",
+            confine_without_a_fifo_at_3_runs_nothing,
+        ),
+        (
+            "the_binary_reports_on_its_pipe_and_the_forwarder_never_does",
+            the_binary_reports_on_its_pipe_and_the_forwarder_never_does,
+        ),
+        (
+            "a_refusal_whose_standard_error_fails_still_writes_its_byte",
+            a_refusal_whose_standard_error_fails_still_writes_its_byte,
         ),
     ];
 
@@ -1105,12 +1114,12 @@ mod linux {
                 eprintln!("{REFUSAL}{refusal}");
                 std::process::exit(i32::from(maknae_confine::REFUSED));
             }
-            "--status-child" => {
+            "--pipe-child" => {
                 let code = maknae_confine::start_with(
+                    maknae_sys::inherited_fifo().unwrap(),
                     Path::new(&args[2]),
-                    Path::new(&args[3]),
                     stage_forwarder(),
-                    args[4..].to_vec(),
+                    args[3..].to_vec(),
                 );
                 std::process::exit(i32::from(code));
             }
@@ -1143,15 +1152,6 @@ mod linux {
                     .open(arg(1))
                     .and_then(|mut f| f.write_all(b"sentinel-811")),
             ),
-            "status" => {
-                let opened = errno(std::fs::OpenOptions::new().append(true).open(arg(1)));
-                let held = std::fs::read_dir("/proc/self/fd")
-                    .unwrap()
-                    .filter_map(|e| std::fs::read_link(e.unwrap().path()).ok())
-                    .filter(|l| l == Path::new(arg(1)))
-                    .count();
-                format!("open {opened} held {held}")
-            }
             "udp" => errno(std::net::UdpSocket::bind("127.0.0.1:0")),
             "connect" => errno(std::net::TcpStream::connect((
                 "127.0.0.1",
@@ -1284,6 +1284,8 @@ mod linux {
             Ok("quits") => sh("exit 0"),
             Ok("split") => sh("printf re; sleep 0.2; printf 'ady\\n'; exec sleep 5"),
             Ok("absent") => Command::new("/sentinel-845-absent-forwarder"),
+            Ok("fd3") => sh("{ printf x >&3; } 2>/dev/null && w=open || w=closed; \
+                 echo sentinel-881-forwarder-fd3-$w >&2; printf 'ready\\n'; exec sleep 5"),
             _ => {
                 let mut c = Command::new(me());
                 c.arg("--forward-stage");
@@ -1315,9 +1317,21 @@ mod linux {
     fn forwarded_in(
         mode: &str,
         test: &str,
+        ruleset: RulesetSpec,
+        kind: &str,
+        tool: &[OsString],
+    ) -> Forwarded {
+        forwarded_passing(mode, test, ruleset, kind, tool, None)
+    }
+
+    /// [`forwarded_in`] with `pass`, when given, at the child's descriptor 3.
+    fn forwarded_passing(
+        mode: &str,
+        test: &str,
         mut ruleset: RulesetSpec,
         kind: &str,
         tool: &[OsString],
+        pass: Option<OwnedFd>,
     ) -> Forwarded {
         ruleset.write.extend(profile_dir());
         let dir = scratch(&format!("{test}-ruleset"));
@@ -1325,16 +1339,19 @@ mod linux {
         let stderr = dir.join("stderr");
         let started = Instant::now();
         let stdout = dir.join("stdout");
-        let mut child = Command::new(me())
-            .arg(mode)
+        let mut cmd = Command::new(me());
+        cmd.arg(mode)
             .arg(&path)
             .arg("--")
             .args(tool)
             .env(FORWARDER, kind)
             .stdout(std::fs::File::create(&stdout).unwrap())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(std::fs::File::create(&stderr).unwrap());
+        if let Some(pass) = pass {
+            maknae_io::program::pass_descriptor_3(&mut cmd, pass);
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
         let deadline = started + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -1772,281 +1789,6 @@ mod linux {
         }
     }
 
-    fn the_binary_reports_on_stderr_without_its_status_file() {
-        let out = Command::new(env!("CARGO_BIN_EXE_maknae-confine"))
-            .args(["--", "/bin/true"])
-            .output()
-            .unwrap();
-        let err = refused(&out);
-        assert!(
-            err.starts_with("maknae-confine: ")
-                && err.contains("; the status file \"/.maknae/status\" cannot be opened: "),
-            "{err}"
-        );
-    }
-
-    struct Reported {
-        out: Output,
-        status: String,
-    }
-
-    fn reported(test: &str, ruleset: Option<RulesetSpec>, tool: &[OsString]) -> Reported {
-        let dir = scratch(&format!("{test}-status"));
-        let status = place(&dir, "status", b"", 0o600);
-        let path = match ruleset {
-            Some(mut ruleset) => {
-                ruleset.write.extend(profile_dir());
-                ruleset.status = true;
-                place(&dir, "ruleset", &cbor(&ruleset), 0o444)
-            }
-            None => dir.join("sentinel-848-absent-ruleset"),
-        };
-        let out = Command::new(me())
-            .arg("--status-child")
-            .arg(&status)
-            .arg(&path)
-            .args(tool)
-            .output()
-            .unwrap();
-        Reported {
-            out,
-            status: std::fs::read_to_string(&status).unwrap(),
-        }
-    }
-
-    fn line(reason: &str) -> String {
-        format!(
-            "{}\n",
-            maknae_proto::component::ReportText::scrub(reason.as_bytes()).as_str()
-        )
-    }
-
-    fn refused_silently(r: &Reported) {
-        assert_eq!(
-            r.out.status.code(),
-            Some(i32::from(maknae_confine::REFUSED)),
-            "{}",
-            String::from_utf8_lossy(&r.out.stderr)
-        );
-        assert!(r.out.stderr.is_empty(), "{:?}", r.out);
-        assert!(!String::from_utf8_lossy(&r.out.stdout).contains(PROBE));
-    }
-
-    fn a_refusal_writes_its_reason_to_the_status_file() {
-        let test = "a_refusal_writes_its_reason_to_the_status_file";
-        let abi = landlock_abi().unwrap();
-        let s = RulesetSpec {
-            abi_floor: u32::MAX,
-            ..spec(LandlockMode::Recorded)
-        };
-        let r = reported(test, Some(s), &os(&["--", "/bin/true"]));
-        refused_silently(&r);
-        assert_eq!(
-            r.status,
-            line(&format!(
-                "this kernel's Landlock ABI {abi} is below {}, the ABI the helper planned the launch on",
-                u32::MAX
-            ))
-        );
-        let r = reported(
-            test,
-            Some(spec(LandlockMode::Recorded)),
-            &os(&["sentinel-848"]),
-        );
-        refused_silently(&r);
-        assert_eq!(
-            r.status,
-            line("usage: maknae-confine -- <argv...> | --forward-only <port> <socket>")
-        );
-        let long = format!("/sentinel-848{}", "/l".repeat(300));
-        let r = reported(
-            test,
-            Some(spec(LandlockMode::Recorded)),
-            &os(&["--", &long]),
-        );
-        refused_silently(&r);
-        assert_eq!(
-            r.status,
-            line(&format!(
-                "cannot exec {:?}: ENOENT: No such file or directory",
-                CString::new(long.as_bytes()).unwrap()
-            ))
-        );
-        assert_eq!(r.status.len(), 513);
-    }
-
-    fn eloop_on_the_ruleset_is_reported_in_the_status_file() {
-        let test = "eloop_on_the_ruleset_is_reported_in_the_status_file";
-        if !landlock_or_skip(test, 1) {
-            return;
-        }
-        let (_dir, _target, link) = linked(test);
-        let s = RulesetSpec {
-            write: vec![link.clone()],
-            ..spec(LandlockMode::Recorded)
-        };
-        let r = reported(test, Some(s), &os(&["--", "/bin/true"]));
-        refused_silently(&r);
-        assert_eq!(
-            r.status,
-            line(&format!(
-                "the ruleset path {link:?} is or passes through a symbolic link"
-            ))
-        );
-    }
-
-    fn an_unreadable_ruleset_is_reported_in_the_status_file() {
-        let test = "an_unreadable_ruleset_is_reported_in_the_status_file";
-        let r = reported(test, None, &os(&["--", "/bin/true"]));
-        refused_silently(&r);
-        assert!(
-            r.status.starts_with("cannot read the ruleset \""),
-            "{:?}",
-            r.status
-        );
-        assert!(
-            r.status.contains("sentinel-848-absent-ruleset"),
-            "{:?}",
-            r.status
-        );
-        assert!(r.status.ends_with('\n') && r.status.lines().count() == 1);
-    }
-
-    fn the_tool_cannot_write_the_status_file_under_landlock() {
-        let test = "the_tool_cannot_write_the_status_file_under_landlock";
-        if !landlock_or_skip(test, 1) {
-            return;
-        }
-        let dir = scratch(test);
-        let status = place(&dir, "status", b"", 0o600);
-        let mut ruleset = spec(LandlockMode::Recorded);
-        ruleset.write.extend(profile_dir());
-        ruleset.status = true;
-        let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
-        let out = Command::new(me())
-            .arg("--status-child")
-            .arg(&status)
-            .arg(&path)
-            .arg("--")
-            .arg(me())
-            .arg("--probe")
-            .arg("status")
-            .arg(&status)
-            .output()
-            .unwrap();
-        assert_eq!(
-            answer(&out),
-            format!("open errno {} held 0", nix::libc::EACCES)
-        );
-        assert_eq!(std::fs::read(&status).unwrap(), b"");
-        assert_eq!(
-            unconfined(&["status", status.to_str().unwrap()]),
-            "open ok held 0"
-        );
-    }
-
-    fn a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off() {
-        let test = "a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off";
-        let dir = scratch(test);
-        let real = place(&dir, "real", b"", 0o600);
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let absent = dir.join("absent");
-        for status in [&absent, &link] {
-            let out = Command::new(me())
-                .arg("--status-child")
-                .arg(status)
-                .arg("/sentinel-848-unread")
-                .args(["--", "/bin/true"])
-                .output()
-                .unwrap();
-            let err = refused(&out);
-            assert!(
-                err.starts_with("maknae-confine: cannot read the ruleset ")
-                    && err.contains(&format!("; the status file {status:?} cannot be opened: ")),
-                "{err}"
-            );
-            assert!(err.ends_with('\n') && err.lines().count() == 1, "{err}");
-        }
-        assert!(!absent.exists());
-        assert_eq!(std::fs::read(&real).unwrap(), b"");
-        let marker = dir.join("sentinel-848-ran");
-        let ruleset = |on: bool| {
-            let mut ruleset = spec(LandlockMode::Recorded);
-            ruleset.write.extend(profile_dir());
-            ruleset.write.push(dir.to_path_buf());
-            ruleset.status = on;
-            place(&dir, &format!("ruleset-{on}"), &cbor(&ruleset), 0o444)
-        };
-        let (on, off) = (ruleset(true), ruleset(false));
-        let touch = |status: &Path, ruleset: &Path| {
-            Command::new(me())
-                .arg("--status-child")
-                .arg(status)
-                .arg(ruleset)
-                .arg("--")
-                .arg("/bin/touch")
-                .arg(&marker)
-                .output()
-                .unwrap()
-        };
-        for status in [&absent, &link] {
-            let err = refused(&touch(status, &on));
-            assert_eq!(err.lines().count(), 1, "{err}");
-            assert!(
-                err.starts_with(&format!(
-                    "maknae-confine: cannot open the status file {status:?}: "
-                )),
-                "{err}"
-            );
-            assert!(!marker.exists(), "the tool ran without its status file");
-        }
-        let out = touch(&absent, &off);
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        assert!(marker.exists());
-        assert!(!absent.exists());
-        assert_eq!(std::fs::read(&real).unwrap(), b"");
-    }
-
-    fn with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr() {
-        let test = "with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr";
-        let dir = scratch(test);
-        let absent = dir.join("absent");
-        let mut ruleset = spec(LandlockMode::Recorded);
-        ruleset.write.extend(profile_dir());
-        let off = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
-        let out = Command::new(me())
-            .arg("--status-child")
-            .arg(&absent)
-            .arg(&off)
-            .args(["--", "/sentinel-848-absent-tool"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            refused(&out),
-            "maknae-confine: cannot exec \"/sentinel-848-absent-tool\": ENOENT: No such file or directory\n"
-        );
-        assert!(!absent.exists());
-    }
-
-    fn the_forwarder_refuses_on_stderr_and_never_writes_the_status_file() {
-        let test = "the_forwarder_refuses_on_stderr_and_never_writes_the_status_file";
-        let dir = scratch(test);
-        let status = place(&dir, "status", b"", 0o600);
-        let out = Command::new(me())
-            .arg("--status-child")
-            .arg(&status)
-            .arg("/sentinel-848-unread")
-            .args([maknae_confine::FORWARD_ONLY, "sentinel-848"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            refused(&out),
-            "maknae-confine: usage: maknae-confine -- <argv...> | --forward-only <port> <socket>\n"
-        );
-        assert_eq!(std::fs::read(&status).unwrap(), b"");
-    }
-
     fn run_reads_the_ruleset_the_container_mounts() {
         let refusal = maknae_confine::run(os(&["--", "/bin/true"])).to_string();
         assert!(
@@ -2060,6 +1802,247 @@ mod linux {
             maknae_confine::run(os(&["sentinel-848"])).to_string(),
             "usage: maknae-confine -- <argv...> | --forward-only <port> <socket>"
         );
+    }
+
+    /// What a non-blocking read end holds now: to its end, or to the point a writer still
+    /// holding the pipe has written.
+    fn drained(read: OwnedFd) -> Vec<u8> {
+        let mut read = std::fs::File::from(read);
+        let mut held = Vec::new();
+        let mut chunk = [0u8; 64];
+        loop {
+            match read.read(&mut chunk) {
+                Ok(0) => return held,
+                Ok(n) => held.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return held,
+                Err(e) => panic!("the status pipe cannot be read: {e}"),
+            }
+        }
+    }
+
+    struct Piped {
+        out: Output,
+        pipe: Vec<u8>,
+    }
+
+    /// `cmd` run to its end with a status pipe's write end at descriptor 3, and what the pipe
+    /// held after.
+    fn piped_run(mut cmd: Command) -> Piped {
+        let (read, write) = maknae_io::placement::status_pipe().unwrap();
+        maknae_io::program::pass_descriptor_3(&mut cmd, write);
+        let out = cmd.output().unwrap();
+        drop(cmd);
+        Piped {
+            out,
+            pipe: drained(read),
+        }
+    }
+
+    /// This binary's `--pipe-child` under `ruleset`, with `env` added.
+    fn piped(
+        test: &str,
+        mut ruleset: RulesetSpec,
+        args: &[OsString],
+        env: &[(&str, &str)],
+    ) -> Piped {
+        ruleset.write.extend(profile_dir());
+        let dir = scratch(&format!("{test}-piped"));
+        let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
+        let mut cmd = Command::new(me());
+        cmd.arg("--pipe-child").arg(&path).args(args);
+        cmd.envs(env.iter().copied());
+        let run = piped_run(cmd);
+        std::fs::remove_dir_all(&dir).unwrap();
+        run
+    }
+
+    fn a_refusal_writes_its_class_byte_and_the_text_goes_to_standard_error() {
+        let test = "a_refusal_writes_its_class_byte_and_the_text_goes_to_standard_error";
+        let abi = landlock_abi().unwrap();
+        let floor = RulesetSpec {
+            abi_floor: u32::MAX,
+            ..spec(LandlockMode::Recorded)
+        };
+        let run = piped(test, floor, &os(&["--", "/bin/true"]), &[]);
+        assert_eq!(
+            refused(&run.out),
+            format!(
+                "maknae-confine: this kernel's Landlock ABI {abi} is below {}, the ABI the helper planned the launch on\n",
+                u32::MAX
+            )
+        );
+        assert_eq!(run.pipe, [CONFINE_SPEC]);
+        let run = piped(
+            test,
+            spec(LandlockMode::Recorded),
+            &os(&["sentinel-881"]),
+            &[],
+        );
+        assert_eq!(
+            refused(&run.out),
+            "maknae-confine: usage: maknae-confine -- <argv...> | --forward-only <port> <socket>\n"
+        );
+        assert_eq!(run.pipe, [CONFINE_SPEC]);
+        let required = spec(LandlockMode::Required);
+        let Err(missing @ ConfineRefusal::Missing { .. }) = plan(&required, abi) else {
+            eprintln!(
+                "skipping the missing feature in {test}: this host's Landlock ABI {abi} lacks none"
+            );
+            return;
+        };
+        let run = piped(test, required, &os(&["--", "/bin/true"]), &[]);
+        assert_eq!(refused(&run.out), format!("maknae-confine: {missing}\n"));
+        assert_eq!(run.pipe, [CONFINE_MISSING]);
+    }
+
+    fn a_tool_that_cannot_be_execed_is_a_spec_refusal() {
+        let test = "a_tool_that_cannot_be_execed_is_a_spec_refusal";
+        let tool = os(&["--", "/sentinel-881-absent-tool"]);
+        let run = piped(test, spec(LandlockMode::Recorded), &tool, &[]);
+        assert_eq!(
+            refused(&run.out),
+            "maknae-confine: cannot exec \"/sentinel-881-absent-tool\": ENOENT: No such file or directory\n"
+        );
+        assert_eq!(run.pipe, [CONFINE_SPEC]);
+    }
+
+    fn a_started_tool_has_no_descriptor_3_and_no_listen_fds() {
+        let test = "a_started_tool_has_no_descriptor_3_and_no_listen_fds";
+        let tool = os(&["--", "sh", "-c", "printf x >&3; env"]);
+        let env = [
+            ("LISTEN_FDS", "1"),
+            ("LISTEN_FDNAMES", "sentinel-881"),
+            ("LISTEN_PID", "1"),
+            ("SENTINEL_881_KEPT", "kept"),
+        ];
+        let run = piped(test, spec(LandlockMode::Recorded), &tool, &env);
+        assert!(
+            run.out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.out.stderr)
+        );
+        assert_eq!(run.pipe, b"");
+        let stdout = String::from_utf8_lossy(&run.out.stdout);
+        let names: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(names.contains(&"SENTINEL_881_KEPT"), "{stdout}");
+        for gone in ["LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PID"] {
+            assert!(!names.contains(&gone), "{gone}: {stdout}");
+        }
+        assert!(
+            String::from_utf8_lossy(&run.out.stderr).contains("3: Bad file descriptor"),
+            "{}",
+            String::from_utf8_lossy(&run.out.stderr)
+        );
+    }
+
+    fn the_forwarder_does_not_inherit_the_pipe() {
+        let test = "the_forwarder_does_not_inherit_the_pipe";
+        let (_, port) = loopback();
+        let s = forwarded_spec(LandlockMode::Recorded, port, "/sentinel-845-absent.sock");
+        let (read, write) = maknae_io::placement::status_pipe().unwrap();
+        let tool = os(&["sh", "-c", "echo sentinel-881-ran"]);
+        let run = forwarded_passing("--pipe-child", test, s, "fd3", &tool, Some(write));
+        assert!(run.out.status.success(), "{}", run.stderr());
+        assert_eq!(
+            String::from_utf8_lossy(&run.out.stdout),
+            "sentinel-881-ran\n"
+        );
+        let err = run.stderr();
+        assert!(err.contains("sentinel-881-forwarder-fd3-closed\n"), "{err}");
+        assert!(!err.contains("sentinel-881-forwarder-fd3-open"), "{err}");
+        assert_eq!(drained(read), b"");
+        std::fs::remove_dir_all(&run.dir).unwrap();
+    }
+
+    /// Whether this harness holds descriptor 3 open across an exec, so a child it starts has it.
+    fn harness_passes_on_3() -> bool {
+        let Ok(info) = std::fs::read_to_string("/proc/self/fdinfo/3") else {
+            return false;
+        };
+        let flags = info
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
+            .unwrap();
+        flags & 0o2_000_000 == 0
+    }
+
+    fn confine_without_a_fifo_at_3_runs_nothing() {
+        let dir = scratch("confine_without_a_fifo_at_3_runs_nothing");
+        let marker = dir.join("sentinel-881-ran");
+        let touch = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_maknae-confine"));
+            cmd.arg("--").arg("/bin/touch").arg(&marker);
+            cmd
+        };
+        let file = place(&dir, "file", b"", 0o600);
+        let mut at_3 = touch();
+        maknae_io::program::pass_descriptor_3(
+            &mut at_3,
+            std::fs::File::open(&file).unwrap().into(),
+        );
+        assert_eq!(
+            refused(&at_3.output().unwrap()),
+            "maknae-confine: descriptor 3 is not a status pipe: it is not a FIFO\n"
+        );
+        assert!(!marker.exists());
+        assert!(
+            !harness_passes_on_3(),
+            "this harness passes descriptor 3 on, so a child cannot start without one"
+        );
+        assert_eq!(
+            refused(&touch().output().unwrap()),
+            format!(
+                "maknae-confine: descriptor 3 is not a status pipe: {}\n",
+                std::io::Error::from_raw_os_error(nix::libc::EBADF)
+            )
+        );
+        assert!(!marker.exists());
+    }
+
+    fn the_binary_reports_on_its_pipe_and_the_forwarder_never_does() {
+        let mut tool = Command::new(env!("CARGO_BIN_EXE_maknae-confine"));
+        tool.args(["--", "/bin/true"]);
+        let run = piped_run(tool);
+        let err = refused(&run.out);
+        assert!(
+            err.starts_with(&format!(
+                "maknae-confine: cannot read the ruleset {:?}: ",
+                maknae_proto::launch::confine::RULESET_PATH
+            )),
+            "{err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert_eq!(run.pipe, [CONFINE_SPEC]);
+        let mut forwarder = Command::new(env!("CARGO_BIN_EXE_maknae-confine"));
+        forwarder.args([maknae_confine::FORWARD_ONLY, "sentinel-881"]);
+        let run = piped_run(forwarder);
+        assert_eq!(
+            refused(&run.out),
+            "maknae-confine: usage: maknae-confine -- <argv...> | --forward-only <port> <socket>\n"
+        );
+        assert_eq!(run.pipe, b"");
+    }
+
+    fn a_refusal_whose_standard_error_fails_still_writes_its_byte() {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut tool = Command::new(env!("CARGO_BIN_EXE_maknae-confine"));
+        tool.args(["--", "/bin/true"]).stderr(full);
+        let run = piped_run(tool);
+        assert_eq!(
+            run.out.status.code(),
+            Some(i32::from(REFUSED)),
+            "{:?}",
+            run.out
+        );
+        assert_eq!(run.pipe, [CONFINE_SPEC]);
     }
 
     fn each_abi_handles_only_what_it_knows() {

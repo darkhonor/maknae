@@ -196,6 +196,31 @@ mod tests {
     }
 
     #[test]
+    fn the_launch_obligation_carries_since_and_a_changed_one_does_not_verify() {
+        let ca = TestCa::new(KEY);
+        let mut ob = launch();
+        ob.params
+            .insert(maknae_proto::launch::SINCE.into(), WireAttr::Int(41));
+        let signed = sign_launch(&ca.kernel(KEY, None), ob).unwrap();
+        assert_eq!(verify(&ca, &signed), Ok(()));
+        assert_eq!(
+            signed.params.get(maknae_proto::launch::SINCE),
+            Some(&WireAttr::Int(41))
+        );
+        let mut later = signed.clone();
+        later
+            .params
+            .insert(maknae_proto::launch::SINCE.into(), WireAttr::Int(42));
+        assert_eq!(verify(&ca, &later), Err(LaunchSignatureError::BadSignature));
+        let mut dropped = signed;
+        dropped.params.remove(maknae_proto::launch::SINCE);
+        assert_eq!(
+            verify(&ca, &dropped),
+            Err(LaunchSignatureError::BadSignature)
+        );
+    }
+
+    #[test]
     fn adding_a_param_breaks_the_signature() {
         let ca = TestCa::new(KEY);
         let mut signed = sign_launch(&ca.kernel(KEY, None), launch()).unwrap();
@@ -220,6 +245,25 @@ mod tests {
         let foreign = TestCa::new(KEY);
         let signed = sign_launch(&foreign.kernel(KEY, None), launch()).unwrap();
         assert_eq!(verify(&ca, &signed), Err(LaunchSignatureError::NotKernel));
+    }
+
+    #[test]
+    fn a_launch_obligation_signed_by_a_listed_leaf_does_not_verify() {
+        let root = TestCa::new(KEY);
+        let int = root.intermediate("int", KEY.rcgen_algorithm());
+        let crl = crate::Crl::none();
+        let trust =
+            TrustBundle::from_pins(&[&root.pin_over(&int)], std::sync::Arc::clone(&crl)).unwrap();
+        let (listed, unlisted) = (int.kernel(KEY, None), int.kernel(KEY, None));
+        let check = |identity: &PlaneIdentity| {
+            let signed = sign_launch(identity, launch()).unwrap();
+            verify_launch(&trust, TRUST_DOMAIN, &signed, now())
+        };
+        assert_eq!(check(&listed), Ok(()));
+        crl.install(&int.crl(&[&crate::test_pki::identity_serial(&listed)]))
+            .unwrap();
+        assert_eq!(check(&listed), Err(LaunchSignatureError::NotKernel));
+        assert_eq!(check(&unlisted), Ok(()));
     }
 
     #[test]

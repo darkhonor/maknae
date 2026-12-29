@@ -5,9 +5,9 @@ use maknae_graph::schema::{CompiledNode, CompiledSet};
 
 pub const ACTION_TERMS: [&str; 66] = maknae_config::View::Verb.names();
 pub const KERNEL_TERMS: [&str; 2] = maknae_config::View::Kernel.names();
-pub const CLASSES: [&str; 12] = [
+pub const CLASSES: [&str; 11] = [
     "liveness", "admin", "session", "fs", "terminal", "mcp", "kernel", "tool", "board", "net",
-    "web", "launch",
+    "web",
 ];
 const ATTR_CLASS: &str = "class";
 
@@ -24,7 +24,6 @@ pub fn class_name(term: &str) -> Option<&'static str> {
         Class::Board => "board",
         Class::Net => "net",
         Class::Web => "web",
-        Class::Launch => "launch",
     })
 }
 
@@ -87,7 +86,6 @@ mod tests {
                 Class::Board => "board",
                 Class::Net => "net",
                 Class::Web => "web",
-                Class::Launch => "launch",
             }
         }
         let variants = [
@@ -102,7 +100,6 @@ mod tests {
             Class::Board,
             Class::Net,
             Class::Web,
-            Class::Launch,
         ];
         assert_eq!(variants.map(name), CLASSES);
         for v in variants {
@@ -136,7 +133,7 @@ mod tests {
             set.iter()
                 .filter(|c| c.kind == maknae_graph::kernel::CLASS)
                 .count(),
-            12
+            11
         );
         let t = set.get(maknae_graph::kernel::TERM, "fs.read").unwrap();
         assert_eq!(

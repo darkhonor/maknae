@@ -165,6 +165,8 @@ pub(crate) struct ReachCtx<'a> {
     pub permits: &'a tokio::sync::Semaphore,
     pub credentials: &'a (dyn Fn(u32) -> Vec<CredentialRef> + Send + Sync),
     pub guards: &'a Guards,
+    /// The asker's stamp.
+    pub since: u64,
 }
 
 /// Who the tasker side is.
@@ -521,7 +523,7 @@ pub(crate) async fn observe<E: AuditEmit>(
                         }
                     })
                     .collect();
-                let scope = Stamp::Client.scope(*uid);
+                let scope = Stamp::Client.scope(*uid, ctx.since);
                 let Answer::Observed(obs) =
                     run.frame((side, scope), server, *provider, asks).await?
                 else {
@@ -572,7 +574,7 @@ pub(crate) async fn observe<E: AuditEmit>(
                             agent: agent.as_str().to_owned(),
                             credentials,
                         };
-                        let scope = Stamp::Agent { agent, task: None }.scope(*uid);
+                        let scope = Stamp::Agent { agent, task: None }.scope(*uid, ctx.since);
                         match run
                             .frame(
                                 (side, scope),
@@ -628,7 +630,7 @@ pub(crate) async fn observe<E: AuditEmit>(
                     agent: target.agent,
                     task: None,
                 }
-                .scope(target.uid);
+                .scope(target.uid, ctx.since);
                 match run
                     .frame(
                         (side, scope),
@@ -1031,6 +1033,7 @@ mod tests {
             target: Vec<CredentialRef>,
             ok_for: usize,
             guards: Guards,
+            since: u64,
         }
 
         impl World {
@@ -1042,6 +1045,7 @@ mod tests {
                     target: vec![app("deploy")],
                     ok_for: usize::MAX,
                     guards: Guards::unstopped_over(reach_enrolled()),
+                    since: 0,
                 }
             }
         }
@@ -1078,6 +1082,7 @@ mod tests {
                 permits: &permits,
                 credentials: &credentials,
                 guards: &w.guards,
+                since: w.since,
             };
             let said = Mutex::new(Vec::new());
             let rec = |result: &str, reason: &str, posture: &str| {
@@ -1102,9 +1107,9 @@ mod tests {
                 uid: TARGET,
             };
             let submitter = match &asker {
-                Asker::Person { uid, .. } => w.guards.guard(*uid, None, None),
-                Asker::Agent { agent, uid } => w.guards.guard(*uid, Some(agent), None),
-                Asker::Parent(_) => w.guards.guard(SUBMITTER, None, None),
+                Asker::Person { uid, .. } => w.guards.guard(*uid, None, None, w.since),
+                Asker::Agent { agent, uid } => w.guards.guard(*uid, Some(agent), None, w.since),
+                Asker::Parent(_) => w.guards.guard(SUBMITTER, None, None, w.since),
             };
             let out = observe(
                 &ctx, &trail, asker, tokens, target, None, submitter, bindings,
@@ -1133,7 +1138,35 @@ mod tests {
                 uid,
                 agent: agent.map(str::to_owned),
                 task: None,
+                since: 0,
             }
+        }
+
+        #[tokio::test]
+        async fn a_reach_frame_carries_its_askers_since() {
+            let both = |req: &ReachRequest| {
+                observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
+            };
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(both));
+            w.since = 33;
+            let got = run(w, person(), token(GH), &mut bindings).await;
+            got.out.as_ref().unwrap();
+            let since: Vec<u64> = got.scopes.iter().map(|s| s.since).collect();
+            assert_eq!(since, [33, 33], "the tasker's side and the agent's");
+            let lead = AgentId::parse("lead").unwrap();
+            let mut bindings = [git(GH, "o/r", None)];
+            let mut w = World::new(Box::new(both));
+            w.submitter = vec![app("lead-app")];
+            w.since = 34;
+            let asker = Asker::Agent {
+                agent: &lead,
+                uid: SUBMITTER,
+            };
+            let got = run(w, asker, ForgeTokens::default(), &mut bindings).await;
+            got.out.as_ref().unwrap();
+            assert!(!got.scopes.is_empty());
+            assert!(got.scopes.iter().all(|s| s.since == 34), "{:?}", got.scopes);
         }
 
         #[tokio::test]
@@ -1178,17 +1211,13 @@ mod tests {
         async fn a_reach_frame_for_a_contained_submitter_is_not_sent() {
             let mut bindings = [git(GH, "o/r", None)];
             let mut w = World::new(each(|| seen(None, &[], false)));
-            let desired = crate::desired::Desired::open(
-                Box::new(crate::task_store::MemTaskBlobs::default()),
-                1,
-            )
-            .unwrap();
+            let desired = crate::desired::Desired::in_memory(1).unwrap();
             let view = crate::enrollment::Containing(
                 crate::enrollment::FixedEnrollment(Default::default()),
                 [SUBMITTER].into(),
             );
             w.guards = Guards::new(
-                Arc::new(desired),
+                desired,
                 Arc::new(crate::task::TaskStore::new()),
                 Arc::new(view),
             );
@@ -1218,13 +1247,7 @@ mod tests {
                 observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
             }));
             w.guards = Guards::new(
-                Arc::new(
-                    crate::desired::Desired::open(
-                        Box::new(crate::task_store::MemTaskBlobs::default()),
-                        1,
-                    )
-                    .unwrap(),
-                ),
+                crate::desired::Desired::in_memory(1).unwrap(),
                 Arc::new(crate::task::TaskStore::new()),
                 view,
             );
@@ -1256,13 +1279,7 @@ mod tests {
             }));
             w.submitter = vec![app("submitter")];
             w.guards = Guards::new(
-                Arc::new(
-                    crate::desired::Desired::open(
-                        Box::new(crate::task_store::MemTaskBlobs::default()),
-                        1,
-                    )
-                    .unwrap(),
-                ),
+                crate::desired::Desired::in_memory(1).unwrap(),
                 Arc::new(crate::task::TaskStore::new()),
                 view,
             );
@@ -1336,6 +1353,7 @@ mod tests {
                     permits: &permits,
                     credentials: &none,
                     guards: &Guards::unstopped(),
+                    since: 0,
                 };
                 let t = token(GH).into_vec().pop().unwrap();
                 match tasker_side(&ctx, user, server, t) {
@@ -1740,11 +1758,12 @@ mod tests {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn a_last_frame_that_outlives_the_deadline_refuses_the_task() {
             let lead = AgentId::parse("lead").unwrap();
             let mut w = World::new(Box::new(|req| {
-                std::thread::sleep(Duration::from_millis(req.deadline_ms() + 100));
+                let past = Duration::from_millis(req.deadline_ms() + 1);
+                tokio::runtime::Handle::current().block_on(tokio::time::advance(past));
                 observed(req.asks().iter().map(|_| seen(None, &[], false)).collect())
             }));
             w.settings = settings(Some("maknae/users"), 50);

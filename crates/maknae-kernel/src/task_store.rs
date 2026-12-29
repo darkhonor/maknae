@@ -228,6 +228,8 @@ pub struct Hot {
     /// The store-wide ordinal of the task's current start.
     pub start: u64,
     pub lease_until: i64,
+    /// The `seen` of the task's last recorded heartbeat in this run; 0 before the first.
+    pub heartbeat_seen: u32,
     /// No claim is handed this task before this time; `retry_secs` is the last wait.
     pub retry_after: i64,
     pub retry_secs: u32,
@@ -886,6 +888,7 @@ mod tests {
             None,
             sub,
             Vec::new(),
+            0,
         )?;
         store.confirm(&t.task.task_id, None, crate::task::Confirm::Queued)?;
         Ok(t)
@@ -1420,11 +1423,9 @@ mod tests {
     fn the_state_directory_line_names_tasks() {
         let unit = include_str!("../../../packaging/common/maknaed.service");
         let lines: Vec<&str> = unit.lines().map(str::trim).collect();
-        let want =
-            "StateDirectory=maknae maknae/conversations maknae/tasks maknae/board maknae/control";
+        let want = "StateDirectory=maknae maknae/conversations maknae/tasks maknae/board";
         assert_eq!(lines.iter().filter(|l| **l == want).count(), 1);
         assert_eq!(maknae_config::state::TASKS_DIR, "tasks");
-        assert_eq!(maknae_config::state::CONTROL_DIR, "control");
     }
 
     #[test]

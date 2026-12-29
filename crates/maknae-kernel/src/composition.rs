@@ -1769,6 +1769,7 @@ mod tests {
             let subject = SubjectFacts {
                 lane: maknae_security::Lane::Local,
                 uid: who.uid,
+                since: 0,
                 home: Some(std::path::Path::new(who.home)),
                 conversation: None,
                 personal: None,

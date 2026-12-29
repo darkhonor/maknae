@@ -3392,6 +3392,7 @@ mod tests {
                             member,
                             &seat,
                             apply,
+                            &maknae_vault::Crl::none(),
                             Duration::from_secs(5),
                         )
                         .await

@@ -34,7 +34,7 @@ async fn plane_to_plane_roundtrip() {
     let listener = maknae_vault::PlaneListener::bind(
         &sock,
         maknae_vault::ServerIdentity::attach(&kclient).unwrap(),
-        maknae_vault::TrustBundle::from_pins(&[&kca]).unwrap(),
+        maknae_vault::TrustBundle::from_pins(&[&kca], maknae_vault::Crl::none()).unwrap(),
         &maknae_vault::PeerAuth::Certless,
         None,
     )
@@ -60,8 +60,11 @@ async fn plane_to_plane_roundtrip() {
         .expect("run `maknae login` with MAKNAE_CONFIG_DIR set to the CLI config dir first");
     let cclient = maknae_vault::PlaneClient::for_user(&cdoc, cdir, token).unwrap();
     cclient.mint().await.expect("cli mint");
-    let ctrust =
-        maknae_vault::TrustBundle::from_pins(&[&maknae_vault::load_ca_pin(cdir).unwrap()]).unwrap();
+    let ctrust = maknae_vault::TrustBundle::from_pins(
+        &[&maknae_vault::load_ca_pin(cdir).unwrap()],
+        maknae_vault::Crl::none(),
+    )
+    .unwrap();
 
     let srv = tokio::spawn(async move {
         // Prompt raw accept, then the bounded handshake — the same anti-DoS split the daemon
@@ -82,7 +85,7 @@ async fn plane_to_plane_roundtrip() {
         .await
         .expect("connect");
     // Deployment-agnostic: assert the plane suffix, not a hard-coded deployment_id.
-    let maknae_vault::ChannelPeer::Certified(csan) = c.peer() else {
+    let maknae_vault::ChannelPeer::Certified { san: csan, .. } = c.peer() else {
         panic!("cli must see a certified kernel peer, got {:?}", c.peer());
     };
     assert!(

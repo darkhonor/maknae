@@ -39,6 +39,8 @@ struct World {
     user: String,
     cfg: maknae_config::TransportConfig,
     forges: maknae_config::ForgeSet,
+    control: maknae_kernel::desired::MemControl,
+    directory: Arc<Directory>,
 }
 
 /// The uid of `nobody`, whom every test world binds to `user`.
@@ -97,6 +99,25 @@ impl maknae_kernel::TaskSigner for FixedSigner {
 struct AgentFacts {
     user: String,
     dir: PathBuf,
+    directory: Arc<Directory>,
+}
+
+/// What the directory answers for each uid, `Present` unless told otherwise, and each uid
+/// it was asked for.
+#[derive(Default)]
+struct Directory {
+    answers: std::sync::Mutex<std::collections::BTreeMap<u32, maknae_io::account::Presence>>,
+    asked: std::sync::Mutex<Vec<u32>>,
+}
+
+impl Directory {
+    fn answer(&self, uid: u32, presence: maknae_io::account::Presence) {
+        self.answers.lock().unwrap().insert(uid, presence);
+    }
+
+    fn asked(&self) -> Vec<u32> {
+        self.asked.lock().unwrap().clone()
+    }
 }
 
 impl maknae_kernel::SessionFacts for AgentFacts {
@@ -116,6 +137,15 @@ impl maknae_kernel::SessionFacts for AgentFacts {
         maknae_kernel::session_facts::AccountFact::NotChecked(
             maknae_kernel::session_facts::NotCheckedWhy::Platform,
         )
+    }
+
+    fn root_presence(&self, uid: u32) -> maknae_io::account::Presence {
+        self.directory.asked.lock().unwrap().push(uid);
+        let answers = self.directory.answers.lock().unwrap();
+        answers
+            .get(&uid)
+            .cloned()
+            .unwrap_or(maknae_io::account::Presence::Present)
     }
 }
 
@@ -255,10 +285,9 @@ fn world_under(
     ));
     let clock = Arc::new(ManualClock::at(T0));
     let blobs = MemTaskBlobs::default();
-    let desired = Arc::new(
-        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), 1)
-            .expect("an empty control store"),
-    );
+    let control = maknae_kernel::desired::MemControl::default();
+    let desired =
+        maknae_kernel::desired::Desired::over(&control, 1).expect("an empty control store");
     let tasks = Arc::new(
         TaskStore::open(Box::new(blobs.clone()), clock.clone())
             .expect("an empty store")
@@ -290,6 +319,8 @@ fn world_under(
         launches: std::sync::Arc::default(),
         launching: Default::default(),
         desired,
+        crl: maknae_vault::Crl::none(),
+        liveness: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -304,6 +335,8 @@ fn world_under(
         user,
         cfg,
         forges: maknae_config::ForgeSet::empty(),
+        control,
+        directory: Arc::default(),
     }
 }
 
@@ -389,11 +422,13 @@ impl World {
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: maknae_config::AgentId::parse(agent).unwrap(),
             leaf_expires: std::time::Instant::now() + Duration::from_secs(3600),
+            serial: Vec::new(),
         };
         let gate = maknae_kernel::FactsGate::for_test(
             Arc::new(AgentFacts {
                 user: format!("{agent}-svc"),
                 dir: PathBuf::from(&*self.root),
+                directory: Arc::clone(&self.directory),
             }),
             Duration::from_secs(5),
         );
@@ -604,6 +639,8 @@ impl World {
                 launches: std::sync::Arc::default(),
                 launching: Default::default(),
                 desired: maknae_kernel::AgentAdmission::none().desired,
+                crl: maknae_vault::Crl::none(),
+                liveness: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -612,6 +649,8 @@ impl World {
             user: self.user.clone(),
             cfg: self.cfg.clone(),
             forges: self.forges.clone(),
+            control: maknae_kernel::desired::MemControl::default(),
+            directory: Arc::clone(&self.directory),
         }
     }
 
@@ -3584,6 +3623,7 @@ async fn pending_records_are_invisible_to_claim_list_and_status() {
             None,
             sub,
             Vec::new(),
+            0,
         )
         .unwrap()
         .task
@@ -3957,12 +3997,11 @@ async fn a_claim_or_report_whose_record_fails_is_refused_and_recorded() {
     assert!(raw.is_empty(), "no intent record, no report");
     assert_eq!(w.store().record(&id).unwrap().state, TaskState::Working);
     let idle = Records::new(0);
-    w.agent_with("suga", CLAIM, None, &idle).await;
     assert_eq!(
-        reasons(&idle),
-        vec!["permit idle"],
-        "an idle poll is one record"
+        w.agent_with("suga", CLAIM, None, &idle).await,
+        Some(RespResult::Ok(Payload::TaskIdle))
     );
+    assert!(reasons(&idle).is_empty(), "an idle claim writes no record");
 }
 
 #[tokio::test]
@@ -3991,10 +4030,9 @@ async fn a_claim_the_store_cannot_write_hands_out_nothing_and_is_held_back() {
             matches!(got, Some(RespResult::Ok(Payload::TaskIdle))),
             "{got:?}"
         );
-        assert_eq!(
-            reasons(&held_back),
-            vec!["permit idle"],
-            "inside the window: no intent and no outcome, only the idle answer's record"
+        assert!(
+            reasons(&held_back).is_empty(),
+            "inside the window: no intent, no outcome, and an idle answer writes no record"
         );
     }
     assert_eq!(w.store().record(&id).unwrap().state, TaskState::Queued);
@@ -4835,11 +4873,13 @@ impl World {
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: hobi(),
             leaf_expires: std::time::Instant::now() + Duration::from_secs(3600),
+            serial: Vec::new(),
         };
         let gate = maknae_kernel::FactsGate::for_test(
             Arc::new(AgentFacts {
                 user: "hobi-svc".into(),
                 dir: PathBuf::from(&*self.root),
+                directory: Arc::clone(&self.directory),
             }),
             Duration::from_secs(5),
         );
@@ -11021,6 +11061,7 @@ mod control_plane {
         match maknae_proto::decode_control_down(&body).expect("a control frame") {
             maknae_proto::ControlDown::State(reply) => Some(reply),
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+            maknae_proto::ControlDown::CrlPart(_) => panic!("a list part, not a reply"),
         }
     }
 
@@ -11059,6 +11100,10 @@ mod control_plane {
             maknae_kernel::session_facts::AccountFact::NotChecked(
                 maknae_kernel::session_facts::NotCheckedWhy::Platform,
             )
+        }
+
+        fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+            maknae_io::account::Presence::Present
         }
     }
 
@@ -13268,4 +13313,1151 @@ async fn a_prompt_with_no_task_whose_agent_is_removed_before_its_send_gets_nothi
         ),
         ("control-stop-agent", "stopped")
     );
+}
+
+mod heartbeats {
+    use super::*;
+
+    fn add(id: &TaskId, text: &str) -> Verb {
+        Verb::TaskAdd {
+            task: r(id),
+            text: secret(text),
+            bindings: vec![],
+            forge_tokens: maknae_proto::ForgeTokens::default(),
+        }
+    }
+
+    fn beat(seen: u32) -> Verb {
+        Verb::TaskClaim {
+            seen_follow_ups: Some(seen),
+        }
+    }
+
+    fn counted(w: &World) -> Vec<String> {
+        w.agents.liveness.view()
+    }
+
+    #[tokio::test]
+    async fn an_idle_claim_writes_no_claim_record_and_is_answered_idle() {
+        let w = world("hb-idle", "user", true);
+        let records = Records::new(0);
+        for verb in [CLAIM, beat(0)] {
+            assert_eq!(
+                w.agent_with("hobi", verb.clone(), None, &records).await,
+                Some(RespResult::Ok(Payload::TaskIdle)),
+                "{verb:?}"
+            );
+        }
+        assert!(reasons(&records).is_empty(), "{:?}", records.snapshot());
+        assert_eq!(
+            counted(&w),
+            [
+                "unchanged_state_poll=0".to_string(),
+                "idle_claim=2".into(),
+                "lease_renewal=0".into(),
+                format!("seen:hobi={T0} unchanged_state_poll=0 idle_claim=2 lease_renewal=0"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_takes_a_task_writes_its_intent_and_outcome() {
+        let w = world("hb-takes", "user", true);
+        let id = w.submit("hobi", "a").await;
+        let records = Records::new(0);
+        match w.agent_with("hobi", CLAIM, None, &records).await {
+            Some(RespResult::Ok(Payload::TaskDelivered(_))) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            reasons(&records),
+            ["permit intent recorded", "permit delivered"]
+        );
+        let delivered = records
+            .snapshot()
+            .into_iter()
+            .find(|r| r.outcome.reason == "delivered")
+            .unwrap();
+        assert_eq!(
+            delivered.subject.task_id.as_deref(),
+            Some(id.to_string().as_str())
+        );
+        assert_eq!(counted(&w)[1], "idle_claim=0");
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_that_only_renews_the_lease_writes_no_record_and_renews_it() {
+        let w = world("hb-renews", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        w.clock.set(T0 + 60);
+        let records = Records::new(0);
+        let renewed = w.agent_with("hobi", beat(0), None, &records).await.unwrap();
+        assert_eq!(follow_ups(renewed), (0, vec![]));
+        assert!(reasons(&records).is_empty(), "{:?}", records.snapshot());
+        assert_eq!(
+            w.store().hot(&id).unwrap().lease_until,
+            T0 + 60 + CLAIM_LEASE.as_secs() as i64
+        );
+        assert_eq!(counted(&w)[2], "lease_renewal=1");
+        assert_eq!(
+            counted(&w)[3],
+            format!(
+                "seen:hobi={} unchanged_state_poll=0 idle_claim=0 lease_renewal=1",
+                T0 + 60
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewal_claiming_more_than_was_handed_is_recorded_with_the_claimed_value() {
+        let w = world("hb-claims-more", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        for (seen, said) in [
+            (u32::MAX, "permit heartbeat: 0 follow-ups after 4294967295"),
+            (3, "permit heartbeat: 0 follow-ups after 3"),
+        ] {
+            let records = Records::new(0);
+            let renewed = w
+                .agent_with("hobi", beat(seen), None, &records)
+                .await
+                .unwrap();
+            assert_eq!(follow_ups(renewed), (seen, vec![]));
+            assert_eq!(reasons(&records), [said]);
+        }
+        assert_eq!(counted(&w)[2], "lease_renewal=0");
+    }
+
+    #[tokio::test]
+    async fn the_same_renewal_claim_repeated_writes_nothing() {
+        let w = world("hb-claims-same", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let first = Records::new(0);
+        w.agent_with("hobi", beat(9), None, &first).await.unwrap();
+        assert_eq!(reasons(&first), ["permit heartbeat: 0 follow-ups after 9"]);
+        let again = Records::new(0);
+        let renewed = w.agent_with("hobi", beat(9), None, &again).await.unwrap();
+        assert_eq!(follow_ups(renewed), (9, vec![]));
+        assert!(reasons(&again).is_empty(), "{:?}", again.snapshot());
+        assert_eq!(counted(&w)[2], "lease_renewal=1");
+    }
+
+    #[tokio::test]
+    async fn a_renewal_claim_whose_append_was_refused_is_recorded_on_the_retry() {
+        let w = world("hb-claims-refused", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let refusing = Records::new(2);
+        assert_eq!(w.agent_with("hobi", beat(9), None, &refusing).await, None);
+        let retry = Records::new(0);
+        let renewed = w.agent_with("hobi", beat(9), None, &retry).await.unwrap();
+        assert_eq!(follow_ups(renewed), (9, vec![]));
+        assert_eq!(reasons(&retry), ["permit heartbeat: 0 follow-ups after 9"]);
+        assert_eq!(counted(&w)[2], "lease_renewal=0");
+    }
+
+    #[tokio::test]
+    async fn a_new_claim_of_the_task_forgets_its_last_heartbeats_claim() {
+        let w = world("hb-claims-reclaim", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let first = Records::new(0);
+        w.agent_with("hobi", beat(9), None, &first).await.unwrap();
+        assert_eq!(reasons(&first), ["permit heartbeat: 0 follow-ups after 9"]);
+        assert_eq!(w.claimed("hobi").await, id);
+        let unmoved = Records::new(0);
+        w.agent_with("hobi", beat(0), None, &unmoved).await.unwrap();
+        assert!(reasons(&unmoved).is_empty(), "{:?}", unmoved.snapshot());
+        let again = Records::new(0);
+        w.agent_with("hobi", beat(9), None, &again).await.unwrap();
+        assert_eq!(reasons(&again), ["permit heartbeat: 0 follow-ups after 9"]);
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_that_hands_a_follow_up_or_reports_a_close_is_recorded() {
+        let w = world("hb-recorded", "user", true);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        w.ask(add(&id, "sentinel-881-more")).await;
+        let records = Records::new(0);
+        let handed = w.agent_with("hobi", beat(0), None, &records).await.unwrap();
+        assert_eq!(
+            follow_ups(handed),
+            (0, vec!["sentinel-881-more".to_string()])
+        );
+        assert_eq!(
+            reasons(&records),
+            ["permit heartbeat: 1 follow-ups after 0"]
+        );
+        match w.ask(Verb::TaskStop { task: r(&id) }).await {
+            RespResult::Ok(Payload::TaskAcknowledged(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        let records = Records::new(0);
+        match w.agent_with("hobi", beat(1), None, &records).await {
+            Some(RespResult::Ok(Payload::TaskState(v))) => assert_eq!(v.task, r(&id)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reasons(&records), ["permit heartbeat: the task is closed"]);
+        assert_eq!(counted(&w)[2], "lease_renewal=0");
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_reply_that_cannot_be_written_is_recorded_undelivered() {
+        let w = world("hb-unwritten", "user", true);
+        let records = Records::new(0);
+        w.serve_unread(&w.pdp, "hobi", CLAIM, None, &records).await;
+        let said: Vec<_> = records
+            .snapshot()
+            .into_iter()
+            .filter(|r| r.action == "session.task")
+            .map(|r| {
+                (
+                    r.action,
+                    r.outcome.result,
+                    r.outcome.reason,
+                    r.outcome.posture,
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [(
+                "session.task".to_string(),
+                "permit".to_string(),
+                "delivery failed: response not written".to_string(),
+                "undelivered".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_the_trail_refusing_an_idle_claim_is_still_answered_and_a_follow_up_is_withheld() {
+        let w = world("hb-trail-refusing", "user", true);
+        let refuses_after_connect = Records::new(2);
+        assert_eq!(
+            w.agent_with("suga", CLAIM, None, &refuses_after_connect)
+                .await,
+            Some(RespResult::Ok(Payload::TaskIdle))
+        );
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        w.ask(add(&id, "sentinel-881-withheld")).await;
+        let refuses_after_connect = Records::new(2);
+        assert_eq!(
+            w.agent_with("hobi", beat(0), None, &refuses_after_connect)
+                .await,
+            None
+        );
+        assert_eq!(
+            reasons(&refuses_after_connect),
+            ["permit heartbeat: 1 follow-ups after 0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_shows_each_agents_last_seen_and_the_counters_to_an_admin_only() {
+        let roles = "roles:\n  admin:\n    allow: [\"admin.status\", \"session.task\"]\n  user:\n    allow: [\"session.task\"]\n";
+        let w = world_in("hb-status", "admin", roles, PLAIN, PLAIN);
+        assert_eq!(
+            w.agent("hobi", CLAIM, None).await,
+            RespResult::Ok(Payload::TaskIdle)
+        );
+        w.clock.set(T0 + 30);
+        assert_eq!(
+            w.agent("suga", CLAIM, None).await,
+            RespResult::Ok(Payload::TaskIdle)
+        );
+        let records = Records::new(0);
+        match w.ask_with(Verb::AdminStatus, &records).await {
+            RespResult::Ok(Payload::Status(s)) => assert_eq!(
+                s.liveness,
+                [
+                    "unchanged_state_poll=0".to_string(),
+                    "idle_claim=2".into(),
+                    "lease_renewal=0".into(),
+                    format!("seen:hobi={T0} unchanged_state_poll=0 idle_claim=1 lease_renewal=0"),
+                    format!(
+                        "seen:suga={} unchanged_state_poll=0 idle_claim=1 lease_renewal=0",
+                        T0 + 30
+                    ),
+                ]
+            ),
+            other => panic!("{other:?}: {:?}", records.snapshot()),
+        }
+        let user = world_in("hb-status-user", "user", roles, PLAIN, PLAIN);
+        assert_eq!(
+            user.agent("hobi", CLAIM, None).await,
+            RespResult::Ok(Payload::TaskIdle)
+        );
+        let records = Records::new(0);
+        let refused = user.ask_with(Verb::AdminStatus, &records).await;
+        assert!(unauthorized(&refused), "{refused:?}");
+        let rec = records.snapshot().pop().unwrap();
+        assert_eq!(
+            (rec.action.as_str(), rec.outcome.result.as_str()),
+            ("admin.status", "deny")
+        );
+    }
+}
+
+const STOP_ALL_TASK: &str = "roles:\n  user:\n    allow: [\"session.task\"]\n";
+const STOP_ALL_PROMPT: &str = "roles:\n  user:\n    allow: [\"session.prompt\", \"session.new\"]\n";
+const STOP_ALL_NEITHER: &str = "roles:\n  user:\n    allow: [\"board.read\"]\n";
+
+fn stopped_all(r: &RespResult) -> maknae_proto::StoppedAllView {
+    match r {
+        RespResult::Ok(Payload::StoppedAll(v)) => *v,
+        other => panic!("not a stop-all answer: {other:?}"),
+    }
+}
+
+/// The action and result of each record the stop-all request wrote.
+fn stop_all_records(records: &Records) -> Vec<(String, String, String)> {
+    records
+        .snapshot()
+        .iter()
+        .filter(|r| r.subject.task_op.as_deref() == Some("stop_all"))
+        .map(|r| {
+            (
+                r.action.clone(),
+                r.outcome.result.clone(),
+                r.outcome.reason.clone(),
+            )
+        })
+        .collect()
+}
+
+fn closed_as(w: &World, id: &TaskId) -> (TaskState, Option<TaskClose>) {
+    let rec = w.store().record(id).expect("the record is kept");
+    (rec.state, rec.close)
+}
+
+#[tokio::test]
+async fn a_permit_under_session_task_alone_or_under_session_prompt_alone_admits_stop_all_and_a_role_with_neither_is_refused(
+) {
+    for (tag, roles, admitted) in [
+        ("stopall_task", STOP_ALL_TASK, Some("session.task")),
+        ("stopall_prompt", STOP_ALL_PROMPT, Some("session.prompt")),
+        ("stopall_neither", STOP_ALL_NEITHER, None),
+    ] {
+        let w = world_in(tag, "user", roles, PLAIN, PLAIN);
+        let t = w.mine("hobi");
+        w.working(&t);
+        let records = Records::new(0);
+        let answer = w.ask_with(Verb::StopAll, &records).await;
+        let said = stop_all_records(&records);
+        match admitted {
+            Some(action) => {
+                let all = stopped_all(&answer);
+                assert_eq!((all.stopped, all.dropped, all.aborted), (1, 0, 0), "{tag}");
+                assert_eq!(
+                    closed_as(&w, &t),
+                    (TaskState::Closed, Some(TaskClose::Stopped))
+                );
+                assert_eq!(
+                    said.iter()
+                        .map(|(a, r, _)| (a.as_str(), r.as_str()))
+                        .collect::<Vec<_>>(),
+                    [(action, "permit"), (action, "permit")],
+                    "{tag}: {said:?}"
+                );
+            }
+            None => {
+                assert!(unauthorized(&answer), "{tag}: {answer:?}");
+                assert_eq!(closed_as(&w, &t), (TaskState::Working, None));
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert_eq!(
+                    (said[0].0.as_str(), said[0].1.as_str()),
+                    ("session.prompt", "deny")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_all_never_reaches_another_uids_work() {
+    let w = world("stopall_other", "user", true);
+    let mine = w.mine("hobi");
+    let theirs = w.anothers("suga");
+    w.working(&mine);
+    w.working(&theirs);
+    let all = stopped_all(&w.ask(Verb::StopAll).await);
+    assert_eq!(all.stopped, 1);
+    assert_eq!(
+        closed_as(&w, &mine),
+        (TaskState::Closed, Some(TaskClose::Stopped))
+    );
+    assert_eq!(closed_as(&w, &theirs), (TaskState::Working, None));
+    let desired = &*w.agents.desired;
+    assert!(maknae_kernel::CutLog::stops_person(desired, w.me, 0));
+    assert!(!maknae_kernel::CutLog::stops_person(desired, another(), 0));
+}
+
+#[tokio::test]
+async fn an_agents_stop_all_is_refused_and_stops_nothing() {
+    let w = world("stopall_agent", "user", true);
+    let mine = w.mine("hobi");
+    w.working(&mine);
+    let records = Records::new(0);
+    let raw = w.agent_raw("hobi", Verb::StopAll, None, &records).await;
+    let mut cursor = &raw[..];
+    let frame = common::read_answer(&mut cursor, 1 << 20)
+        .await
+        .expect("one frame");
+    let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&resp.result), "{:?}", resp.result);
+    assert_eq!(
+        stop_all_records(&records)
+            .into_iter()
+            .map(|(_, r, why)| (r, why))
+            .collect::<Vec<_>>(),
+        [("deny".to_string(), "not a person".to_string())]
+    );
+    assert_eq!(closed_as(&w, &mine), (TaskState::Working, None));
+    let desired = &*w.agents.desired;
+    assert!(!maknae_kernel::CutLog::stops_person(
+        desired,
+        HOBI_UID,
+        u64::MAX
+    ));
+    assert!(!maknae_kernel::CutLog::stops_person(desired, w.me, 0));
+}
+
+#[tokio::test]
+async fn a_new_submission_and_a_new_launch_right_after_the_reply_are_admitted() {
+    let w = world("stopall_after", "user", true);
+    w.agents
+        .desired
+        .reconcile([maknae_kernel::desired::Component::Egress].into());
+    let before = w.submit("hobi", "before").await;
+    let all = stopped_all(&w.ask(Verb::StopAll).await);
+    assert_eq!(all.dropped, 1);
+    assert!(all.applied, "a member with no session is not waited for");
+    let owed = w
+        .agents
+        .desired
+        .member(&maknae_kernel::desired::Component::Egress)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .any(
+            |r| matches!(r, maknae_proto::desired::Resource::UserWork { uid, .. } if *uid == w.me),
+        );
+    assert!(owed, "the member is still owed the stop");
+    let after = w.submit("hobi", "after").await;
+    assert_eq!(
+        closed_as(&w, &before),
+        (TaskState::Closed, Some(TaskClose::Dropped))
+    );
+    assert_eq!(w.store().record(&after).unwrap().state, TaskState::Queued);
+}
+
+#[tokio::test]
+async fn a_stop_all_a_connected_member_has_not_applied_is_answered_not_applied_at_the_bound() {
+    let w = world("stopall_unapplied", "user", true);
+    let egress = maknae_kernel::desired::Component::Egress;
+    w.agents.desired.reconcile([egress.clone()].into());
+    w.agents.desired.connect_for_test(&[egress].into());
+    let began = tokio::time::Instant::now();
+    let all = stopped_all(&w.ask(Verb::StopAll).await);
+    assert!(!all.applied);
+    assert!(
+        began.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+type StopAllPdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
+
+/// How a person's `stop_all` is decided; every other request goes to the real PDP.
+enum Rig {
+    /// Permitted under either action with an obligation the kernel cannot honour.
+    Obliges,
+    /// `Indeterminate` under `session.task`.
+    Indeterminate,
+    /// A panic under `session.task`.
+    Panics,
+    /// Under `session.task`, no answer until the sender is dropped.
+    Blocks(std::sync::Mutex<std::sync::mpsc::Receiver<()>>),
+}
+
+struct RiggedStopAll(Arc<StopAllPdp>, Rig);
+
+impl RiggedStopAll {
+    fn decided(&self, req: &maknae_security::Request) -> maknae_security::Decided {
+        let stop_all = matches!(
+            req.context.0.get(maknae_security::CONTEXT_TASK_OP),
+            Some(maknae_security::AttrValue::Str(op)) if op == "stop_all"
+        );
+        let real = || maknae_security::Authorizer::decide_cited(&*self.0, req);
+        if !stop_all {
+            return real();
+        }
+        let under_task = req.action.0 == "session.task";
+        match &self.1 {
+            Rig::Obliges => {}
+            Rig::Indeterminate if under_task => {
+                return maknae_security::Decided {
+                    verdict: maknae_security::Verdict::Indeterminate,
+                    role: Some("user"),
+                    rule: None,
+                }
+            }
+            Rig::Panics if under_task => panic!("sentinel-881-operand-panic"),
+            Rig::Blocks(until) if under_task => {
+                let _ = until.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                return real();
+            }
+            Rig::Indeterminate | Rig::Panics | Rig::Blocks(_) => return real(),
+        }
+        let obligation = |id: &str| maknae_security::Obligation {
+            id: id.into(),
+            params: maknae_security::Attributes::new(),
+        };
+        maknae_security::Decided {
+            verdict: maknae_security::Verdict::Permit {
+                obligations: vec![obligation("audit"), obligation("sentinel-881-ob")],
+            },
+            role: Some("user"),
+            rule: None,
+        }
+    }
+}
+
+impl maknae_security::Authorizer for RiggedStopAll {
+    fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
+        self.decided(req).verdict
+    }
+    fn decide_reporting_role(
+        &self,
+        req: &maknae_security::Request,
+    ) -> (maknae_security::Verdict, Option<&'static str>) {
+        let d = self.decided(req);
+        (d.verdict, d.role)
+    }
+    fn decide_cited(&self, req: &maknae_security::Request) -> maknae_security::Decided {
+        self.decided(req)
+    }
+    fn decide_cited_all(&self, reqs: &[maknae_security::Request]) -> Vec<maknae_security::Decided> {
+        reqs.iter().map(|r| self.decided(r)).collect()
+    }
+    fn subjects(&self) -> Option<Vec<maknae_security::SubjectBinding>> {
+        self.0.subjects()
+    }
+    fn backend_name(&self) -> String {
+        self.0.backend_name()
+    }
+}
+
+impl maknae_kernel::CatalogNow for RiggedStopAll {
+    fn catalog_now(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Result<
+        Arc<maknae_authz_basic::catalog::SubjectCatalog>,
+        maknae_authz_basic::catalog::CatalogError,
+    > {
+        self.0.catalog_now(uid, forges)
+    }
+    fn catalog_stamp(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Option<maknae_proto::CatalogDigest> {
+        self.0.catalog_stamp(uid, forges)
+    }
+    fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
+        self.0.forge_credentials(agent_uid)
+    }
+}
+
+impl maknae_kernel::SensitiveNow for RiggedStopAll {
+    fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
+        self.0.sensitive_now()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_all_permitted_only_with_an_obligation_the_kernel_cannot_honour_stops_nothing() {
+    let w = world("stopall_obliged", "user", true);
+    let t = w.mine("hobi");
+    w.working(&t);
+    let records = Records::new(0);
+    let (session, gate) = w.person_session();
+    let raw = {
+        let _shared = STORE.read().await;
+        w.serve_as(
+            Arc::new(RiggedStopAll(Arc::clone(&w.pdp), Rig::Obliges)),
+            session,
+            gate,
+            request_body(Verb::StopAll, None),
+            &records,
+            None,
+            w.wiring(),
+        )
+        .await
+    };
+    let mut cursor = &raw[..];
+    let frame = common::read_answer(&mut cursor, 1 << 20)
+        .await
+        .expect("one frame");
+    let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&resp.result), "{:?}", resp.result);
+    assert_eq!(
+        stop_all_records(&records),
+        [(
+            "session.prompt".to_string(),
+            "deny".to_string(),
+            "unhonorable obligation: sentinel-881-ob".to_string()
+        )]
+    );
+    assert_eq!(closed_as(&w, &t), (TaskState::Working, None));
+    assert!(!maknae_kernel::CutLog::stops_person(
+        &*w.agents.desired,
+        w.me,
+        0
+    ));
+}
+
+impl World {
+    /// A person's connection, accepted and stamped, on which nothing has been sent yet.
+    /// A person's connection the kernel has accepted and not yet begun to serve.
+    fn accepting(
+        &self,
+        records: &Arc<Records>,
+    ) -> (
+        tokio::io::DuplexStream,
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ) {
+        let (session, gate) = self.person_session();
+        let wiring = self.wiring();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let serving = maknae_kernel::handle_with_attempt_caps(
+            server,
+            Some("spiffe://d/plane/cli".into()),
+            Arc::new(session),
+            gate,
+            Arc::clone(records),
+            self.cfg.clone(),
+            serde_json::json!({}),
+            Arc::clone(&self.pdp),
+            wiring.live,
+            Arc::new("basic+ceiling".into()),
+            Arc::new("US".into()),
+            Arc::new("ml-dsa-87".to_string()),
+            Arc::new(None),
+            wiring.egress,
+            Duration::from_secs(2),
+            maknae_io::DelegatedFds::new(4),
+            common::no_baseline(),
+            maknae_kernel::AttemptCaps::default(),
+            wiring.conversations,
+            self.agents.clone(),
+        );
+        (client, serving)
+    }
+
+    async fn accepted(
+        &self,
+        records: &Arc<Records>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (client, serving) = self.accepting(records);
+        let serving = tokio::spawn(serving);
+        let admitted = tokio::time::Instant::now() + Duration::from_secs(5);
+        while records.snapshot().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < admitted,
+                "no admission record"
+            );
+            tokio::task::yield_now().await;
+        }
+        (client, serving)
+    }
+}
+
+#[tokio::test]
+async fn a_connection_accepted_before_a_committed_stop_all_is_stopped_and_one_after_it_is_served() {
+    use tokio::io::AsyncReadExt;
+    let w = world("stopall_stamp", "user", true);
+    let records = Records::new(0);
+    let (mut before, serving) = {
+        let _shared = STORE.read().await;
+        w.accepted(&records).await
+    };
+    stopped_all(&w.ask(Verb::StopAll).await);
+
+    common::write_frame(&mut before, &request_body(submit("hobi", "before"), None))
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), before.read_to_end(&mut raw))
+        .await
+        .expect("the daemon closes within 5s")
+        .unwrap();
+    serving.await.unwrap();
+    let mut cursor = &raw[..];
+    let frame = common::read_answer(&mut cursor, 1 << 20)
+        .await
+        .expect("one frame");
+    let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&resp.result), "{:?}", resp.result);
+    let said = reasons(&records);
+    assert!(
+        said.iter()
+            .any(|r| r.ends_with("stopped (control-stop-user-work)")),
+        "{said:?}"
+    );
+
+    let after = w.submit("hobi", "after").await;
+    assert_eq!(w.store().record(&after).unwrap().state, TaskState::Queued);
+}
+
+#[tokio::test]
+async fn a_connection_whose_admission_is_recorded_after_a_stop_all_it_came_before_is_stopped() {
+    use tokio::io::AsyncReadExt;
+    let w = world("stopall_admission", "user", true);
+    let records = Records::new(0);
+    let (mut before, serving) = w.accepting(&records);
+    common::write_frame(&mut before, &request_body(submit("hobi", "before"), None))
+        .await
+        .unwrap();
+    stopped_all(&w.ask(Verb::StopAll).await);
+
+    let _shared = STORE.read().await;
+    tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .expect("the daemon closes within 5s");
+    let mut raw = Vec::new();
+    before.read_to_end(&mut raw).await.unwrap();
+    let frame = common::read_answer(&mut &raw[..], 1 << 20)
+        .await
+        .expect("one frame");
+    let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&resp.result), "{:?}", resp.result);
+    let said = reasons(&records);
+    assert!(
+        said.iter()
+            .any(|r| r.ends_with("stopped (control-stop-user-work)")),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_fault_at_the_first_decision_of_a_stop_all_is_recorded_before_the_second_permits_it() {
+    let (release, blocked) = std::sync::mpsc::channel();
+    for (tag, rig, why) in [
+        (
+            "stopall_indeterminate",
+            Rig::Indeterminate,
+            maknae_security::INDETERMINATE_BLOCKS,
+        ),
+        (
+            "stopall_panics",
+            Rig::Panics,
+            maknae_security::INDETERMINATE_BLOCKS,
+        ),
+        (
+            "stopall_blocks",
+            Rig::Blocks(std::sync::Mutex::new(blocked)),
+            "authorization decision timed out",
+        ),
+    ] {
+        let w = world_in(tag, "user", STOP_ALL_PROMPT, PLAIN, PLAIN);
+        let t = w.mine("hobi");
+        w.working(&t);
+        let records = Records::new(0);
+        let (session, gate) = w.person_session();
+        let raw = {
+            let _shared = STORE.read().await;
+            w.serve_as(
+                Arc::new(RiggedStopAll(Arc::clone(&w.pdp), rig)),
+                session,
+                gate,
+                request_body(Verb::StopAll, None),
+                &records,
+                None,
+                w.wiring(),
+            )
+            .await
+        };
+        let mut cursor = &raw[..];
+        let frame = common::read_answer(&mut cursor, 1 << 20)
+            .await
+            .expect("one frame");
+        let resp: Response = maknae_proto::decode_response(&frame).unwrap();
+        assert!(
+            matches!(resp.result, RespResult::Ok(_)),
+            "{tag}: {:?}",
+            resp.result
+        );
+        let said = stop_all_records(&records);
+        assert_eq!(
+            said.iter()
+                .map(|(a, r, why)| (a.as_str(), r.as_str(), why.as_str()))
+                .take(2)
+                .collect::<Vec<_>>(),
+            [
+                ("session.task", "deny", why),
+                ("session.prompt", "permit", "intent recorded")
+            ],
+            "{tag}: {said:?}"
+        );
+        assert_eq!(said.len(), 3, "{tag}: {said:?}");
+        assert_eq!(
+            records.snapshot()[1].outcome.reason,
+            why,
+            "{tag}: the fault is the record after admission"
+        );
+        assert_eq!(
+            closed_as(&w, &t),
+            (TaskState::Closed, Some(TaskClose::Stopped))
+        );
+    }
+    drop(release);
+}
+
+#[tokio::test]
+async fn a_stop_all_whose_fault_record_cannot_be_written_stops_nothing() {
+    let w = world_in(
+        "stopall_fault_unrecorded",
+        "user",
+        STOP_ALL_PROMPT,
+        PLAIN,
+        PLAIN,
+    );
+    let t = w.mine("hobi");
+    w.working(&t);
+    let records = Records::new(2);
+    let (session, gate) = w.person_session();
+    let raw = {
+        let _shared = STORE.read().await;
+        w.serve_as(
+            Arc::new(RiggedStopAll(Arc::clone(&w.pdp), Rig::Indeterminate)),
+            session,
+            gate,
+            request_body(Verb::StopAll, None),
+            &records,
+            None,
+            w.wiring(),
+        )
+        .await
+    };
+    assert_eq!(
+        stop_all_records(&records),
+        [(
+            "session.task".to_string(),
+            "deny".to_string(),
+            maknae_security::INDETERMINATE_BLOCKS.to_string()
+        )],
+        "only the fault, whose append failed"
+    );
+    assert!(raw.is_empty(), "{raw:?}");
+    assert_eq!(closed_as(&w, &t), (TaskState::Working, None));
+}
+
+const NO_ACCOUNT: &str = "the task's root tasker has no account";
+
+/// The records naming the removed uid: result, reason, posture and cited task, in order.
+fn removal(records: &Records, uid: u32) -> Vec<(String, String, String, Option<String>)> {
+    let named = format!("uid:{uid}");
+    records
+        .snapshot()
+        .iter()
+        .filter(|r| r.object.as_deref() == Some(&*named))
+        .map(|r| {
+            assert!(r.subject.tasker.is_some(), "{r:?}");
+            (
+                r.outcome.result.clone(),
+                r.outcome.reason.clone(),
+                r.outcome.posture.clone(),
+                r.subject.task_id.clone(),
+            )
+        })
+        .collect()
+}
+
+fn told_of_work(w: &World, c: &maknae_kernel::desired::Component, of: u32) -> bool {
+    w.agents
+        .desired
+        .member(c)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .any(|r| matches!(r, maknae_proto::desired::Resource::UserWork { uid, .. } if *uid == of))
+}
+
+#[tokio::test]
+async fn a_cited_request_whose_root_has_no_account_is_refused_and_all_their_work_stops() {
+    use maknae_kernel::desired::Component;
+    let w = world("removed_root", "user", true);
+    let routed = [
+        Component::PersonHelper(OTHER),
+        Component::Runner(maknae_vault::Audience::People),
+        Component::Egress,
+        Component::Proxy,
+    ];
+    let own = Component::Agent {
+        agent: hobi(),
+        uid: HOBI_UID,
+    };
+    w.agents
+        .desired
+        .reconcile(routed.iter().cloned().chain([own.clone()]).collect());
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    let elsewhere = w.theirs("suga");
+    w.working(&elsewhere);
+    let queued = w.theirs("suga");
+    let mine = w.mine("suga");
+    w.working(&mine);
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let before = w.control.commits().len();
+    let records = Records::new(0);
+
+    let answer = w
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await
+        .expect("an answer");
+
+    assert!(unauthorized(&answer), "{answer:?}");
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        removal(&records, OTHER),
+        [
+            (
+                s("deny"),
+                s(NO_ACCOUNT),
+                s("unauthorized"),
+                Some(cited.to_string())
+            ),
+            (
+                s("deny"),
+                s("stopped 2, dropped 1, withdrew 0"),
+                s("unauthorized"),
+                Some(cited.to_string())
+            ),
+        ]
+    );
+    assert_eq!(w.directory.asked(), [OTHER]);
+    let stopped = (TaskState::Closed, Some(TaskClose::Stopped));
+    assert_eq!(closed_as(&w, &cited), stopped);
+    assert_eq!(closed_as(&w, &elsewhere), stopped);
+    assert_eq!(
+        closed_as(&w, &queued),
+        (TaskState::Closed, Some(TaskClose::Dropped))
+    );
+    assert_eq!(closed_as(&w, &mine), (TaskState::Working, None));
+    let commits = w.control.commits();
+    assert!(commits.len() > before, "{commits:?}");
+    assert!(
+        commits[before..]
+            .iter()
+            .all(|i| *i == maknae_kernel::desired::Initiator::Kernel),
+        "{commits:?}"
+    );
+    for c in &routed {
+        assert!(told_of_work(&w, c, OTHER), "{c:?}");
+    }
+    assert!(!told_of_work(&w, &own, OTHER));
+}
+
+/// Which record of a removed person's cited request is the deny, counted from one.
+async fn removal_deny_position(name: &str) -> usize {
+    let probe = world(name, "user", true);
+    let cited = probe.theirs("hobi");
+    probe.working(&cited);
+    probe
+        .directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let records = Records::new(0);
+    probe
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await;
+    1 + records
+        .snapshot()
+        .iter()
+        .position(|r| r.outcome.reason == NO_ACCOUNT)
+        .expect("the deny record")
+}
+
+#[tokio::test]
+async fn a_removal_whose_outcome_cannot_be_recorded_is_not_answered() {
+    let nth = removal_deny_position("removed_outcome_probe").await + 1;
+    let w = world("removed_outcome_unrecorded", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let records = Records::new(nth);
+
+    let raw = w.agent_raw("hobi", Verb::Ping, Some(cited), &records).await;
+
+    assert!(raw.is_empty(), "{raw:?}");
+    assert_eq!(
+        closed_as(&w, &cited),
+        (TaskState::Closed, Some(TaskClose::Stopped))
+    );
+}
+
+#[tokio::test]
+async fn a_removal_the_store_cannot_prove_is_recorded_as_outcome_unknown() {
+    let w = world("removed_unproven", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    w.control
+        .fail(Some(maknae_kernel::task_store::StoreError::Io(
+            "the disk is gone".into(),
+        )));
+    let records = Records::new(0);
+
+    let answer = w
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await
+        .expect("an answer");
+
+    assert!(unauthorized(&answer), "{answer:?}");
+    let recs = removal(&records, OTHER);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    assert!(
+        recs[1]
+            .1
+            .starts_with("outcome unknown: the stop is not stored"),
+        "{recs:?}"
+    );
+    assert_eq!(recs[1].2, "unavailable");
+}
+
+#[tokio::test]
+async fn a_removal_whose_deny_record_cannot_be_written_stops_nothing() {
+    let nth = removal_deny_position("removed_probe").await;
+
+    let w = world("removed_unrecorded", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    let queued = w.theirs("suga");
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+    let before = w.control.commits().len();
+    let records = Records::new(nth);
+    let raw = w.agent_raw("hobi", Verb::Ping, Some(cited), &records).await;
+
+    assert!(raw.is_empty(), "{raw:?}");
+    assert_eq!(records.snapshot().len(), nth, "nothing after the deny");
+    assert_eq!(closed_as(&w, &cited), (TaskState::Working, None));
+    assert_eq!(closed_as(&w, &queued), (TaskState::Queued, None));
+    assert_eq!(w.control.commits().len(), before);
+}
+
+#[tokio::test]
+async fn a_directory_outage_stops_nothing_and_the_request_is_served() {
+    let w = world("outage_root", "user", true);
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Unknown);
+    let before = w.control.commits().len();
+    let records = Records::new(0);
+
+    let answer = w
+        .agent_with("hobi", Verb::Ping, Some(cited), &records)
+        .await
+        .expect("an answer");
+
+    assert!(matches!(answer, RespResult::Ok(_)), "{answer:?}");
+    assert_eq!(w.directory.asked(), [OTHER]);
+    assert!(removal(&records, OTHER).is_empty());
+    assert_eq!(closed_as(&w, &cited), (TaskState::Working, None));
+    assert_eq!(w.control.commits().len(), before);
+    assert!(!maknae_kernel::CutLog::stops_person(
+        &*w.agents.desired,
+        OTHER,
+        0
+    ));
+}
+
+#[tokio::test]
+async fn nothing_of_a_removed_person_is_deleted() {
+    let w = world("removed_kept", "user", true);
+    let reported = w.theirs("suga");
+    w.working(&reported);
+    w.report(&reported, "sentinel-881-kept-report");
+    let cited = w.theirs("hobi");
+    w.working(&cited);
+    let partition = w.root.join("tasks").join("users").join(OTHER.to_string());
+    std::fs::create_dir_all(&partition).unwrap();
+    std::fs::write(partition.join("notes"), "sentinel-881-kept-file").unwrap();
+    let name = maknae_kernel::task_store::name_of(&reported);
+    let on_disk = w.blobs.records().get(&name).cloned();
+    assert!(on_disk.is_some());
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+
+    let answer = w.agent("hobi", Verb::Ping, Some(cited)).await;
+
+    assert!(unauthorized(&answer), "{answer:?}");
+    assert_eq!(
+        closed_as(&w, &cited),
+        (TaskState::Closed, Some(TaskClose::Stopped))
+    );
+    assert_eq!(w.blobs.records().get(&name), on_disk.as_ref());
+    let rec = w.store().record(&reported).unwrap();
+    assert_eq!(rec.state, TaskState::Reported);
+    assert_eq!(
+        rec.report.map(|(r, _)| r.expose().to_owned()).as_deref(),
+        Some("sentinel-881-kept-report")
+    );
+    assert!(w.blobs.has(&maknae_kernel::task_store::name_of(&cited)));
+    assert_eq!(
+        std::fs::read_to_string(partition.join("notes")).unwrap(),
+        "sentinel-881-kept-file"
+    );
+}
+
+#[tokio::test]
+async fn a_person_whose_work_is_idle_is_not_looked_up() {
+    let w = world("idle_root", "user", true);
+    let queued = w.theirs("hobi");
+    w.directory
+        .answer(OTHER, maknae_io::account::Presence::Absent);
+
+    assert!(matches!(
+        w.agent("hobi", Verb::Ping, None).await,
+        RespResult::Ok(_)
+    ));
+
+    assert!(w.directory.asked().is_empty());
+    assert_eq!(w.store().record(&queued).unwrap().state, TaskState::Queued);
+}
+
+#[tokio::test]
+async fn an_agent_rooted_task_asks_for_no_account() {
+    let w = world("agent_root", "user", true);
+    let cited = w.insert(
+        "hobi",
+        HOBI_UID,
+        Tasker::Agent {
+            agent: "suga".into(),
+            uid: SUGA_UID,
+        },
+    );
+    w.working(&cited);
+    w.directory
+        .answer(SUGA_UID, maknae_io::account::Presence::Absent);
+
+    let answer = w.agent("hobi", Verb::Ping, Some(cited)).await;
+
+    assert!(matches!(answer, RespResult::Ok(_)), "{answer:?}");
+    assert!(w.directory.asked().is_empty());
+    assert_eq!(closed_as(&w, &cited), (TaskState::Working, None));
 }

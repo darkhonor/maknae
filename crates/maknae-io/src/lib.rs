@@ -45,7 +45,7 @@
 
 // `pub mod` lines accrete per commit — declaring a module before its file exists is E0583.
 
-mod account;
+pub mod account;
 mod account_facts;
 pub mod anchor;
 mod audit_append;
@@ -97,9 +97,9 @@ pub use account_facts::{
     MAKNAE_GROUP, MAKNAE_PROXY_ACCOUNT,
 };
 pub use anchor::{
-    open_anchor, open_anchor_resolved, open_append_absolute, read_absolute, read_kernel_attribute,
-    resolve_dir, Anchor, AnchorLock, EnabledMember, Entry, EntryId, FileOwner, Kind, MemberState,
-    Mode, Outcome, Strategy, StrategyPref,
+    open_anchor, open_anchor_resolved, read_absolute, read_kernel_attribute, resolve_dir, Anchor,
+    AnchorLock, EnabledMember, Entry, EntryId, FileOwner, Kind, MemberState, Mode, Outcome,
+    Strategy, StrategyPref,
 };
 pub use audit_append::{open_audit_append, open_existing_audit_append};
 pub use checks::{AnchorRequired, DescendantRequired, TargetRequired};

@@ -10,8 +10,11 @@ use maknae_proto::desired::{AgentResource, State};
 use maknae_proto::{
     control_state_cap, decode_control_down, encode_control_request, read_next_frame_zeroizing,
     write_frame, ControlDown, ControlRequest, ControlVerb, FrameCaps, FrameClass, ProtoError,
-    ProtoFrameError, CONTROL_POLL_EVERY, PROTOCOL_VERSION,
+    ProtoFrameError, StateResponse, CONTROL_POLL_EVERY, PROTOCOL_VERSION,
 };
+use maknae_vault::standing::take_part;
+use maknae_vault::{Crl, CrlParts};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
@@ -20,7 +23,8 @@ pub const RECONNECT_FIRST: Duration = Duration::from_millis(100);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(5);
 
 enum Down {
-    Frame(ControlDown),
+    State(StateResponse),
+    Ring,
     Undecodable,
 }
 
@@ -39,8 +43,14 @@ impl<S> Drop for Session<S> {
 
 /// Forwards each frame the kernel sends, and one that cannot be read as a control frame as
 /// `Undecodable`; the channel closes at the stream's end. The session is dropped on
-/// `Undecodable`, which ends this task.
-async fn read_downs<S: AsyncRead>(mut reader: ReadHalf<S>, downs: mpsc::Sender<Down>) {
+/// `Undecodable`, which ends this task. The CA's list it is sent in parts is installed into
+/// `crl`, and not forwarded.
+async fn read_downs<S: AsyncRead>(
+    mut reader: ReadHalf<S>,
+    downs: mpsc::Sender<Down>,
+    crl: Arc<Crl>,
+) {
+    let mut parts = CrlParts::default();
     let caps = FrameCaps {
         control: control_state_cap(),
         attempt: 0,
@@ -51,7 +61,17 @@ async fn read_downs<S: AsyncRead>(mut reader: ReadHalf<S>, downs: mpsc::Sender<D
         let down = match read_next_frame_zeroizing(&mut reader, &caps).await {
             Ok(None) | Err(ProtoFrameError::Truncated | ProtoFrameError::Io(_)) => return,
             Ok(Some((FrameClass::Control, frame))) => match decode_control_down(&frame) {
-                Ok(down) => Down::Frame(down),
+                Ok(ControlDown::State(reply)) => Down::State(reply),
+                Ok(ControlDown::Ring) => Down::Ring,
+                Ok(ControlDown::CrlPart(part)) => {
+                    if let Some(why) = take_part(&mut parts, &crl, &part) {
+                        eprintln!(
+                            "maknae-loop: the kernel's revocation list was dropped ({why}); \
+                             the list held stays"
+                        );
+                    }
+                    continue;
+                }
                 Err(_) => Down::Undecodable,
             },
             Ok(Some((FrameClass::Attempt | FrameClass::Prompt | FrameClass::LaunchInput, _)))
@@ -70,6 +90,7 @@ async fn read_downs<S: AsyncRead>(mut reader: ReadHalf<S>, downs: mpsc::Sender<D
 async fn connect<D: Dial>(
     dial: &D,
     transport: &TransportConfig,
+    crl: &Arc<Crl>,
 ) -> Result<Session<D::Stream>, PollFailure>
 where
     D::Stream: 'static,
@@ -90,7 +111,7 @@ where
         opened: tokio::time::Instant::now(),
         writer,
         downs,
-        reader: tokio::spawn(read_downs(reader, tx)),
+        reader: tokio::spawn(read_downs(reader, tx, Arc::clone(crl))),
     })
 }
 
@@ -99,6 +120,7 @@ type Answered = Result<State<AgentResource>, ProtoError>;
 pub struct ControlLink<D: Dial> {
     dial: D,
     transport: TransportConfig,
+    crl: Arc<Crl>,
     session: Option<Session<D::Stream>>,
     rung: bool,
     backoff: Duration,
@@ -108,10 +130,12 @@ impl<D: Dial> ControlLink<D>
 where
     D::Stream: 'static,
 {
-    pub fn new(dial: D, transport: TransportConfig) -> Self {
+    /// Each list of the CA's the kernel sends on the session is installed into `crl`.
+    pub fn new(dial: D, transport: TransportConfig, crl: Arc<Crl>) -> Self {
         Self {
             dial,
             transport,
+            crl,
             session: None,
             rung: false,
             backoff: RECONNECT_FIRST,
@@ -127,7 +151,7 @@ where
     ) -> Result<(Answered, Session<D::Stream>), PollFailure> {
         let (mut session, opened) = match self.session.take() {
             Some(session) => (session, false),
-            None => (connect(&self.dial, &self.transport).await?, true),
+            None => (connect(&self.dial, &self.transport, &self.crl).await?, true),
         };
         let ack = ack.read(opened);
         let t = &self.transport;
@@ -148,11 +172,12 @@ where
         .map_err(|_| PollFailure::Timeout)?
         .map_err(|_| PollFailure::Write)?;
         let rung = &mut self.rung;
+        *rung = false;
         let reply = tokio::time::timeout(class_wait(FrameClass::Control, t), async {
             loop {
                 match session.downs.recv().await {
-                    Some(Down::Frame(ControlDown::State(reply))) => return Ok(reply.result),
-                    Some(Down::Frame(ControlDown::Ring)) => *rung = true,
+                    Some(Down::State(reply)) => return Ok(reply.result),
+                    Some(Down::Ring) => *rung = true,
                     Some(Down::Undecodable) => return Err(PollFailure::Undecodable),
                     None => return Err(PollFailure::Closed),
                 }
@@ -200,10 +225,8 @@ where
             }
             match &mut self.session {
                 Some(session) => match session.downs.recv().await {
-                    Some(Down::Frame(ControlDown::Ring)) => return,
-                    Some(Down::Frame(ControlDown::State(_)) | Down::Undecodable) | None => {
-                        self.session = None
-                    }
+                    Some(Down::Ring) => return,
+                    Some(Down::State(_) | Down::Undecodable) | None => self.session = None,
                 },
                 None => {
                     tokio::time::sleep(self.backoff).await;
@@ -352,7 +375,7 @@ mod tests {
         std::pin::Pin<Box<dyn Future<Output = Result<tokio::io::DuplexStream, VaultError>> + Send>>;
 
     fn link(fake: FakeControl) -> ControlLink<FakeControl> {
-        ControlLink::new(fake, TransportConfig::default())
+        ControlLink::new(fake, TransportConfig::default(), Crl::none())
     }
 
     fn state(epoch: u64, generation: u64, stopped: Vec<AgentResource>) -> State<AgentResource> {
@@ -607,7 +630,7 @@ mod tests {
     }
 
     fn link_over(k: Kernel) -> ControlLink<Kernel> {
-        ControlLink::new(k, TransportConfig::default())
+        ControlLink::new(k, TransportConfig::default(), Crl::none())
     }
 
     /// Far more dials or polls than any test makes, so a link that never waits ends.
@@ -712,6 +735,44 @@ mod tests {
     }
 
     const PROMPT: Duration = Duration::from_millis(100);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_sent_before_a_reply_is_installed_and_the_reply_still_answers_the_poll() {
+        maknae_crypto::init().unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let serials: Vec<[u8; 20]> = (0u16..600)
+            .map(|n| {
+                let mut s = [0x40; 20];
+                s[18..].copy_from_slice(&n.to_be_bytes());
+                s
+            })
+            .collect();
+        let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+        let (accepted, mut conns) = mpsc::unbounded_channel();
+        let crl = Crl::none();
+        let k = Kernel {
+            outcomes: Mutex::new(vec![true].into()),
+            accepted,
+            dials: Dials::default(),
+        };
+        let link = ControlLink::new(k, TransportConfig::default(), Arc::clone(&crl));
+        let (sender, stops) = stops();
+        let _p = poller(link, sender);
+        let mut k = next_conn(&mut conns).await;
+        next_poll(&mut k).await;
+        let mut changed = crl.changed();
+        let parts: Vec<_> = (0..)
+            .map_while(|i| maknae_proto::desired::CrlPart::of(&der, i))
+            .collect();
+        assert!(parts.len() > 1);
+        for part in parts {
+            down(&mut k, ControlDown::CrlPart(part)).await;
+        }
+        reply(&mut k, nothing(1)).await;
+        bounded(stops.released()).await;
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(crl.der().as_deref(), Some(der.as_slice()));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_ring_triggers_an_immediate_poll_and_the_stop_halts_the_task() {

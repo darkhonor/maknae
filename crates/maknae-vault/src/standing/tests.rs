@@ -115,10 +115,14 @@ struct Kernel {
 }
 
 fn session_on(seat: &Arc<Seat>, fake: &Arc<Fake>, buffer: usize) -> Kernel {
+    session_revoking(seat, fake, buffer, Crl::none())
+}
+
+fn session_revoking(seat: &Arc<Seat>, fake: &Arc<Fake>, buffer: usize, crl: Arc<Crl>) -> Kernel {
     let (io, member) = tokio::io::duplex(buffer);
     let seat = seat.clone();
     let apply: Arc<dyn Apply> = fake.clone();
-    let session = tokio::spawn(async move { serve_standing(member, &seat, apply, IO).await });
+    let session = tokio::spawn(async move { serve_standing(member, &seat, apply, &crl, IO).await });
     Kernel { io, session }
 }
 
@@ -818,6 +822,7 @@ fn scope(task: TaskId, run: u64) -> WorkScope {
         uid: 1000,
         agent: Some("hobi".into()),
         task: Some(TaskRun { task, run }),
+        since: 0,
     }
 }
 
@@ -878,10 +883,15 @@ fn an_agent_user_or_site_entry_that_leaves_is_not_kept() {
         uid: 1000,
         agent: None,
         task: None,
+        since: 0,
     };
     for entry in [
         Resource::Agent("hobi".into()),
         Resource::User(1000),
+        Resource::UserWork {
+            uid: 1000,
+            through: 0,
+        },
         Resource::Site,
     ] {
         set.replace(vec![entry.clone()]);
@@ -951,6 +961,7 @@ fn stop_everything_cuts_and_refuses_all_work_until_the_next_replace() {
         uid: 1000,
         agent: None,
         task: None,
+        since: 0,
     };
     let mut set = StopSet::new();
     set.replace(vec![task(T, 3)]);
@@ -973,4 +984,130 @@ fn an_entry_in_force_is_named_before_a_kept_one() {
     set.replace(vec![Resource::Agent("hobi".into())]);
     assert_eq!(set.refusing(&scope(T, 3)), Some(ResourceKind::Agent));
     assert_eq!(set.cutting(&scope(T, 3)), Some(ResourceKind::Agent));
+}
+
+fn parts_of(der: &[u8]) -> Vec<StandingDown> {
+    let chunks: Vec<&[u8]> = der.chunks(maknae_proto::desired::CRL_PART_MAX).collect();
+    let last = chunks.len() - 1;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(n, bytes)| {
+            StandingDown::CrlPart(CrlPart {
+                index: u32::try_from(n).unwrap(),
+                last: n == last,
+                bytes: maknae_proto::Bytes::new(bytes.to_vec().into()),
+            })
+        })
+        .collect()
+}
+
+fn serial(n: u16) -> [u8; 20] {
+    let mut serial = [0x40; 20];
+    serial[18..].copy_from_slice(&n.to_be_bytes());
+    serial
+}
+
+fn listing(ca: &crate::test_pki::TestCa, first: u16, count: u16) -> Vec<u8> {
+    let serials: Vec<[u8; 20]> = (first..first + count).map(serial).collect();
+    let refs: Vec<&[u8]> = serials.iter().map(|s| s.as_slice()).collect();
+    ca.crl(&refs)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_sent_in_parts_is_installed_whole_and_no_part_is_answered() {
+    maknae_crypto::init().unwrap();
+    let ca = crate::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let der = listing(&ca, 1, 500);
+    let parts = parts_of(&der);
+    assert!(parts.len() > 2, "{}", parts.len());
+    let (seat, fake, crl) = (Arc::new(Seat::new()), Fake::new(), crate::Crl::none());
+    let mut k = session_revoking(&seat, &fake, 1 << 20, Arc::clone(&crl));
+    let (last, first) = parts.split_last().unwrap();
+    for part in first {
+        k.send(part.clone()).await;
+    }
+    settle().await;
+    assert!(
+        !crl.lists(&serial(1)),
+        "nothing is installed before the last part"
+    );
+    k.send(last.clone()).await;
+    assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
+    assert!(crl.lists(&serial(1)) && crl.lists(&serial(500)));
+    assert!(!crl.lists(&serial(501)));
+    assert_eq!(crl.der().as_deref(), Some(der.as_slice()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_sent_a_list_it_cannot_install_keeps_the_previous_one_and_its_session() {
+    maknae_crypto::init().unwrap();
+    let ca = crate::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let held = listing(&ca, 1, 1);
+    let (seat, fake, crl) = (Arc::new(Seat::new()), Fake::new(), crate::Crl::none());
+    let mut k = session_revoking(&seat, &fake, 1 << 20, Arc::clone(&crl));
+    for part in parts_of(&held) {
+        k.send(part).await;
+    }
+    assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
+    assert_eq!(k.ack().await, ack(E, 1, Applied::Through(1)));
+    assert_eq!(crl.der().as_deref(), Some(held.as_slice()));
+
+    let gapped = parts_of(&listing(&ca, 2, 500));
+    let unparsable = parts_of(b"sentinel-881-not-a-crl");
+    for list in [
+        unparsable,
+        vec![gapped[0].clone(), gapped[2].clone()],
+        gapped[1..].to_vec(),
+    ] {
+        for part in list {
+            k.send(part).await;
+        }
+    }
+    assert_eq!(
+        k.exchange(state(E, 2)).await,
+        ack(E, 2, Applied::Through(1))
+    );
+    assert_eq!(k.ack().await, ack(E, 2, Applied::Through(2)));
+    assert_eq!(crl.der().as_deref(), Some(held.as_slice()));
+    assert!(crl.lists(&serial(1)) && !crl.lists(&serial(2)));
+    assert!(!fake.log().contains(&Seen::StoppedAll), "{:?}", fake.log());
+    assert!(!k.session.is_finished());
+}
+
+#[test]
+fn a_dropped_list_is_named_once_at_its_last_part_and_a_restart_is_not() {
+    maknae_crypto::init().unwrap();
+    let ca = crate::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let parts: Vec<CrlPart> = parts_of(&listing(&ca, 1, 1000))
+        .into_iter()
+        .map(|down| match down {
+            StandingDown::CrlPart(part) => part,
+            StandingDown::State(_) | StandingDown::Beat { .. } => unreachable!(),
+        })
+        .collect();
+    assert!(parts.len() > 4, "{}", parts.len());
+    let crl = crate::Crl::none();
+    let mut gathering = CrlParts::default();
+    let mut said = |part: &CrlPart| take_part(&mut gathering, &crl, part);
+    assert_eq!(said(&parts[0]), None);
+    assert_eq!(said(&parts[2]), None, "a gap is named at the last part");
+    assert_eq!(
+        said(parts.last().unwrap()).as_deref(),
+        Some("its parts did not arrive in order or within its cap")
+    );
+    assert_eq!(said(&parts[0]), None);
+    assert_eq!(said(&parts[0]), None, "a restart drops nothing to name");
+    for part in &parts[1..] {
+        assert_eq!(said(part), None);
+    }
+    assert!(crl.lists(&serial(1)));
+    let garbage = CrlPart {
+        index: 0,
+        last: true,
+        bytes: maknae_proto::Bytes::new(b"sentinel-881".to_vec().into()),
+    };
+    let why = said(&garbage).unwrap();
+    assert!(why.contains("the CRL was refused"), "{why}");
+    assert!(crl.lists(&serial(1)));
 }

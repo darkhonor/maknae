@@ -76,8 +76,8 @@ use crate::conversation::store::{ConversationStore, StoreError as ConversationEr
 use crate::groupres::maknae_gid;
 use crate::handler::{
     build_authz_request, build_whoami, discharge_plan, dispatch_verb, lexical_pregate, may_respond,
-    peer_san, verb_to_action, ChannelClass, ChannelPlane, Dispatch, Drain, ServeOutcome, Stamp,
-    AUTHZ_DECIDE_TIMEOUT,
+    peer_san, verb_to_action, ChannelClass, ChannelPlane, Dispatch, Drain, Exempt, ServeOutcome,
+    Stamp, AUTHZ_DECIDE_TIMEOUT,
 };
 use crate::session::{gather, FactsGate, SessionChannel, SessionRecord};
 use maknae_proto::{encode_response_zeroizing, BoardDefect, ProtoErrCode, ProtoError};
@@ -100,6 +100,51 @@ pub(crate) fn authz_decide_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>>
 
 fn group_lookup_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
     Arc::clone(GROUP_LOOKUP_BREAKER.get_or_init(|| Arc::new(Default::default())))
+}
+
+/// The session facts the deployment section names for this host.
+fn host_facts(d: &maknae_config::Deployment) -> crate::session_facts::HostSessionFacts {
+    crate::session_facts::HostSessionFacts {
+        account_source: d.account_source,
+        directory_canary: d.directory_canary.clone(),
+    }
+}
+
+/// The start's journal line for a configured canary that does not resolve; `None` when it does.
+fn unresolved_canary(canary: &str, found: Result<bool, String>) -> Option<String> {
+    let why = match found {
+        Ok(true) => return None,
+        Ok(false) => "does not resolve".to_string(),
+        Err(e) => format!("could not be looked up ({e})"),
+    };
+    Some(format!(
+        "maknaed: deployment.directory_canary '{canary}' {why}; a removed person's work is not stopped until it resolves"
+    ))
+}
+
+async fn note_canary(canary: Option<String>) {
+    let Some(canary) = canary else {
+        return;
+    };
+    let name = canary.clone();
+    let bound = Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS);
+    let lookup = tokio::task::spawn_blocking(move || maknae_io::user_by_name(&name));
+    let found = match tokio::time::timeout(bound, lookup).await {
+        Ok(Ok(Ok(user))) => Ok(user.is_some()),
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        Ok(Err(_)) => Err("the lookup panicked".into()),
+        Err(_) => Err(format!("no answer within {}ms", bound.as_millis())),
+    };
+    if let Some(line) = unresolved_canary(&canary, found) {
+        eprintln!("{line}");
+    }
+}
+
+static PRESENCE_LOOKUP_BREAKER: OnceLock<Arc<tokio::sync::Mutex<BlockingBreaker>>> =
+    OnceLock::new();
+
+fn presence_lookup_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
+    Arc::clone(PRESENCE_LOOKUP_BREAKER.get_or_init(|| Arc::new(Default::default())))
 }
 
 fn egress_send_breaker() -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
@@ -548,8 +593,8 @@ fn handler_drain_bound(
     // One connection's bounded work, in the order the handler performs it:
     // the TLS handshake (inside the handler, not on the loop), the connect-time
     // session-fact gather, the admission audit append, the frame read, the
-    // request's session-fact gather (#115), the requester home's resolution (filesystem
-    // verbs only), the PDP decision, the verb's own blocking step under the
+    // request's session-fact gather (#115), a cited task's root presence lookup, the
+    // requester home's resolution (filesystem verbs only), the PDP decision, the verb's own blocking step under the
     // same bound (the subject enumeration — a second `AUTHZ_DECIDE_TIMEOUT`,
     // review round 6), the provider call or a reach, the response write (bounded by the
     // read timeout), the close — then the margin for the audit appends.
@@ -557,6 +602,7 @@ fn handler_drain_bound(
         + Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS)
         + Duration::from_millis(maknae_config::ADMISSION_AUDIT_TIMEOUT_MS)
         + Duration::from_millis(cfg.read_timeout_ms)
+        + Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS)
         + Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS)
         + HOME_RESOLVE_TIMEOUT
         + crate::handler::AUTHZ_DECIDE_TIMEOUT
@@ -567,6 +613,20 @@ fn handler_drain_bound(
         + Duration::from_millis(cfg.read_timeout_ms)
         + STREAM_CLOSE_TIMEOUT
         + HANDLER_DRAIN_SHUTDOWN_TIMEOUT
+}
+
+/// The longest a unit of work stamped before a person's stop can outlive it: a signed launch
+/// and a tool's proxy grant last to the obligation's deadline, a web grant `web_timeout_ms`, and
+/// a connection [`handler_drain_bound`].
+pub(crate) fn longest_unit_life(
+    cfg: &TransportConfig,
+    egress_deadline: Duration,
+    reach_deadline_ms: u64,
+    web_timeout_ms: Option<u64>,
+) -> Duration {
+    maknae_proto::launch::MAX_OBLIGATION_SPAN
+        .max(Duration::from_millis(web_timeout_ms.unwrap_or(0)))
+        .max(handler_drain_bound(cfg, egress_deadline, reach_deadline_ms))
 }
 
 /// Bound on the final TLS close (`AsyncWriteExt::shutdown` → close_notify write) of a
@@ -900,8 +960,10 @@ where
     E: AuditEmit + Send + Sync + 'static,
     P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
 {
+    let since = agents.desired.since();
     Box::pin(serve_connection(
         stream,
+        since,
         peer_uri,
         session,
         gate,
@@ -949,8 +1011,10 @@ where
 {
     let backend_name = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
     let detached = crate::control::Lifeline::detached();
+    let since = agents.desired.since();
     Box::pin(serve_connection(
         stream,
+        since,
         Some("spiffe://d/plane/cli".into()),
         session,
         gate,
@@ -977,6 +1041,8 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection<S, E, P>(
     mut stream: S,
+    // Read when the connection was accepted: a stop committed since then covers its work.
+    since: u64,
     peer_uri: Option<String>,
     // `session.user` (client channel) or `session.channel`'s agent id (agent channel) names
     // the key path's owner segment (ADR-0028 §3), never the request.
@@ -1093,7 +1159,7 @@ async fn serve_connection<S, E, P>(
 
     // 2. Read exactly one request frame, bounded by read_timeout + the frame cap.
     let person = match session.channel {
-        SessionChannel::Client => Some(agents.guards().guard(peer_uid, None, None)),
+        SessionChannel::Client => Some(agents.guards().guard(peer_uid, None, None, since)),
         SessionChannel::Agent { .. } => None,
     };
     let caps = request_caps(&cfg, attempt_caps);
@@ -1411,9 +1477,59 @@ async fn serve_connection<S, E, P>(
     if let Some(t) = &task {
         session.cite(t);
     }
+    if let Some((uid, id)) = cited.as_ref().and_then(|c| match c.root {
+        crate::task_store::RootTasker::Person { uid } => Some((uid, c.signed.task.task_id)),
+        crate::task_store::RootTasker::Agent { .. } => None,
+    }) {
+        match crate::session::root_presence(&gate, uid).await {
+            maknae_io::account::Presence::Present | maknae_io::account::Presence::Unknown => {}
+            maknae_io::account::Presence::Absent => {
+                let trail = Trail {
+                    emit: &emit,
+                    cfg: &cfg,
+                    class,
+                    host: &host,
+                    socket: &socket,
+                    uid: peer_uid,
+                    peer_uri: peer_uri.as_deref(),
+                    peer_user: peer_user.as_deref(),
+                    session_id,
+                    seq,
+                    au3_1: &au3_1,
+                    unseen: std::sync::Mutex::new(None),
+                    since,
+                };
+                let mut deny = trail.record(action, "deny", NO_ROOT_ACCOUNT, "unauthorized");
+                deny.object = Some(format!("uid:{uid}"));
+                if trail.record_bounded(&deny).await {
+                    let (said, posture) = stop_removed_person(
+                        &agents,
+                        uid,
+                        longest_unit_life(
+                            &cfg,
+                            egress.deadline(),
+                            live.reach().deadline_ms(),
+                            agents.web.as_ref().map(|w| w.timeout_ms),
+                        ),
+                        authz_decide_timeout,
+                    )
+                    .await;
+                    trail
+                        .stop_refused(&mut stream, &trail.outcome(&deny, &said, posture), uid)
+                        .await;
+                }
+                session.end(Ending::Denied(DenyCause::Task {
+                    refusal: crate::task::TaskRefusal::Denied(NO_ROOT_ACCOUNT.into()),
+                    cited: id,
+                }));
+                close_bounded(&mut stream).await;
+                return;
+            }
+        }
+    }
     let mut guard = agents
         .guards()
-        .guard(peer_uid, session.agent(), task.as_ref());
+        .guard(peer_uid, session.agent(), task.as_ref(), since);
 
     // 2½. THE PDP (spec D2, #77): every request is decided through the seam
     // before the audit-then-respond step. For a Read, the lexical pre-gate
@@ -1590,6 +1706,7 @@ async fn serve_connection<S, E, P>(
                 seq,
                 au3_1: &au3_1,
                 unseen: std::sync::Mutex::new(None),
+                since,
             };
             let deciding = crate::tool_invoke::Deciding {
                 authorizer: Arc::clone(&authorizer),
@@ -1635,6 +1752,7 @@ async fn serve_connection<S, E, P>(
             seq,
             au3_1: &au3_1,
             unseen: std::sync::Mutex::new(None),
+            since,
         };
         let home = crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await;
         let stamped = session.agent().map(|agent| (agent.clone(), task.clone()));
@@ -1739,6 +1857,7 @@ async fn serve_connection<S, E, P>(
                     stamp: &stamp,
                 },
             )),
+            since,
         };
         serve_conversation_verb(
             &mut stream,
@@ -1783,6 +1902,7 @@ async fn serve_connection<S, E, P>(
                     stamp: &stamp,
                 },
             )),
+            since,
         };
         let tasks = TaskCtx {
             agents: &agents,
@@ -1791,6 +1911,12 @@ async fn serve_connection<S, E, P>(
             peer_dir,
             caller: crate::task_verbs::caller(&stamp, peer_uid),
             text_max: cfg.prompt_max_bytes,
+            stop_life: longest_unit_life(
+                &cfg,
+                egress.deadline(),
+                live.reach().deadline_ms(),
+                agents.web.as_ref().map(|w| w.timeout_ms),
+            ),
         };
         serve_task_verb(
             &mut stream,
@@ -1822,6 +1948,7 @@ async fn serve_connection<S, E, P>(
             seq,
             au3_1: &au3_1,
             unseen: std::sync::Mutex::new(None),
+            since,
         };
         let deciding = crate::web_verb::WebDeciding {
             authorizer: Arc::clone(&authorizer),
@@ -1851,6 +1978,7 @@ async fn serve_connection<S, E, P>(
             seq,
             au3_1: &au3_1,
             unseen: std::sync::Mutex::new(None),
+            since,
         };
         serve_board_verb(
             &mut stream,
@@ -2691,6 +2819,7 @@ async fn serve_connection<S, E, P>(
                         .map(|k| k.containment.lines(k.identity.contained()))
                         .unwrap_or_default(),
                     control: agents.desired.status().view(),
+                    liveness: agents.liveness.view(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -4027,6 +4156,8 @@ pub(crate) struct Trail<'a, E> {
     pub(crate) seq: &'a Seq,
     pub(crate) au3_1: &'a serde_json::Value,
     pub(crate) unseen: std::sync::Mutex<Option<Pending<'a>>>,
+    /// The revision the connection's work is stamped at.
+    pub(crate) since: u64,
 }
 
 pub(crate) type Pending<'a> = std::pin::Pin<
@@ -4114,6 +4245,26 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     {
         if may_respond(self.record_bounded(rec).await) {
             write_error_bounded(stream, self.cfg, self.class, code, message).await;
+        }
+    }
+
+    /// Records what a stop of all of `of`'s work did, or journals it when the trail refuses,
+    /// and answers a refusal only when it was recorded.
+    async fn stop_refused<S>(&self, stream: &mut S, rec: &AuditRecord, of: u32)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if self.record_bounded(rec).await {
+            write_error_bounded(
+                stream,
+                self.cfg,
+                self.class,
+                ProtoErrCode::Unauthorized,
+                "not authorized",
+            )
+            .await;
+        } else {
+            journal_stop(of, &rec.outcome.reason);
         }
     }
 
@@ -4273,6 +4424,31 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
             obligations,
         )
         .await
+    }
+
+    /// A reply on the closed exemption list, released with no record of its own and counted.
+    #[allow(clippy::too_many_arguments)]
+    async fn reply_unrecorded<S>(
+        &self,
+        stream: &mut S,
+        (why, liveness, agent): (
+            crate::handler::Exempt,
+            &crate::liveness::Liveness,
+            &maknae_config::AgentId,
+        ),
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+        catalog_digest: Option<CatalogDigest>,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        crate::handler::may_respond_unrecorded(why);
+        liveness.count(agent, why);
+        self.reply(stream, payload, role, rule, action, catalog_digest, None)
+            .await
     }
 
     /// The reply to a request whose outcome record is already appended.
@@ -5416,6 +5592,16 @@ struct TaskCtx<'a> {
     peer_dir: Option<std::path::PathBuf>,
     caller: maknae_proto::Tasker,
     text_max: usize,
+    stop_life: Duration,
+}
+
+/// Whether a stop-all's verdict admits it: a permit whose obligations are discharged.
+fn stop_all_admitted(verdict: maknae_security::Verdict) -> Result<(), String> {
+    match finalize(verdict) {
+        Decision::Deny { reason } => Err(reason),
+        Decision::Permit { obligations } => discharge_plan(&obligations)
+            .map_err(|unhonorable| format!("unhonorable obligation: {}", unhonorable.0)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5501,6 +5687,7 @@ async fn serve_task_verb<S, E, P>(
                 permits: crate::reach::kernel_reach_permits(),
                 credentials: &|uid| authorizer.forge_credentials(uid),
                 guards: &tasks.agents.guards(),
+                since: trail.since,
             },
         };
         let submitted = crate::task::submit_task(
@@ -5621,6 +5808,125 @@ async fn serve_task_verb<S, E, P>(
         return;
     }
 
+    if let TaskVerb::StopAll = asked {
+        if tasks.channel_agent.is_some() {
+            let rec = stamped(trail.record(action, "deny", "not a person", "unauthorized"));
+            trail.unauthorized(stream, &rec).await;
+            return;
+        }
+        let (_, _, generation) = live.admission();
+        let mut sec_req = build_authz_request(verb, trail.uid, None, lane, None, None, stamp);
+        let mut settled = action;
+        let (verdict, mut role, mut rule, faulted) = match decide_on(
+            &authz_decide_breaker(),
+            authorizer,
+            live,
+            sec_req.clone(),
+            generation,
+            timeout,
+        )
+        .await
+        {
+            Ok((v, role, rule)) => {
+                let faulted = maknae_security::undecided(&v);
+                (v, role, rule, faulted)
+            }
+            Err((reason, role)) => (
+                maknae_security::Verdict::Deny {
+                    reason: reason.into(),
+                },
+                role,
+                None,
+                true,
+            ),
+        };
+        let mut admitted = stop_all_admitted(verdict);
+        if let (Err(reason), true) = (&admitted, faulted) {
+            let fault = decision_record(
+                stamped(trail.record(action, "deny", reason, "unauthorized")),
+                role,
+                rule.as_ref(),
+            );
+            if !trail.record_bounded(&fault).await {
+                return;
+            }
+        }
+        if admitted.is_err() {
+            settled = maknae_config::Action::SessionPrompt.as_str();
+            sec_req.action = maknae_security::Action(settled.into());
+            let verdict;
+            (verdict, role, rule) =
+                decide_bounded(authorizer, live, sec_req, generation, timeout).await;
+            admitted = stop_all_admitted(verdict);
+        }
+        let decided = |result: &str, reason: &str, posture: &str| {
+            decision_record(
+                stamped(trail.record(settled, result, reason, posture)),
+                role,
+                rule.as_ref(),
+            )
+        };
+        if let Err(reason) = admitted {
+            trail
+                .unauthorized(stream, &decided("deny", &reason, "unauthorized"))
+                .await;
+            return;
+        }
+        let intent = decided("permit", "intent recorded", "authorized");
+        if !trail.record_bounded(&intent).await {
+            return;
+        }
+        let (s, log, view, uid, life) = (
+            Arc::clone(store),
+            Arc::clone(&tasks.agents.desired),
+            Arc::clone(&tasks.agents.view),
+            trail.uid,
+            tasks.stop_life,
+        );
+        let deadline = tokio::time::Instant::now() + timeout;
+        let done = crate::task::offload(uid, deadline, move || {
+            s.stop_all_of(&*log, &*view, uid, crate::desired::Initiator::Person, life)
+        })
+        .await;
+        match done {
+            Ok(all) => {
+                let applied = tasks
+                    .agents
+                    .desired
+                    .person_applied_within(store, uid, REMOVAL_APPLIED_WITHIN)
+                    .await;
+                let said = format!(
+                    "stopped {}, dropped {}, withdrew {}, {}",
+                    all.stopped,
+                    all.dropped,
+                    all.aborted,
+                    match applied {
+                        true => "applied by every connected component",
+                        false => "not yet applied by every connected component",
+                    }
+                );
+                let outcome = trail.outcome(&intent, &said, "authorized");
+                let payload = Payload::StoppedAll(maknae_proto::StoppedAllView {
+                    stopped: all.stopped,
+                    dropped: all.dropped,
+                    aborted: all.aborted,
+                    applied,
+                });
+                if !trail
+                    .deliver(stream, &outcome, payload, role, rule.as_ref(), settled)
+                    .await
+                {
+                    journal_stop(uid, &said);
+                }
+            }
+            Err(r) => {
+                let outcome = trail.outcome(&intent, &r.to_string(), refusal_posture(&r));
+                trail.stop_refused(stream, &outcome, uid).await;
+            }
+        }
+        return;
+    }
+
     let (_, _, generation) = live.admission();
     let mut sec_req = build_authz_request(verb, trail.uid, None, lane, None, None, stamp);
     if let TaskVerb::Report { .. } = asked {
@@ -5718,6 +6024,7 @@ async fn serve_task_verb<S, E, P>(
                         permits: crate::reach::kernel_reach_permits(),
                         credentials: &|uid| authorizer.forge_credentials(uid),
                         guards: &tasks.agents.guards(),
+                        since: trail.since,
                     },
                 };
                 let added = crate::task::add_task_bindings(
@@ -5906,17 +6213,49 @@ async fn serve_task_verb<S, E, P>(
                 |rec: AuditRecord, id: &maknae_proto::TaskId, tasker: &maknae_proto::Tasker| {
                     cite_task(rec, id, Some(maknae_proto::tasker_text(tasker)))
                 };
-            let idle = || without_tasker(decided("permit", "idle", "authorized"));
             let stamp = || authorizer.catalog_stamp(trail.uid, live.forges());
+            let liveness = &*tasks.agents.liveness;
+            liveness.seen(&agent, u64::try_from(store.now()).unwrap_or(0));
+            let exempt = |why| (why, liveness, &agent);
             if let Some(seen) = seen {
                 let budget = maknae_proto::prompt_request_cap(tasks.text_max);
-                let (outcome, payload) = match store.heartbeat(&agent, trail.uid, seen, budget) {
+                let (outcome, payload, beat) = match store
+                    .heartbeat(&agent, trail.uid, seen, budget)
+                {
+                    crate::task::Heartbeat::FollowUps {
+                        task,
+                        from,
+                        items,
+                        addendum: None,
+                        moved: false,
+                        ..
+                    } if items.is_empty() => {
+                        let renewed = Payload::TaskFollowUps(maknae_proto::TaskFollowUps {
+                            task: maknae_proto::TaskRef::from_id(&task),
+                            from,
+                            items,
+                            addendum: None,
+                        });
+                        trail
+                            .reply_unrecorded(
+                                stream,
+                                exempt(Exempt::LeaseRenewal),
+                                renewed,
+                                role,
+                                rule.as_ref(),
+                                action,
+                                stamp(),
+                            )
+                            .await;
+                        return;
+                    }
                     crate::task::Heartbeat::FollowUps {
                         task,
                         tasker,
                         from,
                         items,
                         addendum,
+                        moved: _,
                     } => {
                         let addendum =
                             match addendum.map(|a| crate::task_store::encode(&*a)).transpose() {
@@ -5947,6 +6286,7 @@ async fn serve_task_verb<S, E, P>(
                                 items,
                                 addendum,
                             }),
+                            Some(task),
                         )
                     }
                     crate::task::Heartbeat::Closed(view) => {
@@ -5962,11 +6302,24 @@ async fn serve_task_verb<S, E, P>(
                             &view.task.to_id(),
                             None,
                         );
-                        (rec, Payload::TaskState(view))
+                        (rec, Payload::TaskState(view), None)
                     }
-                    crate::task::Heartbeat::Idle => (idle(), Payload::TaskIdle),
+                    crate::task::Heartbeat::Idle => {
+                        trail
+                            .reply_unrecorded(
+                                stream,
+                                exempt(Exempt::IdleClaim),
+                                Payload::TaskIdle,
+                                role,
+                                rule.as_ref(),
+                                action,
+                                stamp(),
+                            )
+                            .await;
+                        return;
+                    }
                 };
-                trail
+                let delivered = trail
                     .deliver_stamped(
                         stream,
                         &outcome,
@@ -5977,14 +6330,17 @@ async fn serve_task_verb<S, E, P>(
                         stamp(),
                     )
                     .await;
+                if let (true, Some(task)) = (delivered, beat) {
+                    store.heartbeat_recorded(&task, seen);
+                }
                 return;
             }
             let decided_on = match store.next_for(&agent, trail.uid) {
                 None => {
                     trail
-                        .deliver_stamped(
+                        .reply_unrecorded(
                             stream,
-                            &idle(),
+                            exempt(Exempt::IdleClaim),
                             Payload::TaskIdle,
                             role,
                             rule.as_ref(),
@@ -6098,6 +6454,7 @@ async fn serve_task_verb<S, E, P>(
                         uid: trail.uid,
                         agent: Some(agent_named.as_str().to_owned()),
                         task: Some(maknae_proto::desired::TaskRun { task: id, run }),
+                        since: trail.since,
                     };
                     let mut guard = tasks.agents.guards().scoped(scope, Some((id, start)));
                     let outcome = of(
@@ -6177,7 +6534,7 @@ async fn serve_task_verb<S, E, P>(
             )
             .await;
         }
-        TaskVerb::Submit { .. } | TaskVerb::Agents { .. } => {
+        TaskVerb::Submit { .. } | TaskVerb::Agents { .. } | TaskVerb::StopAll => {
             trail
                 .unauthorized(
                     stream,
@@ -7107,6 +7464,7 @@ async fn contained(guard: Option<crate::desired::guard::Guard>) {
         match guard.ended().await {
             Tripped::Stopped(ResourceKind::User) => return,
             Tripped::Closed
+            | Tripped::StoppedWork
             | Tripped::Stopped(ResourceKind::Site | ResourceKind::Agent | ResourceKind::Task) => {
                 tokio::time::sleep(crate::desired::guard::TASK_TICK).await;
             }
@@ -7116,6 +7474,42 @@ async fn contained(guard: Option<crate::desired::guard::Guard>) {
 
 /// The event of a request an agent made under a stop it had acknowledged applying.
 pub(crate) const CONTROL_VIOLATION_EVENT: &str = "control.violation";
+
+const NO_ROOT_ACCOUNT: &str = "the task's root tasker has no account";
+
+fn journal_stop(uid: u32, said: &str) {
+    eprintln!("maknaed: the stop of all of uid {uid}'s work: {said}");
+}
+
+/// Stops all of the work of `uid`, whom the directory no longer holds, as the kernel: what it
+/// did, or why it did not, and the posture to record it under.
+async fn stop_removed_person(
+    agents: &AgentAdmission,
+    uid: u32,
+    life: Duration,
+    within: Duration,
+) -> (String, &'static str) {
+    let (s, log, view) = (
+        Arc::clone(&agents.tasks),
+        Arc::clone(&agents.desired),
+        Arc::clone(&agents.view),
+    );
+    let deadline = tokio::time::Instant::now() + within;
+    let done = crate::task::offload(uid, deadline, move || {
+        s.stop_all_of(&*log, &*view, uid, crate::desired::Initiator::Kernel, life)
+    })
+    .await;
+    match done {
+        Ok(all) => (
+            format!(
+                "stopped {}, dropped {}, withdrew {}",
+                all.stopped, all.dropped, all.aborted
+            ),
+            "unauthorized",
+        ),
+        Err(r) => (r.to_string(), refusal_posture(&r)),
+    }
+}
 
 /// The stop an agent-channel request acts under, judged against what the agent acknowledged
 /// applying and what is still in force, never against its live state.
@@ -7293,6 +7687,9 @@ pub struct AgentAdmission {
     pub launches: Arc<crate::launch_ledger::LaunchLedger>,
     pub launching: crate::launch_order::Launching,
     pub desired: Arc<crate::desired::Desired>,
+    /// The CA's revocation list every leaf this listener admits is checked against.
+    pub crl: Arc<maknae_vault::Crl>,
+    pub liveness: Arc<crate::liveness::Liveness>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -7344,9 +7741,13 @@ impl AgentAdmission {
 
     #[cfg(any(test, feature = "hermetic-test-seam"))]
     pub fn none() -> Self {
+        let desired = crate::desired::Desired::in_memory(1).expect("an empty store opens");
         AgentAdmission {
             view: Arc::new(crate::enrollment::FixedEnrollment(Default::default())),
-            tasks: Arc::new(crate::task::TaskStore::new()),
+            tasks: Arc::new(
+                crate::task::TaskStore::new()
+                    .with_cut_log(Arc::clone(&desired) as Arc<dyn crate::task::CutLog>),
+            ),
             signer: Arc::new(crate::task::UnverifiedSigner),
             banner: Banner::default(),
             reach: crate::egress_socket::no_reach("no egress socket in this test"),
@@ -7364,13 +7765,9 @@ impl AgentAdmission {
             },
             launches: Arc::default(),
             launching: Default::default(),
-            desired: Arc::new(
-                crate::desired::Desired::open(
-                    Box::new(crate::task_store::MemTaskBlobs::default()),
-                    1,
-                )
-                .expect("an empty store opens"),
-            ),
+            desired,
+            crl: maknae_vault::Crl::none(),
+            liveness: Default::default(),
         }
     }
 }
@@ -7553,6 +7950,14 @@ fn supervisor_exit_reason(
     }
 }
 
+/// Why the committer's task ended: its panic, or that it returned.
+fn committer_exit_reason(joined: Result<(), tokio::task::JoinError>) -> String {
+    match joined {
+        Ok(()) => "the committer returned".to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
 async fn drain_refusal_audit<E: AuditEmit + Send + Sync + 'static>(
     mut rx: mpsc::Receiver<AuditRecord>,
     emit: Arc<E>,
@@ -7626,6 +8031,7 @@ pub async fn accept_loop<A, E, P>(
     mut wctx: WhereCtx,
     shutdown: impl Future<Output = ()> + Send,
     supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    committer: impl Future<Output = String> + Send,
     authorizer: Arc<P>,
     live: Arc<crate::live::LiveConfig>,
     authz_backend_name: Arc<String>,
@@ -7691,6 +8097,7 @@ where
 
     tokio::pin!(shutdown);
     tokio::pin!(supervisor);
+    tokio::pin!(committer);
     let stopping = tokio::sync::watch::channel(false).0;
 
     let outcome = loop {
@@ -7711,6 +8118,12 @@ where
                     "maknaed: credential supervisor exited ({reason}); shutting down so process supervision can restart and re-mint"
                 );
                 break ServeOutcome::SupervisorExited(reason);
+            }
+            reason = &mut committer => {
+                eprintln!(
+                    "maknaed: the graph committer ended ({reason}); shutting down so process supervision can restart"
+                );
+                break ServeOutcome::CommitterExited(reason);
             }
             // Prompt raw accept ONLY: no TLS handshake happens on the loop's thread, so a
             // peer that stalls its handshake can never serialize acceptance (anti-DoS).
@@ -7739,6 +8152,7 @@ where
                         eprintln!("maknaed: raw accept failed (continuing): {e}");
                     }
                     Ok((raw, peer_creds)) => {
+                        let since = agents.desired.since();
                         let session_id = session_ids.next_session();
                         if !crate::handler::admits(*drain.borrow()) {
                             drop(raw);
@@ -7878,6 +8292,7 @@ where
                                                         ending: std::sync::OnceLock::new(),
                                                         task: std::sync::OnceLock::new(),
                                                         context,
+                                                        revocation: Arc::clone(&agents.crl),
                                                     });
                                                     // The one production binding of the
                                                     // T1-pinned decide-timeout const —
@@ -7886,6 +8301,7 @@ where
                                                     // proven in the handle() suite).
                                                     Box::pin(serve_connection(
                                                         stream,
+                                                        since,
                                                         peer_uri.clone(),
                                                         Arc::clone(&session),
                                                         gate,
@@ -7960,6 +8376,11 @@ where
             "deny",
             "shutdown: the listener's peer authentication does not match its channel class"
                 .to_string(),
+            "unavailable",
+        ),
+        (ServeOutcome::CommitterExited(e), _) => (
+            "deny",
+            format!("shutdown: the graph committer ended: {e}"),
             "unavailable",
         ),
         (_, Drain::Applied) => (
@@ -8140,7 +8561,6 @@ pub fn run(config_dir: &Path) -> ExitCode {
         policy_load: maknae_authz_basic::PolicySource::load,
         conversations_open: production_conversations,
         tasks_open: production_tasks,
-        control_open: production_control,
         board_open: production_board,
         banner_load: maknae_config::load_banner,
         launch: LaunchSeam {
@@ -8284,7 +8704,7 @@ async fn refuse_audit_offload_boot<E: AuditEmit + Send + Sync>(
 }
 
 /// A journal line; tests read the lines back through `journal_capture`.
-fn journal(line: String) {
+pub(crate) fn journal(line: String) {
     #[cfg(test)]
     journal_capture::push(&line);
     eprintln!("{line}");
@@ -8380,14 +8800,14 @@ pub(crate) const GRAPH_PSEUDO_ACTIONS: [&str; 11] = [
 ];
 
 /// The fields every peer-less boot record shares (spec §5.3).
-struct BootCtx<'a> {
-    event: &'a str,
-    host: &'a str,
-    socket: &'a str,
-    euid: u32,
-    session_id: u64,
-    seq: &'a Seq,
-    au3_1: &'a serde_json::Value,
+pub(crate) struct BootCtx<'a> {
+    pub(crate) event: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) socket: &'a str,
+    pub(crate) euid: u32,
+    pub(crate) session_id: u64,
+    pub(crate) seq: &'a Seq,
+    pub(crate) au3_1: &'a serde_json::Value,
 }
 
 impl BootCtx<'_> {
@@ -8426,13 +8846,13 @@ pub(crate) fn lower_hex(bytes: &[u8]) -> String {
 }
 
 /// Write-ahead: a record that cannot be appended fails the boot step it describes.
-struct GraphBootAudit<'a, E> {
-    sink: &'a E,
-    ctx: &'a BootCtx<'a>,
-    scanned_bytes: u64,
-    bound: Duration,
+pub(crate) struct GraphBootAudit<'a, E> {
+    pub(crate) sink: &'a E,
+    pub(crate) ctx: &'a BootCtx<'a>,
+    pub(crate) scanned_bytes: u64,
+    pub(crate) bound: Duration,
     /// A restart-class accept: the drain begins once its transition intent is recorded.
-    drain: Option<&'a tokio::sync::watch::Sender<Drain>>,
+    pub(crate) drain: Option<&'a tokio::sync::watch::Sender<Drain>>,
 }
 
 impl<'a, E: AuditEmit + Send + Sync> GraphBootAudit<'a, E> {
@@ -9156,12 +9576,11 @@ async fn report_graph_boot<E: AuditEmit + Send + Sync>(
 /// The `SIGHUP` policy reload. `lock` serializes reloads; shutdown waits on it for at
 /// most `RELOAD_STOP_TIMEOUT`; `stopping` abandons a reload that has not reached its commit.
 struct Reloader<B: maknae_authz_basic::Baseline, E> {
-    dir: StateDir,
-    key: WrappingKey,
+    /// The only way to the graph store; reloads, live edits and accepts commit through it.
+    writer: Arc<crate::graph_writer::GraphWriter<E>>,
     authorizer: Arc<crate::composition::Composition<B>>,
     label: String,
     vocabulary: crate::vocabulary::Vocabulary,
-    revision: Arc<AtomicU64>,
     lock: tokio::sync::Mutex<()>,
     sink: Arc<E>,
     session_ids: Arc<SessionIds>,
@@ -9172,8 +9591,6 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     identity: crate::identity_report::IdentityStatus,
     stopping: tokio::sync::watch::Sender<bool>,
     append_bound: Duration,
-    /// The stored graph: replaced by every commit, the base every reload extracts and plans from.
-    persisted: std::sync::RwLock<Arc<maknae_graph::graph::Graph>>,
     config_dir: PathBuf,
     files: FileReader,
     env: Arc<dyn crate::baseline_check::Env>,
@@ -9212,7 +9629,146 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     held_stage: Duration,
     #[cfg(test)]
     held_between: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Holds a live edit or an accept after it builds its graph and before its commit.
+    #[cfg(test)]
+    before_commit: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     web: Option<Arc<maknae_config::WebConfig>>,
+    revocation: Arc<Revocation>,
+    liveness: Arc<crate::liveness::Liveness>,
+}
+
+/// Where the kernel reads the CA's revocation list, and the leaf it vouches for one with.
+pub(crate) trait CrlSource: Send + Sync {
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>>;
+    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity>;
+}
+
+impl CrlSource for maknae_vault::PlaneClient {
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
+        Box::pin(self.fetch_crl())
+    }
+
+    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
+        self.current_identity()
+    }
+}
+
+/// The kernel's copy of the CA's revocation list, which every trust it builds checks leaves
+/// against: fetched at boot, at each reload and after each rotation of the kernel's leaf.
+pub(crate) struct Revocation {
+    pub(crate) crl: Arc<maknae_vault::Crl>,
+    source: Arc<dyn CrlSource>,
+    pin: maknae_vault::CaBundle,
+    trust_domain: String,
+    wanted: tokio::sync::Notify,
+}
+
+impl Revocation {
+    pub(crate) fn new(
+        crl: Arc<maknae_vault::Crl>,
+        source: Arc<dyn CrlSource>,
+        pin: &maknae_vault::CaBundle,
+        trust_domain: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            crl,
+            source,
+            pin: maknae_vault::CaBundle {
+                root_der: pin.root_der.clone(),
+                int_der: pin.int_der.clone(),
+            },
+            trust_domain: trust_domain.to_string(),
+            wanted: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn fetch(&self) -> Result<(), maknae_vault::VaultError> {
+        let der = self.source.fetch().await?;
+        let kernel = self.source.kernel().ok_or_else(|| {
+            maknae_vault::VaultError::Handshake("no minted identity to vouch with".into())
+        })?;
+        let vouched = maknae_vault::vouch(&der, &self.pin, &kernel, &self.trust_domain)?;
+        let held = self.crl.der();
+        self.crl.install(&der)?;
+        if held.as_deref() != Some(&der[..]) {
+            journal(format!(
+                "maknaed: crl: a new revocation list is installed: {} entries",
+                self.crl.entries().unwrap_or(0)
+            ));
+        }
+        match vouched {
+            maknae_vault::Vouched::Clear => {}
+            maknae_vault::Vouched::KernelLeafListed => journal(
+                "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
+                 and sent, and members and agents refuse the kernel until a restart or the leaf's \
+                 next rotation mints a new one"
+                    .into(),
+            ),
+        }
+        Ok(())
+    }
+
+    /// A boot with no list to fetch starts without one, says so, and returns the wait before
+    /// the fetch is tried again.
+    async fn at_boot(&self) -> Option<Duration> {
+        let e = self.fetch().await.err()?;
+        journal(format!(
+            "maknaed: crl: no revocation list at boot ({e}); starting without one"
+        ));
+        Some(crate::desired::retry_after(None))
+    }
+
+    /// Asks for a fetch; asks made while one runs are answered by one more.
+    fn want(&self) {
+        self.wanted.notify_one();
+    }
+
+    /// One fetch, `asked` or after `waited` if it retries one that failed; the wait before
+    /// the next try. A fetch that fails, or a list that is not vouched for or does not install,
+    /// keeps the list held; an asked one says why and keeps the wait.
+    async fn refetch(&self, waited: Option<Duration>, asked: bool) -> Option<Duration> {
+        let held = self.crl.der().is_some();
+        match (self.fetch().await, waited) {
+            (Ok(()), None) => None,
+            (Ok(()), Some(_)) => {
+                if held {
+                    journal("maknaed: crl: the revocation list was fetched again".into());
+                }
+                None
+            }
+            (Err(e), waited) if asked => {
+                journal(format!(
+                    "maknaed: crl: the revocation list was not fetched ({e}); the list held \
+                     stays, and the fetch is retried"
+                ));
+                Some(waited.unwrap_or_else(|| crate::desired::retry_after(None)))
+            }
+            (Err(_), waited) => Some(crate::desired::retry_after(waited)),
+        }
+    }
+
+    /// Fetches once for each ask, and after `retry` while the last fetch failed.
+    async fn follow(self: Arc<Self>, mut retry: Option<Duration>) {
+        loop {
+            let asked = match retry {
+                None => {
+                    self.wanted.notified().await;
+                    true
+                }
+                Some(wait) => tokio::select! {
+                    () = self.wanted.notified() => true,
+                    () = tokio::time::sleep(wait) => false,
+                },
+            };
+            retry = self.refetch(retry, asked).await;
+        }
+    }
+}
+
+/// What the credential supervisor calls after it rotates the kernel's leaf.
+fn on_rotation(revocation: &Arc<Revocation>) -> impl Fn() + Send + 'static {
+    let revocation = Arc::clone(revocation);
+    move || revocation.want()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9233,11 +9789,14 @@ pub(crate) struct LiveRequest<'a> {
 struct ReloadCandidate {
     graph: Arc<maknae_graph::graph::Graph>,
     snapshot: Arc<maknae_authz_basic::snapshot::Snapshot>,
+    /// The identity layer and sync base `graph` was built from, for a rebuild over a moved store.
+    layer: maknae_graph::identity::IdentityLayer,
+    sync: maknae_graph::sync::SyncBase,
     released: Arc<[maknae_graph::identity::Released]>,
     pending: Option<crate::baseline::PendingSet>,
     source: Arc<maknae_authz_basic::PolicySource>,
     sync_events: Arc<[String]>,
-    initiator: &'static str,
+    provenance: maknae_graph::record::ProvenanceKind,
     counts: crate::sync::SyncCounts,
     lost: Option<String>,
     banner: Option<maknae_proto::BannerSpec>,
@@ -9250,6 +9809,7 @@ where
     E: AuditEmit + Send + Sync + 'static,
 {
     async fn run(self: &Arc<Self>) -> Result<crate::reload::Applied, crate::reload::Refusal> {
+        self.revocation.want();
         let reloaded = self.reload_in_turn().await;
         self.settle_tasks().await;
         reloaded
@@ -9260,7 +9820,7 @@ where
     ) -> Result<crate::reload::Applied, crate::reload::Refusal> {
         let _turn = self.lock.lock().await;
         let stopping = *self.stopping.borrow() || *self.drain.borrow() != Drain::Serving;
-        crate::reload::turn(stopping, &self.revision, |store_revision| async move {
+        crate::reload::turn(stopping, || async move {
             let seq = Seq::new();
             let ctx = BootCtx {
                 event: "reload",
@@ -9274,7 +9834,6 @@ where
             let io = ReloadIo {
                 reloader: self,
                 ctx: &ctx,
-                store_revision,
                 committed: std::sync::Mutex::new(None),
                 replaced: std::sync::Mutex::default(),
                 newly_pending: std::sync::Mutex::default(),
@@ -9285,7 +9844,7 @@ where
             let stopped = async move {
                 let _ = stopping.wait_for(|stop| *stop).await;
             };
-            crate::reload::run_reload(store_revision, &io, &io, &io, &io, stopped).await
+            crate::reload::run_reload(&io, &io, &io, &io, stopped).await
         })
         .await
     }
@@ -9351,6 +9910,8 @@ where
             launches: Arc::default(),
             launching: Default::default(),
             desired: Arc::clone(&self.desired),
+            crl: Arc::clone(&self.revocation.crl),
+            liveness: Arc::clone(&self.liveness),
         }
     }
 
@@ -9358,12 +9919,22 @@ where
     fn install_and_reconcile(&self, snapshot: Option<Arc<maknae_authz_basic::snapshot::Snapshot>>) {
         let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&self.authorizer));
         match snapshot {
-            Some(snapshot) => self
-                .board
-                .install_and_mark(|| self.authorizer.baseline().install(snapshot), &view),
+            Some(snapshot) => {
+                let arriving = crate::enrollment::enrolled(&snapshot);
+                self.links.follow_install(&arriving, || {
+                    self.board
+                        .install_and_mark(|| self.authorizer.baseline().install(snapshot), &view);
+                });
+            }
             None => self.board.mark(&view),
         }
         self.tasks.mark_unenrolled(&view);
+        self.liveness.keep_only(
+            crate::enrollment::EnrollmentView::agents(&view)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+        );
         self.links.follow();
     }
 
@@ -9432,12 +10003,7 @@ where
             self.reauthorize(action).await?;
         }
         let failed = |e: String| LiveRefusal::Failed(e);
-        let persisted = Arc::clone(
-            &self
-                .persisted
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let (persisted, store_revision) = self.writer.base();
         let stored =
             maknae_graph::identity::extract(&persisted).map_err(|e| failed(e.to_string()))?;
         let edit = match op {
@@ -9525,37 +10091,39 @@ where
                 .chain(edited.events.iter().map(crate::sync::event_reason))
                 .collect();
         let counts = crate::sync::counts(&next_sync).map_err(failed)?;
-        let revision = self
-            .revision
-            .load(AtomicOrdering::Acquire)
-            .saturating_add(1);
-        let graph = Arc::new(
-            maknae_graph::identity::build(
-                &next_layer,
-                stored.baseline.as_ref(),
-                Some(&next_sync),
-                &self.vocabulary.persisted,
-                self.vocabulary.digest,
-                revision,
-                who.provenance(),
-            )
-            .map_err(|e| failed(e.to_string()))?,
-        );
-        let snapshot = Arc::new(
-            maknae_authz_basic::snapshot::compile(
+        let over = |base: &maknae_graph::graph::Graph, revision: u64| {
+            let stored =
+                maknae_graph::identity::extract(base).map_err(|e| failed(e.to_string()))?;
+            let graph = Arc::new(
+                maknae_graph::identity::build(
+                    &next_layer,
+                    stored.baseline.as_ref(),
+                    Some(&next_sync),
+                    &stored.control,
+                    &self.vocabulary.persisted,
+                    self.vocabulary.digest,
+                    revision.saturating_add(1),
+                    who.provenance(),
+                )
+                .map_err(|e| failed(e.to_string()))?,
+            );
+            let snapshot = maknae_authz_basic::snapshot::compile(
                 Arc::clone(&graph),
                 &source,
                 &self.vocabulary.full,
                 &digests,
             )
-            .map_err(|e| failed(e.to_string()))?,
-        );
+            .map_err(|e| failed(e.to_string()))?;
+            Ok::<_, LiveRefusal>((graph, Arc::new(snapshot)))
+        };
+        let (mut graph, mut snapshot) = over(&persisted, store_revision)?;
         if let LiveCheck::Contain { target, requester } = check {
             let probed = self
                 .probe_contain(target, requester, Arc::clone(&snapshot))
                 .await;
             crate::containment::check_contain(target, Some(requester), probed)?;
         }
+        self.held_before_commit().await;
         let seq = Seq::new();
         let ctx = BootCtx {
             event: "live",
@@ -9573,18 +10141,26 @@ where
             bound: self.append_bound,
             drain: None,
         };
+        let mut writing = self.writer.locked().await;
+        let (base, at) = writing.base();
+        if at != store_revision {
+            (graph, snapshot) = over(base, at)?;
+        }
+        writing.proposing(&graph);
         let committed = maknae_state::store::commit_live(
-            &self.dir, &self.key, &graph, &released, &events, &mut audit, who,
+            writing.dir(),
+            writing.key(),
+            &graph,
+            &released,
+            &events,
+            &mut audit,
+            who,
         )
-        .await
-        .inspect_err(|_| self.sync.set_stale(true))
-        .map_err(|e| failed(e.to_string()))?;
-        *self
-            .persisted
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&graph);
-        self.revision
-            .store(committed.revision, AtomicOrdering::Release);
+        .await;
+        drop(writing);
+        let committed = committed
+            .inspect_err(|_| self.sync.set_stale(true))
+            .map_err(|e| failed(e.to_string()))?;
         let published = crate::identity_report::Published::of(
             &snapshot,
             self.authorizer.baseline().principal().uid,
@@ -9740,8 +10316,62 @@ where
         }
     }
 
+    /// A live edit or an accept between building its graph and its commit, held once a
+    /// test has set the gate.
+    async fn held_before_commit(&self) {
+        #[cfg(test)]
+        {
+            let gate = self
+                .before_commit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((reached, go)) = gate {
+                reached.notify_one();
+                go.notified().await;
+            }
+        }
+    }
+
+    /// `candidate`'s graph and snapshot again, over `base` at `revision`, whose control
+    /// layer is the stored one.
+    fn rebuild(
+        &self,
+        base: &maknae_graph::graph::Graph,
+        revision: u64,
+        candidate: &mut ReloadCandidate,
+    ) -> Result<(), crate::reload::Refusal> {
+        let refused = |e: String| crate::reload::Refusal::Compile(e);
+        let stored = maknae_graph::identity::extract(base).map_err(|e| refused(e.to_string()))?;
+        let graph = Arc::new(
+            maknae_graph::identity::build(
+                &candidate.layer,
+                stored.baseline.as_ref(),
+                Some(&candidate.sync),
+                &stored.control,
+                &self.vocabulary.persisted,
+                self.vocabulary.digest,
+                revision.saturating_add(1),
+                candidate.provenance,
+            )
+            .map_err(|e| refused(e.to_string()))?,
+        );
+        let digests = candidate
+            .source
+            .section_digests(self.authorizer.baseline().digest());
+        let snapshot = maknae_authz_basic::snapshot::compile(
+            Arc::clone(&graph),
+            &candidate.source,
+            &self.vocabulary.full,
+            &digests,
+        )
+        .map_err(|e| refused(e.to_string()))?;
+        (candidate.graph, candidate.snapshot) = (graph, Arc::new(snapshot));
+        Ok(())
+    }
+
     async fn publish_mirror(&self, graph: &maknae_graph::graph::Graph, ctx: &BootCtx<'_>) {
-        match crate::sync::publish_or_remove(&self.dir, &self.sync, graph, &self.config_dir) {
+        match self.writer.mirror(&self.sync, graph, &self.config_dir) {
             Ok(short) => journal(format!(
                 "maknaed: sync: mirror revision {} published ({short})",
                 graph.revision()
@@ -9853,12 +10483,7 @@ where
             }
             Ok(Ok(v)) => v,
         };
-        let persisted = Arc::clone(
-            &self
-                .persisted
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let (persisted, store_revision) = self.writer.base();
         let stored = match maknae_graph::identity::extract(&persisted) {
             Ok(stored) => stored,
             Err(e) => {
@@ -9879,16 +10504,20 @@ where
             ceiling,
             moved_from,
         };
-        let store_revision = self.revision.load(AtomicOrdering::Acquire);
-        let next = match maknae_graph::identity::build(
-            &stored.layer,
-            Some(&next_baseline),
-            stored.sync.as_ref(),
-            &self.vocabulary.persisted,
-            self.vocabulary.digest,
-            store_revision.saturating_add(1),
-            maknae_graph::record::ProvenanceKind::Operator,
-        ) {
+        let over = |control: &maknae_graph::control::ControlLayer, revision: u64| {
+            maknae_graph::identity::build(
+                &stored.layer,
+                Some(&next_baseline),
+                stored.sync.as_ref(),
+                control,
+                &self.vocabulary.persisted,
+                self.vocabulary.digest,
+                revision.saturating_add(1),
+                maknae_graph::record::ProvenanceKind::Operator,
+            )
+            .map_err(|e| e.to_string())
+        };
+        let mut next = match over(&stored.control, store_revision) {
             Ok(next) => next,
             Err(e) => {
                 return accept_unavailable(
@@ -9931,20 +10560,39 @@ where
                 None => return accept_unavailable(ACCEPT_DECIDING, ACCEPT_DECIDING.into()),
             }
         };
+        self.held_before_commit().await;
         eprintln!(
             "maknaed: baseline: accepting the {} change set (apply: {class})",
             set.source
         );
-        let committed = match maknae_state::store::commit_accept(
-            &self.dir,
-            &self.key,
+        let mut writing = self.writer.locked().await;
+        let (base, at) = writing.base();
+        if at != store_revision {
+            let rebuilt = maknae_graph::identity::extract(base)
+                .map_err(|e| e.to_string())
+                .and_then(|moved| over(&moved.control, at));
+            next = match rebuilt {
+                Ok(next) => next,
+                Err(e) => {
+                    return accept_unavailable(
+                        ACCEPT_UNAVAILABLE,
+                        format!("baseline accept refused: {e}"),
+                    )
+                }
+            };
+        }
+        let next = Arc::new(next);
+        writing.proposing(&next);
+        let committed = maknae_state::store::commit_accept(
+            writing.dir(),
+            writing.key(),
             &next,
             &[intent],
             &mut audit,
         )
-        .await
-        .inspect_err(|_| self.sync.set_stale(true))
-        {
+        .await;
+        drop(writing);
+        let committed = match committed.inspect_err(|_| self.sync.set_stale(true)) {
             Ok(committed) => committed,
             Err(e) if *self.drain.borrow() == Drain::Begun => {
                 self.drain.send_replace(Drain::Failed);
@@ -9975,14 +10623,7 @@ where
                 committed.revision
             );
         }
-        let next = Arc::new(next);
-        *self
-            .persisted
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&next);
         guard.live_unsettled = !restart;
-        self.revision
-            .store(committed.revision, AtomicOrdering::Release);
         self.baseline.publish(crate::baseline::BaselineState {
             accepted: plan.proposed.clone(),
             pending: None,
@@ -10552,12 +11193,7 @@ where
 
     /// The uid the stored layer's adversary claims give `name`, read without the turn.
     fn claimed(&self, name: &str) -> Option<u32> {
-        let persisted = Arc::clone(
-            &self
-                .persisted
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let (persisted, _) = self.writer.base();
         maknae_graph::identity::extract(&persisted)
             .ok()?
             .layer
@@ -10873,7 +11509,6 @@ where
 struct ReloadIo<'a, B: maknae_authz_basic::Baseline, E> {
     reloader: &'a Arc<Reloader<B, E>>,
     ctx: &'a BootCtx<'a>,
-    store_revision: u64,
     committed: std::sync::Mutex<Option<[u8; 32]>>,
     replaced: std::sync::Mutex<Arc<[maknae_authz_basic::IdentityProblem]>>,
     /// The pending set an install published with a new hash, to be recorded.
@@ -10985,6 +11620,7 @@ fn load_candidate<B: maknae_authz_basic::Baseline, E>(
                 &next,
                 Some(stored_baseline),
                 Some(&merged.sync),
+                &persisted.control,
                 &vocabulary.persisted,
                 vocabulary.digest,
                 revision,
@@ -11017,7 +11653,9 @@ fn load_candidate<B: maknae_authz_basic::Baseline, E>(
             snapshot: Arc::new(snapshot),
             released: released.into(),
             pending,
-            initiator: maknae_state::store::initiator_name(provenance),
+            layer: next,
+            sync: merged.sync,
+            provenance,
             sync_events: merged.events.into(),
             counts: merged.counts,
             lost: merged.lost,
@@ -11037,17 +11675,11 @@ where
 
     fn load(
         &self,
-        store_revision: u64,
     ) -> impl Future<Output = Result<(crate::reload::Plan, ReloadCandidate), crate::reload::Refusal>>
            + Send {
         let reloader = Arc::clone(self.reloader);
         async move {
-            let persisted = Arc::clone(
-                &reloader
-                    .persisted
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+            let (persisted, store_revision) = reloader.writer.base();
             tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(gate) = &reloader.load_gate {
@@ -11071,53 +11703,52 @@ where
 {
     type Candidate = ReloadCandidate;
 
-    fn commit(
+    async fn commit(
         &self,
-        candidate: &ReloadCandidate,
-    ) -> impl Future<Output = Result<crate::reload::Committed, crate::reload::Refusal>> + Send {
-        let graph = Arc::clone(&candidate.graph);
-        let released = Arc::clone(&candidate.released);
-        let sync_events = Arc::clone(&candidate.sync_events);
-        let initiator = candidate.initiator;
-        async move {
-            let mut audit = GraphBootAudit {
-                sink: self.reloader.sink.as_ref(),
-                ctx: self.ctx,
-                scanned_bytes: 0,
-                bound: self.reloader.append_bound,
-                drain: None,
-            };
-            let committed = maknae_state::store::commit(
-                &self.reloader.dir,
-                &self.reloader.key,
-                &graph,
-                &released,
-                &sync_events,
-                &mut audit,
-                initiator,
-            )
-            .await
+        candidate: &mut ReloadCandidate,
+    ) -> Result<crate::reload::Committed, crate::reload::Refusal> {
+        let mut audit = GraphBootAudit {
+            sink: self.reloader.sink.as_ref(),
+            ctx: self.ctx,
+            scanned_bytes: 0,
+            bound: self.reloader.append_bound,
+            drain: None,
+        };
+        let mut writing = self.reloader.writer.locked().await;
+        let (base, revision) = writing.base();
+        if candidate.graph.revision() != revision.saturating_add(1) {
+            self.reloader.rebuild(base, revision, candidate)?;
+        }
+        writing.proposing(&candidate.graph);
+        let committed = maknae_state::store::commit(
+            writing.dir(),
+            writing.key(),
+            &candidate.graph,
+            &candidate.released,
+            &candidate.sync_events,
+            &mut audit,
+            maknae_state::store::initiator_name(candidate.provenance),
+        )
+        .await;
+        drop(writing);
+        let committed = committed
             .inspect_err(|_| self.reloader.sync.set_stale(true))
             .map_err(|e| match e {
                 StoreError::BaselineUnrecorded => crate::reload::Refusal::BaselineChanged,
                 e => crate::reload::Refusal::Persist(e.to_string()),
             })?;
-            *self
-                .reloader
-                .persisted
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&graph);
-            *self
-                .committed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(committed.digest);
-            self.reloader.publish_mirror(&graph, self.ctx).await;
-            Ok(crate::reload::Committed {
-                revision: committed.revision,
-                durability_error: committed.durability_error,
-                checkpoint_error: committed.checkpoint_error,
-            })
-        }
+        *self
+            .committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(committed.digest);
+        self.reloader
+            .publish_mirror(&candidate.graph, self.ctx)
+            .await;
+        Ok(crate::reload::Committed {
+            revision: committed.revision,
+            durability_error: committed.durability_error,
+            checkpoint_error: committed.checkpoint_error,
+        })
     }
 }
 
@@ -11223,10 +11854,8 @@ where
     B: maknae_authz_basic::Baseline,
     E: AuditEmit + Send + Sync + 'static,
 {
-    fn intent(
-        &self,
-        store_revision: u64,
-    ) -> impl Future<Output = Result<(), crate::reload::Refusal>> + Send {
+    fn intent(&self) -> impl Future<Output = Result<(), crate::reload::Refusal>> + Send {
+        let (_, store_revision) = self.reloader.writer.base();
         let rec = self.ctx.record(
             GRAPH_RELOAD_ACTION,
             "permit",
@@ -11260,7 +11889,7 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (revision, anchor) = match r {
             Ok(applied) => (applied.revision, "reloaded"),
-            Err(_) => (self.store_revision, "reload-refused"),
+            Err(_) => (self.reloader.writer.base().1, "reload-refused"),
         };
         let mut rec = self.ctx.record(
             GRAPH_RELOAD_ACTION,
@@ -11343,12 +11972,7 @@ where
                 }
             }
             if republish {
-                let graph = Arc::clone(
-                    &reloader
-                        .persisted
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                let (graph, _) = reloader.writer.base();
                 reloader.publish_mirror(&graph, ctx).await;
             }
             if let Some(reason) = lost {
@@ -11492,7 +12116,6 @@ struct BootSeams {
     policy_load: PolicyLoader,
     conversations_open: ConversationsOpener,
     tasks_open: TasksOpener,
-    control_open: ControlOpener,
     board_open: BoardOpener,
     banner_load: BannerLoader,
     launch: LaunchSeam,
@@ -11552,45 +12175,17 @@ fn production_tasks(
     crate::task::TaskStore::open(Box::new(blobs), Arc::new(crate::task_store::SystemClock))
 }
 
-type ControlOpener = fn(
-    &Path,
-    u32,
-    WrappingKey,
-    u64,
-) -> Result<crate::desired::Desired, crate::task_store::StoreError>;
-
-fn production_control(
-    dir: &Path,
-    owner: u32,
-    key: WrappingKey,
-    epoch: u64,
-) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
-    let blobs =
-        crate::conversation::dir_store::DirBlobs::open(dir, owner, key, crate::desired::CONTROL)
-            .map_err(|e| crate::task_store::StoreError::Io(e.to_string()))?;
-    crate::desired::Desired::open(Box::new(blobs), epoch)
-}
-
-/// Opens the control store with the graph key under a newly drawn epoch; a missing
-/// directory or a record it cannot read refuses start.
+/// Opens the control state over the kernel graph's control layer under a newly drawn epoch
+/// and serves it to its store; a layer it cannot read refuses start.
 fn open_control(
-    config_dir: &Path,
-    state_dir: &Path,
-    seams: &BootSeams,
-    owner: u32,
+    store: Box<dyn crate::desired::ControlStore>,
 ) -> Result<Arc<crate::desired::Desired>, RunError> {
-    let dir = state_dir.join(maknae_config::state::CONTROL_DIR);
-    let refused = |e: String| {
-        RunError::Other(format!(
-            "control store {} cannot be opened: {e}",
-            dir.display()
-        ))
-    };
+    let refused = |e: String| RunError::Other(format!("control state cannot be opened: {e}"));
     let epoch = crate::desired::Desired::draw_epoch().map_err(|e| refused(e.to_string()))?;
-    let key = (seams.graph_key)(config_dir).map_err(|e| refused(e.to_string()))?;
-    (seams.control_open)(&dir, owner, WrappingKey::new(key.into_zeroizing()), epoch)
-        .map(Arc::new)
-        .map_err(|e| refused(e.to_string()))
+    let desired =
+        Arc::new(crate::desired::Desired::open(store, epoch).map_err(|e| refused(e.to_string()))?);
+    desired.serve();
+    Ok(desired)
 }
 
 /// The daemon's members as boot finds them, before the control plane's client exists, from the
@@ -11601,7 +12196,7 @@ fn boot_members(
     egress: &Result<Option<u32>, String>,
     egress_used: bool,
     proxy: &Result<maknae_config::ReaderAccount, String>,
-    deployment: maknae_config::Deployment,
+    deployment: &maknae_config::Deployment,
 ) -> crate::desired::link::Members {
     let egress = match egress {
         Ok(uid) => *uid,
@@ -11630,9 +12225,10 @@ fn member_dials(
     members: &crate::desired::link::Members,
     launching: &crate::launch_order::Launching,
     client: &Arc<maknae_vault::PlaneClient>,
-    ca: &maknae_vault::CaBundle,
+    (ca, crl): (&maknae_vault::CaBundle, &Arc<maknae_vault::Crl>),
 ) -> Result<crate::desired::link::Dials, String> {
-    let trust = maknae_vault::ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+    let trust =
+        maknae_vault::ControlTrust::from_pin(ca, Arc::clone(crl)).map_err(|e| e.to_string())?;
     Ok(crate::desired::link::Dials {
         launching: launching.clone(),
         egress: members.egress.map(|uid| {
@@ -13009,7 +13605,7 @@ async fn boot_after_sink(
         deployment,
         ..
     } = validated;
-    if let Some(line) = account_source_diag(deployment, || {
+    if let Some(line) = account_source_diag(&deployment, || {
         matches!(
             maknae_io::presence(Path::new(crate::session_facts::USERDB_MULTIPLEXER)),
             Ok(true)
@@ -13103,8 +13699,28 @@ async fn boot_after_sink(
         source,
         lost,
     } = merged;
+    let persisted_graph = Arc::new(booted.graph);
+    let writer = crate::graph_writer::GraphWriter::new(
+        booted.dir,
+        booted.key,
+        Arc::clone(&persisted_graph),
+        Arc::clone(&booted.status.revision),
+        &graph_inputs.vocabulary,
+        crate::graph_writer::Trail {
+            sink: Arc::clone(sink),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+            host: host.to_string(),
+            socket: socket.to_string(),
+            euid,
+            session_ids: Arc::clone(session_ids),
+            au3_1: audit_cfg.au3_1.clone(),
+        },
+    );
+    let (control, committer) = writer.control();
+    let committer = tokio::spawn(committer);
+    let _committer = AbortsOnDrop(committer.abort_handle());
     let conversations = open_conversations(config_dir, state_dir, seams, euid)?;
-    let desired = open_control(config_dir, state_dir, seams, euid)?;
+    let desired = open_control(Box::new(control))?;
     let tasks = open_tasks(
         config_dir,
         state_dir,
@@ -13128,7 +13744,6 @@ async fn boot_after_sink(
         accepted: run,
         pending: pending.clone(),
     });
-    let persisted_graph = Arc::new(booted.graph);
     let applied_source = Arc::new(source.clone());
     let authorizer = match authz_boot_gate(
         source,
@@ -13230,18 +13845,20 @@ async fn boot_after_sink(
         &egress_account,
         boot.egress_used(),
         &proxy_account,
-        deployment,
+        &deployment,
     ));
     let view: Arc<dyn crate::enrollment::EnrollmentView> = Arc::new(
         crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
     );
     let (notes, noted) = crate::desired::status::Notes::channel();
+    let crl = maknae_vault::Crl::none();
     let links = Arc::new(crate::desired::link::Links::new(
         Arc::clone(&desired),
         Arc::clone(&tasks),
         Arc::clone(&view),
         Arc::clone(&members) as Arc<dyn crate::desired::link::Wanting>,
         notes,
+        Arc::clone(&crl),
     ));
     boot_control(
         &links,
@@ -13271,7 +13888,6 @@ async fn boot_after_sink(
         noted,
     );
     let identity = booted.status.identity.clone();
-    let graph_revision = Arc::clone(&booted.status.revision);
     let baseline_status = booted.status.baseline.clone();
     let sync_status = booted.status.sync.clone();
     let containment_status = Arc::clone(&booted.status.containment);
@@ -13293,8 +13909,14 @@ async fn boot_after_sink(
         .map_err(|e| RunError::Other(e.to_string()))?
         .deployment_id;
     let ca = maknae_vault::load_ca_pin(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
-    let trust =
-        maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| RunError::Other(e.to_string()))?;
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], Arc::clone(&crl))
+        .map_err(|e| RunError::Other(e.to_string()))?;
+    let revocation = Revocation::new(
+        crl,
+        Arc::clone(&client) as Arc<dyn CrlSource>,
+        &ca,
+        &trust_domain,
+    );
 
     // --- BOOT POSTURE RECORD (spec §5.2/§5.3): stated BEFORE mint, right after the
     // plane client resolved which SecretID source it actually used. An append
@@ -13354,12 +13976,13 @@ async fn boot_after_sink(
         .mint()
         .await
         .map_err(|e| RunError::Other(e.to_string()))?;
+    let crl_retry = revocation.at_boot().await;
     // Retained (not `let _`, codex round-5 P1): the serve loop selects on this handle
     // alongside the accept path and shutdown, so a supervisor exit (renewal/rotation
     // retry window exhausted → `RenewalExpired`, or a panic/cancellation) stops the
     // daemon instead of leaving the accept loop running as a zombie against a listener
     // whose cert slot the supervisor already cleared.
-    let supervisor = client.spawn_supervisor();
+    let supervisor = client.spawn_supervisor_then(on_rotation(&revocation));
     // #240 (review round 4): the abort that MUST precede `client.shutdown()`
     // lives here, on the one path every exit takes — the accept loop's own
     // abort-and-reap covers the graceful path and the ordering; this covers
@@ -13386,12 +14009,10 @@ async fn boot_after_sink(
     let plane_key_name = Arc::new(client.plane_key().as_str().to_string());
     // Holds the one-maknaed state-dir lock for the serve's lifetime.
     let reloader = Reloader {
-        dir: booted.dir,
-        key: booted.key,
+        writer,
         authorizer: Arc::clone(&authorizer),
         label,
         vocabulary: graph_inputs.vocabulary,
-        revision: graph_revision,
         lock: tokio::sync::Mutex::new(()),
         sink: Arc::clone(sink),
         session_ids: Arc::clone(session_ids),
@@ -13402,7 +14023,6 @@ async fn boot_after_sink(
         identity,
         stopping: tokio::sync::watch::channel(false).0,
         append_bound: AUDIT_APPEND_TIMEOUT,
-        persisted: std::sync::RwLock::new(persisted_graph),
         config_dir: config_dir.to_path_buf(),
         files: seams.files,
         env: Arc::clone(&seams.env),
@@ -13440,8 +14060,14 @@ async fn boot_after_sink(
         held_stage: Duration::from_millis(maknae_config::BLOCKING_STAGE_TIMEOUT_MS),
         #[cfg(test)]
         held_between: std::sync::Mutex::new(None),
+        #[cfg(test)]
+        before_commit: std::sync::Mutex::new(None),
         web: boot.web().cloned().map(Arc::new),
+        revocation: Arc::clone(&revocation),
+        liveness: Default::default(),
     };
+    let _fetching =
+        maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&revocation).follow(crl_retry));
     let outcome = serve_after_mint(
         &client,
         &trust,
@@ -13450,7 +14076,7 @@ async fn boot_after_sink(
         transport,
         audit_cfg,
         Arc::clone(session_ids),
-        supervisor,
+        (supervisor, committer),
         Arc::clone(&authorizer),
         authz_backend_name,
         classification_policy_name,
@@ -13495,7 +14121,10 @@ async fn serve_after_mint<B>(
     transport: maknae_config::TransportConfig,
     audit_cfg: &maknae_config::AuditConfig,
     session_ids: Arc<SessionIds>,
-    supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    (supervisor, committer): (
+        tokio::task::JoinHandle<maknae_vault::VaultError>,
+        tokio::task::JoinHandle<()>,
+    ),
     // The composition by type, not `Arc<P: Authorizer>`: a generic would accept
     // a bare baseline, so what is served could differ from what was composed.
     authorizer: Arc<crate::composition::Composition<B>>,
@@ -13532,10 +14161,7 @@ where
             &format!("deployment.mode is {}", deployment.mode.as_str()),
         ));
         let signalled = install_shutdown_signal()?;
-        return Ok(tokio::select! {
-            _ = signalled => ServeOutcome::GracefulShutdown,
-            joined = supervisor => ServeOutcome::SupervisorExited(supervisor_exit_reason(joined)),
-        });
+        return Ok(serve_unbound(signalled, supervisor, committer).await);
     }
     // Resolve the `maknae` gid BEFORE bind (codex round-7 P1) and fail closed if it can't:
     // under the normal service-account setup `maknaed`'s PRIMARY group is NOT `maknae`
@@ -13576,7 +14202,8 @@ where
             )
             .map_err(|e| e.to_string())?;
             let control_trust =
-                maknae_vault::ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+                maknae_vault::ControlTrust::from_pin(ca, Arc::clone(&reloader.revocation.crl))
+                    .map_err(|e| e.to_string())?;
             let control_class = crate::handler::control_class(socket, trust_domain);
             let control = match &control_class.peer_auth {
                 PeerAuth::PlaneLeaf { accept } => PlaneListener::bind_control(
@@ -13627,11 +14254,11 @@ where
     );
     let live = Arc::clone(authorizer.live());
     let ops: Arc<dyn AdminOps> = Arc::clone(&reloader) as _;
+    note_canary(deployment.directory_canary.clone()).await;
     let gate = Arc::new(FactsGate {
-        facts: Arc::new(crate::session_facts::HostSessionFacts {
-            account_source: deployment.account_source,
-        }),
+        facts: Arc::new(host_facts(&deployment)),
         breaker: group_lookup_breaker(),
+        presence: presence_lookup_breaker(),
         bound: Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS),
     });
     let lifetime = handler_drain_bound(&transport, egress.deadline(), live.reach().deadline_ms());
@@ -13640,9 +14267,10 @@ where
         reach,
         &proxy_cfg,
     );
+    let crl = &reloader.revocation.crl;
     agents.launching = crate::launch_order::Launching::at_boot(
-        crate::launch_order::Launching::member_runner(client, ca),
-        crate::launch_order::Launching::member_helper(client, ca)?,
+        crate::launch_order::Launching::member_runner(client, ca, crl),
+        crate::launch_order::Launching::member_helper(client, ca, crl)?,
         trust,
         trust_domain,
         &transport,
@@ -13651,7 +14279,7 @@ where
         &members,
         &agents.launching,
         client,
-        ca,
+        (ca, crl),
     )?));
     let launches = transport.relay_max_launches;
     let needed = agents.launching.locks.pinned_bound(launches);
@@ -13676,12 +14304,7 @@ where
     let component = serve_component_socket(
         std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET),
         gid,
-        &authorizer,
-        &agents,
         &reloader.links,
-        sink,
-        &wctx,
-        &session_ids,
         &transport,
     );
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
@@ -13732,6 +14355,7 @@ where
                 wctx,
                 run.shutdown,
                 run.supervisor,
+                run.committer,
                 authorizer,
                 live,
                 authz_backend_name,
@@ -13751,7 +14375,7 @@ where
     let outcome = serve_listeners(
         max_connections,
         shutdown,
-        supervisor,
+        (supervisor, committer),
         serve(listener, class, Arc::clone(&gate), agents.clone()),
         agent_listener.map(|((agent, agent_class), (control, control_class))| {
             (
@@ -13786,17 +14410,11 @@ where
 }
 
 /// The component socket's serve task (#772), or `None` with the reason journaled when it is
-/// not bound. Only a person's rootless helper on Linux reports.
-#[allow(clippy::too_many_arguments)]
-fn serve_component_socket<B: maknae_authz_basic::Baseline>(
+/// not bound. Only a person's rootless helper on Linux connects to it.
+fn serve_component_socket(
     path: &Path,
     gid: nix::unistd::Gid,
-    authorizer: &Arc<crate::composition::Composition<B>>,
-    agents: &AgentAdmission,
     links: &Arc<crate::desired::link::Links>,
-    sink: &Arc<maknae_audit_append::AuditSink>,
-    wctx: &WhereCtx,
-    session_ids: &Arc<SessionIds>,
     transport: &maknae_config::TransportConfig,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !cfg!(target_os = "linux") {
@@ -13809,23 +14427,9 @@ fn serve_component_socket<B: maknae_authz_basic::Baseline>(
             return None;
         }
     };
-    let channel = Arc::new(crate::component_socket::ComponentChannel::new(
-        Arc::clone(authorizer),
-        Arc::clone(&agents.launches),
-        crate::handler::AUTHZ_DECIDE_TIMEOUT,
-    ));
-    let trail = Arc::new(crate::component_socket::ComponentTrail {
-        emit: Arc::clone(sink),
-        host: wctx.host.clone(),
-        socket: path.display().to_string(),
-        au3_1: wctx.au3_1.clone(),
-        session_ids: Arc::clone(session_ids),
-        append_bound: AUDIT_APPEND_TIMEOUT,
-    });
     Some(tokio::spawn(crate::component_socket::serve_component(
         listener,
-        channel,
-        trail,
+        Arc::default(),
         crate::component_socket::peer_of_socket(),
         crate::component_socket::Bounds {
             idle: crate::component_socket::IDLE,
@@ -13916,6 +14520,7 @@ fn control_side(
     let gate = Arc::new(FactsGate {
         facts: Arc::clone(&gate.facts),
         breaker: Arc::clone(&agents.control.lookup),
+        presence: Arc::clone(&gate.presence),
         bound: gate.bound,
     });
     (gate, agents)
@@ -13925,7 +14530,30 @@ fn control_side(
 pub(crate) struct LoopRun {
     pub(crate) shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
     pub(crate) supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    pub(crate) committer: std::pin::Pin<Box<dyn Future<Output = String> + Send>>,
     pub(crate) capacity: Arc<Semaphore>,
+}
+
+/// Aborts its task when it drops, on every return path.
+struct AbortsOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortsOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// With no client listener bound: a signal, a supervisor exit or the committer's end.
+async fn serve_unbound(
+    signalled: impl Future<Output = ()>,
+    supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    committer: tokio::task::JoinHandle<()>,
+) -> ServeOutcome {
+    tokio::select! {
+        _ = signalled => ServeOutcome::GracefulShutdown,
+        joined = supervisor => ServeOutcome::SupervisorExited(supervisor_exit_reason(joined)),
+        joined = committer => ServeOutcome::CommitterExited(committer_exit_reason(joined)),
+    }
 }
 
 /// Runs the client loop and, on a host, the agent and control loops, each with its own
@@ -13934,7 +14562,10 @@ pub(crate) struct LoopRun {
 async fn serve_listeners<C, A, K, FC, FA, FK>(
     max_connections: u32,
     shutdown: impl Future<Output = ()> + Send,
-    supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    (supervisor, committer): (
+        tokio::task::JoinHandle<maknae_vault::VaultError>,
+        tokio::task::JoinHandle<()>,
+    ),
     client: FC,
     agent: Option<(FA, FK)>,
 ) -> ServeOutcome
@@ -13949,7 +14580,7 @@ where
     let (stop, _) = tokio::sync::watch::channel(false);
     let exited: Arc<SupervisorExit> = Arc::default();
     let owner = tokio::spawn(own_supervisor(
-        supervisor,
+        (supervisor, committer),
         stop.clone(),
         Arc::clone(&exited),
     ));
@@ -13993,7 +14624,7 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    combine_outcomes(reason, client, agent)
+    combine_outcomes((reason, exited.committer.get().cloned()), client, agent)
 }
 
 async fn stops_all(
@@ -14006,11 +14637,12 @@ async fn stops_all(
 }
 
 /// The supervisor's exit: the error itself for the combined outcome, and its text for each
-/// loop's handle, since `VaultError` is not `Clone`.
+/// loop's handle, since `VaultError` is not `Clone`; or why the committer ended.
 #[derive(Default)]
 struct SupervisorExit {
     reason: std::sync::Mutex<Option<maknae_vault::VaultError>>,
     shown: std::sync::OnceLock<String>,
+    committer: std::sync::OnceLock<String>,
 }
 
 fn loop_run(
@@ -14019,12 +14651,20 @@ fn loop_run(
     max_connections: u32,
 ) -> LoopRun {
     let (mut stopping, mut exiting) = (stop.subscribe(), stop.subscribe());
-    let (stopped, reason) = (Arc::clone(exited), Arc::clone(exited));
+    let mut ending = stop.subscribe();
+    let (stopped, reason, ended) = (Arc::clone(exited), Arc::clone(exited), Arc::clone(exited));
     LoopRun {
         shutdown: Box::pin(async move {
             let _ = stopping.wait_for(|s| *s).await;
-            if stopped.shown.get().is_some() {
+            if stopped.shown.get().is_some() || stopped.committer.get().is_some() {
                 std::future::pending::<()>().await;
+            }
+        }),
+        committer: Box::pin(async move {
+            let _ = ending.wait_for(|s| *s).await;
+            match ended.committer.get() {
+                Some(why) => why.clone(),
+                None => std::future::pending().await,
             }
         }),
         supervisor: tokio::spawn(async move {
@@ -14038,9 +14678,13 @@ fn loop_run(
     }
 }
 
-/// Records the supervisor's exit and stops both loops, or stops the supervisor once they stop.
+/// Records the supervisor's exit or the committer's end and stops both loops, or stops
+/// the supervisor once they stop. The committer is left running: the shutdown still commits.
 async fn own_supervisor(
-    mut supervisor: tokio::task::JoinHandle<maknae_vault::VaultError>,
+    (mut supervisor, committer): (
+        tokio::task::JoinHandle<maknae_vault::VaultError>,
+        tokio::task::JoinHandle<()>,
+    ),
     stop: tokio::sync::watch::Sender<bool>,
     exited: Arc<SupervisorExit>,
 ) {
@@ -14058,18 +14702,27 @@ async fn own_supervisor(
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
             stop.send_replace(true);
         }
+        joined = committer => {
+            let _ = exited.committer.set(committer_exit_reason(joined));
+            stop.send_replace(true);
+            stop_supervisor(&mut supervisor).await;
+        }
         () = stopping => stop_supervisor(&mut supervisor).await,
     }
 }
 
-/// A supervisor exit wins, with its reason; then a channel mismatch; then the rest (fail closed).
+/// A supervisor exit wins, with its reason; then the committer's end; then a channel
+/// mismatch; then the rest (fail closed).
 fn combine_outcomes(
-    exited: Option<maknae_vault::VaultError>,
+    (exited, committer): (Option<maknae_vault::VaultError>, Option<String>),
     client: ServeOutcome,
     agent: Option<(ServeOutcome, ServeOutcome)>,
 ) -> ServeOutcome {
     if let Some(reason) = exited {
         return ServeOutcome::SupervisorExited(reason);
+    }
+    if let Some(reason) = committer {
+        return ServeOutcome::CommitterExited(reason);
     }
     fn severity(o: &ServeOutcome) -> u8 {
         match o {
@@ -14077,7 +14730,8 @@ fn combine_outcomes(
             ServeOutcome::ApplyByRestart => 1,
             ServeOutcome::AcceptAbandoned => 2,
             ServeOutcome::ChannelMismatch => 3,
-            ServeOutcome::SupervisorExited(_) => 4,
+            ServeOutcome::CommitterExited(_) => 4,
+            ServeOutcome::SupervisorExited(_) => 5,
         }
     }
     agent
@@ -14128,7 +14782,7 @@ fn install_shutdown_signal() -> Result<impl Future<Output = ()> + Send, String> 
 
 /// A boot diagnostic only: what the probe sees never changes the declared source.
 fn account_source_diag(
-    d: maknae_config::Deployment,
+    d: &maknae_config::Deployment,
     multiplexer_present: impl FnOnce() -> bool,
 ) -> Option<&'static str> {
     match (d.mode, d.account_source) {
@@ -14769,6 +15423,7 @@ mod record_widths {
                 s.channel = crate::session::SessionChannel::Agent {
                     agent: AgentId::parse(&widest_agent_id()).expect("the widest id parses"),
                     leaf_expires: std::time::Instant::now(),
+                    serial: Vec::new(),
                 };
                 s.cite(&TaskStamp {
                     id: TASK,
@@ -16428,26 +17083,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_abort_guard_cancels_its_task() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        drop(AbortsOnDrop(task.abort_handle()));
+        let ended = tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the task ended when its guard dropped");
+        assert!(ended.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn a_tripped_guard_leaves_the_stream_unclosed_and_an_untripped_one_closes_it() {
-        let desired =
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-                .unwrap();
+        let desired = crate::desired::Desired::in_memory(1).unwrap();
         let view = crate::enrollment::Containing(
             crate::enrollment::FixedEnrollment(Default::default()),
             [7].into(),
         );
         let guards = crate::desired::guard::Guards::new(
-            Arc::new(desired),
+            desired,
             Arc::new(crate::task::TaskStore::new()),
             Arc::new(view),
         );
         let mut stream = Watched::default();
-        close_unless_tripped(&mut stream, &mut guards.guard(7, None, None)).await;
+        close_unless_tripped(&mut stream, &mut guards.guard(7, None, None, 0)).await;
         assert!(
             !stream.flushed && !stream.shut,
             "a tripped guard's stream is not closed"
         );
-        close_unless_tripped(&mut stream, &mut guards.guard(8, None, None)).await;
+        close_unless_tripped(&mut stream, &mut guards.guard(8, None, None, 0)).await;
         assert!(stream.shut, "an untripped guard's stream is closed");
     }
     use maknae_audit_append::ConnectionAudit;
@@ -16681,10 +17344,11 @@ mod tests {
         let d = |mode, account_source| Deployment {
             mode,
             account_source,
+            directory_canary: None,
         };
         for present in [true, false] {
             let line =
-                account_source_diag(d(DeploymentMode::LinuxHost, AccountSource::None), || {
+                account_source_diag(&d(DeploymentMode::LinuxHost, AccountSource::None), || {
                     present
                 })
                 .unwrap();
@@ -16694,10 +17358,12 @@ mod tests {
             d(DeploymentMode::MacosHost, AccountSource::None),
             d(DeploymentMode::Container, AccountSource::None),
         ] {
-            assert_eq!(account_source_diag(quiet, || false), None, "{quiet:?}");
+            assert_eq!(account_source_diag(&quiet, || false), None, "{quiet:?}");
         }
         assert_eq!(
-            account_source_diag(d(DeploymentMode::LinuxHost, AccountSource::Userdb), || true),
+            account_source_diag(&d(DeploymentMode::LinuxHost, AccountSource::Userdb), || {
+                true
+            }),
             None
         );
     }
@@ -16706,9 +17372,10 @@ mod tests {
     fn a_declared_userdb_without_its_socket_says_what_will_be_refused() {
         use maknae_config::{AccountSource, Deployment, DeploymentMode};
         let line = account_source_diag(
-            Deployment {
+            &Deployment {
                 mode: DeploymentMode::LinuxHost,
                 account_source: AccountSource::Userdb,
+                directory_canary: None,
             },
             || false,
         )
@@ -16836,29 +17503,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_hosts_session_facts_ask_the_configured_canary() {
+        use crate::session::SessionFacts;
+        let me = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .expect("NSS")
+            .expect("the test euid has a passwd entry")
+            .name;
+        let deployment = |directory_canary| maknae_config::Deployment {
+            mode: maknae_config::DeploymentMode::LinuxHost,
+            account_source: maknae_config::AccountSource::None,
+            directory_canary,
+        };
+        let gone = 4_000_000_000;
+        assert_eq!(
+            host_facts(&deployment(Some(me))).root_presence(gone),
+            maknae_io::account::Presence::Absent
+        );
+        assert_eq!(
+            host_facts(&deployment(None)).root_presence(gone),
+            maknae_io::account::Presence::Unknown
+        );
+    }
+
+    #[test]
+    fn a_canary_that_does_not_resolve_at_start_is_journaled() {
+        assert_eq!(unresolved_canary("probe", Ok(true)), None);
+        assert_eq!(
+            unresolved_canary("probe", Ok(false)).as_deref(),
+            Some("maknaed: deployment.directory_canary 'probe' does not resolve; a removed person's work is not stopped until it resolves")
+        );
+        assert_eq!(
+            unresolved_canary("probe", Err("sentinel-881-nss".into())).as_deref(),
+            Some("maknaed: deployment.directory_canary 'probe' could not be looked up (sentinel-881-nss); a removed person's work is not stopped until it resolves")
+        );
+    }
+
     /// #240: the drain must outlast a provider call in flight, or a restart
     /// that races a prompt aborts the handler before its outcome record —
     /// content left, `IntentOnly` in the trail. With no provider (the
     /// `Unavailable` backend's zero deadline) the bound is the old one.
     #[test]
     fn the_handler_drain_bound_covers_the_egress_deadline() {
-        // at the transport defaults (5 s handshake, 5 s read): 5 + 5 + 5 + 5 + 5
-        // + 5 + 5 + 5 + 5 + 1 + 10 = 56 s, plus the longer of the egress deadline and a
+        // at the transport defaults (5 s handshake, 5 s read): 5 + 5 + 5 + 5 + 5 + 5
+        // + 5 + 5 + 5 + 5 + 1 + 10 = 61 s, plus the longer of the egress deadline and a
         // submission's reach (the reach deadline, a forge call, the margin and 8 stages)
         let cfg = maknae_config::transport_from_section(None).unwrap();
         let egress = maknae_config::EgressConfig::default();
         let reach = egress.reach_deadline_ms;
         assert_eq!(
             handler_drain_bound(&cfg, Duration::ZERO, reach),
-            Duration::from_secs(236)
+            Duration::from_secs(241)
         );
         assert_eq!(
             handler_drain_bound(&cfg, Duration::from_millis(egress.deadline_ms), reach),
-            Duration::from_secs(336)
+            Duration::from_secs(341)
         );
         assert_eq!(
             handler_drain_bound(&cfg, Duration::ZERO, maknae_config::REACH_DEADLINE_MS_MAX),
-            Duration::from_secs(516)
+            Duration::from_secs(521)
         );
         assert_eq!(
             handler_drain_bound(
@@ -16866,7 +17569,7 @@ mod tests {
                 Duration::from_millis(maknae_config::EGRESS_DEADLINE_MS_MAX),
                 maknae_config::REACH_DEADLINE_MS_MAX
             ),
-            Duration::from_secs(656)
+            Duration::from_secs(661)
         );
     }
 
@@ -17821,6 +18524,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             },
             None,
             None,
+            &maknae_graph::control::ControlLayer::default(),
             &vocabulary.persisted,
             vocabulary.digest,
             1,
@@ -18474,6 +19178,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             seed,
             Some(&inputs.baseline),
             None,
+            &maknae_graph::control::ControlLayer::default(),
             &inputs.vocabulary.persisted,
             inputs.vocabulary.digest,
             booted.graph.revision() + 1,
@@ -18663,6 +19368,16 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         source: maknae_authz_basic::PolicySource,
         merged_inputs: impl FnOnce(),
     ) -> Result<MergedBoot, RunError> {
+        boot_merged_at(&fx.dir.0, &fx.state, &fx.sink, source, merged_inputs)
+    }
+
+    fn boot_merged_at(
+        config_dir: &Path,
+        state: &Path,
+        sink: &Arc<maknae_audit_append::AuditSink>,
+        source: maknae_authz_basic::PolicySource,
+        merged_inputs: impl FnOnce(),
+    ) -> Result<MergedBoot, RunError> {
         let seq = Seq::new();
         let au3_1 = serde_json::Value::Null;
         let euid = nix::unistd::geteuid().as_raw();
@@ -18675,7 +19390,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             seq: &seq,
             au3_1: &au3_1,
         };
-        let dir = StateDir::open_with_marker_owner(&fx.state, euid, euid);
+        let dir = StateDir::open_with_marker_owner(state, euid, euid);
         let key = key().map(|k| WrappingKey::new(k.into_zeroizing()));
         let stored = match (&dir, &key) {
             (Ok(d), Ok(k)) if !d.reseed_authorized() => {
@@ -18684,11 +19399,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             _ => None,
         };
         block_on(boot_merged_graph(
-            &fx.state,
-            &fx.dir.0,
+            state,
+            config_dir,
             dir,
             key,
-            &fx.sink,
+            sink,
             &ctx,
             source,
             |merged, seen| {
@@ -18795,6 +19510,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             &layer,
             stored.baseline.as_ref(),
             Some(&sync),
+            &maknae_graph::control::ControlLayer::default(),
             &m.inputs.vocabulary.persisted,
             m.inputs.vocabulary.digest,
             m.booted.graph.revision() + 1,
@@ -19228,6 +19944,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             &stored.layer,
             stored.baseline.as_ref(),
             Some(&bad),
+            &maknae_graph::control::ControlLayer::default(),
             &m.inputs.vocabulary.persisted,
             m.inputs.vocabulary.digest,
             m.booted.graph.revision() + 1,
@@ -19573,6 +20290,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             &inputs.identity,
             None,
             None,
+            &maknae_graph::control::ControlLayer::default(),
             &inputs.vocabulary.persisted,
             inputs.vocabulary.digest,
             3,
@@ -20125,7 +20843,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             scan: production_scan,
             policy_load: maknae_authz_basic::PolicySource::load,
             conversations_open: memory_conversations,
-            control_open: memory_control,
             tasks_open: memory_tasks,
             board_open: memory_board,
             banner_load: owned_banner,
@@ -20174,15 +20891,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         _: WrappingKey,
     ) -> Result<crate::task::TaskStore, crate::task_store::StoreError> {
         Ok(crate::task::TaskStore::new())
-    }
-
-    fn memory_control(
-        _: &Path,
-        _: u32,
-        _: WrappingKey,
-        epoch: u64,
-    ) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
-        crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), epoch)
     }
 
     fn memory_board(
@@ -20254,11 +20962,14 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             .block_on(run_inner(dir, &state_dir(dir), &seams))
     }
 
+    /// Without the control state's own commits, which the daemon makes in the background and
+    /// a start that fails may or may not have reached.
     fn trail_of(d: &Dir, name: &str) -> Vec<AuditRecord> {
         std::fs::read_to_string(d.0.join(name))
             .unwrap_or_default()
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| serde_json::from_str::<AuditRecord>(l).unwrap())
+            .filter(|r| r.event != "control")
             .collect()
     }
 
@@ -20371,108 +21082,77 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
     }
 
-    fn refusing_control(
-        _: &Path,
-        _: u32,
-        _: WrappingKey,
-        _: u64,
-    ) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
-        Err(crate::task_store::StoreError::Io(
-            "sentinel-875-control-refused".into(),
-        ))
-    }
-
-    #[test]
-    fn a_control_store_that_does_not_open_refuses_boot_naming_its_path() {
-        let _g = env_lock();
-        let d = fixture("control-refused");
-        let r = block_on_run_inner_with(
-            &d.0,
-            BootSeams {
-                control_open: refusing_control,
-                ..seams_with(TestEnv::default())
-            },
-        );
-        let path = state_dir(&d.0).join(maknae_config::state::CONTROL_DIR);
-        assert!(
-            matches!(&r, Err(RunError::Other(m)) if m.contains(&path.display().to_string())
-                && m.contains("sentinel-875-control-refused")),
-            "{r:?}"
-        );
-    }
-
-    fn control_key(byte: u8) -> WrappingKey {
-        WrappingKey::new(maknae_io::Zeroizing::new(
-            [byte; maknae_state::envelope::KEY_LEN],
-        ))
-    }
-
     fn boot_cut(task: maknae_proto::TaskId) -> crate::task::NewCut {
         crate::task::NewCut {
             run: maknae_proto::desired::TaskRun { task, run: 1 },
             agent: maknae_config::AgentId::parse("hobi").unwrap(),
             cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
+            by: crate::desired::Initiator::Kernel,
         }
     }
 
-    #[test]
-    fn a_missing_control_directory_refuses_boot_naming_its_path() {
-        let _g = env_lock();
-        let d = fixture("control-missing");
-        let path = state_dir(&d.0).join(maknae_config::state::CONTROL_DIR);
-        assert!(!path.exists());
-        let r = block_on_run_inner_with(
+    fn trail_sink(d: &Dir) -> Arc<maknae_audit_append::AuditSink> {
+        Arc::new(
+            maknae_audit_append::AuditSink::open(&maknae_config::AuditConfig {
+                readers: Vec::new(),
+                jsonl_path: d.0.join("audit.jsonl"),
+                siem: None,
+                au3_1: serde_json::Value::Null,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// `d`'s store as the next boot reads it, booted over the trail `d`'s boots write.
+    fn stored_at(d: &Dir) -> MergedBoot {
+        boot_merged_at(
             &d.0,
-            BootSeams {
-                control_open: production_control,
-                ..seams_with(TestEnv::default())
+            &state_dir(&d.0),
+            &trail_sink(d),
+            policy(&d.0, None),
+            || {},
+        )
+        .unwrap()
+    }
+
+    /// Boots `d` once, then stores `cuts` through the graph writer, as `maknaed` would, so
+    /// the next boot finds them.
+    fn plant_cuts(d: &Dir, cuts: &[crate::task::NewCut]) {
+        use crate::task::CutLog;
+        let _ = boot(d);
+        let m = stored_at(d);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let writer = crate::graph_writer::GraphWriter::new(
+            m.booted.dir,
+            m.booted.key,
+            Arc::new(m.booted.graph),
+            Arc::clone(&m.booted.status.revision),
+            &m.inputs.vocabulary,
+            crate::graph_writer::Trail {
+                sink: trail_sink(d),
+                append_bound: AUDIT_APPEND_TIMEOUT,
+                host: "h".into(),
+                socket: "s".into(),
+                euid: nix::unistd::geteuid().as_raw(),
+                session_ids: Arc::new(SessionIds::new()),
+                au3_1: serde_json::Value::Null,
             },
         );
-        assert!(
-            matches!(&r, Err(RunError::Other(m)) if m.contains("control store")
-                && m.contains(&path.display().to_string())),
-            "{r:?}"
-        );
+        let (control, committer) = writer.control();
+        let committing = rt.spawn(committer);
+        let desired = open_control(Box::new(control)).unwrap();
+        desired.store(cuts).unwrap();
+        drop(desired);
+        committing.abort();
+        drop(rt);
     }
 
-    #[test]
-    fn a_missing_control_directory_is_refused_and_an_empty_one_starts_empty() {
-        use crate::task::CutLog;
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(maknae_config::state::CONTROL_DIR);
-        let euid = nix::unistd::geteuid().as_raw();
-        let cut = boot_cut(maknae_proto::TaskId([3; 16]));
-        assert!(production_control(&dir, euid, control_key(7), 1).is_err());
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let made = production_control(&dir, euid, control_key(7), 2).unwrap();
-        assert!(made.stored_cuts().is_empty(), "a directory with no records");
-        made.store(std::slice::from_ref(&cut)).unwrap();
-        drop(made);
-        let again = production_control(&dir, euid, control_key(7), 3).unwrap();
-        assert_eq!(again.stored_cuts(), [(cut.run, cut.cause)]);
-        drop(again);
-        assert!(
-            production_control(&dir, euid, control_key(8), 4).is_err(),
-            "a record that cannot be read refuses the open"
-        );
-    }
-
-    static CUT_AT_BOOT: std::sync::OnceLock<(
-        crate::task_store::MemTaskBlobs,
-        crate::task_store::MemTaskBlobs,
-        String,
-    )> = std::sync::OnceLock::new();
+    static CUT_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
+        std::sync::OnceLock::new();
 
     /// A record still `Working` at the run of a stored `Stopped` cut: the kernel stopped
     /// between the cut's write and the close's.
-    fn cut_at_boot() -> &'static (
-        crate::task_store::MemTaskBlobs,
-        crate::task_store::MemTaskBlobs,
-        String,
-    ) {
-        use crate::task::CutLog;
+    fn cut_at_boot() -> &'static (crate::task_store::MemTaskBlobs, String) {
         CUT_AT_BOOT.get_or_init(|| {
             let b = crate::task_store::MemTaskBlobs::default();
             let store = crate::task::TaskStore::open(
@@ -20493,12 +21173,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             };
             let id = store.insert_for_test(signed, 2001).task.task_id;
             store.start_for_test(&id);
-            let control = crate::task_store::MemTaskBlobs::default();
-            crate::desired::Desired::open(Box::new(control.clone()), 1)
-                .unwrap()
-                .store(&[boot_cut(id)])
-                .unwrap();
-            (b, control, id.to_string())
+            (b, id.to_string())
         })
     }
 
@@ -20513,25 +21188,16 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         )
     }
 
-    fn control_cut_at_boot(
-        _: &Path,
-        _: u32,
-        _: WrappingKey,
-        epoch: u64,
-    ) -> Result<crate::desired::Desired, crate::task_store::StoreError> {
-        crate::desired::Desired::open(Box::new(cut_at_boot().1.clone()), epoch)
-    }
-
     #[test]
     fn boot_marks_a_record_working_at_a_stored_cut_with_its_cause_before_the_sweep() {
         let _g = env_lock();
         let d = fixture("cut-at-boot");
-        let (blobs, _, id) = cut_at_boot();
+        let (blobs, id) = cut_at_boot();
+        plant_cuts(&d, &[boot_cut(id.parse().unwrap())]);
         let _ = block_on_run_inner_with(
             &d.0,
             BootSeams {
                 tasks_open: tasks_cut_at_boot,
-                control_open: control_cut_at_boot,
                 ..seams_with(TestEnv::default())
             },
         );
@@ -20542,6 +21208,113 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         .unwrap();
         let stored = reopened.record(&id.parse().unwrap()).unwrap();
         assert_eq!(stored.close, Some(maknae_proto::TaskClose::Stopped));
+    }
+
+    /// Commits `control` over `d`'s stored graph as a control transition, over `d`'s trail.
+    fn commit_control_at(d: &Dir, control: &maknae_graph::control::ControlLayer) {
+        let m = stored_at(d);
+        let stored = maknae_graph::identity::extract(&m.booted.graph).unwrap();
+        let next = maknae_graph::identity::build(
+            &stored.layer,
+            stored.baseline.as_ref(),
+            stored.sync.as_ref(),
+            control,
+            &m.inputs.vocabulary.persisted,
+            m.inputs.vocabulary.digest,
+            m.booted.graph.revision() + 1,
+            maknae_graph::record::ProvenanceKind::Kernel,
+        )
+        .unwrap();
+        let (seq, au3_1) = (Seq::new(), serde_json::Value::Null);
+        let ctx = BootCtx {
+            event: "control",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 11 << 32,
+            seq: &seq,
+            au3_1: &au3_1,
+        };
+        let sink = trail_sink(d);
+        let mut audit = GraphBootAudit {
+            sink: sink.as_ref(),
+            ctx: &ctx,
+            scanned_bytes: 0,
+            bound: AUDIT_APPEND_TIMEOUT,
+            drain: None,
+        };
+        block_on(maknae_state::store::commit_control(
+            &m.booted.dir,
+            &m.booted.key,
+            &next,
+            &mut audit,
+            maknae_state::store::LiveInitiator::Kernel,
+        ))
+        .unwrap();
+    }
+
+    fn stored_control(d: &Dir) -> maknae_graph::control::ControlLayer {
+        maknae_graph::identity::extract(&store_graph(d))
+            .unwrap()
+            .control
+    }
+
+    #[test]
+    fn a_control_layer_that_cannot_be_read_refuses_start() {
+        let _g = env_lock();
+        let d = fixture("control-unreadable");
+        let _ = boot(&d);
+        let mut control = maknae_graph::control::ControlLayer {
+            ordinal: 1,
+            ..Default::default()
+        };
+        control.cuts.insert(
+            [3; 16],
+            maknae_graph::control::CutEntry {
+                run: 1,
+                ordinal: 1,
+                agent: "sentinel-881 not an agent id".into(),
+                cause: maknae_graph::control::Cause::CloseStopped,
+                owed: Default::default(),
+            },
+        );
+        commit_control_at(&d, &control);
+        let r = boot(&d);
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("control state cannot be opened: ")
+                && m.contains("sentinel-881 not an agent id")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_seeded_graph_starts_with_no_control_state() {
+        let _g = env_lock();
+        let d = fixture("control-seeded");
+        let m = stored_at(&d);
+        assert_eq!(
+            stored_control(&d),
+            maknae_graph::control::ControlLayer::default()
+        );
+        let writer = crate::graph_writer::GraphWriter::new(
+            m.booted.dir,
+            m.booted.key,
+            Arc::new(m.booted.graph),
+            Arc::clone(&m.booted.status.revision),
+            &m.inputs.vocabulary,
+            crate::graph_writer::Trail {
+                sink: trail_sink(&d),
+                append_bound: AUDIT_APPEND_TIMEOUT,
+                host: "h".into(),
+                socket: "s".into(),
+                euid: 0,
+                session_ids: Arc::new(SessionIds::new()),
+                au3_1: serde_json::Value::Null,
+            },
+        );
+        let desired = open_control(Box::new(writer.control().0)).unwrap();
+        assert!(desired.stored_cuts().is_empty());
+        assert!(desired.held().is_empty());
     }
 
     static FOUND_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
@@ -20985,6 +21758,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             &e.layer,
             baseline,
             None,
+            &maknae_graph::control::ControlLayer::default(),
             &vocab.persisted,
             vocab.digest,
             graph.revision() + 1,
@@ -21073,7 +21847,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             "",
         );
         let _ = boot(&d);
-        let revision_after_seed = revision_of_store(&d);
+        let seeded = accepted(&d);
         write_yaml(
             &d,
             SECRET_CEILING,
@@ -21109,7 +21883,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             hashes.push(pending[0].1.clone());
         }
         assert_eq!(hashes[0], hashes[1]);
-        assert_eq!(revision_of_store(&d), revision_after_seed);
+        assert_eq!(accepted(&d), seeded);
     }
 
     /// The store as a ceiling accept leaves it: the next start runs the accepted
@@ -21176,7 +21950,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let _g = env_lock();
         let d = fixture("invalid-later");
         let _ = boot(&d);
-        let revision = revision_of_store(&d);
+        let seeded = accepted(&d);
         write_yaml(
             &d,
             "  unknown_key: 1\n",
@@ -21207,7 +21981,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 .posture,
             "unavailable"
         );
-        assert_eq!(revision_of_store(&d), revision);
+        assert_eq!(accepted(&d), seeded);
     }
 
     fn without_deployment(d: &Dir) {
@@ -21372,13 +22146,12 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         let moved = trail_of(&d, "audit-2.jsonl");
         assert_eq!(moved[0].action, GRAPH_BASELINE_ACTION);
-        assert_eq!(
-            moved[0].outcome.reason,
-            format!(
-                "audit trail continues from {}; last checkpoint revision 1",
-                d.0.join("audit.jsonl").display()
-            )
+        let continues = format!(
+            "audit trail continues from {}; last checkpoint revision ",
+            d.0.join("audit.jsonl").display()
         );
+        let linked_reason = &moved[0].outcome.reason;
+        assert!(linked_reason.starts_with(&continues), "{linked_reason}");
         let (moving, linked) = (old.last().unwrap(), &moved[0]);
         assert_eq!(moving.session_id, linked.session_id);
         assert!(
@@ -21740,16 +22513,16 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             0o640,
         );
         let _ = boot(&d);
-        assert_eq!(revision_of_store(&d), 2);
+        let earlier = revision_of_store(&d);
         let s2 = store_bytes(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
         write_yaml(&d, "", "https://v.example:8200", &new, "");
         let _ = boot(&d);
-        assert_eq!(revision_of_store(&d), 3);
+        assert!(revision_of_store(&d) > earlier);
         std::fs::write(state_dir(&d.0).join(STORE_FILE), &s2).unwrap();
         match boot(&d) {
             Err(RunError::Graph { reason, .. }) => {
-                assert!(reason.contains('2') && reason.contains('3'), "{reason}")
+                assert!(reason.contains(&earlier.to_string()), "{reason}")
             }
             other => panic!("expected the rollback refusal, got {other:?}"),
         }
@@ -21835,7 +22608,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
         accept_shown(&d);
-        let revision = revision_of_store(&d);
+        let shown = accepted(&d);
         let before = trail_of(&d, "audit.jsonl").len();
         let _ = boot(&d);
         let this_boot = &trail_of(&d, "audit.jsonl")[before..];
@@ -21852,7 +22625,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(!this_boot
             .iter()
             .any(|r| r.action == GRAPH_TRANSITION_ACTION));
-        assert_eq!(revision_of_store(&d), revision);
+        assert_eq!(accepted(&d), shown);
         assert!(accepted(&d).sections["transport"].contains("\"max_connections\":7"));
     }
 
@@ -22483,6 +23256,112 @@ mod home_resolution_tests {
         .await;
         let records = emit.0.lock().unwrap().clone();
         records
+    }
+
+    /// The reasons recorded on a client connection of `uid` that sends no frame, after `then`
+    /// has run on its desired state once the admission is recorded.
+    async fn waiting_reasons(
+        uid: u32,
+        then: impl FnOnce(&crate::run::AgentAdmission),
+    ) -> Vec<String> {
+        let raw = std::env::temp_dir().join(format!("run_wait_{}_{uid}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw);
+        std::fs::create_dir(&raw).unwrap();
+        let dir = Dir(raw.canonicalize().unwrap());
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let policy = dir.0.join("authz.yaml");
+        std::fs::write(
+            &policy,
+            "schema_version: 1\npermissions:\n  allow: []\n  deny: []\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o640)).unwrap();
+        crate::test_fixtures::write_empty_sensitive(&dir.0);
+        let authorizer = authorizer_in(&dir.0, uid);
+        let agents = crate::run::AgentAdmission::none();
+        let (_client, server) = tokio::io::duplex(1 << 20);
+        let emit = Arc::new(Recorder::default());
+        let backend_name = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
+        let serving = tokio::spawn(handle(
+            server,
+            Some("spiffe://d/plane/cli".to_string()),
+            SessionRecord::for_test(uid, Some("u".to_string())).into(),
+            FactsGate::allow_as(Some("u".to_string()), Some(dir.0.clone())),
+            emit.clone(),
+            maknae_config::transport_from_section(None).unwrap(),
+            serde_json::json!({}),
+            authorizer,
+            std::sync::Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
+            backend_name,
+            Arc::new("US".to_string()),
+            Arc::new("ml-dsa-87".to_string()),
+            Arc::new(None),
+            crate::egress::unavailable_egress(),
+            Duration::from_secs(10),
+            maknae_io::DelegatedFds::new(1),
+            baseline_stub::no_baseline(),
+            Arc::new(crate::conversation::mem_store::MemStore::default()),
+            agents.clone(),
+        ));
+        while emit.0.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        then(&agents);
+        serving.await.unwrap();
+        let records = emit.0.lock().unwrap().clone();
+        records.into_iter().map(|r| r.outcome.reason).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persons_stop_does_not_end_their_waiting_connection_as_contained() {
+        let stopped = waiting_reasons(4321, |agents| {
+            agents.desired.stop_person(
+                &agents.tasks,
+                &*agents.view,
+                4321,
+                &[],
+                Duration::from_secs(60),
+                crate::desired::Initiator::Person,
+                &crate::desired::wall_ms,
+            );
+        })
+        .await;
+        assert!(!stopped.iter().any(|r| r == "contained"), "{stopped:?}");
+        assert_eq!(stopped.last().map(String::as_str), Some("read timeout"));
+        let contained = waiting_reasons(4322, |agents| {
+            let view = crate::enrollment::Containing(
+                crate::enrollment::FixedEnrollment(Default::default()),
+                [4322].into(),
+            );
+            agents.desired.refresh(&agents.tasks, &view);
+        })
+        .await;
+        assert_eq!(contained.last().map(String::as_str), Some("contained"));
+    }
+
+    #[test]
+    fn the_retire_time_is_the_stop_plus_the_longest_of_the_three_lives() {
+        let cfg = maknae_config::transport_from_section(None).unwrap();
+        let egress = maknae_config::EgressConfig::default();
+        let deadline = Duration::from_millis(egress.deadline_ms);
+        let reach = egress.reach_deadline_ms;
+        let span = maknae_proto::launch::MAX_OBLIGATION_SPAN;
+        let life = |cfg: &TransportConfig, web| longest_unit_life(cfg, deadline, reach, web);
+        assert_eq!(life(&cfg, None), span, "a signed launch");
+        assert_eq!(life(&cfg, Some(1_000)), span);
+        let web = u64::try_from(span.as_millis()).unwrap() + 1;
+        assert_eq!(
+            life(&cfg, Some(web)),
+            Duration::from_millis(web),
+            "a web grant"
+        );
+        let slow = TransportConfig {
+            read_timeout_ms: web,
+            ..cfg.clone()
+        };
+        let drain = handler_drain_bound(&slow, deadline, reach);
+        assert!(drain > span);
+        assert_eq!(life(&slow, Some(web)), drain, "a connection");
     }
 
     #[tokio::test]
@@ -23409,12 +24288,68 @@ mod reload_fixture {
     pub(super) const ROOT_ADMIN: &str = "schema_version: 1\nbindings:\n  admin: [\"root\"]\n";
     const VAULT_ADDR_MARKER: &str = "vault_addr_marker: ";
 
+    /// The CA the fixture's kernel is issued by, and its kernel leaf.
+    pub(super) struct Pki {
+        pub(super) root: maknae_vault::test_pki::TestCa,
+        pub(super) int: maknae_vault::test_pki::TestCa,
+        pub(super) kernel: maknae_vault::PlaneIdentity,
+    }
+
+    pub(super) fn pki() -> &'static Pki {
+        static PKI: std::sync::OnceLock<Pki> = std::sync::OnceLock::new();
+        PKI.get_or_init(|| {
+            maknae_crypto::init().unwrap();
+            let key = maknae_crypto::plane_key::PlaneKey::MlDsa87;
+            let root = maknae_vault::test_pki::TestCa::new(key);
+            let int = root.intermediate("int", key.rcgen_algorithm());
+            let kernel = int.kernel(key, None);
+            Pki { root, int, kernel }
+        })
+    }
+
+    /// Vault's list as the fixture's kernel fetches it: each fetch takes the next answer, and
+    /// one with none queued is refused.
+    #[derive(Default)]
+    pub(super) struct Crls {
+        pub(super) answers: std::sync::Mutex<std::collections::VecDeque<Result<Vec<u8>, String>>>,
+        pub(super) fetched: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CrlSource for Crls {
+        fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
+            self.fetched
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = self.answers.lock().unwrap().pop_front();
+            let answer = next.unwrap_or_else(|| Err("sentinel-881-nothing-queued".into()));
+            Box::pin(std::future::ready(
+                answer.map_err(maknae_vault::VaultError::Handshake),
+            ))
+        }
+
+        fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
+            Some(pki().kernel.clone())
+        }
+    }
+
+    pub(super) fn revocation(crls: &Arc<Crls>) -> Arc<Revocation> {
+        let pki = pki();
+        Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(crls) as Arc<dyn CrlSource>,
+            &pki.root.pin_over(&pki.int),
+            maknae_vault::test_pki::TRUST_DOMAIN,
+        )
+    }
+
     pub(super) struct Fx {
         pub(super) dir: PathBuf,
         pub(super) reloader: Arc<Reloader<HermeticAuthorizer, ReloadSink>>,
+        pub(super) crls: Arc<Crls>,
+        _fetching: maknae_launch_gate::AbortOnDrop,
         pub(super) status: KernelGraphStatus,
         pub(super) booted_released: usize,
         pub(super) _guard: Guard,
+        _committer: maknae_launch_gate::AbortOnDrop,
         gate: Option<Arc<maknae_authz_basic::EvaluationGate>>,
         sessions: std::sync::atomic::AtomicU64,
     }
@@ -23441,11 +24376,29 @@ mod reload_fixture {
         /// Each record waits this long before it is appended.
         pub(super) delay: Duration,
         drain: std::sync::Mutex<Option<tokio::sync::watch::Receiver<Drain>>>,
+        hold: std::sync::Mutex<Option<Hold>>,
     }
+
+    type Hold = (
+        fn(&AuditRecord) -> bool,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
 
     impl ReloadSink {
         pub(super) fn stall_when(&self, when: fn(&AuditRecord) -> bool) {
             *self.stall.lock().unwrap() = when;
+        }
+
+        /// The next record `when` matches blocks the thread that appends it: it signals
+        /// `entered`, then waits for `release`, for at most a minute.
+        pub(super) fn hold_thread_when(
+            &self,
+            when: fn(&AuditRecord) -> bool,
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        ) {
+            *self.hold.lock().unwrap() = Some((when, entered, release));
         }
     }
 
@@ -23481,6 +24434,17 @@ mod reload_fixture {
             rec: &AuditRecord,
         ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
         {
+            let held = {
+                let mut hold = self.hold.lock().unwrap();
+                match &*hold {
+                    Some((when, _, _)) if when(rec) => hold.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, entered, release)) = held {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }
             let fail = (rec.action == GRAPH_IDENTITY_ACTION
                 && self.fail_identity.load(std::sync::atomic::Ordering::SeqCst))
                 || (rec.action == GRAPH_BASELINE_ACTION
@@ -23775,7 +24739,11 @@ mod reload_fixture {
         }
 
         pub(super) fn stored(&self) -> Option<BaselineLayer> {
-            maknae_state::store::peek_baseline(&self.reloader.dir, &self.reloader.key).unwrap()
+            maknae_state::store::peek_baseline(
+                self.reloader.writer.dir_for_test(),
+                self.reloader.writer.key_for_test(),
+            )
+            .unwrap()
         }
 
         pub(super) fn seen(&self) -> Vec<Seen> {
@@ -23786,8 +24754,20 @@ mod reload_fixture {
             self.reloader.baseline.lines()
         }
 
+        /// `f` over the task store on a blocking thread, as the kernel calls it.
+        pub(super) async fn on_tasks<T: Send + 'static>(
+            &self,
+            f: impl FnOnce(&crate::task::TaskStore) -> T + Send + 'static,
+        ) -> T {
+            let tasks = Arc::clone(&self.reloader.tasks);
+            tokio::task::spawn_blocking(move || f(&tasks))
+                .await
+                .unwrap()
+        }
+
         pub(super) fn set_persisted(&self, graph: Arc<maknae_graph::graph::Graph>) {
-            *self.reloader.persisted.write().unwrap() = graph;
+            let (_, revision) = self.reloader.writer.base();
+            self.reloader.writer.set_base_for_test(graph, revision);
         }
 
         pub(super) fn write_agent(&self, id: &str, account: &str, uid: u32, role: &str) {
@@ -24503,10 +25483,42 @@ mod reload_fixture {
             pending: None,
         });
         let drain = tokio::sync::watch::channel(Drain::Serving).0;
-        let desired = Arc::new(
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-                .unwrap(),
+        let reload_sink = Arc::new(ReloadSink {
+            inner: sink,
+            fail_identity: std::sync::atomic::AtomicBool::new(false),
+            fail_baseline: std::sync::atomic::AtomicBool::new(false),
+            stall: std::sync::Mutex::new(never),
+            stalled: std::sync::atomic::AtomicUsize::new(0),
+            store: dir.join("state").join(STORE_FILE),
+            seen: std::sync::Mutex::default(),
+            refuse: std::sync::Mutex::new(None),
+            delay: opts.delay,
+            drain: std::sync::Mutex::new(Some(drain.subscribe())),
+            hold: std::sync::Mutex::new(None),
+        });
+        let session_ids = Arc::new(SessionIds::new());
+        let writer = crate::graph_writer::GraphWriter::new(
+            booted.dir,
+            booted.key,
+            graph,
+            Arc::clone(&status.revision),
+            &inputs.vocabulary,
+            crate::graph_writer::Trail {
+                sink: Arc::clone(&reload_sink),
+                append_bound: opts.bound,
+                host: "h".into(),
+                socket: "s".into(),
+                euid,
+                session_ids: Arc::clone(&session_ids),
+                au3_1: au3_1.clone(),
+            },
         );
+        let (control, committer) = writer.control();
+        let committer = maknae_launch_gate::AbortOnDrop::spawn(committer);
+        let desired = Arc::new(
+            crate::desired::Desired::open(Box::new(control), 1).expect("the control layer opens"),
+        );
+        desired.serve();
         let tasks = Arc::new(
             match opts.task_blobs {
                 Some(blobs) => crate::task::TaskStore::open(
@@ -24522,35 +25534,25 @@ mod reload_fixture {
             crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
         );
         let fixed = Arc::new(crate::desired::link::Fixed(opts.dials));
+        let crls = Arc::new(Crls::default());
+        let revocation = revocation(&crls);
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
             Arc::clone(&tasks),
             Arc::clone(&view),
             Arc::clone(&fixed) as _,
             crate::desired::status::Notes::channel().0,
+            Arc::clone(&revocation.crl),
         ));
         links.dial(fixed);
         let reloader = Arc::new(Reloader {
-            dir: booted.dir,
-            key: booted.key,
+            writer,
             authorizer,
             label: "UNCLASSIFIED".into(),
             vocabulary: inputs.vocabulary,
-            revision: Arc::clone(&status.revision),
             lock: tokio::sync::Mutex::new(()),
-            sink: Arc::new(ReloadSink {
-                inner: sink,
-                fail_identity: std::sync::atomic::AtomicBool::new(false),
-                fail_baseline: std::sync::atomic::AtomicBool::new(false),
-                stall: std::sync::Mutex::new(never),
-                stalled: std::sync::atomic::AtomicUsize::new(0),
-                store: dir.join("state").join(STORE_FILE),
-                seen: std::sync::Mutex::default(),
-                refuse: std::sync::Mutex::new(None),
-                delay: opts.delay,
-                drain: std::sync::Mutex::new(Some(drain.subscribe())),
-            }),
-            session_ids: Arc::new(SessionIds::new()),
+            sink: reload_sink,
+            session_ids,
             host: "h".into(),
             socket: "s".into(),
             euid,
@@ -24558,7 +25560,6 @@ mod reload_fixture {
             identity: status.identity.clone(),
             stopping: tokio::sync::watch::channel(false).0,
             append_bound: opts.bound,
-            persisted: std::sync::RwLock::new(graph),
             config_dir: dir.clone(),
             files: crate::boot::read_files_as_owner,
             env: Arc::new(opts.env),
@@ -24597,7 +25598,10 @@ mod reload_fixture {
             release_resolved: std::sync::Mutex::new(None),
             held_stage: opts.held_stage,
             held_between: std::sync::Mutex::new(None),
+            before_commit: std::sync::Mutex::new(None),
             web: None,
+            revocation: Arc::clone(&revocation),
+            liveness: Default::default(),
         });
         boot_control(
             &reloader.links,
@@ -24613,6 +25617,9 @@ mod reload_fixture {
         .unwrap();
         Fx {
             _guard: Guard(owned),
+            _committer: committer,
+            crls,
+            _fetching: maknae_launch_gate::AbortOnDrop::spawn(revocation.follow(None)),
             dir,
             reloader,
             status,
@@ -24620,6 +25627,901 @@ mod reload_fixture {
             gate: opts.gate,
             sessions: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod graph_writer_tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::reload_fixture::*;
+    use super::*;
+    use crate::desired::{ControlSource, ControlStore, Initiator};
+    use crate::task::{CutCause, CutLog, NewCut, TaskObjectForTest};
+    use crate::task_store::StoreError;
+    use maknae_config::{BindingEntry, LiveEdit};
+    use maknae_proto::TaskId;
+    use tokio::sync::Notify;
+
+    const HOBI_UID: u32 = 2001;
+    const JIN_UID: u32 = 2002;
+    const TASKER: u32 = 1002;
+    const CONTAIN_AND_RELEASE: &str = "schema_version: 1\nroles:\n  admin:\n    allow:\n      - \"admin.contain\"\n      - \"admin.release\"\n";
+
+    async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), f)
+            .await
+            .expect("finished within its bound")
+    }
+
+    fn cut(n: u8, by: Initiator) -> NewCut {
+        NewCut {
+            run: maknae_proto::desired::TaskRun {
+                task: TaskId([n; 16]),
+                run: 1,
+            },
+            agent: maknae_config::AgentId::parse("hobi").unwrap(),
+            cause: CutCause::Close(maknae_proto::TaskClose::Stopped),
+            by,
+        }
+    }
+
+    async fn store(fx: &Fx, n: u8) -> Result<(), StoreError> {
+        let desired = Arc::clone(&fx.reloader.desired);
+        let cut = cut(n, Initiator::Kernel);
+        tokio::task::spawn_blocking(move || desired.store(&[cut]))
+            .await
+            .unwrap()
+    }
+
+    fn stored(fx: &Fx) -> maknae_graph::graph::Graph {
+        let key = WrappingKey::new(
+            maknae_vault::graph_key_from_bytes(&[0x5a; 32])
+                .unwrap()
+                .into_zeroizing(),
+        );
+        maknae_graph::format::decode_stored_compiled(
+            &maknae_state::envelope::open(&fx.store_bytes(), &key).unwrap(),
+            maknae_graph::record::GraphSpace::Kernel,
+            &maknae_graph::kernel::SCHEMA,
+        )
+        .unwrap()
+        .0
+    }
+
+    fn control(fx: &Fx) -> maknae_graph::control::ControlLayer {
+        maknae_graph::identity::extract(&stored(fx))
+            .unwrap()
+            .control
+    }
+
+    fn holds(fx: &Fx, n: u8) -> bool {
+        control(fx).cuts.contains_key(&[n; 16])
+    }
+
+    fn contained(fx: &Fx, uid: u32) -> bool {
+        let sync = maknae_graph::identity::extract(&stored(fx))
+            .unwrap()
+            .sync
+            .unwrap();
+        sync.live.contains(&format!("{{\"uid\":{uid}}}"))
+    }
+
+    /// The writer, the shared revision and the store agree, and the next live edit commits.
+    async fn agreed(fx: &Fx, next: u32) {
+        let on_disk = stored(fx).revision();
+        assert_eq!(fx.reloader.writer.base().1, on_disk, "the writer's base");
+        assert_eq!(fx.status_revision(), on_disk, "the shared revision");
+        assert_eq!(
+            fx.live_edit(LiveEdit::Contain(BindingEntry::Uid(next)))
+                .await,
+            LiveApplied::Committed {
+                revision: on_disk + 1
+            }
+        );
+        assert!(contained(fx, next));
+    }
+
+    fn gate() -> (Arc<Notify>, Arc<Notify>) {
+        (Arc::new(Notify::new()), Arc::new(Notify::new()))
+    }
+
+    fn signed() -> maknae_proto::SignedTask {
+        maknae_proto::SignedTask {
+            task: maknae_proto::TaskObject::for_test("hobi", TASKER),
+            signature: maknae_proto::TaskSignature {
+                alg: "test".into(),
+                leaf: maknae_proto::Bytes::new(vec![1].into()),
+                chain: Vec::new(),
+                sig: maknae_proto::Bytes::new(vec![2].into()),
+            },
+        }
+    }
+
+    fn working(fx: &Fx) -> TaskId {
+        let id = fx
+            .reloader
+            .tasks
+            .insert_for_test(signed(), HOBI_UID)
+            .task
+            .task_id;
+        fx.reloader.tasks.start_for_test(&id);
+        id
+    }
+
+    fn record_on_disk(
+        blobs: &crate::task_store::MemTaskBlobs,
+        id: &TaskId,
+    ) -> crate::task_store::TaskRecord {
+        let b = blobs.records()[&crate::task_store::name_of(id)].clone();
+        ciborium::from_reader(b.as_slice()).unwrap()
+    }
+
+    fn on_disk(blobs: &crate::task_store::MemTaskBlobs, id: &TaskId) -> maknae_proto::TaskState {
+        record_on_disk(blobs, id).state
+    }
+
+    fn intents(fx: &Fx) -> Vec<String> {
+        fx.seen()
+            .into_iter()
+            .filter(|s| s.action == GRAPH_TRANSITION_ACTION)
+            .map(|s| s.reason)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_is_stamped_with_the_stores_revision_and_a_persons_stop_through_it() {
+        let fx = fixture("writer-stamp", CONTAIN_AND_RELEASE, Some(ROOT_ADMIN)).await;
+        let desired = Arc::clone(&fx.reloader.desired);
+        let opened = fx.reloader.writer.base().1;
+        assert!(opened > 0);
+        assert_eq!(desired.since(), opened, "the revision at open");
+        agreed(&fx, 4242).await;
+        assert_eq!(desired.since(), opened, "an identity commit stamps nothing");
+        let tasks = Arc::clone(&fx.reloader.tasks);
+        let stop = desired.stop_person(
+            &tasks,
+            &crate::enrollment::FixedEnrollment(Default::default()),
+            TASKER,
+            &[],
+            Duration::from_secs(60),
+            Initiator::Person,
+            &crate::desired::wall_ms,
+        );
+        assert_eq!(stop.through, opened);
+        let committing = Arc::clone(&desired);
+        tokio::task::spawn_blocking(move || committing.store(&[]))
+            .await
+            .unwrap()
+            .unwrap();
+        let committed = fx.reloader.writer.base().1;
+        assert_eq!(stored(&fx).revision(), committed);
+        assert!(committed > stop.through);
+        assert_eq!(desired.since(), committed);
+        assert_eq!(
+            control(&fx).person_stops.get(&TASKER).map(|p| p.through),
+            Some(stop.through)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_boot_sweeps_cut_is_stored_before_any_listener_serves() {
+        let blobs = crate::task_store::MemTaskBlobs::default();
+        let id = {
+            let tasks = crate::task::TaskStore::open(
+                Box::new(blobs.clone()),
+                Arc::new(crate::task_store::SystemClock),
+            )
+            .unwrap();
+            let id = tasks.insert_for_test(signed(), HOBI_UID).task.task_id;
+            tasks.start_for_test(&id);
+            id
+        };
+        let fx = fixture_with(
+            "writer-boot-sweep",
+            Opts {
+                task_blobs: Some(blobs.clone()),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let reopened = crate::task::TaskStore::open(
+            Box::new(blobs.clone()),
+            Arc::new(crate::task_store::SystemClock),
+        )
+        .unwrap();
+        assert!(reopened.record(&id).unwrap().close.is_some(), "swept");
+        assert!(control(&fx).cuts.contains_key(&id.0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_identity_writer_keeps_a_control_commit_that_lands_while_it_works_a_live_edit() {
+        let fx = fixture("writer-live", CONTAIN_AND_RELEASE, Some(ROOT_ADMIN)).await;
+        let (reached, go) = gate();
+        *fx.reloader.before_commit.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go)));
+        let edit = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            async move {
+                reloader
+                    .live_edit(LiveRequest {
+                        op: crate::containment::LiveOp::Edit(LiveEdit::Contain(BindingEntry::Uid(
+                            4242,
+                        ))),
+                        who: maknae_state::store::LiveInitiator::Operator,
+                        check: crate::containment::LiveCheck::Contain {
+                            target: 4242,
+                            requester: 0,
+                        },
+                        note: crate::containment::LiveNote::none(),
+                        authorized: None,
+                    })
+                    .await
+            }
+        });
+        let mut edit = edit;
+        tokio::select! {
+            () = bounded(reached.notified()) => {}
+            done = &mut edit => panic!("the edit ended before its commit: {done:?}"),
+        }
+        store(&fx, 1).await.unwrap();
+        go.notify_one();
+        assert!(matches!(
+            bounded(edit).await.unwrap(),
+            Ok(LiveApplied::Committed { .. })
+        ));
+        assert!(holds(&fx, 1) && contained(&fx, 4242));
+        agreed(&fx, 4343).await;
+        assert!(holds(&fx, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_identity_writer_keeps_a_control_commit_that_lands_while_it_works_an_accept() {
+        let one = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
+        let two = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n  - name: other\n    endpoint: https://other.example.test/v1\n    models: [n]\n";
+        let fx = Fx::with_baseline_yaml("writer-accept", one).await;
+        let accepted_before = fx.stored().unwrap().sha256;
+        fx.write_yaml_principal(4242, two);
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "live");
+        let (reached, go) = gate();
+        *fx.reloader.before_commit.lock().unwrap() = Some((Arc::clone(&reached), Arc::clone(&go)));
+        let accept = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            let hash = shown.hash.clone();
+            async move { BaselineOps::accept(reloader.as_ref(), &hash).await }
+        });
+        bounded(reached.notified()).await;
+        store(&fx, 1).await.unwrap();
+        go.notify_one();
+        assert!(matches!(
+            bounded(accept).await.unwrap(),
+            AcceptAnswer::View {
+                corrective: None,
+                ..
+            }
+        ));
+        assert!(holds(&fx, 1));
+        assert_ne!(
+            fx.stored().unwrap().sha256,
+            accepted_before,
+            "the accept is stored"
+        );
+        agreed(&fx, 4343).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_identity_writer_keeps_a_control_commit_that_lands_while_it_works_an_unchanged_reload(
+    ) {
+        let (release, load_gate) = std::sync::mpsc::channel::<()>();
+        let fx = fixture_with(
+            "writer-unchanged",
+            Opts {
+                load_gate: Some(load_gate),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        *fx.reloader.load_entered.lock().unwrap() = Some(entered_tx);
+        let reload = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            async move { reloader.run().await }
+        });
+        bounded(tokio::task::spawn_blocking(move || entered.recv()))
+            .await
+            .unwrap()
+            .unwrap();
+        store(&fx, 1).await.unwrap();
+        release.send(()).unwrap();
+        let applied = bounded(reload).await.unwrap().unwrap();
+        assert!(!applied.persisted, "{applied:?}");
+        assert!(holds(&fx, 1));
+        agreed(&fx, 4343).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_identity_writer_keeps_a_control_commit_that_lands_while_it_works_a_removing_reload(
+    ) {
+        let (release, load_gate) = std::sync::mpsc::channel::<()>();
+        let fx = fixture_with(
+            "writer-removing",
+            Opts {
+                load_gate: Some(load_gate),
+                ..Opts::default()
+            },
+        )
+        .await;
+        fx.baseline()
+            .set_hosts(crate::test_fixtures::HOBI_AND_JIN_HOSTS);
+        fx.write_agent("hobi", "hobi-svc", HOBI_UID, "user");
+        fx.write_agent("jin", "jin-svc", JIN_UID, "user");
+        release.send(()).unwrap();
+        assert!(bounded(fx.reloader.run()).await.unwrap().persisted);
+        let mut jins = signed();
+        jins.task = maknae_proto::TaskObject::for_test("jin", TASKER);
+        let task = fx
+            .reloader
+            .tasks
+            .insert_for_test(jins, JIN_UID)
+            .task
+            .task_id;
+        fx.reloader.tasks.start_for_test(&task);
+        let kept = NewCut {
+            run: maknae_proto::desired::TaskRun { task, run: 1 },
+            agent: maknae_config::AgentId::parse("jin").unwrap(),
+            ..cut(0, Initiator::Kernel)
+        };
+        let view: Arc<dyn crate::enrollment::EnrollmentView> = Arc::new(
+            crate::enrollment::SnapshotEnrollment(Arc::clone(&fx.reloader.authorizer)),
+        );
+        let _refresher = maknae_launch_gate::AbortOnDrop::spawn(
+            Arc::clone(&fx.reloader.desired).run(Arc::clone(&fx.reloader.tasks), view),
+        );
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        *fx.reloader.load_entered.lock().unwrap() = Some(entered_tx);
+        fx.remove_enrollment("hobi");
+        let reload = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            async move { reloader.run().await }
+        });
+        bounded(tokio::task::spawn_blocking(move || entered.recv()))
+            .await
+            .unwrap()
+            .unwrap();
+        let desired = Arc::clone(&fx.reloader.desired);
+        tokio::task::spawn_blocking(move || desired.store(&[kept]))
+            .await
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+        assert!(bounded(reload).await.unwrap().unwrap().persisted);
+        let desired = Arc::clone(&fx.reloader.desired);
+        bounded(async {
+            while desired.layer().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(control(&fx).cuts.contains_key(&task.0));
+        assert!(
+            !maknae_graph::identity::extract(&stored(&fx))
+                .unwrap()
+                .layer
+                .agents
+                .iter()
+                .any(|(id, _)| id == "hobi"),
+            "the removal is stored"
+        );
+        agreed(&fx, 4343).await;
+    }
+
+    fn checkpoint(r: &AuditRecord) -> bool {
+        r.action == CHECKPOINT_ACTION
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_control_commit_held_inside_its_store_call_leaves_the_runtime_serving() {
+        let fx = fixture("writer-off-runtime", AUTHZ, None).await;
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        fx.reloader
+            .sink
+            .hold_thread_when(is_transition, entered_tx, held);
+        let desired = Arc::clone(&fx.reloader.desired);
+        let stored =
+            tokio::task::spawn_blocking(move || desired.store(&[cut(1, Initiator::Kernel)]));
+        entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (elapsed, by) = tokio::sync::oneshot::channel::<()>();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            let _ = elapsed.send(());
+        });
+        let served = tokio::select! {
+            served = tokio::spawn(async {}) => served.is_ok(),
+            _ = by => false,
+        };
+        release.send(()).unwrap();
+        assert!(served, "a task was run while the commit was held");
+        bounded(stored).await.unwrap().unwrap();
+        assert!(holds(&fx, 1));
+        drop(timer);
+    }
+
+    /// Ends `writer` once the first record `when` matches is held.
+    async fn dropped_at<T: std::fmt::Debug>(
+        fx: &Fx,
+        mut writer: tokio::task::JoinHandle<T>,
+        when: fn(&AuditRecord) -> bool,
+    ) {
+        fx.reloader.sink.stall_when(when);
+        let held = async {
+            while fx
+                .reloader
+                .sink
+                .stalled
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = bounded(held) => {}
+            done = &mut writer => panic!("the writer ended before the held record: {done:?}"),
+        }
+        writer.abort();
+        assert!(bounded(writer).await.unwrap_err().is_cancelled());
+        fx.reloader.sink.stall_when(never);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_edit_dropped_after_its_persist_leaves_the_writer_at_the_stores_revision() {
+        let fx = fixture("writer-live-dropped", CONTAIN_AND_RELEASE, Some(ROOT_ADMIN)).await;
+        let before = stored(&fx).revision();
+        let edit = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            async move {
+                reloader
+                    .live_edit(LiveRequest {
+                        op: crate::containment::LiveOp::Edit(LiveEdit::Contain(BindingEntry::Uid(
+                            4242,
+                        ))),
+                        who: maknae_state::store::LiveInitiator::Operator,
+                        check: crate::containment::LiveCheck::Contain {
+                            target: 4242,
+                            requester: 0,
+                        },
+                        note: crate::containment::LiveNote::none(),
+                        authorized: None,
+                    })
+                    .await
+            }
+        });
+        dropped_at(&fx, edit, checkpoint).await;
+        assert_eq!(stored(&fx).revision(), before + 1);
+        assert!(contained(&fx, 4242));
+        agreed(&fx, 4343).await;
+        store(&fx, 1).await.unwrap();
+        assert!(holds(&fx, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accept_dropped_after_its_persist_leaves_the_writer_at_the_stores_revision() {
+        let one = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
+        let two = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n  - name: other\n    endpoint: https://other.example.test/v1\n    models: [n]\n";
+        let fx = Fx::with_baseline_yaml("writer-accept-dropped", one).await;
+        let accepted_before = fx.stored().unwrap().sha256;
+        fx.write_yaml_principal(4242, two);
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "live");
+        let accept = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            let hash = shown.hash.clone();
+            async move { BaselineOps::accept(reloader.as_ref(), &hash).await }
+        });
+        dropped_at(&fx, accept, checkpoint).await;
+        assert_ne!(fx.stored().unwrap().sha256, accepted_before);
+        agreed(&fx, 4343).await;
+        store(&fx, 1).await.unwrap();
+        assert!(holds(&fx, 1));
+    }
+
+    fn is_identity_report(r: &AuditRecord) -> bool {
+        r.action == GRAPH_IDENTITY_ACTION && r.graph.is_none()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_accept_dropped_after_its_install_applies_by_restart() {
+        let opts = Opts {
+            bindings: None,
+            ..Opts::default()
+        };
+        let fx = fixture_with("accept-dropped-installed", opts).await;
+        let uid = nix::unistd::geteuid().as_raw().wrapping_add(1);
+        fx.write_yaml_principal(uid, "");
+        let shown = fx.show().await;
+        assert_eq!(shown.apply, "live");
+        let accept = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            let hash = shown.hash.clone();
+            async move { BaselineOps::accept(reloader.as_ref(), &hash).await }
+        });
+        dropped_at(&fx, accept, is_identity_report).await;
+        assert_eq!(
+            maknae_authz_basic::Baseline::principal(fx.composition().baseline()).uid,
+            uid
+        );
+        assert_eq!(fx.drain(), Drain::Applied);
+        assert!(matches!(
+            crate::handler::after_drain(ServeOutcome::GracefulShutdown, fx.drain()),
+            ServeOutcome::ApplyByRestart
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_stored_while_a_reload_holds_the_turn_does_not_wait_for_it() {
+        let (release, load_gate) = std::sync::mpsc::channel::<()>();
+        let fx = fixture_with(
+            "writer-turn",
+            Opts {
+                load_gate: Some(load_gate),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        *fx.reloader.load_entered.lock().unwrap() = Some(entered_tx);
+        let reload = tokio::spawn({
+            let reloader = Arc::clone(&fx.reloader);
+            async move { reloader.run().await }
+        });
+        bounded(tokio::task::spawn_blocking(move || entered.recv()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            fx.reloader.lock.try_lock().is_err(),
+            "the reload holds the turn"
+        );
+        let (returned, stored_back) = tokio::sync::oneshot::channel();
+        let desired = Arc::clone(&fx.reloader.desired);
+        std::thread::spawn(move || {
+            let _ = returned.send(desired.store(&[cut(1, Initiator::Kernel)]));
+        });
+        bounded(stored_back).await.unwrap().unwrap();
+        assert!(holds(&fx, 1));
+        release.send(()).unwrap();
+        bounded(reload).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_published_but_not_synced_swaps_the_graph_and_leaves_the_record_working() {
+        let blobs = crate::task_store::MemTaskBlobs::default();
+        let fx = fixture_with(
+            "writer-unsynced",
+            Opts {
+                task_blobs: Some(blobs.clone()),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let id = working(&fx);
+        let before = fx.reloader.writer.base().1;
+        fx.reloader.writer.dir_for_test().fail_next_directory_sync();
+        let refused = fx
+            .on_tasks(move |t| t.stop(&id, &maknae_proto::Tasker::Uid(TASKER)))
+            .await;
+        assert!(
+            matches!(&refused, Err(crate::task::TaskRefusal::Store(why)) if why.contains("may not survive a crash")),
+            "{refused:?}"
+        );
+        assert_eq!(fx.reloader.writer.base().1, before + 1);
+        assert_eq!(stored(&fx).revision(), before + 1);
+        assert_eq!(on_disk(&blobs, &id), maknae_proto::TaskState::Working);
+        assert!(fx.reloader.desired.layer().is_some(), "not saved");
+        store(&fx, 2).await.unwrap();
+        assert_eq!(stored(&fx).revision(), before + 2);
+        assert!(holds(&fx, 2) && control(&fx).cuts.contains_key(&id.0));
+        fx.on_tasks(move |t| t.stop(&id, &maknae_proto::Tasker::Uid(TASKER)))
+            .await
+            .unwrap();
+        assert!(record_on_disk(&blobs, &id).close.is_some(), "stopped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_stored_while_a_save_is_committing_is_never_lost() {
+        let fx = Fx::with_baseline("writer-held-save").await;
+        store(&fx, 1).await.unwrap();
+        let (entered, release) = gate();
+        fx.reloader
+            .writer
+            .hold_next_save(Arc::clone(&entered), Arc::clone(&release));
+        let held = tokio::spawn({
+            let fx_desired = Arc::clone(&fx.reloader.desired);
+            async move {
+                tokio::task::spawn_blocking(move || fx_desired.store(&[cut(2, Initiator::Kernel)]))
+                    .await
+                    .unwrap()
+            }
+        });
+        bounded(entered.notified()).await;
+        let (returned, later) = tokio::sync::oneshot::channel();
+        let desired = Arc::clone(&fx.reloader.desired);
+        std::thread::spawn(move || {
+            let _ = returned.send(desired.store(&[cut(3, Initiator::Kernel)]));
+        });
+        release.notify_one();
+        bounded(held).await.unwrap().unwrap();
+        bounded(later).await.unwrap().unwrap();
+        let stored = control(&fx);
+        assert!([1, 2, 3]
+            .iter()
+            .all(|n| stored.cuts.contains_key(&[*n; 16])));
+        assert!(stored.cuts.values().all(|c| c.ordinal <= stored.ordinal));
+        let again = reopened(&fx).await;
+        assert_eq!(again.stored_cuts().len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_stored_while_a_save_is_committing_is_never_lost_beside_a_retirement() {
+        let fx = Fx::with_baseline("writer-held-retire").await;
+        store(&fx, 1).await.unwrap();
+        assert!(holds(&fx, 1));
+        let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&fx.reloader.authorizer));
+        let (entered, release) = gate();
+        fx.reloader
+            .writer
+            .hold_next_save(Arc::clone(&entered), Arc::clone(&release));
+        fx.reloader.desired.refresh(&fx.reloader.tasks, &view);
+        assert!(fx.reloader.desired.stored_cuts().is_empty(), "retired");
+        let saving = {
+            let desired = Arc::clone(&fx.reloader.desired);
+            tokio::task::spawn_blocking(move || desired.save())
+        };
+        bounded(entered.notified()).await;
+        let (returned, later) = tokio::sync::oneshot::channel();
+        let desired = Arc::clone(&fx.reloader.desired);
+        std::thread::spawn(move || {
+            let _ = returned.send(desired.store(&[cut(2, Initiator::Kernel)]));
+        });
+        release.notify_one();
+        bounded(saving).await.unwrap().unwrap();
+        bounded(later).await.unwrap().unwrap();
+        assert!(!holds(&fx, 1), "the retired cut is not back");
+        assert!(holds(&fx, 2));
+        let again = reopened(&fx).await;
+        assert_eq!(again.stored_cuts().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_waiting_when_the_committer_stops_is_refused_and_so_is_every_later_one() {
+        let fx = fixture("writer-stopped", AUTHZ, None).await;
+        let (control, committer) = fx.reloader.writer.control();
+        let control = Arc::new(control);
+        let commit = |control: Arc<crate::graph_writer::GraphControl<_>>| {
+            let (done, answer) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || done.send(control.commit()));
+            answer
+        };
+        let waiting = commit(Arc::clone(&control));
+        bounded(async {
+            while control.waiting_for_test() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        drop(committer);
+        let stopped = "the control store's committer has stopped";
+        let r = bounded(waiting).await.unwrap();
+        assert!(
+            matches!(&r, Err(StoreError::Io(m)) if m == stopped),
+            "{r:?}"
+        );
+        let r = bounded(commit(control)).await.unwrap();
+        assert!(
+            matches!(&r, Err(StoreError::Io(m)) if m == stopped),
+            "{r:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_asked_once_the_writer_is_gone_is_refused_and_the_committer_answers_the_next()
+    {
+        let fx = fixture("writer-gone", AUTHZ, None).await;
+        let (control, committer) = fx.reloader.writer.control();
+        let _committer = maknae_launch_gate::AbortOnDrop::spawn(committer);
+        let writer = Arc::downgrade(&fx.reloader.writer);
+        drop(fx);
+        bounded(async {
+            while writer.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let control = Arc::new(control);
+        for n in 0..2 {
+            let control = Arc::clone(&control);
+            let r = bounded(tokio::task::spawn_blocking(move || control.commit()))
+                .await
+                .unwrap();
+            assert!(
+                matches!(&r, Err(StoreError::Io(m)) if m == "the graph writer is gone"),
+                "commit {n}: {r:?}"
+            );
+        }
+    }
+
+    /// A second `Desired` over the store the fixture's writer holds.
+    async fn reopened(fx: &Fx) -> Arc<crate::desired::Desired> {
+        let (control, _committer) = fx.reloader.writer.control();
+        let opened = crate::desired::Desired::open(Box::new(control), 2).unwrap();
+        Arc::new(opened)
+    }
+
+    /// Takes its cuts into the refresher, and has them saved, before it stores them.
+    struct RefreshFirst {
+        desired: Arc<crate::desired::Desired>,
+        tasks: std::sync::OnceLock<std::sync::Weak<crate::task::TaskStore>>,
+        view: Arc<dyn crate::enrollment::EnrollmentView>,
+    }
+
+    impl CutLog for RefreshFirst {
+        fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+            let tasks = self.tasks.get().and_then(std::sync::Weak::upgrade).unwrap();
+            self.desired.refresh(&tasks, &*self.view);
+            self.desired.save()?;
+            self.desired.store(cuts)
+        }
+
+        fn reported(&self, agent: &maknae_config::AgentId, task: TaskId) {
+            self.desired.reported(agent, task);
+        }
+
+        fn stops_person(&self, uid: u32, since: u64) -> bool {
+            self.desired.stops_person(uid, since)
+        }
+
+        fn stop_person(
+            &self,
+            tasks: &crate::task::TaskStore,
+            view: &dyn crate::enrollment::EnrollmentView,
+            uid: u32,
+            cuts: &[NewCut],
+            life: Duration,
+            by: crate::desired::Initiator,
+        ) -> crate::desired::PersonStop {
+            self.desired
+                .stop_person(tasks, view, uid, cuts, life, by, &crate::desired::wall_ms)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_transition_of_a_stop_all_is_the_persons_and_the_graph_holds_it_all_when_the_reply_goes_out(
+    ) {
+        let fx = Fx::with_baseline("writer-stop-all").await;
+        let (a, b) = (working(&fx), working(&fx));
+        let from = intents(&fx).len();
+        let (tasks, log) = (
+            Arc::clone(&fx.reloader.tasks),
+            Arc::clone(&fx.reloader.desired),
+        );
+        let all = tokio::task::spawn_blocking(move || {
+            tasks.stop_all_of(
+                &*log,
+                &crate::enrollment::FixedEnrollment(Default::default()),
+                TASKER,
+                Initiator::Person,
+                Duration::from_secs(60),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(all.stopped, 2);
+        let layer = control(&fx);
+        assert!(layer.cuts.contains_key(&a.0) && layer.cuts.contains_key(&b.0));
+        assert!(layer.person_stops.contains_key(&TASKER));
+        let said = intents(&fx)[from..].to_vec();
+        assert!(!said.is_empty());
+        assert!(
+            said.iter().all(|r| r == "intent recorded (person)"),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_persons_cut_taken_in_by_the_refresher_first_is_still_a_person_transition() {
+        let fx = Fx::with_baseline("writer-refresh-first").await;
+        let log = Arc::new(RefreshFirst {
+            desired: Arc::clone(&fx.reloader.desired),
+            tasks: std::sync::OnceLock::new(),
+            view: Arc::new(crate::enrollment::SnapshotEnrollment(Arc::clone(
+                &fx.reloader.authorizer,
+            ))),
+        });
+        let tasks = Arc::new(
+            crate::task::TaskStore::new().with_cut_log(Arc::clone(&log) as Arc<dyn CutLog>),
+        );
+        log.tasks.set(Arc::downgrade(&tasks)).unwrap();
+        let id = tasks.insert_for_test(signed(), HOBI_UID).task.task_id;
+        tasks.start_for_test(&id);
+        let from = intents(&fx).len();
+        let stopping = Arc::clone(&tasks);
+        tokio::task::spawn_blocking(move || stopping.stop(&id, &maknae_proto::Tasker::Uid(TASKER)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(intents(&fx)[from..], ["intent recorded (person)"]);
+        assert!(control(&fx).cuts.contains_key(&id.0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_persons_own_stop_is_a_person_transition_and_a_lapse_is_the_kernels() {
+        let fx = Fx::with_baseline("writer-initiators").await;
+        let stopped = working(&fx);
+        let lapsed = working(&fx);
+        let from = intents(&fx).len();
+        fx.on_tasks(move |t| t.stop(&stopped, &maknae_proto::Tasker::Uid(TASKER)))
+            .await
+            .unwrap();
+        let nobody = crate::enrollment::FixedEnrollment(Default::default());
+        fx.reloader.tasks.mark_unenrolled(&nobody);
+        fx.on_tasks(|t| t.close_all_due()).await;
+        assert_eq!(
+            intents(&fx)[from..],
+            ["intent recorded (person)", "intent recorded (kernel)"]
+        );
+        let cuts = control(&fx).cuts;
+        assert!(cuts.contains_key(&stopped.0) && cuts.contains_key(&lapsed.0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_is_one_transition_with_its_intent_before_its_persist_and_its_task_record_after()
+    {
+        let blobs = crate::task_store::MemTaskBlobs::default();
+        let fx = fixture_with(
+            "writer-order",
+            Opts {
+                task_blobs: Some(blobs.clone()),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let id = working(&fx);
+        let before = fx.store_sha();
+        let from = fx.seen().len();
+        blobs.slow(Some(Duration::from_secs(5)));
+        let stopping = tokio::spawn({
+            let tasks = Arc::clone(&fx.reloader.tasks);
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    tasks.stop(&id, &maknae_proto::Tasker::Uid(TASKER))
+                })
+                .await
+                .unwrap()
+            }
+        });
+        let stalled = blobs.clone();
+        bounded(tokio::task::spawn_blocking(move || stalled.await_stalls(1)))
+            .await
+            .unwrap();
+        let seen: Vec<(String, bool)> = fx.seen()[from..]
+            .iter()
+            .map(|s| (s.action.clone(), s.store == before))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (GRAPH_TRANSITION_ACTION.to_string(), true),
+                (CHECKPOINT_ACTION.to_string(), false),
+            ],
+            "the intent, the store, its checkpoint, then the record's write"
+        );
+        assert_eq!(on_disk(&blobs, &id), maknae_proto::TaskState::Working);
+        blobs.slow(None);
+        bounded(stopping).await.unwrap().unwrap();
+        assert!(record_on_disk(&blobs, &id).close.is_some(), "stopped");
+        assert_eq!(fx.seen().len(), from + 2, "one transition");
     }
 }
 
@@ -24741,7 +26643,7 @@ mod baseline_accept_tests {
         fx.write_yaml(SECRET, "");
         let shown = fx.show().await;
         assert_eq!(shown.apply, "restart");
-        fx.reloader.dir.fail_next_mirror_publish();
+        fx.reloader.writer.dir_for_test().fail_next_mirror_publish();
         let view = accepted(fx.accept(&shown.hash).await);
         assert_eq!(
             (view.state.as_str(), view.apply.as_str()),
@@ -24753,7 +26655,7 @@ mod baseline_accept_tests {
             fx.reloader.sync.lines(),
             ["unsynced=0", "conflict=0", "mirror=stale"]
         );
-        let revision = fx.reloader.revision.load(AtomicOrdering::Acquire);
+        let revision = fx.reloader.writer.base().1;
         assert!(
             fx.seen().iter().any(|s| s.action == GRAPH_SYNC_ACTION
                 && s.reason.starts_with("mirror render failed: publish: ")
@@ -25501,7 +27403,7 @@ mod baseline_accept_tests {
         let fx = Fx::with_baseline("sync-fails").await;
         write_live(&fx);
         let shown = fx.show().await;
-        fx.reloader.dir.fail_next_directory_sync();
+        fx.reloader.writer.dir_for_test().fail_next_directory_sync();
         let view = accepted(fx.accept(&shown.hash).await);
         assert_eq!(view.apply, "restart");
         assert_eq!(fx.drain(), Drain::Applied);
@@ -25571,7 +27473,7 @@ mod baseline_accept_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_is_refused_unless_the_drain_is_serving() {
         let fx = Fx::with_core("reload-drain", &unclassified()).await;
-        let revision = fx.reloader.revision.load(AtomicOrdering::Acquire);
+        let revision = fx.reloader.writer.base().1;
         for state in [Drain::Begun, Drain::Applied, Drain::Failed] {
             fx.reloader.drain.send_replace(state);
             assert_eq!(
@@ -25582,7 +27484,7 @@ mod baseline_accept_tests {
                 Some(crate::reload::Refusal::Shutdown),
                 "{state:?}"
             );
-            assert_eq!(fx.reloader.revision.load(AtomicOrdering::Acquire), revision);
+            assert_eq!(fx.reloader.writer.base().1, revision);
         }
         fx.reloader.drain.send_replace(Drain::Serving);
         assert!(
@@ -25877,13 +27779,14 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_over_a_graph_without_a_baseline_is_refused() {
         let fx = Fx::with_baseline("no-baseline").await;
-        let current = fx.reloader.persisted.read().unwrap().clone();
+        let current = fx.reloader.writer.base().0;
         let e = maknae_graph::identity::extract(&current).unwrap();
         let vocab = &fx.reloader.vocabulary;
         let bare = maknae_graph::identity::build(
             &e.layer,
             None,
             e.sync.as_ref(),
+            &maknae_graph::control::ControlLayer::default(),
             &vocab.persisted,
             vocab.digest,
             current.revision(),
@@ -25903,13 +27806,14 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_over_a_graph_without_a_sync_base_is_refused() {
         let fx = Fx::with_baseline("no-sync-base").await;
-        let current = fx.reloader.persisted.read().unwrap().clone();
+        let current = fx.reloader.writer.base().0;
         let e = maknae_graph::identity::extract(&current).unwrap();
         let vocab = &fx.reloader.vocabulary;
         let bare = maknae_graph::identity::build(
             &e.layer,
             e.baseline.as_ref(),
             None,
+            &maknae_graph::control::ControlLayer::default(),
             &vocab.persisted,
             vocab.digest,
             current.revision(),
@@ -25931,7 +27835,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_whose_baseline_differs_from_the_store_is_refused_as_a_baseline_change() {
         let fx = Fx::with_baseline("baseline-mismatch").await;
-        let current = fx.reloader.persisted.read().unwrap().clone();
+        let current = fx.reloader.writer.base().0;
         let e = maknae_graph::identity::extract(&current).unwrap();
         let mut other = e.baseline.clone().unwrap();
         other.sections.insert("lake".into(), "{}".into());
@@ -25940,6 +27844,7 @@ mod reload_tests {
             &e.layer,
             Some(&other),
             e.sync.as_ref(),
+            &maknae_graph::control::ControlLayer::default(),
             &vocab.persisted,
             vocab.digest,
             current.revision(),
@@ -25965,7 +27870,7 @@ mod reload_tests {
         let fx = Fx::with_baseline("replaced-graph").await;
         fx.write_bindings(ROOT_ADMIN_OTHER);
         assert!(bounded(fx.reloader.run()).await.unwrap().persisted);
-        assert_eq!(fx.reloader.persisted.read().unwrap().revision(), 2);
+        assert_eq!(fx.reloader.writer.base().0.revision(), 2);
         let again = bounded(fx.reloader.run()).await.unwrap();
         assert!(!again.persisted, "{again:?}");
     }
@@ -26298,6 +28203,39 @@ mod reload_tests {
     }
 
     #[tokio::test]
+    async fn a_reload_that_removes_an_agent_drops_its_last_seen_time_and_keeps_the_others() {
+        let fx = fixture("liveness_pruned", AUTHZ, Some(ROOT_ADMIN)).await;
+        fx.baseline()
+            .set_hosts(crate::test_fixtures::HOBI_AND_JIN_HOSTS);
+        fx.write_agent("hobi", "hobi-svc", 2001, "user");
+        fx.write_agent("jin", "jin-svc", 2002, "user");
+        bounded(fx.reloader.run()).await.unwrap();
+        let agents = fx.reloader.agent_admission(
+            Arc::new(crate::task::UnverifiedSigner),
+            crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
+        );
+        let id = |s: &str| maknae_config::AgentId::parse(s).unwrap();
+        agents.liveness.seen(&id("hobi"), 7);
+        agents.liveness.seen(&id("jin"), 9);
+
+        fx.remove_enrollment("hobi");
+        bounded(fx.reloader.run()).await.unwrap();
+        assert_eq!(fx.baseline().snapshot().agent_uid("hobi"), None);
+        assert_eq!(
+            agents.liveness.view()[3..],
+            ["seen:jin=9 unchanged_state_poll=0 idle_claim=0 lease_renewal=0".to_string()],
+            "{:?}",
+            agents.liveness.view()
+        );
+    }
+
+    #[tokio::test]
     async fn a_contained_name_that_stops_resolving_is_carried_through_boot_and_reload() {
         let fx = fixture_seeded(
             "carried",
@@ -26535,7 +28473,7 @@ mod reload_tests {
     async fn a_stale_mirror_is_republished_by_the_next_load_that_commits_nothing() {
         let fx = Fx::with_baseline("stale-republish").await;
         fx.write_bindings(ROOT_AND_4242);
-        fx.reloader.dir.fail_next_mirror_publish();
+        fx.reloader.writer.dir_for_test().fail_next_mirror_publish();
         assert!(bounded(fx.reloader.run()).await.unwrap().persisted);
         assert!(!fx.state_dir().join(MIRROR_FILE).exists());
         assert_eq!(
@@ -26575,7 +28513,7 @@ mod reload_tests {
         fx.write_bindings(
             "schema_version: 1\nbindings:\n  admin: [\"root\"]\n  guest: [\"daemon\"]\n",
         );
-        fx.reloader.dir.fail_next_mirror_publish();
+        fx.reloader.writer.dir_for_test().fail_next_mirror_publish();
         bounded(fx.reloader.run()).await.unwrap();
         assert!(
             !fx.state_dir().join(MIRROR_FILE).exists(),
@@ -27007,7 +28945,10 @@ mod reload_tests {
         assert!(applied.persisted);
         assert_eq!(fx.root_whoami(), adversary());
         assert_eq!(fx.status.revision(), before + 1);
-        assert_eq!(fx.reloader.dir.store_revision(), fx.status.revision());
+        assert_eq!(
+            fx.reloader.writer.dir_for_test().store_revision(),
+            fx.status.revision()
+        );
     }
 
     #[tokio::test]
@@ -27338,7 +29279,8 @@ mod reload_tests {
         let before = fx.baseline().snapshot();
         let bytes = fx.store_bytes();
         fx.write_bindings(ROOT_ADVERSARY);
-        fx.reloader.revision.store(0, AtomicOrdering::Release);
+        let (graph, _) = fx.reloader.writer.base();
+        fx.reloader.writer.set_base_for_test(graph, 0);
         let refused = bounded(fx.reloader.run()).await.unwrap_err();
         assert!(
             matches!(refused, crate::reload::Refusal::Persist(_)),
@@ -27363,7 +29305,7 @@ mod reload_tests {
     async fn a_reload_whose_store_sync_fails_is_applied_and_says_so() {
         let fx = fixture("unsynced", AUTHZ, Some(ROOT_ADMIN)).await;
         fx.write_bindings(ROOT_ADVERSARY);
-        fx.reloader.dir.fail_next_directory_sync();
+        fx.reloader.writer.dir_for_test().fail_next_directory_sync();
         let cause = "published, but the directory sync failed (Other { raw: 5 }): \"kernel.graph\"";
         let applied = bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(
@@ -27377,7 +29319,7 @@ mod reload_tests {
         );
         assert_eq!(fx.root_whoami(), adversary());
         assert_eq!(fx.baseline().snapshot().revision(), 2);
-        assert_eq!(fx.reloader.dir.store_revision(), 2);
+        assert_eq!(fx.reloader.writer.dir_for_test().store_revision(), 2);
         let recs = fx.reload_records();
         let last = recs.last().unwrap();
         assert_eq!(
@@ -27568,6 +29510,7 @@ mod reload_tests {
                 },
                 shutdown,
                 tokio::spawn(std::future::pending()),
+                std::future::pending::<String>(),
                 Arc::clone(&fx.reloader.authorizer),
                 std::sync::Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
                 Arc::new("b".into()),
@@ -27677,6 +29620,7 @@ mod reload_tests {
                 },
                 shutdown,
                 tokio::spawn(std::future::pending()),
+                std::future::pending::<String>(),
                 Arc::clone(&fx.reloader.authorizer),
                 std::sync::Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
                 Arc::new("b".into()),
@@ -27864,7 +29808,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_live_edit_advances_the_revision_the_next_reload_builds_on() {
         let fx = Fx::with_baseline("live-revision").await;
-        let before = fx.reloader.revision.load(AtomicOrdering::Acquire);
+        let before = fx.reloader.writer.base().1;
         let r = fx.live_edit(live_contain(BindingEntry::Uid(4242))).await;
         assert_eq!(
             r,
@@ -27872,10 +29816,7 @@ mod reload_tests {
                 revision: before + 1
             }
         );
-        assert_eq!(
-            fx.reloader.revision.load(AtomicOrdering::Acquire),
-            before + 1
-        );
+        assert_eq!(fx.reloader.writer.base().1, before + 1);
         fx.write_bindings(DAEMON_USER);
         let applied = bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(applied.revision, before + 2);
@@ -27979,7 +29920,7 @@ mod reload_tests {
     }
 
     fn running_revision(fx: &Fx) -> u64 {
-        fx.reloader.revision.load(AtomicOrdering::Acquire)
+        fx.reloader.writer.base().1
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -28012,7 +29953,7 @@ mod reload_tests {
         let fx = Fx::with_baseline("render-failed").await;
         fx.write_bindings(ROOT_ADMIN);
         bounded(fx.reloader.run()).await.unwrap();
-        fx.reloader.dir.fail_next_mirror_publish();
+        fx.reloader.writer.dir_for_test().fail_next_mirror_publish();
         let before = fx.store_sha();
         let r = bounded(fx.reloader.live_edit(live_req(
             live_contain(BindingEntry::Uid(4242)),
@@ -28057,7 +29998,7 @@ mod reload_tests {
         let mirror = fx.state_dir().join(MIRROR_FILE);
         let crash_after_the_commit = || {
             std::fs::write(&mirror, "old").unwrap();
-            fx.reloader.dir.skip_next_mirror_publish();
+            fx.reloader.writer.dir_for_test().skip_next_mirror_publish();
         };
 
         crash_after_the_commit();
@@ -28099,7 +30040,7 @@ mod reload_tests {
             assert_eq!(fx.sync_lines(), ["unsynced=0", "conflict=0"], "{what}");
         };
 
-        fx.reloader.dir.fail_next_store_publish();
+        fx.reloader.writer.dir_for_test().fail_next_store_publish();
         let r = bounded(fx.reloader.live_edit(live_req(
             live_contain(BindingEntry::Uid(4242)),
             LiveInitiator::Operator,
@@ -28112,7 +30053,7 @@ mod reload_tests {
         healed("live edit");
 
         fx.write_bindings(ROOT_ADMIN);
-        fx.reloader.dir.fail_next_store_publish();
+        fx.reloader.writer.dir_for_test().fail_next_store_publish();
         let _ = bounded(fx.reloader.run()).await;
         assert!(!mirror.exists(), "reload");
         assert_eq!(fx.sync_lines(), stale, "reload");
@@ -28122,7 +30063,7 @@ mod reload_tests {
 
         fx.move_principal_elsewhere();
         let shown = fx.show().await;
-        fx.reloader.dir.fail_next_store_publish();
+        fx.reloader.writer.dir_for_test().fail_next_store_publish();
         let answer = fx.accept(&shown.hash).await;
         assert!(
             !matches!(
@@ -28323,10 +30264,7 @@ mod reload_tests {
             [
                 "live (operator): contain \"daemon\"",
                 "conflict resolved: \"daemon\": a live edit changed it",
-                &format!(
-                    "live applied: revision {}",
-                    fx.reloader.revision.load(AtomicOrdering::Acquire)
-                ),
+                &format!("live applied: revision {}", fx.reloader.writer.base().1),
             ]
         );
         assert_eq!(fx.sync_lines(), ["unsynced=1", "conflict=0"]);
@@ -31452,7 +33390,7 @@ mod reload_tests {
         assert!(fx.mirror().contains("- uid: 4242"));
         let booted = crate::boot_gate::authz_boot_gate(
             (**fx.reloader.applied_source.read().unwrap()).clone(),
-            Arc::clone(&fx.reloader.persisted.read().unwrap()),
+            fx.reloader.writer.base().0,
             &fx.reloader.vocabulary.full,
         )
         .expect("the production boot gate accepts the restarted state");
@@ -31487,9 +33425,8 @@ mod reload_tests {
             bounded(k.reloader.kernel_contain(4242, "r")).await,
             KernelContain::Contained { .. }
         ));
-        let layer = |fx: &Fx| {
-            maknae_graph::identity::extract(&fx.reloader.persisted.read().unwrap()).unwrap()
-        };
+        let layer =
+            |fx: &Fx| maknae_graph::identity::extract(&fx.reloader.writer.base().0).unwrap();
         assert_eq!(layer(&op).layer.subjects, layer(&k).layer.subjects);
         assert_eq!(layer(&op).sync.unwrap().live, layer(&k).sync.unwrap().live);
         assert!(
@@ -31852,28 +33789,337 @@ mod unencodable_tests {
 }
 
 #[cfg(test)]
-mod journal_capture {
-    static JOURNAL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub(crate) mod journal_capture {
+    type Line = (std::thread::ThreadId, String);
+    static JOURNAL: std::sync::Mutex<Vec<Line>> = std::sync::Mutex::new(Vec::new());
 
-    fn lines() -> std::sync::MutexGuard<'static, Vec<String>> {
+    fn lines() -> std::sync::MutexGuard<'static, Vec<Line>> {
         JOURNAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn push(line: &str) {
-        lines().push(line.to_string());
+        lines().push((std::thread::current().id(), line.to_string()));
     }
 
     /// The lines written since `from` that contain `needle`, and the count now.
-    pub(super) fn since(from: usize, needle: &str) -> (Vec<String>, usize) {
+    pub(crate) fn since(from: usize, needle: &str) -> (Vec<String>, usize) {
+        found(from, needle, |_| true)
+    }
+
+    /// [`since`], of this thread's lines only: `cargo test` runs other tests in the process.
+    pub(super) fn on_this_thread(from: usize, needle: &str) -> Vec<String> {
+        let own = std::thread::current().id();
+        found(from, needle, |t| *t == own).0
+    }
+
+    fn found(
+        from: usize,
+        needle: &str,
+        by: impl Fn(&std::thread::ThreadId) -> bool,
+    ) -> (Vec<String>, usize) {
         let all = lines();
         let found = all[from.min(all.len())..]
             .iter()
-            .filter(|l| l.contains(needle))
-            .cloned()
+            .filter(|(t, l)| by(t) && l.contains(needle))
+            .map(|(_, l)| l.clone())
             .collect();
         (found, all.len())
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod revocation_tests {
+    use super::reload_fixture::*;
+    use super::*;
+
+    async fn bounded<T>(f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), f)
+            .await
+            .expect("within 30 s")
+    }
+
+    fn the_issuers(serial: u8) -> Vec<u8> {
+        pki().int.crl(&[&[serial; 20]])
+    }
+
+    fn journaled(from: usize, needle: &str) -> Vec<String> {
+        journal_capture::on_this_thread(from, needle)
+    }
+
+    fn mark() -> usize {
+        journal_capture::since(0, "").1
+    }
+
+    #[tokio::test]
+    async fn a_boot_with_no_crl_to_fetch_starts_and_says_so() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let from = mark();
+        r.at_boot().await;
+        assert_eq!(r.crl.der(), None);
+        let lines = journaled(from, "sentinel-881-nothing-queued");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("no revocation list at boot"), "{lines:?}");
+        assert!(lines[0].contains("starting without one"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_keeps_the_list_and_is_journaled() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let good = the_issuers(0x11);
+        crls.answers.lock().unwrap().extend([
+            Ok(good.clone()),
+            Err("sentinel-881-vault-down".into()),
+            Ok(pki().root.crl(&[&[0x22; 20]])),
+            Ok(b"sentinel-881-not-a-crl".to_vec()),
+        ]);
+        r.at_boot().await;
+        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
+        for needle in ["sentinel-881-vault-down", "does not verify", "not a CRL"] {
+            let from = mark();
+            r.refetch(None, true).await;
+            assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()), "{needle}");
+            let lines = journaled(from, needle);
+            assert_eq!(lines.len(), 1, "{needle}: {lines:?}");
+            assert!(lines[0].contains("the list held stays"), "{lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_the_kernels_leaf_does_not_verify_through_is_neither_installed_nor_sent() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let other =
+            maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        crls.answers.lock().unwrap().push_back(Ok(other.crl(&[])));
+        let changed = r.crl.changed();
+        r.refetch(None, true).await;
+        assert_eq!(r.crl.der(), None);
+        assert!(
+            !changed.has_changed().unwrap(),
+            "nothing for a session to send"
+        );
+    }
+
+    fn journaled_count(from: usize, needle: &str) -> usize {
+        journaled(from, needle).len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_boot_fetch_is_installed_by_a_retry_with_no_new_ask() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let good = the_issuers(0x55);
+        crls.answers.lock().unwrap().extend([
+            Err("sentinel-881-boot-down".into()),
+            Err("sentinel-881-still-down".into()),
+            Ok(good.clone()),
+        ]);
+        let from = mark();
+        let started = tokio::time::Instant::now();
+        let retry = r.at_boot().await;
+        let mut changed = r.crl.changed();
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
+        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
+        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(journaled_count(from, "sentinel-881-boot-down"), 1);
+        assert_eq!(
+            journaled_count(from, "sentinel-881-still-down"),
+            0,
+            "not every retry"
+        );
+        assert_eq!(
+            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
+            0,
+            "no list was ever held"
+        );
+        assert_eq!(
+            journaled_count(
+                from,
+                "maknaed: crl: a new revocation list is installed: 1 entries"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_what_mints_a_new_one() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let own = maknae_vault::test_pki::identity_serial(&pki().kernel);
+        let listed = pki().int.crl(&[&own]);
+        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
+        let from = mark();
+        let changed = r.crl.changed();
+        r.refetch(None, true).await;
+        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
+        assert!(changed.has_changed().unwrap(), "it is sent");
+        let lines = journaled(from, "the kernel's own leaf");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("until a restart or the leaf's next rotation mints a new one"),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_that_differs_from_the_one_held_is_journaled_with_its_entries() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let one = the_issuers(0x12);
+        let two = pki().int.crl(&[&[0x12; 20], &[0x13; 20]]);
+        crls.answers
+            .lock()
+            .unwrap()
+            .extend([Ok(one.clone()), Ok(one), Ok(two)]);
+        let installed = "maknaed: crl: a new revocation list is installed: ";
+        let from = mark();
+        r.at_boot().await;
+        assert_eq!(
+            journaled(from, installed),
+            [format!("{installed}1 entries")]
+        );
+        let from = mark();
+        r.refetch(None, true).await;
+        assert_eq!(journaled_count(from, installed), 0, "the same list");
+        r.refetch(None, true).await;
+        assert_eq!(
+            journaled(from, installed),
+            [format!("{installed}2 entries")]
+        );
+        assert_eq!(journaled_count(from, "the kernel's own leaf"), 0);
+    }
+
+    #[tokio::test]
+    async fn each_failed_ask_is_journaled_and_keeps_the_wait_and_a_timer_retry_is_quiet_and_doubles_it(
+    ) {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        crls.answers.lock().unwrap().extend([
+            Err("sentinel-881-ask-1".into()),
+            Err("sentinel-881-ask-2".into()),
+            Err("sentinel-881-timer".into()),
+        ]);
+        let from = mark();
+        let five = Duration::from_secs(5);
+        assert_eq!(r.refetch(None, true).await, Some(five));
+        assert_eq!(r.refetch(Some(five), true).await, Some(five));
+        assert_eq!(
+            r.refetch(Some(five), false).await,
+            Some(Duration::from_secs(10))
+        );
+        for (needle, n) in [
+            ("sentinel-881-ask-1", 1),
+            ("sentinel-881-ask-2", 1),
+            ("sentinel-881-timer", 0),
+        ] {
+            assert_eq!(journaled_count(from, needle), n, "{needle}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_during_the_retry_wait_fetches_at_once() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let good = the_issuers(0x66);
+        crls.answers
+            .lock()
+            .unwrap()
+            .extend([Err("sentinel-881-boot-down".into()), Ok(good.clone())]);
+        let retry = r.at_boot().await;
+        assert_eq!(retry, Some(Duration::from_secs(5)));
+        let mut changed = r.crl.changed();
+        let started = tokio::time::Instant::now();
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
+        r.want();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_after_a_fetch_that_landed_is_journaled_and_retried_from_5_s() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let first = the_issuers(0x77);
+        let second = the_issuers(0x78);
+        crls.answers.lock().unwrap().extend([
+            Ok(first.clone()),
+            Err("sentinel-881-glitch".into()),
+            Err("sentinel-881-glitch".into()),
+            Ok(second.clone()),
+        ]);
+        assert_eq!(r.at_boot().await, None);
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
+        let from = mark();
+        let mut changed = r.crl.changed();
+        let started = tokio::time::Instant::now();
+        r.want();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
+        assert_eq!(r.crl.der().as_deref(), Some(second.as_slice()));
+        assert_eq!(
+            journaled_count(from, "sentinel-881-glitch"),
+            1,
+            "the first failure only"
+        );
+        assert_eq!(
+            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
+            1
+        );
+    }
+
+    #[test]
+    fn the_retry_wait_doubles_from_5_s_to_300_s() {
+        let waits: Vec<u64> = std::iter::successors(Some(crate::desired::retry_after(None)), |w| {
+            Some(crate::desired::retry_after(Some(*w)))
+        })
+        .take(9)
+        .map(|w| w.as_secs())
+        .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    #[tokio::test]
+    async fn a_reload_installs_the_new_list() {
+        let fx = Fx::with_baseline("crl-reload").await;
+        let crl = Arc::clone(&fx.reloader.revocation.crl);
+        let listed = the_issuers(0x33);
+        fx.crls
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(Ok(listed.clone()));
+        let mut changed = crl.changed();
+        bounded(fx.reloader.run()).await.unwrap();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(crl.der().as_deref(), Some(listed.as_slice()));
+        assert!(crl.lists(&[0x33; 20]));
+        assert!(
+            Arc::ptr_eq(fx.reloader.links.crl(), &crl),
+            "the links send this list"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotation_of_the_kernels_leaf_fetches_again() {
+        let crls = Arc::new(Crls::default());
+        let r = revocation(&crls);
+        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
+        let rotated = on_rotation(&r);
+        let listed = the_issuers(0x44);
+        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
+        let mut changed = r.crl.changed();
+        rotated();
+        bounded(changed.changed()).await.unwrap();
+        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
+        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 
@@ -31891,6 +34137,7 @@ mod agent_listener_tests {
     struct Recorder {
         records: std::sync::Mutex<Vec<AuditRecord>>,
         next_poll_hold_ms: std::sync::atomic::AtomicU64,
+        refusing: std::sync::atomic::AtomicBool,
     }
 
     impl Recorder {
@@ -31911,8 +34158,14 @@ mod agent_listener_tests {
             } else {
                 0
             };
+            let refused = self.refusing.load(AtomicOrdering::SeqCst);
             async move {
                 tokio::time::sleep(Duration::from_millis(hold)).await;
+                if refused {
+                    return Err(maknae_audit_append::AuditError::WritePrimary(
+                        "sentinel-881 the trail refuses".into(),
+                    ));
+                }
                 Ok(())
             }
         }
@@ -31938,6 +34191,10 @@ mod agent_listener_tests {
                 crate::session_facts::NotCheckedWhy::Platform,
             )
         }
+
+        fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+            maknae_io::account::Presence::Present
+        }
     }
 
     fn hobi() -> maknae_config::AgentId {
@@ -31949,6 +34206,7 @@ mod agent_listener_tests {
             san: maknae_vault::agent_uri_san("d", &hobi()),
             agent: hobi(),
             not_after: std::time::SystemTime::now() + Duration::from_secs(3600),
+            serial: vec![],
         }
     }
 
@@ -32452,6 +34710,7 @@ mod agent_listener_tests {
                 wctx,
                 run.shutdown,
                 run.supervisor,
+                run.committer,
                 authorizer,
                 Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
                 Arc::new("b".into()),
@@ -32509,7 +34768,10 @@ mod agent_listener_tests {
             serve_listeners(
                 1,
                 tokio::time::sleep(Duration::from_millis(1500)),
-                tokio::spawn(std::future::pending()),
+                (
+                    tokio::spawn(std::future::pending()),
+                    tokio::spawn(std::future::pending()),
+                ),
                 serving(&fx, client, client_socket(), &emit),
                 Some((
                     serving(&fx, agent, agent_socket(), &emit),
@@ -32588,7 +34850,7 @@ mod agent_listener_tests {
             serve_listeners(
                 4,
                 std::future::pending(),
-                supervisor,
+                (supervisor, tokio::spawn(std::future::pending())),
                 serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
                 Some((
                     serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
@@ -32625,6 +34887,164 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_committer_that_ends_while_serving_stops_every_listener_and_fails_the_daemon() {
+        let fx = enrolling("agent-committer").await;
+        let emit = Arc::new(Recorder::default());
+        let supervisor = tokio::spawn(std::future::pending());
+        let watched = supervisor.abort_handle();
+        let committer = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            panic!("sentinel-881-committer");
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            serve_listeners(
+                4,
+                std::future::pending(),
+                (supervisor, committer),
+                serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
+                Some((
+                    serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
+                    serving(
+                        &fx,
+                        idle(control_socket().peer_auth),
+                        control_socket(),
+                        &emit,
+                    ),
+                )),
+            ),
+        )
+        .await
+        .expect("the committer's end stops every listener");
+        let ServeOutcome::CommitterExited(why) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(why.contains("sentinel-881-committer"), "{why}");
+        assert_eq!(
+            crate::handler::serve_outcome_to_exit_code(&outcome),
+            std::process::ExitCode::FAILURE
+        );
+        let stopped = format!("shutdown: the graph committer ended: {why}");
+        assert_eq!(
+            stops(&emit),
+            [
+                (CONTROL_SOCKET.to_string(), stopped.clone()),
+                (
+                    "/run/maknae-agent/test-agent.sock".to_string(),
+                    stopped.clone()
+                ),
+                ("/run/maknae/test-client.sock".to_string(), stopped),
+            ]
+        );
+        assert!(
+            watched.is_finished(),
+            "the credential supervisor is stopped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_stops_every_listener_and_leaves_the_committer_running() {
+        let fx = enrolling("agent-committer-kept").await;
+        let emit = Arc::new(Recorder::default());
+        let committer = tokio::spawn(std::future::pending::<()>());
+        let running = committer.abort_handle();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            serve_listeners(
+                4,
+                tokio::time::sleep(Duration::from_millis(200)),
+                (tokio::spawn(std::future::pending()), committer),
+                serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
+                Some((
+                    serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
+                    serving(
+                        &fx,
+                        idle(control_socket().peer_auth),
+                        control_socket(),
+                        &emit,
+                    ),
+                )),
+            ),
+        )
+        .await
+        .expect("a shutdown stops every listener");
+        assert!(
+            matches!(outcome, ServeOutcome::GracefulShutdown),
+            "{outcome:?}"
+        );
+        assert_eq!(stops(&emit).len(), 3);
+        assert!(!running.is_finished(), "the committer still runs");
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn with_no_listener_the_committers_end_fails_the_daemon_and_a_signal_leaves_it_running() {
+        let committer = tokio::spawn(async { panic!("sentinel-881-unbound") });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            serve_unbound(
+                std::future::pending(),
+                tokio::spawn(std::future::pending()),
+                committer,
+            ),
+        )
+        .await
+        .expect("the committer's end stops the daemon");
+        assert!(
+            matches!(&outcome, ServeOutcome::CommitterExited(why) if why.contains("sentinel-881-unbound")),
+            "{outcome:?}"
+        );
+        let committer = tokio::spawn(std::future::pending::<()>());
+        let running = committer.abort_handle();
+        let outcome = serve_unbound(
+            std::future::ready(()),
+            tokio::spawn(std::future::pending()),
+            committer,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ServeOutcome::GracefulShutdown),
+            "{outcome:?}"
+        );
+        assert!(!running.is_finished(), "the committer still runs");
+        running.abort();
+    }
+
+    #[test]
+    fn the_combined_outcome_puts_the_committers_end_after_a_supervisor_exit_and_before_a_mismatch()
+    {
+        use ServeOutcome::{ChannelMismatch, CommitterExited, GracefulShutdown, SupervisorExited};
+        let renewal = || maknae_vault::VaultError::RenewalExpired;
+        let ended = || Some("sentinel-881-ended".to_string());
+        let got = combine_outcomes(
+            (Some(renewal()), ended()),
+            ChannelMismatch,
+            Some((GracefulShutdown, GracefulShutdown)),
+        );
+        assert!(matches!(got, SupervisorExited(_)), "{got:?}");
+        let got = combine_outcomes((None, ended()), ChannelMismatch, None);
+        assert!(
+            matches!(&got, CommitterExited(r) if r == "sentinel-881-ended"),
+            "{got:?}"
+        );
+        let committed = || CommitterExited("sentinel-881-loop".into());
+        for (client, agent) in [
+            (ChannelMismatch, Some((committed(), GracefulShutdown))),
+            (committed(), Some((ChannelMismatch, ChannelMismatch))),
+            (GracefulShutdown, Some((ChannelMismatch, committed()))),
+        ] {
+            let got = combine_outcomes((None, None), client, agent);
+            assert!(matches!(got, CommitterExited(_)), "{got:?}");
+        }
+        let got = combine_outcomes(
+            (None, None),
+            committed(),
+            Some((SupervisorExited(renewal()), GracefulShutdown)),
+        );
+        assert!(matches!(got, SupervisorExited(_)), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn any_loop_ending_stops_the_others() {
         let fx = enrolling("agent-either").await;
         for ends in ["client", "agent", "control"] {
@@ -32640,7 +35060,7 @@ mod agent_listener_tests {
                         serve_listeners(
                             4,
                             std::future::pending(),
-                            supervisor,
+                            (supervisor, tokio::spawn(std::future::pending())),
                             serving(&fx, Mismatched, mismatched, &emit),
                             Some((
                                 serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
@@ -32661,7 +35081,7 @@ mod agent_listener_tests {
                         serve_listeners(
                             4,
                             std::future::pending(),
-                            supervisor,
+                            (supervisor, tokio::spawn(std::future::pending())),
                             serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
                             Some((
                                 serving(&fx, Mismatched, agent_socket(), &emit),
@@ -32682,7 +35102,7 @@ mod agent_listener_tests {
                         serve_listeners(
                             4,
                             std::future::pending(),
-                            supervisor,
+                            (supervisor, tokio::spawn(std::future::pending())),
                             serving(&fx, idle(PeerAuth::Certless), client_socket(), &emit),
                             Some((
                                 serving(&fx, idle(agent_socket().peer_auth), agent_socket(), &emit),
@@ -32784,6 +35204,7 @@ mod agent_listener_tests {
         Arc::new(FactsGate {
             facts: Arc::new(AgentAccount),
             breaker,
+            presence: Arc::default(),
             bound: Duration::from_secs(5),
         })
     }
@@ -32838,6 +35259,7 @@ mod agent_listener_tests {
         match maknae_proto::decode_control_down(&body).unwrap() {
             maknae_proto::ControlDown::State(reply) => reply,
             maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+            maknae_proto::ControlDown::CrlPart(_) => panic!("a list part, not a reply"),
         }
     }
 
@@ -32868,7 +35290,10 @@ mod agent_listener_tests {
             async move {
                 let _ = stopped.await;
             },
-            tokio::spawn(std::future::pending()),
+            (
+                tokio::spawn(std::future::pending()),
+                tokio::spawn(std::future::pending()),
+            ),
             serving(fx, idle(PeerAuth::Certless), client_socket(), emit),
             Some((
                 serving_with(fx, agent.0, agent_socket(), emit, agent.1, admission(fx)),
@@ -32908,7 +35333,10 @@ mod agent_listener_tests {
             serve_listeners(
                 3,
                 std::future::pending(),
-                tokio::spawn(std::future::pending()),
+                (
+                    tokio::spawn(std::future::pending()),
+                    tokio::spawn(std::future::pending()),
+                ),
                 grab(&seen),
                 Some((grab(&seen), grab(&seen))),
             ),
@@ -32998,9 +35426,8 @@ mod agent_listener_tests {
             .insert_for_test(signed_for_hobi(), HOBI_UID);
         let id = task.task.task_id;
         fx.reloader.tasks.start_for_test(&id);
-        fx.reloader
-            .tasks
-            .stop(&id, &maknae_proto::Tasker::Uid(1002))
+        fx.on_tasks(move |t| t.stop(&id, &maknae_proto::Tasker::Uid(1002)))
+            .await
             .unwrap();
         published(&fx);
         let run = listening(
@@ -33146,6 +35573,7 @@ mod agent_listener_tests {
             san: maknae_vault::agent_uri_san("d", &agent),
             agent,
             not_after: std::time::SystemTime::now() + left,
+            serial: vec![],
         }
     }
 
@@ -33242,7 +35670,10 @@ mod agent_listener_tests {
             async move {
                 let _ = stopped.await;
             },
-            tokio::spawn(std::future::pending()),
+            (
+                tokio::spawn(std::future::pending()),
+                tokio::spawn(std::future::pending()),
+            ),
             serving(fx, idle(PeerAuth::Certless), client_socket(), emit),
             Some((
                 serving(fx, idle(agent_socket().peer_auth), agent_socket(), emit),
@@ -33361,7 +35792,7 @@ mod agent_listener_tests {
     }
 
     /// A working task of hobi's, stopped by its tasker, and the state that names it published.
-    fn stopped_for_hobi(fx: &Fx) -> maknae_proto::TaskId {
+    async fn stopped_for_hobi(fx: &Fx) -> maknae_proto::TaskId {
         let id = fx
             .reloader
             .tasks
@@ -33369,9 +35800,8 @@ mod agent_listener_tests {
             .task
             .task_id;
         fx.reloader.tasks.start_for_test(&id);
-        fx.reloader
-            .tasks
-            .stop(&id, &maknae_proto::Tasker::Uid(1002))
+        fx.on_tasks(move |t| t.stop(&id, &maknae_proto::Tasker::Uid(1002)))
+            .await
             .unwrap();
         published(fx);
         id
@@ -33427,7 +35857,7 @@ mod agent_listener_tests {
         let mut hobi = knock.as_agent("hobi", HOBI_UID);
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
         until("seated", || seated(&agents) == ["hobi"]).await;
-        let id = stopped_for_hobi(&fx);
+        let id = stopped_for_hobi(&fx).await;
         assert_eq!(
             next_down(&mut hobi).await,
             Some(maknae_proto::ControlDown::Ring)
@@ -33480,13 +35910,13 @@ mod agent_listener_tests {
         let emit = Arc::new(Recorder::default());
         let (door, knock) = door();
         let run = held_by_default(&fx, &emit, door, admission(&fx));
-        let first = stopped_for_hobi(&fx);
+        let first = stopped_for_hobi(&fx).await;
         let mut hobi = knock.with(leaf_of("hobi", Duration::from_secs(3600)), HOBI_UID, 16);
         send_poll(&mut hobi).await;
         until("the first poll is recorded", || polls_recorded(&emit) == 1).await;
         send_poll(&mut hobi).await;
         until("the second poll is recorded", || polls_recorded(&emit) == 2).await;
-        let second = stopped_for_hobi(&fx);
+        let second = stopped_for_hobi(&fx).await;
         assert_eq!(stop_tasks(reply_on(&mut hobi).await), [Some(first)]);
         assert_eq!(
             next_down(&mut hobi).await,
@@ -33545,7 +35975,7 @@ mod agent_listener_tests {
         let mut hobi = knock.as_agent("hobi", HOBI_UID);
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
         switch.0.store(true, AtomicOrdering::SeqCst);
-        stopped_for_hobi(&fx);
+        stopped_for_hobi(&fx).await;
         assert_eq!(
             next_down(&mut hobi).await,
             None,
@@ -33575,7 +36005,7 @@ mod agent_listener_tests {
         let run = held_by_default(&fx, &emit, door, agents.clone());
         let mut hobi = knock.as_agent("hobi", HOBI_UID);
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
-        stopped_for_hobi(&fx);
+        stopped_for_hobi(&fx).await;
         assert_eq!(
             next_down(&mut hobi).await,
             Some(maknae_proto::ControlDown::Ring)
@@ -33665,7 +36095,7 @@ mod agent_listener_tests {
         let mut second = knock.as_agent("hobi", HOBI_UID);
         assert_eq!(poll_on(&mut second).await, Ok(Vec::new()));
         assert_eq!(next_down(&mut first).await, None, "the first is closed");
-        let id = stopped_for_hobi(&fx);
+        let id = stopped_for_hobi(&fx).await;
         assert_eq!(
             next_down(&mut second).await,
             Some(maknae_proto::ControlDown::Ring)
@@ -33818,7 +36248,7 @@ mod agent_listener_tests {
             [1002].into_iter().collect(),
         );
         fx.reloader.tasks.mark_unenrolled(&containing);
-        fx.reloader.tasks.close_all_due();
+        fx.on_tasks(|t| t.close_all_due()).await;
         assert_eq!(
             next_down(&mut hobi).await,
             Some(maknae_proto::ControlDown::Ring)
@@ -33861,6 +36291,7 @@ mod agent_listener_tests {
         let gate = Arc::new(FactsGate {
             facts: Arc::clone(&lookups) as _,
             breaker: Arc::default(),
+            presence: Arc::default(),
             bound: Duration::from_secs(10),
         });
         let agents = admission(&fx);
@@ -34140,6 +36571,7 @@ mod agent_listener_tests {
         let gate = Arc::new(FactsGate {
             facts: Arc::clone(&lookups) as _,
             breaker: Arc::default(),
+            presence: Arc::default(),
             bound: Duration::from_secs(10),
         });
         let lifetime = Duration::from_secs(2);
@@ -34208,7 +36640,7 @@ mod agent_listener_tests {
         let run = holding(&fx, &emit, door, agents.clone(), (4, transport, lifetime));
         let mut hobi = knock.as_agent("hobi", HOBI_UID);
         until("seated", || agents.control.sessions.seated().len() == 1).await;
-        stopped_for_hobi(&fx);
+        stopped_for_hobi(&fx).await;
         assert_eq!(
             next_down(&mut hobi).await,
             Some(maknae_proto::ControlDown::Ring)
@@ -34254,7 +36686,7 @@ mod agent_listener_tests {
         let leaf = Duration::from_secs(3);
         let mut hobi = knock.with(leaf_of("hobi", leaf), HOBI_UID, 1 << 16);
         until("seated", || agents.control.sessions.seated().len() == 1).await;
-        stopped_for_hobi(&fx);
+        stopped_for_hobi(&fx).await;
         assert_eq!(
             next_down(&mut hobi).await,
             Some(maknae_proto::ControlDown::Ring)
@@ -34301,6 +36733,41 @@ mod agent_listener_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agents_held_session_ends_leaf_revoked_when_the_new_list_names_its_leaf() {
+        let fx = enrolled_hobi("control-leaf-revoked").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut peer = leaf_of("hobi", Duration::from_secs(3600));
+        let maknae_vault::ChannelPeer::Agent { serial, .. } = &mut peer else {
+            unreachable!("leaf_of is an agent's")
+        };
+        *serial = [0x5e; 20].to_vec();
+        let mut hobi = knock.with(peer, HOBI_UID, 1 << 16);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        agents.crl.install(&ca.crl(&[&[0x5f; 20]])).unwrap();
+        agents.crl.install(&ca.crl(&[&[0x5e; 20]])).unwrap();
+        loop {
+            match next_down(&mut hobi).await {
+                Some(maknae_proto::ControlDown::CrlPart(_)) => {}
+                Some(other) => panic!("{other:?} after the list named the leaf"),
+                None => break,
+            }
+        }
+        until("the session has ended", || endings(&emit).len() == 1).await;
+        stop_listening(run).await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::LeafRevoked).into_owned()]
+        );
+    }
+
     /// Hobi's lookups: the one taking the arm counts itself in flight and holds until released.
     #[derive(Default)]
     struct HeldLookups {
@@ -34336,6 +36803,10 @@ mod agent_listener_tests {
         fn account(&self, uid: u32) -> crate::session_facts::AccountFact {
             AgentAccount.account(uid)
         }
+
+        fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+            maknae_io::account::Presence::Present
+        }
     }
 
     /// Three sessions of hobi under one accept permit, each seated in turn while the first
@@ -34350,6 +36821,7 @@ mod agent_listener_tests {
         let gate = Arc::new(FactsGate {
             facts: Arc::clone(&lookups) as _,
             breaker: Arc::default(),
+            presence: Arc::default(),
             bound: Duration::from_secs(10),
         });
         let transport = maknae_config::transport_from_section(None).unwrap();
@@ -34513,7 +36985,7 @@ mod agent_listener_tests {
         use ServeOutcome::{ChannelMismatch, GracefulShutdown, SupervisorExited};
         let renewal = || maknae_vault::VaultError::RenewalExpired;
         let fine = || Some((GracefulShutdown, GracefulShutdown));
-        let stored = combine_outcomes(Some(renewal()), GracefulShutdown, fine());
+        let stored = combine_outcomes((Some(renewal()), None), GracefulShutdown, fine());
         assert!(
             matches!(
                 stored,
@@ -34536,7 +37008,7 @@ mod agent_listener_tests {
             ),
             (SupervisorExited(renewal()), None),
         ] {
-            let got = combine_outcomes(None, client, agent);
+            let got = combine_outcomes((None, None), client, agent);
             assert!(matches!(got, SupervisorExited(_)), "{got:?}");
         }
         for (client, agent) in [
@@ -34545,12 +37017,12 @@ mod agent_listener_tests {
             (ChannelMismatch, fine()),
             (ChannelMismatch, None),
         ] {
-            let got = combine_outcomes(None, client, agent);
+            let got = combine_outcomes((None, None), client, agent);
             assert!(matches!(got, ChannelMismatch), "{got:?}");
         }
-        let got = combine_outcomes(None, GracefulShutdown, fine());
+        let got = combine_outcomes((None, None), GracefulShutdown, fine());
         assert!(matches!(got, GracefulShutdown), "{got:?}");
-        let got = combine_outcomes(None, GracefulShutdown, None);
+        let got = combine_outcomes((None, None), GracefulShutdown, None);
         assert!(matches!(got, GracefulShutdown), "{got:?}");
     }
 
@@ -34798,7 +37270,7 @@ mod agent_listener_tests {
                 tokio::spawn(async move {
                     let began = std::time::Instant::now();
                     reload(&fx).await;
-                    (began.elapsed(), std::time::Instant::now())
+                    (began.elapsed(), began)
                 })
             };
             tokio::time::sleep(APPLY_TAKES).await;
@@ -34815,13 +37287,16 @@ mod agent_listener_tests {
                 matches!(contained, Ok(LiveApplied::Committed { .. })),
                 "{contained:?}"
             );
-            let (took, installed) = reloading.await.unwrap();
+            let (took, began) = reloading.await.unwrap();
             assert!(took >= REMOVAL_APPLIED_WITHIN, "{took:?}");
             assert!(
                 took < REMOVAL_APPLIED_WITHIN + Duration::from_secs(2),
                 "{took:?}"
             );
-            assert!(landed >= installed, "the containment waited for the turn");
+            assert!(
+                landed.duration_since(began) >= REMOVAL_APPLIED_WITHIN,
+                "the containment waited for the turn"
+            );
             assert_eq!(
                 told(&members, &Component::Egress).first(),
                 Some(&Some(HOBI_UID))
@@ -35131,10 +37606,298 @@ mod agent_listener_tests {
             fx: &Fx,
             p: &mut Polling,
         ) -> (maknae_proto::TaskId, State<AgentResource>) {
-            let id = stopped_for_hobi(fx);
+            let id = stopped_for_hobi(fx).await;
             let told = settled(&mut p.hobi, seen(&p.first), |s| !s.stopped.is_empty()).await;
             assert_eq!(tasks_of(&told), [id]);
             (id, told)
+        }
+
+        /// hobi's state as the kernel holds it now, and the poll that acknowledges it as seen.
+        fn held_now(fx: &Fx) -> (State<AgentResource>, Ack) {
+            let state = (*fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap()).clone();
+            let ack = seen(&state);
+            (state, ack)
+        }
+
+        fn failed(s: &State<AgentResource>, code: maknae_proto::desired::ApplyFailure) -> Ack {
+            Ack {
+                applied: Applied::Failed {
+                    generation: s.generation,
+                    code,
+                },
+                ..seen(s)
+            }
+        }
+
+        fn unchanged_polls(agents: &AgentAdmission) -> String {
+            agents.liveness.view()[0].clone()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_second_poll_with_nothing_changed_is_answered_and_writes_no_record() {
+            let fx = enrolled_hobi("state-unchanged").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            assert_eq!(state_polls(&emit).len(), 1, "a session's first poll");
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            stop_listening(run).await;
+            assert_eq!(
+                state_polls(&emit),
+                [(
+                    "permit".into(),
+                    "authorized".into(),
+                    "authorized".into(),
+                    delivered(held.generation, ack)
+                )]
+            );
+            assert_eq!(unchanged_polls(&agents), "unchanged_state_poll=2");
+            assert!(agents
+                .liveness
+                .view()
+                .iter()
+                .any(|l| l.starts_with("seen:hobi=")));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unrecorded_poll_takes_no_sequence_number() {
+            let fx = enrolled_hobi("state-unrecorded-seq").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            for _ in 0..3 {
+                assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            }
+            assert_eq!(state_on(&mut hobi, applying(&held)).await.unwrap(), held);
+            stop_listening(run).await;
+            let records = control_records(&emit);
+            let seqs: Vec<u64> = records.iter().map(|r| r.seq).collect();
+            assert_eq!(state_polls(&emit).len(), 2, "{records:?}");
+            assert!(
+                seqs.windows(2).all(|w| w[1] == w[0] + 1),
+                "a gap in {seqs:?} means a refused append"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_whose_acknowledgement_moved_is_recorded() {
+            use maknae_proto::desired::ApplyFailure;
+            let fx = enrolled_hobi("state-ack-moved").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            let stale = Ack {
+                epoch: held.epoch + 1,
+                ..applying(&held)
+            };
+            let sent = [
+                ack,
+                ack,
+                applying(&held),
+                applying(&held),
+                failed(&held, ApplyFailure::Undecodable),
+                failed(&held, ApplyFailure::StillRunning),
+                failed(&held, ApplyFailure::StillRunning),
+                stale,
+                stale,
+            ];
+            for a in sent {
+                assert_eq!(state_on(&mut hobi, a).await.unwrap(), held, "{a:?}");
+            }
+            stop_listening(run).await;
+            let stale_claim = delivered(held.generation, stale)
+                .map(|c| maknae_audit_append::ControlAudit { stale: true, ..c });
+            assert_eq!(
+                state_polls(&emit)
+                    .into_iter()
+                    .map(|(.., c)| c)
+                    .collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ack),
+                    delivered(held.generation, applying(&held)),
+                    delivered(held.generation, failed(&held, ApplyFailure::Undecodable)),
+                    delivered(held.generation, failed(&held, ApplyFailure::StillRunning)),
+                    stale_claim.clone(),
+                    stale_claim,
+                ]
+            );
+            assert_eq!(unchanged_polls(&agents), "unchanged_state_poll=3");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_answered_a_new_generation_is_recorded_though_its_acknowledgement_is_the_same(
+        ) {
+            let fx = enrolled_hobi("state-new-generation").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            state_on(&mut hobi, ack).await.unwrap();
+            state_on(&mut hobi, ack).await.unwrap();
+            let id = stopped_for_hobi(&fx).await;
+            let told = state_on(&mut hobi, ack).await.unwrap();
+            assert_eq!(tasks_of(&told), [id]);
+            assert!(told.generation > held.generation);
+            stop_listening(run).await;
+            assert_eq!(
+                state_polls(&emit)
+                    .into_iter()
+                    .map(|(.., c)| c)
+                    .collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ack),
+                    delivered(told.generation, ack),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agents_repeated_polls_count_under_its_own_name() {
+            let fx = enrolled_hobi("state-contained-counted").await;
+            let _refresher = fx.refresher();
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let agents = admission(&fx);
+            let run = held_by_default(&fx, &emit, door, agents.clone());
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let first = state_on(&mut hobi, first_poll()).await.unwrap();
+            contain_hobi(&fx).await;
+            rang(&mut hobi).await;
+            let told = state_on(&mut hobi, seen(&first)).await.unwrap();
+            assert_eq!(told.stopped, [AgentResource::Agent]);
+            for _ in 0..3 {
+                state_on(&mut hobi, seen(&told)).await.unwrap();
+            }
+            stop_listening(run).await;
+            let view = agents.liveness.view();
+            assert_eq!(view[0], "unchanged_state_poll=2");
+            let line = view.iter().find(|l| l.starts_with("seen:hobi=")).unwrap();
+            assert!(
+                line.ends_with(" unchanged_state_poll=2 idle_claim=0 lease_renewal=0"),
+                "{line}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_repeated_poll_that_takes_a_new_generation_with_nothing_to_retire_is_recorded() {
+            let fx = enrolled_hobi("state-ahead-applied").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, _) = held_now(&fx);
+            let ahead = Ack {
+                applied: Applied::Through(held.generation + 1),
+                ..seen(&held)
+            };
+            assert_eq!(state_on(&mut hobi, ahead).await.unwrap(), held);
+            assert_eq!(state_on(&mut hobi, ahead).await.unwrap(), held);
+            fx.reloader.desired.inject_site(true);
+            published(&fx);
+            let told = state_on(&mut hobi, ahead).await.unwrap();
+            assert_eq!(told.generation, held.generation + 1);
+            assert_eq!(told.stopped, [AgentResource::Site]);
+            stop_listening(run).await;
+            assert_eq!(
+                state_polls(&emit)
+                    .into_iter()
+                    .map(|(.., c)| c)
+                    .collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ahead),
+                    delivered(told.generation, ahead),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agents_first_poll_and_its_later_applied_or_still_running_acknowledgement_are_recorded_and_an_identical_repeat_is_not(
+        ) {
+            use maknae_proto::desired::ApplyFailure;
+            let fx = enrolled_hobi("state-contained-once").await;
+            let mut p = polling(&fx).await;
+            contain_hobi(&fx).await;
+            rang(&mut p.hobi).await;
+            let told = state_on(&mut p.hobi, seen(&p.first)).await.unwrap();
+            assert_eq!(told.stopped, [AgentResource::Agent]);
+            let seen_told = seen(&told);
+            for a in [
+                seen_told,
+                seen_told,
+                applying(&told),
+                failed(&told, ApplyFailure::StillRunning),
+            ] {
+                let again = state_on(&mut p.hobi, a).await.unwrap();
+                assert_eq!(again.stopped, [AgentResource::Agent], "{a:?}");
+            }
+            stop_listening(p.run).await;
+            let contained = || {
+                (
+                    "deny".to_string(),
+                    "subject contained: role=adversary".to_string(),
+                    "unauthorized".to_string(),
+                )
+            };
+            let with = |(r, why, posture): (String, String, String), c| (r, why, posture, c);
+            assert_eq!(
+                state_polls(&p.emit),
+                [
+                    (
+                        "permit".into(),
+                        "authorized".into(),
+                        "authorized".into(),
+                        delivered(p.first.generation, first_poll())
+                    ),
+                    with(contained(), delivered(told.generation, seen(&p.first))),
+                    with(contained(), delivered(told.generation, seen_told)),
+                    with(contained(), delivered(told.generation, applying(&told))),
+                    with(
+                        contained(),
+                        delivered(told.generation, failed(&told, ApplyFailure::StillRunning))
+                    ),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn with_the_trail_refusing_an_exempt_reply_is_still_sent_and_a_recorded_one_is_withheld(
+        ) {
+            let fx = enrolled_hobi("state-trail-refusing").await;
+            let emit = Arc::new(Recorder::default());
+            let (door, knock) = door();
+            let run = held_by_default(&fx, &emit, door, admission(&fx));
+            let mut hobi = knock.as_agent("hobi", HOBI_UID);
+            let (held, ack) = held_now(&fx);
+            assert_eq!(state_on(&mut hobi, ack).await.unwrap(), held);
+            emit.refusing.store(true, AtomicOrdering::SeqCst);
+            assert_eq!(
+                state_on(&mut hobi, ack).await.unwrap(),
+                held,
+                "unchanged: answered with no record"
+            );
+            send_state_poll(&mut hobi, applying(&held)).await;
+            assert_eq!(down(&mut hobi).await, None, "moved: no record, no reply");
+            stop_listening(run).await;
+            let polls = state_polls(&emit);
+            assert_eq!(
+                polls.iter().map(|(.., c)| c.clone()).collect::<Vec<_>>(),
+                [
+                    delivered(held.generation, ack),
+                    delivered(held.generation, applying(&held))
+                ],
+                "{polls:?}"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -35408,7 +38171,7 @@ mod agent_listener_tests {
             let fx = enrolled_hobi("state-expiry").await;
             let emit = Arc::new(Recorder::default());
             let agents = admission(&fx);
-            stopped_for_hobi(&fx);
+            stopped_for_hobi(&fx).await;
             let state = fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap();
             let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
                 .with_lifetime(Duration::from_millis(1));
@@ -35465,6 +38228,99 @@ mod agent_listener_tests {
                 )]
             );
             assert_eq!(session.ending(), Ending::Revisit);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_poll_reply_ready_while_a_list_is_being_sent_goes_out_before_the_next_part() {
+            use tokio::io::AsyncReadExt;
+            let fx = enrolled_hobi("state-before-part").await;
+            let emit = Arc::new(Recorder::default());
+            let agents = admission(&fx);
+            let state = fx.reloader.desired.agent(&hobi(), HOBI_UID).unwrap();
+            let session = crate::session::SessionRecord::for_test(HOBI_UID, None);
+            let ca =
+                maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+            let serials: Vec<[u8; 20]> = (0u16..600)
+                .map(|n| {
+                    let mut s = [0x40; 20];
+                    s[18..].copy_from_slice(&n.to_be_bytes());
+                    s
+                })
+                .collect();
+            let der = ca.crl(&serials.iter().map(|s| s.as_slice()).collect::<Vec<_>>());
+            session.revocation.install(&der).unwrap();
+            let gate = agent_gate(Arc::default());
+            let cfg = maknae_config::transport_from_section(None).unwrap();
+            let ctx = crate::control::ControlCtx {
+                emit: &emit,
+                host: "h",
+                socket: "s",
+                peer_uri: None,
+                gate: &gate,
+                cfg: &cfg,
+                au3_1: &serde_json::Value::Null,
+                authorizer: &fx.reloader.authorizer,
+                live: fx.live_config(),
+                timeout: Duration::from_secs(5),
+                agents: &agents,
+            };
+            let (mut client, mut server) = tokio::io::duplex(64);
+            let control = delivered(state.generation, first_poll()).unwrap();
+            let (ready, queue) = tokio::sync::oneshot::channel();
+            let (done, finish) = tokio::sync::oneshot::channel();
+            let writing = ctx.write_state_when_for_test(
+                &mut server,
+                &session,
+                state,
+                control,
+                (queue, finish),
+            );
+            let reading = async {
+                let mut first = [0u8; 1];
+                client.read_exact(&mut first).await.unwrap();
+                ready.send(()).unwrap();
+                let mut rest = (&first[..]).chain(&mut client);
+                let downs: Vec<Down> = vec![down_from(&mut rest).await, down_from(&mut rest).await];
+                let mut client = rest.into_inner().1;
+                let [Down::CrlPart(part_0), Down::State(_)] = &downs[..] else {
+                    panic!("part 0, then the reply that was ready: {downs:?}");
+                };
+                let mut whole = part_0.bytes.0.to_vec();
+                let mut index = 0;
+                loop {
+                    let Down::CrlPart(part) = down_from(&mut client).await else {
+                        panic!("the rest of the list");
+                    };
+                    index += 1;
+                    assert_eq!(part.index, index, "the list goes on where it was");
+                    whole.extend_from_slice(&part.bytes.0);
+                    if part.last {
+                        break;
+                    }
+                }
+                assert_eq!(whole, der);
+                done.send(()).unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(writing, reading)
+            })
+            .await
+            .expect("the writer and the reader finish");
+        }
+
+        async fn down_from<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Down {
+            let caps = maknae_proto::FrameCaps {
+                control: maknae_proto::control_state_cap(),
+                attempt: 0,
+                prompt: 0,
+                launch_input: 0,
+            };
+            let (class, body) = maknae_proto::read_next_frame_zeroizing(r, &caps)
+                .await
+                .unwrap()
+                .expect("a frame");
+            assert_eq!(class, FrameClass::Control);
+            maknae_proto::decode_control_down(&body).unwrap()
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -35813,16 +38669,15 @@ mod agent_listener_tests {
                 .task_id;
             fx.reloader.tasks.start_for_test(&id);
             contain_hobi(&fx).await;
-            fx.reloader.tasks.close_all_due();
+            fx.on_tasks(|t| t.close_all_due()).await;
             let told = settled(&mut p.hobi, seen(&p.first), |s| tasks_of(s) == [id]).await;
             settled(&mut p.hobi, applying(&told), |_| true).await;
             release_hobi(&fx).await;
             let free = crate::enrollment::SnapshotEnrollment(Arc::clone(&fx.reloader.authorizer));
-            fx.reloader.tasks.release(&id, &free).unwrap();
+            fx.on_tasks(move |t| t.release(&id, &free)).await.unwrap();
             fx.reloader.tasks.start_for_test(&id);
-            fx.reloader
-                .tasks
-                .stop(&id, &maknae_proto::Tasker::Uid(1002))
+            fx.on_tasks(move |t| t.stop(&id, &maknae_proto::Tasker::Uid(1002)))
+                .await
                 .unwrap();
             published(&fx);
             assert_eq!(fx.reloader.tasks.record(&id).unwrap().starts, 2);
@@ -35854,7 +38709,10 @@ mod agent_listener_tests {
             let mut last = p.first.clone();
             let mut acknowledged = Vec::new();
             while acknowledged.len() <= crate::desired::ACKED_RUNS_MAX {
-                let mut ids: Vec<_> = (0..batch).map(|_| stopped_for_hobi(&fx)).collect();
+                let mut ids = Vec::new();
+                for _ in 0..batch {
+                    ids.push(stopped_for_hobi(&fx).await);
+                }
                 let told = settled(&mut p.hobi, seen(&last), |s| tasks_of(s).len() == batch).await;
                 ids.sort();
                 assert_eq!(tasks_of(&told), ids);
@@ -37243,8 +40101,7 @@ mod task_sweep_tests {
             Arc<dyn crate::desired::link::StandingDial>,
         )>,
     ) -> Booting {
-        let desired =
-            Arc::new(crate::desired::Desired::open(Box::new(MemTaskBlobs::default()), 7).unwrap());
+        let desired = crate::desired::Desired::in_memory(7).unwrap();
         let tasks = Arc::new(
             TaskStore::open(Box::new(MemTaskBlobs::default()), clock)
                 .unwrap()
@@ -37257,6 +40114,7 @@ mod task_sweep_tests {
             Arc::clone(&view),
             Arc::clone(&fixed) as _,
             crate::desired::status::Notes::channel().0,
+            maknae_vault::Crl::none(),
         );
         links.dial(fixed);
         Booting {
@@ -37329,6 +40187,7 @@ mod task_sweep_tests {
         let host = maknae_config::Deployment {
             mode: maknae_config::DeploymentMode::LinuxHost,
             account_source: maknae_config::AccountSource::None,
+            directory_canary: None,
         };
         let proxy = Ok(maknae_config::ReaderAccount {
             name: "maknae-proxy".into(),
@@ -37336,9 +40195,9 @@ mod task_sweep_tests {
             gid: 4301,
             groups: Vec::new(),
         });
-        let m = boot_members(&launch, &Ok(Some(4300)), true, &proxy, host);
+        let m = boot_members(&launch, &Ok(Some(4300)), true, &proxy, &host);
         assert_eq!((m.egress, m.proxy), (Some(4300), Some(4301)));
-        let wanted = m.wanted(&*no_one());
+        let wanted = m.wanted(&no_one().agents());
         assert!(wanted.contains(&crate::desired::Component::Egress));
         assert!(wanted.contains(&crate::desired::Component::Proxy));
         let (_, from) = journal_capture::since(usize::MAX, "");
@@ -37347,7 +40206,7 @@ mod task_sweep_tests {
             &Err("sentinel-875-nss".into()),
             false,
             &Err("the proxy's account could not be resolved: down".into()),
-            host,
+            &host,
         );
         assert_eq!((m.egress, m.proxy), (None, None));
         let (lines, _) = journal_capture::since(from, "sentinel-875-nss");
@@ -37402,8 +40261,36 @@ mod task_sweep_tests {
             StandingDown::State(s) => {
                 assert_eq!(s.stopped, [Resource::Agent("hobi".into())]);
             }
-            beat @ StandingDown::Beat { .. } => panic!("{beat:?}"),
+            other @ (StandingDown::Beat { .. } | StandingDown::CrlPart(_)) => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_lapse_is_still_recorded() {
+        let (_blobs, clock, store) = mem(1_000);
+        let id = working(&store, "hobi", Tasker::Uid(1000));
+        clock.set(1_060);
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let renewed = store.heartbeat(&hobi, 2001, 0, 1 << 16);
+        assert!(
+            matches!(&renewed, crate::task::Heartbeat::FollowUps { items, addendum: None, .. } if items.is_empty()),
+            "{renewed:?}"
+        );
+        let trail = Trail::new(0);
+        let (seq, au) = (Seq::new(), serde_json::json!({}));
+        let lease = CLAIM_LEASE.as_secs() as i64;
+        clock.set(1_060 + lease);
+        close_due(&store, &*trail, &ctx(&seq, &au), soon()).await;
+        assert!(trail.recs().is_empty(), "the renewed lease holds");
+        clock.set(1_061 + lease);
+        close_due(&store, &*trail, &ctx(&seq, &au), soon()).await;
+        let recs = trail.recs();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(close_of(&recs[0]), Some(TaskClose::AgentLost));
+        assert_eq!(
+            recs[0].subject.task_id.as_deref(),
+            Some(id.to_string().as_str())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

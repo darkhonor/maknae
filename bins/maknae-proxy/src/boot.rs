@@ -424,6 +424,7 @@ mod tests {
                             uid: PEER_UID,
                             agent: None,
                             task: None,
+                            since: 0,
                         },
                     })
                 }
@@ -889,6 +890,7 @@ mod tests {
                         uid: PEER_UID,
                         agent: None,
                         task: None,
+                        since: 0,
                     },
                 }),
                 ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
@@ -1272,6 +1274,7 @@ mod tests {
                             uid: PEER_UID,
                             agent: Some("hobi".into()),
                             task: Some(run_of(identity)),
+                            since: 0,
                         },
                     })
                 }
@@ -1299,7 +1302,10 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let path = dir.path().join("control.sock");
         let ctl = Arc::new(control::Control::new(
-            maknae_vault::KernelOnly::new(me(), false),
+            (
+                maknae_vault::KernelOnly::new(me(), false),
+                maknae_vault::Crl::none(),
+            ),
             &p,
             journal,
         ));

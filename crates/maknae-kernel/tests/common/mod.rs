@@ -1884,6 +1884,10 @@ impl maknae_kernel::SessionFacts for ScriptedFacts {
             None => AccountFact::Checked(AccountState::Unknown("scripted: no answer".into())),
         }
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 /// A member whose account state is `account`.
@@ -2710,7 +2714,7 @@ pub async fn tls_pair(
     maknae_crypto::init().unwrap();
     let td = maknae_vault::test_pki::TRUST_DOMAIN;
     let int = ca.intermediate("maknae-int-front", &rcgen::PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+    let trust = ControlTrust::from_pin(&ca.pin_over(&int), maknae_vault::Crl::none()).unwrap();
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("front.sock");
     let (chain, key) = int.leaf_der(&Plane::Kernel.uri_san(td), &rcgen::PKCS_ML_DSA_87);

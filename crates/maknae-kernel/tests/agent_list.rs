@@ -108,6 +108,10 @@ impl maknae_kernel::SessionFacts for AgentFacts {
             maknae_kernel::session_facts::NotCheckedWhy::Platform,
         )
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 /// An agent to enroll: its id, uid, account and `policy.yaml`.
@@ -244,6 +248,8 @@ fn world_bound(tag: &str, agents: &[Agent], bindings: &str) -> World {
         launches: std::sync::Arc::default(),
         launching: Default::default(),
         desired: maknae_kernel::AgentAdmission::none().desired,
+        crl: maknae_vault::Crl::none(),
+        liveness: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -329,6 +335,7 @@ impl World {
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: maknae_config::AgentId::parse(agent).unwrap(),
             leaf_expires: std::time::Instant::now() + Duration::from_secs(3600),
+            serial: Vec::new(),
         };
         let gate = maknae_kernel::FactsGate::for_test(
             Arc::new(AgentFacts {

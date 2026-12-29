@@ -66,7 +66,9 @@ pub trait ExecChild: Send {
 pub type Pipe = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
 
 pub const MAX_LINE: usize = 64;
-pub const STDERR_TAIL: usize = maknae_proto::component::REPORT_TEXT_MAX;
+/// Past the reported tail, room for a value the cut tore to lie wholly in what is dropped.
+pub const STDERR_TAIL: usize =
+    maknae_proto::component::REPORT_TEXT_MAX + maknae_io::filter::LONGEST_FORM_MAX;
 
 /// Only [`output_within`] can make one, so every run of [`Exec::output`] is bounded.
 ///
@@ -85,6 +87,13 @@ pub struct Limited(());
 pub trait Exec: Send + Sync {
     /// Reads standard output and standard error at once, each to its end.
     fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>>;
+    /// `output`, with `pass` as the child's descriptor 3.
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, io::Result<ExecOutput>>;
     /// Standard output and standard error are piped, for [`ExecChild::pipes`].
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
     /// `spawn`, with standard output kept for [`ExecChild::line`].
@@ -115,6 +124,15 @@ impl Placing {
 impl Exec for Placing {
     fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
         self.exec.output(self.placed(spec), limited)
+    }
+
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, io::Result<ExecOutput>> {
+        self.exec.output_passing(self.placed(spec), pass, limited)
     }
 
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
@@ -158,7 +176,24 @@ pub async fn output_within(
     spec: ExecSpec,
     limit: Duration,
 ) -> Result<ExecOutput, Bounded> {
-    match tokio::time::timeout(limit, exec.output(spec, Limited(()))).await {
+    bounded(limit, exec.output(spec, Limited(()))).await
+}
+
+/// [`output_within`], with `pass` as the child's descriptor 3.
+pub async fn output_passing_within(
+    exec: &dyn Exec,
+    spec: ExecSpec,
+    pass: OwnedFd,
+    limit: Duration,
+) -> Result<ExecOutput, Bounded> {
+    bounded(limit, exec.output_passing(spec, pass, Limited(()))).await
+}
+
+async fn bounded(
+    limit: Duration,
+    run: BoxFuture<'_, io::Result<ExecOutput>>,
+) -> Result<ExecOutput, Bounded> {
+    match tokio::time::timeout(limit, run).await {
         Err(_) => Err(Bounded::TimedOut(limit)),
         Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => Err(Bounded::TooLarge),
         Ok(Err(e)) => Err(Bounded::Io(e)),
@@ -193,6 +228,29 @@ pub fn with_stderr(why: String, stderr: &[u8]) -> String {
     }
 }
 
+/// The last `REPORT_TEXT_MAX` bytes of `text`, every value `filter` holds redacted over all of
+/// it first. A value cut at the head of a text cut to [`STDERR_TAIL`] lies wholly before them.
+pub fn screened(filter: &maknae_io::filter::ValueFilter, text: &[u8]) -> String {
+    filter.redact_tail(text, maknae_proto::component::REPORT_TEXT_MAX, false)
+}
+
+/// The journal line of a launch `maknae-confine` refused with `class`: the tool never ran, so
+/// its standard error is confine's own text, screened by `filter` and then cut to its tail.
+/// `cut`: the capture lost the text's end.
+pub fn confine_refused(
+    hex: &str,
+    class: &str,
+    stderr: &[u8],
+    cut: bool,
+    filter: &maknae_io::filter::ValueFilter,
+) -> String {
+    let said = filter.redact_tail(stderr, maknae_proto::component::REPORT_TEXT_MAX, cut);
+    with_stderr(
+        format!("maknae-launch: launch {hex}: maknae-confine refused to start the tool ({class})"),
+        said.as_bytes(),
+    )
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{recorded, RecordingExec, FAKE_PID};
 
@@ -223,6 +281,7 @@ mod fake {
         respond: Arc<Respond>,
         delay: Duration,
         stdins: Arc<Mutex<Vec<OwnedFd>>>,
+        passes: Arc<Mutex<Vec<(ExecSpec, OwnedFd)>>>,
     }
 
     struct Running {
@@ -248,6 +307,7 @@ mod fake {
                 respond: Arc::new(respond),
                 delay: Duration::ZERO,
                 stdins: Arc::default(),
+                passes: Arc::default(),
             }
         }
 
@@ -265,6 +325,11 @@ mod fake {
         /// The standard inputs `spawn_reporting_from` was given, in order.
         pub fn stdins(&self) -> Vec<OwnedFd> {
             std::mem::take(&mut *self.stdins.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+
+        /// Each run `output_passing` was given and the descriptor it passed, in order.
+        pub fn passes(&self) -> Vec<(ExecSpec, OwnedFd)> {
+            std::mem::take(&mut *self.passes.lock().unwrap_or_else(PoisonError::into_inner))
         }
 
         pub fn kills(&self) -> usize {
@@ -341,6 +406,16 @@ mod fake {
             })
         }
 
+        fn output_passing(
+            &self,
+            spec: ExecSpec,
+            pass: OwnedFd,
+            limited: Limited,
+        ) -> BoxFuture<'_, io::Result<ExecOutput>> {
+            recorded(&self.passes, (spec.clone(), pass));
+            self.output(spec, limited)
+        }
+
         fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
             let out = self.answer(spec)?;
             Ok(Box::new(FakeChild {
@@ -380,6 +455,47 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confine_refusal_journals_its_own_text_screened_then_cut_to_its_tail() {
+        use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+        use maknae_io::{MaknaeSecretBytes, Zeroizing};
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let mut credentials = LaunchCredentials::new([8; 16]);
+        MaknaeSecretBytes::new(Zeroizing::new(b"sentinel-881-token-value".to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(&mut credentials, CredentialSlot::env_var("T").unwrap())
+            .unwrap();
+        let filter = credentials.value_filter().unwrap();
+        let head = "maknae-launch: launch ab: maknae-confine refused to start the tool (spec)";
+        let quoted = b"maknae-confine: cannot exec \"/x\": sentinel-881-token-value\n";
+        assert_eq!(
+            confine_refused("ab", "spec", quoted, false, &filter),
+            format!("{head}: maknae-confine: cannot exec \"/x\": <redacted>")
+        );
+        assert_eq!(
+            confine_refused("ab", "spec", b"why sentinel-881-tok", true, &filter),
+            format!("{head}: why <redacted>")
+        );
+        assert_eq!(confine_refused("ab", "spec", b"", false, &filter), head);
+        assert_eq!(
+            confine_refused("ab", "missing", b"x\nmaknae-launch: forged\n", false, &filter),
+            "maknae-launch: launch ab: maknae-confine refused to start the tool (missing): x\u{fffd}maknae-launch: forged"
+        );
+        let mut long = "a".repeat(2 * REPORT_TEXT_MAX).into_bytes();
+        long.extend_from_slice(b" sentinel-881-tail");
+        let line = confine_refused("ab", "spec", &long, false, &filter);
+        let said = line.strip_prefix(&format!("{head}: ")).unwrap();
+        assert_eq!(said.len(), REPORT_TEXT_MAX, "{line}");
+        assert!(said.ends_with(" sentinel-881-tail"), "{line}");
+        let mut straddled = "b".repeat(100).into_bytes();
+        straddled.extend_from_slice(b"sentinel-881-token-value");
+        straddled.extend_from_slice("y".repeat(REPORT_TEXT_MAX - 4).as_bytes());
+        let line = confine_refused("ab", "spec", &straddled, false, &filter);
+        let said = line.strip_prefix(&format!("{head}: ")).unwrap();
+        assert_eq!(said, format!("ted>{}", "y".repeat(REPORT_TEXT_MAX - 4)));
+    }
 
     #[test]
     fn a_record_holds_up_to_its_bound_and_panics_past_it() {
@@ -538,6 +654,12 @@ mod tests {
             cgroup: "sentinel-845/podman".into(),
         };
         placing.output(spec("output"), Limited(())).await.unwrap();
+        let (_read, write) = std::io::pipe().unwrap();
+        let passed = std::os::fd::AsRawFd::as_raw_fd(&write);
+        placing
+            .output_passing(spec("passing"), write.into(), Limited(()))
+            .await
+            .unwrap();
         placing.spawn(spec("spawn")).unwrap();
         placing.spawn_reporting(spec("reporting")).unwrap();
         let (given, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -552,8 +674,15 @@ mod tests {
         let placed = Some("sentinel-845/podman".to_owned());
         assert_eq!(
             seen,
-            ["output", "spawn", "reporting", "from"].map(|a| (a.to_owned(), placed.clone()))
+            ["output", "passing", "spawn", "reporting", "from"]
+                .map(|a| (a.to_owned(), placed.clone()))
         );
+        let passes: Vec<_> = exec
+            .passes()
+            .into_iter()
+            .map(|(s, fd)| (s.cgroup, std::os::fd::AsRawFd::as_raw_fd(&fd)))
+            .collect();
+        assert_eq!(passes, [(placed, passed)]);
     }
 
     #[tokio::test]

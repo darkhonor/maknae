@@ -1,7 +1,9 @@
 //! The ruleset `maknae-confine` reads and the plan it applies (#811). The plan is also run
 //! host-side, so a launch the container would refuse is refused before it starts. The rootful
 //! proxy forwarder (#845) copies between a loopback port and the mounted proxy socket.
-use maknae_proto::launch::confine::{Forward, LandlockMode, RulesetSpec};
+use maknae_proto::launch::confine::{
+    Forward, LandlockMode, RulesetSpec, CONFINE_MISSING, CONFINE_SPEC,
+};
 use std::ffi::{CString, OsString};
 use std::fmt;
 use std::io::{self, ErrorKind};
@@ -29,7 +31,7 @@ const FORWARD_STACK: usize = 65_536;
 
 pub(crate) const LANDLOCK: (&str, u32) = ("landlock", 1);
 pub(crate) const REFER: (&str, u32) = ("refer", 2);
-pub const TRUNCATE: (&str, u32) = ("truncate", 3);
+pub(crate) const TRUNCATE: (&str, u32) = ("truncate", 3);
 pub(crate) const TCP: (&str, u32) = ("tcp", 4);
 pub(crate) const IOCTL_DEV: (&str, u32) = ("ioctl_dev", 5);
 pub(crate) const SCOPING: (&str, u32) = ("scoping", 6);
@@ -57,6 +59,16 @@ impl fmt::Display for ConfineRefusal {
                 f,
                 "this kernel's Landlock ABI {abi} lacks {feature}, which the ruleset requires"
             ),
+        }
+    }
+}
+
+impl ConfineRefusal {
+    /// The byte `maknae-confine` writes to its status pipe for this refusal.
+    pub fn class(&self) -> u8 {
+        match self {
+            Self::Spec(_) => CONFINE_SPEC,
+            Self::Missing { .. } => CONFINE_MISSING,
         }
     }
 }
@@ -133,7 +145,6 @@ pub fn forwarder_ruleset() -> RulesetSpec {
         landlock: LandlockMode::Recorded,
         forward: None,
         abi_floor: 0,
-        status: false,
     }
 }
 

@@ -477,7 +477,7 @@ async fn person_link(login: &PersonLogin) -> PersonLink {
         PlaneClient::for_user(&login.doc, &login.dir, token_copy(&login.keys.token)).unwrap();
     client.mint().await.expect("the person's leaf is minted");
     let ca = maknae_vault::load_ca_pin(&login.dir).unwrap();
-    let trust = TrustBundle::from_pins(&[&ca]).unwrap();
+    let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
     PersonLink {
         transport,
         client,
@@ -512,7 +512,7 @@ async fn agent_plane() -> AgentFront {
     let client = Arc::new(PlaneClient::for_agent(&login, secret).unwrap());
     client.mint().await.expect("the agent's leaf is minted");
     let ca = maknae_vault::load_ca_pin(config_dir).unwrap();
-    let trust = TrustBundle::from_pins(&[&ca]).unwrap();
+    let trust = TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
     let seal_key =
         maknae_seal::SealPublicKey::from_pem(&maknae_vault::read_seal_pub_pem().unwrap()).unwrap();
     let mut transport = maknae_config::transport_from_section(None).unwrap();
@@ -2121,6 +2121,7 @@ async fn intake_reach(port: u16, opened_to: &str) -> maknae_proto::ReachReply {
             uid: maknae_io::effective_uid(),
             agent: None,
             task: None,
+            since: 0,
         },
     )
     .unwrap();

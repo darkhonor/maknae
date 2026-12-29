@@ -53,29 +53,13 @@ fn helper_peer() -> crate::component_socket::PeerOf {
 
 impl ControlForTest {
     /// Serves `listener` as the kernel's component socket over these links.
-    pub fn serve_components<B: maknae_authz_basic::Baseline + Send + Sync + 'static>(
+    pub fn serve_components(
         &self,
         listener: tokio::net::UnixListener,
-        authorizer: Arc<crate::composition::Composition<B>>,
-        launches: Arc<crate::launch_ledger::LaunchLedger>,
     ) -> maknae_launch_gate::AbortOnDrop {
-        let channel = Arc::new(crate::component_socket::ComponentChannel::new(
-            authorizer,
-            launches,
-            crate::handler::AUTHZ_DECIDE_TIMEOUT,
-        ));
-        let trail = Arc::new(crate::component_socket::ComponentTrail {
-            emit: Arc::clone(&self.records),
-            host: "control-for-test".into(),
-            socket: "component-for-test".into(),
-            au3_1: serde_json::json!({}),
-            session_ids: Arc::new(SessionIds::new()),
-            append_bound: Duration::from_secs(5),
-        });
         maknae_launch_gate::AbortOnDrop::spawn(crate::component_socket::serve_component(
             listener,
-            channel,
-            trail,
+            Arc::default(),
             helper_peer(),
             crate::component_socket::Bounds {
                 idle: crate::component_socket::IDLE,
@@ -179,6 +163,7 @@ pub fn follow_once(desired: &Arc<Desired>, tasks: &Arc<TaskStore>, view: Arc<dyn
         view,
         Arc::new(Fixed(BTreeMap::new())),
         notes,
+        maknae_vault::Crl::none(),
     )
     .follow();
 }
@@ -208,6 +193,7 @@ pub fn control_for_test(
         Arc::clone(&view),
         Arc::clone(&fixed) as _,
         notes,
+        maknae_vault::Crl::none(),
     ));
     links.dial(fixed);
     links.follow();

@@ -27,7 +27,10 @@ pub const CONVERSATION_FULL: &str =
 
 const COMMANDS: [(&str, &str); 7] = [
     ("/add", "[n] <text>: add to task n, or the newest open task"),
-    ("/stop", "[n]: stop task n, or the newest open task"),
+    (
+        "/stop",
+        "[n | all]: stop task n, or the newest open task; all: all of your work",
+    ),
     ("/drop", "[n]: drop task n, or the newest open task"),
     ("/status", "[n]: one task in full, or every open task"),
     ("/list", "every task you have with this agent"),
@@ -77,8 +80,12 @@ pub enum Unknown {
     Add(u32),
     Stop(u32),
     Drop(u32),
+    StopAll,
     Collect,
 }
+
+pub const STOP_ALL_UNKNOWN: &str =
+    "stopping all of your work was refused or its outcome is unknown";
 
 pub fn outcome_unknown_line(op: Unknown) -> String {
     match op {
@@ -86,18 +93,41 @@ pub fn outcome_unknown_line(op: Unknown) -> String {
             "your request was refused or its outcome is unknown; it was not sent again, and the kernel is asked what it holds".into()
         }
         Unknown::Add(n) => format!(
-            "adding to #{n} was refused or its outcome is unknown; it was not sent again, and the kernel is asked again"
+            "adding to #{n} was refused or its outcome is unknown; it was not sent again, and your tasks are read again"
         ),
         Unknown::Stop(n) => format!(
-            "stopping #{n} was refused or its outcome is unknown; the kernel is asked again"
+            "stopping #{n} was refused or its outcome is unknown; your tasks are read again"
         ),
         Unknown::Drop(n) => format!(
-            "dropping #{n} was refused or its outcome is unknown; the kernel is asked again"
+            "dropping #{n} was refused or its outcome is unknown; your tasks are read again"
         ),
+        Unknown::StopAll => format!("{STOP_ALL_UNKNOWN}; your tasks are read again"),
         Unknown::Collect => {
             "collecting reports was refused or its outcome is unknown; reports already shown may be shown again".into()
         }
     }
+}
+
+/// What a stop of all the person's own work did.
+pub fn stopped_all_lines(all: &maknae_proto::StoppedAllView) -> [String; 2] {
+    let count = |n: u32, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    [
+        format!(
+            "stopped all of your work: {} stopped, {} dropped, {} withdrawn",
+            count(all.stopped, "working task", "working tasks"),
+            count(all.dropped, "queued task", "queued tasks"),
+            count(all.aborted, "submission", "submissions"),
+        ),
+        match all.applied {
+            true => "every connected component confirmed the stop".into(),
+            false => {
+                "some connected components have not yet confirmed the stop; the kernel keeps sending it until they do".into()
+            }
+        },
+    ]
 }
 
 pub fn not_answered_yet(n: usize) -> String {

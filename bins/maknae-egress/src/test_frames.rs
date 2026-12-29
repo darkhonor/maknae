@@ -51,6 +51,7 @@ pub(crate) fn persons_scope() -> maknae_proto::desired::WorkScope {
         uid: 1000,
         agent: None,
         task: None,
+        since: 0,
     }
 }
 
@@ -59,6 +60,7 @@ pub(crate) fn coders_scope() -> maknae_proto::desired::WorkScope {
         uid: 2001,
         agent: Some("coder".into()),
         task: None,
+        since: 0,
     }
 }
 
@@ -390,13 +392,18 @@ impl Rig {
         let said = Arc::new(Mutex::new(Vec::new()));
         let journal = Arc::clone(&said);
         let control = Arc::new(Control::new(
-            KernelOnly::new(self.kernel_uid, self.selinux),
+            (
+                KernelOnly::new(self.kernel_uid, self.selinux),
+                maknae_vault::Crl::none(),
+            ),
             mint,
             turns,
             Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string())),
             self.within,
         ));
-        let trust = ControlTrust::from_pin(&self.root.pin_over(&self.int)).unwrap();
+        let trust =
+            ControlTrust::from_pin(&self.root.pin_over(&self.int), maknae_vault::Crl::none())
+                .unwrap();
         let (chain, key) = self.as_plane(maknae_vault::Plane::Egress);
         let serving = {
             let _entered = rt.enter();

@@ -1261,6 +1261,13 @@ impl PlaneClient {
             .await
     }
 
+    /// The intermediate mount's complete CRL, DER, through the pinned Vault client.
+    pub async fn fetch_crl(&self) -> Result<Vec<u8>, VaultError> {
+        VaultApi::new(&self.vault_addr, &self.vault_ca)?
+            .read_crl(&self.pki_int_mount)
+            .await
+    }
+
     /// The current leaf's NotAfter in Unix seconds; `None` before the first mint.
     pub fn leaf_not_after_secs(&self) -> Option<u64> {
         let issued = self.leaf_issued_at.load(Ordering::Relaxed);
@@ -2862,6 +2869,59 @@ mod tests {
         )
         .unwrap();
         (vault, fx, client)
+    }
+
+    #[test]
+    fn fetch_crl_reads_the_intermediate_mounts_crl_and_a_refused_fetch_is_an_error() {
+        let crl = crate::test_pki::TestCa::new(PlaneKey::MlDsa87).crl(&[&[0x80; 20]]);
+        let served = crl.clone();
+        let vault =
+            crate::stub_vault::StubVault::start_bytes(move |method, path| match (method, path) {
+                ("GET", "/v1/sentinel-pki-int/crl") => (200, served.clone()),
+                ("GET", "/v1/refusing-pki-int/crl") => (403, b"sentinel-crl-refused".to_vec()),
+                ("GET", "/v1/oversize-pki-int/crl") => (200, vec![0x30; crate::CRL_MAX_BYTES + 1]),
+                _ => (500, Vec::new()),
+            });
+        let fetch = |mount: &str| {
+            let fx = DispatchFixture::with_addr(
+                &format!("fetch-crl-{mount}"),
+                &vault.addr,
+                &format!("  pki_int_mount: {mount}\n"),
+            );
+            std::fs::write(fx.0.join("tls/vault-ca.crt"), &vault.ca_pem).unwrap();
+            let client = PlaneClient::from_document_with_secret(
+                &fx.doc(),
+                &fx.0,
+                Plane::Kernel,
+                MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
+            )
+            .unwrap();
+            current_thread(false).block_on(client.fetch_crl())
+        };
+        assert_eq!(fetch("sentinel-pki-int").unwrap(), crl);
+        let refused = fetch("refusing-pki-int").unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                VaultError::VaultStatus {
+                    op: "CRL read",
+                    status: 403,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let oversize = fetch("oversize-pki-int").unwrap_err();
+        assert!(
+            matches!(&oversize, VaultError::VaultBody { op: "CRL read", why } if why == "body over 5242880 bytes"),
+            "{oversize:?}"
+        );
+        assert!(vault.tokens_seen().is_empty(), "{:?}", vault.tokens_seen());
+        assert_eq!(
+            vault.seen(),
+            ["sentinel-pki-int", "refusing-pki-int", "oversize-pki-int"]
+                .map(|m| ("GET".to_string(), format!("/v1/{m}/crl")))
+        );
     }
 
     fn revokes_sent(vault: &crate::stub_vault::StubVault) -> usize {

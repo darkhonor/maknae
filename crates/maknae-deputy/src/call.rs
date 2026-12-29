@@ -452,6 +452,7 @@ mod tests {
                 uid: 1000,
                 agent: None,
                 task: None,
+                since: 0,
             },
             turns: vec![maknae_proto::Turn::User {
                 content: vec![maknae_proto::ContentBlock::Text {

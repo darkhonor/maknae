@@ -1,6 +1,8 @@
 use crate::agent_enroll::AgentId;
 use crate::plane::{Audience, Plane};
-use crate::verify::{leaf_not_after, verify_san, verify_uri_san, VerifiedSan, VerifyError};
+use crate::verify::{
+    leaf_not_after, leaf_serial, verify_san, verify_uri_san, VerifiedSan, VerifyError,
+};
 use maknae_crypto::rustls::pki_types::CertificateDer;
 use maknae_crypto::tls::{PeerIdentity, PeerLeaf};
 use std::time::SystemTime;
@@ -59,11 +61,15 @@ pub enum PeerAuth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelPeer {
     Certless,
-    Certified(String),
+    Certified {
+        san: String,
+        serial: Vec<u8>,
+    },
     Agent {
         san: String,
         agent: AgentId,
         not_after: SystemTime,
+        serial: Vec<u8>,
     },
 }
 
@@ -84,7 +90,7 @@ impl Role {
         match peer {
             ChannelPeer::Certless => None,
             ChannelPeer::Agent { agent, .. } => Some(Role::Agent(agent.clone())),
-            ChannelPeer::Certified(san) => Role::from_san(san),
+            ChannelPeer::Certified { san, .. } => Role::from_san(san),
         }
     }
 
@@ -132,14 +138,16 @@ pub(crate) fn decide(
         (PeerAuth::PlaneLeaf { .. }, None) => Err(PeerAuthRefusal::NoClientCert),
         (PeerAuth::PlaneLeaf { accept }, Some(leaf)) => {
             let verified = verify_san(leaf.as_ref(), accept).map_err(PeerAuthRefusal::San)?;
+            let serial = leaf_serial(leaf.as_ref()).map_err(PeerAuthRefusal::San)?;
             match verified {
-                VerifiedSan::Plane(san) => Ok(ChannelPeer::Certified(san)),
+                VerifiedSan::Plane(san) => Ok(ChannelPeer::Certified { san, serial }),
                 VerifiedSan::Agent { san, agent } => {
                     let not_after = leaf_not_after(leaf.as_ref()).map_err(PeerAuthRefusal::San)?;
                     Ok(ChannelPeer::Agent {
                         san,
                         agent,
                         not_after,
+                        serial,
                     })
                 }
             }
@@ -150,7 +158,15 @@ pub(crate) fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_pki::serial;
     use maknae_crypto::rcgen;
+
+    fn certified(san: &str, der: &[u8]) -> ChannelPeer {
+        ChannelPeer::Certified {
+            san: san.to_string(),
+            serial: serial(der),
+        }
+    }
 
     fn leaf(sans: Vec<rcgen::SanType>) -> CertificateDer<'static> {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
@@ -219,8 +235,8 @@ mod tests {
             Err(PeerAuthRefusal::NoClientCert)
         );
         assert_eq!(
-            decide(&plane_leaf(), Some(&[good])),
-            Ok(ChannelPeer::Certified(CLI.to_string()))
+            decide(&plane_leaf(), Some(std::slice::from_ref(&good))),
+            Ok(certified(CLI, &good))
         );
         assert!(matches!(
             decide(&plane_leaf(), Some(&[wrong_scheme])),
@@ -247,7 +263,7 @@ mod tests {
         );
         assert_eq!(
             decide(&plane_leaf(), Some(&[good.clone(), kernel.clone()])),
-            Ok(ChannelPeer::Certified(CLI.to_string()))
+            Ok(certified(CLI, &good))
         );
         assert!(matches!(
             decide(&plane_leaf(), Some(&[kernel, good])),
@@ -271,6 +287,7 @@ mod tests {
                 san: san.to_string(),
                 agent: AgentId::parse("hobi").unwrap(),
                 not_after: want,
+                serial: serial(&der),
             })
         );
         assert!(matches!(
@@ -324,9 +341,7 @@ mod tests {
         let agents_leaf = leaf(vec![uri("spiffe://d/plane/runner/agents")]);
         assert_eq!(
             decide(&rule(people), Some(std::slice::from_ref(&people_leaf))),
-            Ok(ChannelPeer::Certified(
-                "spiffe://d/plane/runner/people".to_string()
-            ))
+            Ok(certified("spiffe://d/plane/runner/people", &people_leaf))
         );
         assert!(decide(&rule(people), Some(std::slice::from_ref(&agents_leaf))).is_err());
         assert!(decide(&rule(agents), Some(std::slice::from_ref(&people_leaf))).is_err());
@@ -342,11 +357,16 @@ mod tests {
         let egress = leaf(vec![uri("spiffe://d/plane/egress")]);
         assert_eq!(
             decide(&rule(Plane::Proxy), Some(std::slice::from_ref(&proxy))),
-            Ok(ChannelPeer::Certified("spiffe://d/plane/proxy".to_string()))
+            Ok(certified("spiffe://d/plane/proxy", &proxy))
         );
         assert!(decide(&rule(Plane::Egress), Some(std::slice::from_ref(&proxy))).is_err());
         assert!(decide(&rule(Plane::Proxy), Some(&[egress])).is_err());
-        let as_role = |san: &str| Role::of(&ChannelPeer::Certified(san.to_string()));
+        let as_role = |san: &str| {
+            Role::of(&ChannelPeer::Certified {
+                san: san.to_string(),
+                serial: vec![],
+            })
+        };
         assert_eq!(as_role("spiffe://d/plane/proxy"), Some(Role::Proxy));
         assert_ne!(as_role("spiffe://d/plane/proxy"), Some(Role::Egress));
         assert_ne!(as_role("spiffe://d/plane/egress"), Some(Role::Proxy));
@@ -356,7 +376,10 @@ mod tests {
     fn role_of_maps_every_channel_peer() {
         let hobi = AgentId::parse("hobi").unwrap();
         let at = SystemTime::UNIX_EPOCH;
-        let certified = |s: &str| ChannelPeer::Certified(s.to_string());
+        let certified = |s: &str| ChannelPeer::Certified {
+            san: s.to_string(),
+            serial: vec![],
+        };
         for (peer, want) in [
             (ChannelPeer::Certless, None),
             (certified("spiffe://d/plane/kernel"), Some(Role::Kernel)),
@@ -394,6 +417,7 @@ mod tests {
                     san: "spiffe://d/plane/agent/hobi".into(),
                     agent: hobi.clone(),
                     not_after: at,
+                    serial: vec![],
                 },
                 Some(Role::Agent(hobi.clone())),
             ),

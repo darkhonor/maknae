@@ -342,6 +342,7 @@ impl Tickets {
                     uid: 0,
                     agent: None,
                     task: None,
+                    since: 0,
                 },
             },
         );
@@ -858,6 +859,7 @@ mod tests {
                 task: maknae_proto::TaskId([task; 16]),
                 run,
             }),
+            since: 0,
         }
     }
 
@@ -954,6 +956,27 @@ mod tests {
                 "a ticket is cut once"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_user_work_entry_cuts_the_ticket_begun_before_it_and_admits_one_begun_after() {
+        let at = |since| WorkScope {
+            since,
+            ..crate::test_fakes::a_person()
+        };
+        let t = table(60_000);
+        let before = scoped(&t, "a", at(5)).unwrap();
+        let after = scoped(&t, "b", at(6)).unwrap();
+        let stop = Resource::UserWork {
+            uid: at(0).uid,
+            through: 5,
+        };
+        assert_eq!(t.replace_stops(vec![stop]), 1);
+        assert!(revoked(before).await);
+        assert!(!revoked(after).await);
+        assert_eq!(t.screen_of("b"), Some(ScreenRule::Named));
+        assert_eq!(scoped(&t, "c", at(5)).err(), Some(ResourceKind::User));
+        assert!(scoped(&t, "d", at(6)).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

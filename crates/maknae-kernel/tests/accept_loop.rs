@@ -225,7 +225,10 @@ fn class_on(socket: &str) -> ChannelClass {
 }
 
 fn certified(san: &str) -> ChannelPeer {
-    ChannelPeer::Certified(san.to_string())
+    ChannelPeer::Certified {
+        san: san.to_string(),
+        serial: vec![],
+    }
 }
 
 fn capacity(cfg: &maknae_config::TransportConfig) -> Arc<tokio::sync::Semaphore> {
@@ -282,6 +285,7 @@ fn host_gate() -> Arc<FactsGate> {
     FactsGate::for_test(
         Arc::new(maknae_kernel::session_facts::HostSessionFacts {
             account_source: maknae_config::AccountSource::None,
+            directory_canary: None,
         }),
         Duration::from_millis(maknae_config::GROUP_LOOKUP_TIMEOUT_MS),
     )
@@ -350,6 +354,7 @@ async fn drive_into(
             wctx(),
             shutdown,
             pending_supervisor(),
+            std::future::pending::<String>(),
             std::sync::Arc::new(common::AlwaysPermit),
             std::sync::Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
             std::sync::Arc::new("test-backend".to_string()),
@@ -540,6 +545,7 @@ async fn stalled_handshake_does_not_block_next_connection() {
             wctx(),
             std::future::pending::<()>(),
             pending_supervisor(),
+            std::future::pending::<String>(),
             std::sync::Arc::new(common::AlwaysPermit),
             std::sync::Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
             std::sync::Arc::new("test-backend".to_string()),
@@ -645,6 +651,7 @@ async fn at_capacity_audit_does_not_block_accept_loop() {
             wctx(),
             std::future::pending::<()>(),
             pending_supervisor(),
+            std::future::pending::<String>(),
             std::sync::Arc::new(common::AlwaysPermit),
             std::sync::Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
             std::sync::Arc::new("test-backend".to_string()),
@@ -780,6 +787,7 @@ async fn every_at_capacity_refusal_is_recorded_or_counted() {
                 let _ = rx.await;
             },
             pending_supervisor(),
+            std::future::pending::<String>(),
             std::sync::Arc::new(common::AlwaysPermit),
             std::sync::Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
             std::sync::Arc::new("test-backend".to_string()),
@@ -849,6 +857,7 @@ async fn supervisor_exit_stops_the_loop_and_reports_failure() {
             wctx(),
             std::future::pending::<()>(), // shutdown never fires in this test
             supervisor,
+            std::future::pending::<String>(),
             std::sync::Arc::new(common::AlwaysPermit),
             std::sync::Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
             std::sync::Arc::new("test-backend".to_string()),
@@ -916,6 +925,7 @@ async fn a_listener_that_authenticates_otherwise_than_its_class_serves_nothing()
             wctx(),
             shutdown,
             pending_supervisor(),
+            std::future::pending::<String>(),
             std::sync::Arc::new(common::AlwaysPermit),
             std::sync::Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
             std::sync::Arc::new("test-backend".to_string()),
@@ -976,6 +986,7 @@ async fn shutdown_signal_yields_graceful_outcome() {
         wctx(),
         shutdown,
         pending_supervisor(),
+        std::future::pending::<String>(),
         std::sync::Arc::new(common::AlwaysPermit),
         std::sync::Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
         std::sync::Arc::new("test-backend".to_string()),
@@ -1647,6 +1658,10 @@ impl maknae_kernel::SessionFacts for AlwaysActiveMember {
     fn account(&self, _uid: u32) -> AccountFact {
         common::active_member().account
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 #[tokio::test]
@@ -1686,6 +1701,7 @@ fn agent_leaf(id: &str) -> ChannelPeer {
         san: maknae_vault::agent_uri_san(TD, &agent_id(id)),
         agent: agent_id(id),
         not_after: std::time::SystemTime::now() + Duration::from_secs(3600),
+        serial: vec![],
     }
 }
 
@@ -1710,6 +1726,8 @@ fn agents(pairs: &[(&str, u32)]) -> maknae_kernel::AgentAdmission {
         launches: std::sync::Arc::default(),
         launching: Default::default(),
         desired: maknae_kernel::AgentAdmission::none().desired,
+        crl: maknae_vault::Crl::none(),
+        liveness: Default::default(),
     }
 }
 
@@ -1734,6 +1752,10 @@ impl maknae_kernel::SessionFacts for AccountFacts {
 
     fn account(&self, _uid: u32) -> AccountFact {
         AccountFact::NotChecked(NotCheckedWhy::Platform)
+    }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
     }
 }
 
@@ -1824,6 +1846,7 @@ where
                 let _ = rx.await;
             },
             pending_supervisor(),
+            std::future::pending::<String>(),
             authorizer,
             Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
             Arc::new("test-backend".to_string()),

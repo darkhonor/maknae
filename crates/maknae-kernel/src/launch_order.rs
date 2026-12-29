@@ -484,9 +484,10 @@ impl Launching {
     pub fn member_runner<'a>(
         client: &'a Arc<PlaneClient>,
         ca: &'a maknae_vault::CaBundle,
+        crl: &'a Arc<maknae_vault::Crl>,
     ) -> impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String> + 'a {
         move |audience| {
-            let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+            let control = ControlTrust::from_pin(ca, Arc::clone(crl)).map_err(|e| e.to_string())?;
             let dial = MemberSockets::runner(audience, Arc::clone(client), control);
             Ok(Arc::new(RunnerTarget::new(audience, Arc::new(dial))))
         }
@@ -496,8 +497,9 @@ impl Launching {
     pub fn member_helper(
         client: &Arc<PlaneClient>,
         ca: &maknae_vault::CaBundle,
+        crl: &Arc<maknae_vault::Crl>,
     ) -> Result<HelperTargets, String> {
-        let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+        let control = ControlTrust::from_pin(ca, Arc::clone(crl)).map_err(|e| e.to_string())?;
         let client = Arc::clone(client);
         Ok(Arc::new(move |agent: &AgentId, uid: u32| {
             let dial = MemberSockets::helper(
@@ -842,6 +844,7 @@ fn grace() -> tokio::time::Instant {
 pub(crate) enum StopCause {
     TaskClosed,
     Control(ResourceKind),
+    WorkStopped,
     Deadline,
     FrontGone,
     OrderFailed,
@@ -853,6 +856,7 @@ impl StopCause {
         match self {
             StopCause::TaskClosed => Tripped::Closed.name(),
             StopCause::Control(kind) => Tripped::Stopped(kind).name(),
+            StopCause::WorkStopped => Tripped::StoppedWork.name(),
             StopCause::Deadline => "deadline",
             StopCause::FrontGone => "front-end-gone",
             StopCause::OrderFailed => "order-failed",
@@ -864,13 +868,14 @@ impl StopCause {
         match tripped {
             Tripped::Closed => StopCause::TaskClosed,
             Tripped::Stopped(kind) => StopCause::Control(kind),
+            Tripped::StoppedWork => StopCause::WorkStopped,
         }
     }
 
     /// A stop of the run itself ends the launch at once; an ordinary ending has its grace.
     fn frame(self) -> &'static RunUp {
         match self {
-            StopCause::TaskClosed | StopCause::Control(_) => &RunUp::Cut,
+            StopCause::TaskClosed | StopCause::Control(_) | StopCause::WorkStopped => &RunUp::Cut,
             StopCause::Deadline
             | StopCause::FrontGone
             | StopCause::OrderFailed
@@ -884,6 +889,7 @@ pub(crate) fn stopped_reason(tripped: Tripped) -> Cow<'static, str> {
     match tripped {
         Tripped::Closed => Cow::Borrowed(crate::tool_invoke::NOT_WORKING),
         Tripped::Stopped(kind) => Cow::Owned(format!("tool.invoke: stopped ({})", kind.as_str())),
+        Tripped::StoppedWork => Cow::Borrowed("tool.invoke: stopped (user-work)"),
     }
 }
 
@@ -1489,6 +1495,14 @@ fn launch_record<E: AuditEmit + Send + Sync>(
     rec
 }
 
+/// The stamp the launch was signed under; one with none is covered by every stop.
+fn began_at(ob: &WireObligation) -> u64 {
+    match ob.params.get(key::SINCE) {
+        Some(WireAttr::Int(since)) => u64::try_from(*since).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// A `ToolReattach`: the launch's own subject, decided again, gets its running or held output.
 pub(crate) async fn serve_tool_reattach<S, E, P>(
     stream: &mut S,
@@ -1596,6 +1610,7 @@ where
         trail.unauthorized(stream, &rec).await;
         return None;
     }
+    guard.began(began_at(&ob));
     let authorizer = Arc::clone(&reattaching.authorizer);
     let conversations = Arc::clone(&reattaching.conversations);
     let (stamped, home, lane) = (

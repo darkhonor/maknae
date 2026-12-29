@@ -87,6 +87,7 @@ pub(crate) fn a_person() -> maknae_proto::desired::WorkScope {
         uid: 1000,
         agent: None,
         task: None,
+        since: 0,
     }
 }
 
@@ -124,17 +125,33 @@ impl Pki {
     }
 
     pub(crate) fn trust(&self) -> Arc<maknae_vault::ControlTrust> {
-        maknae_vault::ControlTrust::from_pin(&self.root.pin_over(&self.int)).unwrap()
+        self.trust_over(maknae_vault::Crl::none())
+    }
+
+    pub(crate) fn trust_over(
+        &self,
+        crl: Arc<maknae_vault::Crl>,
+    ) -> Arc<maknae_vault::ControlTrust> {
+        maknae_vault::ControlTrust::from_pin(&self.root.pin_over(&self.int), crl).unwrap()
     }
 
     /// The proxy's control listener on a socket bound at `path`, under a proxy leaf; on the runtime.
     pub(crate) fn listener(&self, path: &std::path::Path) -> maknae_vault::PlaneListener {
+        self.listener_over(path, maknae_vault::Crl::none())
+    }
+
+    /// As `listener`, checking the kernel's leaf against `crl`.
+    pub(crate) fn listener_over(
+        &self,
+        path: &std::path::Path,
+        crl: Arc<maknae_vault::Crl>,
+    ) -> maknae_vault::PlaneListener {
         let (chain, key) = self.as_plane(maknae_vault::Plane::Proxy);
         let fd = std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(path).unwrap());
         maknae_vault::PlaneListener::control_from_inherited(
             fd,
             maknae_vault::ServerIdentity::from_leaf_for_test(chain, key),
-            self.trust(),
+            self.trust_over(crl),
             maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
         )
         .unwrap()

@@ -77,10 +77,10 @@ files = [
   # #566: the proxy channel's net.connect decision and ticket table; a wrong arm admits a
   # connection the grant never allowed.
   "crates/maknae-kernel/src/proxy_socket.rs",
-  # #772: the component socket's admission, binding and launch.report decision; a wrong arm
-  # binds one uid's report to another's launch or admits a peer outside the helpers' domains.
+  # #772: the component socket's admission; a wrong arm admits a peer outside the helpers'
+  # domains, or seats one uid's helper as another's.
   "crates/maknae-kernel/src/component_socket.rs",
-  # #772: the signed launches a report binds to; a wrong arm binds a report to the wrong uid.
+  # #772: the signed launches, by invocation; a wrong arm answers for another uid's launch.
   "crates/maknae-kernel/src/launch_ledger.rs",
   # #874: the ordered launch and its reattach; a wrong arm relays one uid's held output to another
   # or orders a launch the caller's front end carried an identity for.
@@ -119,6 +119,9 @@ files = [
   "crates/maknae-kernel/src/desired.rs",
   "crates/maknae-kernel/src/desired/project.rs",
   "crates/maknae-kernel/src/desired/store.rs",
+  # #881: the one writer of the kernel graph store; a wrong arm commits a graph built on a
+  # stale revision and drops a stored cut, or marks a cut saved that never persisted.
+  "crates/maknae-kernel/src/graph_writer.rs",
   # #875: the standing link to each member and which of them still answer; a wrong arm
   # drops a link that still owes a cut, or reports a silent member as answering.
   "crates/maknae-kernel/src/desired/link.rs",
@@ -249,6 +252,8 @@ files = [
   # #875: a member's standing session and stop state; a wrong arm skips a stop, reports one applied
   # that is not, or admits work a kept entry refuses.
   "crates/maknae-vault/src/standing.rs",
+  # #881: the CA's CRL and its parts; a wrong arm admits a listed leaf or drops a list unrefused.
+  "crates/maknae-vault/src/crl.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
   "crates/maknae-crypto/src/plane_key.rs",
   # PR-J1 Task 4: per-plane SecretID credential-SOURCE resolution (spec §5.1) —
@@ -329,7 +334,7 @@ files = [
   "crates/maknae-launch-gate/src/records.rs",
   # #806: the launcher interface both sides share.
   "crates/maknae-launch-gate/src/lib.rs",
-  # #772: the reporter's bounded queue and resend; a defect loses a report silently.
+  # #875: the helper's standing session on the component socket; a defect loses a stop.
   "crates/maknae-launch-gate/src/report.rs",
   # #874: the runner's kernel orders. A defect serves a peer other than the kernel, attaches a
   # relay without its ticket, launches on credentials that carry an identity, releases or holds
@@ -620,6 +625,8 @@ files = [
   "crates/maknae-graph/src/baseline.rs",
   # #491: what the daemon enforces against what root last wrote; a mis-read value merges against the wrong base.
   "crates/maknae-graph/src/sync.rs",
+  # #881: the control layer as the store holds it; a mis-read node drops a stored cut or a stop owed to a component.
+  "crates/maknae-graph/src/control.rs",
   # #490: which baseline runs, what is pending and what an accept names; a wrong arm runs or accepts what nobody saw.
   "crates/maknae-kernel/src/baseline.rs",
   # #490: the one validator boot and accept share; a gap here accepts a baseline that cannot start.
@@ -720,6 +727,9 @@ files = [
   # #845: a rootful launch's child joins its cgroup before it execs; a defect runs a pull, Podman
   # or the relay outside the caller's bound.
   "crates/maknae-sys/src/spawn.rs",
+  # #881: the confine status pipe at descriptor 3; a defect lets the tool inherit it or runs the
+  # tool without one.
+  "crates/maknae-sys/src/inherit.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -761,6 +771,8 @@ files = [
   "crates/maknae-kernel/src/session_facts/varlink.rs",
   # #746: the control exchange's orchestration; its decision is handler.rs (T1) and maknae-authz-basic.
   "crates/maknae-kernel/src/control.rs",
+  # #881: the counters and last-seen times kept instead of a heartbeat's record; a metric, no decision.
+  "crates/maknae-kernel/src/liveness.rs",
   # #421: the bounded, non-blocking diagnostic sink for the admission path. T2:
   # a broken queue wedges a connection handler or drops diagnostics (availability),
   # and it carries no verdict. Mutation-visible: the tests pin the drop count.
@@ -1715,6 +1727,11 @@ why = "#845: the SO_PEERSEC getsockopt (ADR-0027 decision 11) compiles only on L
 path = "crates/maknae-sys/src/spawn.rs"
 env_bound = "target_os:linux"
 why = "#845: the pre_exec cgroup join (ADR-0027 decision 12) compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/inherit.rs"
+env_bound = "target_os:linux"
+why = "#881: taking the confine status pipe at descriptor 3 compiles only on Linux, so a macOS coverage run has no regions for it. The nightly Linux coverage run measures its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/confine.rs"

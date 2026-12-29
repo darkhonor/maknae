@@ -499,6 +499,7 @@ fn answer(
                         uid: peer_uid.unwrap_or_else(maknae_io::effective_uid),
                         agent: None,
                         task: None,
+                        since: 0,
                     },
                 },
                 format!(
@@ -582,7 +583,7 @@ fn the_written_trust_is_what_the_helper_reads_for_a_person() {
     .unwrap();
     assert_eq!(inputs.trust_domain, rig.trust_domain());
     let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).unwrap();
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).unwrap();
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none()).unwrap();
     let signed = rig.signed(1, None);
     maknae_vault::launch_sig::verify_launch(
         &trust,

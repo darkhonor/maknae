@@ -97,15 +97,24 @@ impl Held {
     }
 
     /// A state is applied once nothing it cuts is worked and no claim is outstanding.
-    fn settle(&mut self) {
+    fn settle(&mut self) -> bool {
         let Some(generation) = self.pending else {
-            return;
+            return false;
         };
         if self.claims > 0 || self.working.values().any(|r| self.cutting(*r).is_some()) {
-            return;
+            return false;
         }
         self.applied = Applied::Through(generation);
         self.pending = None;
+        true
+    }
+
+    fn ack(&self) -> Ack {
+        Ack {
+            epoch: self.epoch,
+            received: self.received,
+            applied: self.applied,
+        }
     }
 
     fn put(&mut self, stopped: Vec<AgentResource>) {
@@ -165,6 +174,7 @@ fn scope(run: TaskRun) -> WorkScope {
         uid: u32::MAX,
         agent: Some(ME.to_owned()),
         task: Some(run),
+        since: 0,
     }
 }
 
@@ -247,12 +257,44 @@ impl StopsSender {
     }
 
     pub fn ack(&self) -> Ack {
-        let h = lock(&self.0);
-        Ack {
-            epoch: h.epoch,
-            received: h.received,
-            applied: h.applied,
+        lock(&self.0).ack()
+    }
+
+    /// Resolves when the acknowledgement is no longer `from`, at once if it already is not.
+    pub fn moved(&self, from: Ack) -> Moved {
+        let slot = lock(&self.0).slot();
+        Moved {
+            shared: Arc::clone(&self.0),
+            from,
+            slot,
         }
+    }
+}
+
+#[must_use = "a moved acknowledgement is seen only by awaiting it"]
+pub struct Moved {
+    shared: Shared,
+    from: Ack,
+    slot: u64,
+}
+
+impl Future for Moved {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut h = lock(&self.shared);
+        if h.ack() != self.from {
+            h.wakers.remove(&self.slot);
+            return Poll::Ready(());
+        }
+        h.wakers.insert(self.slot, cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for Moved {
+    fn drop(&mut self) {
+        lock(&self.shared).wakers.remove(&self.slot);
     }
 }
 
@@ -391,9 +433,15 @@ impl Working {
 
 impl Drop for Working {
     fn drop(&mut self) {
-        let mut h = lock(&self.shared);
-        h.working.remove(&self.slot);
-        h.settle();
+        let wakers = {
+            let mut h = lock(&self.shared);
+            h.working.remove(&self.slot);
+            match h.settle() {
+                true => h.woken(),
+                false => Vec::new(),
+            }
+        };
+        wake(wakers);
     }
 }
 
@@ -401,9 +449,15 @@ pub struct Claiming(Shared);
 
 impl Drop for Claiming {
     fn drop(&mut self) {
-        let mut h = lock(&self.0);
-        h.claims -= 1;
-        h.settle();
+        let wakers = {
+            let mut h = lock(&self.0);
+            h.claims -= 1;
+            match h.settle() {
+                true => h.woken(),
+                false => Vec::new(),
+            }
+        };
+        wake(wakers);
     }
 }
 
@@ -707,6 +761,72 @@ mod tests {
         assert_eq!(sender.ack(), ack(7, 2, Applied::Through(1)));
         drop(second);
         assert_eq!(sender.ack(), ack(7, 2, Applied::Through(2)));
+    }
+
+    struct Flag(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Polls `moved` once with a waker of its own; the waker's flag.
+    fn waiting(moved: &mut Pin<&mut Moved>) -> Arc<Flag> {
+        let flag = Arc::new(Flag(Default::default()));
+        let waker = Waker::from(Arc::clone(&flag));
+        assert!(moved
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        flag
+    }
+
+    fn woken(flag: &Flag) -> bool {
+        flag.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_wait_on_the_acknowledgement_wakes_when_ending_work_or_a_claim_moves_it() {
+        let (sender, stops) = running();
+        let worked = stops.working(run(1, 1));
+        let claim = stops.try_claim().unwrap();
+        sender.replace(state(7, 2, vec![task(1, 1)]));
+        let mut moved = std::pin::pin!(sender.moved(sender.ack()));
+        let flag = waiting(&mut moved);
+        drop(worked);
+        assert!(!woken(&flag), "a claim is still outstanding: nothing moved");
+        drop(claim);
+        assert!(woken(&flag));
+        assert!(moved
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
+
+        let (sender, stops) = running();
+        let worked = stops.working(run(1, 1));
+        sender.replace(state(7, 2, vec![task(1, 1)]));
+        let mut moved = std::pin::pin!(sender.moved(sender.ack()));
+        let flag = waiting(&mut moved);
+        drop(worked);
+        assert!(woken(&flag));
+    }
+
+    #[test]
+    fn a_wait_on_an_acknowledgement_that_already_moved_is_ready_at_once() {
+        let (sender, _stops) = running();
+        let from = sender.ack();
+        sender.replace(state(7, 2, vec![]));
+        let mut moved = std::pin::pin!(sender.moved(from));
+        assert!(moved
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
+        let mut still = std::pin::pin!(sender.moved(sender.ack()));
+        assert!(still
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
     }
 
     #[test]

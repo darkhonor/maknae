@@ -233,7 +233,8 @@ impl MemberEnd {
         let expect = self.san_rule(client.deployment_id());
         let cfg = crate::tls::control_client_config(client, trust, expect)
             .map_err(MemberDialError::Dial)?;
-        self.connect_with(path, cfg, client.deployment_id()).await
+        self.connect_with(path, cfg, trust.crl(), client.deployment_id())
+            .await
     }
 
     /// The member's relay socket, by the same path rule; the server end's uid is the member's or
@@ -264,13 +265,14 @@ impl MemberEnd {
         &self,
         path: &Path,
         cfg: Arc<maknae_crypto::rustls::ClientConfig>,
+        crl: Arc<crate::Crl>,
         trust_domain: &str,
     ) -> Result<AuthenticatedStream, MemberDialError> {
         let resolved = self
             .resolve_path(path)
             .map_err(|e| MemberDialError::refused(RejectReason::NotTheMember, e.to_string()))?;
         let expect = self.san_rule(trust_domain);
-        let dial = PlaneConnector::connect_over(&resolved, cfg, expect, read_peer_context);
+        let dial = PlaneConnector::connect_over(&resolved, cfg, expect, crl, read_peer_context);
         let stream = tokio::time::timeout(MEMBER_DIAL_WITHIN, dial)
             .await
             .map_err(|_| unanswered())?

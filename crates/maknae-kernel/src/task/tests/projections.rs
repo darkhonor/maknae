@@ -1,7 +1,9 @@
 //! The projections and their retirement, from the facts of a real `TaskStore`.
-use super::cuts::{apply_all, control, idle, over_control, run, sub_task, three, working_task};
+use super::cuts::{
+    apply_all, control, idle, on_disk, over_control, run, sub_task, three, working_task,
+};
 use super::*;
-use crate::desired::{Component, Desired};
+use crate::desired::{Component, Desired, MemControl};
 use crate::enrollment::{Containing, Load};
 use crate::task_store::{name_of, MemTaskBlobs};
 use maknae_proto::desired::{AgentResource, Resource};
@@ -9,7 +11,7 @@ use std::time::Duration;
 
 struct Wired {
     tasks: MemTaskBlobs,
-    cuts: MemTaskBlobs,
+    cuts: MemControl,
     desired: Arc<Desired>,
     store: TaskStore,
 }
@@ -235,7 +237,7 @@ fn a_cut_leaves_only_the_component_that_applied_it_and_the_store_when_all_have()
     w.desired.refresh(&w.store, &three());
     assert!(w.desired.stored_cuts().is_empty());
     w.desired.save().unwrap();
-    let again = Desired::open(Box::new(w.cuts.clone()), 2).unwrap();
+    let again = Desired::over(&w.cuts, 2).unwrap();
     assert!(again.stored_cuts().is_empty());
 }
 
@@ -528,6 +530,7 @@ fn a_cut_stored_while_a_pass_reads_the_facts_outlives_that_pass() {
             run: run(late, 1),
             agent: id("hobi"),
             cause: CutCause::Close(TaskClose::Stopped),
+            by: crate::desired::Initiator::Kernel,
         };
         desired.store(&[cut]).unwrap();
     });
@@ -657,6 +660,23 @@ impl CutLog for Stalls {
     fn reported(&self, agent: &AgentId, task: TaskId) {
         self.desired.reported(agent, task);
     }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.desired.stops_person(uid, since)
+    }
+
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: crate::desired::Initiator,
+    ) -> crate::desired::PersonStop {
+        self.desired
+            .stop_person(tasks, view, uid, cuts, life, by, &crate::desired::wall_ms)
+    }
 }
 
 #[tokio::test]
@@ -688,4 +708,760 @@ async fn a_close_the_sweep_marks_reaches_a_members_watch_while_its_cut_is_being_
     assert!(stopped_of(&d, &Component::Egress).contains(&task_of(t, 1)));
     assert_eq!(closed(&store, &t), Some(TaskClose::AgentLost));
     refresher.abort();
+}
+
+const LIFE: Duration = Duration::from_secs(60);
+
+fn queued_for(store: &TaskStore, agent: &str, uid: u32, tasker: u32) -> TaskId {
+    store
+        .insert_for_test(
+            signer().sign(TaskObject::for_test(agent, tasker)).unwrap(),
+            uid,
+        )
+        .task
+        .task_id
+}
+
+fn state(store: &TaskStore, t: &TaskId) -> Option<(TaskState, Option<TaskClose>)> {
+    store.record(t).map(|r| (r.state, r.close))
+}
+
+fn work_of(uid: u32, through: u64) -> Resource {
+    Resource::UserWork { uid, through }
+}
+
+#[test]
+fn stop_all_stops_working_drops_queued_withdraws_pending_and_keeps_held_and_reported() {
+    let w = wired(&components());
+    let v = three();
+    let held = queued_for(&w.store, "jin", JIN, BOB);
+    w.store.mark_unenrolled(&Containing(three(), [JIN].into()));
+    w.store.close_all_due();
+    assert_eq!(state(&w.store, &held), Some((TaskState::Held, None)));
+    w.store.mark_unenrolled(&v);
+    let working = working_task(&w.store, Tasker::Uid(BOB));
+    let queued = queued_for(&w.store, "suga", SUGA, BOB);
+    let reported = working_task(&w.store, Tasker::Uid(BOB));
+    w.store
+        .publish_report(&reported, SecretText::new(String::from("r")), None)
+        .unwrap();
+    let pending = w
+        .store
+        .mint(
+            signer(),
+            &v,
+            at(w.store.generation(&id("hobi")), HOBI),
+            Tasker::Uid(BOB),
+            None,
+            sub("hobi"),
+            Vec::new(),
+            w.desired.since(),
+        )
+        .unwrap()
+        .task
+        .task_id;
+    let others = working_task(&w.store, Tasker::Uid(1001));
+
+    let all = w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &v,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!((all.stopped, all.dropped, all.aborted), (1, 1, 1));
+    let closed = |c| Some((TaskState::Closed, Some(c)));
+    assert_eq!(state(&w.store, &working), closed(TaskClose::Stopped));
+    assert_eq!(state(&w.store, &queued), closed(TaskClose::Dropped));
+    assert_eq!(state(&w.store, &held), Some((TaskState::Held, None)));
+    assert!(
+        !w.tasks.records().contains_key(&name_of(&pending)),
+        "the submission is withdrawn"
+    );
+    assert_eq!(
+        state(&w.store, &reported),
+        Some((TaskState::Reported, None))
+    );
+    assert_eq!(state(&w.store, &others), Some((TaskState::Working, None)));
+    assert_eq!(
+        w.desired.stored_cuts(),
+        [(run(working, 1), CutCause::Close(TaskClose::Stopped))]
+    );
+    assert!(w.cuts.layer().person_stops.contains_key(&BOB));
+    assert_eq!(
+        w.cuts.commits().last(),
+        Some(&crate::desired::Initiator::Person)
+    );
+    assert!(
+        w.store.close_all_due().is_empty(),
+        "nothing is left for the sweep"
+    );
+}
+
+#[test]
+fn a_sub_task_an_agent_gave_under_the_persons_root_is_stopped_and_an_agent_rooted_task_is_not() {
+    let w = wired(&components());
+    let (t1, t2) = bobs_chain(&w.store);
+    let mut own = TaskObject::for_test("suga", 0);
+    own.tasker = Tasker::Agent {
+        agent: "jin".into(),
+        uid: JIN,
+    };
+    let agents = w
+        .store
+        .insert_for_test(signer().sign(own).unwrap(), SUGA)
+        .task
+        .task_id;
+    w.store.start_for_test(&agents);
+
+    let all = w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!((all.stopped, all.dropped, all.aborted), (2, 0, 0));
+    for t in [t1, t2] {
+        assert_eq!(
+            state(&w.store, &t),
+            Some((TaskState::Closed, Some(TaskClose::Stopped)))
+        );
+    }
+    assert_eq!(state(&w.store, &agents), Some((TaskState::Working, None)));
+    let stopped = CutCause::Close(TaskClose::Stopped);
+    let mut cuts = w.desired.stored_cuts();
+    cuts.sort_by_key(|(r, _)| *r);
+    let mut want = vec![(run(t1, 1), stopped), (run(t2, 1), stopped)];
+    want.sort_by_key(|(r, _)| *r);
+    assert_eq!(cuts, want);
+}
+
+#[test]
+fn a_person_with_nothing_running_is_answered_zeroes_and_their_stop_is_still_stored() {
+    let w = wired(&components());
+    let through = w.desired.since();
+    let all = w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+    assert_eq!((all.stopped, all.dropped, all.aborted), (0, 0, 0));
+    assert_eq!(w.cuts.layer().person_stops[&BOB].through, through);
+    assert_eq!(w.cuts.commits(), [crate::desired::Initiator::Person]);
+    assert!(stopped_of(&w.desired, &Component::Egress).contains(&work_of(BOB, through)));
+    assert!(
+        owing(&w).contains_key(&Component::PersonHelper(BOB))
+            && owing(&w).contains_key(&Component::Egress),
+        "{:?}",
+        owing(&w)
+    );
+    assert!(!owing(&w).contains_key(&Component::PersonHelper(1001)));
+}
+
+#[test]
+fn when_the_transition_cannot_persist_no_record_leaves_working_and_the_orders_still_go() {
+    let w = wired(&components());
+    let (t1, t2) = bobs_chain(&w.store);
+    let queued = queued_for(&w.store, "suga", SUGA, BOB);
+    w.cuts.fail(Some(StoreError::Io(
+        "sentinel-881-stop-all-unstored".into(),
+    )));
+
+    let refused = w.store.stop_all_of(
+        &*w.desired,
+        &three(),
+        BOB,
+        crate::desired::Initiator::Person,
+        LIFE,
+    );
+
+    assert!(
+        matches!(&refused, Err(TaskRefusal::Unavailable(why))
+            if why.starts_with("outcome unknown: ") && why.contains("sentinel-881-stop-all-unstored")),
+        "{refused:?}"
+    );
+    for t in [t1, t2] {
+        assert_eq!(state(&w.store, &t), Some((TaskState::Working, None)));
+        assert_eq!(on_disk(&w.tasks, &t), Some(TaskState::Working));
+    }
+    assert_eq!(
+        state(&w.store, &queued),
+        Some((TaskState::Closed, Some(TaskClose::Dropped)))
+    );
+    assert_eq!(on_disk(&w.tasks, &queued), Some(TaskState::Closed));
+    for c in [
+        Component::Egress,
+        Component::Proxy,
+        Component::PersonHelper(BOB),
+        Component::Runner(maknae_vault::Audience::People),
+    ] {
+        let stopped = stopped_of(&w.desired, &c);
+        assert!(
+            stopped
+                .iter()
+                .any(|r| matches!(r, Resource::UserWork { uid: BOB, .. })),
+            "{c:?}: {stopped:?}"
+        );
+    }
+    assert!(w.cuts.layer().person_stops.is_empty());
+
+    w.cuts.fail(None);
+    w.store.close_all_due();
+    assert_eq!(
+        state(&w.store, &t1),
+        Some((TaskState::Closed, Some(TaskClose::Stopped))),
+        "the sweep closes what the stop marked once its cut stores"
+    );
+    assert_ne!(on_disk(&w.tasks, &t2), Some(TaskState::Working));
+}
+
+/// The control state, with its stop times read from `at`.
+struct Clocked {
+    desired: Arc<Desired>,
+    at: std::sync::atomic::AtomicU64,
+}
+
+impl CutLog for Clocked {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        self.desired.store(cuts)
+    }
+
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        self.desired.reported(agent, task);
+    }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.desired.stops_person(uid, since)
+    }
+
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: crate::desired::Initiator,
+    ) -> crate::desired::PersonStop {
+        let at = || self.at.load(std::sync::atomic::Ordering::SeqCst);
+        self.desired
+            .stop_person(tasks, view, uid, cuts, life, by, &at)
+    }
+}
+
+#[test]
+fn a_second_stop_all_replaces_the_first_entry_with_the_later_revision_and_retire_time() {
+    let w = wired(&components());
+    let first_at = 1_000_000;
+    let clocked = Arc::new(Clocked {
+        desired: Arc::clone(&w.desired),
+        at: first_at.into(),
+    });
+    let store = TaskStore::open(
+        Box::new(w.tasks.clone()),
+        Arc::new(crate::task_store::SystemClock),
+    )
+    .unwrap()
+    .with_cut_log(Arc::clone(&clocked) as Arc<dyn CutLog>);
+    store
+        .stop_all_of(
+            &*clocked,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+    let first = w.cuts.layer().person_stops[&BOB].clone();
+    clocked
+        .at
+        .store(first_at + 5_000, std::sync::atomic::Ordering::SeqCst);
+    store
+        .stop_all_of(
+            &*clocked,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+    let layer = w.cuts.layer();
+    assert_eq!(layer.person_stops.len(), 1);
+    let second = &layer.person_stops[&BOB];
+    assert!(second.through > first.through, "{first:?} {second:?}");
+    assert_eq!(first.retire_at, first_at + 60_000);
+    assert_eq!(second.retire_at, first_at + 5_000 + 60_000);
+    let entries: Vec<Resource> = stopped_of(&w.desired, &Component::Egress)
+        .into_iter()
+        .filter(|r| matches!(r, Resource::UserWork { .. }))
+        .collect();
+    assert_eq!(entries, [work_of(BOB, second.through)]);
+}
+
+#[test]
+fn a_stop_whose_record_writes_fail_is_stored_and_says_how_many_are_left_to_the_sweep() {
+    let w = wired(&components());
+    let (t1, t2) = bobs_chain(&w.store);
+    let queued = queued_for(&w.store, "suga", SUGA, BOB);
+    w.tasks.fail(Some(crate::task_store::Fail::Records));
+
+    let refused = w.store.stop_all_of(
+        &*w.desired,
+        &three(),
+        BOB,
+        crate::desired::Initiator::Person,
+        LIFE,
+    );
+
+    assert!(
+        matches!(&refused, Err(TaskRefusal::Unavailable(why))
+            if why == "outcome unknown: 3 of the person's tasks are left to a later store write"),
+        "{refused:?}"
+    );
+    assert!(w.cuts.layer().person_stops.contains_key(&BOB));
+    for t in [&t1, &t2] {
+        assert_eq!(state(&w.store, t), Some((TaskState::Working, None)));
+    }
+    assert_eq!(state(&w.store, &queued), Some((TaskState::Queued, None)));
+    w.tasks.fail(None);
+    w.store.close_all_due();
+    assert_eq!(on_disk(&w.tasks, &t1), Some(TaskState::Closed));
+    assert_ne!(on_disk(&w.tasks, &queued), Some(TaskState::Queued));
+}
+
+#[test]
+fn a_stop_all_leaves_held_tasks_and_tasks_due_a_hold_exactly_as_they_are() {
+    for unstored in [false, true] {
+        let w = wired(&components());
+        let me = Tasker::Uid(BOB);
+        let from_queued = queued_for(&w.store, "hobi", HOBI, BOB);
+        let from_working = working_task(&w.store, me.clone());
+        let from_reported = working_task(&w.store, me.clone());
+        w.store
+            .publish_report(
+                &from_reported,
+                SecretText::new(String::from("sentinel-881-held-report")),
+                None,
+            )
+            .unwrap();
+        let from_closed = working_task(&w.store, me.clone());
+        w.store.stop(&from_closed, &me).unwrap();
+        w.store.close_all_due();
+        assert_eq!(
+            state(&w.store, &from_closed),
+            Some((TaskState::Closed, Some(TaskClose::Stopped)))
+        );
+        w.store.mark_unenrolled(&Containing(three(), [BOB].into()));
+        w.store.close_all_due();
+        let held = [from_queued, from_working, from_reported, from_closed];
+        for t in &held {
+            assert_eq!(state(&w.store, t).map(|s| s.0), Some(TaskState::Held));
+        }
+        let due_working = queued_for(&w.store, "jin", JIN, BOB);
+        w.store.start_for_test(&due_working);
+        let due_queued = queued_for(&w.store, "jin", JIN, BOB);
+        let contained = Containing(three(), [JIN].into());
+        w.store.mark_unenrolled(&contained);
+        let before = w.tasks.records();
+        let marks = |s: &TaskStore| {
+            let h = s.held();
+            (h.holding.clone(), h.hold_said.clone(), h.closing.clone())
+        };
+        let marked = marks(&w.store);
+        if unstored {
+            w.cuts
+                .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
+        }
+
+        let all = w.store.stop_all_of(
+            &*w.desired,
+            &contained,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        );
+
+        match &all {
+            Ok(all) => assert_eq!((all.stopped, all.dropped, all.aborted), (0, 0, 0)),
+            Err(why) => assert!(unstored, "{why:?}"),
+        }
+        assert_eq!(marks(&w.store), marked, "unstored: {unstored}");
+        for t in held.iter().chain([&due_working, &due_queued]) {
+            assert_eq!(
+                w.tasks.records().get(&name_of(t)),
+                before.get(&name_of(t)),
+                "unstored: {unstored}"
+            );
+        }
+        w.cuts.fail(None);
+        w.store.close_all_due();
+        for t in held.iter().chain([&due_working, &due_queued]) {
+            assert_eq!(
+                state(&w.store, t).map(|s| s.0),
+                Some(TaskState::Held),
+                "unstored: {unstored}"
+            );
+        }
+        let report = w
+            .store
+            .record(&from_reported)
+            .and_then(|r| r.report)
+            .map(|(r, _)| r.expose().to_owned());
+        assert_eq!(report.as_deref(), Some("sentinel-881-held-report"));
+        assert_eq!(
+            state(&w.store, &from_closed).map(|s| s.0),
+            Some(TaskState::Held)
+        );
+        assert_eq!(
+            w.store.record(&from_closed).and_then(|r| r.close),
+            Some(TaskClose::Stopped)
+        );
+    }
+}
+
+#[test]
+fn a_submission_due_a_hold_is_left_to_its_hold_and_not_withdrawn() {
+    let w = wired(&components());
+    let pending = w
+        .store
+        .mint(
+            signer(),
+            &three(),
+            at(w.store.generation(&id("jin")), JIN),
+            Tasker::Uid(BOB),
+            None,
+            sub("jin"),
+            Vec::new(),
+            w.desired.since(),
+        )
+        .unwrap()
+        .task
+        .task_id;
+    let contained = Containing(three(), [JIN].into());
+    w.store.mark_unenrolled(&contained);
+    assert!(w.store.held().holding.contains_key(&pending));
+    let before = w.tasks.records().get(&name_of(&pending)).cloned();
+    assert!(before.is_some());
+
+    let all = w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &contained,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!(all.aborted, 0);
+    assert_eq!(w.tasks.records().get(&name_of(&pending)), before.as_ref());
+    assert!(w.store.held().holding.contains_key(&pending));
+}
+
+#[test]
+fn a_task_already_closing_keeps_its_cause_when_the_person_stops_all_their_work() {
+    let w = wired(&components());
+    let working = working_task(&w.store, Tasker::Uid(BOB));
+    let queued = queued_for(&w.store, "hobi", HOBI, BOB);
+    let moved = FixedEnrollment(
+        [
+            (id("hobi"), HOBI + 50),
+            (id("jin"), JIN),
+            (id("suga"), SUGA),
+        ]
+        .into(),
+    );
+    w.store.mark_unenrolled(&moved);
+    for t in [&working, &queued] {
+        assert_eq!(w.store.held().closing.get(t), Some(&TaskClose::AgentGone));
+    }
+
+    let all = w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &moved,
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!((all.stopped, all.dropped), (1, 1));
+    let gone = Some((TaskState::Closed, Some(TaskClose::AgentGone)));
+    assert_eq!(state(&w.store, &working), gone);
+    assert_eq!(state(&w.store, &queued), gone);
+    assert_eq!(
+        w.desired.stored_cuts(),
+        [(run(working, 1), CutCause::Close(TaskClose::AgentGone))]
+    );
+}
+
+/// The control state, running `meanwhile` once inside the first publish of a person's stop.
+struct Meanwhile {
+    desired: Arc<Desired>,
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl CutLog for Meanwhile {
+    fn store(&self, cuts: &[NewCut]) -> Result<(), StoreError> {
+        self.desired.store(cuts)
+    }
+
+    fn reported(&self, agent: &AgentId, task: TaskId) {
+        self.desired.reported(agent, task);
+    }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.desired.stops_person(uid, since)
+    }
+
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: crate::desired::Initiator,
+    ) -> crate::desired::PersonStop {
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        CutLog::stop_person(&*self.desired, tasks, view, uid, cuts, life, by)
+    }
+}
+
+#[test]
+fn a_task_due_a_hold_marked_while_the_stop_is_published_is_left_to_its_hold() {
+    let w = wired(&components());
+    let log = Arc::new(Meanwhile {
+        desired: Arc::clone(&w.desired),
+        meanwhile: Mutex::new(None),
+    });
+    let store = Arc::new(
+        TaskStore::open(
+            Box::new(w.tasks.clone()),
+            Arc::new(crate::task_store::SystemClock),
+        )
+        .unwrap()
+        .with_cut_log(Arc::clone(&log) as Arc<dyn CutLog>),
+    );
+    let queued = queued_for(&store, "jin", JIN, BOB);
+    let working = queued_for(&store, "jin", JIN, BOB);
+    store.start_for_test(&working);
+    let weak = Arc::downgrade(&store);
+    *log.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade()
+            .unwrap()
+            .mark_unenrolled(&Containing(three(), [JIN].into()));
+    }));
+
+    let all = store
+        .stop_all_of(
+            &*log,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!((all.stopped, all.dropped), (0, 0));
+    assert_eq!(state(&store, &queued), Some((TaskState::Queued, None)));
+    assert_eq!(state(&store, &working), Some((TaskState::Working, None)));
+    store.close_all_due();
+    for t in [queued, working] {
+        assert_eq!(state(&store, &t).map(|s| s.0), Some(TaskState::Held));
+    }
+}
+
+#[test]
+fn a_stop_whose_one_record_write_fails_says_one_is_left_to_the_sweep() {
+    let w = wired(&components());
+    let working = working_task(&w.store, Tasker::Uid(BOB));
+    w.tasks.fail(Some(crate::task_store::Fail::Records));
+
+    let refused = w.store.stop_all_of(
+        &*w.desired,
+        &three(),
+        BOB,
+        crate::desired::Initiator::Person,
+        LIFE,
+    );
+
+    assert!(
+        matches!(&refused, Err(TaskRefusal::Unavailable(why))
+            if why == "outcome unknown: 1 of the person's tasks are left to a later store write"),
+        "{refused:?}"
+    );
+    w.tasks.fail(None);
+    w.store.close_all_due();
+    assert_eq!(on_disk(&w.tasks, &working), Some(TaskState::Closed));
+}
+
+async fn applied(w: &Wired) -> bool {
+    w.desired
+        .person_applied_within(&w.store, BOB, Duration::from_secs(2))
+        .await
+}
+
+fn owing(w: &Wired) -> BTreeMap<Component, u64> {
+    w.desired.owing_person(&w.store, BOB)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_all_waits_for_a_runner_that_has_not_applied_the_first_ones_cut() {
+    let w = wired(&components());
+    let runner = Component::Runner(maknae_vault::Audience::Agents);
+    w.desired.opened(&runner, true);
+    working_task(&w.store, Tasker::Uid(BOB));
+    w.store
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+    assert!(!applied(&w).await);
+
+    w.store
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert!(owing(&w).contains_key(&runner), "{:?}", owing(&w));
+    assert!(!applied(&w).await);
+    apply_all(&w.desired, &runner, w.desired.epoch());
+    assert!(applied(&w).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_all_after_one_that_was_not_stored_waits_for_a_runner_owed_its_cut() {
+    let w = wired(&components());
+    let runner = Component::Runner(maknae_vault::Audience::Agents);
+    w.desired.opened(&runner, true);
+    working_task(&w.store, Tasker::Uid(BOB));
+    w.cuts
+        .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
+    assert!(w
+        .store
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE
+        )
+        .is_err());
+    w.cuts.fail(None);
+
+    w.store
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert!(owing(&w).contains_key(&runner), "{:?}", owing(&w));
+    assert!(!applied(&w).await);
+    apply_all(&w.desired, &runner, w.desired.epoch());
+    assert!(applied(&w).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_agents_mute_helper_owed_only_another_persons_cut_is_not_waited_for() {
+    let w = wired(&components());
+    let helper = Component::helper_named("jin");
+    let theirs = queued_for(&w.store, "jin", JIN, 1001);
+    w.store.start_for_test(&theirs);
+    w.store.stop(&theirs, &Tasker::Uid(1001)).unwrap();
+    assert!(w
+        .desired
+        .stored_cuts()
+        .iter()
+        .any(|(r, _)| r.task == theirs));
+    w.desired.opened(&helper, true);
+    let mine = working_task(&w.store, Tasker::Uid(BOB));
+
+    w.store
+        .stop_all_of(
+            &*w.desired,
+            &three(),
+            BOB,
+            crate::desired::Initiator::Person,
+            LIFE,
+        )
+        .unwrap();
+
+    assert_eq!(state(&w.store, &mine).map(|s| s.0), Some(TaskState::Closed));
+    assert!(!owing(&w).contains_key(&helper), "{:?}", owing(&w));
+    assert!(applied(&w).await);
+}
+
+#[test]
+fn a_stop_all_that_cannot_be_stored_hands_out_nothing_queued() {
+    for records in [false, true] {
+        let w = wired(&components());
+        let queued = queued_for(&w.store, "suga", SUGA, BOB);
+        w.cuts
+            .fail(Some(StoreError::Io("sentinel-881-unstored".into())));
+        if records {
+            w.tasks.fail(Some(crate::task_store::Fail::Records));
+        }
+
+        assert!(w
+            .store
+            .stop_all_of(
+                &*w.desired,
+                &three(),
+                BOB,
+                crate::desired::Initiator::Person,
+                LIFE
+            )
+            .is_err());
+
+        assert!(idle(&w.store, "suga", SUGA), "records failing: {records}");
+        if !records {
+            assert_eq!(
+                on_disk(&w.tasks, &queued),
+                Some(TaskState::Closed),
+                "closed before the commit"
+            );
+        }
+        w.tasks.fail(None);
+        w.store.close_all_due();
+        assert_eq!(
+            on_disk(&w.tasks, &queued),
+            Some(TaskState::Closed),
+            "records failing: {records}"
+        );
+        assert!(idle(&w.store, "suga", SUGA), "records failing: {records}");
+    }
 }

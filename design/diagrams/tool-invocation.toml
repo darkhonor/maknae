@@ -4,10 +4,10 @@ title = "One tool call: who decides, who launches it, what it reaches, what the 
 subtitle = [
   "Any tool, the same steps for a person's maknae and for maknae-agentd working a task. A task changes only the inputs: the uid, the workspace, bindings and reach, the credential.",
   "maknaed builds the menu on every turn. An in-kernel verb is performed by maknaed; a container tool is decided, signed, gets its credential (generated-tool-credentials.svg) and is started by the launch helper, or the root runner in rootful mode. maknae-agentd's calls, and a person's on a rootful host, are ToolRuns the kernel orders and relays; a person's rootless call goes to their own helper.",
-  "The front end screens the output and maknaed records its account. Each step shows its build state, or the issue that builds it; «#772» marks a control-plane trust gap or hardening item.",
+  "The front end screens the output and maknaed records its account. Each step shows its build state, or the issue that builds it.",
 ]
 svg_title = "Maknae tool invocation"
-svg_desc = "UML sequence diagram of one tool call for any tool, each step marked live, unreachable or with the issue that builds it: the menu maknaed builds on every session.prompt, its size metered by the front end, tool_forms loading an entry, the model's call by form, an in-kernel verb decided and performed by maknaed, or a container tool decided, signed as a tool.launch obligation and held in the launch ledger, its release decided before launch, started by the launch helper or the root runner under maknae-confine, each network connection decided through maknae-proxy, its output captured, screened by the front end and released, a launch that did not start reported on the component socket, and the front end's launch account recorded by maknaed on the next turn. The three #772 control-plane trust gaps and the status file's hardening item are marked on their steps."
+svg_desc = "UML sequence diagram of one tool call for any tool, each step marked live, unreachable or with the issue that builds it: the menu maknaed builds on every session.prompt, its size metered by the front end, tool_forms loading an entry, the model's call by form, an in-kernel verb decided and performed by maknaed, or a container tool decided, signed as a tool.launch obligation and held in the launch ledger, its release decided before launch, started by the launch helper or the root runner under maknae-confine, each network connection decided through maknae-proxy, its output captured, screened by the front end and released, a launch that did not start journaled by a person's helper, and the front end's launch account recorded by maknaed on the next turn."
 pitch = 175
 wrap_cols = 34
 
@@ -357,17 +357,17 @@ kind = "call"
 label = "start the container as the subject's uid, maknae-confine its entrypoint"
 status = "live"
 evidence = "ADR-0036 amendment 2026-12-09 · bins/maknae-launch/src/podman/target.rs · crates/maknae-io/src/placement.rs"
-note = "Read-only root, non-root, no capabilities, no-new-privileges, credentials on tmpfs, 0600 (rootless) or the uid's 0400 (rootful). At Landlock ABI 3 or later the helper (rootless) or the runner (rootful) places an empty status file at /.maknae/status."
+note = "Read-only root, non-root, no capabilities, no-new-privileges, credentials on tmpfs, 0600 (rootless) or the uid's 0400 (rootful). The helper (rootless) or the runner (rootful) runs podman init with LISTEN_FDS=1 and a status pipe's write end at descriptor 3."
 
 [[step]]
 id = "confine"
 from = "tool"
 to = "tool"
 kind = "self"
-label = "maknae-confine: Landlock, seccomp, exec; a refusal goes to /.maknae/status, exit 122 «#772»"
+label = "maknae-confine: Landlock, seccomp, exec; a refusal writes a class byte to the status pipe, exit 122"
 status = "live"
-evidence = "ADR-0036 amendment 2026-12-15 · bins/maknae-confine/src/apply.rs · packaging/isolation-contract.md · packaging/deb/apparmor/usr.bin.maknae-agentd · #772"
-note = "«#772 hardening» No process the model drives can write the status file: the tool (Landlock ABI 3+, unplaced below), maknae-agentd (ProtectSystem=strict, AppArmor), a model file request (sensitive.yaml). A person is out of scope (ADR-0036 ruling 14)."
+evidence = "ADR-0036 amendment 2026-12-15 · bins/maknae-confine/src/apply.rs · crates/maknae-sys/src/inherit.rs · packaging/launch/maknae_launch.te"
+note = "No FIFO at descriptor 3: it runs nothing. Close-on-exec, and LISTEN_* removed, so the tool never holds the pipe; maknae_tool_t may write it, never open one."
 
 [[step]]
 id = "connect"
@@ -422,30 +422,20 @@ id = "status-read"
 from = "helper"
 to = "helper"
 kind = "self"
-label = "read the status file: a reason ends the launch NotStarted(Confine)"
+label = "after every exit, read the status pipe: any byte ends the launch NotStarted(Confine)"
 status = "live"
-evidence = "ADR-0036 amendment 2026-12-18 · bins/maknae-launch/src/podman/target.rs · #772"
-note = "The helper reads it rootless, the root runner rootful. A status file the reader cannot read (removed, emptied or chmodded by a process with the launch uid) is journaled and read as the tool's own exit 122, never as a confine refusal."
+evidence = "ADR-0036 amendment 2026-12-15 · bins/maknae-launch/src/podman/target.rs"
+note = "Read without waiting; confine's stderr is journaled, screened. No class byte: the tool's own exit 122."
 
 [[step]]
-id = "report"
+id = "journal"
 from = "helper"
-to = "kernel"
-kind = "call"
-label = "a person's rootless helper: launch report on the component socket, LaunchNotStarted with its Confine or Runtime cause «#772»"
-status = "live"
-evidence = "crates/maknae-launch-gate/src/report.rs · crates/maknae-proto/src/component.rs · #772"
-note = "A launch the kernel orders returns NotStarted on the order connection instead, and agents have no component socket (#874). Admission is a non-zero uid and, where SELinux is on, maknae_launch_user_t; a person's processes reporting in their helper's place is their own right. «#772» Its text (Podman stderr, the confine reason) is untrusted."
-
-[[step]]
-id = "report-decide"
-from = "kernel"
-to = "kernel"
+to = "helper"
 kind = "self"
-label = "bind it to the ledger, decide launch.report on the launch's own subject, record it once, answer Received «#772»"
+label = "a person's rootless helper: journals why it did not start"
 status = "live"
-evidence = "crates/maknae-kernel/src/component_socket.rs · #772"
-note = "Another uid's launch is refused (deny). One record per invocation, cause and peer kind; it informs the audit only. «#772» A report matching no held launch is recorded unbound, not refused."
+evidence = "bins/maknae-launch/src/serve.rs"
+note = "Nothing goes to maknaed (#881). A kernel-ordered launch returns NotStarted on the order. The text (Podman stderr, the confine reason) is untrusted: scrubbed, 512 bytes."
 
 [[step]]
 id = "down"
@@ -546,4 +536,4 @@ last = "tunnel"
 operator = "opt"
 guard = "accepted, then not started: Confine or Runtime"
 first = "status-read"
-last = "report-decide"
+last = "journal"

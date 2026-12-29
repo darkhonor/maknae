@@ -1,7 +1,8 @@
 //! Desired state (#875): what each component must hold stopped, under its own generation,
-//! published to a watch per component; the cuts and generations are kept in the control store.
+//! published to a watch per component; the cuts and generations are kept in the kernel graph's
+//! control layer.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use maknae_config::AgentId;
@@ -13,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::enrollment::EnrollmentView;
 use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
-use crate::task_store::{StoreError, TaskBlobs};
+use crate::task_store::StoreError;
 
 #[cfg(any(test, feature = "test-support"))]
 mod for_test;
@@ -31,7 +32,10 @@ pub use for_test::{
 pub use link::{StandingDial, StandingIo};
 pub use project::{project, Projection};
 pub use status::{Status, Transition};
-pub use store::{CONTROL, CONTROL_RECORD_MAX};
+pub use store::Initiator;
+#[cfg(any(test, feature = "hermetic-test-seam"))]
+pub use store::MemControl;
+pub(crate) use store::{loaded, ControlSource, ControlStore, Loaded, Unsaved};
 
 /// `effect`'s output, unless `guard` trips first, which drops `effect`.
 pub(crate) async fn unless_tripped<F: std::future::Future>(
@@ -53,6 +57,14 @@ pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
 pub const ACKED_RUNS_MAX: usize = 256;
 /// Readings of the facts tried while a reload keeps replacing the view.
 const READINGS: usize = 4;
+const SAVE_RETRY_FIRST: Duration = maknae_proto::CONTROL_POLL_EVERY;
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The wait before a failed attempt is tried again, after `waited` before this one: it doubles
+/// after each failure to `SAVE_RETRY_MAX`, and the caller starts over after one that lands.
+pub(crate) fn retry_after(waited: Option<Duration>) -> Duration {
+    waited.map_or(SAVE_RETRY_FIRST, |wait| (wait * 2).min(SAVE_RETRY_MAX))
+}
 const EPOCH_DRAWS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +204,8 @@ struct Published {
     agent: Arc<State<AgentResource>>,
     /// A session to the component is open: its link, or an agent's seated control session.
     open: bool,
+    /// The token of the session that last opened it; only that session's close closes it.
+    session: u64,
     /// The highest generation the member has said it applied this run.
     applied: u64,
 }
@@ -213,6 +227,7 @@ impl Published {
                 stopped: Vec::new(),
             }),
             open: false,
+            session: 0,
             applied: 0,
         };
         p.send(epoch, c);
@@ -326,6 +341,7 @@ pub(crate) fn resource_name(r: &Resource) -> String {
         Resource::Task(run) => format!("task {} run {}", run.task, run.run),
         Resource::Agent(a) => format!("agent {a}"),
         Resource::User(uid) => format!("user {uid}"),
+        Resource::UserWork { uid, through } => format!("user {uid} through {through}"),
         Resource::Site => "site".into(),
     }
 }
@@ -341,19 +357,29 @@ struct Inner {
     facts: StopFacts,
     published: BTreeMap<Component, Published>,
     stored: BTreeMap<Component, store::Stored>,
-    cuts_version: u64,
-    cuts_saved: u64,
-    dirty: BTreeSet<Component>,
+    /// Moved by every change to what the control layer holds.
+    version: u64,
+    saved: u64,
+    /// The version of the latest change a person caused that is not yet saved.
+    person: Option<u64>,
     acked: BTreeMap<AgentId, AckedStops>,
     /// Each component published since the recorder last read it.
     unrecorded: BTreeMap<Component, Unrecorded>,
     /// Agents a reload is removing, each at the uid it leaves, stopped whole until it installs.
     removing: BTreeSet<(AgentId, u32)>,
+    /// Each person's stop, by uid.
+    work: BTreeMap<u32, PersonEntry>,
+    /// The revision of the last durable control commit that held every person's stop entered.
+    since: u64,
+    /// The version at which the latest person's stop was entered.
+    work_version: u64,
+    /// The last session token handed out.
+    sessions: u64,
 }
 
 impl Inner {
-    fn changed_cuts(&mut self) {
-        self.cuts_version += 1;
+    fn changed(&mut self) {
+        self.version += 1;
     }
 
     fn owed_by(&self, agent: &AgentId) -> BTreeSet<Component> {
@@ -388,7 +414,11 @@ impl Inner {
             owed,
         };
         self.cuts.insert(new.run.task, cut);
-        self.changed_cuts();
+        self.changed();
+        match new.by {
+            Initiator::Person => self.person = Some(self.version),
+            Initiator::Kernel => {}
+        }
         true
     }
 
@@ -411,7 +441,7 @@ impl Inner {
                 cut.owed.remove(&c);
             }
             self.backlog.0.insert((c, agent));
-            self.changed_cuts();
+            self.changed();
         }
     }
 
@@ -436,7 +466,8 @@ impl Inner {
     }
 
     fn publish_to(&mut self, epoch: u64, c: &Component, cuts: &[Cut]) -> Option<Change> {
-        let next = project(&self.facts, cuts, &self.backlog, c);
+        let work: BTreeMap<u32, u64> = self.work.iter().map(|(u, e)| (*u, e.through)).collect();
+        let next = project(&self.facts, cuts, &self.backlog, &work, c);
         if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &next) {
             if let Some(acked) = self.acked.get_mut(a) {
                 acked.lifted(set);
@@ -449,7 +480,7 @@ impl Inner {
             .expect("the component was published above")
             .offer(epoch, c, next, &mut self.generations);
         if let Some(change) = &change {
-            self.dirty.insert(c.clone());
+            self.changed();
             let read = change.generation.saturating_sub(1);
             let u = self.unrecorded.entry(c.clone()).or_insert(Unrecorded {
                 read,
@@ -507,10 +538,41 @@ impl Inner {
                 .map(|a| Resource::Agent(a.as_str().to_owned())),
         );
         set.extend(self.facts.people.iter().copied().map(Resource::User));
+        set.extend(self.work.iter().map(|(uid, e)| Resource::UserWork {
+            uid: *uid,
+            through: e.through,
+        }));
         if self.facts.site {
             set.insert(Resource::Site);
         }
         set.into_iter().collect()
+    }
+
+    /// Enters `uid`'s stop through the revision last stamped, owed by every held component its
+    /// work reaches; it replaces an earlier one.
+    fn enter_person(&mut self, uid: u32, retire_at: u64, by: Initiator) -> u64 {
+        let through = self.since;
+        let owed = self
+            .held
+            .iter()
+            .filter(|c| project::routes_person(c, uid))
+            .cloned()
+            .collect();
+        self.work.insert(
+            uid,
+            PersonEntry {
+                through,
+                retire_at,
+                owed,
+            },
+        );
+        self.changed();
+        self.work_version = self.version;
+        match by {
+            Initiator::Person => self.person = Some(self.version),
+            Initiator::Kernel => {}
+        }
+        through
     }
 }
 
@@ -519,10 +581,8 @@ impl Inner {
 pub struct Desired {
     epoch: u64,
     state: Mutex<Inner>,
-    blobs: Box<dyn TaskBlobs>,
+    store: Box<dyn ControlStore>,
     refreshing: Mutex<()>,
-    cut_writer: Mutex<()>,
-    component_writer: Mutex<()>,
     kernel: watch::Sender<Arc<Vec<Resource>>>,
     wake: tokio::sync::Notify,
     unsaved: tokio::sync::Notify,
@@ -533,10 +593,10 @@ pub struct Desired {
 }
 
 impl Desired {
-    /// Loads every stored component and cut; a blob that cannot be read or decoded
-    /// refuses the open.
-    pub fn open(blobs: Box<dyn TaskBlobs>, epoch: u64) -> Result<Self, StoreError> {
-        let loaded = store::load(&*blobs)?;
+    /// Loads every stored component and cut; a control layer that cannot be read refuses
+    /// the open.
+    pub(crate) fn open(store: Box<dyn ControlStore>, epoch: u64) -> Result<Self, StoreError> {
+        let loaded = store.load()?;
         let mut inner = Inner {
             held: loaded.held,
             cuts: loaded.cuts,
@@ -544,6 +604,8 @@ impl Desired {
             ordinal: loaded.ordinal,
             generations: loaded.generations,
             stored: loaded.components,
+            work: loaded.work,
+            since: loaded.revision,
             ..Inner::default()
         };
         let stored: Vec<Component> = inner.stored.keys().cloned().collect();
@@ -554,10 +616,8 @@ impl Desired {
         Ok(Desired {
             epoch,
             state: Mutex::new(inner),
-            blobs,
+            store,
             refreshing: Mutex::new(()),
-            cut_writer: Mutex::new(()),
-            component_writer: Mutex::new(()),
             kernel,
             wake: tokio::sync::Notify::new(),
             unsaved: tokio::sync::Notify::new(),
@@ -568,15 +628,74 @@ impl Desired {
         })
     }
 
+    /// Gives `self` to its store as the source of every commit.
+    pub(crate) fn serve(self: &Arc<Self>) {
+        let source: Weak<dyn ControlSource> = Arc::downgrade(self) as Weak<Desired>;
+        self.store.serve(source);
+    }
+
+    /// Opened over an empty store in memory, and served.
+    #[cfg(any(test, feature = "hermetic-test-seam"))]
+    pub fn in_memory(epoch: u64) -> Result<Arc<Self>, StoreError> {
+        Self::over(&MemControl::default(), epoch)
+    }
+
+    #[cfg(any(test, feature = "hermetic-test-seam"))]
+    pub fn over(store: &MemControl, epoch: u64) -> Result<Arc<Self>, StoreError> {
+        let d = Arc::new(Self::open(Box::new(store.clone()), epoch)?);
+        d.serve();
+        Ok(d)
+    }
+
+    /// `members` tracked and each one's session open, as their links make them.
+    #[cfg(any(test, feature = "hermetic-test-seam"))]
+    pub fn connect_for_test(&self, members: &BTreeSet<Component>) {
+        self.status.track(members);
+        for c in members {
+            self.opened(c, true);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_open(&self, c: &Component) -> bool {
         self.lock().published.get(c).is_some_and(|p| p.open)
     }
 
-    /// Whether a session to `c` is open.
+    /// Whether a session to `c` is open. The caller orders its opens and closes of `c`.
     pub(crate) fn opened(&self, c: &Component, open: bool) {
+        if open {
+            self.session_opened(c);
+            return;
+        }
         if let Some(p) = self.lock().published.get_mut(c) {
-            p.open = open;
+            p.open = false;
+        }
+        self.applied.notify_waiters();
+    }
+
+    /// Marks a session to `c` open; the token closes it, and no session opened after it.
+    pub(crate) fn session_opened(&self, c: &Component) -> u64 {
+        let token = {
+            let mut inner = self.lock();
+            inner.sessions += 1;
+            let token = inner.sessions;
+            if let Some(p) = inner.published.get_mut(c) {
+                (p.open, p.session) = (true, token);
+            }
+            token
+        };
+        self.applied.notify_waiters();
+        token
+    }
+
+    pub(crate) fn session_closed(&self, c: &Component, token: u64) {
+        if let Some(p) = self
+            .lock()
+            .published
+            .get_mut(c)
+            .filter(|p| p.session == token)
+        {
+            p.open = false;
         }
         self.applied.notify_waiters();
     }
@@ -604,17 +723,56 @@ impl Desired {
                 .filter_map(|c| Some((c.clone(), inner.published.get(c)?.generation)))
                 .collect()
         };
+        self.applied_within(&due, within).await;
+        guard
+    }
+
+    /// Waits, at most `within`, until each component in `due` with an open session, and not
+    /// tracked as lost, has applied the generation named; whether every one had.
+    pub(crate) async fn applied_within(
+        &self,
+        due: &BTreeMap<Component, u64>,
+        within: Duration,
+    ) -> bool {
+        self.settled_within(
+            || due.clone(),
+            |c| self.status.lost(c) == Some(true),
+            within,
+        )
+        .await
+    }
+
+    /// Whether, at most `within` later, each component with an open session has applied what
+    /// it owes of `uid`'s stop, read again at each wake. One tracked as lost with its session
+    /// still open has not.
+    pub(crate) async fn person_applied_within(
+        &self,
+        tasks: &TaskStore,
+        uid: u32,
+        within: Duration,
+    ) -> bool {
+        self.settled_within(|| self.owing_person(tasks, uid), |_| false, within)
+            .await
+    }
+
+    async fn settled_within(
+        &self,
+        due: impl Fn() -> BTreeMap<Component, u64>,
+        excused: impl Fn(&Component) -> bool,
+        within: Duration,
+    ) -> bool {
         let settled = || {
+            let due = due();
             let inner = self.lock();
             due.iter().all(|(c, g)| {
                 inner
                     .published
                     .get(c)
                     .is_none_or(|p| !p.open || p.applied >= *g)
-                    || self.status.lost(c) != Some(false)
+                    || excused(c)
             })
         };
-        let _ = tokio::time::timeout(within, async {
+        tokio::time::timeout(within, async {
             loop {
                 let applied = self.applied.notified();
                 if settled() {
@@ -623,8 +781,8 @@ impl Desired {
                 applied.await;
             }
         })
-        .await;
-        guard
+        .await
+        .is_ok()
     }
 
     /// One per kernel run: never stored, never 0.
@@ -662,6 +820,9 @@ impl Desired {
                 for cut in inner.cuts.values_mut() {
                     cut.owed.remove(c);
                 }
+                for e in inner.work.values_mut() {
+                    e.owed.remove(c);
+                }
                 inner.backlog.0.retain(|(b, _)| b != c);
                 if let Component::Agent { agent: a, .. } = c {
                     inner.acked.remove(a);
@@ -673,9 +834,14 @@ impl Desired {
                         cut.owed.insert(c.clone());
                     }
                 }
+                for (uid, e) in inner.work.iter_mut() {
+                    if project::routes_person(c, *uid) {
+                        e.owed.insert(c.clone());
+                    }
+                }
             }
             if !dropped.is_empty() || !added.is_empty() {
-                inner.changed_cuts();
+                inner.changed();
             }
             let gone: Vec<Component> = inner
                 .published
@@ -687,7 +853,7 @@ impl Desired {
             for c in gone {
                 inner.published.remove(&c);
                 inner.stored.remove(&c);
-                inner.dirty.insert(c);
+                inner.changed();
             }
             inner.held = held;
             inner.fold();
@@ -701,12 +867,13 @@ impl Desired {
     /// One pass: the outbox merged, the landed cuts removed, every linked component's
     /// projection compared and, where it differs, published under its next generation.
     pub fn publish(&self, facts: &StopFacts, cuts: Vec<NewCut>) -> Vec<Change> {
-        self.pass(facts, cuts, u64::MAX)
+        self.pass(facts, cuts, u64::MAX, wall_ms())
     }
 
     /// A pass whose facts were read once every cut up to `read_after` was in; a cut stored
-    /// after that is not removed, whatever the facts say of its run.
-    fn pass(&self, facts: &StopFacts, cuts: Vec<NewCut>, read_after: u64) -> Vec<Change> {
+    /// after that is not removed, whatever the facts say of its run. A person's stop nobody owes
+    /// is removed once `now` has reached its `retire_at`.
+    fn pass(&self, facts: &StopFacts, cuts: Vec<NewCut>, read_after: u64, now: u64) -> Vec<Change> {
         let changes = {
             let mut inner = self.lock();
             let facts = self.injected(facts);
@@ -727,8 +894,12 @@ impl Desired {
             for task in &landed {
                 inner.cuts.remove(task);
             }
-            if !landed.is_empty() {
-                inner.changed_cuts();
+            let retired = inner.work.len();
+            inner
+                .work
+                .retain(|_, e| !e.owed.is_empty() || e.retire_at >= now);
+            if !landed.is_empty() || inner.work.len() != retired {
+                inner.changed();
             }
             inner.facts = facts;
             let changes = inner.publish_held(self.epoch);
@@ -753,6 +924,16 @@ impl Desired {
     /// readings has them read again. Passes run one at a time, and each agent whose state
     /// changed is rung.
     pub fn refresh(&self, tasks: &TaskStore, view: &dyn EnrollmentView) -> Vec<Change> {
+        self.refresh_at(tasks, view, wall_ms())
+    }
+
+    /// [`Desired::refresh`] at `now`, in unix milliseconds.
+    pub(crate) fn refresh_at(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        now: u64,
+    ) -> Vec<Change> {
         let _one = self
             .refreshing
             .lock()
@@ -774,9 +955,89 @@ impl Desired {
                 break;
             }
         }
-        let changes = self.pass(&facts, cuts, read_after);
+        let changes = self.pass(&facts, cuts, read_after, now);
         ring(tasks, &changes);
         changes
+    }
+
+    /// The revision a unit of work accepted now is stamped with: that of the last durable
+    /// control commit holding every person's stop entered so far.
+    pub(crate) fn since(&self) -> u64 {
+        self.lock().since
+    }
+
+    /// Stops the work `uid` began at or before the revision last stamped, and nothing begun
+    /// after it. The entry and `cuts` enter under one hold of the lock, the components are
+    /// published, then `retire_at` moves later if the clock now reads later. Nothing is
+    /// committed here: the caller's [`CutLog::store`] commits it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: Initiator,
+        now: &dyn Fn() -> u64,
+    ) -> PersonStop {
+        let life = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
+        let at = now();
+        let through = {
+            let mut inner = self.lock();
+            for cut in cuts {
+                inner.insert(cut);
+            }
+            inner.enter_person(uid, at.saturating_add(life), by)
+        };
+        self.refresh_at(tasks, view, at);
+        let later = now().saturating_add(life);
+        {
+            let mut inner = self.lock();
+            if let Some(e) = inner.work.get_mut(&uid).filter(|e| e.retire_at < later) {
+                e.retire_at = later;
+                inner.changed();
+                match by {
+                    Initiator::Person => inner.person = Some(inner.version),
+                    Initiator::Kernel => {}
+                }
+            }
+        }
+        self.unsaved.notify_one();
+        PersonStop { through }
+    }
+
+    /// Each held component, at its published generation, that still owes `uid`'s entry, a cut
+    /// of a task `uid` roots or whose record is gone, or a backlog entry.
+    pub(crate) fn owing_person(&self, tasks: &TaskStore, uid: u32) -> BTreeMap<Component, u64> {
+        let (entry, cuts, backlog) = {
+            let inner = self.lock();
+            let entry = inner
+                .work
+                .get(&uid)
+                .map(|e| e.owed.clone())
+                .unwrap_or_default();
+            let cuts: Vec<(TaskId, BTreeSet<Component>)> = inner
+                .cuts
+                .iter()
+                .map(|(id, c)| (*id, c.owed.clone()))
+                .collect();
+            let backlog: Vec<Component> = inner.backlog.0.iter().map(|(c, _)| c.clone()).collect();
+            (entry, cuts, backlog)
+        };
+        let person = crate::task_store::RootTasker::Person { uid };
+        let mut owing: BTreeSet<Component> = entry;
+        owing.extend(backlog);
+        for (id, owed) in cuts {
+            if tasks.record(&id).is_none_or(|r| r.root == person) {
+                owing.extend(owed);
+            }
+        }
+        let inner = self.lock();
+        owing
+            .into_iter()
+            .filter_map(|c| Some((c.clone(), inner.published.get(&c)?.generation)))
+            .collect()
     }
 
     pub fn stored_cuts(&self) -> Vec<(TaskRun, CutCause)> {
@@ -837,7 +1098,7 @@ impl Desired {
                 let p = inner.published(epoch, c);
                 p.generation = to;
                 p.send(epoch, c);
-                inner.dirty.insert(c.clone());
+                inner.changed();
                 Acked::Passed { to }
             } else if ack.epoch == epoch && ack.applied == Applied::Through(generation) {
                 p.applied = generation;
@@ -862,10 +1123,16 @@ impl Desired {
                     .0
                     .retain(|(b, agent)| b != c || !content.stops_agent(agent));
                 n += before - inner.backlog.0.len();
+                for (uid, e) in inner.work.iter_mut() {
+                    if e.owed.contains(c) && content.stops_person(*uid, e.through) {
+                        e.owed.remove(c);
+                        n += 1;
+                    }
+                }
                 if n == 0 {
                     return Acked::Kept;
                 }
-                inner.changed_cuts();
+                inner.changed();
                 let cuts: Vec<Cut> = inner.cuts.values().cloned().collect();
                 inner.publish_to(epoch, c, &cuts);
                 Acked::Retired(n)
@@ -998,64 +1265,10 @@ impl Desired {
         self.wake.notify_one();
     }
 
-    fn save_cuts(&self) -> Result<(), StoreError> {
-        let _w = self
-            .cut_writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (version, plain) = {
-            let inner = self.lock();
-            if inner.cuts_saved >= inner.cuts_version {
-                return Ok(());
-            }
-            let plain =
-                store::encode_cuts(inner.ordinal, &inner.cuts, &inner.backlog, &inner.held)?;
-            (inner.cuts_version, plain)
-        };
-        self.blobs.save(store::CUTS, &plain)?;
-        let mut inner = self.lock();
-        inner.cuts_saved = inner.cuts_saved.max(version);
-        Ok(())
-    }
-
-    /// Writes every component published since its last write, and the cuts; what fails
-    /// stays unsaved for the next call.
+    /// Commits what the control layer holds that is not yet saved; what fails stays unsaved
+    /// for the next call.
     pub fn save(&self) -> Result<(), StoreError> {
-        let cuts = self.save_cuts();
-        let _w = self
-            .component_writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (dirty, gone, shared): (Vec<(Component, u64, Projection)>, Vec<Component>, u64) = {
-            let mut inner = self.lock();
-            let (kept, gone): (Vec<Component>, Vec<Component>) = std::mem::take(&mut inner.dirty)
-                .into_iter()
-                .partition(|c| inner.published.contains_key(c));
-            let dirty = kept
-                .into_iter()
-                .filter_map(|c| {
-                    let p = inner.published.get(&c)?;
-                    Some((c, p.generation, p.content.clone()))
-                })
-                .collect();
-            (dirty, gone, inner.generations)
-        };
-        let mut failed = None;
-        for c in gone {
-            if let Err(e) = self.blobs.delete(&c.name()) {
-                self.lock().dirty.insert(c);
-                failed.get_or_insert(e);
-            }
-        }
-        for (c, generation, content) in dirty {
-            let written = store::encode_component(&c, (generation, shared), &content)
-                .and_then(|plain| self.blobs.save(&c.name(), &plain));
-            if let Err(e) = written {
-                self.lock().dirty.insert(c);
-                failed.get_or_insert(e);
-            }
-        }
-        cuts.and(failed.map_or(Ok(()), Err))
+        self.store.commit()
     }
 
     /// The refresher: a pass on every stop, every retirement and every poll period; the
@@ -1078,26 +1291,31 @@ impl Desired {
     async fn save_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(maknae_proto::CONTROL_POLL_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut failing = false;
+        let mut retry: Option<Duration> = None;
         loop {
-            tokio::select! {
-                _ = self.unsaved.notified() => {}
-                _ = tick.tick() => {}
+            match retry {
+                None => tokio::select! {
+                    _ = self.unsaved.notified() => {}
+                    _ = tick.tick() => {}
+                },
+                Some(wait) => tokio::time::sleep(wait).await,
             }
             let me = Arc::clone(&self);
             let saved = tokio::task::spawn_blocking(move || me.save()).await;
-            match (saved, failing) {
-                (Ok(Ok(())), _) => failing = false,
-                (Ok(Err(e)), false) => {
-                    eprintln!("maknaed: control store not written, retried each tick: {e}");
-                    failing = true;
+            let failed = match saved {
+                Ok(Ok(())) => {
+                    retry = None;
+                    continue;
                 }
-                (Err(e), false) => {
-                    eprintln!("maknaed: control store write did not finish: {e}");
-                    failing = true;
+                Ok(Err(e)) => {
+                    format!("maknaed: control state not committed, retried with backoff: {e}")
                 }
-                (Ok(Err(_)) | Err(_), true) => {}
+                Err(e) => format!("maknaed: control state commit did not finish: {e}"),
+            };
+            if retry.is_none() {
+                crate::run::journal(failed);
             }
+            retry = Some(retry_after(retry));
         }
     }
 }
@@ -1118,7 +1336,7 @@ impl CutLog for Desired {
                 inner.insert(cut);
             }
         }
-        self.save_cuts()
+        self.store.commit()
     }
 
     /// A report is taken only while its run works, so every stop of `task` that `agent`
@@ -1128,6 +1346,93 @@ impl CutLog for Desired {
             acked.runs.retain(|(r, _)| r.task != task);
         }
     }
+
+    fn stops_person(&self, uid: u32, since: u64) -> bool {
+        self.lock()
+            .work
+            .get(&uid)
+            .is_some_and(|e| since <= e.through)
+    }
+
+    fn stop_person(
+        &self,
+        tasks: &TaskStore,
+        view: &dyn EnrollmentView,
+        uid: u32,
+        cuts: &[NewCut],
+        life: Duration,
+        by: Initiator,
+    ) -> PersonStop {
+        Desired::stop_person(self, tasks, view, uid, cuts, life, by, &wall_ms)
+    }
+}
+
+impl ControlSource for Desired {
+    fn layer(&self) -> Option<Unsaved> {
+        let inner = self.lock();
+        if inner.version <= inner.saved {
+            return None;
+        }
+        let loaded = Loaded {
+            components: inner
+                .published
+                .iter()
+                .map(|(c, p)| {
+                    let stored = store::Stored {
+                        generation: p.generation,
+                        content: p.content.clone(),
+                    };
+                    (c.clone(), stored)
+                })
+                .collect(),
+            cuts: inner.cuts.clone(),
+            backlog: inner.backlog.clone(),
+            ordinal: inner.ordinal,
+            generations: inner.generations,
+            held: inner.held.clone(),
+            work: inner.work.clone(),
+            revision: inner.since,
+        };
+        Some(Unsaved {
+            layer: store::layer_of(&loaded),
+            version: inner.version,
+            by: match inner.person {
+                Some(_) => Initiator::Person,
+                None => Initiator::Kernel,
+            },
+        })
+    }
+
+    fn saved(&self, version: u64, revision: u64) {
+        let mut inner = self.lock();
+        inner.saved = inner.saved.max(version);
+        if inner.work_version <= version {
+            inner.since = inner.since.max(revision);
+        }
+        if inner.person.is_some_and(|p| p <= version) {
+            inner.person = None;
+        }
+    }
+}
+
+/// A person's stop of their work stamped at or before `through`, held until every component in
+/// `owed` has applied it and `retire_at`, in unix milliseconds, has passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonEntry {
+    pub through: u64,
+    pub retire_at: u64,
+    pub owed: BTreeSet<Component>,
+}
+
+/// What [`Desired::stop_person`] did: the revision it stops through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonStop {
+    pub through: u64,
+}
+
+/// Unix milliseconds by the wall clock.
+pub(crate) fn wall_ms() -> u64 {
+    maknae_io::now_since_epoch().map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Keeps a reload's removed agents stopped whole; dropped once it has installed.

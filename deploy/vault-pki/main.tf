@@ -45,6 +45,9 @@ resource "vault_mount" "maknae_int" {
   description           = "Maknae Intermediate CA (issues plane leaves)"
   max_lease_ttl_seconds = var.int_ttl_seconds # >= leaf_ttl_seconds (enforced below)
 
+  # Revoking a no_store leaf takes its certificate, and the audit log is its only record (#881).
+  audit_non_hmac_response_keys = ["certificate", "serial_number"]
+
   # Fail closed at PLAN time if an override inverts the lifetime hierarchy. Vault would
   # otherwise reject the apply or silently cap leaves below their configured role TTL,
   # leaving the PKI immediately unusable. Preconditions (TF >= 1.2) reference vars only.
@@ -85,6 +88,16 @@ resource "vault_pki_secret_backend_intermediate_set_signed" "maknae_int" {
   backend = vault_mount.maknae_int.path
   # Signed intermediate concatenated with the root cert forms the chain the mount serves.
   certificate = "${vault_pki_secret_backend_root_sign_intermediate.maknae_int.certificate}\n${vault_pki_secret_backend_root_cert.maknae_root.certificate}"
+}
+
+# The kernel fetches this list whole and sends it to every member, so it is rebuilt at each
+# revoke, never as a delta.
+resource "vault_pki_secret_backend_crl_config" "maknae_int" {
+  backend         = vault_mount.maknae_int.path
+  disable         = false
+  auto_rebuild    = false
+  enable_delta    = false
+  max_crl_entries = 100000
 }
 
 # ---- Plane roles — every SAN channel but the plane URI-SAN is closed ------------

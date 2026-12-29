@@ -151,6 +151,47 @@ pub fn maknae_agents_gid() -> Result<Option<u32>, AccountLookupError> {
     group_gid(MAKNAE_AGENTS_GROUP)
 }
 
+/// Whether the directory holds `uid`'s account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+/// `Absent` only when `uid` has no entry, then `canary` resolves, then `uid` has no entry
+/// again; every other answer is `Present` or `Unknown`.
+pub fn presence(uid: u32, canary: Option<&str>) -> Presence {
+    presence_with(uid, canary, &getpwuid, &|name| {
+        Errno::clear();
+        User::from_name(name)
+    })
+}
+
+fn presence_with(
+    uid: u32,
+    canary: Option<&str>,
+    user: &dyn Fn(u32) -> Result<Option<User>, Errno>,
+    named: &dyn Fn(&str) -> Result<Option<User>, Errno>,
+) -> Presence {
+    let entry = || match not_found_is_none(user(uid)) {
+        Ok(Some(_)) => Some(Presence::Present),
+        Ok(None) => None,
+        Err(_) => Some(Presence::Unknown),
+    };
+    if let Some(answer) = entry() {
+        return answer;
+    }
+    let Some(canary) = canary else {
+        return Presence::Unknown;
+    };
+    match not_found_is_none(named(canary)) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => return Presence::Unknown,
+    }
+    entry().unwrap_or(Presence::Absent)
+}
+
 pub fn daemon_facts() -> Result<DaemonFacts, AccountLookupError> {
     let resolve = |e: nix::Error| AccountLookupError::Resolve(e.to_string());
     let mut users = Vec::new();
@@ -280,6 +321,116 @@ mod tests {
             primary_gid(4_000_000_000).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
+    }
+
+    fn answers(
+        script: &[Result<Option<User>, Errno>],
+    ) -> impl Fn(u32) -> Result<Option<User>, Errno> + '_ {
+        let next = std::cell::Cell::new(0);
+        move |uid| {
+            let at = next.replace(next.get() + 1);
+            let answer = script.get(at).expect("no lookup past the script").clone();
+            answer.map(|found| found.and(ann(uid).unwrap()))
+        }
+    }
+
+    fn found() -> Result<Option<User>, Errno> {
+        ann(0)
+    }
+
+    fn canary(answer: Result<Option<User>, Errno>) -> impl Fn(&str) -> Result<Option<User>, Errno> {
+        move |name| {
+            assert_eq!(name, "sentinel-881-canary");
+            answer.clone()
+        }
+    }
+
+    fn unknown(p: Presence) -> bool {
+        p == Presence::Unknown
+    }
+
+    #[test]
+    fn absence_is_definite_only_while_the_canary_resolves() {
+        let c = Some("sentinel-881-canary");
+        assert_eq!(
+            presence_with(7, c, &answers(&[Ok(None), Ok(None)]), &canary(found())),
+            Presence::Absent
+        );
+        assert!(unknown(presence_with(
+            7,
+            c,
+            &answers(&[Ok(None)]),
+            &canary(Ok(None))
+        )));
+        assert!(unknown(presence_with(
+            7,
+            c,
+            &answers(&[Err(Errno::ENOENT)]),
+            &canary(Err(Errno::ENOENT))
+        )));
+        assert!(unknown(presence_with(
+            7,
+            None,
+            &answers(&[Ok(None)]),
+            &|_| panic!("no canary to ask")
+        )));
+        assert!(unknown(presence_with(
+            7,
+            c,
+            &answers(&[Err(Errno::EIO)]),
+            &|_| panic!("the uid's lookup failed")
+        )));
+        assert!(unknown(presence_with(
+            7,
+            c,
+            &answers(&[Ok(None)]),
+            &canary(Err(Errno::EIO))
+        )));
+        assert!(unknown(presence_with(
+            7,
+            c,
+            &answers(&[Ok(None), Err(Errno::EIO)]),
+            &canary(found())
+        )));
+        assert_eq!(
+            presence_with(7, c, &answers(&[found()]), &|_| panic!("the uid resolved")),
+            Presence::Present
+        );
+        assert_eq!(
+            presence_with(7, None, &answers(&[found()]), &|_| panic!(
+                "the uid resolved"
+            )),
+            Presence::Present
+        );
+    }
+
+    #[test]
+    fn a_uid_that_resolves_after_the_canary_is_present() {
+        assert_eq!(
+            presence_with(
+                7,
+                Some("sentinel-881-canary"),
+                &answers(&[Ok(None), found()]),
+                &canary(found())
+            ),
+            Presence::Present
+        );
+    }
+
+    #[test]
+    fn the_host_holds_the_tests_own_account_and_names_its_canary() {
+        let me = nix::unistd::geteuid();
+        let name = User::from_uid(me)
+            .unwrap()
+            .expect("the test's own account")
+            .name;
+        assert_eq!(presence(me.as_raw(), None), Presence::Present);
+        assert!(unknown(presence(4_000_000_000, None)));
+        assert!(unknown(presence(
+            4_000_000_000,
+            Some("no-such-account-maknae-881")
+        )));
+        assert_eq!(presence(4_000_000_000, Some(&name)), Presence::Absent);
     }
 
     #[cfg(target_os = "linux")]

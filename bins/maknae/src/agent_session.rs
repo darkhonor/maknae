@@ -16,8 +16,8 @@ use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
 use maknae_proto::{
-    Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, TaskCursor, TaskPage, TaskRef,
-    TaskReportPage, TaskView,
+    Binding, BindingRequest, BoardUnseen, ForgeTokens, SecretText, StoppedAllView, TaskCursor,
+    TaskPage, TaskRef, TaskReportPage, TaskView,
 };
 use maknae_vault::PlaneClient;
 use std::path::Path;
@@ -53,6 +53,7 @@ pub(crate) trait Tasker {
     async fn status(&self, task: &TaskRef) -> Result<TaskView, TaskerError>;
     async fn stop(&self, task: &TaskRef) -> Result<TaskView, TaskerError>;
     async fn drop(&self, task: &TaskRef) -> Result<TaskView, TaskerError>;
+    async fn stop_all(&self) -> Result<StoppedAllView, TaskerError>;
     async fn list_page(
         &self,
         agent: &AgentId,
@@ -102,6 +103,9 @@ impl Tasker for TaskerClient {
     }
     async fn drop(&self, task: &TaskRef) -> Result<TaskView, TaskerError> {
         TaskerClient::drop(self, task).await
+    }
+    async fn stop_all(&self) -> Result<StoppedAllView, TaskerError> {
+        TaskerClient::stop_all(self).await
     }
     async fn list_page(
         &self,
@@ -287,6 +291,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
             Op::Stop { task } => t.stop(&task).await.map(Answer::View),
             Op::Drop { task } => t.drop(&task).await.map(Answer::View),
             Op::Status { task } => t.status(&task).await.map(Answer::View),
+            Op::StopAll => t.stop_all().await.map(Answer::StoppedAll),
         };
         answer.map_err(failure)
     }
@@ -396,6 +401,54 @@ pub(crate) async fn run_list() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `maknae stop-all`: the stop `/stop all` sends, on a session of its own.
+pub(crate) async fn run_stop_all() -> ExitCode {
+    let plane = match connect().await {
+        Ok(plane) => plane,
+        Err(e) => {
+            errln!("maknae: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stopped = plane.tasker.stop_all().await;
+    retire(&plane.client).await;
+    print_stopped_all(
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+        stopped,
+    )
+}
+
+fn print_stopped_all(
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+    stopped: Result<StoppedAllView, TaskerError>,
+) -> ExitCode {
+    let failed = |why: Option<&str>| match why {
+        Some(why) => format!("maknae: {}: {why}", text::STOP_ALL_UNKNOWN),
+        None => format!("maknae: {}", text::STOP_ALL_UNKNOWN),
+    };
+    let said = match &stopped {
+        Ok(all) => {
+            let written = text::stopped_all_lines(all)
+                .iter()
+                .try_for_each(|line| writeln!(out, "{line}"))
+                .and_then(|()| out.flush());
+            return match written {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    let _ = writeln!(err, "maknae: the stop's outcome could not be written: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Err(TaskerError::Refused { .. }) => failed(None),
+        Err(TaskerError::Unreachable { why, .. } | TaskerError::Protocol(why)) => failed(Some(why)),
+    };
+    let _ = writeln!(err, "{said}");
+    ExitCode::FAILURE
 }
 
 fn print_list(out: &mut impl std::io::Write, roster: &AgentRoster) -> ExitCode {
@@ -1081,6 +1134,21 @@ mod tests {
         async fn stop(&self, _: &TaskRef) -> Result<TaskView, TaskerError> {
             self.note("stop");
             Err(TaskerError::Protocol("unused".into()))
+        }
+        async fn stop_all(&self) -> Result<StoppedAllView, TaskerError> {
+            let mut s = self.call("stop_all");
+            let mut stopped = 0;
+            for t in s.tasks.iter_mut().filter(|t| t.state == TaskState::Working) {
+                t.state = TaskState::Closed;
+                t.close = Some(maknae_proto::TaskClose::Stopped);
+                stopped += 1;
+            }
+            Ok(StoppedAllView {
+                stopped,
+                dropped: 0,
+                aborted: 0,
+                applied: false,
+            })
         }
         async fn drop(&self, task: &TaskRef) -> Result<TaskView, TaskerError> {
             let mut s = self.call("drop");
@@ -2256,6 +2324,23 @@ mod tests {
     }
 
     #[test]
+    fn stop_all_sends_the_verb_and_says_what_stopped_and_that_a_component_has_not_confirmed() {
+        let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
+        let mut io = pipes("tidy my downloads\n/stop all\n");
+        let (end, _) = in_turn(&fake, fresh_leaf(), u64::MAX, false, io.lines());
+        assert_eq!(end, End::Left);
+        let out = io.output();
+        assert!(
+            out.contains(
+                "stopped all of your work: 1 working task stopped, 0 queued tasks dropped, 0 submissions withdrawn\n\
+                 some connected components have not yet confirmed the stop; the kernel keeps sending it until they do\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(fake.calls().iter().filter(|c| **c == "stop_all").count(), 1);
+    }
+
+    #[test]
     fn a_printed_entry_never_grows() {
         let mut conv = Conversation::new(1 << 16, 64);
         let id = conv
@@ -2345,6 +2430,70 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(print_list(&mut out, &roster), ExitCode::SUCCESS);
         assert_eq!(out, b"hobi\n");
+    }
+
+    #[test]
+    fn the_stop_all_command_says_what_stopped_and_fails_on_a_refusal_or_an_unknown_outcome() {
+        let all = StoppedAllView {
+            stopped: 2,
+            dropped: 1,
+            aborted: 0,
+            applied: false,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            print_stopped_all(&mut out, &mut err, Ok(all)),
+            ExitCode::SUCCESS
+        );
+        let lines = text::stopped_all_lines(&all);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n{}\n", lines[0], lines[1])
+        );
+        assert!(err.is_empty());
+        for (failure, said) in [
+            (
+                TaskerError::Refused {
+                    outcome_unknown: true,
+                },
+                format!("maknae: {}\n", text::STOP_ALL_UNKNOWN),
+            ),
+            (
+                TaskerError::Unreachable {
+                    after_write: true,
+                    why: "sentinel-881-gone".into(),
+                },
+                format!("maknae: {}: sentinel-881-gone\n", text::STOP_ALL_UNKNOWN),
+            ),
+            (
+                TaskerError::Protocol("sentinel-881-protocol".into()),
+                format!(
+                    "maknae: {}: sentinel-881-protocol\n",
+                    text::STOP_ALL_UNKNOWN
+                ),
+            ),
+        ] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                print_stopped_all(&mut out, &mut err, Err(failure)),
+                ExitCode::FAILURE
+            );
+            assert!(out.is_empty());
+            assert_eq!(String::from_utf8(err).unwrap(), said);
+        }
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            print_stopped_all(&mut Closed, &mut Vec::new(), Ok(all)),
+            ExitCode::FAILURE
+        );
     }
 
     #[test]

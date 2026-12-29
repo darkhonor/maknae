@@ -4,14 +4,16 @@ use crate::{agent_uri_san, CaBundle, Plane, PlaneIdentity, TrustBundle};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::pem::PemObject;
+use maknae_crypto::rustls::pki_types::CertificateDer;
 use std::sync::Arc;
 
 pub const TRUST_DOMAIN: &str = "d";
 
+#[derive(Clone)]
 pub struct TestCa {
     pem: String,
     der: Vec<u8>,
-    kp: rcgen::KeyPair,
+    kp: Arc<rcgen::KeyPair>,
     params: rcgen::CertificateParams,
 }
 
@@ -32,22 +34,38 @@ impl TestCa {
         TestCa {
             pem: cert.pem(),
             der: cert.der().to_vec(),
-            kp,
+            kp: Arc::new(kp),
             params,
         }
     }
 
-    /// A CA certificate with its own subject, issued by this one.
+    /// A CA certificate with its own subject, issued by this one, for signing certificates
+    /// and CRLs as Vault's intermediate is.
     pub fn intermediate(&self, cn: &str, alg: &'static rcgen::SignatureAlgorithm) -> Self {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, cn);
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+        self.issued(params, Arc::new(kp))
+    }
+
+    /// This intermediate's subject and key, reissued by `parent` for signing certificates only.
+    pub fn reissued_without_crl_sign(&self, parent: &TestCa) -> Self {
+        let mut params = self.params.clone();
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        parent.issued(params, Arc::clone(&self.kp))
+    }
+
+    fn issued(&self, params: rcgen::CertificateParams, kp: Arc<rcgen::KeyPair>) -> Self {
         let cert = params
-            .signed_by(&kp, &rcgen::Issuer::from_params(&self.params, &self.kp))
+            .signed_by(&*kp, &rcgen::Issuer::from_params(&self.params, &*self.kp))
             .unwrap();
         TestCa {
             pem: cert.pem(),
@@ -74,10 +92,13 @@ impl TestCa {
     }
 
     pub fn trust(&self) -> Arc<TrustBundle> {
-        TrustBundle::from_pins(&[&CaBundle {
-            root_der: self.der.clone(),
-            int_der: self.der.clone(),
-        }])
+        TrustBundle::from_pins(
+            &[&CaBundle {
+                root_der: self.der.clone(),
+                int_der: self.der.clone(),
+            }],
+            crate::Crl::none(),
+        )
         .unwrap()
     }
 
@@ -128,8 +149,21 @@ impl TestCa {
             p.not_after = rcgen::date_time_ymd(to, 1, 1);
         }
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
-        let issuer = rcgen::Issuer::from_params(&self.params, &self.kp);
+        let issuer = rcgen::Issuer::from_params(&self.params, &*self.kp);
         (p.signed_by(&kp, &issuer).unwrap().pem(), kp)
+    }
+
+    /// A complete CRL this CA signs, listing `serials`, current from 2020 to 2100.
+    pub fn crl(&self, serials: &[&[u8]]) -> Vec<u8> {
+        self.sign_crl(&crl_params(serials, (2020, 2100)))
+    }
+
+    pub fn sign_crl(&self, params: &rcgen::CertificateRevocationListParams) -> Vec<u8> {
+        params
+            .signed_by(&rcgen::Issuer::from_params(&self.params, &*self.kp))
+            .unwrap()
+            .der()
+            .to_vec()
     }
 
     pub fn kernel(&self, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {
@@ -143,6 +177,38 @@ impl TestCa {
     pub fn agent(&self, agent: &AgentId, alg: PlaneKey) -> PlaneIdentity {
         self.leaf(&agent_uri_san(TRUST_DOMAIN, agent), alg, None)
     }
+}
+
+/// A CRL's contents: `serials` revoked, updated in the first year and due in the second.
+pub fn crl_params(serials: &[&[u8]], (from, to): Years) -> rcgen::CertificateRevocationListParams {
+    rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(from, 1, 1),
+        next_update: rcgen::date_time_ymd(to, 1, 1),
+        crl_number: rcgen::SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: serials
+            .iter()
+            .map(|serial| rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from_slice(serial),
+                revocation_time: rcgen::date_time_ymd(from, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+}
+
+/// The serial number of a certificate, as its DER encodes it.
+pub fn serial(der: &[u8]) -> Vec<u8> {
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+    cert.tbs_certificate.raw_serial().to_vec()
+}
+
+/// The serial number of an identity's leaf.
+pub fn identity_serial(identity: &PlaneIdentity) -> Vec<u8> {
+    serial(&CertificateDer::from_pem_slice(identity.leaf_pem().as_bytes()).unwrap())
 }
 
 #[cfg(test)]

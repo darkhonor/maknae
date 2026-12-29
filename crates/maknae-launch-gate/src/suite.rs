@@ -197,6 +197,37 @@ impl Rig {
         )
     }
 
+    /// The rig's CA, which issues the leaf it signs as the kernel with.
+    pub fn ca(&self) -> &TestCa {
+        &self.ca
+    }
+
+    /// The rig's CA as both root and intermediate.
+    pub fn pin(&self) -> maknae_vault::CaBundle {
+        maknae_vault::CaBundle {
+            root_der: self.ca.der().to_vec(),
+            int_der: self.ca.der().to_vec(),
+        }
+    }
+
+    /// A gate whose trust checks the kernel's signature against `crl`.
+    pub fn open_gate_revoking(&self, crl: Arc<maknae_vault::Crl>) -> Result<Gate, GateError> {
+        let trust = TrustBundle::from_pins(&[&self.pin()], crl).expect("the rig's pin");
+        Gate::open(
+            &self.state_dir(),
+            trust,
+            TRUST_DOMAIN,
+            self.euid,
+            self.clock(),
+        )
+    }
+
+    /// The CA's list naming the leaf the rig signs as the kernel with.
+    pub fn listing_the_kernel(&self) -> Vec<u8> {
+        self.ca
+            .crl(&[&maknae_vault::test_pki::identity_serial(&self.kernel)])
+    }
+
     pub fn open_fed_gate(&self) -> Result<(Arc<Gate>, crate::StopFeed), GateError> {
         Gate::open_fed(
             &self.state_dir(),
@@ -344,10 +375,10 @@ impl Rig {
     }
 }
 
-/// The kernel's end of a person's helper's component socket, which the helper's reporter
-/// connects to at once.
+/// The kernel's end of a person's helper's component socket, which the helper's standing
+/// session connects to at once.
 pub struct FakeKernel {
-    pub reporter: Arc<crate::report::Reporter>,
+    _standing: crate::report::Standing,
     link: tokio::task::JoinHandle<Option<tokio::net::UnixStream>>,
     _dir: tempfile::TempDir,
 }
@@ -376,15 +407,16 @@ impl FakeKernel {
             .expect("a private directory");
         let path = dir.path().join("component.sock");
         let listener = tokio::net::UnixListener::bind(&path).expect("a component socket");
-        let reporter = Arc::new(crate::report::Reporter::connect(
+        let standing = crate::report::Standing::connect(
             path,
             Arc::new(|_: &str| {}),
             Arc::new(stops),
-        ));
+            maknae_vault::Crl::none(),
+        );
         let link = tokio::spawn(async move {
             let (mut link, _) = tokio::time::timeout(WAIT, listener.accept())
                 .await
-                .expect("the reporter connects at once")
+                .expect("the standing session connects at once")
                 .expect("an accepted link");
             if !nothing_stopped {
                 return Some(link);
@@ -394,13 +426,13 @@ impl FakeKernel {
             None
         });
         FakeKernel {
-            reporter,
+            _standing: standing,
             link,
             _dir: dir,
         }
     }
 
-    /// The reporter's connection, for a kernel from [`FakeKernel::bind`].
+    /// The standing session's connection, for a kernel from [`FakeKernel::bind`].
     pub async fn link(&mut self) -> tokio::net::UnixStream {
         tokio::time::timeout(WAIT, &mut self.link)
             .await
@@ -438,9 +470,9 @@ pub async fn send_state(
         let mut frame = vec![0u8; 4 + len];
         frame[..4].copy_from_slice(&prefix);
         link.read_exact(&mut frame[4..]).await.unwrap();
-        match decode_frame::<ComponentUp>(&frame).unwrap() {
-            ComponentUp::Ack(ack) if ack.applied == Applied::Through(generation) => return,
-            ComponentUp::Ack(_) | ComponentUp::Report(_) => {}
+        let ComponentUp::Ack(ack) = decode_frame::<ComponentUp>(&frame).unwrap();
+        if ack.applied == Applied::Through(generation) {
+            return;
         }
     }
 }

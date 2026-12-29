@@ -9,13 +9,13 @@ use common::{
     FixtureRun, PAUSE,
 };
 use maknae_io::mask_walk::MaskSet;
-use maknae_io::placement::PlacementView;
-use maknae_io::program::{command_clean, Program};
+use maknae_io::placement::{status_pipe, PlacementView};
+use maknae_io::program::{command_clean, pass_descriptor_3, Program};
 use maknae_launch::boot::CONTROLLERS;
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, SpawnDirs};
 use maknae_launch::podman::confine::compile;
 use maknae_launch::podman::render::{render, Baseline, Layout};
-use maknae_proto::launch::confine::RulesetSpec;
+use maknae_proto::launch::confine::{RulesetSpec, CONFINE_SPEC};
 use maknae_proto::{WireAttr, WireObligation};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -110,24 +110,25 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
 
 #[test]
 #[ignore = "needs rootless podman (.58)"]
-fn a_confine_refusal_reaches_the_status_file() {
+fn a_confine_refusal_reaches_the_status_pipe() {
     let (started, status) = live(u32::MAX);
     assert_eq!(started.status.code(), Some(122), "{started:?}");
     assert!(!String::from_utf8_lossy(&started.stdout).contains("sentinel-807-signed"));
-    let status = String::from_utf8(status).unwrap();
+    assert_eq!(status, [CONFINE_SPEC]);
+    let err = String::from_utf8_lossy(&started.stderr);
     assert!(
-        status.starts_with("this kernel's Landlock ABI ")
-            && status.ends_with(&format!(
-                " is below {}, the ABI the helper planned the launch on\n",
+        err.contains("maknae-confine: this kernel's Landlock ABI ")
+            && err.contains(&format!(
+                " is below {}, the ABI the helper planned the launch on",
                 u32::MAX
             )),
-        "{status:?} {}",
-        String::from_utf8_lossy(&started.stderr)
+        "{err}"
     );
 }
 
-/// Creates and starts the signed program's container under a ruleset planned on `abi_floor`;
-/// the start's output and what the status file holds after it.
+/// Creates, inits and starts the signed program's container under a ruleset planned on
+/// `abi_floor`, `init` given a status pipe as `maknae-launch` gives it; the start's output and
+/// what the pipe holds after it.
 fn live(abi_floor: u32) -> (std::process::Output, Vec<u8>) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
@@ -155,7 +156,6 @@ fn live(abi_floor: u32) -> (std::process::Output, Vec<u8>) {
         conmon_pid: at("conmon.pid"),
         host_dirs: vec![at("root"), at("runroot"), fixture_store(), at("volumes")],
         confine: confine_in(&at("libexec")),
-        status: true,
         rootful: None,
     };
     let dirs = SpawnDirs {
@@ -242,15 +242,11 @@ fn live(abi_floor: u32) -> (std::process::Output, Vec<u8>) {
     };
     let ruleset = at("placed/confine");
     let spec = RulesetSpec {
-        status: true,
         abi_floor,
         ..compile(&signed, Default::default(), false, None).unwrap()
     };
     fs::write(&ruleset, maknae_confine::encode(&spec).unwrap()).unwrap();
     fs::set_permissions(&ruleset, fs::Permissions::from_mode(0o400)).unwrap();
-    let status = at("placed/status");
-    fs::write(&status, b"").unwrap();
-    fs::set_permissions(&status, fs::Permissions::from_mode(0o600)).unwrap();
     label(&at("placed"), "container_file_t");
     let placement = PlacementView {
         dir: at("placed"),
@@ -282,12 +278,27 @@ fn live(abi_floor: u32) -> (std::process::Output, Vec<u8>) {
             .unwrap(),
         "create",
     );
+    let (read, write) = status_pipe().unwrap();
+    let mut listen = env.clone();
+    listen.push(("LISTEN_FDS", std::ffi::OsStr::new("1")));
+    let mut init = command_clean(Program::Podman, &listen);
+    init.args(&scratch.global).args(["init", NAME]);
+    pass_descriptor_3(&mut init, write);
+    ok(init.output().unwrap(), "init");
+    drop(init);
     let started = command_clean(Program::Podman, &env)
         .args(&scratch.global)
         .args(["start", "--attach", NAME])
         .output()
         .unwrap();
-    (started, fs::read(&status).unwrap())
+    let mut held = Vec::new();
+    let mut read = fs::File::from(read);
+    match std::io::Read::read_to_end(&mut read, &mut held) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(e) => panic!("the status pipe cannot be read: {e}"),
+    }
+    (started, held)
 }
 
 #[test]

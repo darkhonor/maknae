@@ -842,6 +842,8 @@ pub enum Verb {
     TaskDrop {
         task: crate::TaskRef,
     },
+    /// Stops all of the caller's own work; decided as `session.task`, else as `session.prompt`.
+    StopAll,
     /// `task`, when set, narrows the page and the acknowledgement to that one task.
     TaskCollect {
         agent: String,
@@ -992,6 +994,7 @@ pub enum Payload {
     TaskAccepted(crate::TaskView),
     TaskState(crate::TaskView),
     TaskAcknowledged(crate::TaskView),
+    StoppedAll(crate::StoppedAllView),
     TaskList(crate::TaskPage),
     TaskReports(crate::TaskReportPage),
     TaskDelivered(crate::TaskDelivery),
@@ -1525,6 +1528,11 @@ pub struct StatusView {
     /// `kernel_channel=<ok|lost>`; counts only, never a member's name.
     #[serde(default)]
     pub control: Vec<String>,
+    /// What the replies released unrecorded leave instead (#881): one `<counter>=<n>` per
+    /// exemption, then, for each of the 256 agents answered last, `seen:<agent>=<unix seconds>`
+    /// with that agent's own counts, then `agents_left_out=<n>` when more were answered.
+    #[serde(default)]
+    pub liveness: Vec<String>,
 }
 
 impl Whole for StatusView {
@@ -1543,6 +1551,7 @@ impl Whole for StatusView {
             identity_sync,
             containment,
             control,
+            liveness,
         }) = None::<&Self>
         {
             // The daemon's own version; an operator debugging needs it and any peer that
@@ -1579,6 +1588,9 @@ impl Whole for StatusView {
             // How many members the kernel links, how many have not answered, how many are lost,
             // and whether its own channel is (#875): counts only, never a member's name.
             let _: &&Vec<String> = &control;
+            // How many replies each exemption released unrecorded, and when each agent was last
+            // answered (#881): agent ids an admin already reads in `admin.subject.list`.
+            let _: &&Vec<String> = &liveness;
         }
     };
 }
@@ -1767,6 +1779,7 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -1878,6 +1891,7 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::AgentList { .. }
         | Verb::BoardManage { .. }
         | Verb::ToolReattach { .. } => FrameClass::Control,
@@ -1973,6 +1987,7 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
             Payload::TaskAccepted(v) | Payload::TaskState(v) | Payload::TaskAcknowledged(v) => {
                 released(v)
             }
+            Payload::StoppedAll(v) => released(v),
             Payload::TaskList(v) => released(v),
             Payload::TaskReports(v) => released(v),
             Payload::TaskDelivered(v) => released(v),
@@ -2346,6 +2361,7 @@ mod tests {
                 identity_sync: vec![],
                 containment: vec![],
                 control: vec![],
+                liveness: vec![],
             })),
             None,
         )
@@ -4422,6 +4438,38 @@ mod tests {
         assert_eq!(again.containment, ["subjects=1", "kernel_refused=0"]);
     }
 
+    #[test]
+    fn a_status_without_the_liveness_field_decodes_empty_and_an_older_reader_ignores_it() {
+        let mut old = Vec::new();
+        ciborium::into_writer(
+            &OldStatusView {
+                version: "v".into(),
+                protocol_version: 1,
+                listener: "l".into(),
+                authz_backend: "b".into(),
+                classification_policy: "US".into(),
+            },
+            &mut old,
+        )
+        .unwrap();
+        let back: StatusView = ciborium::from_reader(old.as_slice()).unwrap();
+        assert!(back.liveness.is_empty());
+        let liveness = vec!["idle_claim=4".to_string(), "seen:hobi=1700000000".into()];
+        let mut new = Vec::new();
+        ciborium::into_writer(
+            &StatusView {
+                liveness: liveness.clone(),
+                ..back
+            },
+            &mut new,
+        )
+        .unwrap();
+        let old: OldStatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(old.listener, "l");
+        let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(again.liveness, liveness);
+    }
+
     mod class_tests {
         use super::*;
         use crate::frame::{ATTEMPT_REQUEST_MAX, ATTEMPT_RESPONSE_MAX, CONTROL_REQUEST_MAX};
@@ -5011,6 +5059,7 @@ mod tests {
                 },
                 Verb::TaskStop { task: task.clone() },
                 Verb::TaskDrop { task },
+                Verb::StopAll,
                 Verb::TaskCollect {
                     agent: "hobi".into(),
                     after: None,

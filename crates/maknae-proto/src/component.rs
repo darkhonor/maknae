@@ -1,13 +1,13 @@
-//! The component socket's frames (#772): what a TCB component reports about a launch it ran
-//! (#831, #848) and its standing state (#875).
+//! The component socket's frames (#772), a person's helper's stop state (#875), and the launch
+//! failure types an ordered launch carries (#831, #848).
 use crate::desired::{self, Ack, State};
-use crate::launch_wire::{Framed, LaunchRefusalCode};
-use crate::InvocationId;
+use crate::launch_wire::Framed;
 use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const REPORT_TEXT_MAX: usize = 512;
 pub const COMPONENT_FRAME_MAX: usize = 1024;
-/// A person's rootless helper reports here.
+/// Room for a person's state or one part of the CA's revocation list.
+pub const COMPONENT_REPLY_MAX: usize = COMPONENT_FRAME_MAX + desired::CRL_PART_MAX;
 pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
 
 /// At most [`REPORT_TEXT_MAX`] bytes with no control character; it renders `{:?}`.
@@ -108,67 +108,17 @@ impl RuntimeStep {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ComponentReport {
-    pub seq: u64,
-    pub resource: Resource,
-    pub body: ComponentEvent,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum Resource {
-    Launch(InvocationId),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum ComponentEvent {
-    LaunchNotStarted {
-        code: LaunchRefusalCode,
-        cause: NotStartedCause,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum NotStartedCause {
-    Confine {
-        reason: ReportText,
-    },
-    Runtime {
-        step: RuntimeStep,
-        stderr: ReportText,
-    },
-}
-
-impl NotStartedCause {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            NotStartedCause::Confine { .. } => "confine",
-            NotStartedCause::Runtime { .. } => "runtime",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub enum ComponentReply {
-    Received { through: u64 },
     State(State<desired::Resource>),
     Beat { epoch: u64, generation: u64 },
+    CrlPart(desired::CrlPart),
 }
 
 /// What a member sends up the component socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ComponentUp {
-    Report(ComponentReport),
     Ack(Ack),
-}
-
-impl Framed for ComponentReport {
-    const NAME: &'static str = "component report";
-    const MAX: usize = COMPONENT_FRAME_MAX;
 }
 
 impl Framed for ComponentUp {
@@ -178,11 +128,12 @@ impl Framed for ComponentUp {
 
 impl Framed for ComponentReply {
     const NAME: &'static str = "component reply";
-    const MAX: usize = COMPONENT_FRAME_MAX;
+    const MAX: usize = COMPONENT_REPLY_MAX;
     fn over_bound(&self) -> Option<&'static str> {
         match self {
             ComponentReply::State(state) => state.over_bound(),
-            ComponentReply::Received { .. } | ComponentReply::Beat { .. } => None,
+            ComponentReply::Beat { .. } => None,
+            ComponentReply::CrlPart(part) => part.over_bound(),
         }
     }
 }
@@ -193,62 +144,20 @@ mod tests {
     use crate::desired::{Applied, ApplyFailure};
     use crate::launch_wire::{decode_frame, encode_frame, frame_len};
 
-    fn widest() -> ComponentReport {
-        ComponentReport {
-            seq: u64::MAX,
-            resource: Resource::Launch(InvocationId([0xff; 16])),
-            body: ComponentEvent::LaunchNotStarted {
-                code: LaunchRefusalCode::WorkspaceMismatch,
-                cause: NotStartedCause::Runtime {
-                    step: RuntimeStep::Configure,
-                    stderr: ReportText::scrub(&[b'x'; REPORT_TEXT_MAX]),
-                },
-            },
-        }
-    }
-
     #[test]
-    fn the_widest_report_fits_its_frame_and_round_trips() {
+    fn an_ack_goes_up_within_the_component_cap() {
+        let up = ComponentUp::Ack(Ack {
+            epoch: u64::MAX,
+            received: u64::MAX,
+            applied: Applied::Failed {
+                generation: u64::MAX,
+                code: ApplyFailure::StillRunning,
+            },
+        });
+        let frame = encode_frame(&up).unwrap();
         assert_eq!(COMPONENT_FRAME_MAX, 1024);
-        let report = widest();
-        let frame = encode_frame(&report).unwrap();
         assert!(frame.len() - 4 <= COMPONENT_FRAME_MAX, "{}", frame.len());
-        assert!(frame.len() - 4 > REPORT_TEXT_MAX);
-        assert_eq!(decode_frame::<ComponentReport>(&frame).unwrap(), report);
-        let confine = ComponentReport {
-            seq: 1,
-            resource: Resource::Launch(InvocationId([1; 16])),
-            body: ComponentEvent::LaunchNotStarted {
-                code: LaunchRefusalCode::Confine,
-                cause: NotStartedCause::Confine {
-                    reason: ReportText::scrub(b"sentinel-848"),
-                },
-            },
-        };
-        let frame = encode_frame(&confine).unwrap();
-        assert_eq!(decode_frame::<ComponentReport>(&frame).unwrap(), confine);
-        let reply = ComponentReply::Received { through: u64::MAX };
-        let frame = encode_frame(&reply).unwrap();
-        assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), reply);
-    }
-
-    #[test]
-    fn a_report_and_an_ack_go_up_within_the_component_cap() {
-        for up in [
-            ComponentUp::Report(widest()),
-            ComponentUp::Ack(Ack {
-                epoch: u64::MAX,
-                received: u64::MAX,
-                applied: Applied::Failed {
-                    generation: u64::MAX,
-                    code: ApplyFailure::StillRunning,
-                },
-            }),
-        ] {
-            let frame = encode_frame(&up).unwrap();
-            assert!(frame.len() - 4 <= COMPONENT_FRAME_MAX, "{}", frame.len());
-            assert_eq!(decode_frame::<ComponentUp>(&frame).unwrap(), up);
-        }
+        assert_eq!(decode_frame::<ComponentUp>(&frame).unwrap(), up);
         let over = u32::try_from(COMPONENT_FRAME_MAX + 1)
             .unwrap()
             .to_be_bytes();
@@ -274,19 +183,36 @@ mod tests {
 
     #[test]
     fn a_frame_over_its_cap_is_refused_before_it_is_read() {
-        let over = u32::try_from(COMPONENT_FRAME_MAX + 1)
-            .unwrap()
-            .to_be_bytes();
-        assert!(frame_len::<ComponentReport>(over).is_err());
-        assert!(frame_len::<ComponentReply>(over).is_err());
-        let at = u32::try_from(COMPONENT_FRAME_MAX).unwrap().to_be_bytes();
+        let prefix = |len: usize| u32::try_from(len).unwrap().to_be_bytes();
+        assert!(frame_len::<ComponentUp>(prefix(COMPONENT_FRAME_MAX + 1)).is_err());
+        assert!(frame_len::<ComponentReply>(prefix(COMPONENT_REPLY_MAX + 1)).is_err());
         assert_eq!(
-            frame_len::<ComponentReport>(at).unwrap(),
+            frame_len::<ComponentUp>(prefix(COMPONENT_FRAME_MAX)).unwrap(),
             COMPONENT_FRAME_MAX
         );
         assert_eq!(
-            frame_len::<ComponentReply>(at).unwrap(),
-            COMPONENT_FRAME_MAX
+            frame_len::<ComponentReply>(prefix(COMPONENT_REPLY_MAX)).unwrap(),
+            COMPONENT_REPLY_MAX
+        );
+    }
+
+    #[test]
+    fn a_list_part_at_its_bound_fits_the_reply_cap_and_one_byte_over_is_not_written() {
+        let part = |len| {
+            ComponentReply::CrlPart(desired::CrlPart {
+                index: u32::MAX,
+                last: true,
+                bytes: crate::Bytes::new(vec![0xa5; len].into()),
+            })
+        };
+        let at = part(desired::CRL_PART_MAX);
+        let frame = encode_frame(&at).unwrap();
+        assert!(frame.len() - 4 <= COMPONENT_REPLY_MAX, "{}", frame.len());
+        assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), at);
+        let over = encode_frame(&part(desired::CRL_PART_MAX + 1)).unwrap_err();
+        assert!(
+            format!("{over:?}").contains("a CRL part over its bound"),
+            "{over:?}"
         );
     }
 
@@ -315,27 +241,6 @@ mod tests {
                 "runner",
             ]
         );
-    }
-
-    #[test]
-    fn a_report_with_unscrubbed_text_is_refused() {
-        let mut body = Vec::new();
-        ciborium::into_writer(&widest(), &mut body).unwrap();
-        let at = body.windows(4).position(|w| w == b"xxxx").unwrap();
-        body[at] = b'\n';
-        assert!(ciborium::from_reader::<ComponentReport, _>(body.as_slice()).is_err());
-    }
-
-    #[test]
-    fn a_cause_names_its_kind() {
-        let confine = NotStartedCause::Confine {
-            reason: ReportText::default(),
-        };
-        let runtime = NotStartedCause::Runtime {
-            step: RuntimeStep::Start,
-            stderr: ReportText::default(),
-        };
-        assert_eq!((confine.kind(), runtime.kind()), ("confine", "runtime"));
     }
 
     #[test]

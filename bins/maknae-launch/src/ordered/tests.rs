@@ -4,7 +4,8 @@ use super::*;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen::{self, PKCS_ML_DSA_87};
 use maknae_launch_gate::suite::rig_in;
-use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
+use maknae_proto::component::{ReportText, RuntimeStep};
+use maknae_proto::run_order::NotStartedStep;
 use maknae_vault::{Audience, Plane, PlaneConnector, SanRule};
 use std::os::unix::fs::PermissionsExt;
 
@@ -123,7 +124,10 @@ fn serving(
     let held = HeldStore::open(anchor(held_dir.path()), rig.clock(), Arc::clone(&say)).unwrap();
     let server = OrderServer::new(
         Arc::new(Nobody),
-        maknae_vault::KernelOnly::new(maknae_io::effective_uid(), false),
+        (
+            maknae_vault::KernelOnly::new(maknae_io::effective_uid(), false),
+            maknae_vault::Crl::none(),
+        ),
         Arc::new(held),
         Arc::new(maknae_io::RamLocks::process().clone()),
         say,
@@ -135,7 +139,7 @@ fn serving(
     let order = PlaneListener::control_from_inherited(
         order,
         ServerIdentity::from_leaf_for_test(chain, key),
-        ControlTrust::from_pin(&root.pin_over(&int)).unwrap(),
+        ControlTrust::from_pin(&root.pin_over(&int), maknae_vault::Crl::none()).unwrap(),
         SanRule::for_plane(Plane::Kernel, DOMAIN),
     )
     .unwrap();
@@ -196,7 +200,7 @@ async fn the_order_socket_serves_its_identity_to_the_kernel_alone() {
     maknae_crypto::init().unwrap();
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+    let trust = ControlTrust::from_pin(&root.pin_over(&int), maknae_vault::Crl::none()).unwrap();
     let (chain, key) = int.leaf_der(
         &Plane::Runner(Audience::People).uri_san(DOMAIN),
         &PKCS_ML_DSA_87,
@@ -306,7 +310,8 @@ fn a_target_failure_keeps_its_code_and_cause() {
         failure(TargetError::Refused(LaunchRefusalCode::Unhardened)),
         LaunchFailure::NotStarted {
             code: LaunchRefusalCode::Unhardened,
-            cause: None
+            step: NotStartedStep::Other,
+            said: ReportText::default()
         }
     );
     let stderr = ReportText::scrub(b"sentinel-874");
@@ -317,10 +322,8 @@ fn a_target_failure_keeps_its_code_and_cause() {
         }),
         LaunchFailure::NotStarted {
             code: LaunchRefusalCode::Runtime,
-            cause: Some(NotStartedCause::Runtime {
-                step: RuntimeStep::Create,
-                stderr
-            })
+            step: NotStartedStep::Runtime(RuntimeStep::Create),
+            said: stderr
         }
     );
 }
@@ -403,12 +406,14 @@ fn the_control_trust_is_the_pin_in_the_ca_dir() {
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let missing = control_trust(dir.path()).err().unwrap();
+    let missing = control_trust(dir.path(), &maknae_vault::Crl::none())
+        .err()
+        .unwrap();
     assert!(!missing.is_empty());
     std::fs::create_dir(dir.path().join("tls")).unwrap();
     std::fs::write(dir.path().join("tls/maknae-root-ca.crt"), root.pem()).unwrap();
     std::fs::write(dir.path().join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
-    assert!(control_trust(dir.path()).is_ok());
+    assert!(control_trust(dir.path(), &maknae_vault::Crl::none()).is_ok());
 }
 
 #[tokio::test]
@@ -638,7 +643,7 @@ fn an_order_socket_that_is_not_a_listening_unix_socket_is_refused() {
     maknae_crypto::init().unwrap();
     let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+    let trust = ControlTrust::from_pin(&root.pin_over(&int), maknae_vault::Crl::none()).unwrap();
     let (chain, key) = int.leaf_der(
         &Plane::Runner(Audience::People).uri_san(DOMAIN),
         &PKCS_ML_DSA_87,

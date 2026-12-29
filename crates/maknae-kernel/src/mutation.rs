@@ -1438,7 +1438,7 @@ pub(crate) async fn incomplete<E: AuditEmit>(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     fn unstopped() -> crate::desired::guard::Guard {
-        crate::desired::guard::Guards::unstopped().guard(0, None, None)
+        crate::desired::guard::Guards::unstopped().guard(0, None, None, 0)
     }
 
     fn test_mutations() -> &'static Mutations {
@@ -1966,10 +1966,7 @@ mod tests {
         retired: Arc<std::sync::atomic::AtomicBool>,
     }
     fn stoppable() -> Stoppable {
-        let desired = Arc::new(
-            crate::desired::Desired::open(Box::new(crate::task_store::MemTaskBlobs::default()), 1)
-                .unwrap(),
-        );
+        let desired = crate::desired::Desired::in_memory(1).unwrap();
         let store = Arc::new(crate::task::TaskStore::new().with_cut_log(desired.clone()));
         let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
         let hobi = maknae_config::AgentId::parse("hobi").unwrap();
@@ -1985,6 +1982,7 @@ mod tests {
             2001,
             Some(&hobi),
             Some(&crate::handler::TaskStamp::of(&cited)),
+            0,
         );
         let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = {

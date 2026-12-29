@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maknae_audit_append::AuditEmit;
-use maknae_config::RuntimeMode;
+use maknae_config::{AgentId, RuntimeMode};
 use maknae_proto::desired::{
-    Ack, Applied, ApplyFailure, Resource, StandingDown, StandingUp, State, APPLY_LATE_AFTER,
+    Ack, Applied, ApplyFailure, CrlPart, Resource, StandingDown, StandingUp, State,
+    APPLY_LATE_AFTER,
 };
 use maknae_proto::launch_wire::encode_frame;
 use maknae_proto::run_order::RunUp;
@@ -92,7 +93,7 @@ pub(crate) fn launcher_here() -> bool {
 pub(crate) fn wanted(
     launcher: bool,
     mode: RuntimeMode,
-    view: &dyn EnrollmentView,
+    enrolled: &[(AgentId, u32)],
     egress: bool,
     proxy: bool,
 ) -> BTreeSet<Component> {
@@ -105,8 +106,9 @@ pub(crate) fn wanted(
             }
             RuntimeMode::Rootless => {
                 wanted.extend(
-                    view.agents()
-                        .into_iter()
+                    enrolled
+                        .iter()
+                        .cloned()
                         .map(|(agent, uid)| Component::Helper { agent, uid }),
                 );
             }
@@ -143,7 +145,7 @@ fn helper_dial(
 
 /// What the links follow: the components held now.
 pub(crate) trait Wanting: Send + Sync {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component>;
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> BTreeSet<Component>;
 }
 
 /// How a held component is dialled; given to the links once the control plane's client exists.
@@ -213,25 +215,26 @@ impl Members {
 }
 
 impl Wanting for Members {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component> {
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> BTreeSet<Component> {
         let served = self.proxy_served.load(std::sync::atomic::Ordering::SeqCst);
         let mut wanted = wanted(
             self.launcher,
             self.mode(),
-            view,
+            enrolled,
             self.egress.is_some() && self.egress_used,
             self.proxy.is_some() && served,
         );
         if self.agents {
-            wanted.extend(agents(view));
+            wanted.extend(agents(enrolled));
         }
         wanted
     }
 }
 
-fn agents(view: &dyn EnrollmentView) -> impl Iterator<Item = Component> {
-    view.agents()
-        .into_iter()
+fn agents(enrolled: &[(AgentId, u32)]) -> impl Iterator<Item = Component> + '_ {
+    enrolled
+        .iter()
+        .cloned()
         .map(|(agent, uid)| Component::Agent { agent, uid })
 }
 
@@ -241,8 +244,8 @@ pub(crate) struct Fixed(pub(crate) BTreeMap<Component, Arc<dyn StandingDial>>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl Wanting for Fixed {
-    fn wanted(&self, view: &dyn EnrollmentView) -> BTreeSet<Component> {
-        self.0.keys().cloned().chain(agents(view)).collect()
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> BTreeSet<Component> {
+        self.0.keys().cloned().chain(agents(enrolled)).collect()
     }
 }
 
@@ -394,19 +397,47 @@ fn whole(state: &State<Resource>) -> StandingDown {
     StandingDown::State(state.clone())
 }
 
-/// Marks `c`'s link session open for as long as it lives.
-struct Open<'a>(&'a Desired, &'a Component);
+/// The CA's revocation list going out one part a turn.
+pub(crate) struct Listing {
+    der: Arc<[u8]>,
+    next: u32,
+}
+
+impl Listing {
+    /// The list held now, from part 0; `seen` is marked so only a later install restarts it.
+    pub(crate) fn of(
+        crl: &maknae_vault::Crl,
+        seen: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> Option<Self> {
+        seen.borrow_and_update();
+        crl.der().map(|der| Self { der, next: 0 })
+    }
+}
+
+/// The next part of the list going out; the list is done once its last part is taken.
+pub(crate) fn next_part(listing: &mut Option<Listing>) -> Option<CrlPart> {
+    let going = listing.as_mut()?;
+    let part = CrlPart::of(&going.der, going.next);
+    going.next = going.next.saturating_add(1);
+    if part.as_ref().is_none_or(|p| p.last) {
+        *listing = None;
+    }
+    part
+}
+
+/// Marks `c`'s link session open for as long as it lives, unless a later session opened it.
+struct Open<'a>(&'a Desired, &'a Component, u64);
 
 impl<'a> Open<'a> {
     fn new(desired: &'a Desired, c: &'a Component) -> Self {
-        desired.opened(c, true);
-        Open(desired, c)
+        let token = desired.session_opened(c);
+        Open(desired, c, token)
     }
 }
 
 impl Drop for Open<'_> {
     fn drop(&mut self) {
-        self.0.opened(self.1, false);
+        self.0.session_closed(self.1, self.2);
     }
 }
 
@@ -416,22 +447,25 @@ async fn session(
     c: &Component,
     io: StandingIo,
     desired: &Desired,
+    crl: &maknae_vault::Crl,
     exchange: &mut Exchange,
 ) -> Ended {
     let Some(mut states) = desired.member(c) else {
         return Ended::Silent;
     };
+    let _open = Open::new(desired, c);
     let (r, mut w): (ReadHalf<StandingIo>, WriteHalf<StandingIo>) = tokio::io::split(io);
     if let Some(frame) = opening(c) {
         if !bounded(&mut w, &frame).await {
             return Ended::Silent;
         }
     }
+    let mut lists = crl.changed();
+    let mut listing = Listing::of(crl, &mut lists);
     let mut state = Arc::clone(&states.borrow_and_update());
     if !send(&mut w, &whole(&state)).await {
         return Ended::Silent;
     }
-    let _open = Open::new(desired, c);
     let mut heard = false;
     let mut resend = false;
     let mut reading = Box::pin(read_one(r));
@@ -441,6 +475,7 @@ async fn session(
     let ended = |heard| if heard { Ended::Heard } else { Ended::Silent };
     loop {
         tokio::select! {
+            biased;
             (r, up) = &mut reading => {
                 let Some(StandingUp::Ack(ack)) = up else {
                     return ended(heard);
@@ -472,6 +507,14 @@ async fn session(
                     return ended(heard);
                 }
             }
+            Ok(()) = lists.changed() => listing = Listing::of(crl, &mut lists),
+            () = std::future::ready(()), if listing.is_some() => {
+                if let Some(part) = next_part(&mut listing) {
+                    if !send(&mut w, &StandingDown::CrlPart(part)).await {
+                        return ended(heard);
+                    }
+                }
+            }
         }
     }
 }
@@ -479,12 +522,18 @@ async fn session(
 /// One component's link, until it is aborted. A redial waits
 /// `LINK_REDIAL_FIRST` after a session that was answered, and doubles from there after each
 /// one that was not, to `LINK_REDIAL_MAX`.
-async fn link(c: Component, dial: Arc<dyn StandingDial>, desired: Arc<Desired>, notes: Notes) {
+async fn link(
+    c: Component,
+    dial: Arc<dyn StandingDial>,
+    desired: Arc<Desired>,
+    crl: Arc<maknae_vault::Crl>,
+    notes: Notes,
+) {
     let mut exchange = Exchange::new(c.clone(), notes);
     let mut backoff = LINK_REDIAL_FIRST;
     loop {
         let ended = match tokio::time::timeout(LINK_IO_WITHIN, dial.open()).await {
-            Ok(Ok(io)) => session(&c, io, &desired, &mut exchange).await,
+            Ok(Ok(io)) => session(&c, io, &desired, &crl, &mut exchange).await,
             Ok(Err(_)) | Err(_) => Ended::Silent,
         };
         match ended {
@@ -520,6 +569,7 @@ pub(crate) struct Links {
     view: Arc<dyn EnrollmentView>,
     wanting: Arc<dyn Wanting>,
     notes: Notes,
+    crl: Arc<maknae_vault::Crl>,
     held: Mutex<Held>,
 }
 
@@ -530,6 +580,7 @@ impl Links {
         view: Arc<dyn EnrollmentView>,
         wanting: Arc<dyn Wanting>,
         notes: Notes,
+        crl: Arc<maknae_vault::Crl>,
     ) -> Self {
         Self {
             desired,
@@ -537,6 +588,7 @@ impl Links {
             view,
             wanting,
             notes,
+            crl,
             held: Mutex::default(),
         }
     }
@@ -554,13 +606,36 @@ impl Links {
         &self.desired
     }
 
+    pub(crate) fn crl(&self) -> &Arc<maknae_vault::Crl> {
+        &self.crl
+    }
+
     /// Reconciles against what the live facts want now, read under the lock so an earlier
     /// reading never installs over a later one.
     pub(crate) fn follow(&self) {
         self.desired.refresh(&self.tasks, &*self.view);
         let mut held = self.lock();
-        let wanted = self.wanting.wanted(&*self.view);
+        let wanted = self.wanting.wanted(&self.view.agents());
         self.hold(&mut held, wanted);
+    }
+
+    /// Runs `install`, which makes `arriving` visible as enrolled, then follows it. The
+    /// arriving agents are held first, under the same lock, so a session one of them opens is
+    /// never to a component `Desired` does not yet publish to.
+    pub(crate) fn follow_install<T>(
+        &self,
+        arriving: &[(AgentId, u32)],
+        install: impl FnOnce() -> T,
+    ) -> T {
+        let installed = {
+            let mut held = self.lock();
+            let arriving = self.wanting.wanted(arriving);
+            held.wanted.extend(arriving);
+            self.settle(&mut held);
+            install()
+        };
+        self.follow();
+        installed
     }
 
     /// Gives the links their dials; a held component is dialled from the next `follow`.
@@ -597,6 +672,7 @@ impl Links {
                         c.clone(),
                         dial,
                         Arc::clone(&self.desired),
+                        Arc::clone(&self.crl),
                         self.notes.clone(),
                     );
                     running.insert(c.clone(), AbortOnDrop::spawn(task));
@@ -648,6 +724,7 @@ impl Links {
             older.notify_one();
         }
         self.settle(&mut held);
+        self.desired.opened(&Component::PersonHelper(uid), true);
         seat
     }
 
@@ -656,6 +733,7 @@ impl Links {
         if held.seated.get(&uid).is_some_and(|(id, _)| *id == seat) {
             held.seated.remove(&uid);
             self.settle(&mut held);
+            self.desired.opened(&Component::PersonHelper(uid), false);
         }
     }
 

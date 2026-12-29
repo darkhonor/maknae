@@ -2785,6 +2785,7 @@ async fn a_persons_order_names_no_agent_and_no_task() {
             uid: nix::unistd::geteuid().as_raw(),
             agent: None,
             task: None,
+            since: 0,
         }
     );
 }
@@ -3508,6 +3509,72 @@ async fn after_a_kernel_restart_the_subject_reattaches_to_its_held_output() {
         Some(invocation.to_hex().as_str())
     );
     assert_eq!(recs[0].entry.as_deref(), Some("sentinel-771-open"));
+}
+
+#[tokio::test]
+async fn a_reattach_on_a_new_connection_gets_nothing_of_a_launch_its_person_stopped() {
+    let (ca, signer) = ca_signer();
+    let fx = Fixture::with_rules(
+        "ti881-reattach-stopped",
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.task\"]\n    permissions:\n      allow: [{GRANTS_771}]\n"
+        ),
+    )
+    .with_tools(common::TOOLS_771)
+    .with_signer(signer)
+    .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let (fx, _ca, runner, invocation) =
+        held_after_restart_of(fx, ca, run("sentinel-771-open", &["build"])).await;
+    let (bytes, recs) = raw_answer(&fx, Verb::StopAll).await;
+    assert!(
+        matches!(
+            decoded(&bytes).await.result,
+            RespResult::Ok(Payload::StoppedAll(_))
+        ),
+        "{recs:?}"
+    );
+
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert!(ran.output.is_empty(), "{:?}", ran.output);
+    assert_eq!(
+        recs.last().unwrap().outcome.reason,
+        "tool.invoke: stopped (user-work)",
+        "{recs:?}"
+    );
+    assert!(runner.held().contains(&invocation));
+}
+
+#[tokio::test]
+async fn a_launch_begun_after_its_persons_stop_is_reattached() {
+    let (ca, signer) = ca_signer();
+    let fx = Fixture::with_rules(
+        "ti881-reattach-later",
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.task\"]\n    permissions:\n      allow: [{GRANTS_771}]\n"
+        ),
+    )
+    .with_tools(common::TOOLS_771)
+    .with_signer(signer)
+    .with_runtime_mode(maknae_config::RuntimeMode::Rootful);
+    let (bytes, recs) = raw_answer(&fx, Verb::StopAll).await;
+    assert!(
+        matches!(
+            decoded(&bytes).await.result,
+            RespResult::Ok(Payload::StoppedAll(_))
+        ),
+        "{recs:?}"
+    );
+    let (fx, _ca, _runner, invocation) =
+        held_after_restart_of(fx, ca, run("sentinel-771-open", &["build"])).await;
+
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert_eq!(started(&ran.answer), invocation, "{recs:?}");
+    assert_eq!(ran.exit, Some(RunDown::Exit(WireExit::Code(7))));
 }
 
 #[tokio::test]
@@ -4952,5 +5019,74 @@ async fn a_sealed_order_is_not_released_to_a_contained_person() {
         reasons,
         ["authorized", "tool.invoke: stopped (user)"],
         "{recs:?}"
+    );
+}
+
+fn since_of(ob: &WireObligation) -> u64 {
+    match ob.params.get(maknae_proto::launch::SINCE) {
+        Some(WireAttr::Int(since)) => u64::try_from(*since).unwrap(),
+        other => panic!("no since: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_submission_and_a_new_launch_right_after_the_reply_are_admitted() {
+    let (_ca, signer) = ca_signer();
+    let fx = Fixture::with_rules(
+        "ti881-stop-all",
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.task\"]\n    permissions:\n      allow: [{GRANTS_771}]\n"
+        ),
+    )
+    .with_tools(common::TOOLS_771)
+    .with_signer(signer);
+    let runner = maknae_kernel::desired::Component::Runner(maknae_vault::Audience::People);
+    fx.admission().desired.reconcile([runner.clone()].into());
+    let launch = || in_conversation(argv_call("sentinel-771-open", &["build"]));
+    let (bytes, recs) = raw_answer(&fx, launch()).await;
+    let before = since_of(&permitted_launch(&decoded(&bytes).await, &recs));
+
+    let (bytes, _) = raw_answer(&fx, Verb::StopAll).await;
+    assert!(
+        matches!(
+            decoded(&bytes).await.result,
+            RespResult::Ok(Payload::StoppedAll(_))
+        ),
+        "the stop is answered"
+    );
+    let entry = fx
+        .admission()
+        .desired
+        .member(&runner)
+        .unwrap()
+        .borrow()
+        .stopped
+        .iter()
+        .find_map(|r| match r {
+            maknae_proto::desired::Resource::UserWork { uid, .. } if *uid == fx.peer_uid => {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .expect("the runner still owes the stop");
+
+    let (bytes, recs) = raw_answer(&fx, launch()).await;
+    let after = since_of(&permitted_launch(&decoded(&bytes).await, &recs));
+    let scope = |since| maknae_proto::desired::WorkScope {
+        uid: fx.peer_uid,
+        agent: None,
+        task: None,
+        since,
+    };
+    assert!(scope(before)
+        .covering(std::slice::from_ref(&entry))
+        .is_some());
+    assert!(
+        scope(after)
+            .covering(std::slice::from_ref(&entry))
+            .is_none(),
+        "{before} {after} {entry:?}"
     );
 }

@@ -77,6 +77,8 @@ pub enum Ending {
     Revisit,
     Lifetime,
     LeafExpired,
+    /// An agent's session whose leaf the CA's revocation list now names.
+    LeafRevoked,
     Denied(DenyCause),
 }
 
@@ -91,7 +93,7 @@ pub fn admit(
     match class {
         Admission::EnrolledAgent => match peer {
             ChannelPeer::Agent { agent, .. } if view.agent_uid(agent) == Some(uid) => Ok(()),
-            ChannelPeer::Agent { .. } | ChannelPeer::Certless | ChannelPeer::Certified(_) => {
+            ChannelPeer::Agent { .. } | ChannelPeer::Certless | ChannelPeer::Certified { .. } => {
                 Err(DenyCause::NotEnrolled)
             }
         },
@@ -300,6 +302,7 @@ pub fn ending_reason(e: &Ending) -> std::borrow::Cow<'static, str> {
         Ending::Revisit => "revisit".into(),
         Ending::Lifetime => "lifetime".into(),
         Ending::LeafExpired => "leaf-expired".into(),
+        Ending::LeafRevoked => "leaf-revoked".into(),
         Ending::Denied(c) => cause_reason(c),
     }
 }
@@ -315,6 +318,7 @@ pub fn ending_result(e: &Ending) -> &'static str {
         | Ending::Stalled
         | Ending::Lifetime
         | Ending::LeafExpired
+        | Ending::LeafRevoked
         | Ending::Denied(_) => "deny",
     }
 }
@@ -329,7 +333,8 @@ pub fn ending_posture(e: &Ending) -> &'static str {
         | Ending::Shutdown
         | Ending::Revisit
         | Ending::Lifetime
-        | Ending::LeafExpired => "stopped",
+        | Ending::LeafExpired
+        | Ending::LeafRevoked => "stopped",
         Ending::Denied(c) => cause_posture(c),
     }
 }
@@ -1109,6 +1114,7 @@ mod tests {
             san: maknae_vault::agent_uri_san("d", &agent(id)),
             agent: agent(id),
             not_after,
+            serial: vec![0x5e, 0x81],
         }
     }
 
@@ -1150,8 +1156,14 @@ mod tests {
         );
         for peer in [
             ChannelPeer::Certless,
-            ChannelPeer::Certified("spiffe://d/plane/cli".into()),
-            ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into()),
+            ChannelPeer::Certified {
+                san: "spiffe://d/plane/cli".into(),
+                serial: vec![],
+            },
+            ChannelPeer::Certified {
+                san: "spiffe://d/plane/helper/hobi".into(),
+                serial: vec![],
+            },
         ] {
             assert_eq!(
                 admit(
@@ -1531,6 +1543,7 @@ mod tests {
                 s.channel = SessionChannel::Agent {
                     agent: agent("hobi"),
                     leaf_expires,
+                    serial: Vec::new(),
                 };
             }
             s.expiry()
@@ -1553,8 +1566,10 @@ mod tests {
             SessionChannel::Agent {
                 agent: a,
                 leaf_expires,
+                serial,
             } => {
                 assert_eq!(a, agent("hobi"));
+                assert_eq!(serial, [0x5e, 0x81]);
                 let left = leaf_expires.saturating_duration_since(Instant::now());
                 assert!(left > Duration::from_secs(590) && left <= Duration::from_secs(600));
             }
@@ -1581,7 +1596,10 @@ mod tests {
             Err(Ending::Denied(DenyCause::NotEnrolled)),
             "an agent leaf never opens a client channel"
         );
-        let helper = ChannelPeer::Certified("spiffe://d/plane/helper/hobi".into());
+        let helper = ChannelPeer::Certified {
+            san: "spiffe://d/plane/helper/hobi".into(),
+            serial: vec![],
+        };
         assert_eq!(
             SessionChannel::of(Admission::EnrolledAgent, &helper),
             Err(Ending::Denied(DenyCause::NotEnrolled)),
@@ -1735,6 +1753,7 @@ mod tests {
             (Ending::Revisit, "revisit", "permit", "stopped"),
             (Ending::Lifetime, "lifetime", "deny", "stopped"),
             (Ending::LeafExpired, "leaf-expired", "deny", "stopped"),
+            (Ending::LeafRevoked, "leaf-revoked", "deny", "stopped"),
             (
                 Ending::Denied(DenyCause::NotMember),
                 "not-member",

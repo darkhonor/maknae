@@ -53,6 +53,7 @@ fn follow_with_egress(d: &Arc<Desired>, store: &Arc<TaskStore>, v: impl Enrollme
             [(Component::Egress, egress)].into(),
         )),
         crate::desired::status::Notes::channel().0,
+        maknae_vault::Crl::none(),
     )
     .follow();
 }
@@ -155,7 +156,7 @@ async fn a_restart_owes_nothing_again_to_an_agent_that_had_applied_a_cut() {
         .generation;
     desired.save().unwrap();
     drop(desired);
-    let again = Arc::new(Desired::open(Box::new(cuts.clone()), 2).unwrap());
+    let again = Desired::over(&cuts, 2).unwrap();
     let reopened = Arc::new(over_control(&tasks, &again));
     follow_with_egress(&again, &reopened, three());
     assert_eq!(again.owed_of(&t), Some([Component::Egress].into()));
@@ -396,9 +397,10 @@ impl crate::desired::link::StandingDial for Silent {
 }
 
 impl crate::desired::link::Wanting for Helpers {
-    fn wanted(&self, view: &dyn EnrollmentView) -> std::collections::BTreeSet<Component> {
-        view.agents()
-            .into_iter()
+    fn wanted(&self, enrolled: &[(AgentId, u32)]) -> std::collections::BTreeSet<Component> {
+        enrolled
+            .iter()
+            .cloned()
             .flat_map(|(agent, uid)| {
                 [
                     Component::Helper {
@@ -435,6 +437,7 @@ fn unenrolled_with_a_working_run() -> (
         Arc::clone(&view) as Arc<dyn EnrollmentView>,
         Arc::new(Helpers),
         crate::desired::status::Notes::channel().0,
+        maknae_vault::Crl::none(),
     );
     links.follow();
     assert!(desired.held().contains(&helper("hobi")));

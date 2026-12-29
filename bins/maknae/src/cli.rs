@@ -245,6 +245,9 @@ enum Command {
     BaselineShow,
     /// Accept the pending baseline change set named by HASH (from `maknae baseline-show`).
     BaselineAccept { hash: String },
+    /// Stop all of your own work, with every agent: what `/stop all` does in an agent
+    /// session. Granted by session.task or session.prompt.
+    StopAll,
     /// Contain a subject: deny it everything until released. Granted by admin.contain.
     Contain {
         /// The account to contain.
@@ -723,6 +726,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::TaskAccepted(_) => "task accepted",
         Payload::TaskState(_) => "task state",
         Payload::TaskAcknowledged(_) => "task acknowledged",
+        Payload::StoppedAll(_) => "stop of all work",
         Payload::TaskList(_) => "task list",
         Payload::TaskReports(_) => "task reports",
         Payload::TaskDelivered(_) => "task delivery",
@@ -910,7 +914,8 @@ pub(crate) async fn minted_plane(
     let client = PlaneClient::for_user(document, dir, crate::agent::token_copy(token)?)
         .map_err(|e| e.to_string())?;
     let ca = load_ca_pin(dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca], maknae_vault::Crl::none())
+        .map_err(|e| e.to_string())?;
     client.mint().await.map_err(|e| e.to_string())?;
     Ok((client, trust))
 }
@@ -1215,15 +1220,24 @@ fn status_lines(s: &maknae_proto::StatusView) -> Vec<String> {
     lines.extend(identity_sync_line(&s.identity_sync));
     lines.extend(containment_status_line(&s.containment));
     lines.extend(control_status_line(&s.control));
+    lines.extend(liveness_status_line(&s.liveness));
     lines
 }
 
+fn liveness_status_line(entries: &[String]) -> Option<String> {
+    entries_line("liveness", entries)
+}
+
 fn control_status_line(entries: &[String]) -> Option<String> {
+    entries_line("control", entries)
+}
+
+fn entries_line(label: &str, entries: &[String]) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
     Some(format!(
-        "control: {}",
+        "{label}: {}",
         entries
             .iter()
             .map(|e| terminal_safe(e))
@@ -1787,6 +1801,7 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::TaskAccepted(_))
         | (v, p @ Payload::TaskState(_))
         | (v, p @ Payload::TaskAcknowledged(_))
+        | (v, p @ Payload::StoppedAll(_))
         | (v, p @ Payload::TaskList(_))
         | (v, p @ Payload::TaskReports(_))
         | (v, p @ Payload::TaskDelivered(_))
@@ -1879,6 +1894,7 @@ pub async fn run_cli() -> ExitCode {
             operand_exit(release_verb(user, uid), &mut std::io::stderr()).await
         }
         Command::Held(args) => operand_exit(held_verb(args), &mut std::io::stderr()).await,
+        Command::StopAll => crate::agent_session::run_stop_all().await,
         Command::AuditReaders { stopped } => {
             crate::audit_readers::run(nix::unistd::geteuid().as_raw(), stopped)
         }
@@ -3104,6 +3120,16 @@ mod tests {
     }
 
     #[test]
+    fn stop_all_takes_no_argument() {
+        assert!(matches!(
+            route(Cli::try_parse_from(["maknae", "stop-all"]).unwrap()),
+            Some(Route::Command(Command::StopAll))
+        ));
+        assert!(Cli::try_parse_from(["maknae", "stop-all", "1000"]).is_err());
+        assert!(Cli::try_parse_from(["maknae", "stop-all", "--uid", "1000"]).is_err());
+    }
+
+    #[test]
     fn agent_list_and_agent_name_route_to_the_session() {
         assert!(matches!(
             route(Cli::try_parse_from(["maknae", "agent", "list"]).unwrap()),
@@ -3594,6 +3620,7 @@ mod tests {
             identity_sync: vec![],
             containment: vec![],
             control: vec![],
+            liveness: vec![],
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4449,6 +4476,7 @@ mod tests {
             identity_sync: vec![],
             containment: vec![],
             control: vec![],
+            liveness: vec![],
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -4725,6 +4753,7 @@ mod tests {
             identity_sync: vec![],
             containment: vec!["subjects=1".into(), "kernel_refused=0".into()],
             control: vec![],
+            liveness: vec![],
         };
         let base = status_lines(&s);
         s.control = control;
@@ -4733,6 +4762,47 @@ mod tests {
         assert_eq!(
             lines[base.len()..],
             ["control: members=3, lost=1, kernel_channel=ok"]
+        );
+    }
+
+    #[test]
+    fn the_status_liveness_line_follows_the_control_line() {
+        let liveness: Vec<String> = [
+            "unchanged_state_poll=12",
+            "idle_claim=3",
+            "lease_renewal=0",
+            "seen:hobi=1767000000",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(liveness_status_line(&[]), None);
+        assert_eq!(
+            liveness_status_line(&["seen:\u{1b}=1".into()]).as_deref(),
+            Some("liveness: seen:\\u{1b}=1")
+        );
+        let mut s = maknae_proto::StatusView {
+            version: "v".into(),
+            protocol_version: 1,
+            listener: "l".into(),
+            authz_backend: "b".into(),
+            classification_policy: "US".into(),
+            plane_key: None,
+            kernel_graph_revision: None,
+            kernel_graph_anchor: None,
+            identity_problem_counts: vec![],
+            baseline_pending: vec![],
+            identity_sync: vec![],
+            containment: vec![],
+            control: vec!["members=0".into()],
+            liveness: vec![],
+        };
+        let base = status_lines(&s);
+        s.liveness = liveness;
+        let lines = status_lines(&s);
+        assert_eq!(&lines[..base.len()], &base[..]);
+        assert_eq!(
+            lines[base.len()..],
+            ["liveness: unchanged_state_poll=12, idle_claim=3, lease_renewal=0, seen:hobi=1767000000"]
         );
     }
 

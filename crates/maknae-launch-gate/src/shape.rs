@@ -389,7 +389,12 @@ mod tests {
     fn an_exit_122_releases_only_its_status() {
         let credentials = with(&[(env(), TOKEN)]);
         let filter = credentials.value_filter().unwrap();
-        let refusal = || output(b"", b"maknae-confine: cannot open the status file");
+        let refusal = || {
+            output(
+                b"",
+                b"maknae-confine: descriptor 3 is not a status pipe: it is not a FIFO",
+            )
+        };
         for shaping in [
             Shaping::Redacted,
             Shaping::StatusOnly,

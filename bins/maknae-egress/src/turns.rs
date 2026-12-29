@@ -195,6 +195,7 @@ mod tests {
             uid,
             agent: None,
             task: None,
+            since: 0,
         }
     }
 
@@ -203,6 +204,7 @@ mod tests {
             uid,
             agent: Some(agent.into()),
             task,
+            since: 0,
         }
     }
 
@@ -278,6 +280,31 @@ mod tests {
             assert_eq!(turns.running_covered(), covered.len(), "{entry:?}");
             assert_eq!(turns.replace(vec![entry.clone()]), 0, "a unit is cut once");
         }
+    }
+
+    #[test]
+    fn a_user_work_entry_cuts_the_turn_begun_before_it_and_admits_one_begun_after() {
+        let at = |uid, since| WorkScope {
+            since,
+            ..person(uid)
+        };
+        let turns = Turns::default();
+        let before = turns.begin(at(1000, 5)).unwrap();
+        let after = turns.begin(at(1000, 6)).unwrap();
+        let other = turns.begin(at(1001, 0)).unwrap();
+        let stop = Resource::UserWork {
+            uid: 1000,
+            through: 5,
+        };
+        assert_eq!(turns.replace(vec![stop]), 1);
+        assert_eq!(before.stopped(), Some(ResourceKind::User));
+        assert!(ready(before.cancelled()).is_some());
+        for running in [&after, &other] {
+            assert_eq!(running.stopped(), None);
+            assert!(ready(running.cancelled()).is_none());
+        }
+        assert_eq!(turns.begin(at(1000, 5)).err(), Some(ResourceKind::User));
+        assert!(turns.begin(at(1000, 6)).is_ok());
     }
 
     #[test]

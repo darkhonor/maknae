@@ -1,4 +1,4 @@
-use crate::{CaBundle, VaultError};
+use crate::{CaBundle, Crl, VaultError};
 use arc_swap::ArcSwap;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::pki_types::CertificateDer;
@@ -21,27 +21,41 @@ fn roots_of(pins: &[&CaBundle]) -> Result<RootCertStore, VaultError> {
 }
 
 #[derive(Debug)]
-pub struct TrustBundle(ArcSwap<RootCertStore>);
+pub struct TrustBundle {
+    roots: ArcSwap<RootCertStore>,
+    crl: Arc<Crl>,
+}
 
 impl TrustBundle {
-    pub fn from_pins(pins: &[&CaBundle]) -> Result<Arc<Self>, VaultError> {
-        Ok(Arc::new(Self(ArcSwap::from_pointee(roots_of(pins)?))))
+    /// Every handshake and signature it checks is checked against `crl` too.
+    pub fn from_pins(pins: &[&CaBundle], crl: Arc<Crl>) -> Result<Arc<Self>, VaultError> {
+        Ok(Arc::new(Self {
+            roots: ArcSwap::from_pointee(roots_of(pins)?),
+            crl,
+        }))
     }
 
     pub fn replace(&self, pins: &[&CaBundle]) -> Result<(), VaultError> {
-        self.0.store(Arc::new(roots_of(pins)?));
+        self.roots.store(Arc::new(roots_of(pins)?));
         Ok(())
     }
 
     pub(crate) fn roots(&self) -> Arc<RootCertStore> {
-        self.0.load_full()
+        self.roots.load_full()
+    }
+
+    pub(crate) fn crl(&self) -> Arc<Crl> {
+        Arc::clone(&self.crl)
     }
 }
 
 /// The control plane's trust: the Maknae intermediate alone, never the root above it (#772).
 /// A distinct type from [`TrustBundle`], so a data-plane anchor cannot reach a control listener.
 #[derive(Debug)]
-pub struct ControlTrust(ArcSwap<RootCertStore>);
+pub struct ControlTrust {
+    roots: ArcSwap<RootCertStore>,
+    crl: Arc<Crl>,
+}
 
 fn control_roots(pin: &CaBundle) -> Result<RootCertStore, VaultError> {
     let (_, int) = X509Certificate::from_der(&pin.int_der)
@@ -58,17 +72,25 @@ fn control_roots(pin: &CaBundle) -> Result<RootCertStore, VaultError> {
 }
 
 impl ControlTrust {
-    pub fn from_pin(pin: &CaBundle) -> Result<Arc<Self>, VaultError> {
-        Ok(Arc::new(Self(ArcSwap::from_pointee(control_roots(pin)?))))
+    /// Every handshake it checks is checked against `crl` too.
+    pub fn from_pin(pin: &CaBundle, crl: Arc<Crl>) -> Result<Arc<Self>, VaultError> {
+        Ok(Arc::new(Self {
+            roots: ArcSwap::from_pointee(control_roots(pin)?),
+            crl,
+        }))
     }
 
     pub fn replace(&self, pin: &CaBundle) -> Result<(), VaultError> {
-        self.0.store(Arc::new(control_roots(pin)?));
+        self.roots.store(Arc::new(control_roots(pin)?));
         Ok(())
     }
 
     pub(crate) fn roots(&self) -> Arc<RootCertStore> {
-        self.0.load_full()
+        self.roots.load_full()
+    }
+
+    pub(crate) fn crl(&self) -> Arc<Crl> {
+        Arc::clone(&self.crl)
     }
 }
 
@@ -115,9 +137,9 @@ mod tests {
             root_der: vec![0x30, 0x03, 0x02, 0x01, 0x00],
             int_der: vec![],
         };
-        assert!(TrustBundle::from_pins(&[]).is_err());
-        assert!(TrustBundle::from_pins(&[&garbage]).is_err());
-        let t = TrustBundle::from_pins(&[&a]).unwrap();
+        assert!(TrustBundle::from_pins(&[], crate::Crl::none()).is_err());
+        assert!(TrustBundle::from_pins(&[&garbage], crate::Crl::none()).is_err());
+        let t = TrustBundle::from_pins(&[&a], crate::Crl::none()).unwrap();
         assert_eq!(spkis(&t), spki_of(&a));
         assert!(t.replace(&[]).is_err());
         assert_eq!(spkis(&t), spki_of(&a));
@@ -150,7 +172,7 @@ mod tests {
     fn control_trust_refuses_an_ecdsa_intermediate() {
         let root = TestCa::new(PlaneKey::MlDsa87);
         let ecdsa = root.intermediate("ecdsa", &rcgen::PKCS_ECDSA_P384_SHA384);
-        let e = ControlTrust::from_pin(&root.pin_over(&ecdsa)).unwrap_err();
+        let e = ControlTrust::from_pin(&root.pin_over(&ecdsa), crate::Crl::none()).unwrap_err();
         assert!(
             matches!(&e, VaultError::ControlAnchor(k) if k == "ecdsa-p384-sha384"),
             "{e:?}"
@@ -165,7 +187,7 @@ mod tests {
     fn control_trust_anchors_the_intermediate_alone() {
         let root = TestCa::new(PlaneKey::MlDsa87);
         let int = root.intermediate("int", &rcgen::PKCS_ML_DSA_87);
-        let t = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+        let t = ControlTrust::from_pin(&root.pin_over(&int), crate::Crl::none()).unwrap();
         assert_eq!(control_spkis(&t), spki_of_der(int.der()));
         assert_ne!(spki_of_der(int.der()), spki_of_der(root.der()));
     }
@@ -180,13 +202,13 @@ mod tests {
             root_der: root.der().to_vec(),
             int_der: vec![0x30, 0x03, 0x02, 0x01, 0x00],
         };
-        let t = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+        let t = ControlTrust::from_pin(&root.pin_over(&int), crate::Crl::none()).unwrap();
         assert!(matches!(
             t.replace(&root.pin_over(&ecdsa)),
             Err(VaultError::ControlAnchor(_))
         ));
         assert!(t.replace(&garbage).is_err());
-        assert!(ControlTrust::from_pin(&garbage).is_err());
+        assert!(ControlTrust::from_pin(&garbage, crate::Crl::none()).is_err());
         assert_eq!(control_spkis(&t), spki_of_der(int.der()));
         t.replace(&root.pin_over(&next)).unwrap();
         assert_eq!(control_spkis(&t), spki_of_der(next.der()));

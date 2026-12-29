@@ -43,6 +43,7 @@ pub(crate) enum VaultOp {
     TransitSign,
     WrappedWrite,
     DeleteMetadata,
+    CrlRead,
 }
 
 impl VaultOp {
@@ -57,6 +58,7 @@ impl VaultOp {
             VaultOp::TransitSign => "Transit sign",
             VaultOp::WrappedWrite => "wrapped KV write",
             VaultOp::DeleteMetadata => "KV metadata delete",
+            VaultOp::CrlRead => "CRL read",
         }
     }
 }
@@ -81,10 +83,10 @@ pub(crate) fn addr_refusal(parsed: &url::Url, addr: &str) -> Option<&'static str
     }
 }
 
-pub(crate) fn oversize(op: VaultOp) -> VaultError {
+pub(crate) fn oversize(op: VaultOp, cap: usize) -> VaultError {
     VaultError::VaultBody {
         op: op.as_str(),
-        why: format!("body over {MAX_VAULT_BODY_BYTES} bytes"),
+        why: format!("body over {cap} bytes"),
     }
 }
 
@@ -92,12 +94,13 @@ pub(crate) fn admit_response(
     op: VaultOp,
     status: u16,
     content_length: Option<u64>,
+    cap: usize,
 ) -> Result<(), VaultError> {
     if !(200..300).contains(&status) {
         return Err(refuse_status(op, status));
     }
-    if content_length.is_some_and(|n| n > MAX_VAULT_BODY_BYTES as u64) {
-        return Err(oversize(op));
+    if content_length.is_some_and(|n| n > cap as u64) {
+        return Err(oversize(op, cap));
     }
     Ok(())
 }
@@ -346,28 +349,33 @@ mod tests {
             (200, Some(cap)),
         ] {
             assert!(
-                admit_response(VaultOp::Unwrap, status, len).is_ok(),
+                admit_response(VaultOp::Unwrap, status, len, MAX_VAULT_BODY_BYTES).is_ok(),
                 "{status} {len:?}"
             );
         }
         for status in [199, 300, 404, 500] {
             assert!(
                 matches!(
-                    admit_response(VaultOp::WrappedRead, status, Some(0)),
+                    admit_response(VaultOp::WrappedRead, status, Some(0), MAX_VAULT_BODY_BYTES),
                     Err(VaultError::VaultStatus { status: s, .. }) if s == status
                 ),
                 "{status}"
             );
         }
         assert!(matches!(
-            admit_response(VaultOp::UserpassLogin, 400, None),
+            admit_response(VaultOp::UserpassLogin, 400, None, MAX_VAULT_BODY_BYTES),
             Err(VaultError::UserpassLogin("wrong username or password"))
         ));
         assert!(matches!(
-            admit_response(VaultOp::Unwrap, 403, Some(cap + 1)),
+            admit_response(VaultOp::Unwrap, 403, Some(cap + 1), MAX_VAULT_BODY_BYTES),
             Err(VaultError::WrapMismatch(WrapMismatch::Invalid))
         ));
-        let over = admit_response(VaultOp::WrapLookup, 200, Some(cap + 1));
+        let over = admit_response(
+            VaultOp::WrapLookup,
+            200,
+            Some(cap + 1),
+            MAX_VAULT_BODY_BYTES,
+        );
         assert!(
             matches!(
                 &over,
@@ -380,7 +388,7 @@ mod tests {
     #[test]
     fn oversize_names_the_op_and_the_cap() {
         assert!(matches!(
-            oversize(VaultOp::Unwrap),
+            oversize(VaultOp::Unwrap, MAX_VAULT_BODY_BYTES),
             VaultError::VaultBody { op: "unwrap", why } if why == "body over 65536 bytes"
         ));
     }

@@ -101,6 +101,7 @@ mod tests {
                     uid: me(),
                     agent: None,
                     task: None,
+                    since: 0,
                 },
             }
         }

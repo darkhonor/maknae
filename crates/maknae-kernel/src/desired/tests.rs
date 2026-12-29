@@ -1,7 +1,7 @@
 //! `Desired`: cuts, retirement, generations and the control store.
 use super::*;
 use crate::task::Contained;
-use crate::task_store::{Fail, MemTaskBlobs, TaskBlobs};
+use crate::task_store::MemTaskBlobs;
 use maknae_proto::{TaskClose, TaskId};
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ fn cut_of(agent: &str, n: u32, r: u64) -> NewCut {
         run: run(n, r),
         agent: id(agent),
         cause: CutCause::Close(TaskClose::Stopped),
+        by: Initiator::Kernel,
     }
 }
 
@@ -39,14 +40,18 @@ fn working(runs: &[TaskRun]) -> StopFacts {
     }
 }
 
-fn open(blobs: &MemTaskBlobs, epoch: u64) -> Desired {
-    Desired::open(Box::new(blobs.clone()), epoch).unwrap()
+fn open(mem: &MemControl, epoch: u64) -> Arc<Desired> {
+    Desired::over(mem, epoch).unwrap()
 }
 
-fn fresh() -> (MemTaskBlobs, Desired) {
-    let blobs = MemTaskBlobs::default();
-    let d = open(&blobs, EPOCH);
-    (blobs, d)
+fn fresh() -> (MemControl, Arc<Desired>) {
+    let mem = MemControl::default();
+    let d = open(&mem, EPOCH);
+    (mem, d)
+}
+
+fn stored(mem: &MemControl, name: &str) -> bool {
+    mem.layer().components.contains_key(name)
 }
 
 fn state(d: &Desired, c: &Component) -> (u64, Vec<Resource>) {
@@ -76,7 +81,7 @@ fn egress_proxy() -> BTreeSet<Component> {
 }
 
 /// Egress holding one cut of hobi's at `generation` 1.
-fn one_cut() -> (MemTaskBlobs, Desired) {
+fn one_cut() -> (MemControl, Arc<Desired>) {
     let (blobs, d) = fresh();
     d.reconcile(egress_proxy());
     d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
@@ -317,7 +322,7 @@ fn a_component_added_later_is_owed_every_stored_cut_routed_to_it() {
 fn a_component_that_is_dropped_has_nothing_kept_for_it_and_returns_owing_afresh() {
     let (blobs, d) = one_cut();
     d.save().unwrap();
-    assert!(blobs.names().unwrap().contains(&"egress".to_owned()));
+    assert!(stored(&blobs, "egress"));
     d.reconcile([Component::Proxy].into());
     assert_eq!(owed(&d, 1), [Component::Proxy].into());
     assert!(!d.published_for_test().contains(&Component::Egress));
@@ -327,7 +332,7 @@ fn a_component_that_is_dropped_has_nothing_kept_for_it_and_returns_owing_afresh(
     );
     assert_eq!(owed(&d, 2), [Component::Proxy].into());
     d.save().unwrap();
-    assert!(!blobs.names().unwrap().contains(&"egress".to_owned()));
+    assert!(!stored(&blobs, "egress"));
     let again = open(&blobs, EPOCH + 1);
     assert!(!again.published_for_test().contains(&Component::Egress));
     again.reconcile(egress_proxy());
@@ -680,7 +685,7 @@ fn a_restart_counts_on_from_the_stored_count_and_never_from_a_pushed_number() {
 fn a_failed_store_write_still_publishes_the_state_and_is_retried() {
     let (blobs, d) = fresh();
     d.reconcile([Component::Egress].into());
-    blobs.fail(Some(Fail::Every));
+    blobs.fail(Some(StoreError::Io("disk".into())));
     assert!(d.store(&[cut_of("hobi", 1, 1)]).is_err());
     d.publish(&working(&[run(1, 1)]), Vec::new());
     assert_eq!(
@@ -688,7 +693,10 @@ fn a_failed_store_write_still_publishes_the_state_and_is_retried() {
         (1, vec![Resource::Task(run(1, 1))])
     );
     assert!(d.save().is_err());
-    assert!(!blobs.has("egress") && !blobs.has("cuts"));
+    assert_eq!(
+        blobs.layer(),
+        maknae_graph::control::ControlLayer::default()
+    );
     blobs.fail(None);
     d.save().unwrap();
     let again = open(&blobs, EPOCH + 1);
@@ -700,12 +708,12 @@ fn a_failed_store_write_still_publishes_the_state_and_is_retried() {
 fn a_save_writes_only_what_changed_since_the_last() {
     let (blobs, d) = one_cut();
     d.save().unwrap();
-    let attempts = blobs.attempts();
+    let commits = blobs.commits().len();
     d.save().unwrap();
-    assert_eq!(blobs.attempts(), attempts, "nothing new is written");
+    assert_eq!(blobs.commits().len(), commits, "nothing new is written");
     d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
     d.save().unwrap();
-    assert_eq!(blobs.attempts(), attempts + 2, "egress and the cuts");
+    assert_eq!(blobs.commits().len(), commits + 1, "one transition");
 }
 
 #[test]
@@ -736,7 +744,7 @@ fn a_restart_keeps_every_stored_cut_and_what_each_component_owes() {
 fn a_restart_after_a_lost_write_lands_new_content_on_the_same_generation() {
     let (blobs, d) = one_cut();
     d.save().unwrap();
-    blobs.fail(Some(Fail::Every));
+    blobs.fail(Some(StoreError::Io("disk".into())));
     d.publish(
         &working(&[run(1, 1), run(2, 1)]),
         vec![cut_of("hobi", 2, 1)],
@@ -809,36 +817,6 @@ fn a_restart_that_finds_a_different_projection_publishes_a_new_generation() {
 }
 
 #[test]
-fn a_control_record_that_cannot_be_read_refuses_start() {
-    for (name, plain) in [
-        ("egress", b"not cbor".as_slice()),
-        ("cuts", b"\xa0".as_slice()),
-    ] {
-        let blobs = MemTaskBlobs::default();
-        blobs.put(name, plain);
-        assert!(Desired::open(Box::new(blobs), EPOCH).is_err(), "{name}");
-    }
-    let misnamed = MemTaskBlobs::default();
-    let plain = store::encode_component(
-        &Component::Proxy,
-        (1, 1),
-        &Projection::Member(BTreeSet::new()),
-    )
-    .unwrap();
-    misnamed.put("egress", &plain);
-    assert!(Desired::open(Box::new(misnamed), EPOCH).is_err());
-    let kind = MemTaskBlobs::default();
-    let plain = store::encode_component(
-        &Component::Egress,
-        (1, 1),
-        &Projection::Agent(BTreeSet::new()),
-    )
-    .unwrap();
-    kind.put("egress", &plain);
-    assert!(Desired::open(Box::new(kind), EPOCH).is_err());
-}
-
-#[test]
 fn two_boots_never_share_an_epoch_and_none_is_zero() {
     let drawn: BTreeSet<u64> = (0..64).map(|_| Desired::draw_epoch().unwrap()).collect();
     assert_eq!(drawn.len(), 64);
@@ -848,8 +826,7 @@ fn two_boots_never_share_an_epoch_and_none_is_zero() {
 #[test]
 fn publish_holds_no_lock_across_a_store_write() {
     let (blobs, d) = one_cut();
-    let d = Arc::new(d);
-    blobs.slow(Some(Duration::from_secs(5)));
+    blobs.hold(true);
     let saver = {
         let d = Arc::clone(&d);
         std::thread::spawn(move || d.store(&[cut_of("hobi", 2, 1)]))
@@ -862,7 +839,7 @@ fn publish_holds_no_lock_across_a_store_write() {
         "published while the store was written"
     );
     assert_eq!(state(&d, &Component::Egress).0, 3);
-    blobs.slow(None);
+    blobs.hold(false);
     saver.join().unwrap().unwrap();
 }
 
@@ -943,7 +920,7 @@ fn the_kernel_holds_every_standing_fact_and_every_stored_cut() {
 #[tokio::test(start_paused = true)]
 async fn the_refresher_publishes_on_a_wake_a_stop_and_each_poll() {
     let blobs = MemTaskBlobs::default();
-    let d = Arc::new(open(&MemTaskBlobs::default(), EPOCH));
+    let d = open(&MemControl::default(), EPOCH);
     d.reconcile([Component::Egress].into());
     let tasks = Arc::new(
         TaskStore::open(Box::new(blobs), Arc::new(crate::task_store::SystemClock))
@@ -1026,7 +1003,6 @@ fn a_replacement_cut_keeps_what_the_lower_run_was_still_owed_unless_a_backlog_co
 #[tokio::test(start_paused = true)]
 async fn the_saver_ends_with_the_refresher() {
     let (_blobs, d) = fresh();
-    let d = Arc::new(d);
     let tasks = Arc::new(TaskStore::new());
     let view: Arc<dyn EnrollmentView> =
         Arc::new(crate::enrollment::FixedEnrollment(Default::default()));
@@ -1114,18 +1090,18 @@ fn a_late_lower_run_or_a_repeated_cut_changes_nothing_and_owes_nothing_again() {
     d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
     assert_eq!(owed(&d, 1), [Component::Proxy].into());
     let egress = state(&d, &Component::Egress);
-    let version = d.lock().cuts_version;
+    let version = d.lock().version;
     for late in [cut_of("hobi", 1, 1), cut_of("hobi", 1, 2)] {
         d.publish(&working(&[run(1, 2)]), vec![late]);
         assert_eq!(owed(&d, 1), [Component::Proxy].into());
         assert_eq!(state(&d, &Component::Egress), egress);
     }
-    assert_eq!(d.lock().cuts_version, version);
+    assert_eq!(d.lock().version, version);
 }
 
 /// `components` held, and `OWED_FOLD_AT + 1` working runs of each of `agents` cut, none
 /// acknowledged, so each component owes each agent whole.
-fn folded(components: &[Component], agents: &[&str]) -> (MemTaskBlobs, Desired) {
+fn folded(components: &[Component], agents: &[&str]) -> (MemControl, Arc<Desired>) {
     let (blobs, d) = fresh();
     d.reconcile(components.iter().cloned().collect());
     let mut cuts = Vec::new();
@@ -1165,7 +1141,7 @@ fn dropping_one_component_clears_its_backlog_entries_and_keeps_the_others() {
 #[test]
 fn a_reconcile_saves_the_cuts_when_it_adds_or_drops_a_component_and_only_then() {
     let (_blobs, d) = one_cut();
-    let version = || d.lock().cuts_version;
+    let version = || d.lock().version;
     let before = version();
     d.reconcile(egress_proxy());
     assert_eq!(version(), before, "neither added nor dropped");
@@ -1177,9 +1153,10 @@ fn a_reconcile_saves_the_cuts_when_it_adds_or_drops_a_component_and_only_then() 
         ]
         .into(),
     );
-    assert_eq!(version(), before + 1, "one added");
+    let added = version();
+    assert!(added > before, "one added");
     d.reconcile(egress_proxy());
-    assert_eq!(version(), before + 2, "one dropped");
+    assert!(version() > added, "one dropped");
 }
 
 #[test]
@@ -1188,16 +1165,12 @@ fn a_pass_saves_the_cuts_when_it_removes_a_landed_one_and_only_then() {
     for c in egress_proxy() {
         d.acknowledged(&c, &through(&d, &c));
     }
-    let before = d.lock().cuts_version;
+    let before = d.lock().version;
     d.publish(&working(&[run(1, 1)]), Vec::new());
-    assert_eq!(
-        d.lock().cuts_version,
-        before,
-        "still working: nothing lands"
-    );
+    assert_eq!(d.lock().version, before, "still working: nothing lands");
     d.publish(&working(&[]), Vec::new());
     assert!(d.stored_cuts().is_empty());
-    assert_eq!(d.lock().cuts_version, before + 1);
+    assert!(d.lock().version > before);
 }
 
 #[test]
@@ -1244,4 +1217,487 @@ fn the_facts_pass_through_unchanged_unless_a_site_is_injected() {
     assert_eq!(d.injected(&site), site);
     d.inject_site(true);
     assert_eq!(d.injected(&facts), site);
+}
+
+const NOT_COMMITTED: &str = "maknaed: control state not committed";
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what}");
+}
+
+async fn attempted(mem: &MemControl, n: usize) -> Vec<tokio::time::Instant> {
+    for _ in 0..10_000 {
+        let attempts = mem.attempts();
+        if attempts.len() >= n {
+            return attempts;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("{n} commits were not asked for");
+}
+
+fn gaps(at: &[tokio::time::Instant]) -> Vec<Duration> {
+    at.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_save_is_retried_after_doubling_waits_to_its_cap_and_from_the_first_after_a_success(
+) {
+    let (mem, d) = one_cut();
+    mem.fail(Some(StoreError::Io("sentinel-881-backoff".into())));
+    let saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&d).save_loop());
+    let failing = attempted(&mem, 9).await;
+    let first = SAVE_RETRY_FIRST;
+    assert_eq!(
+        gaps(&failing[..9]),
+        [
+            first,
+            first * 2,
+            first * 4,
+            first * 8,
+            first * 16,
+            first * 32,
+            SAVE_RETRY_MAX,
+            SAVE_RETRY_MAX
+        ]
+    );
+    assert!(first * 64 > SAVE_RETRY_MAX);
+    mem.fail(None);
+    let saved = attempted(&mem, 10).await;
+    assert_eq!(saved[9] - saved[8], SAVE_RETRY_MAX);
+    assert_eq!(mem.commits().len(), 1);
+    mem.fail(Some(StoreError::Io("sentinel-881-backoff".into())));
+    d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
+    let n = mem.attempts().len();
+    let again = attempted(&mem, n + 2).await;
+    drop(saver);
+    assert_eq!(mem.commits().len(), 1);
+    assert_eq!(again[n + 1] - again[n], first, "the waits start over");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_control_commit_is_journaled_once_and_the_next_one_stores_everything() {
+    let (mem, d) = one_cut();
+    let (_, from) = crate::run::journal_capture::since(usize::MAX, "");
+    mem.fail(Some(StoreError::Io("sentinel-881-refused".into())));
+    let saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&d).save_loop());
+    let journaled = || crate::run::journal_capture::since(from, NOT_COMMITTED).0;
+    until("the refusal is journaled", || !journaled().is_empty()).await;
+    tokio::time::sleep(maknae_proto::CONTROL_POLL_EVERY * 3).await;
+    d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
+    mem.fail(None);
+    tokio::time::sleep(SAVE_RETRY_MAX).await;
+    until("the next commit lands", || !mem.commits().is_empty()).await;
+    drop(saver);
+    let lines = journaled();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("sentinel-881-refused"), "{lines:?}");
+    let again = open(&mem, EPOCH + 1);
+    assert_eq!(again.stored_cuts(), d.stored_cuts(), "the cut");
+    assert_eq!(
+        owed(&again, 1),
+        [Component::Proxy].into(),
+        "the acknowledgement"
+    );
+}
+
+const BOB: u32 = 1000;
+const LIFE: Duration = Duration::from_secs(24 * 60 * 60);
+const LIFE_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn bobs() -> BTreeSet<Component> {
+    [
+        Component::Runner(Audience::People),
+        Component::PersonHelper(BOB),
+        Component::Egress,
+        Component::Proxy,
+    ]
+    .into()
+}
+
+fn nobody_enrolled() -> crate::enrollment::FixedEnrollment {
+    crate::enrollment::FixedEnrollment(Default::default())
+}
+
+fn stop_bob(d: &Desired, cuts: &[NewCut]) -> PersonStop {
+    stop_bob_at(d, cuts, &crate::desired::wall_ms)
+}
+
+fn stop_bob_at(d: &Desired, cuts: &[NewCut], now: &dyn Fn() -> u64) -> PersonStop {
+    let tasks = TaskStore::new();
+    d.stop_person(
+        &tasks,
+        &nobody_enrolled(),
+        BOB,
+        cuts,
+        LIFE,
+        Initiator::Person,
+        now,
+    )
+}
+
+fn refresh_at(d: &Desired, now: u64) {
+    d.refresh_at(&TaskStore::new(), &nobody_enrolled(), now);
+}
+
+fn bobs_entry(d: &Desired) -> Option<PersonEntry> {
+    d.lock().work.get(&BOB).cloned()
+}
+
+fn stored_entry(mem: &MemControl) -> Option<maknae_graph::control::PersonStop> {
+    mem.layer().person_stops.get(&BOB).cloned()
+}
+
+fn apply_all(d: &Desired, to: &BTreeSet<Component>) {
+    for c in to {
+        d.acknowledged(c, &through(d, c));
+    }
+}
+
+#[test]
+fn work_accepted_after_the_stop_is_stamped_past_it() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    d.save().unwrap();
+    let before = d.since();
+    assert_eq!(before, mem.revision());
+    let stop = stop_bob(&d, &[]);
+    assert_eq!(stop.through, before);
+    assert_eq!(d.since(), stop.through, "read before the commit persists");
+    d.save().unwrap();
+    assert_eq!(d.since(), stop.through + 1, "read after the commit");
+    assert_eq!(d.since(), mem.revision());
+}
+
+#[test]
+fn a_commit_read_before_the_entry_does_not_stamp_past_it() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    let unsaved = d.layer().unwrap();
+    let stop = stop_bob(&d, &[]);
+    d.saved(unsaved.version, 7);
+    assert_eq!(d.since(), stop.through, "a layer without the entry");
+    d.save().unwrap();
+    assert_eq!(d.since(), mem.revision());
+}
+
+#[test]
+fn a_restart_keeps_a_persons_stop_and_who_owes_it() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    let stop = stop_bob_at(&d, &[], &|| 5_000);
+    d.acknowledged(&Component::Egress, &through(&d, &Component::Egress));
+    d.save().unwrap();
+    let again = open(&mem, EPOCH + 1);
+    let mut owed = bobs();
+    owed.remove(&Component::Egress);
+    assert_eq!(
+        bobs_entry(&again),
+        Some(PersonEntry {
+            through: stop.through,
+            retire_at: 5_000 + LIFE_MS,
+            owed,
+        })
+    );
+    assert_eq!(again.since(), mem.revision());
+    let work = Resource::UserWork {
+        uid: BOB,
+        through: stop.through,
+    };
+    assert!(again.lock().kernel().contains(&work));
+}
+
+#[test]
+fn the_entry_stays_in_the_graph_until_every_member_has_applied_and_its_retire_time_has_passed() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    stop_bob_at(&d, &[], &|| 1_000);
+    d.save().unwrap();
+    let retire_at = 1_000 + LIFE_MS;
+    let mut owing = bobs();
+    owing.remove(&Component::Proxy);
+    apply_all(&d, &owing);
+    refresh_at(&d, retire_at + 1);
+    d.save().unwrap();
+    assert!(stored_entry(&mem).is_some(), "the proxy has not applied");
+    d.acknowledged(&Component::Proxy, &through(&d, &Component::Proxy));
+    d.save().unwrap();
+    assert!(stored_entry(&mem).is_some_and(|e| e.owed.is_empty()));
+    refresh_at(&d, retire_at);
+    d.save().unwrap();
+    assert!(
+        stored_entry(&mem).is_some(),
+        "its retire time has not passed"
+    );
+    let commits = mem.commits().len();
+    refresh_at(&d, retire_at + 1);
+    d.save().unwrap();
+    assert_eq!(stored_entry(&mem), None);
+    assert_eq!(mem.commits()[commits..], [Initiator::Kernel]);
+    let (_, egress) = state(&d, &Component::Egress);
+    assert!(egress.is_empty(), "{egress:?}");
+}
+
+#[test]
+fn a_restarted_kernel_keeps_an_applied_entry_until_its_stored_retire_time() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    let stop = stop_bob_at(&d, &[], &|| 1_000);
+    apply_all(&d, &bobs());
+    d.save().unwrap();
+    let again = open(&mem, EPOCH + 1);
+    again.reconcile(bobs());
+    let retire_at = 1_000 + LIFE_MS;
+    refresh_at(&again, retire_at);
+    again.save().unwrap();
+    assert!(stored_entry(&mem).is_some());
+    let guards = crate::desired::guard::Guards::new(
+        Arc::clone(&again),
+        Arc::new(TaskStore::new()),
+        Arc::new(nobody_enrolled()),
+    );
+    let tripped = guards.guard(BOB, None, None, stop.through).check();
+    assert_eq!(tripped, Some(crate::desired::guard::Tripped::StoppedWork));
+    refresh_at(&again, retire_at + 1);
+    again.save().unwrap();
+    assert_eq!(stored_entry(&mem), None);
+}
+
+#[test]
+fn the_retire_time_is_set_at_insert_and_only_moves_later_after_the_publish() {
+    for (first, second, want) in [(1_000, 4_000, 4_000), (4_000, 1_000, 4_000)] {
+        let (mem, d) = fresh();
+        d.reconcile(bobs());
+        let seen: Arc<std::sync::Mutex<Vec<Option<PersonEntry>>>> = Arc::default();
+        let readings = std::sync::Mutex::new(vec![second, first]);
+        stop_bob_at(&d, &[], &|| {
+            seen.lock().unwrap().push(bobs_entry(&d));
+            readings.lock().unwrap().pop().unwrap()
+        });
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0], None, "no entry before the first reading");
+        assert_eq!(
+            seen[1].as_ref().map(|e| e.retire_at),
+            Some(first + LIFE_MS),
+            "published with the first reading"
+        );
+        d.save().unwrap();
+        assert_eq!(
+            stored_entry(&mem).map(|e| e.retire_at),
+            Some(want + LIFE_MS),
+            "{first} then {second}"
+        );
+    }
+}
+
+#[test]
+fn a_persons_later_retire_time_saved_after_a_save_between_the_readings_is_the_persons() {
+    let (mem, d) = fresh();
+    d.reconcile(bobs());
+    d.save().unwrap();
+    let readings = std::sync::Mutex::new(vec![4_000, 1_000]);
+    stop_bob_at(&d, &[], &|| {
+        let reading = readings.lock().unwrap().pop().unwrap();
+        if reading == 4_000 {
+            d.save().unwrap();
+        }
+        reading
+    });
+    let before = mem.commits().len();
+    d.save().unwrap();
+    assert_eq!(
+        stored_entry(&mem).map(|e| e.retire_at),
+        Some(4_000 + LIFE_MS)
+    );
+    assert_eq!(mem.commits()[before..], [Initiator::Person]);
+}
+
+#[test]
+fn a_dropped_component_no_longer_owes_a_persons_stop_and_an_added_one_owes_it() {
+    let (mem, d) = fresh();
+    let mut held = bobs();
+    held.remove(&Component::Proxy);
+    d.reconcile(held.clone());
+    stop_bob_at(&d, &[], &|| 1_000);
+    d.reconcile(bobs());
+    assert_eq!(bobs_entry(&d).unwrap().owed, bobs(), "the proxy is added");
+    let mut applying = bobs();
+    applying.remove(&Component::PersonHelper(BOB));
+    apply_all(&d, &applying);
+    refresh_at(&d, 1_000 + LIFE_MS + 1);
+    assert!(bobs_entry(&d).is_some(), "the helper never applied");
+    d.reconcile(applying);
+    assert!(bobs_entry(&d).unwrap().owed.is_empty());
+    refresh_at(&d, 1_000 + LIFE_MS + 1);
+    d.save().unwrap();
+    assert_eq!(bobs_entry(&d), None);
+    assert_eq!(stored_entry(&mem), None);
+}
+
+#[test]
+fn a_person_stop_is_published_to_each_component_their_work_reaches_and_named_due() {
+    let (_mem, d) = fresh();
+    let mut held = bobs();
+    held.insert(Component::Runner(Audience::Agents));
+    held.insert(Component::PersonHelper(BOB + 1));
+    d.reconcile(held);
+    let stop = stop_bob(&d, &[]);
+    let work = Resource::UserWork {
+        uid: BOB,
+        through: stop.through,
+    };
+    let owing = d.owing_person(&TaskStore::new(), BOB);
+    let due: BTreeSet<Component> = owing.keys().cloned().collect();
+    assert_eq!(due, bobs());
+    for (c, g) in &owing {
+        assert_eq!(state(&d, c), (*g, vec![work.clone()]), "{c:?}");
+    }
+    for c in [
+        Component::Runner(Audience::Agents),
+        Component::PersonHelper(BOB + 1),
+    ] {
+        assert!(state(&d, &c).1.is_empty(), "{c:?}");
+    }
+    assert!(d.stops_person(BOB, stop.through));
+    assert!(!d.stops_person(BOB, stop.through + 1));
+    assert!(!d.stops_person(BOB + 1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_reply_waits_for_connected_components_and_no_longer_than_the_bound() {
+    const BOUND: Duration = Duration::from_secs(2);
+    let (_mem, d) = fresh();
+    d.reconcile(bobs());
+    let (runner, helper, egress, proxy) = (
+        Component::Runner(Audience::People),
+        Component::PersonHelper(BOB),
+        Component::Egress,
+        Component::Proxy,
+    );
+    d.status().track(&bobs());
+    for _ in 0..maknae_proto::desired::CONTROL_MISSED_MAX {
+        for c in [&runner, &helper, &egress] {
+            d.status().exchanged(c);
+        }
+        d.status().tick();
+    }
+    assert_eq!(d.status().lost(&proxy), Some(true));
+    for c in [&runner, &egress, &proxy] {
+        d.opened(c, true);
+    }
+    let before: BTreeMap<Component, u64> = bobs()
+        .into_iter()
+        .map(|c| (c.clone(), d.generation(&c)))
+        .collect();
+    stop_bob(&d, &[]);
+    let due = d.owing_person(&TaskStore::new(), BOB);
+    assert_eq!(due.len(), 4, "{due:?}");
+    for (c, g) in &due {
+        assert!(*g > before[c], "the entry alone is published to {c:?}");
+    }
+
+    d.acknowledged(&egress, &through(&d, &egress));
+    let began = tokio::time::Instant::now();
+    assert!(
+        !d.person_applied_within(&TaskStore::new(), BOB, BOUND).await,
+        "the runner is mute"
+    );
+    assert_eq!(began.elapsed(), BOUND);
+
+    d.acknowledged(&runner, &through(&d, &runner));
+    let began = tokio::time::Instant::now();
+    assert!(
+        !d.person_applied_within(&TaskStore::new(), BOB, BOUND).await,
+        "the proxy is lost and its session is open"
+    );
+    assert_eq!(began.elapsed(), BOUND);
+
+    let (applying, d2) = (proxy.clone(), Arc::clone(&d));
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        d2.acknowledged(&applying, &through(&d2, &applying));
+    });
+    let began = tokio::time::Instant::now();
+    assert!(
+        d.person_applied_within(&TaskStore::new(), BOB, BOUND).await,
+        "the helper has no session"
+    );
+    assert_eq!(began.elapsed(), Duration::from_millis(300));
+    late.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_component_dropped_after_the_stop_is_not_waited_for() {
+    let (_mem, d) = fresh();
+    d.reconcile(bobs());
+    d.status().track(&bobs());
+    for c in bobs() {
+        d.opened(&c, true);
+    }
+    stop_bob(&d, &[]);
+    let rest: BTreeSet<Component> = bobs()
+        .into_iter()
+        .filter(|c| *c != Component::Egress)
+        .collect();
+    for c in &rest {
+        d.acknowledged(c, &through(&d, c));
+    }
+    d.reconcile(rest);
+    let began = tokio::time::Instant::now();
+    assert!(
+        d.person_applied_within(&TaskStore::new(), BOB, Duration::from_secs(2))
+            .await
+    );
+    assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
+#[test]
+fn a_stop_through_the_cut_log_retires_by_the_wall_clock() {
+    let (_mem, d) = fresh();
+    d.reconcile(bobs());
+    let ms = || {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let before = ms();
+    crate::task::CutLog::stop_person(
+        &*d,
+        &TaskStore::new(),
+        &nobody_enrolled(),
+        BOB,
+        &[],
+        LIFE,
+        Initiator::Person,
+    );
+    let after = ms();
+    let retire_at = bobs_entry(&d).unwrap().retire_at;
+    assert!(
+        (before + LIFE_MS..=after + LIFE_MS).contains(&retire_at),
+        "{before} {retire_at} {after}"
+    );
+}
+
+#[test]
+fn a_component_owed_a_backlog_entry_is_waited_for_by_a_persons_stop() {
+    let (_mem, d) = fresh();
+    let runner = Component::Runner(Audience::Agents);
+    let mut held = bobs();
+    held.insert(runner.clone());
+    d.reconcile(held);
+    d.lock().backlog.0.insert((runner.clone(), id("jin")));
+    stop_bob(&d, &[]);
+    let due = d.owing_person(&TaskStore::new(), BOB);
+    assert_eq!(due.get(&runner), Some(&d.generation(&runner)), "{due:?}");
 }

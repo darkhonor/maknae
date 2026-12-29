@@ -13,6 +13,13 @@ use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
 
+fn certified(peer: &ChannelPeer) -> Option<&str> {
+    match peer {
+        ChannelPeer::Certified { san, .. } => Some(san),
+        ChannelPeer::Certless | ChannelPeer::Agent { .. } => None,
+    }
+}
+
 fn provider() {
     maknae_crypto::init().unwrap();
 }
@@ -122,7 +129,7 @@ fn mk_intermediate_with(root: &Ca, alg: PlaneKey) -> Ca {
 }
 
 fn trust(ca: &CaBundle) -> Arc<TrustBundle> {
-    TrustBundle::from_pins(&[ca]).unwrap()
+    TrustBundle::from_pins(&[ca], crate::Crl::none()).unwrap()
 }
 
 fn client_verifier(ca: &CaBundle, expect: Plane) -> Arc<maknae_crypto::tls::ClientVerifierHandle> {
@@ -617,8 +624,8 @@ mod accept_reject {
         let extra_san = server.attempt(&trust, &auth, Arc::clone(&extra)).await;
 
         assert_eq!(
-            admitted,
-            Ok(ChannelPeer::Certified("spiffe://d/plane/cli".to_string()))
+            admitted.as_ref().map(certified),
+            Ok(Some("spiffe://d/plane/cli"))
         );
         assert_eq!(wrong, Err(RejectReason::WrongPlane));
         assert_eq!(extra_san, Err(RejectReason::WrongPlane));
@@ -849,10 +856,14 @@ mod accept_reject {
         };
         let from_a = client_of(&ca_a);
         let from_b = client_of(&ca_b);
-        let cli = Ok(ChannelPeer::Certified("spiffe://d/plane/cli".to_string()));
+        let cli: Result<_, &RejectReason> = Ok(Some("spiffe://d/plane/cli"));
 
         assert_eq!(
-            server.attempt(&trust, &auth, Arc::clone(&from_a)).await,
+            server
+                .attempt(&trust, &auth, Arc::clone(&from_a))
+                .await
+                .as_ref()
+                .map(certified),
             cli
         );
         trust.replace(&[&cab(&ca_b)]).unwrap();
@@ -860,7 +871,14 @@ mod accept_reject {
             server.attempt(&trust, &auth, from_a).await,
             Err(RejectReason::ChainOrCa)
         );
-        assert_eq!(server.attempt(&trust, &auth, from_b).await, cli);
+        assert_eq!(
+            server
+                .attempt(&trust, &auth, from_b)
+                .await
+                .as_ref()
+                .map(certified),
+            cli
+        );
     }
 
     const AGENT: &str = "spiffe://d/plane/agent/hobi";
@@ -959,7 +977,7 @@ fn control_pki_under(root: TestCa) -> ControlPki {
     provider();
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
     let pin = root.pin_over(&int);
-    let trust = ControlTrust::from_pin(&pin).unwrap();
+    let trust = ControlTrust::from_pin(&pin, crate::Crl::none()).unwrap();
     ControlPki {
         root,
         int,
@@ -1163,10 +1181,7 @@ async fn an_inherited_control_listener_completes_a_cnsa2_handshake() {
         .await
         .unwrap();
     let (listener, stream) = server.await.unwrap();
-    assert_eq!(
-        stream.peer(),
-        &ChannelPeer::Certified("spiffe://d/plane/kernel".to_string())
-    );
+    assert_eq!(certified(stream.peer()), Some("spiffe://d/plane/kernel"));
     assert_eq!(crate::Role::of(stream.peer()), Some(crate::Role::Kernel));
     assert_eq!(stream.peer_creds().uid, nix::unistd::getuid().as_raw());
     assert_eq!(
@@ -1939,9 +1954,13 @@ mod members {
         path: &Path,
         expect: Plane,
     ) -> Result<AuthenticatedStream, crate::VaultError> {
-        PlaneConnector::connect_over(path, kernel_client(p, rule(expect)), rule(expect), |_| {
-            Ok(Some(CONTEXT.to_string()))
-        })
+        PlaneConnector::connect_over(
+            path,
+            kernel_client(p, rule(expect)),
+            rule(expect),
+            p.trust.crl(),
+            |_| Ok(Some(CONTEXT.to_string())),
+        )
         .await
     }
 
@@ -1952,7 +1971,7 @@ mod members {
         let path = dir.path().join("order.sock");
         let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
         let stream = kernel_dials(&p, &path, people()).await.unwrap();
-        assert_eq!(stream.peer(), &ChannelPeer::Certified(PEOPLE.to_string()));
+        assert_eq!(certified(stream.peer()), Some(PEOPLE));
         assert_eq!(
             Role::of(stream.peer()),
             Some(Role::Runner(crate::Audience::People))
@@ -1986,6 +2005,7 @@ mod members {
             &path,
             kernel_client(&p, rule(people())),
             rule(people()),
+            p.trust.crl(),
             |_| Err(std::io::Error::other("sentinel-874-seam")),
         )
         .await;
@@ -2004,6 +2024,7 @@ mod members {
             &path,
             kernel_client(&p, rule(people())),
             rule(people()),
+            p.trust.crl(),
             |_| Ok(None),
         )
         .await
@@ -2124,11 +2145,14 @@ mod members {
         let end = member_end(Role::Runner(crate::Audience::People), me())
             .with_walk_for_test(dir.path(), me());
         let stream = end.connect(&path, &client, &p.trust).await.unwrap();
-        assert_eq!(stream.peer(), &ChannelPeer::Certified(PEOPLE.to_string()));
+        assert_eq!(certified(stream.peer()), Some(PEOPLE));
         let member = served.await.unwrap().unwrap();
         assert_eq!(
             member.peer(),
-            &ChannelPeer::Certified(Plane::Kernel.uri_san("d"))
+            &ChannelPeer::Certified {
+                san: Plane::Kernel.uri_san("d"),
+                serial: crate::test_pki::identity_serial(&client.current_identity().unwrap()),
+            }
         );
     }
 
@@ -2160,7 +2184,7 @@ mod members {
         let end = member_end(Role::Runner(crate::Audience::People), me() + 1)
             .with_walk_for_test(dir.path(), me());
         let refused = end
-            .connect_with(&path, kernel_client(&p, rule(people())), "d")
+            .connect_with(&path, kernel_client(&p, rule(people())), p.trust.crl(), "d")
             .await;
         assert!(
             matches!(
@@ -2185,7 +2209,7 @@ mod members {
             .with_walk_for_test(dir.path(), me());
         let start = tokio::time::Instant::now();
         let given_up = end
-            .connect_with(&path, kernel_client(&p, rule(people())), "d")
+            .connect_with(&path, kernel_client(&p, rule(people())), p.trust.crl(), "d")
             .await;
         assert!(
             matches!(&given_up, Err(crate::MemberDialError::Dial(e))
@@ -2239,7 +2263,7 @@ mod members {
         let cfg = kernel_client(&p, SanRule::Exact(HELPER.to_string()));
         let refused = end
             .with_walk_for_test(dir.path(), 0)
-            .connect_with(&path, cfg, "d")
+            .connect_with(&path, cfg, p.trust.crl(), "d")
             .await;
         assert!(
             matches!(
@@ -2266,12 +2290,14 @@ mod members {
         let served = serve(&p, HELPER, rule(Plane::Kernel), &path, None);
         let cfg = kernel_client(&p, SanRule::Exact(HELPER.to_string()));
         let end = member_end(Role::Helper(hobi()), me()).with_walk_for_test(dir.path(), me());
-        let ok = end.connect_with(&path, cfg.clone(), "d").await;
+        let ok = end
+            .connect_with(&path, cfg.clone(), p.trust.crl(), "d")
+            .await;
         assert!(ok.is_ok(), "{:?}", ok.err());
         served.await.unwrap().unwrap();
 
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-        let again = end.connect_with(&path, cfg, "d").await;
+        let again = end.connect_with(&path, cfg, p.trust.crl(), "d").await;
         assert!(matches!(
             again,
             Err(crate::MemberDialError::Refused {
@@ -2299,7 +2325,12 @@ mod members {
         let end = member_end(Role::Runner(crate::Audience::People), me())
             .with_walk_for_test(dir.path(), me());
         let dialed = end
-            .connect_with(&order, kernel_client(&p, rule(people())), "d")
+            .connect_with(
+                &order,
+                kernel_client(&p, rule(people())),
+                p.trust.crl(),
+                "d",
+            )
             .await;
         assert!(dialed.is_ok(), "{:?}", dialed.err());
         served.await.unwrap().unwrap();
@@ -2318,7 +2349,7 @@ mod members {
             .with_walk_for_test(dir.path(), me());
         let cfg = kernel_client(&p, rule(people()));
         assert!(matches!(
-            end.connect_with(&path, cfg, "d").await,
+            end.connect_with(&path, cfg, p.trust.crl(), "d").await,
             Err(crate::MemberDialError::Dial(_))
         ));
     }
@@ -2474,6 +2505,455 @@ mod members {
                 KernelOnly::new(me(), false).admit(&s),
                 Ok(()),
                 "{context:?}"
+            );
+        }
+    }
+}
+
+mod revocation {
+    use super::*;
+    use crate::test_pki::{crl_params, serial};
+    use crate::{AuthenticatedStream, Crl, PlaneConnector, PlaneListener, RejectReason};
+    use crate::{ServerIdentity, VaultError};
+    use maknae_crypto::rcgen::{CrlDistributionPoint, CrlIssuingDistributionPoint};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const AGENT: &str = "spiffe://d/plane/agent/hobi";
+    const WITHIN: Duration = Duration::from_secs(10);
+
+    type Leaf = (Vec<CertificateDer<'static>>, Vec<u8>);
+
+    fn serial_of((chain, _): &Leaf) -> Vec<u8> {
+        serial(chain[0].as_ref())
+    }
+
+    fn listing(issuer: &TestCa, leaves: &[&Leaf]) -> Arc<Crl> {
+        let serials: Vec<Vec<u8>> = leaves.iter().map(|l| serial_of(l)).collect();
+        let refs: Vec<&[u8]> = serials.iter().map(Vec::as_slice).collect();
+        let crl = Crl::none();
+        crl.install(&issuer.crl(&refs)).unwrap();
+        crl
+    }
+
+    fn control_trust(p: &ControlPki, crl: &Arc<Crl>) -> Arc<ControlTrust> {
+        ControlTrust::from_pin(&p.pin, Arc::clone(crl)).unwrap()
+    }
+
+    fn data_trust(p: &ControlPki, crl: &Arc<Crl>) -> Arc<TrustBundle> {
+        TrustBundle::from_pins(&[&p.pin], Arc::clone(crl)).unwrap()
+    }
+
+    struct Listening {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        listener: PlaneListener,
+    }
+
+    impl Listening {
+        fn control((chain, key): Leaf, trust: &Arc<ControlTrust>) -> Self {
+            let dir = socket_dir();
+            let path = dir.path().join("c.sock");
+            let identity = ServerIdentity::from_leaf_for_test(chain, key);
+            let listener =
+                PlaneListener::bind_control(&path, identity, Arc::clone(trust), agent_rule(), None)
+                    .unwrap();
+            Self {
+                _dir: dir,
+                path,
+                listener,
+            }
+        }
+
+        fn agent_socket((chain, key): Leaf, trust: &Arc<TrustBundle>) -> Self {
+            let dir = socket_dir();
+            let path = dir.path().join("a.sock");
+            let identity = ServerIdentity::from_leaf_for_test(chain, key);
+            let listener =
+                PlaneListener::bind(&path, identity, Arc::clone(trust), &agent_leaf_auth(), None)
+                    .unwrap();
+            Self {
+                _dir: dir,
+                path,
+                listener,
+            }
+        }
+
+        async fn accept(&self) -> Result<AuthenticatedStream, RejectReason> {
+            let (raw, creds) = self.listener.accept_raw().await.unwrap();
+            self.listener
+                .finish_handshake(raw, creds, WITHIN)
+                .await
+                .map_err(|r| r.reason)
+        }
+
+        async fn dial(
+            &self,
+            (chain, key): Leaf,
+            trust: &Arc<ControlTrust>,
+        ) -> (
+            Result<AuthenticatedStream, RejectReason>,
+            Result<AuthenticatedStream, VaultError>,
+        ) {
+            let expect = SanRule::for_plane(Plane::Kernel, "d");
+            let client =
+                PlaneConnector::connect_control_as_for_test(&self.path, chain, key, trust, expect);
+            tokio::join!(self.accept(), client)
+        }
+
+        async fn admits(
+            &self,
+            leaf: Leaf,
+            trust: &Arc<ControlTrust>,
+        ) -> Result<ChannelPeer, RejectReason> {
+            self.dial(leaf, trust).await.0.map(|s| s.peer().clone())
+        }
+
+        async fn admits_agent(
+            &self,
+            (chain, key): Leaf,
+            pin: &CaBundle,
+        ) -> Result<ChannelPeer, RejectReason> {
+            let cfg = client_cfg(chain, key, pin, Plane::Kernel, true);
+            let client = async {
+                let sock = tokio::net::UnixStream::connect(&self.path).await.unwrap();
+                crate::stream::connect_tls(cfg, sock).await
+            };
+            let (server, _client) = tokio::join!(self.accept(), client);
+            server.map(|s| s.peer().clone())
+        }
+    }
+
+    fn is_agent(got: &Result<ChannelPeer, RejectReason>) -> bool {
+        matches!(got, Ok(ChannelPeer::Agent { san, .. }) if san == AGENT)
+    }
+
+    #[tokio::test]
+    async fn a_listed_client_leaf_is_refused_at_the_control_listener_and_an_unlisted_one_is_admitted(
+    ) {
+        let p = control_pki();
+        let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
+        let crl = listing(&p.int, &[&listed]);
+        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        assert_eq!(
+            server.admits(listed, &p.trust).await,
+            Err(RejectReason::ChainOrCa)
+        );
+        let got = server.admits(unlisted, &p.trust).await;
+        assert!(is_agent(&got), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_listed_server_leaf_is_refused_at_a_control_dial_and_an_unlisted_one_is_admitted() {
+        let p = control_pki();
+        let (listed, unlisted) = (ml(&p.int, KERNEL), ml(&p.int, KERNEL));
+        let crl = listing(&p.int, &[&listed]);
+        let dialer = control_trust(&p, &crl);
+        let refused = Listening::control(listed, &p.trust);
+        let (_, client) = refused.dial(ml(&p.int, AGENT), &dialer).await;
+        assert!(
+            matches!(&client, Err(VaultError::Handshake(m)) if m.contains("Revoked")),
+            "{:?}",
+            client.map(|s| s.peer().clone())
+        );
+        let unlisted_serial = serial_of(&unlisted);
+        let admitted = Listening::control(unlisted, &p.trust);
+        let (_kernel_end, client) = admitted.dial(ml(&p.int, AGENT), &dialer).await;
+        let mut client = client.unwrap();
+        assert_eq!(
+            client.peer(),
+            &ChannelPeer::Certified {
+                san: KERNEL.to_string(),
+                serial: unlisted_serial.clone(),
+            }
+        );
+        crl.install(&p.int.crl(&[&unlisted_serial])).unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            client.read(&mut buf).await.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::ConnectionAborted),
+            "the dialer's open stream ends once the server's leaf is listed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_agent_leaf_is_refused_at_the_root_anchored_agent_socket_and_its_intermediate_is_not_asked_for(
+    ) {
+        let p = control_pki();
+        let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
+        let crl = listing(&p.int, &[&listed]);
+        let socket = Listening::agent_socket(ml(&p.int, KERNEL), &data_trust(&p, &crl));
+        assert_eq!(
+            socket.admits_agent(listed, &p.pin).await,
+            Err(RejectReason::ChainOrCa)
+        );
+        let got = socket.admits_agent(unlisted, &p.pin).await;
+        assert!(is_agent(&got), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn with_no_crl_installed_every_handshake_is_as_before() {
+        let p = control_pki();
+        let none = Crl::none();
+        let control = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &none));
+        let got = control
+            .admits(ml(&p.int, AGENT), &control_trust(&p, &none))
+            .await;
+        assert!(is_agent(&got), "{got:?}");
+        let socket = Listening::agent_socket(ml(&p.int, KERNEL), &data_trust(&p, &none));
+        let got = socket.admits_agent(ml(&p.int, AGENT), &p.pin).await;
+        assert!(is_agent(&got), "{got:?}");
+        let unattached = Listening::agent_socket(ml(&p.int, KERNEL), &trust(&p.pin));
+        let got = unattached.admits_agent(ml(&p.int, AGENT), &p.pin).await;
+        assert!(is_agent(&got), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn one_install_reaches_the_trust_bundle_and_the_control_trust_it_is_attached_to() {
+        let p = control_pki();
+        let kernel = p.int.kernel(PlaneKey::MlDsa87, None);
+        let crl = Crl::none();
+        let bundle = data_trust(&p, &crl);
+        let dialer = control_trust(&p, &crl);
+        let resolver = Arc::new(crate::resolver::PlaneCertResolver::new_empty());
+        resolver.slot().store(Some(
+            crate::tls::certified_key_from_identity(&kernel).unwrap(),
+        ));
+        let dir = socket_dir();
+        let path = dir.path().join("k.sock");
+        let server = Listening {
+            listener: PlaneListener::bind_control(
+                &path,
+                ServerIdentity::over_resolver_for_test(resolver),
+                Arc::clone(&p.trust),
+                agent_rule(),
+                None,
+            )
+            .unwrap(),
+            path,
+            _dir: dir,
+        };
+        let obligation = maknae_proto::WireObligation {
+            id: "tool.launch".into(),
+            params: Default::default(),
+            signature: None,
+        };
+        let signed = crate::launch_sig::sign_launch(&kernel, obligation).unwrap();
+        let now = maknae_io::now_since_epoch().unwrap();
+        let verify = || crate::launch_sig::verify_launch(&bundle, "d", &signed, now);
+
+        assert_eq!(verify(), Ok(()));
+        assert!(server.dial(ml(&p.int, AGENT), &dialer).await.1.is_ok());
+        let kernel_serial = crate::test_pki::identity_serial(&kernel);
+        crl.install(&p.int.crl(&[&kernel_serial])).unwrap();
+        assert_eq!(
+            verify(),
+            Err(crate::launch_sig::LaunchSignatureError::NotKernel)
+        );
+        assert!(server.dial(ml(&p.int, AGENT), &dialer).await.1.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_expired_crl_still_refuses_what_it_lists_and_admits_the_rest() {
+        let p = control_pki();
+        let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
+        let expired = p
+            .int
+            .sign_crl(&crl_params(&[&serial_of(&listed)], (2000, 2001)));
+        let crl = Crl::none();
+        crl.install(&expired).unwrap();
+        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        assert_eq!(
+            server.admits(listed, &p.trust).await,
+            Err(RejectReason::ChainOrCa)
+        );
+        let got = server.admits(unlisted, &p.trust).await;
+        assert!(is_agent(&got), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_crl_from_another_issuer_refuses_the_handshake() {
+        let p = control_pki();
+        let foreign = listing(&p.root, &[]);
+        let control = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &foreign));
+        assert_eq!(
+            control.admits(ml(&p.int, AGENT), &p.trust).await,
+            Err(RejectReason::ChainOrCa)
+        );
+        let socket = Listening::agent_socket(ml(&p.int, KERNEL), &data_trust(&p, &foreign));
+        assert_eq!(
+            socket.admits_agent(ml(&p.int, AGENT), &p.pin).await,
+            Err(RejectReason::ChainOrCa)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crl_with_an_issuing_distribution_point_covers_a_leaf_that_names_none() {
+        let p = control_pki();
+        let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
+        let mut params = crl_params(&[&serial_of(&listed)], (2020, 2100));
+        params.issuing_distribution_point = Some(CrlIssuingDistributionPoint {
+            distribution_point: CrlDistributionPoint {
+                uris: vec!["https://vault.example:8200/v1/maknae-pki-int/crl".into()],
+            },
+            scope: None,
+        });
+        let crl = Crl::none();
+        crl.install(&p.int.sign_crl(&params)).unwrap();
+        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        assert_eq!(
+            server.admits(listed, &p.trust).await,
+            Err(RejectReason::ChainOrCa)
+        );
+        let got = server.admits(unlisted, &p.trust).await;
+        assert!(is_agent(&got), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn an_open_stream_ends_when_its_peer_is_listed_and_a_blocked_read_returns() {
+        let p = control_pki();
+        let (listed, unlisted) = (ml(&p.int, AGENT), ml(&p.int, AGENT));
+        let crl = Crl::none();
+        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        let listed_serial = serial_of(&listed);
+        let (to_listed, listed_end) = server.dial(listed, &p.trust).await;
+        let (mut to_listed, mut listed_end) = (to_listed.unwrap(), listed_end.unwrap());
+        let mut buf = [0u8; 2];
+        let (to_unlisted, unlisted_end) = server.dial(unlisted, &p.trust).await;
+        let (mut to_unlisted, mut unlisted_end) = (to_unlisted.unwrap(), unlisted_end.unwrap());
+
+        let (blocked, blocked_rx) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut blocked = Some(blocked);
+            let mut buf = [0u8; 2];
+            let got = std::future::poll_fn(|cx| {
+                let polled = tokio::io::AsyncRead::poll_read(
+                    std::pin::Pin::new(&mut to_listed),
+                    cx,
+                    &mut tokio::io::ReadBuf::new(&mut buf),
+                );
+                if let (true, Some(blocked)) = (polled.is_pending(), blocked.take()) {
+                    blocked.send(()).unwrap();
+                }
+                polled
+            })
+            .await;
+            (to_listed, got)
+        });
+        blocked_rx.await.unwrap();
+        crl.install(&p.int.crl(&[&listed_serial])).unwrap();
+        let (mut to_listed, got) = tokio::time::timeout(WITHIN, reader)
+            .await
+            .expect("the blocked read is woken once its peer is listed")
+            .unwrap();
+        assert_eq!(
+            got.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::ConnectionAborted)
+        );
+        assert_eq!(
+            to_listed.write_all(b"no").await.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::ConnectionAborted)
+        );
+
+        listed_end.write_all(b"k1").await.unwrap();
+        listed_end.flush().await.unwrap();
+        unlisted_end.write_all(b"ok").await.unwrap();
+        unlisted_end.flush().await.unwrap();
+        tokio::time::timeout(WITHIN, to_unlisted.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ok");
+        to_unlisted.write_all(b"up").await.unwrap();
+        to_unlisted.flush().await.unwrap();
+        tokio::time::timeout(WITHIN, unlisted_end.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"up");
+    }
+
+    #[tokio::test]
+    async fn a_stream_refused_for_its_peer_stays_refused_when_a_later_list_omits_it() {
+        let p = control_pki();
+        let listed = ml(&p.int, AGENT);
+        let listed_serial = serial_of(&listed);
+        let crl = Crl::none();
+        let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+        let (to_listed, _listed_end) = server.dial(listed, &p.trust).await;
+        let mut to_listed = to_listed.unwrap();
+        let mut buf = [0u8; 1];
+        for list in [p.int.crl(&[&listed_serial]), p.int.crl(&[])] {
+            crl.install(&list).unwrap();
+            let read = tokio::time::timeout(WITHIN, to_listed.read(&mut buf)).await;
+            assert_eq!(
+                read.expect("the read is refused, not left waiting")
+                    .map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::ConnectionAborted)
+            );
+            assert_eq!(
+                to_listed.write_all(b"no").await.map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::ConnectionAborted)
+            );
+        }
+    }
+
+    /// Writes to `stream` until the peer's unread backlog blocks it, then waits on a write, or on
+    /// a flush when `flush`. `blocked` is sent once the wait is pending.
+    async fn stalled(
+        mut stream: AuthenticatedStream,
+        flush: bool,
+        blocked: tokio::sync::oneshot::Sender<()>,
+    ) -> std::io::Result<()> {
+        use std::task::Poll;
+        let chunk = vec![0u8; 64 * 1024];
+        let (mut blocked, mut full) = (Some(blocked), false);
+        std::future::poll_fn(|cx| {
+            let mut s = std::pin::Pin::new(&mut stream);
+            for _ in 0..4096 {
+                let polled = match full && flush {
+                    true => tokio::io::AsyncWrite::poll_flush(s.as_mut(), cx),
+                    false => tokio::io::AsyncWrite::poll_write(s.as_mut(), cx, &chunk).map_ok(drop),
+                };
+                match polled {
+                    Poll::Ready(Ok(())) if !full => continue,
+                    Poll::Pending if !full && flush => full = true,
+                    Poll::Pending => {
+                        full = true;
+                        if let Some(blocked) = blocked.take() {
+                            blocked.send(()).unwrap();
+                        }
+                        return Poll::Pending;
+                    }
+                    done => return done,
+                }
+            }
+            panic!("the peer's backlog never blocked the writer");
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_write_or_a_flush_blocked_on_backpressure_returns_once_the_peer_is_listed() {
+        let p = control_pki();
+        for flush in [false, true] {
+            let listed = ml(&p.int, AGENT);
+            let listed_serial = serial_of(&listed);
+            let crl = Crl::none();
+            let server = Listening::control(ml(&p.int, KERNEL), &control_trust(&p, &crl));
+            let (to_listed, _unread) = server.dial(listed, &p.trust).await;
+            let (blocked, blocked_rx) = tokio::sync::oneshot::channel();
+            let writer = tokio::spawn(stalled(to_listed.unwrap(), flush, blocked));
+            blocked_rx.await.unwrap();
+            crl.install(&p.int.crl(&[&listed_serial])).unwrap();
+            let got = tokio::time::timeout(WITHIN, writer)
+                .await
+                .unwrap_or_else(|_| panic!("flush {flush}: the blocked writer is woken"))
+                .unwrap();
+            assert_eq!(
+                got.map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::ConnectionAborted),
+                "flush {flush}"
             );
         }
     }

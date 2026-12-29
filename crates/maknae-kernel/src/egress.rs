@@ -1408,6 +1408,7 @@ mod tests {
             uid: 1000,
             agent: None,
             task: None,
+            since: 0,
         }
     }
 
@@ -2700,7 +2701,7 @@ mod tests {
     fn an_egress_request_debug_omits_the_key_location_and_the_sealed_key() {
         assert_eq!(
             format!("{:?}", req()),
-            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", scope: WorkScope { uid: 1000, agent: None, task: None }, turns: <1 turns>, menu: <0 forms> }"#
+            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", scope: WorkScope { uid: 1000, agent: None, task: None, since: 0 }, turns: <1 turns>, menu: <0 forms> }"#
         );
     }
 

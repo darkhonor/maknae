@@ -264,6 +264,7 @@ async fn a_permitted_prompt_writes_the_intent_before_the_send_and_the_outcome_af
             uid: fx.peer_uid,
             agent: None,
             task: None,
+            since: 0,
         }]
     );
     let trail = records.snapshot();
@@ -2881,4 +2882,52 @@ async fn a_prompt_whose_person_is_contained_before_its_reply_is_dropped_unclosed
         .unwrap();
     let last = last_prompt_record(&records);
     assert_eq!(last.outcome.reason, "stopped (control-stop-user)");
+}
+
+#[tokio::test]
+async fn the_stop_ends_the_persons_prompt_in_flight_and_its_own_reply_is_released() {
+    let fx = Arc::new(Fixture::with_policy("prompt-stop-all", "Read", GRANTED));
+    let (sending, sent) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let eg = During::new(move || {
+        let _ = sending.send(());
+        let _ = released.recv_timeout(Duration::from_secs(5));
+    });
+    let records = Records::new(0);
+    let prompting = {
+        let (fx, records, eg) = (Arc::clone(&fx), Arc::clone(&records), eg.clone());
+        tokio::spawn(async move {
+            fx.roundtrip(prompt("hello"), records, Some("openai"), eg)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), sent)
+        .await
+        .expect("the prompt reached its send")
+        .unwrap();
+    let stopping = Records::new(0);
+    let answer = fx
+        .roundtrip(Verb::StopAll, Arc::clone(&stopping), None, eg.clone())
+        .await
+        .expect("the stop is answered");
+    match answer.result {
+        RespResult::Ok(Payload::StoppedAll(v)) => {
+            assert_eq!((v.stopped, v.dropped, v.aborted), (0, 0, 0));
+        }
+        other => panic!("{other:?}"),
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(4), prompting)
+        .await
+        .expect("the prompt ended before its send returned")
+        .unwrap();
+    drop(release);
+    assert!(refused(&resp), "{resp:?}");
+    assert_eq!(
+        stopped_outcome(&records),
+        row(
+            EgressStatus::OutcomeUnknown,
+            "deny",
+            "control-stop-user-work"
+        )
+    );
 }

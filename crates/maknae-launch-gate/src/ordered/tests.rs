@@ -15,6 +15,8 @@ use maknae_vault::{Audience, ControlTrust, Plane, PlaneConnector, SanRule, Serve
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
 
+use maknae_crypto::rustls::pki_types as rustls_der;
+
 pub(super) type Hooks = std::sync::Mutex<
     std::collections::BTreeMap<
         &'static str,
@@ -160,14 +162,29 @@ impl Orders for Fake {
 struct Pki {
     int: TestCa,
     trust: Arc<ControlTrust>,
+    /// The member's list, which its order listener's trust is checked against.
+    crl: Arc<maknae_vault::Crl>,
+    member: Arc<ControlTrust>,
 }
 
 fn pki() -> Pki {
     maknae_crypto::init().unwrap();
     let root = TestCa::new(PlaneKey::MlDsa87);
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
-    let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
-    Pki { int, trust }
+    let pin = root.pin_over(&int);
+    pki_over(int, &pin)
+}
+
+fn pki_over(int: TestCa, pin: &maknae_vault::CaBundle) -> Pki {
+    let trust = ControlTrust::from_pin(pin, maknae_vault::Crl::none()).unwrap();
+    let crl = maknae_vault::Crl::none();
+    let member = ControlTrust::from_pin(pin, Arc::clone(&crl)).unwrap();
+    Pki {
+        int,
+        trust,
+        crl,
+        member,
+    }
 }
 
 struct Options {
@@ -177,6 +194,9 @@ struct Options {
     relay_uid: Option<Arc<AtomicU32>>,
     within: Duration,
     serves: Serves,
+    /// The order listener and the gate are under the rig's CA and share its list, as a
+    /// runner's are.
+    one_ca: bool,
 }
 
 impl Default for Options {
@@ -192,6 +212,7 @@ impl Default for Options {
             relay_uid: None,
             within: WITHIN,
             serves: Serves::People,
+            one_ca: false,
         }
     }
 }
@@ -225,7 +246,16 @@ fn held_store(dir: &std::path::Path, rig: &Rig) -> Arc<HeldStore> {
 
 async fn harness(o: Options) -> H {
     let rig = rig();
-    let pki = pki();
+    let pki = if o.one_ca {
+        pki_over(rig.ca().clone(), &rig.pin())
+    } else {
+        pki()
+    };
+    let gate = if o.one_ca {
+        rig.open_gate_revoking(Arc::clone(&pki.crl))
+    } else {
+        rig.open_gate()
+    };
     let sockets = tempfile::tempdir_in("/tmp").unwrap();
     let held_dir = tempfile::Builder::new()
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -247,7 +277,7 @@ async fn harness(o: Options) -> H {
     )
     .unwrap();
     let fake = Arc::new(Fake {
-        gate: Arc::new(rig.open_gate().unwrap()),
+        gate: Arc::new(gate.unwrap()),
         other: Arc::new(other_gate),
         script: Arc::new(o.script),
         refuse: o.refuse,
@@ -271,7 +301,7 @@ async fn harness(o: Options) -> H {
     };
     let server = OrderServer::new(
         Arc::clone(&fake) as Arc<dyn Orders>,
-        o.kernel,
+        (o.kernel, Arc::clone(&pki.crl)),
         Arc::clone(&held),
         Arc::new(RamLocks::process().clone()),
         Arc::new(move |line: &str| journal.lock().unwrap().push(line.to_owned())),
@@ -286,7 +316,7 @@ async fn harness(o: Options) -> H {
     let listener = PlaneListener::control_from_inherited(
         fd,
         ServerIdentity::from_leaf_for_test(chain, key),
-        Arc::clone(&pki.trust),
+        Arc::clone(&pki.member),
         SanRule::for_plane(Plane::Kernel, TD),
     )
     .unwrap();
@@ -316,7 +346,14 @@ struct Launched {
 
 impl H {
     async fn dial_as(&self, san: &str) -> Result<AuthenticatedStream, maknae_vault::VaultError> {
-        let (chain, key) = self.pki.int.leaf_der(san, &rcgen::PKCS_ML_DSA_87);
+        self.dial_with(self.pki.int.leaf_der(san, &rcgen::PKCS_ML_DSA_87))
+            .await
+    }
+
+    async fn dial_with(
+        &self,
+        (chain, key): (Vec<rustls_der::CertificateDer<'static>>, Vec<u8>),
+    ) -> Result<AuthenticatedStream, maknae_vault::VaultError> {
         PlaneConnector::connect_control_as_for_test(
             &self.order_path,
             chain,
@@ -343,6 +380,7 @@ impl H {
             uid: me(),
             agent: None,
             task: None,
+            since: 0,
         };
         Self::scoped_order(ob, ticket, proxy, scope)
     }
@@ -955,10 +993,8 @@ async fn a_held_launch_that_did_not_start_keeps_its_step_and_screened_diagnostic
         script: Script {
             fail: Some(LaunchFailure::NotStarted {
                 code: LaunchRefusalCode::Runtime,
-                cause: Some(NotStartedCause::Runtime {
-                    step: maknae_proto::component::RuntimeStep::Create,
-                    stderr: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
-                }),
+                step: NotStartedStep::Runtime(maknae_proto::component::RuntimeStep::Create),
+                said: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
             }),
             ..Script::default()
         },
@@ -1064,10 +1100,8 @@ async fn a_launch_that_did_not_start_says_where_on_the_order_and_why_on_the_rela
         script: Script {
             fail: Some(LaunchFailure::NotStarted {
                 code: LaunchRefusalCode::Runtime,
-                cause: Some(NotStartedCause::Runtime {
-                    step: maknae_proto::component::RuntimeStep::Create,
-                    stderr: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
-                }),
+                step: NotStartedStep::Runtime(maknae_proto::component::RuntimeStep::Create),
+                said: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
             }),
             ..Script::default()
         },
@@ -1730,6 +1764,7 @@ fn scope(uid: u32, agent: Option<&str>, task: Option<(TaskId, u64)>) -> WorkScop
         uid,
         agent: agent.map(str::to_owned),
         task: task.map(|(task, run)| TaskRun { task, run }),
+        since: 0,
     }
 }
 
@@ -2014,14 +2049,16 @@ async fn each_resource_kind_stops_exactly_its_launches() {
     ] {
         let h = harness(Options {
             serves: Serves::Agents,
-            ..holding()
+            ..Options::default()
         })
         .await;
         let a = h.for_subject(1, me(), Some(t1));
         let b = h.for_subject(2, other(), Some(t2));
+        let _a_runs = h.released();
         let mut la = h
             .launch_scoped(&a, scope(me(), Some("hobi"), Some((t1, 1))))
             .await;
+        let b_ends = h.released();
         let mut lb = h
             .launch_scoped(&b, scope(other(), Some("jin"), Some((t2, 1))))
             .await;
@@ -2040,15 +2077,60 @@ async fn each_resource_kind_stops_exactly_its_launches() {
         match both {
             true => assert_eq!(reply(&mut lb.order).await, RunDown::Exit(WireExit::Stopped)),
             false => {
-                assert!(
-                    no_frame(&mut lb.order, Duration::from_millis(200)).await,
-                    "{stop:?}"
+                b_ends.send(()).unwrap();
+                output_of(&mut lb.relay).await;
+                assert_eq!(
+                    reply(&mut lb.order).await,
+                    RunDown::Exit(WireExit::Code(3)),
+                    "{stop:?}: never cut"
                 );
-                assert!(h.server.running_ids().contains(&invocation_of(&b).unwrap()));
             }
         }
         output_of(&mut la.relay).await;
     }
+}
+
+#[tokio::test]
+async fn a_user_work_entry_cuts_the_launch_begun_before_it_and_admits_one_begun_after() {
+    let h = harness(Options::default()).await;
+    let at = |since| WorkScope {
+        since,
+        ..scope(me(), None, None)
+    };
+    let (early, later) = (h.for_subject(1, me(), None), h.for_subject(2, me(), None));
+    let _early_runs = h.released();
+    let mut early = h.launch_scoped(&early, at(5)).await;
+    let later_ends = h.released();
+    let mut later = h.launch_scoped(&later, at(6)).await;
+    assert_eq!(
+        (&early.reply, &later.reply),
+        (&RunDown::Accepted, &RunDown::Accepted)
+    );
+    let mut control = h.control().await;
+    let stop = Resource::UserWork {
+        uid: me(),
+        through: 5,
+    };
+    h.stop(&mut control, 1, vec![stop]).await;
+    assert_eq!(
+        reply(&mut early.order).await,
+        RunDown::Exit(WireExit::Stopped)
+    );
+    later_ends.send(()).unwrap();
+    output_of(&mut later.relay).await;
+    assert_eq!(
+        reply(&mut later.order).await,
+        RunDown::Exit(WireExit::Code(3)),
+        "never cut"
+    );
+    let ob = h.for_subject(3, me(), None);
+    assert_eq!(
+        h.launch_scoped(&ob, at(5)).await.reply,
+        RunDown::Refused(LaunchRefusalCode::Stopped)
+    );
+    let ob = h.for_subject(4, me(), None);
+    assert_eq!(h.launch_scoped(&ob, at(6)).await.reply, RunDown::Accepted);
+    output_of(&mut early.relay).await;
 }
 
 #[tokio::test]
@@ -2699,4 +2781,77 @@ async fn a_reply_the_kernel_never_reads_is_given_up_within_the_bound() {
     let reading = tokio::spawn(async move { read_framed::<RunDown, _>(&mut kernel).await });
     assert!(down(&mut read, &RunDown::Accepted, WITHIN).await);
     assert_eq!(reading.await.unwrap().unwrap(), RunDown::Accepted);
+}
+
+#[tokio::test]
+async fn a_member_given_a_crl_refuses_a_listed_kernel_leaf_at_its_next_handshake() {
+    let h = harness(Options::default()).await;
+    let listed = h
+        .pki
+        .int
+        .leaf_der(&Plane::Kernel.uri_san(TD), &rcgen::PKCS_ML_DSA_87);
+    let serial = maknae_vault::test_pki::serial(listed.0[0].as_ref());
+    let mut control = h.dial_with(listed.clone()).await.unwrap();
+    write_framed(&mut control, &RunUp::Control).await.unwrap();
+    write_framed(&mut control, &state(1, Vec::new()))
+        .await
+        .unwrap();
+    applied(&mut control, 1).await;
+    let der = h.pki.int.crl(&[&serial]);
+    for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&der, i)) {
+        write_framed(&mut control, &StandingDown::CrlPart(part))
+            .await
+            .unwrap();
+    }
+    let mut byte = [0u8; 1];
+    let ended = tokio::time::timeout(LONG, control.read(&mut byte))
+        .await
+        .expect("the member ends the listed kernel's session");
+    assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+    if let Ok(mut again) = h.dial_with(listed).await {
+        write_framed(&mut again, &RunUp::Control).await.unwrap();
+        let refused = tokio::time::timeout(LONG, again.read(&mut byte))
+            .await
+            .expect("the member answers the listed leaf's handshake");
+        assert!(matches!(refused, Ok(0) | Err(_)), "{refused:?}");
+    }
+    let mut unlisted = h.kernel().await;
+    write_framed(&mut unlisted, &RunUp::Control).await.unwrap();
+    write_framed(&mut unlisted, &state(2, Vec::new()))
+        .await
+        .unwrap();
+    applied(&mut unlisted, 2).await;
+}
+
+#[tokio::test]
+async fn a_runner_given_a_crl_refuses_a_launch_obligation_signed_by_a_listed_leaf() {
+    let h = harness(Options {
+        one_ca: true,
+        ..Options::default()
+    })
+    .await;
+    let before = h.launch(&h.rig.signed(1, None)).await;
+    assert_eq!(
+        before.reply,
+        RunDown::Accepted,
+        "signed before the list names it"
+    );
+    let mut control = h.control().await;
+    h.stop(&mut control, 1, Vec::new()).await;
+    let mut changed = h.pki.crl.changed();
+    let der = h.rig.listing_the_kernel();
+    for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&der, i)) {
+        write_framed(&mut control, &StandingDown::CrlPart(part))
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(LONG, changed.changed())
+        .await
+        .expect("the list is installed")
+        .unwrap();
+    let after = h.launch(&h.rig.signed(2, None)).await;
+    assert_eq!(
+        after.reply,
+        RunDown::Refused(LaunchRefusalCode::BadSignature)
+    );
 }

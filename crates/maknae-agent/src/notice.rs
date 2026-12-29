@@ -1,5 +1,6 @@
-//! The agent's control-channel poller (#746, #772, #875): one state poll every
-//! [`CONTROL_POLL_EVERY`] in every state, and at once when the control plane wakes it. Each
+//! The agent's control-channel poller (#746, #772, #875, #881): one state poll every
+//! [`CONTROL_POLL_EVERY`] in every state, at once when the control plane wakes it, and at once
+//! after an answered poll when the acknowledgement moves from the one that poll carried. Each
 //! poll carries what the agent has read and applied; the state it answers replaces the agent's
 //! stops whole. A refused poll or an undecodable state stops everything; every other failure
 //! changes nothing.
@@ -115,6 +116,20 @@ impl AckSource for &StopsSender {
     }
 }
 
+/// The poller's acknowledgement source, keeping what each poll carried.
+struct Carried<'a> {
+    stops: &'a StopsSender,
+    sent: &'a mut Option<Ack>,
+}
+
+impl AckSource for Carried<'_> {
+    fn read(self, opened: bool) -> Ack {
+        let ack = self.stops.read(opened);
+        *self.sent = Some(ack);
+        ack
+    }
+}
+
 pub trait ControlPlane {
     fn state_poll(&mut self, ack: impl AckSource) -> impl Future<Output = PollAnswer> + Send;
     /// Resolves when a poll is due before the next tick. Cancel-safe: dropped unresolved,
@@ -122,14 +137,25 @@ pub trait ControlPlane {
     fn wake(&mut self) -> impl Future<Output = ()> + Send;
 }
 
-async fn tick_or_wake<CP: ControlPlane, C: Clock>(plane: &mut CP, clock: &mut C) {
+async fn tick_or_wake<CP: ControlPlane, C: Clock>(
+    plane: &mut CP,
+    clock: &mut C,
+    moved: Option<crate::stops::Moved>,
+) {
     let mut tick = pin!(clock.sleep(CONTROL_POLL_EVERY));
     let mut wake = pin!(plane.wake());
+    let mut moved = pin!(moved);
     std::future::poll_fn(|cx| {
         if tick.as_mut().poll(cx).is_ready() {
             return Poll::Ready(());
         }
-        wake.as_mut().poll(cx)
+        if wake.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        match moved.as_mut().as_pin_mut() {
+            Some(moved) => moved.poll(cx),
+            None => Poll::Pending,
+        }
     })
     .await
 }
@@ -142,8 +168,15 @@ pub async fn poll_state<CP: ControlPlane, C: Clock>(
 ) {
     let mut said = PollLog::default();
     loop {
-        let answer = plane.state_poll(stops).await;
+        let mut sent = None;
+        let answer = plane
+            .state_poll(Carried {
+                stops,
+                sent: &mut sent,
+            })
+            .await;
         let line = said.observe(clock.now(), &answer);
+        let answered = matches!(answer, PollAnswer::State(_));
         match answer {
             PollAnswer::State(state) => stops.replace(state),
             PollAnswer::Refused | PollAnswer::Failed(PollFailure::Undecodable) => {
@@ -162,7 +195,11 @@ pub async fn poll_state<CP: ControlPlane, C: Clock>(
         if let Some(line) = line {
             log(line);
         }
-        tick_or_wake(plane, clock).await;
+        let carried = sent.filter(|_| answered);
+        if carried.is_some_and(|ack| ack != stops.ack()) {
+            continue;
+        }
+        tick_or_wake(plane, clock, carried.map(|ack| stops.moved(ack))).await;
     }
 }
 
@@ -375,10 +412,7 @@ mod tests {
         let mut worked = stops.until(run_of(1));
         let mut other = stops.until(run_of(3));
         let (log, _) = run(vec![stopping(2, 2), stopping(3, 1)], &sender);
-        assert_eq!(
-            log,
-            ["poll", "sleep 5000ms", "poll", "sleep 5000ms", "poll"]
-        );
+        assert_eq!(log, ["poll", "poll", "poll"]);
         assert_eq!(cut(&mut worked), Some(ResourceKind::Task));
         assert_eq!(cut(&mut other), None);
         assert!(
@@ -523,7 +557,7 @@ mod tests {
             &sender,
         );
         let sleeps: Vec<_> = log.iter().filter(|l| l.starts_with("sleep")).collect();
-        assert_eq!(sleeps, ["sleep 5000ms"; 4]);
+        assert_eq!(sleeps, ["sleep 5000ms"; 2]);
         assert_eq!(log.iter().filter(|l| *l == "poll").count(), 5);
     }
 
@@ -749,6 +783,87 @@ mod tests {
             assert!(polling.poll(&mut cx).is_pending());
         }
         assert_eq!(*log.lock().unwrap(), ["poll", "sleep 5000ms"]);
+    }
+
+    /// Polls as scripted against a tick that never comes; the log, and the ack each poll
+    /// carried. `between` runs after the poller first rests, and the poller is polled again.
+    fn rest_after(
+        answers: Vec<PollAnswer>,
+        sender: &StopsSender,
+        between: impl FnOnce(),
+    ) -> (Vec<String>, Vec<Ack>) {
+        let log = Log::default();
+        let mut plane = script(answers, &log);
+        let mut clock = Stalled(Arc::clone(&log));
+        let mut ignore = |_| {};
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut polling = pin!(poll_state(&mut plane, &mut clock, sender, &mut ignore));
+            assert!(polling.as_mut().poll(&mut cx).is_pending());
+            log.lock().unwrap().push("rest".into());
+            between();
+            assert!(polling.as_mut().poll(&mut cx).is_pending());
+        }
+        let got = log.lock().unwrap().clone();
+        (got, plane.acks)
+    }
+
+    #[test]
+    fn an_acknowledgement_that_moves_polls_at_once_and_one_that_does_not_rests() {
+        let (sender, _stops) = running();
+        let (log, acks) = rest_after(vec![clear(2), clear(2)], &sender, || {});
+        assert_eq!(log, ["poll", "poll", "sleep 5000ms", "rest"]);
+        let ack = |received, generation| Ack {
+            epoch: 7,
+            received,
+            applied: Applied::Through(generation),
+        };
+        assert_eq!(acks, [ack(1, 1), ack(2, 2)]);
+    }
+
+    #[test]
+    fn an_acknowledgement_that_moves_when_the_work_ends_polls_then() {
+        let (sender, stops) = running();
+        let worked = stops.working(run_of(1));
+        let (log, acks) = rest_after(
+            vec![stopping(2, 1), stopping(2, 1), stopping(2, 1)],
+            &sender,
+            || drop(worked),
+        );
+        assert_eq!(
+            log,
+            [
+                "poll",
+                "poll",
+                "sleep 5000ms",
+                "rest",
+                "poll",
+                "sleep 5000ms"
+            ]
+        );
+        let ack = |received, generation| Ack {
+            epoch: 7,
+            received,
+            applied: Applied::Through(generation),
+        };
+        assert_eq!(acks, [ack(1, 1), ack(2, 1), ack(2, 2)]);
+    }
+
+    #[test]
+    fn a_failed_poll_never_polls_early_however_the_acknowledgement_moves() {
+        for failed in [
+            PollAnswer::Refused,
+            PollAnswer::Failed(PollFailure::Undecodable),
+            PollAnswer::Failed(PollFailure::Timeout),
+        ] {
+            let (sender, stops) = stops();
+            let worked = stops.working(run_of(1));
+            sender.replace(state(1, vec![AgentResource::Task(run_of(1))]));
+            let before = sender.ack();
+            let (log, _) = rest_after(vec![failed.clone()], &sender, || drop(worked));
+            assert_eq!(log, ["poll", "sleep 5000ms", "rest"], "{failed:?}");
+            assert_ne!(sender.ack(), before, "{failed:?}");
+        }
     }
 
     #[test]

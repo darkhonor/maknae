@@ -42,7 +42,11 @@ fn served(pki: &Pki, kernel: KernelOnly, tickets: Arc<Tickets>, journal: Journal
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("control.sock");
     let listener = pki.listener(&path);
-    let control = Arc::new(Control::over(kernel, tickets, journal));
+    let control = Arc::new(Control::over(
+        (kernel, maknae_vault::Crl::none()),
+        tickets,
+        journal,
+    ));
     let serving = tokio::spawn(serve(listener, Arc::clone(&control)));
     Served {
         _dir: dir,
@@ -226,6 +230,7 @@ fn an_undecodable_state_closes_every_tunnel() {
                 task: TaskId([3; 16]),
                 run: 1,
             }),
+            since: 0,
         };
         let person = held(&tickets, "person", a_person());
         let task = held(&tickets, "task", agent.clone());
@@ -443,7 +448,7 @@ fn a_fatal_accept_error_ends_the_endpoint() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let listener = pki.listener(&dir.path().join("c.sock"));
         let control = Arc::new(Control::over(
-            kernel_here(),
+            (kernel_here(), maknae_vault::Crl::none()),
             Arc::new(Tickets::default()),
             journal,
         ));
@@ -642,6 +647,7 @@ fn a_minted_leaf_listens_on_the_passed_or_the_bound_socket_and_the_start_keeps_i
             client,
             trust: pki.trust(),
             kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
+            crl: maknae_vault::Crl::none(),
         };
         (dir, creds, plane)
     };
@@ -821,4 +827,48 @@ fn a_sigterm_or_a_sigint_is_a_stop() {
                 .unwrap_or_else(|_| panic!("{signal} stops the proxy"));
         });
     }
+}
+
+#[test]
+fn a_member_given_a_crl_refuses_a_listed_kernel_leaf_at_its_next_handshake() {
+    let pki = Pki::new();
+    let (journal, _seen) = lines();
+    let kernel = pki.kernel();
+    let listed = pki
+        .int
+        .crl(&[&maknae_vault::test_pki::serial(kernel.0[0].as_ref())]);
+    let rt = runtime();
+    rt.block_on(async {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("control.sock");
+        let crl = maknae_vault::Crl::none();
+        let listener = pki.listener_over(&path, Arc::clone(&crl));
+        let control = Arc::new(Control::over(
+            (kernel_here(), Arc::clone(&crl)),
+            Arc::new(Tickets::default()),
+            journal,
+        ));
+        let _serving = tokio::spawn(serve(listener, control));
+        let mut session = pki.dial(&path, kernel.clone()).await.unwrap();
+        assert_eq!(
+            session.applied(state(1, Vec::new())).await,
+            Some(sentinel_ack(1))
+        );
+        for part in (0..).map_while(|i| maknae_proto::desired::CrlPart::of(&listed, i)) {
+            session.send(&StandingDown::CrlPart(part)).await;
+        }
+        let mut byte = [0u8; 1];
+        let ended = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::io::AsyncReadExt::read(&mut session.0, &mut byte),
+        )
+        .await
+        .expect("the listed kernel's session is ended");
+        assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+        let refused = match pki.dial(&path, kernel).await {
+            Err(_) => None,
+            Ok(mut again) => again.applied(state(2, Vec::new())).await,
+        };
+        assert_eq!(refused, None, "the listed leaf");
+    });
 }

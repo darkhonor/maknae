@@ -120,6 +120,10 @@ impl maknae_kernel::SessionFacts for AgentFacts {
             maknae_kernel::session_facts::NotCheckedWhy::Platform,
         )
     }
+
+    fn root_presence(&self, _uid: u32) -> maknae_io::account::Presence {
+        maknae_io::account::Presence::Present
+    }
 }
 
 const ROLES: &str = "roles:\n  user:\n    allow: [\"session.task\", \"session.prompt\", \"session.new\", \"session.close\"]\ndestinations:\n  user:\n    allow: [\"provider:openai\"]\n";
@@ -513,10 +517,8 @@ fn admission(
     unsigned: &Arc<std::sync::atomic::AtomicU32>,
     epoch: u64,
 ) -> Booted {
-    let desired = Arc::new(
-        maknae_kernel::desired::Desired::open(Box::new(MemTaskBlobs::default()), epoch)
-            .expect("an empty control store"),
-    );
+    let desired =
+        maknae_kernel::desired::Desired::in_memory(epoch).expect("an empty control store");
     let tasks = Arc::new(
         TaskStore::open(Box::new(blobs.clone()), clock.clone())
             .expect("opens")
@@ -548,6 +550,8 @@ fn admission(
         launches: std::sync::Arc::default(),
         launching: Default::default(),
         desired,
+        crl: maknae_vault::Crl::none(),
+        liveness: Default::default(),
     };
     (agents, refresher)
 }
@@ -934,6 +938,7 @@ impl KernelDial {
         session.channel = maknae_kernel::SessionChannel::Agent {
             agent: maknae_config::AgentId::parse(self.agent).unwrap(),
             leaf_expires: std::time::Instant::now() + Duration::from_secs(3600),
+            serial: Vec::new(),
         };
         let gate = maknae_kernel::FactsGate::for_test(
             Arc::new(AgentFacts {
@@ -1314,6 +1319,16 @@ fn start_holding(
         poller,
         stops,
     }
+}
+
+/// How many claims the kernel has answered idle, unrecorded, since it booted.
+fn idle_claims(w: &World) -> u64 {
+    w.agents()
+        .liveness
+        .view()
+        .iter()
+        .find_map(|l| l.strip_prefix("idle_claim=")?.parse().ok())
+        .expect("the idle claim counter")
 }
 
 fn records(w: &World, action: &str, reason: &str) -> Vec<maknae_audit_append::AuditRecord> {
@@ -1923,7 +1938,7 @@ async fn a_restarted_agents_task_held_back_by_the_signers_backoff_is_still_never
         .await;
     first.stop().await;
     assert_eq!(w.state(&id), TaskState::Working);
-    let idle_before = records(&w, "session.task", "idle").len();
+    let idle_before = idle_claims(&w);
 
     let unsigned = Arc::clone(&w.kernel.lock().unwrap().unsigned);
     unsigned.store(1, Ordering::SeqCst);
@@ -1944,7 +1959,7 @@ async fn a_restarted_agents_task_held_back_by_the_signers_backoff_is_still_never
     let after = second.endings();
     second.stop().await;
     assert!(
-        records(&w, "session.task", "idle").len() > idle_before,
+        idle_claims(&w) > idle_before,
         "a claim was answered idle while the task was held back"
     );
     assert_eq!(after, vec![(Some(id), Ending::Restarted)]);
@@ -2295,6 +2310,7 @@ fn start_poller(w: &World, agent: &'static str, model: &Arc<Model>, stops: Stops
     let mut link = maknae_loop::control::ControlLink::new(
         dial_for(w, agent, model, ChannelPlane::Control),
         w.cfg.clone(),
+        maknae_vault::Crl::none(),
     );
     let clock = Stepped {
         now: Arc::default(),
@@ -2431,6 +2447,14 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
     assert_eq!(p.polls(), [Duration::ZERO]);
     assert!(d.endings().is_empty());
     let before = d.stops.ack().received;
+    let control = |sent: &[(ChannelPlane, Option<TaskId>)]| {
+        sent.iter()
+            .enumerate()
+            .filter(|(_, (plane, _))| *plane == ChannelPlane::Control)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let polled_before = control(&w.tap.sent().await).len();
     let asked = std::time::Instant::now();
     let stopped = w
         .ask(Verb::TaskStop {
@@ -2463,20 +2487,38 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
         ]
     );
     let sent = w.tap.sent().await;
-    let poll_2 = sent
-        .iter()
-        .enumerate()
-        .filter(|(_, (plane, _))| *plane == ChannelPlane::Control)
-        .nth(1)
-        .map(|(i, _)| i)
-        .expect("poll 2 was written");
+    let rung_poll = *control(&sent)
+        .get(polled_before)
+        .expect("the rung poll was written");
     assert!(
-        sent[..poll_2].contains(&(ChannelPlane::Data, Some(id))),
+        sent[..rung_poll].contains(&(ChannelPlane::Data, Some(id))),
         "{sent:?}"
     );
     nothing_cites(&w, &id, from).await;
     assert!(p.failures.lock().unwrap().is_empty());
     assert_eq!(violations(&w), Vec::<String>::new());
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_all_is_confirmed_by_a_connected_agent_inside_the_bound_with_no_tick() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = world("stop-all-applied", HOBI_POLICY);
+    let id = w.submit("sentinel-881-stopped-by-all").await;
+    let (model, release) = holding(vec![answer("sentinel-881-answer")]);
+    let d = working_and_polled(&w, &model).await;
+    let all = match w.ask(Verb::StopAll).await {
+        RespResult::Ok(Payload::StoppedAll(v)) => v,
+        other => panic!("not a stop-all answer: {other:?}"),
+    };
+    assert_eq!((all.stopped, all.applied), (1, true), "{all:?}");
+    assert_eq!(
+        *d.poller.clock.now.lock().unwrap(),
+        Duration::ZERO,
+        "the agent's clock was never stepped"
+    );
+    d.until("the stop ends the task", |d| d.ended(&id)).await;
+    drop(release);
     d.stop().await;
 }
 
@@ -2743,11 +2785,13 @@ async fn a_contained_agent_receives_its_stop_and_halts_without_reconnecting() {
     assert_eq!(w.tap.opened(ChannelPlane::Control), sessions);
     common::write_0640(&bindings, &bound);
     let released = w.snapshot().len();
+    let idle_before = idle_claims(&w);
     w.reload();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !after(&w, released)
-        .iter()
-        .any(|r| r.action == "session.task" && r.outcome.result == "permit")
+    while idle_claims(&w) == idle_before
+        && !after(&w, released)
+            .iter()
+            .any(|r| r.action == "session.task" && r.outcome.result == "permit")
     {
         assert!(
             std::time::Instant::now() < deadline,
@@ -3305,12 +3349,14 @@ async fn an_order_names_the_uid_agent_task_and_run_it_is_for() {
     let d = start(&w, &model);
     d.until("the report", |d| d.ended(&id)).await;
     d.stop().await;
+    let [order] = ordered(&w).try_into().unwrap();
+    let since = order.scope.since;
     let hobis = |task| WorkScope {
         uid: HOBI_UID,
         agent: Some("hobi".into()),
         task: Some(TaskRun { task, run: 1 }),
+        since,
     };
-    let [order] = ordered(&w).try_into().unwrap();
     assert_eq!(order.scope, hobis(id));
     assert_eq!(model.scopes(), [hobis(earlier), hobis(id), hobis(id)]);
 }

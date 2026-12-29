@@ -4784,6 +4784,7 @@ mod tests {
             Deployment {
                 mode: DeploymentMode::LinuxHost,
                 account_source: AccountSource::Userdb,
+                directory_canary: None,
             }
         );
         let without = yaml(false, false);

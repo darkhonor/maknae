@@ -4,7 +4,7 @@
 //! input, output or free text. The relay socket is data plane: the kernel sends `RelayAttach`,
 //! then the credential frame and `LaunchInputsWire` for a fresh order, and the member sends
 //! `RunOutput`. Each frame is a big-endian `u32` length, then exactly that much CBOR.
-use crate::component::{NotStartedCause, ReportText, RuntimeStep};
+use crate::component::{ReportText, RuntimeStep};
 use crate::desired::WorkScope;
 use crate::launch::{InvocationId, LAUNCH_FRAME_MAX};
 use crate::launch_wire::{Framed, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX};
@@ -14,7 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const RELAY_TICKET_LEN: usize = 32;
 /// `RunUp::Order`'s CBOR around its obligation, with both identities present.
-pub const RUN_ORDER_ENVELOPE: usize = 328;
+pub const RUN_ORDER_ENVELOPE: usize = 343;
 pub const RUN_UP_MAX: usize = LAUNCH_FRAME_MAX + RUN_ORDER_ENVELOPE;
 /// `RunDown::Held`'s CBOR around its obligation, with the longest exit and step.
 pub const RUN_DOWN_ENVELOPE: usize = 83;
@@ -138,16 +138,6 @@ pub enum NotStartedStep {
     Other,
 }
 
-impl NotStartedStep {
-    pub fn of(cause: Option<&NotStartedCause>) -> Self {
-        match cause {
-            Some(NotStartedCause::Runtime { step, .. }) => NotStartedStep::Runtime(*step),
-            Some(NotStartedCause::Confine { .. }) => NotStartedStep::Confine,
-            None => NotStartedStep::Other,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum RunDown {
@@ -260,6 +250,7 @@ mod tests {
                 task: crate::TaskId([0xff; 16]),
                 run: u64::MAX,
             }),
+            since: u64::MAX,
         }
     }
 
@@ -268,6 +259,7 @@ mod tests {
             uid: 1000,
             agent: None,
             task: None,
+            since: 0,
         }
     }
 
@@ -636,23 +628,5 @@ mod tests {
             refused.to_string().contains("a 32-byte relay ticket"),
             "{refused}"
         );
-    }
-
-    #[test]
-    fn a_not_started_step_keeps_the_cause_kind_and_drops_its_text() {
-        assert_eq!(
-            NotStartedStep::of(Some(&NotStartedCause::Runtime {
-                step: RuntimeStep::Create,
-                stderr: ReportText::scrub(b"sentinel-874"),
-            })),
-            NotStartedStep::Runtime(RuntimeStep::Create)
-        );
-        assert_eq!(
-            NotStartedStep::of(Some(&NotStartedCause::Confine {
-                reason: ReportText::scrub(b"sentinel-874"),
-            })),
-            NotStartedStep::Confine
-        );
-        assert_eq!(NotStartedStep::of(None), NotStartedStep::Other);
     }
 }

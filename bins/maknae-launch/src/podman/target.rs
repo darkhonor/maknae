@@ -18,13 +18,16 @@ use super::network::{
 use super::probe::cosign_present;
 use super::proxy::{check_listener, proxy_url, signed_proxy};
 use super::render::{
-    global_args, hardened, image_by_digest, render, volume_dirs, Layout, RULESET_FILE, STATUS_FILE,
+    global_args, hardened, image_by_digest, render, volume_dirs, Layout, RULESET_FILE,
 };
 use super::runtime::{
     cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
-use super::seam::{output_within, said, Exec, ExecChild, ExecOutput, ExecSpec, Pipe, Placing};
+use super::seam::{
+    confine_refused, output_passing_within, output_within, said, screened, Bounded, Exec,
+    ExecChild, ExecOutput, ExecSpec, Pipe, Placing,
+};
 use crate::boot::{CONTROLLERS, LAUNCHES, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
@@ -32,13 +35,14 @@ use maknae_config::{LaunchFile, PathGlob, Resolution, RuntimePaths, SiteKey};
 use maknae_confine::{Applied, ConfineRefusal};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
+use maknae_io::filter::ValueFilter;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
-use maknae_io::placement::{Placement, PlacementError};
+use maknae_io::placement::{status_pipe, Placement, PlacementError};
 use maknae_io::program::Program;
 use maknae_io::{Anchor, IoError, IoKind, Zeroizing};
 use maknae_launch_gate::{Cut, CutHandle, ToolOutput};
 use maknae_proto::component::{ReportText, RuntimeStep};
-use maknae_proto::launch::confine::{Forward, PROXY_SOCKET};
+use maknae_proto::launch::confine::{Forward, CONFINE_MISSING, CONFINE_SPEC, PROXY_SOCKET};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::launch_wire::{LaunchRefusalCode, OutputStream};
 use maknae_proto::{WireAttr, WireObligation};
@@ -47,7 +51,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -64,7 +68,6 @@ pub const EXIT_POLL: Duration = Duration::from_millis(100);
 pub const EXIT_WINDOW: Duration = Duration::from_secs(10);
 pub const UNKNOWN_EXIT: i32 = -1;
 pub const EMPTY_FILE: &str = "empty";
-pub const STATUS_READ_MAX: usize = 1024;
 pub const EMPTY_DIR: &str = "empty.d";
 pub const PAUSE_PID: &str = "xdg/libpod/tmp/pause.pid";
 /// With `--tmpdir` set, Podman writes `PAUSE_PID` but no longer creates its directory.
@@ -79,6 +82,8 @@ const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.Exit
 pub trait Proc: Send + Sync {
     fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached>;
     fn mount_devices(&self) -> io::Result<BTreeSet<u64>>;
+    /// Whether descriptor 3 of `pid` is the pipe `pipe` is an end of.
+    fn holds_at_3(&self, pid: u32, pipe: BorrowedFd<'_>) -> io::Result<bool>;
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
     fn pause_alive(&self, pid_file: &Path) -> io::Result<bool>;
     /// Moves the process `pid_file` names into `into`, if its `comm` is one of `comms`.
@@ -112,6 +117,8 @@ mod fake {
         live_pause: bool,
         pause_checked: Mutex<Vec<PathBuf>>,
         devices: Mutex<Option<BTreeSet<u64>>>,
+        at_3: Mutex<Option<bool>>,
+        checked_3: Mutex<Vec<u32>>,
     }
 
     impl Default for RecordingProc {
@@ -135,7 +142,21 @@ mod fake {
                 live_pause: false,
                 pause_checked: Mutex::default(),
                 devices: Mutex::new(Some(BTreeSet::new())),
+                at_3: Mutex::new(Some(true)),
+                checked_3: Mutex::default(),
             }
+        }
+
+        /// What [`Proc::holds_at_3`] answers: `None` fails the read.
+        pub fn set_at_3(&self, held: Option<bool>) {
+            *self.at_3.lock().unwrap_or_else(PoisonError::into_inner) = held;
+        }
+
+        pub fn checked_3(&self) -> Vec<u32> {
+            self.checked_3
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         pub fn set_mount_devices(&self, devices: BTreeSet<u64>) {
@@ -207,6 +228,14 @@ mod fake {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
                 .ok_or_else(|| io::Error::other("sentinel-823-mountinfo"))
+        }
+
+        fn holds_at_3(&self, pid: u32, _: BorrowedFd<'_>) -> io::Result<bool> {
+            recorded(&self.checked_3, pid);
+            self.at_3
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ok_or_else(|| io::Error::other("sentinel-881-fd3"))
         }
 
         fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
@@ -310,15 +339,24 @@ pub async fn drained(killed: &[&dyn CgroupOps]) {
 }
 
 /// After conmon is killed the first rm only records that, and exits non-zero, so a non-zero exit
-/// is tried once more.
-pub async fn rm_retried(exec: &dyn Exec, rm: ExecSpec) -> Result<(), String> {
+/// is tried once more. With `filter`, what it printed is screened before its tail is cut.
+pub async fn rm_retried(
+    exec: &dyn Exec,
+    rm: ExecSpec,
+    filter: Option<&ValueFilter>,
+) -> Result<(), String> {
     let out = match output_within(exec, rm.clone(), RM_TIMEOUT).await {
         Ok(out) if out.code.is_some_and(|code| code != 0) => {
             output_within(exec, rm, RM_TIMEOUT).await
         }
         first => first,
     };
-    said(out)
+    said(out.map(|mut out| {
+        if let Some(filter) = filter {
+            out.stderr = screened(filter, &out.stderr).into_bytes();
+        }
+        out
+    }))
 }
 
 pub async fn ran_within(exec: &dyn Exec, spec: ExecSpec) -> Result<(), String> {
@@ -521,6 +559,7 @@ struct Launch {
     child: Option<Box<dyn ExecChild>>,
     network: Option<String>,
     relay: Option<Box<dyn ExecChild>>,
+    status: Option<std::fs::File>,
 }
 
 fn not_cut(cut: &CutHandle) -> Result<(), TargetError> {
@@ -585,6 +624,7 @@ struct Runner {
     name: String,
     dirs: SpawnDirs,
     globals: Vec<OsString>,
+    filter: ValueFilter,
 }
 
 impl Runner {
@@ -610,14 +650,36 @@ impl Runner {
         step: RuntimeStep,
         spec: ExecSpec,
     ) -> Result<ExecOutput, TargetError> {
+        self.ran(cut, step, output_within(&*self.exec, spec, STEP_TIMEOUT))
+            .await
+    }
+
+    /// [`Runner::run`], with `pass` as the runtime's descriptor 3.
+    async fn run_passing(
+        &self,
+        cut: &CutHandle,
+        step: RuntimeStep,
+        spec: ExecSpec,
+        pass: OwnedFd,
+    ) -> Result<ExecOutput, TargetError> {
+        let run = output_passing_within(&*self.exec, spec, pass, STEP_TIMEOUT);
+        self.ran(cut, step, run).await
+    }
+
+    async fn ran(
+        &self,
+        cut: &CutHandle,
+        step: RuntimeStep,
+        run: impl std::future::Future<Output = Result<ExecOutput, Bounded>>,
+    ) -> Result<ExecOutput, TargetError> {
         tokio::select! {
             biased;
             _ = cut.wait() => Err(TargetError::Stopped),
-            out = output_within(&*self.exec, spec, STEP_TIMEOUT) => match out {
+            out = run => match out {
                 Ok(out) if out.success() => Ok(out),
                 Ok(out) => Err(TargetError::Runtime {
                     step,
-                    stderr: ReportText::from_tail(&out.stderr),
+                    stderr: ReportText::from_tail(screened(&self.filter, &out.stderr).as_bytes()),
                 }),
                 Err(_) => Err(TargetError::runtime(step)),
             },
@@ -658,37 +720,33 @@ impl Runner {
 }
 
 impl Launch {
-    /// After exit 122, the reason `maknae-confine` wrote to the status file; an empty file, one
-    /// over [`STATUS_READ_MAX`], one that cannot be read, or no status channel is the tool's own
-    /// exit.
-    fn confine_refusal(&mut self) -> Option<TargetError> {
-        if !self.layout.status {
-            return None;
-        }
-        let read = self
-            .dirs
-            .as_mut()
-            .ok_or(PlacementError::Io(IoError::EmptyRemainder))
-            .and_then(|d| d.run.read_head(Path::new(STATUS_FILE), STATUS_READ_MAX));
-        let reason = match read {
-            Ok(head) if head.is_empty() => return None,
-            Err(PlacementError::Io(IoError::TargetTooLarge { actual, .. })) => {
-                (self.say)(&format!(
-                    "maknae-launch: launch {}: its confine status is {actual} bytes, over the {STATUS_READ_MAX} the helper reads; read as empty",
-                    self.podman.name.trim_start_matches("maknae-")
-                ));
-                return None;
-            }
-            Ok(head) => ReportText::scrub(head.strip_suffix(b"\n").unwrap_or(&head)),
-            Err(e) => {
-                (self.say)(&format!(
-                    "maknae-launch: launch {}: its confine status cannot be read ({e}); read as the tool's own exit",
-                    self.podman.name.trim_start_matches("maknae-")
-                ));
-                return None;
-            }
+    /// The class byte `maknae-confine` wrote to its status pipe, read without waiting, with
+    /// confine's own text from `capture` journaled. Only `maknae-confine` holds the write end,
+    /// so any byte is a refusal, whatever the exit; no byte leaves the exit as it is.
+    fn confine_refusal(&mut self, capture: Option<&Capture>) -> Option<TargetError> {
+        let mut byte = [0u8; 1];
+        let read = self.status.as_mut().map(|p| io::Read::read(p, &mut byte));
+        let class = match (read, byte[0]) {
+            (Some(Ok(1)), CONFINE_SPEC) => "spec",
+            (Some(Ok(1)), CONFINE_MISSING) => "missing",
+            (Some(Ok(1)), _) => "unknown",
+            _ => return None,
         };
-        Some(TargetError::Confine { reason })
+        let held = capture.map(Capture::held);
+        let (stderr, cut) = held
+            .as_ref()
+            .map_or((&[][..], false), |o| (o.stderr.as_slice(), o.cut));
+        let hex = self.podman.name.trim_start_matches("maknae-");
+        (self.say)(&confine_refused(
+            hex,
+            class,
+            stderr,
+            cut,
+            &self.podman.filter,
+        ));
+        Some(TargetError::Confine {
+            reason: ReportText::scrub(class.as_bytes()),
+        })
     }
 
     /// Returns only once the launch's cgroup is empty. A [`Cut::Isolated`] launch, or one that
@@ -727,7 +785,7 @@ impl Launch {
         let mut not_removed = None;
         if self.created {
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
-            not_removed = rm_retried(&*p.teardown, rm).await.err();
+            not_removed = rm_retried(&*p.teardown, rm, Some(&p.filter)).await.err();
             self.created = false;
         }
         if let Some(network) = self.network.take() {
@@ -755,10 +813,10 @@ impl Launch {
                 true => "; its store is kept for the runner's next start",
                 false => "",
             };
-            (self.say)(&format!(
+            (self.say)(&self.podman.filter.redact_text(&format!(
                 "maknae-launch: launch {}: the container was not removed: podman rm {failed}{store}",
                 p.name.trim_start_matches("maknae-")
-            ));
+            )));
         }
         if let Some(cgroup) = self.cgroup.take() {
             let _ = cgroup.remove_subtree();
@@ -825,6 +883,10 @@ impl Capture {
         }
     }
 
+    fn held(&self) -> std::sync::MutexGuard<'_, ToolOutput> {
+        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn taken(&self) -> ToolOutput {
         std::mem::replace(
             &mut *self.output.lock().unwrap_or_else(PoisonError::into_inner),
@@ -855,12 +917,12 @@ impl Running for Started {
             if let Some(capture) = &mut self.capture {
                 capture.drained().await;
             }
-            let exit = match self.launch.podman.exit().await {
-                Ok(code) if code == i32::from(maknae_confine::REFUSED) => {
-                    self.launch.confine_refusal().map_or(Ok(code), Err)
-                }
-                exit => exit,
+            let exit = self.launch.podman.exit().await;
+            let exit = match self.launch.confine_refusal(self.capture.as_ref()) {
+                Some(refused) => Err(refused),
+                None => exit,
             };
+            let exit = exit.map_err(|e| e.redacted(&self.launch.podman.filter));
             if exit.is_err() {
                 self.capture = None;
             }
@@ -1004,6 +1066,7 @@ struct Pulling<'a> {
     dir: &'a Path,
     cgroup: &'a mut Option<Box<dyn CgroupOps>>,
     hex: &'a str,
+    filter: &'a ValueFilter,
 }
 
 async fn ready(relay: &mut Box<dyn ExecChild>, cut: &CutHandle) -> Result<(), TargetError> {
@@ -1029,7 +1092,12 @@ async fn ended(relay: Option<Box<dyn ExecChild>>, say: fn(&str), dir: &Path) {
 }
 
 impl<L: LaunchLayout> Podman<L> {
-    fn launch(&self, hex: &str, cut: &CutHandle) -> Result<Launch, TargetError> {
+    fn launch(&self, req: &LaunchRequest<'_>, hex: &str) -> Result<Launch, TargetError> {
+        let filter = req
+            .credentials
+            .credentials()
+            .journal_filter()
+            .map_err(|_| TargetError::Refused(LaunchRefusalCode::Credentials))?;
         let dir = self.layout.launch_dir(hex);
         let cgroup_parent = format!(
             "{}/{}",
@@ -1038,13 +1106,14 @@ impl<L: LaunchLayout> Podman<L> {
         );
         let layout = self.layout.layout(hex, cgroup_parent, self.confine.clone());
         Ok(Launch {
-            cut: cut.clone(),
+            cut: req.admitted.cut.clone(),
             podman: Runner {
                 exec: Arc::clone(&self.exec),
                 teardown: Arc::clone(&self.exec),
                 name: format!("maknae-{hex}"),
                 dirs: SpawnDirs::within(&dir),
                 globals: global_args(&layout).map_err(|_| TargetError::Render)?,
+                filter,
             },
             proc: Arc::clone(&self.proc),
             layout,
@@ -1057,6 +1126,7 @@ impl<L: LaunchLayout> Podman<L> {
             child: None,
             network: None,
             relay: None,
+            status: None,
         })
     }
 
@@ -1275,7 +1345,12 @@ impl<L: LaunchLayout> Podman<L> {
         let credentials = req.credentials.credentials();
         let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
         let cut = &req.admitted.cut;
-        let Pulling { dir, cgroup, hex } = pulling;
+        let Pulling {
+            dir,
+            cgroup,
+            hex,
+            filter,
+        } = pulling;
         let _held = match self.layout.pull_lock() {
             Some(lock) => Some(tokio::select! {
                 biased;
@@ -1310,6 +1385,7 @@ impl<L: LaunchLayout> Podman<L> {
                     req,
                     resolution,
                     &proxy_url(pull.addr, identity)?,
+                    filter,
                 )
                 .await
             }
@@ -1346,6 +1422,7 @@ impl<L: LaunchLayout> Podman<L> {
         req: &LaunchRequest<'_>,
         resolution: &Resolution,
         url: &Zeroizing<String>,
+        filter: &ValueFilter,
     ) -> Result<(), TargetError> {
         let image_ref = Self::image_ref(req.signed)?;
         let credentials = req.credentials.credentials();
@@ -1367,6 +1444,7 @@ impl<L: LaunchLayout> Podman<L> {
             proxy: url,
             checks,
             keys: &keys,
+            filter,
             #[cfg(feature = "test-support")]
             plain_http: self.switches.plain_http().is_some(),
         };
@@ -1402,7 +1480,7 @@ impl<L: LaunchLayout> Podman<L> {
         };
         let hex = req.admitted.invocation.to_hex();
         for line in said {
-            (self.say)(&format!("maknae-launch: launch {hex}: {line}"));
+            (self.say)(&filter.redact_text(&format!("maknae-launch: launch {hex}: {line}")));
         }
         let cleared = match login {
             Some(_) => Self::deauthorize(placement),
@@ -1417,7 +1495,7 @@ impl<L: LaunchLayout> Podman<L> {
         site: &LaunchFile,
         signed: &WireObligation,
         hex: &str,
-    ) -> Result<(Vec<u8>, bool), TargetError> {
+    ) -> Result<Vec<u8>, TargetError> {
         let proxied = Self::proxied(signed)?;
         let forward = (proxied && self.layout.route() == Route::Socket).then(|| Forward {
             listen_port: RELAY_PORT,
@@ -1432,7 +1510,6 @@ impl<L: LaunchLayout> Podman<L> {
         let abi = (self.landlock_abi)()
             .map_err(|e| refused(format!("the kernel's Landlock ABI cannot be read: {e}")))?;
         spec.abi_floor = abi;
-        spec.status = abi >= maknae_confine::TRUNCATE.1;
         match maknae_confine::plan(&spec, abi) {
             Ok(Applied::Full) => {}
             Ok(Applied::Recorded { missing, abi }) => (self.say)(&format!(
@@ -1445,13 +1522,7 @@ impl<L: LaunchLayout> Podman<L> {
                 )))
             }
         }
-        if !spec.status {
-            (self.say)(&format!(
-                "maknae-launch: launch {hex}: this kernel's Landlock ABI {abi} does not cover the confine status file, so its status channel is off and an exit 122 is the tool's own"
-            ));
-        }
-        let ruleset = maknae_confine::encode(&spec).map_err(|e| refused(e.to_string()))?;
-        Ok((ruleset, spec.status))
+        maknae_confine::encode(&spec).map_err(|e| refused(e.to_string()))
     }
 
     fn proxied(signed: &WireObligation) -> Result<bool, TargetError> {
@@ -1660,8 +1731,7 @@ impl<L: LaunchLayout> Podman<L> {
         for warning in launch_warnings(&site) {
             eprintln!("maknae-launch: warning: {warning}");
         }
-        let (ruleset, status) = self.ruleset(&site, req.signed, hex)?;
-        launch.layout.status = status;
+        let ruleset = self.ruleset(&site, req.signed, hex)?;
         self.at(Step::DropIn, cut).await?;
         let drop_ins = DropIns {
             dir: &self.drop_ins,
@@ -1690,6 +1760,7 @@ impl<L: LaunchLayout> Podman<L> {
             dir: &launch.dir,
             cgroup: &mut launch.cgroup,
             hex,
+            filter: &launch.podman.filter,
         };
         self.image(&site, pulling, placement, req, &resolution)
             .await?;
@@ -1726,11 +1797,6 @@ impl<L: LaunchLayout> Podman<L> {
         placement
             .add_read_only_file(Path::new(RULESET_FILE), &ruleset)
             .map_err(|_| TargetError::Placement)?;
-        if status {
-            placement
-                .add_writable_file(Path::new(STATUS_FILE))
-                .map_err(|_| TargetError::Placement)?;
-        }
         let view = placement.view();
         self.at(Step::Render, cut).await?;
         self.workspace_held(req)?;
@@ -1778,9 +1844,13 @@ impl<L: LaunchLayout> Podman<L> {
             .enable_controllers(&CONTROLLERS)
             .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?;
         self.at(Step::Init, cut).await?;
+        let (read, write) = status_pipe().map_err(|_| TargetError::runtime(RuntimeStep::Init))?;
+        launch.status = Some(read.into());
         let podman = &launch.podman;
+        let mut init = podman.spec(&["init", &podman.name]);
+        init.env.push(("LISTEN_FDS", "1".into()));
         podman
-            .run(cut, RuntimeStep::Init, podman.spec(&["init", &podman.name]))
+            .run_passing(cut, RuntimeStep::Init, init, write)
             .await?;
         self.conmon(launch)?;
         self.at(Step::Relay, cut).await?;
@@ -1797,6 +1867,7 @@ impl<L: LaunchLayout> Podman<L> {
         }
         self.at(Step::Pid, cut).await?;
         let pid = launch.podman.pid(cut).await?;
+        self.status_at_3(launch, hex, pid)?;
         let host = self.proc.mount_devices().map_err(|e| {
             (self.say)(&format!(
                 "maknae-launch: launch {hex} refused: the mount table cannot be read: {e}"
@@ -1834,6 +1905,27 @@ impl<L: LaunchLayout> Podman<L> {
     }
 }
 
+impl<L: LaunchLayout> Podman<L> {
+    /// Refuses at init unless the container's first process holds the launch's status pipe at
+    /// descriptor 3, without which a confine refusal would read as the tool's own exit.
+    fn status_at_3(&self, launch: &Launch, hex: &str, pid: u32) -> Result<(), TargetError> {
+        let why = match launch
+            .status
+            .as_ref()
+            .map(|s| self.proc.holds_at_3(pid, s.as_fd()))
+        {
+            Some(Ok(true)) => return Ok(()),
+            Some(Ok(false)) => "is not its status pipe".to_owned(),
+            Some(Err(e)) => format!("cannot be read: {e}"),
+            None => "has no status pipe to hold".to_owned(),
+        };
+        (self.say)(&format!(
+            "maknae-launch: launch {hex} refused: descriptor 3 of its first process {why}"
+        ));
+        Err(TargetError::runtime(RuntimeStep::Init))
+    }
+}
+
 fn as_resolved(image_ref: &str, resolution: &Resolution) -> Result<(), TargetError> {
     match image_ref.split_once('/') {
         Some((registry, _)) if registry == resolution.registry => Ok(()),
@@ -1848,7 +1940,7 @@ impl<L: LaunchLayout> Target for Podman<L> {
     ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
         Box::pin(async move {
             let hex = req.admitted.invocation.to_hex();
-            let mut launch = self.launch(&hex, &req.admitted.cut)?;
+            let mut launch = self.launch(&req, &hex)?;
             match self.steps(&mut launch, &hex, &req).await {
                 Ok(capture) => Ok(Box::new(Started {
                     launch,
@@ -1856,7 +1948,7 @@ impl<L: LaunchLayout> Target for Podman<L> {
                 }) as Box<dyn Running>),
                 Err(e) => {
                     launch.end().await;
-                    Err(e)
+                    Err(e.redacted(&launch.podman.filter))
                 }
             }
         })
@@ -1882,9 +1974,8 @@ mod tests {
     use maknae_launch_gate::suite::{rig, Rig};
     use maknae_launch_gate::LaunchExit;
     use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
-    use maknae_proto::component::REPORT_TEXT_MAX;
     use maknae_proto::launch::confine::{LandlockMode, RulesetSpec};
-    use maknae_proto::launch::confine::{CONFINE_PATH, RULESET_PATH, STATUS_PATH};
+    use maknae_proto::launch::confine::{CONFINE_PATH, RULESET_PATH};
     use maknae_proto::launch::VIA_PROXY;
     use maknae_proto::launch_wire::LaunchRefusalCode;
     use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
@@ -2521,6 +2612,11 @@ mod tests {
                 "verify-attestation" => {
                     assert_eq!(call.env, crate::podman::conf::cosign_env(&dirs, &url))
                 }
+                "init" => {
+                    let mut env = spawn_env(&dirs);
+                    env.push(("LISTEN_FDS", "1".into()));
+                    assert_eq!(call.env, env);
+                }
                 _ => assert_eq!(call.env, spawn_env(&dirs)),
             }
             match verb(&call).as_str() {
@@ -2605,7 +2701,6 @@ mod tests {
             PathBuf::from(CONTAINER_HOME),
             PathBuf::from(CONTAINER_CREDENTIALS),
             PathBuf::from(RULESET_PATH),
-            PathBuf::from(STATUS_PATH),
             PathBuf::from(CONFINE_PATH),
             PathBuf::from("/tmp"),
             b.ws.clone(),
@@ -2959,6 +3054,27 @@ mod tests {
             }
         );
         assert_eq!(want.len(), 512);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_text_is_screened_before_its_tail_is_cut() {
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let b = bench();
+        let mut said = vec![b'b'; 100];
+        said.extend_from_slice(TOKEN);
+        said.extend_from_slice(&[b'y'; REPORT_TEXT_MAX - 4]);
+        b.printed.lock().unwrap().push(("create", Vec::new(), said));
+        *b.fail.lock().unwrap() = Some("create");
+        let r = b.request(&[], true);
+        let want = format!("ted>{}", "y".repeat(REPORT_TEXT_MAX - 4));
+        assert!(!want.contains("oken"));
+        assert_eq!(
+            refused(&b, &r).await,
+            TargetError::Runtime {
+                step: RuntimeStep::Create,
+                stderr: ReportText::from_tail(want.as_bytes()),
+            }
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3530,7 +3646,6 @@ mod tests {
             let placed = maknae_confine::decode(&std::fs::read(&at).unwrap()).unwrap();
             let want = RulesetSpec {
                 abi_floor: 6,
-                status: true,
                 ..compile(&r.signed, LandlockMode::Required, proxied, None).unwrap()
             };
             assert_eq!(placed, want);
@@ -3543,97 +3658,75 @@ mod tests {
         }
     }
 
+    /// The descriptor the bench's `init` was passed, which a test writes as `maknae-confine`.
+    fn status_writer(b: &Bench) -> std::fs::File {
+        let mut passes = b.exec.passes();
+        assert_eq!(passes.len(), 1);
+        std::fs::File::from(passes.remove(0).1)
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn the_status_file_is_placed_empty_and_bound_writable_under_maknae() {
+    async fn init_is_given_the_write_end_and_listen_fds() {
         let mut b = bench();
         b.id = 88;
         let r = b.request(&[], false);
         let _running = b.start(&r).await.unwrap();
-        let at = b.dir().join(STATUS_FILE);
-        let held = std::fs::symlink_metadata(&at).unwrap();
-        assert!(held.is_file());
-        assert_eq!(held.len(), 0);
-        assert_eq!(held.permissions().mode() & 0o777, 0o600);
-        assert_eq!(held.uid(), maknae_io::effective_uid());
-        let create = b.call("create").args;
-        assert_eq!(mounts_of(&create)[Path::new(STATUS_PATH)], at);
-        let bind = format!(
-            "--volume={}:{STATUS_PATH}:rw,noexec,nosuid,nodev",
-            at.display()
+        let passes = b.exec.passes();
+        let passed: Vec<String> = passes.iter().map(|(spec, _)| verb(spec)).collect();
+        assert_eq!(passed, ["init"]);
+        let (init, write) = &passes[0];
+        let listen: Vec<_> = init
+            .env
+            .iter()
+            .filter(|(k, _)| k.starts_with("LISTEN_"))
+            .collect();
+        assert_eq!(listen, [&("LISTEN_FDS", OsString::from("1"))]);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(write);
+        let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+        assert!(link.to_string_lossy().starts_with("pipe:"), "{link:?}");
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).unwrap();
+        assert_eq!(
+            u32::from_str_radix(flags.trim(), 8).unwrap() & 0o3,
+            0o1,
+            "{info}"
         );
-        assert!(create.contains(&OsString::from(bind)));
+        for spec in b.exec.calls() {
+            if verb(&spec) != "init" {
+                assert!(
+                    !spec.env.iter().any(|(k, _)| k.starts_with("LISTEN_")),
+                    "{}",
+                    verb(&spec)
+                );
+            }
+        }
+        let create = b.call("create").args;
+        assert!(!create
+            .iter()
+            .any(|a| a.to_string_lossy().contains("/.maknae/status")));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn below_landlock_abi_3_the_status_channel_is_off() {
-        type Abi = fn() -> io::Result<u32>;
-        let off: [(Abi, u32, u8); 2] = [(|| Ok(0), 0, 91), (|| Ok(2), 2, 92)];
-        for (stub, abi, id) in off {
+    async fn exit_122_with_a_class_byte_ends_not_started_confine() {
+        for (id, byte, class) in [(92, CONFINE_SPEC, "spec"), (93, CONFINE_MISSING, "missing")] {
             let mut b = bench();
             b.id = id;
-            b.podman.landlock_abi = stub;
-            b.site().landlock = LandlockMode::Recorded;
-            let r = b.request(&[], false);
+            b.printed.lock().unwrap().push((
+                "start",
+                Vec::new(),
+                b"maknae-confine: sentinel-881-why sentinel-807-token\n".to_vec(),
+            ));
+            let r = b.request(&[], true);
             let mut running = b.start(&r).await.unwrap();
-            let at = b.dir().join(STATUS_FILE);
-            assert!(std::fs::symlink_metadata(&at).is_err(), "{abi}");
-            let placed = std::fs::read(b.dir().join(RULESET_FILE)).unwrap();
-            assert!(!maknae_confine::decode(&placed).unwrap().status, "{abi}");
-            let create = b.call("create").args;
-            assert!(!mounts_of(&create).contains_key(Path::new(STATUS_PATH)));
-            assert!(!create
-                .iter()
-                .any(|a| a.to_string_lossy().contains(STATUS_PATH)));
-            let line = format!(
-                "maknae-launch: launch {}: this kernel's Landlock ABI {abi} does not cover the confine status file, so its status channel is off and an exit 122 is the tool's own",
-                b.hex()
-            );
-            assert!(SAID.lock().unwrap().contains(&line), "{abi}");
-            std::fs::write(&at, b"sentinel-848-untrusted\n").unwrap();
-            *b.state.lock().unwrap() = "exited false 122\n";
-            assert_eq!(running.wait().await, Ok(122), "{abi}");
-            b.assert_ended();
-        }
-        let mut b = bench();
-        b.id = 93;
-        b.podman.landlock_abi = || Ok(3);
-        b.site().landlock = LandlockMode::Recorded;
-        let r = b.request(&[], false);
-        let _running = b.start(&r).await.unwrap();
-        assert!(b.dir().join(STATUS_FILE).is_file());
-        let placed = std::fs::read(b.dir().join(RULESET_FILE)).unwrap();
-        assert!(maknae_confine::decode(&placed).unwrap().status);
-        let create = b.call("create").args;
-        assert!(mounts_of(&create).contains_key(Path::new(STATUS_PATH)));
-        let hex = b.hex();
-        assert!(!SAID
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.contains(&hex) && l.contains("status channel")));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_non_empty_status_file_ends_not_started_confine() {
-        let reason = "this kernel's Landlock ABI 3 lacks tcp, which the ruleset requires";
-        let cases: [(&[u8], &str); 3] = [
-            (b"sentinel-848-refused\n", "sentinel-848-refused"),
-            (b"sentinel-848-\x1b[31m\n", "sentinel-848-\u{fffd}[31m"),
-            (b"no newline", "no newline"),
-        ];
-        for (written, want) in cases {
-            let b = bench();
-            let r = b.request(&[], false);
-            let mut running = b.start(&r).await.unwrap();
-            std::fs::write(b.dir().join(STATUS_FILE), written).unwrap();
+            io::Write::write_all(&mut status_writer(&b), &[byte]).unwrap();
             *b.state.lock().unwrap() = "exited false 122\n";
             let got = running.wait().await;
             assert_eq!(
                 got,
                 Err(TargetError::Confine {
-                    reason: ReportText::scrub(want.as_bytes())
+                    reason: ReportText::scrub(class.as_bytes())
                 }),
-                "{written:?}"
+                "{class}"
             );
             assert_eq!(
                 got.unwrap_err().exit(),
@@ -3641,88 +3734,91 @@ mod tests {
             );
             assert_eq!(running.output(), ToolOutput::empty());
             b.assert_ended();
+            let hex = b.hex();
+            let said: Vec<String> = SAID
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(&hex))
+                .cloned()
+                .collect();
+            assert_eq!(
+                said,
+                [format!(
+                    "maknae-launch: launch {hex}: maknae-confine refused to start the tool ({class}): maknae-confine: sentinel-881-why <redacted>"
+                )]
+            );
         }
-        let b = bench();
-        let r = b.request(&[], false);
-        let mut running = b.start(&r).await.unwrap();
-        let mut long = format!("{reason} ").repeat(10).into_bytes();
-        long.push(b'\n');
-        assert!((REPORT_TEXT_MAX..STATUS_READ_MAX).contains(&long.len()));
-        std::fs::write(b.dir().join(STATUS_FILE), &long).unwrap();
-        *b.state.lock().unwrap() = "exited false 122\n";
-        let Err(TargetError::Confine { reason: got }) = running.wait().await else {
-            panic!("a long status is still a confine refusal");
-        };
-        assert_eq!(got, ReportText::scrub(&long[..long.len() - 1]));
-        assert_eq!(got.as_str().len(), REPORT_TEXT_MAX);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_oversize_status_file_is_the_tools_own_exit() {
+    async fn a_class_byte_is_a_refusal_whatever_the_exit_says() {
+        for (id, state, fail) in [
+            (94, "exited false 7\n", None),
+            (95, "exited false 122\n", Some("inspect")),
+            (96, "exited true 137\n", None),
+        ] {
+            let mut b = bench();
+            b.id = id;
+            let r = b.request(&[], false);
+            let mut running = b.start(&r).await.unwrap();
+            io::Write::write_all(&mut status_writer(&b), &[CONFINE_SPEC]).unwrap();
+            *b.state.lock().unwrap() = state;
+            if fail.is_some() {
+                *b.pids.lock().unwrap() = vec![];
+                *b.fail.lock().unwrap() = fail;
+            }
+            assert_eq!(
+                running.wait().await,
+                Err(TargetError::Confine {
+                    reason: ReportText::scrub(b"spec")
+                }),
+                "{state:?} {fail:?}"
+            );
+            b.assert_ended();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_122_with_an_empty_pipe_is_the_tools_own_exit() {
         let mut b = bench();
         b.id = 89;
+        b.printed.lock().unwrap().push((
+            "start",
+            Vec::new(),
+            b"sentinel-881-the-tools-own\n".to_vec(),
+        ));
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
-        std::fs::write(b.dir().join(STATUS_FILE), vec![b'x'; STATUS_READ_MAX]).unwrap();
-        *b.state.lock().unwrap() = "exited false 122\n";
-        let Err(TargetError::Confine { .. }) = running.wait().await else {
-            panic!("a status at the read bound is a confine refusal");
-        };
-        let hex = b.hex();
-        assert!(!SAID.lock().unwrap().iter().any(|l| l.contains(&hex)));
-        let mut b = bench();
-        b.id = 90;
-        let r = b.request(&[], false);
-        let mut running = b.start(&r).await.unwrap();
-        let over = STATUS_READ_MAX + 1;
-        std::fs::write(b.dir().join(STATUS_FILE), vec![b'x'; over]).unwrap();
+        drop(status_writer(&b));
         *b.state.lock().unwrap() = "exited false 122\n";
         assert_eq!(running.wait().await, Ok(122));
-        b.assert_ended();
-        let line = format!(
-            "maknae-launch: launch {}: its confine status is {over} bytes, over the {STATUS_READ_MAX} the helper reads; read as empty",
-            b.hex()
+        assert_eq!(
+            running.output().stderr.as_slice(),
+            b"sentinel-881-the-tools-own\n"
         );
+        b.assert_ended();
         let hex = b.hex();
-        let said: Vec<String> = SAID
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|l| l.contains(&hex))
-            .cloned()
-            .collect();
-        assert_eq!(said, [line]);
+        assert!(!SAID.lock().unwrap().iter().any(|l| l.contains(&hex)));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exit_122_with_an_empty_status_file_is_the_tools_own_exit() {
-        let b = bench();
-        let r = b.request(&[], false);
-        let mut running = b.start(&r).await.unwrap();
-        *b.state.lock().unwrap() = "exited false 122\n";
-        assert_eq!(running.wait().await, Ok(122));
-        b.assert_ended();
-        let b = bench();
-        let r = b.request(&[], false);
-        let mut running = b.start(&r).await.unwrap();
-        std::fs::write(b.dir().join(STATUS_FILE), b"sentinel-848-written\n").unwrap();
-        *b.state.lock().unwrap() = "exited false 7\n";
-        assert_eq!(
-            running.wait().await,
-            Ok(7),
-            "only exit 122 reads the status"
-        );
-        b.assert_ended();
+    async fn a_byte_no_class_names_is_a_refusal_of_its_own_class() {
         let mut b = bench();
-        b.id = 94;
+        b.id = 90;
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("start", Vec::new(), b"sentinel-881-unnamed\n".to_vec()));
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
-        std::fs::remove_file(b.dir().join(STATUS_FILE)).unwrap();
-        *b.state.lock().unwrap() = "exited false 122\n";
+        io::Write::write_all(&mut status_writer(&b), b"x").unwrap();
+        *b.state.lock().unwrap() = "exited false 0\n";
         assert_eq!(
             running.wait().await,
-            Ok(122),
-            "an unreadable status after exit 122 is the tool's own exit"
+            Err(TargetError::Confine {
+                reason: ReportText::scrub(b"unknown")
+            })
         );
         b.assert_ended();
         let hex = b.hex();
@@ -3733,13 +3829,42 @@ mod tests {
             .filter(|l| l.contains(&hex))
             .cloned()
             .collect();
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(
-            said[0].starts_with(&format!(
-                "maknae-launch: launch {hex}: its confine status cannot be read ("
-            )) && said[0].ends_with("); read as the tool's own exit"),
-            "{said:?}"
+        assert_eq!(
+            said,
+            [format!(
+                "maknae-launch: launch {hex}: maknae-confine refused to start the tool (unknown): sentinel-881-unnamed"
+            )]
         );
+    }
+
+    #[test]
+    fn the_reader_returns_while_the_write_end_is_still_held() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut b = bench();
+                b.id = 91;
+                let r = b.request(&[], false);
+                let mut running = b.start(&r).await.unwrap();
+                let held = status_writer(&b);
+                *b.state.lock().unwrap() = "exited false 122\n";
+                tx.send(running.wait().await).unwrap();
+                b.assert_ended();
+                drop(held);
+            });
+        });
+        let got = rx.recv_timeout(Duration::from_secs(30));
+        assert_eq!(
+            got,
+            Ok(Ok(122)),
+            "the read waited for the write end to close"
+        );
+        reader.join().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -3788,6 +3913,33 @@ mod tests {
             b.hex()
         );
         assert!(SAID.lock().unwrap().contains(&line), "{line}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_process_without_the_status_pipe_at_3_does_not_start() {
+        let b = bench();
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(b.proc.checked_3(), [4242]);
+        running.kill().await;
+        b.assert_ended();
+        for (held, why) in [
+            (Some(false), "is not its status pipe"),
+            (None, "cannot be read: sentinel-881-fd3"),
+        ] {
+            let b = bench();
+            b.proc.set_at_3(held);
+            let r = b.request(&[], true);
+            assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Init));
+            assert!(b.verbs().iter().any(|v| v == "init"));
+            assert!(!b.verbs().iter().any(|v| v == "start"));
+            b.assert_ended();
+            let line = format!(
+                "maknae-launch: launch {} refused: descriptor 3 of its first process {why}",
+                b.hex()
+            );
+            assert!(SAID.lock().unwrap().contains(&line), "{line}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -5952,6 +6104,115 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_credential_value_podman_quotes_is_redacted_in_the_journal() {
+        for (verb, line) in [
+            ("pull", ": podman pull with "),
+            ("rm", ": the container was not removed: podman rm "),
+        ] {
+            let b = bench();
+            let r = b.request(&[], true);
+            b.printed.lock().unwrap().push((
+                verb,
+                Vec::new(),
+                b"Error: sentinel-807-token refused\n".to_vec(),
+            ));
+            *b.fail.lock().unwrap() = Some(verb);
+            match b.start(&r).await {
+                Ok(mut running) => running.kill().await,
+                Err(e) => assert_eq!(e, TargetError::Image, "{verb}"),
+            }
+            let said = said_for(&b.hex());
+            assert!(
+                said.iter()
+                    .any(|l| l.contains(line)
+                        && l.ends_with("exited 125: Error: <redacted> refused")),
+                "{verb}: {said:?}"
+            );
+            assert!(
+                !said.iter().any(|l| l.contains("sentinel-807-token")),
+                "{verb}: {said:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_image_pull_login_podman_quotes_is_redacted_in_the_journal() {
+        use base64::Engine;
+        let b = bench();
+        let r = b.request(
+            &[
+                (tool_launch::IMAGE_CREDENTIAL, s("hub-robot")),
+                (
+                    tool_launch::IMAGE_CREDENTIAL_DELIVERY,
+                    WireAttr::Set(vec![tool_launch::PULL.into()]),
+                ),
+            ],
+            false,
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(IMAGE_PULL);
+        let quoted =
+            format!("Error: auth {encoded} for robot:sentinel-808-image, sentinel-808-image\n");
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("pull", Vec::new(), quoted.into_bytes()));
+        *b.fail.lock().unwrap() = Some("pull");
+        assert_eq!(b.start(&r).await.err(), Some(TargetError::Image));
+        let said = said_for(&b.hex());
+        assert!(
+            said.iter()
+                .any(|l| l.ends_with("Error: auth <redacted> for <redacted>, <redacted>")),
+            "{said:?}"
+        );
+        assert!(
+            !said
+                .iter()
+                .any(|l| l.contains("sentinel-808") || l.contains(&encoded[..16])),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_rm_is_screened_before_its_tail_is_cut() {
+        use maknae_proto::component::REPORT_TEXT_MAX;
+        let b = bench();
+        let r = b.request(&[], true);
+        let mut said = vec![b'b'; 100];
+        said.extend_from_slice(TOKEN);
+        said.extend_from_slice(&[b'y'; REPORT_TEXT_MAX - 4]);
+        b.printed.lock().unwrap().push(("rm", Vec::new(), said));
+        *b.fail.lock().unwrap() = Some("rm");
+        let mut running = b.start(&r).await.unwrap();
+        running.kill().await;
+        let want = format!(
+            ": the container was not removed: podman rm exited 125: ted>{}",
+            "y".repeat(REPORT_TEXT_MAX - 4)
+        );
+        let said = said_for(&b.hex());
+        assert!(said.iter().any(|l| l.ends_with(&want)), "{said:?}");
+        assert!(!said.iter().any(|l| l.contains("oken")), "{said:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_value_is_redacted_from_the_error_the_target_returns() {
+        let b = bench();
+        let r = b.request(&[], true);
+        b.printed.lock().unwrap().push((
+            "create",
+            Vec::new(),
+            b"Error: sentinel-807-token refused".to_vec(),
+        ));
+        *b.fail.lock().unwrap() = Some("create");
+        assert_eq!(
+            refused(&b, &r).await,
+            TargetError::Runtime {
+                step: RuntimeStep::Create,
+                stderr: ReportText::scrub(b"Error: <redacted> refused"),
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rootful_teardown_whose_rm_succeeds_removes_both_trees() {
         let f = rootful_bench(136);
         let b = &f.b;
@@ -6365,7 +6626,7 @@ mod tests {
         assert!(!b.verbs().iter().any(|v| v == "start"));
         b.assert_ended();
         type Swap = fn(&Rootful) -> (PathBuf, PathBuf);
-        let swaps: [(&str, Swap, bool); 4] = [
+        let swaps: [(&str, Swap, bool); 3] = [
             (
                 "workspace",
                 |f| (f.b.ws.clone(), f.b.rig.work_dir("elsewhere")),
@@ -6379,11 +6640,6 @@ mod tests {
             (
                 "ruleset",
                 |f| (RULESET_PATH.into(), f.b.dir().join(EMPTY_FILE)),
-                false,
-            ),
-            (
-                "status",
-                |f| (STATUS_PATH.into(), f.b.dir().join(EMPTY_FILE)),
                 false,
             ),
         ];
@@ -6475,11 +6731,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_container_path_that_cannot_be_reached_at_any_check_refuses() {
         type Swap = fn(&Bench) -> PathBuf;
-        let cases: [(&str, Swap); 5] = [
+        let cases: [(&str, Swap); 4] = [
             ("workspace", |b| b.ws.clone()),
             ("mask", |b| b.ws.join(".env")),
             ("ruleset", |_| RULESET_PATH.into()),
-            ("status", |_| STATUS_PATH.into()),
             ("confine", |_| CONFINE_PATH.into()),
         ];
         for (what, at) in cases {

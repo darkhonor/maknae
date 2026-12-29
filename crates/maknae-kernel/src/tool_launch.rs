@@ -46,6 +46,7 @@ pub(crate) struct PerCall<'a> {
     pub(crate) workspace_root: String,
     pub(crate) task: Option<String>,
     pub(crate) subject_uid: u32,
+    pub(crate) since: u64,
     pub(crate) stamp: &'a Stamp<'a>,
     pub(crate) work: Work<'a>,
     pub(crate) server: Option<&'a str>,
@@ -348,6 +349,10 @@ pub(crate) fn launch_obligation(
         key::SUBJECT_UID,
         AttrValue::Int(i64::from(per_call.subject_uid)),
     );
+    p.insert(
+        key::SINCE,
+        AttrValue::Int(i64::try_from(per_call.since).unwrap_or(i64::MAX)),
+    );
     match (
         launch
             .entry
@@ -528,6 +533,7 @@ mod tests {
             workspace_root: root.to_string(),
             task: task.map(str::to_string),
             subject_uid: uid,
+            since: 17,
             stamp: &AGENT,
             work: Work::Uncited,
             server: None,
@@ -571,7 +577,7 @@ mod tests {
         .unwrap();
         assert_eq!(ob.id, "tool.launch");
         let p = &ob.params;
-        let want: [(&str, AttrValue); 30] = [
+        let want: [(&str, AttrValue); 31] = [
             (
                 "argv",
                 s(&["pr", "comment", "42", "-R", "octo/repo", "--body-file", "-"]),
@@ -599,6 +605,7 @@ mod tests {
             ("resources.memory", str_("1Gi")),
             ("shape", str_("pr.comment")),
             ("shape.sha256", str_(&shape_sha256(&call).unwrap())),
+            ("since", AttrValue::Int(17)),
             ("stdin.sha256", str_(&hex(b"LGTM"))),
             ("subject.uid", AttrValue::Int(1000)),
             ("task", str_("t-7")),
@@ -643,6 +650,7 @@ mod tests {
             ("output_to_model", str_("status_only")),
             ("program", str_("cargo")),
             ("shape.sha256", str_(&shape_sha256(&open).unwrap())),
+            ("since", AttrValue::Int(17)),
             ("subject.uid", AttrValue::Int(1001)),
             ("volumes.access", s(&[])),
             ("volumes.name", s(&[])),

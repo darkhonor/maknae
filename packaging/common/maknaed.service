@@ -29,7 +29,7 @@ ExecReload=/usr/bin/kill -HUP $MAINPID
 # wait. The chain at every ceiling (transport timeouts 60 s, egress deadline
 # 600 s, reach deadline 300 s), walked in execution order: the wait for a reload's turn 5 s + the
 # stop record's append 5 s + the
-# credential supervisor's abort and reap 1 s + the handler drain 821 s (handshake 60 + session-fact lookup at connect 5 + admission audit append 5 + frame read 60 + session-fact lookup at the request 5 + home resolution 5
+# credential supervisor's abort and reap 1 s + the handler drain 826 s (handshake 60 + session-fact lookup at connect 5 + admission audit append 5 + frame read 60 + session-fact lookup at the request 5 + a cited task's root presence lookup 5 + home resolution 5
 # + PDP decision 5 + the verb's own blocking step 5 + the longer of the provider
 # call 600 and a task submission's reach 460 (reach deadline 300 + forge call 20 +
 # deadline margin 100 + eight 5 s stages; a connection carries one request) +
@@ -37,10 +37,10 @@ ExecReload=/usr/bin/kill -HUP $MAINPID
 # of what it aborts 1 s + the audit drain 5 s + the plane client's shutdown 60 s
 # (a lock wait bounded at 30 s — the supervisor is aborted first, so it is free
 # in practice — then revoke-self under the same 30 s) + runtime teardown 3 s +
-# the diagnostics flush 1 s = 902 s. A SIGKILL inside that revoke leaves a live token until its TTL. At the
-# DEFAULTS the same chain is 5 + 5 + 1 + 336 + 1 + 5 + 60 + 3 + 1 = 417 s, and a stop with
+# the diagnostics flush 1 s = 907 s. A SIGKILL inside that revoke leaves a live token until its TTL. At the
+# DEFAULTS the same chain is 5 + 5 + 1 + 341 + 1 + 5 + 60 + 3 + 1 = 422 s, and a stop with
 # nothing in flight exits in milliseconds.
-TimeoutStopSec=902
+TimeoutStopSec=907
 # #874: a ToolRun's credentials are locked in RAM until the runner takes them, at most
 # relay_max_launches (32 by default) at once, each at most 18 values of two 64 KiB pages.
 LimitMEMLOCK=80M
@@ -54,7 +54,7 @@ LoadCredentialEncrypted=maknaed-graph-key:/etc/maknae/private/maknaed-graph-key.
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy VAULT_ADDR VAULT_TOKEN VAULT_SKIP_VERIFY VAULT_CACERT VAULT_CAPATH VAULT_CLIENT_CERT VAULT_CLIENT_KEY VAULT_NAMESPACE SSL_CERT_FILE SSL_CERT_DIR
 RuntimeDirectory=maknae maknae-agent
 RuntimeDirectoryMode=0751
-StateDirectory=maknae maknae/conversations maknae/tasks maknae/board maknae/control
+StateDirectory=maknae maknae/conversations maknae/tasks maknae/board
 StateDirectoryMode=0700
 # ProtectSystem=strict mounts /var/log read-only; without this the audit sink
 # open() gets EROFS and every boot fails closed. Chosen over LogsDirectory=

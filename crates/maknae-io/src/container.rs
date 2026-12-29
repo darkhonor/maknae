@@ -72,6 +72,14 @@ pub fn reach(pid: u32, path: &Path) -> io::Result<Reached> {
     })
 }
 
+/// Whether descriptor 3 of `pid` is the pipe `pipe` is an end of.
+pub fn holds_at_3(pid: u32, pipe: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
+    let theirs = rustix::fs::stat(format!("/proc/{pid}/fd/3").as_str())?;
+    let ours = rustix::fs::fstat(pipe)?;
+    let fifo = rustix::fs::FileType::from_raw_mode(theirs.st_mode) == rustix::fs::FileType::Fifo;
+    Ok(fifo && (theirs.st_dev, theirs.st_ino) == (ours.st_dev, ours.st_ino))
+}
+
 /// The device of every mount in the calling process's mount namespace.
 pub fn mount_devices() -> io::Result<BTreeSet<u64>> {
     devices_at(Path::new("/proc/self/mountinfo"))
@@ -197,6 +205,43 @@ mod tests {
 
     fn own() -> u32 {
         std::process::id()
+    }
+
+    #[test]
+    fn descriptor_3_holds_the_pipe_only_when_it_is_that_pipe() {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        let waiting = |at_3: Option<OwnedFd>| {
+            let mut cmd = crate::program::command(crate::program::Program::Env);
+            cmd.args(["/bin/sh", "-c", "echo; read x"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            if let Some(fd) = at_3 {
+                crate::program::pass_descriptor_3(&mut cmd, fd);
+            }
+            let mut child = cmd.spawn().unwrap();
+            // spawn can return before the exec has closed what the child inherited.
+            let started = child.stdout.as_mut().unwrap().read_exact(&mut [0]);
+            started.unwrap();
+            child
+        };
+        let (ours, theirs) = std::io::pipe().unwrap();
+        let (other, _kept) = std::io::pipe().unwrap();
+        let file = OwnedFd::from(tempfile::tempfile().unwrap());
+        let mut piped = waiting(Some(theirs.into()));
+        let mut filed = waiting(Some(file));
+        let mut closed = waiting(None);
+        assert!(holds_at_3(piped.id(), ours.as_fd()).unwrap());
+        assert!(!holds_at_3(piped.id(), other.as_fd()).unwrap());
+        assert!(!holds_at_3(filed.id(), ours.as_fd()).unwrap());
+        assert_eq!(
+            holds_at_3(closed.id(), ours.as_fd()).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        for child in [&mut piped, &mut filed, &mut closed] {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
     }
 
     #[test]

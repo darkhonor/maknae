@@ -434,6 +434,15 @@ impl Exec for FromTree {
         self.0.output(Self::rewritten(spec), limited)
     }
 
+    fn output_passing(
+        &self,
+        spec: ExecSpec,
+        pass: std::os::fd::OwnedFd,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        self.0.output_passing(Self::rewritten(spec), pass, limited)
+    }
+
     fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         self.0.spawn(Self::rewritten(spec))
     }

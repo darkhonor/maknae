@@ -1,17 +1,18 @@
 //! Standing links over fake members on in-memory duplexes, under paused time.
 use super::*;
 use crate::desired::status::Transition;
-use crate::desired::RECEIVED_AHEAD_MAX;
+use crate::desired::{MemControl, RECEIVED_AHEAD_MAX};
 use crate::enrollment::{EnrollmentView, FixedEnrollment};
 use crate::launch_order::{HelperTarget, LaunchError, LaunchTarget, RunnerTarget};
 use crate::task::{CutCause, NewCut, StopFacts};
-use crate::task_store::{MemTaskBlobs, TaskBlobs};
+
 use maknae_config::AgentId;
+use maknae_proto::desired::{CrlPart, CRL_PART_MAX};
 use maknae_proto::desired::{TaskRun, CONTROL_MISSED_MAX};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -43,6 +44,7 @@ fn cut_of(n: u32) -> NewCut {
         run: run(n),
         agent: id("hobi"),
         cause: CutCause::Close(TaskClose::Stopped),
+        by: crate::desired::Initiator::Kernel,
     }
 }
 
@@ -140,14 +142,53 @@ impl Member {
     async fn state(&mut self) -> State<Resource> {
         match self.down().await {
             StandingDown::State(s) => s,
-            beat @ StandingDown::Beat { .. } => panic!("{beat:?} where a state was due"),
+            other => panic!("{other:?} where a state was due"),
         }
     }
 
     async fn beat(&mut self) -> (u64, u64) {
         match self.down().await {
             StandingDown::Beat { epoch, generation } => (epoch, generation),
-            StandingDown::State(s) => panic!("{s:?} where a beat was due"),
+            other => panic!("{other:?} where a beat was due"),
+        }
+    }
+
+    async fn part(&mut self) -> CrlPart {
+        match self.down().await {
+            StandingDown::CrlPart(part) => part,
+            other => panic!("{other:?} where a list part was due"),
+        }
+    }
+
+    /// The next frame, read with the kernel held after its length prefix while `between` runs.
+    async fn down_split(&mut self, between: impl FnOnce()) -> StandingDown {
+        let mut frame = vec![0u8; 4];
+        timeout(WAIT, self.io.read_exact(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        between();
+        let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        frame.resize(4 + len, 0);
+        timeout(WAIT, self.io.read_exact(&mut frame[4..]))
+            .await
+            .unwrap()
+            .unwrap();
+        maknae_proto::launch_wire::decode_frame(&frame).unwrap()
+    }
+
+    /// Parts from `first` on, to the last, put back together.
+    async fn rest_of_list(&mut self, first: CrlPart) -> Vec<u8> {
+        let mut part = first;
+        let mut whole = Vec::new();
+        loop {
+            whole.extend_from_slice(&part.bytes.0);
+            if part.last {
+                return whole;
+            }
+            let next = self.part().await;
+            assert_eq!(next.index, part.index + 1);
+            part = next;
         }
     }
 
@@ -184,23 +225,25 @@ struct Kit {
     desired: Arc<Desired>,
     links: Links,
     notes: mpsc::Receiver<Note>,
+    crl: Arc<maknae_vault::Crl>,
 }
 
 impl Kit {
     fn over(
-        desired: Desired,
+        desired: Arc<Desired>,
         view: Arc<dyn EnrollmentView>,
         wanting: Arc<dyn Wanting>,
         dialing: Option<Arc<dyn Dialing>>,
     ) -> Kit {
         let (tx, notes) = Notes::channel();
-        let desired = Arc::new(desired);
+        let crl = maknae_vault::Crl::none();
         let links = Links::new(
             Arc::clone(&desired),
             Arc::new(TaskStore::new()),
             view,
             wanting,
             tx,
+            Arc::clone(&crl),
         );
         if let Some(dialing) = dialing {
             links.dial(dialing);
@@ -209,6 +252,7 @@ impl Kit {
             desired,
             links,
             notes,
+            crl,
         }
     }
 
@@ -243,8 +287,8 @@ impl Kit {
     }
 }
 
-fn fresh() -> Desired {
-    Desired::open(Box::new(MemTaskBlobs::default()), EPOCH).unwrap()
+fn fresh() -> Arc<Desired> {
+    Desired::in_memory(EPOCH).unwrap()
 }
 
 fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<Fixed> {
@@ -257,7 +301,7 @@ fn fixed(dials: &[(Component, Arc<Dial>)]) -> Arc<Fixed> {
 }
 
 impl Kit {
-    fn fixed(desired: Desired, view: Arc<dyn EnrollmentView>, fixed: Arc<Fixed>) -> Kit {
+    fn fixed(desired: Arc<Desired>, view: Arc<dyn EnrollmentView>, fixed: Arc<Fixed>) -> Kit {
         Kit::over(desired, view, Arc::clone(&fixed) as _, Some(fixed))
     }
 }
@@ -315,6 +359,87 @@ async fn a_stop_reaches_every_member_concurrently_and_a_stalled_one_delays_none(
         assert_eq!(s.stopped, vec![Resource::Site]);
     }
     assert_eq!(Instant::now(), at, "no member waited on the stalled one");
+}
+
+/// The CA's list naming `count` serials from `first`, several parts long at 400 or more.
+fn listing(ca: &maknae_vault::test_pki::TestCa, first: u16, count: u16) -> Vec<u8> {
+    let serials: Vec<[u8; 20]> = (first..first + count)
+        .map(|n| {
+            let mut s = [0x40; 20];
+            s[18..].copy_from_slice(&n.to_be_bytes());
+            s
+        })
+        .collect();
+    let refs: Vec<&[u8]> = serials.iter().map(|s| s.as_slice()).collect();
+    ca.crl(&refs)
+}
+
+fn test_ca() -> maknae_vault::test_pki::TestCa {
+    maknae_crypto::init().unwrap();
+    maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_connects_is_sent_its_state_then_the_list_in_parts() {
+    let ca = test_ca();
+    let der = listing(&ca, 0, 600);
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, dial)]);
+    k.crl.install(&der).unwrap();
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    let first = m.part().await;
+    assert_eq!(first.index, 0);
+    assert!(!first.last, "the list takes more than one part");
+    assert_eq!(m.rest_of_list(first).await, der);
+    assert_eq!(m.beat().await, (EPOCH, 0), "the list is sent once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_published_while_a_list_is_being_sent_goes_out_before_the_next_part() {
+    let ca = test_ca();
+    let der = listing(&ca, 0, 600);
+    let (dial, mut rx) = Dial::sized(64);
+    let k = kit(&[(Component::Egress, dial)]);
+    k.crl.install(&der).unwrap();
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    let StandingDown::CrlPart(first) = m.down_split(|| k.site()).await else {
+        panic!("part 0 was due");
+    };
+    assert_eq!(first.index, 0);
+    let s = m.state().await;
+    assert_eq!(
+        s.stopped,
+        vec![Resource::Site],
+        "the stop goes before the next part"
+    );
+    let next = m.part().await;
+    assert_eq!(next.index, 1, "the list goes on where it was");
+    let mut whole = first.bytes.0.to_vec();
+    whole.extend(m.rest_of_list(next).await);
+    assert_eq!(whole, der);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_installed_while_another_is_being_sent_starts_again_at_part_0() {
+    let ca = test_ca();
+    let (older, newer) = (listing(&ca, 0, 600), listing(&ca, 1000, 700));
+    let (dial, mut rx) = Dial::sized(64);
+    let k = kit(&[(Component::Egress, dial)]);
+    k.crl.install(&older).unwrap();
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    assert_eq!(m.state().await.generation, 0);
+    let StandingDown::CrlPart(first) = m.down_split(|| k.crl.install(&newer).unwrap()).await else {
+        panic!("part 0 was due");
+    };
+    assert_eq!(first.bytes.0.as_slice(), &older[..CRL_PART_MAX]);
+    let restart = m.part().await;
+    assert_eq!(restart.index, 0, "the newer list starts again at part 0");
+    assert_eq!(m.rest_of_list(restart).await, newer);
 }
 
 #[tokio::test(start_paused = true)]
@@ -706,7 +831,7 @@ async fn only_this_runs_answer_for_the_generation_last_received_can_be_late() {
     let s = loop {
         match m.down().await {
             StandingDown::State(s) if s.stopped.contains(&Resource::Task(run(2))) => break s,
-            StandingDown::State(_) | StandingDown::Beat { .. } => {}
+            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
         }
     };
     let g = s.generation;
@@ -739,7 +864,7 @@ async fn an_applied_later_than_thirty_seconds_is_recorded_once() {
     let s = loop {
         match m.down().await {
             StandingDown::State(s) if s.stopped == vec![Resource::Task(run(2))] => break s,
-            StandingDown::State(_) | StandingDown::Beat { .. } => {}
+            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
         }
     };
     let g = s.generation;
@@ -854,14 +979,14 @@ fn hobi_view() -> FixedEnrollment {
 fn no_runner_or_helper_is_wanted_where_there_is_no_launcher() {
     let view = hobi_view();
     for mode in [RuntimeMode::Rootful, RuntimeMode::Rootless] {
-        assert!(wanted(false, mode, &view, false, false).is_empty());
+        assert!(wanted(false, mode, &view.agents(), false, false).is_empty());
         assert_eq!(
-            wanted(false, mode, &view, true, true),
+            wanted(false, mode, &view.agents(), true, true),
             [Component::Egress, Component::Proxy].into()
         );
     }
     assert_eq!(
-        wanted(true, RuntimeMode::Rootful, &view, false, false),
+        wanted(true, RuntimeMode::Rootful, &view.agents(), false, false),
         [
             Component::Runner(Audience::People),
             Component::Runner(Audience::Agents)
@@ -869,7 +994,7 @@ fn no_runner_or_helper_is_wanted_where_there_is_no_launcher() {
         .into()
     );
     assert_eq!(
-        wanted(true, RuntimeMode::Rootless, &view, false, false),
+        wanted(true, RuntimeMode::Rootless, &view.agents(), false, false),
         [Component::helper_named("hobi")].into()
     );
     assert_eq!(launcher_here(), cfg!(target_os = "linux"));
@@ -881,17 +1006,17 @@ fn no_member_is_wanted_where_no_client_is_served() {
         maknae_config::LaunchFile::default(),
     )));
     let m = Members::new((true, false, false), launch, Some(1), true, Some(2));
-    assert!(m.wanted(&hobi_view()).is_empty());
+    assert!(m.wanted(&hobi_view().agents()).is_empty());
 }
 
 #[test]
 fn an_agents_own_session_is_held_only_where_the_agent_listener_is_bound() {
     let mut m = unready(RuntimeMode::Rootful, None, None);
     m.launcher = false;
-    assert!(m.wanted(&hobi_view()).is_empty());
+    assert!(m.wanted(&hobi_view().agents()).is_empty());
     m.agents = true;
     assert_eq!(
-        m.wanted(&hobi_view()),
+        m.wanted(&hobi_view().agents()),
         [Component::agent_named("hobi")].into()
     );
 }
@@ -1080,17 +1205,17 @@ fn egress_is_linked_only_while_used_and_the_proxy_only_while_served() {
     let m = unready(RuntimeMode::Rootless, Some(1), Some(2));
     m.proxy_served.store(false, Ordering::SeqCst);
     let view = FixedEnrollment(BTreeMap::new());
-    assert!(m.wanted(&view).is_empty());
+    assert!(m.wanted(&view.agents()).is_empty());
     m.proxy_served.store(true, Ordering::SeqCst);
-    assert_eq!(m.wanted(&view), [Component::Proxy].into());
+    assert_eq!(m.wanted(&view.agents()), [Component::Proxy].into());
     let mut m = m;
     m.egress_used = true;
     assert_eq!(
-        m.wanted(&view),
+        m.wanted(&view.agents()),
         [Component::Egress, Component::Proxy].into()
     );
     assert_eq!(
-        m.wanted(&hobi_view()),
+        m.wanted(&hobi_view().agents()),
         [
             Component::helper_named("hobi"),
             Component::Egress,
@@ -1142,9 +1267,9 @@ async fn a_reload_that_changes_no_component_restarts_no_link() {
 }
 
 /// A control store left by a kernel that linked `c` and published one cut it still owes.
-fn stored_owed_by(c: &Component) -> MemTaskBlobs {
-    let blobs = MemTaskBlobs::default();
-    let d = Desired::open(Box::new(blobs.clone()), EPOCH).unwrap();
+fn stored_owed_by(c: &Component) -> MemControl {
+    let blobs = MemControl::default();
+    let d = Desired::over(&blobs, EPOCH).unwrap();
     d.reconcile([c.clone()].into());
     d.publish(&working(1), vec![cut_of(1)]);
     d.save().unwrap();
@@ -1155,8 +1280,8 @@ fn stored_owed_by(c: &Component) -> MemTaskBlobs {
 async fn a_component_not_present_at_boot_has_everything_stored_for_it_dropped() {
     let runner = Component::Runner(Audience::Agents);
     let blobs = stored_owed_by(&runner);
-    assert!(blobs.names().unwrap().contains(&runner.name()));
-    let desired = Desired::open(Box::new(blobs.clone()), EPOCH + 1).unwrap();
+    assert!(blobs.layer().components.contains_key(&runner.name()));
+    let desired = Desired::over(&blobs, EPOCH + 1).unwrap();
     assert!(desired.owes(&runner));
     let k = Kit::fixed(desired, nobody(), fixed(&[]));
     k.links.follow();
@@ -1165,8 +1290,8 @@ async fn a_component_not_present_at_boot_has_everything_stored_for_it_dropped() 
     assert!(!k.desired.owes(&runner));
     assert!(!k.desired.published_for_test().contains(&runner));
     k.desired.save().unwrap();
-    assert!(!blobs.names().unwrap().contains(&runner.name()));
-    let again = Desired::open(Box::new(blobs.clone()), EPOCH + 2).unwrap();
+    assert!(!blobs.layer().components.contains_key(&runner.name()));
+    let again = Desired::over(&blobs, EPOCH + 2).unwrap();
     assert!(!again.held().contains(&runner));
     assert!(!again.owes(&runner));
 }
@@ -1360,7 +1485,7 @@ async fn silent_member_lost_on_time() {
     let ctl = crate::desired::control_for_test(
         Arc::new(TaskStore::new()),
         nobody(),
-        Arc::new(fresh()),
+        fresh(),
         [(Component::Egress, dial as Arc<dyn StandingDial>)].into(),
     );
     let lost_at = CONTROL_POLL_EVERY * CONTROL_MISSED_MAX;
@@ -1381,7 +1506,7 @@ async fn recovery_recorded_on_the_answer() {
     let ctl = crate::desired::control_for_test(
         Arc::new(TaskStore::new()),
         nobody(),
-        Arc::new(fresh()),
+        fresh(),
         [(
             Component::Egress,
             Arc::clone(&dial) as Arc<dyn StandingDial>,
@@ -1421,7 +1546,7 @@ struct EgressWhile {
 }
 
 impl Wanting for EgressWhile {
-    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+    fn wanted(&self, _: &[(AgentId, u32)]) -> BTreeSet<Component> {
         let mut wanted = BTreeSet::from([Component::Proxy]);
         if self.on.load(Ordering::SeqCst) {
             wanted.insert(Component::Egress);
@@ -1480,7 +1605,16 @@ async fn passed_ahead_returns_at_its_number() {
     let (kernel, member) = tokio::io::duplex(1 << 16);
     let earlier = tokio::spawn({
         let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
-        async move { serve_standing(member, &seat, apply, LINK_IO_WITHIN).await }
+        async move {
+            serve_standing(
+                member,
+                &seat,
+                apply,
+                &maknae_vault::Crl::none(),
+                LINK_IO_WITHIN,
+            )
+            .await
+        }
     });
     let mut earlier_kernel = Member {
         io: kernel,
@@ -1508,7 +1642,10 @@ async fn passed_ahead_returns_at_its_number() {
                 let opening: EgressOrder = read_framed(&mut io).await.unwrap();
                 assert_eq!(opening, EgressOrder::Control);
                 let (seat, apply) = (Arc::clone(&seat), Arc::clone(&apply));
-                tokio::spawn(async move { serve_standing(io, &seat, apply, LINK_IO_WITHIN).await });
+                tokio::spawn(async move {
+                    serve_standing(io, &seat, apply, &maknae_vault::Crl::none(), LINK_IO_WITHIN)
+                        .await
+                });
             }
         }
     });
@@ -1585,7 +1722,7 @@ struct Racing {
 const HOLD: Duration = Duration::from_millis(300);
 
 impl Wanting for Racing {
-    fn wanted(&self, _: &dyn EnrollmentView) -> BTreeSet<Component> {
+    fn wanted(&self, _: &[(AgentId, u32)]) -> BTreeSet<Component> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             let _ = self.other_done.lock().unwrap().recv_timeout(HOLD);
             BTreeSet::from([Component::Egress])
@@ -1603,13 +1740,14 @@ fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
         other_done: std::sync::Mutex::new(other_done),
     });
     let (tx, _notes) = Notes::channel();
-    let desired = Arc::new(fresh());
+    let desired = fresh();
     let links = Arc::new(Links::new(
         Arc::clone(&desired),
         Arc::new(TaskStore::new()),
         nobody(),
         Arc::clone(&racing) as _,
         tx,
+        maknae_vault::Crl::none(),
     ));
     let earlier = std::thread::spawn({
         let links = Arc::clone(&links);
@@ -1633,4 +1771,112 @@ fn a_follow_that_read_the_facts_earlier_never_installs_over_a_later_one() {
     earlier.join().unwrap();
     later.join().unwrap();
     assert_eq!(desired.published_for_test(), [Component::Proxy].into());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mute_agents_runner_owed_a_persons_cut_has_not_applied_their_stop_at_the_bound() {
+    let (dial, mut rx) = Dial::new();
+    let runner = Component::Runner(Audience::Agents);
+    let k = kit(&[(runner.clone(), dial)]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &runner).await;
+    assert_eq!(m.state().await.generation, 0);
+    let tasks = TaskStore::new();
+    let hobi = tasks
+        .insert_for_test(
+            maknae_proto::SignedTask {
+                task: <maknae_proto::TaskObject as crate::task::TaskObjectForTest>::for_test(
+                    "hobi", 1000,
+                ),
+                signature: maknae_proto::TaskSignature {
+                    alg: "test".into(),
+                    leaf: maknae_proto::Bytes::new(vec![1].into()),
+                    chain: Vec::new(),
+                    sig: maknae_proto::Bytes::new(vec![2].into()),
+                },
+            },
+            2001,
+        )
+        .task
+        .task_id;
+    tasks.start_for_test(&hobi);
+    let view = FixedEnrollment([(id("hobi"), 2001)].into());
+    let all = tasks
+        .stop_all_of(
+            &*k.desired,
+            &view,
+            1000,
+            crate::desired::Initiator::Person,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(all.stopped, 1);
+    assert!(tasks.record(&hobi).is_some());
+    let due = k.desired.owing_person(&tasks, 1000);
+    assert!(due.contains_key(&runner), "{due:?}");
+    assert!(
+        !k.desired
+            .person_applied_within(&tasks, 1000, Duration::from_secs(2))
+            .await
+    );
+    let s = m.state().await;
+    m.ack(s.generation, Applied::Through(s.generation)).await;
+    assert!(k.desired.person_applied_within(&tasks, 1000, WAIT).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_connected_but_not_yet_sent_its_state_has_not_applied_a_persons_stop() {
+    let (dial, mut rx) = Dial::sized(1);
+    let k = kit(&[(Component::Proxy, dial)]);
+    k.links.follow();
+    let _never_read = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+    tokio::task::yield_now().await;
+    let tasks = TaskStore::new();
+    tasks
+        .stop_all_of(
+            &*k.desired,
+            &*nobody(),
+            1000,
+            crate::desired::Initiator::Person,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(k
+        .desired
+        .owing_person(&tasks, 1000)
+        .contains_key(&Component::Proxy));
+    assert!(
+        !k.desired
+            .person_applied_within(&tasks, 1000, Duration::from_secs(2))
+            .await
+    );
+}
+
+#[test]
+fn an_agent_that_opens_its_session_as_its_enrollment_lands_is_waited_for() {
+    let k = Kit::fixed(
+        fresh(),
+        Arc::new(FixedEnrollment([(id("hobi"), 2001)].into())),
+        fixed(&[]),
+    );
+    let hobi = Component::Agent {
+        agent: id("hobi"),
+        uid: 2001,
+    };
+    k.links
+        .follow_install(&[(id("hobi"), 2001)], || k.desired.opened(&hobi, true));
+    assert!(k.desired.is_open(&hobi));
+}
+
+#[test]
+fn a_replaced_links_late_close_leaves_its_successors_session_open() {
+    let desired = fresh();
+    let egress = Component::Egress;
+    desired.reconcile([egress.clone()].into());
+    let earlier = Open::new(&desired, &egress);
+    let later = Open::new(&desired, &egress);
+    drop(earlier);
+    assert!(desired.is_open(&egress));
+    drop(later);
+    assert!(!desired.is_open(&egress));
 }

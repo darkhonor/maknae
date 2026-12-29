@@ -118,6 +118,7 @@ mod tests {
                 uid: 1000,
                 agent: None,
                 task: None,
+                since: 0,
             },
         )
         .unwrap()
@@ -241,6 +242,7 @@ mod tests {
                 uid: 1000,
                 agent: Some("coder".into()),
                 task: None,
+                since: 0,
             },
         )
         .unwrap();

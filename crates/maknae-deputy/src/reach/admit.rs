@@ -343,6 +343,7 @@ mod tests {
                     uid: 1000,
                     agent: Some("Not An Agent".into()),
                     task: None,
+                    since: 0,
                 },
             )
             .unwrap(),

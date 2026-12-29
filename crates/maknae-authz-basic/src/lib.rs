@@ -82,7 +82,7 @@ pub enum AuthzBasicError {
     },
     /// A `subjects:` list names no family or term in the action vocabulary.
     UnknownAction(String),
-    /// A `subjects:` list names a `kernel`, `liveness` or `launch` family or term.
+    /// A `subjects:` list names a `kernel` or `liveness` family or term.
     UngrantableAction(String),
     /// A list names `fs.stat`, which is decided as `fs.read` (#161 M15).
     DecidedAsRead(String),
@@ -152,7 +152,7 @@ impl std::fmt::Display for AuthzBasicError {
             ),
             AuthzBasicError::UngrantableAction(a) => write!(
                 f,
-                "authz subjects: `{a}` is a kernel, liveness or launch action and no list may name it"
+                "authz subjects: `{a}` is a kernel or liveness action and no list may name it"
             ),
             AuthzBasicError::DuplicateSubjectUid { uid, names: (a, b) } => write!(
                 f,
@@ -2217,11 +2217,16 @@ fn snapshot_over(
             .canonical_bytes()
             .map_err(|e| refused(e.to_string()))?,
     );
+    let control = stored
+        .as_ref()
+        .map(|s| s.control.clone())
+        .unwrap_or_default();
     let build = |revision: u64, initiator: ProvenanceKind| {
         maknae_graph::identity::build(
             &layer,
             stored.as_ref().and_then(|s| s.baseline.as_ref()),
             None,
+            &control,
             &persisted_set,
             vocabulary,
             revision,
@@ -4831,6 +4836,7 @@ mod tests {
                 },
                 None,
                 None,
+                &maknae_graph::control::ControlLayer::default(),
                 &set,
                 test_digest(&set.canonical_bytes().unwrap()),
                 1,
@@ -4884,6 +4890,7 @@ mod tests {
                 },
                 Some(&baseline),
                 None,
+                &maknae_graph::control::ControlLayer::default(),
                 &set,
                 test_digest(&set.canonical_bytes().unwrap()),
                 1,
@@ -5418,6 +5425,27 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_that_names_launch_report_is_refused_at_load_as_unknown() {
+        for term in ["launch.report", "launch.*"] {
+            for list in ["allow", "deny"] {
+                let roles = format!("roles:\n  user:\n    {list}: [\"{term}\"]\n");
+                assert_eq!(
+                    finish(parse_with_roles(&roles)).err(),
+                    Some(AuthzBasicError::UnknownActionTerm(term.into())),
+                    "{list}"
+                );
+                let subjects = format!("  zed:\n    actions:\n      {list}: [\"{term}\"]\n");
+                let got = finish_looking_up(with_subjects(&subjects), |_| Lookup::Found(7001));
+                assert_eq!(
+                    got.err(),
+                    Some(AuthzBasicError::UnknownAction(term.into())),
+                    "{list}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn subject_action_deny_expands_like_allow() {
         let src = finish_looking_up(
             with_subjects("  zed:\n    actions:\n      allow: [\"fs.*\"]\n      deny: [\"fs.*\", \"terminal.*\", \"admin.status\"]\n"),
@@ -5567,7 +5595,7 @@ mod tests {
         );
         assert_eq!(
             AuthzBasicError::UngrantableAction("kernel.*".into()).to_string(),
-            "authz subjects: `kernel.*` is a kernel, liveness or launch action and no list may name it"
+            "authz subjects: `kernel.*` is a kernel or liveness action and no list may name it"
         );
     }
 
@@ -7240,6 +7268,7 @@ mod tests {
                 &e.layer,
                 e.baseline.as_ref(),
                 Some(&sync),
+                &maknae_graph::control::ControlLayer::default(),
                 &maknae_graph::kernel::persisted_compiled_set(LABEL),
                 e.vocabulary_sha256.unwrap(),
                 current.revision(),

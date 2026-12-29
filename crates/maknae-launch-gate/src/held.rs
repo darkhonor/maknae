@@ -381,6 +381,7 @@ mod tests {
                 uid,
                 agent: None,
                 task: None,
+                since: 0,
             }),
         }
     }

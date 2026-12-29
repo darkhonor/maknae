@@ -225,6 +225,7 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -250,6 +251,7 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -336,6 +338,7 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         Verb::TaskList { .. } => Some("list"),
         Verb::TaskStop { .. } => Some("stop"),
         Verb::TaskDrop { .. } => Some("drop"),
+        Verb::StopAll => Some("stop_all"),
         Verb::TaskCollect { .. } => Some("collect"),
         Verb::TaskClaim { .. } => Some("claim"),
         Verb::TaskReport { .. } => Some("report"),
@@ -438,6 +441,7 @@ pub(crate) fn ordered(verb: Verb) -> Option<Ordered> {
         | Verb::TaskList { .. }
         | Verb::TaskStop { .. }
         | Verb::TaskDrop { .. }
+        | Verb::StopAll
         | Verb::TaskCollect { .. }
         | Verb::TaskClaim { .. }
         | Verb::TaskReport { .. }
@@ -513,7 +517,7 @@ pub(crate) fn ordered(verb: Verb) -> Option<Ordered> {
 
 pub fn peer_san(peer: &ChannelPeer) -> Option<&str> {
     match peer {
-        ChannelPeer::Certified(san) | ChannelPeer::Agent { san, .. } => Some(san),
+        ChannelPeer::Certified { san, .. } | ChannelPeer::Agent { san, .. } => Some(san),
         ChannelPeer::Certless => None,
     }
 }
@@ -533,15 +537,29 @@ pub fn may_respond(audit_ok: bool) -> bool {
     audit_ok
 }
 
-/// Why the serve loop (`run::accept_loop`) stopped accepting connections. Two, and
-/// only two, ways the loop legitimately exits (codex round-5 P1): a requested
-/// SIGTERM/SIGINT (`GracefulShutdown`) or the credential supervisor task resolving
-/// (`SupervisorExited`) — e.g. `VaultError::RenewalExpired` when token renewal or
-/// leaf rotation exhausts its retry window and the listener's cert slot + identity
-/// are cleared. Distinguishing the two matters because they map to OPPOSITE process
-/// outcomes: a shutdown is a clean success; a supervisor exit means the daemon can no
-/// longer present a valid cert to new peers and must exit non-zero so process
-/// supervision restarts it and re-mints (ADR-0018) — never re-authenticate in place.
+/// The closed list of replies released with no record of their own: each changes no state
+/// (ADR-0019, amendment 2026-12-28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exempt {
+    /// A state poll that is not its session's first, whose acknowledgement was kept and
+    /// whose answer equals that of the session's last recorded poll.
+    UnchangedStatePoll,
+    /// A claim that finds no task, or a heartbeat that finds no working task.
+    IdleClaim,
+    /// A heartbeat that hands no follow-up and no addendum.
+    LeaseRenewal,
+}
+
+/// The only release besides [`may_respond`]: a reply on the closed list, sent unrecorded.
+pub fn may_respond_unrecorded(why: Exempt) {
+    match why {
+        Exempt::UnchangedStatePoll | Exempt::IdleClaim | Exempt::LeaseRenewal => {}
+    }
+}
+
+/// Why the serve loop (`run::accept_loop`) stopped accepting connections. Only
+/// `GracefulShutdown` is a clean exit; every other outcome exits non-zero so process
+/// supervision restarts the daemon (ADR-0018).
 #[derive(Debug)]
 pub enum ServeOutcome {
     /// SIGTERM/SIGINT observed; in-flight handlers drained normally.
@@ -550,6 +568,9 @@ pub enum ServeOutcome {
     /// exhausted (or it panicked/was cancelled) and the listener can no longer serve.
     /// The accept loop stopped BEFORE this variant is constructed.
     SupervisorExited(VaultError),
+    /// The graph writer's committer ended while the daemon served, so no control
+    /// transition can be stored; the accept loop stopped before this is constructed.
+    CommitterExited(String),
     /// An accepted baseline that applies only at start was persisted; exit so the
     /// supervisor restarts into it.
     ApplyByRestart,
@@ -572,6 +593,7 @@ pub fn serve_outcome_to_exit_code(outcome: &ServeOutcome) -> ExitCode {
     match outcome {
         ServeOutcome::GracefulShutdown => ExitCode::SUCCESS,
         ServeOutcome::SupervisorExited(_)
+        | ServeOutcome::CommitterExited(_)
         | ServeOutcome::AcceptAbandoned
         | ServeOutcome::ChannelMismatch => ExitCode::FAILURE,
         ServeOutcome::ApplyByRestart => ExitCode::from(APPLY_BY_RESTART_EXIT_CODE),
@@ -687,6 +709,7 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::TaskList { .. } => Action::SessionTask,
         Verb::TaskStop { .. } => Action::SessionTask,
         Verb::TaskDrop { .. } => Action::SessionTask,
+        Verb::StopAll => Action::SessionTask,
         Verb::TaskCollect { .. } => Action::SessionTask,
         Verb::TaskClaim { .. } => Action::SessionTask,
         Verb::TaskReport { .. } => Action::SessionTask,
@@ -728,8 +751,8 @@ pub enum Stamp<'a> {
 }
 
 impl Stamp<'_> {
-    /// Who a unit of work decided for `uid` on this stamp is for.
-    pub(crate) fn scope(&self, uid: u32) -> WorkScope {
+    /// Who a unit of work decided for `uid` on this stamp is for, stamped at `since`.
+    pub(crate) fn scope(&self, uid: u32, since: u64) -> WorkScope {
         let (agent, task) = match self {
             Stamp::Client => (None, None),
             Stamp::Agent { agent, task } => (Some(agent), *task),
@@ -741,6 +764,7 @@ impl Stamp<'_> {
                 task: t.id,
                 run: t.run,
             }),
+            since,
         }
     }
 }
@@ -2395,6 +2419,16 @@ mod tests {
     }
 
     #[test]
+    fn a_committer_that_ended_maps_to_failure_and_survives_the_drain() {
+        let ended = || ServeOutcome::CommitterExited("sentinel-881-committer".into());
+        assert_eq!(serve_outcome_to_exit_code(&ended()), ExitCode::FAILURE);
+        assert!(matches!(
+            after_drain(ended(), Drain::Applied),
+            ServeOutcome::CommitterExited(r) if r == "sentinel-881-committer"
+        ));
+    }
+
+    #[test]
     fn after_drain_maps_each_state() {
         assert!(matches!(
             after_drain(ServeOutcome::GracefulShutdown, Drain::Serving),
@@ -2480,7 +2514,10 @@ mod tests {
     #[test]
     fn peer_san_is_the_san_or_none() {
         assert_eq!(
-            peer_san(&ChannelPeer::Certified("spiffe://d/plane/cli".to_string())),
+            peer_san(&ChannelPeer::Certified {
+                san: "spiffe://d/plane/cli".to_string(),
+                serial: vec![],
+            }),
             Some("spiffe://d/plane/cli")
         );
         assert_eq!(peer_san(&ChannelPeer::Certless), None);
@@ -2492,6 +2529,7 @@ mod tests {
             san: "spiffe://d/plane/agent/hobi".to_string(),
             agent: maknae_vault::agent_enroll::AgentId::parse("hobi").unwrap(),
             not_after: std::time::UNIX_EPOCH,
+            serial: vec![],
         };
         assert_eq!(peer_san(&peer), Some("spiffe://d/plane/agent/hobi"));
     }
@@ -3582,8 +3620,8 @@ mod tests {
 
     #[test]
     fn a_channel_action_is_no_verbs_and_has_a_closed_class() {
-        let channel_actions = maknae_config::View::Channel.names::<2>();
-        assert_eq!(channel_actions, ["net.connect", "launch.report"]);
+        let channel_actions = maknae_config::View::Channel.names::<1>();
+        assert_eq!(channel_actions, ["net.connect"]);
         for a in &channel_actions {
             assert!(all_verbs().iter().all(|v| verb_to_action(v) != *a), "{a}");
             assert!(!KERNEL_ACTIONS.contains(a), "{a}");
