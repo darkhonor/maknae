@@ -134,6 +134,26 @@ pub struct NewCut {
     pub cause: CutCause,
     pub by: Initiator,
     pub tasker: Tasker,
+    /// For a hold, who is contained: `agent:<id>` or `uid:<n>`.
+    pub held_for: Option<String>,
+}
+
+/// Who a run cut for `cause` is held for: its tasker, the root of its chain or its own agent.
+fn held_for(cause: CutCause, rec: &TaskRecord) -> Option<String> {
+    match cause {
+        CutCause::Hold(Contained::Tasker) => Some(maknae_proto::tasker_text(&rec.tasker)),
+        CutCause::Hold(Contained::Root) => Some(match &rec.root {
+            RootTasker::Person { uid } => format!("uid:{uid}"),
+            RootTasker::Agent { agent } => format!("agent:{agent}"),
+        }),
+        CutCause::Hold(Contained::Agent) => Some(format!("agent:{}", rec.agent.as_str())),
+        CutCause::Close(TaskClose::Stopped)
+        | CutCause::Close(TaskClose::Dropped)
+        | CutCause::Close(TaskClose::AgentGone)
+        | CutCause::Close(TaskClose::AgentLost)
+        | CutCause::Close(TaskClose::Withdrawn)
+        | CutCause::Close(TaskClose::ParentEnded) => None,
+    }
 }
 
 /// Where cuts are stored; a record leaves `Working` on disk only once its cut is.
@@ -179,6 +199,9 @@ pub struct StopFacts {
     pub held: BTreeMap<TaskId, HeldRun>,
     pub working: BTreeSet<TaskRun>,
     pub agents: BTreeSet<AgentId>,
+    /// The enrolled agents whose uid is contained; `agents` also holds those stopped whole for
+    /// another reason.
+    pub contained: BTreeSet<AgentId>,
     pub people: BTreeSet<u32>,
     pub site: bool,
 }
@@ -616,6 +639,7 @@ impl Held {
                 cause,
                 by,
                 tasker,
+                held_for: held_for(cause, rec),
             });
         }
         match cause {
@@ -638,7 +662,9 @@ impl Held {
         let mut cuts = Vec::new();
         let mut under = vec![(id, run)];
         while let Some((parent, start)) = under.pop() {
-            let ended: Vec<(TaskId, u64, AgentId, Tasker, bool)> = self
+            let cause = CutCause::Close(TaskClose::ParentEnded);
+            type Ended = (TaskId, u64, AgentId, Tasker, Option<String>, bool);
+            let ended: Vec<Ended> = self
                 .tasks
                 .iter()
                 .filter(|(sub, r)| {
@@ -649,10 +675,18 @@ impl Held {
                 })
                 .map(|(sub, r)| {
                     let working = !r.pending && r.state == TaskState::Working;
-                    (*sub, r.starts, r.agent.clone(), r.tasker.clone(), working)
+                    let held = held_for(cause, r);
+                    (
+                        *sub,
+                        r.starts,
+                        r.agent.clone(),
+                        r.tasker.clone(),
+                        held,
+                        working,
+                    )
                 })
                 .collect();
-            for (sub, starts, agent, tasker, working) in ended {
+            for (sub, starts, agent, tasker, held_for, working) in ended {
                 self.closing.insert(sub, TaskClose::ParentEnded);
                 if working {
                     cuts.push(NewCut {
@@ -661,9 +695,10 @@ impl Held {
                             run: starts,
                         },
                         agent,
-                        cause: CutCause::Close(TaskClose::ParentEnded),
+                        cause,
                         by,
                         tasker,
+                        held_for,
                     });
                 }
                 under.push((sub, starts));
@@ -685,6 +720,7 @@ impl Held {
             cause,
             by,
             tasker: rec.tasker.clone(),
+            held_for: held_for(cause, rec),
         })
     }
 
@@ -2196,12 +2232,14 @@ impl TaskStore {
         let contained = view.contained_uids();
         let enrolled = view.agents();
         let agent_uids: BTreeSet<u32> = enrolled.iter().map(|(_, uid)| *uid).collect();
+        let agents: BTreeSet<AgentId> = enrolled
+            .into_iter()
+            .filter(|(_, uid)| contained.contains(uid))
+            .map(|(agent, _)| agent)
+            .collect();
         let mut facts = StopFacts {
-            agents: enrolled
-                .into_iter()
-                .filter(|(_, uid)| contained.contains(uid))
-                .map(|(agent, _)| agent)
-                .collect(),
+            agents: agents.clone(),
+            contained: agents,
             people: contained.difference(&agent_uids).copied().collect(),
             ..StopFacts::default()
         };

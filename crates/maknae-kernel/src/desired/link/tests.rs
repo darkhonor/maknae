@@ -46,6 +46,7 @@ fn cut_of(n: u32) -> NewCut {
         cause: CutCause::Close(TaskClose::Stopped),
         by: crate::desired::Initiator::Kernel,
         tasker: maknae_proto::Tasker::Uid(1002),
+        held_for: None,
     }
 }
 

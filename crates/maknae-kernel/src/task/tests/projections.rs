@@ -277,6 +277,7 @@ fn a_release_while_a_component_is_owed_keeps_the_cut_and_does_not_cover_the_resu
         cause: CutCause::Close(TaskClose::Stopped),
         owed: BTreeSet::new(),
         order: None,
+        held_for: None,
     };
     assert!(!crate::desired::Projection::Member(got).covers(&resumed));
 }
@@ -533,6 +534,7 @@ fn a_cut_stored_while_a_pass_reads_the_facts_outlives_that_pass() {
             cause: CutCause::Close(TaskClose::Stopped),
             by: crate::desired::Initiator::Kernel,
             tasker: maknae_proto::Tasker::Uid(1002),
+            held_for: None,
         };
         desired.store(&[cut]).unwrap();
     });

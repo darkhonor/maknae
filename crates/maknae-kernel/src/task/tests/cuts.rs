@@ -547,6 +547,7 @@ fn booted_with(cause: CutCause) -> (TaskStore, TaskId, TaskId, TaskId) {
             cause,
             by: crate::desired::Initiator::Kernel,
             tasker: maknae_proto::Tasker::Uid(1002),
+            held_for: None,
         }])
         .unwrap();
     let store = over_control(&tasks, &desired);
@@ -949,6 +950,7 @@ fn a_run_is_cut_once() {
         cause: stopped(),
         by: crate::desired::Initiator::Kernel,
         tasker: maknae_proto::Tasker::Uid(1002),
+        held_for: None,
     };
     desired.store(std::slice::from_ref(&cut)).unwrap();
     let facts = StopFacts {
@@ -1273,4 +1275,104 @@ fn each_cut_names_the_tasker_of_its_own_record() {
     assert_eq!(taskers(f.store.take_cuts()), want, "marked and ended under");
     let stored = f.log.seen().into_iter().map(|(c, _)| c).collect();
     assert_eq!(taskers(stored), want, "stored before the close");
+}
+
+#[test]
+fn a_hold_names_who_is_contained_and_a_close_names_nobody() {
+    let held_for = |cuts: Vec<NewCut>| -> Vec<(TaskRun, CutCause, Option<String>)> {
+        let mut got: Vec<_> = cuts
+            .into_iter()
+            .map(|c| (c.run, c.cause, c.held_for))
+            .collect();
+        got.sort_by_key(|(r, _, _)| *r);
+        got
+    };
+    let sorted = |mut want: Vec<(TaskRun, CutCause, Option<String>)>| {
+        want.sort_by_key(|(r, _, _)| *r);
+        want
+    };
+    let f = fx();
+    let (t1, t2, _) = chain3(&f.store, true);
+    f.store
+        .mark_unenrolled(&crate::enrollment::Containing(three(), [HOBI].into()));
+    assert_eq!(
+        held_for(f.store.take_cuts()),
+        sorted(vec![
+            (
+                run(t1, 1),
+                CutCause::Hold(Contained::Agent),
+                Some("agent:hobi".into())
+            ),
+            (
+                run(t2, 1),
+                CutCause::Hold(Contained::Tasker),
+                Some("agent:hobi".into())
+            ),
+        ]),
+        "hobi's own run, and the run hobi gave jin under a person's task"
+    );
+    let f = fx();
+    let (t1, t2, t3) = chain3(&f.store, true);
+    f.store
+        .mark_unenrolled(&crate::enrollment::Containing(three(), [BOB].into()));
+    assert_eq!(
+        held_for(f.store.take_cuts()),
+        sorted(vec![
+            (
+                run(t1, 1),
+                CutCause::Hold(Contained::Tasker),
+                Some("uid:1000".into())
+            ),
+            (
+                run(t2, 1),
+                CutCause::Hold(Contained::Root),
+                Some("uid:1000".into())
+            ),
+            (
+                run(t3, 1),
+                CutCause::Hold(Contained::Root),
+                Some("uid:1000".into())
+            ),
+        ]),
+        "a person at the root of agents' sub-tasks"
+    );
+    let f = fx();
+    let top = working_task(
+        &f.store,
+        Tasker::Agent {
+            agent: "jin".into(),
+            uid: JIN,
+        },
+    );
+    let under = sub_task(&f.store, ("hobi", HOBI), top, ("suga", SUGA));
+    f.store.start_for_test(&under);
+    f.store
+        .mark_unenrolled(&crate::enrollment::Containing(three(), [JIN].into()));
+    assert_eq!(
+        held_for(f.store.take_cuts()),
+        sorted(vec![
+            (
+                run(top, 1),
+                CutCause::Hold(Contained::Tasker),
+                Some("agent:jin".into())
+            ),
+            (
+                run(under, 1),
+                CutCause::Hold(Contained::Root),
+                Some("agent:jin".into())
+            ),
+        ]),
+        "an agent at the root"
+    );
+    let f = fx();
+    let (t1, t2, t3) = chain3(&f.store, true);
+    f.store.stop(&t1, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(
+        held_for(f.store.take_cuts()),
+        sorted(vec![
+            (run(t1, 1), stopped(), None),
+            (run(t2, 1), parent_ended(), None),
+            (run(t3, 1), parent_ended(), None),
+        ])
+    );
 }

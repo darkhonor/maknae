@@ -1,5 +1,5 @@
 //! `Desired`: cuts, retirement, generations and the control store.
-use super::notice::{Raise, NOTICES_PER_AGENT_MAX};
+use super::notice::{Kind, Raise, Raised, NOTICES_PER_AGENT_MAX};
 use super::*;
 use crate::task::Contained;
 use crate::task_store::MemTaskBlobs;
@@ -33,6 +33,7 @@ fn cut_of(agent: &str, n: u32, r: u64) -> NewCut {
         cause: CutCause::Close(TaskClose::Stopped),
         by: Initiator::Kernel,
         tasker: maknae_proto::Tasker::Uid(1002),
+        held_for: None,
     }
 }
 
@@ -1210,6 +1211,7 @@ fn the_facts_pass_through_unchanged_unless_a_site_is_injected() {
         .into(),
         working: [run(1, 1)].into(),
         agents: [id("hobi")].into(),
+        contained: [id("jin")].into(),
         people: [1002].into(),
         site: false,
     };
@@ -2065,10 +2067,14 @@ async fn a_raise_opens_one_notice_for_a_run_and_a_repeat_counts_without_a_commit
     saver_woken(&d).await;
     recorder_woken(&d).await;
     let before = wall_ms() / 1000;
-    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
     let after = wall_ms() / 1000;
-    assert!(
-        !d.raise(run(1, 2), &hobi, Raise::Acted),
+    assert_eq!(
+        d.raise(run(1, 2), &hobi, Raise::Acted),
+        None,
         "another run of the task"
     );
     assert!(saver_woken(&d).await, "the saver is woken");
@@ -2079,7 +2085,10 @@ async fn a_raise_opens_one_notice_for_a_run_and_a_repeat_counts_without_a_commit
         [&mem.commits()[..commits], &[Initiator::Kernel]].concat()
     );
     assert_eq!(mem.layer().ordinal, 2, "the id is drawn from the ordinal");
-    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
     assert!(!saver_woken(&d).await, "a repeat wakes no saver");
     d.save().unwrap();
     assert_eq!(mem.commits().len(), commits + 1, "a repeat commits nothing");
@@ -2102,7 +2111,10 @@ async fn a_raise_opens_one_notice_for_a_run_and_a_repeat_counts_without_a_commit
     assert!((before..=after).contains(&n.opened), "{}", n.opened);
     assert_eq!(d.open_notices(), 1);
     d.lock().notices.get_mut(&2).unwrap().refused = u64::MAX;
-    assert!(d.raise(run(1, 1), &hobi, Raise::Unacknowledged));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Unacknowledged),
+        Some(Raised::Notice)
+    );
     assert_eq!(d.notices()[0].refused, u64::MAX, "the count saturates");
 }
 
@@ -2110,10 +2122,19 @@ async fn a_raise_opens_one_notice_for_a_run_and_a_repeat_counts_without_a_commit
 fn the_count_is_stored_with_the_next_transition() {
     let (mem, d, _) = hobi_acknowledged();
     let hobi = id("hobi");
-    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
     d.save().unwrap();
-    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
-    assert!(d.raise(run(1, 1), &hobi, Raise::Unacknowledged));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Unacknowledged),
+        Some(Raised::Notice)
+    );
     d.publish(&working(&[run(2, 1)]), vec![cut_of("hobi", 2, 1)]);
     d.save().unwrap();
     let layer = mem.layer();
@@ -2133,7 +2154,10 @@ fn acknowledge_then_restart_then_cite_opens_one_notice() {
     let order = d.lock().cuts[&task(1)].order.clone().unwrap();
     d.acknowledged(&own, &through(&d, &own));
     let hobi = id("hobi");
-    assert!(d.raise(run(2, 1), &hobi, Raise::Acted));
+    assert_eq!(
+        d.raise(run(2, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
     let before = d.notices();
     d.publish(&StopFacts::default(), Vec::new());
     assert!(d.stored_cuts().is_empty(), "the cuts retired");
@@ -2144,7 +2168,7 @@ fn acknowledge_then_restart_then_cite_opens_one_notice() {
     let Some(AgentResource::Task(acted)) = cited else {
         panic!("{cited:?}");
     };
-    assert!(next.raise(acted, &hobi, Raise::Acted));
+    assert_eq!(next.raise(acted, &hobi, Raise::Acted), Some(Raised::Notice));
     let notices = next.notices();
     assert_eq!(notices.len(), 2);
     assert_eq!(notices[0], before[0]);
@@ -2157,28 +2181,34 @@ fn acknowledge_then_restart_then_cite_opens_one_notice() {
 async fn an_acknowledged_notice_is_gone_and_acting_again_opens_a_new_one() {
     let (mem, d, _) = hobi_acknowledged();
     let hobi = id("hobi");
-    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
     d.save().unwrap();
     let commits = mem.commits().len();
     let first = d.notices()[0].id;
     saver_woken(&d).await;
-    assert!(d.acknowledge(first));
+    assert_eq!(d.acknowledge(first), Some(Kind::Notice));
     assert!(saver_woken(&d).await, "the saver is woken");
-    assert!(!d.acknowledge(first), "acknowledged once");
+    assert_eq!(d.acknowledge(first), None, "acknowledged once");
     assert!(!saver_woken(&d).await);
     assert_eq!((d.notices(), d.open_notices()), (Vec::new(), 0));
     d.save().unwrap();
     assert_eq!(mem.commits().len(), commits + 1);
     assert_eq!(mem.commits().last(), Some(&Initiator::Person));
     assert!(mem.layer().notices.is_empty());
-    assert!(!d.acknowledge(first + 1), "no such notice");
+    assert_eq!(d.acknowledge(first + 1), None, "no such notice");
     d.save().unwrap();
     assert_eq!(
         mem.commits().len(),
         commits + 1,
         "nothing removed, nothing to commit"
     );
-    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
     let again = d.notices();
     assert_eq!(again.len(), 1);
     assert!(again[0].id > first, "{} after {first}", again[0].id);
@@ -2201,16 +2231,22 @@ fn a_ninth_run_of_one_agent_opens_nothing_and_another_agents_still_opens() {
     let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
     d.publish(&working(&runs), cuts);
     let (hobi, jin) = (id("hobi"), id("jin"));
-    assert!(
-        !d.raise(run(1, 2), &hobi, Raise::Unacknowledged),
+    assert_eq!(
+        d.raise(run(1, 2), &hobi, Raise::Unacknowledged),
+        None,
         "the cut is of run 1"
     );
-    assert!(
-        !d.raise(run(10, 1), &hobi, Raise::Unacknowledged),
+    assert_eq!(
+        d.raise(run(10, 1), &hobi, Raise::Unacknowledged),
+        None,
         "jin's run is not hobi's"
     );
     for n in 1..=NOTICES_PER_AGENT_MAX as u32 {
-        assert!(d.raise(run(n, 1), &hobi, Raise::Unacknowledged), "{n}");
+        assert_eq!(
+            d.raise(run(n, 1), &hobi, Raise::Unacknowledged),
+            Some(Raised::Notice),
+            "{n}"
+        );
     }
     assert_eq!(d.take_opened().len(), NOTICES_PER_AGENT_MAX);
     d.save().unwrap();
@@ -2222,17 +2258,23 @@ fn a_ninth_run_of_one_agent_opens_nothing_and_another_agents_still_opens() {
     let commits = mem.commits().len();
     let egress = Component::Egress;
     for by in [Raise::Unacknowledged, Raise::StillRunning(&egress)] {
-        assert!(!d.raise(run(9, 1), &hobi, by), "{by:?}");
+        assert_eq!(d.raise(run(9, 1), &hobi, by), None, "{by:?}");
     }
     assert_eq!(d.notices(), notices);
     assert!(d.take_opened().is_empty());
     assert_eq!(counts(&d), before);
     d.save().unwrap();
     assert_eq!(mem.commits().len(), commits);
-    assert!(d.raise(run(10, 1), &jin, Raise::Unacknowledged));
+    assert_eq!(
+        d.raise(run(10, 1), &jin, Raise::Unacknowledged),
+        Some(Raised::Notice)
+    );
     assert_eq!(d.notices().last().unwrap().agent, jin);
-    assert!(d.acknowledge(notices[0].id));
-    assert!(d.raise(run(9, 1), &hobi, Raise::Unacknowledged));
+    assert_eq!(d.acknowledge(notices[0].id), Some(Kind::Notice));
+    assert_eq!(
+        d.raise(run(9, 1), &hobi, Raise::Unacknowledged),
+        Some(Raised::Notice)
+    );
     let hobis = d.notices().iter().filter(|n| n.agent == hobi).count();
     assert_eq!(hobis, NOTICES_PER_AGENT_MAX);
 }
@@ -2259,7 +2301,7 @@ fn a_run_closed_because_its_agent_was_lost_raises_nothing() {
         Raise::Unacknowledged,
         Raise::StillRunning(&egress),
     ] {
-        assert!(!d.raise(run(1, 1), &hobi, by), "{by:?}");
+        assert_eq!(d.raise(run(1, 1), &hobi, by), None, "{by:?}");
     }
     assert!(d.notices().is_empty());
     d.save().unwrap();
@@ -2271,10 +2313,7 @@ fn a_contained_agents_request_and_a_held_run_open_no_stop_notice() {
     let (mem, d) = fresh();
     let own = Component::agent_named("hobi");
     d.reconcile([own.clone(), Component::Egress].into());
-    let held = NewCut {
-        cause: CutCause::Hold(Contained::Tasker),
-        ..cut_of("hobi", 3, 1)
-    };
+    let held = held_cut(3, Contained::Tasker, "uid:1002");
     let runs = [run(1, 1), run(2, 1), run(3, 1)];
     d.publish(
         &working(&runs),
@@ -2287,23 +2326,36 @@ fn a_contained_agents_request_and_a_held_run_open_no_stop_notice() {
         "a hold keeps its tasker"
     );
     let egress = Component::Egress;
+    let incident = Some(Raised::Incident("uid:1002".into()));
     for by in [
         Raise::Acted,
         Raise::Unacknowledged,
         Raise::StillRunning(&egress),
     ] {
-        assert!(!d.raise(run(3, 1), &hobi, by), "{by:?}: a hold is no stop");
+        assert_eq!(
+            d.raise(run(3, 1), &hobi, by),
+            incident,
+            "{by:?}: a hold is no stop"
+        );
     }
-    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
     let contained = StopFacts {
         agents: [hobi.clone()].into(),
+        contained: [hobi.clone()].into(),
         ..working(&runs)
     };
     d.publish(&contained, Vec::new());
     for by in [Raise::Acted, Raise::Unacknowledged] {
-        assert!(d.raise(run(1, 1), &hobi, by), "{by:?}: the notice stays");
-        assert!(!d.raise(run(2, 1), &hobi, by), "{by:?}");
-        assert!(!d.raise(run(3, 1), &hobi, by), "{by:?}");
+        assert_eq!(
+            d.raise(run(1, 1), &hobi, by),
+            Some(Raised::Notice),
+            "{by:?}: the notice stays"
+        );
+        assert_eq!(d.raise(run(2, 1), &hobi, by), None, "{by:?}");
+        assert_eq!(d.raise(run(3, 1), &hobi, by), None, "{by:?}");
     }
     let notices = d.notices();
     assert_eq!(
@@ -2314,18 +2366,637 @@ fn a_contained_agents_request_and_a_held_run_open_no_stop_notice() {
         notices[0].refused, 1,
         "a contained agent's requests add nothing"
     );
-    assert!(
+    assert_eq!(
         d.raise(run(2, 1), &hobi, Raise::StillRunning(&egress)),
+        Some(Raised::Notice),
         "a component's answer on a contained agent's stopped run is a stop"
     );
-    assert!(!d.raise(run(3, 1), &hobi, Raise::StillRunning(&egress)));
+    assert_eq!(
+        d.raise(run(3, 1), &hobi, Raise::StillRunning(&egress)),
+        incident
+    );
     assert_eq!(d.notices().len(), 2);
     d.publish(&StopFacts::default(), Vec::new());
     d.save().unwrap();
     let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
-    assert!(
-        !next.raise(run(3, 1), &hobi, Raise::Acted),
+    assert_eq!(
+        next.raise(run(3, 1), &hobi, Raise::Acted),
+        incident,
         "a hold acknowledged before a restart is still no stop"
     );
     assert_eq!(next.notices().len(), 2);
+    assert_eq!(next.incidents().len(), 1);
+}
+
+fn enrolled() -> crate::enrollment::FixedEnrollment {
+    crate::enrollment::FixedEnrollment([(id("hobi"), 2001), (id("jin"), 2002)].into())
+}
+
+/// A pass over an empty task store with `uids` contained.
+fn contain(d: &Desired, uids: &[u32]) {
+    let view = crate::enrollment::Containing(enrolled(), uids.iter().copied().collect());
+    d.refresh(&TaskStore::new(), &view);
+}
+
+fn held_cut(n: u32, who: Contained, held_for: &str) -> NewCut {
+    NewCut {
+        cause: CutCause::Hold(who),
+        held_for: Some(held_for.into()),
+        ..cut_of("hobi", n, 1)
+    }
+}
+
+fn issued(d: &Desired, agent: &str) -> Instant {
+    d.lock().contained[&id(agent)].issued.unwrap()
+}
+
+#[test]
+fn a_stop_never_opens_an_incident_and_a_containment_never_opens_a_stop_notice() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone(), Component::Egress].into());
+    d.publish(
+        &working(&[run(1, 1), run(2, 1)]),
+        vec![
+            cut_of("hobi", 1, 1),
+            held_cut(2, Contained::Tasker, "uid:1002"),
+        ],
+    );
+    let held_at = d.lock().cuts[&task(2)].order.clone().unwrap().at;
+    d.acknowledged(&own, &through(&d, &own));
+    let hobi = id("hobi");
+    let egress = Component::Egress;
+    let every = [
+        Raise::Acted,
+        Raise::Unacknowledged,
+        Raise::StillRunning(&egress),
+    ];
+    for by in every {
+        assert_eq!(
+            d.raise(run(1, 1), &hobi, by),
+            Some(Raised::Notice),
+            "{by:?}"
+        );
+    }
+    assert!(d.incidents().is_empty(), "a stop is no containment");
+    for by in every {
+        assert_eq!(
+            d.raise(run(2, 1), &hobi, by),
+            Some(Raised::Incident("uid:1002".into())),
+            "{by:?}"
+        );
+    }
+    let notices = d.notices();
+    assert_eq!(
+        notices.iter().map(|n| n.run).collect::<Vec<_>>(),
+        [run(1, 1)],
+        "a hold is no stop"
+    );
+    let incidents = d.incidents();
+    assert_eq!(incidents.len(), 1);
+    let i = &incidents[0];
+    assert_eq!(
+        (
+            &i.agent,
+            i.contained.as_str(),
+            i.since,
+            i.trigger,
+            &i.component,
+            i.task,
+            i.refused,
+            i.session_down
+        ),
+        (
+            &hobi,
+            "uid:1002",
+            held_at,
+            Trigger::Acted,
+            &None,
+            Some(run(2, 1)),
+            2,
+            false
+        )
+    );
+    assert!(i.id > notices[0].id, "one ordinal names both");
+    let opened: Vec<u64> = d.take_opened_incidents().iter().map(|i| i.id).collect();
+    assert_eq!(opened, [i.id]);
+    contain(&d, &[2001]);
+    d.acknowledged(&own, &through(&d, &own));
+    let under = d.acted_under(&hobi, Some(task(1)), None, Instant::now());
+    assert_eq!(under, Some(AgentResource::Agent));
+    d.contained_request(&hobi, under, Instant::now(), Some(run(1, 1)));
+    assert_eq!(
+        d.notices(),
+        notices,
+        "a contained agent's request is no stop"
+    );
+    let incidents = d.incidents();
+    assert_eq!(incidents.len(), 2);
+    let i = &incidents[1];
+    assert_eq!(
+        (&i.agent, i.contained.as_str(), i.trigger, i.task, i.refused),
+        (&hobi, "agent:hobi", Trigger::Acted, Some(run(1, 1)), 1)
+    );
+    assert_eq!(d.open_incidents(), 2);
+    assert_eq!(d.open_notices(), 1);
+    d.save().unwrap();
+    assert_eq!(mem.layer().incidents.len(), 2);
+    assert_eq!(mem.layer().notices.len(), 1);
+}
+
+#[test]
+fn eight_open_stop_notices_do_not_keep_an_incident_from_opening() {
+    let (_mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let mut cuts: Vec<NewCut> = (1..=NOTICES_PER_AGENT_MAX as u32)
+        .map(|n| cut_of("hobi", n, 1))
+        .collect();
+    cuts.push(held_cut(9, Contained::Root, "uid:1000"));
+    let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
+    d.publish(&working(&runs), cuts);
+    let hobi = id("hobi");
+    for n in 1..=NOTICES_PER_AGENT_MAX as u32 {
+        d.raise(run(n, 1), &hobi, Raise::Unacknowledged);
+    }
+    assert_eq!(d.open_notices(), NOTICES_PER_AGENT_MAX as u64);
+    assert_eq!(
+        d.raise(run(9, 1), &hobi, Raise::Unacknowledged),
+        Some(Raised::Incident("uid:1000".into()))
+    );
+    contain(&d, &[2001]);
+    d.acknowledged(&own, &through(&d, &own));
+    d.contained_request(&hobi, Some(AgentResource::Agent), Instant::now(), None);
+    let contained: Vec<String> = d.incidents().into_iter().map(|i| i.contained).collect();
+    assert_eq!(contained, ["uid:1000", "agent:hobi"]);
+}
+
+#[tokio::test]
+async fn one_incident_is_open_per_agent_and_containment_and_a_repeat_counts_without_a_commit() {
+    let (mem, d) = fresh();
+    d.reconcile([Component::agent_named("hobi")].into());
+    let cuts = vec![
+        held_cut(1, Contained::Tasker, "uid:1002"),
+        held_cut(2, Contained::Root, "uid:1002"),
+        held_cut(3, Contained::Tasker, "uid:1003"),
+        NewCut {
+            agent: id("jin"),
+            ..held_cut(4, Contained::Tasker, "uid:1002")
+        },
+    ];
+    let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
+    d.publish(&working(&runs), cuts);
+    let hobi = id("hobi");
+    let of = |who: &str| Some(Raised::Incident(who.into()));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Unacknowledged),
+        of("uid:1002")
+    );
+    d.save().unwrap();
+    saver_woken(&d).await;
+    recorder_woken(&d).await;
+    let commits = mem.commits().len();
+    assert_eq!(
+        d.raise(run(2, 1), &hobi, Raise::Unacknowledged),
+        of("uid:1002")
+    );
+    let egress = Component::Egress;
+    assert_eq!(
+        d.raise(run(2, 1), &hobi, Raise::StillRunning(&egress)),
+        of("uid:1002")
+    );
+    assert!(!saver_woken(&d).await, "a repeat wakes no saver");
+    assert!(!recorder_woken(&d).await, "nor the recorder");
+    assert!(d.take_opened_incidents().len() == 1, "the first open only");
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits, "a repeat commits nothing");
+    let incidents = d.incidents();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(
+        (incidents[0].task, incidents[0].refused),
+        (Some(run(1, 1)), 2)
+    );
+    assert_eq!(
+        d.raise(run(3, 1), &hobi, Raise::Unacknowledged),
+        of("uid:1003")
+    );
+    assert!(saver_woken(&d).await);
+    assert!(recorder_woken(&d).await);
+    assert_eq!(
+        d.raise(run(4, 1), &id("jin"), Raise::Unacknowledged),
+        of("uid:1002"),
+        "another agent's run held for the same tasker"
+    );
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    let stored = mem.layer().incidents;
+    let pairs: Vec<((String, String), u64)> =
+        stored.iter().map(|(k, e)| (k.clone(), e.refused)).collect();
+    assert_eq!(
+        pairs,
+        [
+            (("hobi".to_owned(), "uid:1002".to_owned()), 2),
+            (("hobi".to_owned(), "uid:1003".to_owned()), 1),
+            (("jin".to_owned(), "uid:1002".to_owned()), 1),
+        ]
+    );
+    d.lock().incidents.values_mut().next().unwrap().refused = u64::MAX;
+    d.raise(run(1, 1), &hobi, Raise::Unacknowledged);
+    assert_eq!(d.incidents()[0].refused, u64::MAX, "the count saturates");
+}
+
+#[tokio::test]
+async fn a_containment_unacknowledged_for_thirty_seconds_is_late_and_not_before() {
+    let (_mem, d) = fresh();
+    let (own, jins) = (
+        Component::agent_named("hobi"),
+        Component::agent_named("jin"),
+    );
+    d.reconcile([own.clone(), jins.clone()].into());
+    d.opened(&own, true);
+    contain(&d, &[2001, 2002]);
+    let hobi = id("hobi");
+    let at = issued(&d, "hobi");
+    let late = maknae_proto::desired::APPLY_LATE_AFTER;
+    saver_woken(&d).await;
+    recorder_woken(&d).await;
+    d.contained_request(&hobi, None, at + late - Duration::from_secs(1), None);
+    assert!(d.incidents().is_empty(), "29 s");
+    d.contained_request(&hobi, None, at + late, Some(run(4, 1)));
+    let incidents = d.incidents();
+    assert_eq!(incidents.len(), 1, "30 s");
+    assert!(saver_woken(&d).await, "the saver is woken");
+    assert!(recorder_woken(&d).await, "the recorder is woken");
+    let i = &incidents[0];
+    assert_eq!(
+        (
+            i.contained.as_str(),
+            i.trigger,
+            i.task,
+            i.refused,
+            i.session_down
+        ),
+        (
+            "agent:hobi",
+            Trigger::Unacknowledged,
+            Some(run(4, 1)),
+            1,
+            false
+        )
+    );
+    let jin = id("jin");
+    d.contained_request(&jin, None, issued(&d, "jin") + late, None);
+    let down: Vec<(String, bool)> = d
+        .incidents()
+        .into_iter()
+        .map(|i| (i.contained, i.session_down))
+        .collect();
+    assert_eq!(
+        down,
+        [("agent:hobi".into(), false), ("agent:jin".into(), true)],
+        "jin's control session is down"
+    );
+    assert_eq!(d.acknowledge(i.id), Some(Kind::Incident));
+    d.acknowledged(&own, &through(&d, &own));
+    d.contained_request(&hobi, None, at + late * 2, None);
+    assert_eq!(
+        d.incidents().len(),
+        1,
+        "a connection older than its acknowledgement"
+    );
+    d.contained_request(&hobi, Some(AgentResource::Agent), at, None);
+    let incidents = d.incidents();
+    assert_eq!(incidents.len(), 2);
+    let i = &incidents[1];
+    assert_eq!(
+        (i.contained.as_str(), i.trigger, i.session_down),
+        ("agent:hobi", Trigger::Acted, false)
+    );
+}
+
+#[test]
+fn an_agent_told_whole_without_a_containment_opens_nothing() {
+    let jins = Component::agent_named("jin");
+    let (_mem, d) = folded(std::slice::from_ref(&jins), &["jin"]);
+    let own = Component::agent_named("hobi");
+    let mut held = d.held();
+    held.insert(own.clone());
+    d.reconcile(held);
+    d.lock().removing.insert((id("hobi"), 2001));
+    let view = enrolled();
+    d.refresh(&TaskStore::new(), &view);
+    d.publish(
+        &StopFacts {
+            agents: [id("hobi")].into(),
+            ..working(&[run(1, 1)])
+        },
+        vec![cut_of("hobi", 1, 1)],
+    );
+    assert_eq!(
+        d.raise(run(1, 1), &id("hobi"), Raise::Unacknowledged),
+        Some(Raised::Notice),
+        "an agent being removed is not contained, and its stopped run is a stop"
+    );
+    d.refresh(&TaskStore::new(), &view);
+    let late = maknae_proto::desired::APPLY_LATE_AFTER;
+    for (c, agent) in [(&jins, "jin"), (&own, "hobi")] {
+        let a = id(agent);
+        assert!(
+            d.agent(&a, Component::test_uid(agent))
+                .unwrap()
+                .stopped
+                .contains(&AgentResource::Agent),
+            "{agent} is told whole"
+        );
+        d.contained_request(&a, None, Instant::now() + late * 2, None);
+        if agent == "hobi" {
+            d.acknowledged(c, &through(&d, c));
+            let under = d.acted_under(&a, None, None, Instant::now());
+            assert_eq!(under, Some(AgentResource::Agent), "{agent}");
+        }
+        d.contained_request(&a, Some(AgentResource::Agent), Instant::now(), None);
+    }
+    assert!(d.incidents().is_empty(), "{:?}", d.incidents());
+}
+
+#[test]
+fn an_incident_outlives_release_and_a_restart_and_only_acknowledgement_clears_it() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    contain(&d, &[2001]);
+    d.lock().contained.get_mut(&id("hobi")).unwrap().since = 1_000;
+    let hobi = id("hobi");
+    d.contained_request(&hobi, Some(AgentResource::Agent), Instant::now(), None);
+    let opened = d.incidents();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].since, 1_000);
+    contain(&d, &[]);
+    assert!(d.lock().contained.is_empty(), "released");
+    assert_eq!(d.incidents(), opened, "a release does not clear it");
+    d.save().unwrap();
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    assert_eq!(next.incidents(), opened, "read back as it was");
+    assert_eq!(next.kind_of(opened[0].id), Some(Kind::Incident));
+    assert_eq!(next.acknowledge(opened[0].id), Some(Kind::Incident));
+    assert_eq!(next.acknowledge(opened[0].id), None, "acknowledged once");
+    assert_eq!(next.kind_of(opened[0].id), None);
+    assert!(next.incidents().is_empty());
+    next.reconcile([own.clone()].into());
+    contain(&next, &[2001]);
+    next.contained_request(&hobi, Some(AgentResource::Agent), Instant::now(), None);
+    let again = next.incidents();
+    assert_eq!(again.len(), 1);
+    assert!(
+        again[0].id > opened[0].id,
+        "{} after {}",
+        again[0].id,
+        opened[0].id
+    );
+    assert_ne!(again[0].since, 1_000, "contained anew");
+}
+
+#[tokio::test]
+async fn acknowledging_an_incident_is_a_persons_commit_and_names_its_kind() {
+    let (mem, d) = fresh();
+    d.reconcile([Component::agent_named("hobi")].into());
+    d.publish(
+        &working(&[run(1, 1), run(2, 1)]),
+        vec![
+            cut_of("hobi", 1, 1),
+            held_cut(2, Contained::Agent, "agent:hobi"),
+        ],
+    );
+    let hobi = id("hobi");
+    d.raise(run(1, 1), &hobi, Raise::Unacknowledged);
+    d.raise(run(2, 1), &hobi, Raise::Unacknowledged);
+    let (notice, incident) = (d.notices()[0].id, d.incidents()[0].id);
+    assert_eq!(
+        (
+            d.kind_of(notice),
+            d.kind_of(incident),
+            d.kind_of(incident + 1)
+        ),
+        (Some(Kind::Notice), Some(Kind::Incident), None)
+    );
+    d.save().unwrap();
+    saver_woken(&d).await;
+    assert_eq!(d.acknowledge(incident), Some(Kind::Incident));
+    assert!(saver_woken(&d).await, "the saver is woken");
+    d.save().unwrap();
+    assert_eq!(mem.commits().last(), Some(&Initiator::Person));
+    assert!(mem.layer().incidents.is_empty());
+    assert_eq!(mem.layer().notices.len(), 1);
+    assert_eq!(d.acknowledge(notice), Some(Kind::Notice));
+}
+
+#[test]
+fn since_when_an_agent_is_contained_is_kept_through_a_restart() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone(), Component::Egress].into());
+    let before = wall_ms() / 1000;
+    contain(&d, &[2001]);
+    let since = d.lock().contained[&id("hobi")].since;
+    assert!((before..=wall_ms() / 1000).contains(&since), "{since}");
+    d.lock().contained.get_mut(&id("hobi")).unwrap().since = 1_000;
+    d.lock().changed();
+    d.save().unwrap();
+    let stored = |mem: &MemControl, name: &str| mem.layer().components[name].contained_since;
+    assert_eq!(stored(&mem, "agent-hobi-2001"), Some(1_000));
+    assert_eq!(stored(&mem, "egress"), None);
+    let reopened = MemControl::with_layer(mem.layer());
+    let next = open(&reopened, EPOCH + 1);
+    let hobi = id("hobi");
+    let egress = Component::Egress;
+    let by = Raise::StillRunningContained(&egress);
+    assert_eq!(next.raise(run(1, 1), &hobi, by), None, "no facts read yet");
+    next.contained_request(&hobi, Some(AgentResource::Agent), Instant::now(), None);
+    assert!(next.incidents().is_empty(), "no facts read yet");
+    next.lock().changed();
+    next.save().unwrap();
+    assert_eq!(
+        stored(&reopened, "agent-hobi-2001"),
+        Some(1_000),
+        "a commit before the facts are read keeps it"
+    );
+    next.reconcile([own.clone(), Component::Egress].into());
+    contain(&next, &[2001]);
+    next.contained_request(&hobi, Some(AgentResource::Agent), Instant::now(), None);
+    assert_eq!(next.incidents()[0].since, 1_000);
+    let mem = MemControl::with_layer(mem.layer());
+    let next = open(&mem, EPOCH + 2);
+    next.reconcile([own.clone(), Component::Egress].into());
+    contain(&next, &[]);
+    next.save().unwrap();
+    assert_eq!(stored(&mem, "agent-hobi-2001"), None, "released");
+    contain(&next, &[2001]);
+    assert_ne!(next.lock().contained[&hobi].since, 1_000, "contained anew");
+}
+
+#[test]
+fn each_component_told_of_a_contained_agent_keeps_the_generation_that_first_stopped_it_whole() {
+    let (own, helper) = (
+        Component::agent_named("hobi"),
+        Component::helper_named("hobi"),
+    );
+    let (_mem, d) = folded(std::slice::from_ref(&helper), &["hobi"]);
+    d.publish(&StopFacts::default(), Vec::new());
+    assert!(d.stored_cuts().is_empty(), "only the backlog is left");
+    let mut held = d.held();
+    held.extend([Component::Egress, Component::PersonHelper(1000)]);
+    d.reconcile(held.clone());
+    let (folded_at, egress_at) = (d.generation(&helper), d.generation(&Component::Egress));
+    contain(&d, &[2001]);
+    let told = |d: &Desired| d.lock().contained[&id("hobi")].told.clone();
+    assert!(!told(&d).contains_key(&own));
+    assert_eq!(
+        d.lock().contained[&id("hobi")].issued,
+        None,
+        "not issued while its own component is not held"
+    );
+    let before = Instant::now();
+    held.insert(own.clone());
+    d.reconcile(held.clone());
+    let first = told(&d);
+    assert_eq!(
+        first,
+        [
+            (own.clone(), d.generation(&own)),
+            (helper.clone(), folded_at),
+            (Component::Egress, d.generation(&Component::Egress)),
+        ]
+        .into(),
+        "the helper held hobi whole already; a person's helper is told of no agent"
+    );
+    assert!(d.generation(&Component::Egress) > egress_at);
+    let at = issued(&d, "hobi");
+    assert!(at >= before && at <= Instant::now());
+    d.publish(
+        &StopFacts {
+            agents: [id("hobi")].into(),
+            contained: [id("hobi")].into(),
+            ..working(&[run(1, 1)])
+        },
+        vec![cut_of("jin", 1, 1)],
+    );
+    assert!(d.generation(&Component::Egress) > first[&Component::Egress]);
+    assert_eq!(told(&d), first, "kept from the first");
+    assert_eq!(issued(&d, "hobi"), at);
+    held.remove(&Component::Egress);
+    d.reconcile(held.clone());
+    assert!(
+        !told(&d).contains_key(&Component::Egress),
+        "dropped with it"
+    );
+    contain(&d, &[]);
+    assert!(d.lock().contained.is_empty());
+    contain(&d, &[2001]);
+    assert_eq!(told(&d)[&own], d.generation(&own), "contained anew");
+    assert!(told(&d)[&own] > first[&own]);
+    d.inject_site(true);
+    contain(&d, &[2001]);
+    assert!(
+        !told(&d).contains_key(&Component::PersonHelper(1000)),
+        "a person's helper told the site is still told of no agent"
+    );
+}
+
+#[test]
+fn a_components_answer_on_a_contained_agents_run_opens_its_incident_whatever_the_cut() {
+    let (_mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone(), Component::Egress].into());
+    let lost = NewCut {
+        cause: CutCause::Close(TaskClose::AgentLost),
+        ..cut_of("hobi", 2, 1)
+    };
+    d.publish(
+        &working(&[run(1, 1), run(2, 1)]),
+        vec![cut_of("hobi", 1, 1), lost],
+    );
+    let (hobi, jin) = (id("hobi"), id("jin"));
+    let egress = Component::Egress;
+    let by = Raise::StillRunningContained(&egress);
+    assert_eq!(d.raise(run(1, 1), &hobi, by), None, "not contained");
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::StillRunning(&egress)),
+        Some(Raised::Notice)
+    );
+    contain(&d, &[2001]);
+    let since = d.lock().contained[&hobi].since;
+    let of_hobi = Some(Raised::Incident("agent:hobi".into()));
+    assert_eq!(d.raise(run(1, 1), &hobi, by), of_hobi, "a stopped run");
+    assert_eq!(d.raise(run(2, 1), &hobi, by), of_hobi, "a lapsed one");
+    assert_eq!(d.raise(run(9, 1), &jin, by), None, "jin is not contained");
+    let incidents = d.incidents();
+    assert_eq!(incidents.len(), 1);
+    let i = &incidents[0];
+    assert_eq!(
+        (
+            &i.agent,
+            i.contained.as_str(),
+            i.since,
+            i.trigger,
+            i.component.as_deref(),
+            i.task,
+            i.refused
+        ),
+        (
+            &hobi,
+            "agent:hobi",
+            since,
+            Trigger::StillRunning,
+            Some("egress"),
+            Some(run(1, 1)),
+            0
+        )
+    );
+    assert_eq!(d.notices().len(), 1, "the stop notice stays beside it");
+}
+
+#[test]
+fn a_containment_of_an_agent_already_told_whole_is_still_stored() {
+    let (mem, d) = fresh();
+    d.reconcile([Component::agent_named("hobi")].into());
+    d.lock().removing.insert((id("hobi"), 2001));
+    d.refresh(&TaskStore::new(), &enrolled());
+    d.save().unwrap();
+    let commits = mem.commits().len();
+    contain(&d, &[2001]);
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    let since = d.lock().contained[&id("hobi")].since;
+    assert_eq!(
+        mem.layer().components["agent-hobi-2001"].contained_since,
+        Some(since)
+    );
+}
+
+#[test]
+fn a_run_acknowledged_before_its_hold_takes_who_the_hold_is_for() {
+    let (_mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let held = StopFacts {
+        held: [(
+            task(1),
+            crate::task::HeldRun {
+                agent: id("hobi"),
+                run: 1,
+            },
+        )]
+        .into(),
+        ..working(&[run(1, 1)])
+    };
+    d.publish(&held, Vec::new());
+    d.acknowledged(&own, &through(&d, &own));
+    let hobi = id("hobi");
+    assert_eq!(d.raise(run(1, 1), &hobi, Raise::Acted), None, "no cut yet");
+    d.publish(&held, vec![held_cut(1, Contained::Tasker, "uid:1002")]);
+    d.acknowledged(&own, &through(&d, &own));
+    assert_eq!(
+        d.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Incident("uid:1002".into()))
+    );
 }

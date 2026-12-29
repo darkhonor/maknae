@@ -251,6 +251,7 @@ fn cut(d: &Desired, n: u32) {
         cause: CutCause::Close(TaskClose::Stopped),
         by: crate::desired::Initiator::Kernel,
         tasker: maknae_proto::Tasker::Uid(1002),
+        held_for: None,
     };
     d.publish(&facts, vec![cut]);
 }
@@ -472,6 +473,7 @@ async fn every_kind_recorded() {
         cause: CutCause::Close(TaskClose::Stopped),
         by: crate::desired::Initiator::Kernel,
         tasker: maknae_proto::Tasker::Uid(1002),
+        held_for: None,
     };
     d.publish(&facts, vec![cut]);
     let recs = until_records(&kept, 1).await;
@@ -652,7 +654,7 @@ fn an_opened_notice_is_recorded_once_under_control_notice() {
 }
 
 async fn an_opened_notice_is_recorded_once() {
-    use crate::desired::notice::Raise;
+    use crate::desired::notice::{Raise, Raised};
     let d = Desired::in_memory(7).unwrap();
     d.reconcile(set(&[Component::Egress]));
     let kept = Arc::new(Kept::default());
@@ -662,8 +664,14 @@ async fn an_opened_notice_is_recorded_once() {
     cut(&d, 1);
     cut(&d, 2);
     let hobi = id("hobi");
-    assert!(d.raise(run(1), &hobi, Raise::StillRunning(&Component::Egress)));
-    assert!(d.raise(run(2), &hobi, Raise::Unacknowledged));
+    assert_eq!(
+        d.raise(run(1), &hobi, Raise::StillRunning(&Component::Egress)),
+        Some(Raised::Notice)
+    );
+    assert_eq!(
+        d.raise(run(2), &hobi, Raise::Unacknowledged),
+        Some(Raised::Notice)
+    );
     let notices = |kept: &Kept| -> Vec<maknae_audit_append::AuditRecord> {
         kept.records()
             .into_iter()
@@ -716,10 +724,114 @@ async fn an_opened_notice_is_recorded_once() {
             ),
         ]
     );
-    assert!(d.raise(run(1), &hobi, Raise::StillRunning(&Component::Egress)));
-    assert!(d.raise(run(2), &hobi, Raise::Unacknowledged));
+    assert_eq!(
+        d.raise(run(1), &hobi, Raise::StillRunning(&Component::Egress)),
+        Some(Raised::Notice)
+    );
+    assert_eq!(
+        d.raise(run(2), &hobi, Raise::Unacknowledged),
+        Some(Raised::Notice)
+    );
     let before = kept.records().len();
     cut(&d, 3);
     until_records(&kept, before + 1).await;
     assert_eq!(notices(&kept).len(), 2, "a repeat is not recorded");
+}
+
+#[test]
+fn an_opened_incident_is_recorded_once_under_control_incident() {
+    crate::test_fixtures::within_wait(an_opened_incident_is_recorded_once);
+}
+
+async fn an_opened_incident_is_recorded_once() {
+    use crate::desired::notice::{Raise, Raised};
+    let d = Desired::in_memory(7).unwrap();
+    let own = Component::agent_named("hobi");
+    d.reconcile(set(&[Component::Egress, own.clone()]));
+    let kept = Arc::new(Kept::default());
+    let (_notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    let held = NewCut {
+        run: run(1),
+        agent: id("hobi"),
+        cause: CutCause::Hold(crate::task::Contained::Tasker),
+        by: crate::desired::Initiator::Kernel,
+        tasker: maknae_proto::Tasker::Uid(1002),
+        held_for: Some("uid:1002".into()),
+    };
+    let facts = StopFacts {
+        working: [run(1)].into(),
+        ..StopFacts::default()
+    };
+    d.publish(&facts, vec![held]);
+    let hobi = id("hobi");
+    let egress = Raise::StillRunning(&Component::Egress);
+    let held_for = Some(Raised::Incident("uid:1002".into()));
+    assert_eq!(d.raise(run(1), &hobi, egress), held_for);
+    let view = crate::enrollment::Containing(
+        crate::enrollment::FixedEnrollment([(hobi.clone(), 2001)].into()),
+        [2001].into(),
+    );
+    d.refresh(&crate::task::TaskStore::new(), &view);
+    let under = Some(maknae_proto::desired::AgentResource::Agent);
+    d.contained_request(&hobi, under, tokio::time::Instant::now(), None);
+    let incidents = |kept: &Kept| -> Vec<maknae_audit_append::AuditRecord> {
+        kept.records()
+            .into_iter()
+            .filter(|r| r.action == INCIDENT_ACTION)
+            .collect()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while incidents(&kept).len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the recorder wrote in time");
+    let got: Vec<_> = incidents(&kept)
+        .iter()
+        .map(|r| {
+            let c = r.control.as_deref().unwrap();
+            (
+                r.event.clone(),
+                recorded(r).2.to_owned(),
+                r.subject.agent.clone(),
+                r.subject.task_id.clone(),
+                c.component.clone(),
+                c.generation,
+                c.code.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "control".to_owned(),
+                "incident 2 opened: still-running; contained uid:1002".to_owned(),
+                Some("hobi".to_owned()),
+                Some(task(1).to_string()),
+                "egress".to_owned(),
+                0,
+                Some("still-running".to_owned()),
+            ),
+            (
+                "control".to_owned(),
+                "incident 3 opened: acted; contained agent:hobi".to_owned(),
+                Some("hobi".to_owned()),
+                None,
+                "kernel".to_owned(),
+                0,
+                Some("acted".to_owned()),
+            ),
+        ]
+    );
+    assert!(kept.records().iter().all(|r| r.action != NOTICE_ACTION));
+    assert_eq!(d.raise(run(1), &hobi, egress), held_for);
+    d.contained_request(&hobi, under, tokio::time::Instant::now(), None);
+    let before = kept.records().len();
+    cut(&d, 3);
+    until_records(&kept, before + 1).await;
+    assert_eq!(incidents(&kept).len(), 2, "a repeat is not recorded");
 }

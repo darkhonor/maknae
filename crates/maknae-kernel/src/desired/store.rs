@@ -6,13 +6,14 @@ use std::sync::Weak;
 
 use maknae_config::AgentId;
 use maknae_graph::control::{
-    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, NoticeEntry, PersonStop,
+    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, IncidentEntry, NoticeEntry,
+    PersonStop,
 };
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 
-use super::notice::Notice;
+use super::notice::{Incident, Notice};
 use super::project::Projection;
 use super::{resource_name, Backlog, Component, Cut, Order, PersonEntry};
 use crate::task::{Contained, CutCause};
@@ -51,10 +52,19 @@ pub(crate) trait ControlStore: Send + Sync {
 pub(crate) struct Stored {
     pub(crate) generation: u64,
     pub(crate) content: Projection,
+    /// On an agent's own component: since when the agent is contained, in unix seconds.
+    pub(crate) contained_since: Option<u64>,
 }
 
-/// An acknowledged run, with its cut's order and cause when the kernel held that cut.
-pub(crate) type StoredRun = (TaskRun, Option<Order>, Option<CutCause>);
+/// An acknowledged run, with its cut's order, cause and who it is held for when the kernel held
+/// that cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredRun {
+    pub(crate) run: TaskRun,
+    pub(crate) order: Option<Order>,
+    pub(crate) cause: Option<CutCause>,
+    pub(crate) held_for: Option<String>,
+}
 
 /// Everything at rest, read once at open.
 #[derive(Debug, Default)]
@@ -68,6 +78,7 @@ pub(crate) struct Loaded {
     pub(crate) work: BTreeMap<u32, PersonEntry>,
     pub(crate) acked: BTreeMap<AgentId, Vec<StoredRun>>,
     pub(crate) notices: BTreeMap<u64, Notice>,
+    pub(crate) incidents: BTreeMap<u64, Incident>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -250,7 +261,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
         shared: loaded.generations,
         held: loaded.held.contains(c),
         published: s.map(|s| entries(&s.content)).unwrap_or_default(),
-        contained_since: None,
+        contained_since: s.and_then(|s| s.contained_since),
     };
     let mut components: BTreeMap<String, ComponentState> = loaded
         .components
@@ -280,7 +291,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                     cause: cause_of(cut.cause),
                     owed: names(&cut.owed),
                     order: cut.order.as_ref().map(stored_order),
-                    held_for: None,
+                    held_for: cut.held_for.clone(),
                 };
                 (task.0, entry)
             })
@@ -307,14 +318,14 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
             .acked
             .iter()
             .flat_map(|(a, runs)| {
-                runs.iter().map(move |(run, order, cause)| {
+                runs.iter().map(move |r| {
                     let entry = AckedEntry {
-                        run: run.run,
-                        order: order.as_ref().map(stored_order),
-                        cause: cause.map(cause_of),
-                        held_for: None,
+                        run: r.run.run,
+                        order: r.order.as_ref().map(stored_order),
+                        cause: r.cause.map(cause_of),
+                        held_for: r.held_for.clone(),
                     };
-                    ((a.as_str().to_owned(), run.task.0), entry)
+                    ((a.as_str().to_owned(), r.run.task.0), entry)
                 })
             })
             .collect(),
@@ -335,7 +346,49 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 (*id, entry)
             })
             .collect(),
-        incidents: BTreeMap::new(),
+        incidents: loaded
+            .incidents
+            .values()
+            .map(|i| {
+                let entry = IncidentEntry {
+                    id: i.id,
+                    since: i.since,
+                    trigger: i.trigger,
+                    component: i.component.clone(),
+                    task: i.task.map(|r| (r.task.0, r.run)),
+                    opened: i.opened,
+                    refused: i.refused,
+                    session_down: i.session_down,
+                };
+                ((i.agent.as_str().to_owned(), i.contained.clone()), entry)
+            })
+            .collect(),
+    }
+}
+
+/// Who is contained, as a hold or an incident names it: `agent:<id>` or `uid:<n>`, each read
+/// back as it was written.
+fn subject(raw: &str) -> Result<String, String> {
+    if let Some(a) = raw.strip_prefix("agent:") {
+        agent(a)?;
+    } else if let Some(uid) = raw.strip_prefix("uid:") {
+        if number(uid, raw)?.to_string() != uid {
+            return Err(format!("{raw} names no uid"));
+        }
+    } else {
+        return Err(format!("{raw} names nobody contained"));
+    }
+    Ok(raw.to_owned())
+}
+
+fn held_for(raw: &Option<String>) -> Result<Option<String>, StoreError> {
+    raw.as_deref().map(subject).transpose().map_err(refused)
+}
+
+fn within(ordinal: u64, of: &str, id: u64) -> Result<(), StoreError> {
+    match id > ordinal {
+        true => Err(refused(format!("{of} {id} is above the ordinal {ordinal}"))),
+        false => Ok(()),
     }
 }
 
@@ -356,6 +409,12 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
         if s.held {
             loaded.held.insert(c.clone());
         }
+        let contained_since = match (&c, s.contained_since) {
+            (Component::Agent { .. }, since) | (_, since @ None) => since,
+            (_, Some(_)) => {
+                return Err(refused(format!("{name} is not an agent's own component")));
+            }
+        };
         match (s.generation, s.published.is_empty()) {
             (0, true) => {}
             (0, false) => return Err(refused(format!("{name} publishes at generation 0"))),
@@ -365,6 +424,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
                     Stored {
                         generation,
                         content,
+                        contained_since,
                     },
                 );
             }
@@ -382,6 +442,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             cause: cut_cause(e.cause),
             owed: components(&e.owed).map_err(refused)?,
             order: e.order.as_ref().map(order_of),
+            held_for: held_for(&e.held_for)?,
         };
         loaded.cuts.insert(run.task, cut);
     }
@@ -405,7 +466,12 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             task: TaskId(*task),
             run: e.run,
         };
-        let entry = (run, e.order.as_ref().map(order_of), e.cause.map(cut_cause));
+        let entry = StoredRun {
+            run,
+            order: e.order.as_ref().map(order_of),
+            cause: e.cause.map(cut_cause),
+            held_for: held_for(&e.held_for)?,
+        };
         loaded
             .acked
             .entry(agent(a).map_err(refused)?)
@@ -413,10 +479,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             .push(entry);
     }
     for (id, e) in &layer.notices {
-        if *id > layer.ordinal {
-            let why = format!("notice {id} is above the ordinal {}", layer.ordinal);
-            return Err(refused(why));
-        }
+        within(layer.ordinal, "notice", *id)?;
         let notice = Notice {
             id: *id,
             run: TaskRun {
@@ -434,6 +497,28 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             component_named(c).map_err(refused)?;
         }
         loaded.notices.insert(*id, notice);
+    }
+    for ((a, contained), e) in &layer.incidents {
+        within(layer.ordinal, "incident", e.id)?;
+        if let Some(c) = &e.component {
+            component_named(c).map_err(refused)?;
+        }
+        let incident = Incident {
+            id: e.id,
+            agent: agent(a).map_err(refused)?,
+            contained: subject(contained).map_err(refused)?,
+            since: e.since,
+            trigger: e.trigger,
+            component: e.component.clone(),
+            task: e.task.map(|(task, run)| TaskRun {
+                task: TaskId(task),
+                run,
+            }),
+            opened: e.opened,
+            refused: e.refused,
+            session_down: e.session_down,
+        };
+        loaded.incidents.insert(e.id, incident);
     }
     Ok(loaded)
 }
@@ -673,9 +758,14 @@ mod tests {
                         .into(),
                     ),
                 };
+                let contained_since = match &c {
+                    Component::Agent { .. } => Some(1_767_000_050),
+                    _ => None,
+                };
                 let stored = Stored {
                     generation: 3 + i as u64,
                     content,
+                    contained_since,
                 };
                 (c, stored)
             })
@@ -692,6 +782,7 @@ mod tests {
                         cause: CutCause::Hold(Contained::Root),
                         owed: all.clone(),
                         order: Some(order()),
+                        held_for: Some("uid:1000".into()),
                     },
                 ),
                 (
@@ -703,6 +794,7 @@ mod tests {
                         cause: CutCause::Close(TaskClose::AgentLost),
                         owed: BTreeSet::new(),
                         order: None,
+                        held_for: None,
                     },
                 ),
             ]
@@ -723,13 +815,24 @@ mod tests {
             acked: [(
                 hobi,
                 vec![
-                    (
-                        run(1, 2),
-                        Some(order()),
-                        Some(CutCause::Hold(Contained::Root)),
-                    ),
-                    (run(3, 1), None, None),
-                    (run(4, 1), None, Some(CutCause::Close(TaskClose::AgentLost))),
+                    StoredRun {
+                        run: run(1, 2),
+                        order: Some(order()),
+                        cause: Some(CutCause::Hold(Contained::Root)),
+                        held_for: Some("uid:1000".into()),
+                    },
+                    StoredRun {
+                        run: run(3, 1),
+                        order: None,
+                        cause: None,
+                        held_for: None,
+                    },
+                    StoredRun {
+                        run: run(4, 1),
+                        order: None,
+                        cause: Some(CutCause::Close(TaskClose::AgentLost)),
+                        held_for: None,
+                    },
                 ],
             )]
             .into(),
@@ -757,6 +860,34 @@ mod tests {
             ]
             .map(|n| (n.id, n))
             .into(),
+            incidents: [
+                Incident {
+                    id: 5,
+                    agent: AgentId::parse("hobi").unwrap(),
+                    contained: "uid:1000".into(),
+                    since: 1_767_000_000,
+                    trigger: maknae_graph::control::Trigger::StillRunning,
+                    component: Some("runner-agents".into()),
+                    task: Some(run(1, 2)),
+                    opened: 1_767_000_200,
+                    refused: 0,
+                    session_down: false,
+                },
+                Incident {
+                    id: 7,
+                    agent: AgentId::parse("jin").unwrap(),
+                    contained: "agent:jin".into(),
+                    since: 1_767_000_050,
+                    trigger: maknae_graph::control::Trigger::Unacknowledged,
+                    component: None,
+                    task: None,
+                    opened: 1_767_000_300,
+                    refused: u64::MAX,
+                    session_down: true,
+                },
+            ]
+            .map(|n| (n.id, n))
+            .into(),
             revision: 0,
         }
     }
@@ -772,7 +903,8 @@ mod tests {
                 &a.held,
                 &a.work,
                 &a.acked,
-                &a.notices
+                &a.notices,
+                &a.incidents
             ),
             (
                 &b.components,
@@ -783,7 +915,8 @@ mod tests {
                 &b.held,
                 &b.work,
                 &b.acked,
-                &b.notices
+                &b.notices,
+                &b.incidents
             )
         );
     }
@@ -839,8 +972,9 @@ mod tests {
     fn a_layer_naming_no_real_agent_component_or_entry_is_refused() {
         let good = layer_of(&full());
         let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
+        let empty = AgentId::parse("").unwrap_err().to_string();
         let task = run(1, 2).task.0;
-        let edits: [(&Edit<'_>, &str); 12] = [
+        let edits: [(&Edit<'_>, &str); 24] = [
             (
                 &|l| l.cuts.get_mut(&task).unwrap().agent = NO_AGENT.into(),
                 &why,
@@ -888,6 +1022,82 @@ mod tests {
                     l.notices.insert(10, n);
                 },
                 "notice 10 is above the ordinal 9",
+            ),
+            (
+                &|l| {
+                    let (_, e) = l.incidents.pop_first().unwrap();
+                    l.incidents.insert((NO_AGENT.into(), "uid:1000".into()), e);
+                },
+                &why,
+            ),
+            (
+                &|l| {
+                    let (_, e) = l.incidents.pop_first().unwrap();
+                    l.incidents
+                        .insert(("hobi".into(), format!("agent:{NO_AGENT}")), e);
+                },
+                &why,
+            ),
+            (
+                &|l| {
+                    let (_, e) = l.incidents.pop_first().unwrap();
+                    l.incidents.insert(("hobi".into(), "uid:07".into()), e);
+                },
+                "uid:07 names no uid",
+            ),
+            (
+                &|l| {
+                    let (_, e) = l.incidents.pop_first().unwrap();
+                    l.incidents.insert(("hobi".into(), "hobi".into()), e);
+                },
+                "hobi names nobody contained",
+            ),
+            (
+                &|l| {
+                    let (_, e) = l.incidents.pop_first().unwrap();
+                    l.incidents.insert(("hobi".into(), "remote:x".into()), e);
+                },
+                "remote:x names nobody contained",
+            ),
+            (
+                &|l| {
+                    let e = l.incidents.values_mut().next().unwrap();
+                    e.component = Some("nobody".into());
+                },
+                "nobody names no component",
+            ),
+            (
+                &|l| l.incidents.values_mut().next().unwrap().id = 10,
+                "incident 10 is above the ordinal 9",
+            ),
+            (
+                &|l| l.cuts.get_mut(&task).unwrap().held_for = Some("uid:x".into()),
+                "uid:x names no uid",
+            ),
+            (
+                &|l| l.cuts.get_mut(&task).unwrap().held_for = Some("agent:".into()),
+                &empty,
+            ),
+            (
+                &|l| {
+                    let e = l.acked.values_mut().next().unwrap();
+                    e.held_for = Some("uid:1000 ".into());
+                },
+                "uid:1000  names no uid",
+            ),
+            (
+                &|l| {
+                    let s = l.components.get_mut("egress").unwrap();
+                    s.contained_since = Some(1);
+                },
+                "egress is not an agent's own component",
+            ),
+            (
+                &|l| {
+                    let s = l.components.get_mut("helper-hobi-2001").unwrap();
+                    s.contained_since = Some(1);
+                },
+                "helper-hobi-2001 is not an agent's own component",
             ),
             (
                 &|l| {

@@ -1,9 +1,10 @@
-//! A run ordered stopped that is still active, held open until an administrator acknowledges
-//! it (#775).
+//! A run ordered stopped that is still active, and an agent or its work still active after a
+//! containment, each held open until an administrator acknowledges it (#775).
 use maknae_config::AgentId;
 use maknae_graph::control::Trigger;
-use maknae_proto::desired::TaskRun;
+use maknae_proto::desired::{AgentResource, TaskRun, APPLY_LATE_AFTER};
 use maknae_proto::TaskClose;
+use tokio::time::Instant;
 
 use super::{wall_ms, Component, Desired, Inner, Order};
 use crate::task::CutCause;
@@ -22,28 +23,71 @@ pub(crate) struct Notice {
     pub(crate) refused: u64,
 }
 
-/// What showed the run still active: a request from its agent, or a component's answer.
+/// A containment not obeyed: `agent` acted, or a component reported its work, while `contained`
+/// (`agent:<id>` or `uid:<n>`) was contained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Incident {
+    pub(crate) id: u64,
+    pub(crate) agent: AgentId,
+    pub(crate) contained: String,
+    pub(crate) since: u64,
+    pub(crate) trigger: Trigger,
+    pub(crate) component: Option<String>,
+    pub(crate) task: Option<TaskRun>,
+    pub(crate) opened: u64,
+    pub(crate) refused: u64,
+    pub(crate) session_down: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the notice verbs read it (#775)")
+)]
+pub(crate) enum Kind {
+    Notice,
+    Incident,
+}
+
+/// What a raise left open for its run: the stop notice, or the incident of one contained subject.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the triggers read it (#775)"))]
+pub(crate) enum Raised {
+    Notice,
+    Incident(String),
+}
+
+/// What showed the run still active: a request from its agent, or a component's answer;
+/// `StillRunningContained` once the caller judged the run's agent contained and the component
+/// told of it.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "the triggers build it (#775)"))]
 pub(crate) enum Raise<'a> {
     Acted,
     Unacknowledged,
     StillRunning(&'a Component),
+    StillRunningContained(&'a Component),
 }
 
-/// What the kernel holds of a run: a stop order, a hold, or neither.
+/// What the kernel holds of a run: a stop order, a hold for someone since its cut, or neither.
 enum Was {
     Stop(Order),
-    Hold,
+    Hold { held_for: String, since: u64 },
     Neither,
 }
 
-fn was(cause: Option<CutCause>, order: Option<Order>) -> Was {
+fn was(cause: Option<CutCause>, order: Option<Order>, held_for: Option<String>) -> Was {
     match cause {
         Some(CutCause::Close(TaskClose::Stopped))
         | Some(CutCause::Close(TaskClose::Dropped))
         | Some(CutCause::Close(TaskClose::ParentEnded)) => order.map_or(Was::Neither, Was::Stop),
-        Some(CutCause::Hold(_)) => Was::Hold,
+        Some(CutCause::Hold(_)) => match (held_for, order) {
+            (Some(held_for), Some(o)) => Was::Hold {
+                held_for,
+                since: o.at,
+            },
+            (None, _) | (_, None) => Was::Neither,
+        },
         Some(CutCause::Close(TaskClose::AgentGone))
         | Some(CutCause::Close(TaskClose::AgentLost))
         | Some(CutCause::Close(TaskClose::Withdrawn))
@@ -54,53 +98,132 @@ fn was(cause: Option<CutCause>, order: Option<Order>) -> Was {
 impl Inner {
     /// For `Acted`, what the agent acknowledged of exactly `run`; else the cut of exactly `run`.
     fn was(&self, run: TaskRun, agent: &AgentId, by: Raise<'_>) -> Was {
-        let (cause, order) = match by {
+        let (cause, order, held_for) = match by {
             Raise::Acted => self
                 .acked
                 .get(agent)
                 .and_then(|a| a.runs.iter().find(|r| r.run == run))
-                .map(|r| (r.cause, r.order.clone())),
-            Raise::Unacknowledged | Raise::StillRunning(_) => self
-                .cuts
-                .get(&run.task)
-                .filter(|c| c.run == run && c.agent == *agent)
-                .map(|c| (Some(c.cause), c.order.clone())),
+                .map(|r| (r.cause, r.order.clone(), r.held_for.clone())),
+            Raise::Unacknowledged | Raise::StillRunning(_) | Raise::StillRunningContained(_) => {
+                self.cuts
+                    .get(&run.task)
+                    .filter(|c| c.run == run && c.agent == *agent)
+                    .map(|c| (Some(c.cause), c.order.clone(), c.held_for.clone()))
+            }
         }
-        .unwrap_or((None, None));
-        was(cause, order)
+        .unwrap_or((None, None, None));
+        was(cause, order, held_for)
+    }
+
+    /// Counts a request on the open incident of `agent` and `contained`, or opens one; whether
+    /// it opened.
+    #[allow(clippy::too_many_arguments)]
+    fn incident(
+        &mut self,
+        agent: &AgentId,
+        contained: &str,
+        since: u64,
+        trigger: Trigger,
+        component: Option<String>,
+        task: Option<TaskRun>,
+        refused: u64,
+        session_down: bool,
+    ) -> bool {
+        let open = self
+            .incidents
+            .values_mut()
+            .find(|i| i.agent == *agent && i.contained == contained);
+        if let Some(i) = open {
+            i.refused = i.refused.saturating_add(refused);
+            return false;
+        }
+        self.ordinal += 1;
+        let incident = Incident {
+            id: self.ordinal,
+            agent: agent.clone(),
+            contained: contained.to_owned(),
+            since,
+            trigger,
+            component,
+            task,
+            opened: wall_ms() / 1000,
+            refused,
+            session_down,
+        };
+        self.incidents.insert(incident.id, incident.clone());
+        self.opened_incidents.push(incident);
+        self.changed();
+        true
     }
 }
 
+/// `agent:<id>`, as a contained agent is named.
+pub(crate) fn agent_subject(agent: &AgentId) -> String {
+    format!("agent:{}", agent.as_str())
+}
+
 impl Desired {
-    /// Whether a notice for `run` is open after the call.
+    /// What is open for `run` after the call: a hold, or a run of a contained agent, opens or
+    /// counts an incident; a stop order a stop notice.
     #[cfg_attr(not(test), expect(dead_code, reason = "the triggers call it (#775)"))]
-    pub(crate) fn raise(&self, run: TaskRun, agent: &AgentId, by: Raise<'_>) -> bool {
+    pub(crate) fn raise(&self, run: TaskRun, agent: &AgentId, by: Raise<'_>) -> Option<Raised> {
         let (trigger, component, request) = match by {
             Raise::Acted => (Trigger::Acted, None, true),
             Raise::Unacknowledged => (Trigger::Unacknowledged, None, true),
-            Raise::StillRunning(c) => (Trigger::StillRunning, Some(c.name()), false),
+            Raise::StillRunning(c) | Raise::StillRunningContained(c) => {
+                (Trigger::StillRunning, Some(c.name()), false)
+            }
         };
         let refused = u64::from(request);
         {
             let mut inner = self.lock();
             let open = inner.notices.values().find(|n| n.run == run).map(|n| n.id);
-            if request && inner.facts.agents.contains(agent) {
-                return open.is_some();
+            if request && inner.contained.contains_key(agent) {
+                return open.map(|_| Raised::Notice);
             }
-            let was = inner.was(run, agent, by);
+            let held = match by {
+                Raise::StillRunningContained(_) => {
+                    let since = inner.contained.get(agent)?.since;
+                    Some((agent_subject(agent), since))
+                }
+                Raise::Acted | Raise::Unacknowledged | Raise::StillRunning(_) => None,
+            };
+            let was = match held {
+                Some((held_for, since)) => Was::Hold { held_for, since },
+                None => inner.was(run, agent, by),
+            };
+            let order = match was {
+                Was::Hold { held_for, since } => {
+                    let opened = inner.incident(
+                        agent,
+                        &held_for,
+                        since,
+                        trigger,
+                        component,
+                        Some(run),
+                        refused,
+                        false,
+                    );
+                    drop(inner);
+                    if opened {
+                        self.unsaved.notify_one();
+                        self.changed.notify_one();
+                    }
+                    return Some(Raised::Incident(held_for));
+                }
+                Was::Stop(order) => Some(order),
+                Was::Neither => None,
+            };
             if let Some(id) = open {
                 if let Some(n) = inner.notices.get_mut(&id) {
                     n.refused = n.refused.saturating_add(refused);
                 }
-                return true;
+                return Some(Raised::Notice);
             }
-            let order = match was {
-                Was::Stop(order) => order,
-                Was::Hold | Was::Neither => return false,
-            };
+            let order = order?;
             let agents = inner.notices.values().filter(|n| n.agent == *agent);
             if agents.count() >= NOTICES_PER_AGENT_MAX {
-                return false;
+                return None;
             }
             inner.ordinal += 1;
             let notice = Notice {
@@ -119,7 +242,93 @@ impl Desired {
         }
         self.unsaved.notify_one();
         self.changed.notify_one();
-        true
+        Some(Raised::Notice)
+    }
+
+    /// Judges a request of `agent` while it is contained: one that acted under a stop it had
+    /// acknowledged (`under`, as `acted_under` gave it) at once, any other once the containment
+    /// was published to it `APPLY_LATE_AFTER` before `now` with no whole stop acknowledged.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the request site calls it (#775)")
+    )]
+    pub(crate) fn contained_request(
+        &self,
+        agent: &AgentId,
+        under: Option<AgentResource>,
+        now: Instant,
+        cited: Option<TaskRun>,
+    ) {
+        let opened = {
+            let mut inner = self.lock();
+            let Some(k) = inner.contained.get(agent) else {
+                return;
+            };
+            let (trigger, session_down) = match under {
+                Some(_) => (Trigger::Acted, false),
+                None => {
+                    let whole = inner.acked.get(agent).is_some_and(|a| a.agent.is_some());
+                    let late = k
+                        .issued
+                        .is_some_and(|at| now.saturating_duration_since(at) >= APPLY_LATE_AFTER);
+                    if whole || !late {
+                        return;
+                    }
+                    let up = inner.published.iter().any(|(c, p)| {
+                        p.open && matches!(c, Component::Agent { agent: a, .. } if a == agent)
+                    });
+                    (Trigger::Unacknowledged, !up)
+                }
+            };
+            let since = k.since;
+            let subject = agent_subject(agent);
+            inner.incident(
+                agent,
+                &subject,
+                since,
+                trigger,
+                None,
+                cited,
+                1,
+                session_down,
+            )
+        };
+        if opened {
+            self.unsaved.notify_one();
+            self.changed.notify_one();
+        }
+    }
+
+    /// Lowest id first.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the notice verbs call it (#775)")
+    )]
+    pub(crate) fn incidents(&self) -> Vec<Incident> {
+        self.lock().incidents.values().cloned().collect()
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the status verb calls it (#775)")
+    )]
+    pub(crate) fn open_incidents(&self) -> u64 {
+        u64::try_from(self.lock().incidents.len()).unwrap_or(u64::MAX)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the notice verbs call it (#775)")
+    )]
+    pub(crate) fn kind_of(&self, id: u64) -> Option<Kind> {
+        let inner = self.lock();
+        if inner.notices.contains_key(&id) {
+            Some(Kind::Notice)
+        } else if inner.incidents.contains_key(&id) {
+            Some(Kind::Incident)
+        } else {
+            None
+        }
     }
 
     /// Lowest id first.
@@ -139,26 +348,36 @@ impl Desired {
         u64::try_from(self.lock().notices.len()).unwrap_or(u64::MAX)
     }
 
-    /// `false` when no such notice is open.
+    /// Removes the notice or the incident `id`; `None` when neither is open.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the notice verbs call it (#775)")
     )]
-    pub(crate) fn acknowledge(&self, id: u64) -> bool {
-        {
+    pub(crate) fn acknowledge(&self, id: u64) -> Option<Kind> {
+        let kind = {
             let mut inner = self.lock();
-            if inner.notices.remove(&id).is_none() {
-                return false;
-            }
+            let kind = if inner.notices.remove(&id).is_some() {
+                Kind::Notice
+            } else if inner.incidents.remove(&id).is_some() {
+                Kind::Incident
+            } else {
+                return None;
+            };
             inner.changed();
             inner.person = Some(inner.version);
-        }
+            kind
+        };
         self.unsaved.notify_one();
-        true
+        Some(kind)
     }
 
     /// Every notice opened since the last call.
     pub(crate) fn take_opened(&self) -> Vec<Notice> {
         std::mem::take(&mut self.lock().opened)
+    }
+
+    /// Every incident opened since the last call.
+    pub(crate) fn take_opened_incidents(&self) -> Vec<Incident> {
+        std::mem::take(&mut self.lock().opened_incidents)
     }
 }

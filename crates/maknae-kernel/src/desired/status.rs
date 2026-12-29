@@ -9,7 +9,7 @@ use maknae_audit_append::{AuditEmit, ControlAudit, SessionIds};
 use maknae_proto::desired::{Ack, Applied, CONTROL_MISSED_MAX};
 use tokio::sync::{mpsc, Notify};
 
-use super::notice::Notice;
+use super::notice::{Incident, Notice};
 use super::{Change, Component, Desired};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +199,7 @@ pub(crate) const STATE_ACTION: &str = "control.state";
 pub(crate) const APPLY_ACTION: &str = "control.apply";
 pub(crate) const CHANNEL_ACTION: &str = "control.channel";
 pub(crate) const NOTICE_ACTION: &str = "control.notice";
+pub(crate) const INCIDENT_ACTION: &str = "control.incident";
 
 /// The control block for `c` at `generation`: what `claim`'s acknowledgement says it received,
 /// applied or failed to apply, and whether that claim was left untaken as stale.
@@ -342,10 +343,27 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
         rec.subject.task_id = Some(n.run.task.to_string());
         self.append_within(&rec, NOTICE_ACTION, &reason).await;
     }
+
+    async fn incident(&self, i: &Incident) {
+        let code = i.trigger.name();
+        let reason = format!(
+            "incident {} opened: {code}; contained {}",
+            i.id, i.contained
+        );
+        let component = i.component.clone().unwrap_or_else(|| "kernel".into());
+        let control = ControlAudit {
+            code: Some(code.to_owned()),
+            ..named(component)
+        };
+        let mut rec = self.record(INCIDENT_ACTION, &reason, control);
+        rec.subject.agent = Some(i.agent.as_str().to_owned());
+        rec.subject.task_id = i.task.map(|r| r.task.to_string());
+        self.append_within(&rec, INCIDENT_ACTION, &reason).await;
+    }
 }
 
 /// Writes every generation published since the last pass (latest wins per component), each
-/// notice opened and each note, one at a time; the links and the refresher never wait on it.
+/// incident and notice opened and each note, one at a time; the links and the refresher never wait on it.
 pub(crate) async fn record<E: AuditEmit + Send + Sync>(
     desired: Arc<Desired>,
     trail: Arc<ControlTrail<E>>,
@@ -354,6 +372,9 @@ pub(crate) async fn record<E: AuditEmit + Send + Sync>(
     loop {
         for change in desired.take_changes() {
             trail.state(&change).await;
+        }
+        for incident in desired.take_opened_incidents() {
+            trail.incident(&incident).await;
         }
         for notice in desired.take_opened() {
             trail.notice(&notice).await;

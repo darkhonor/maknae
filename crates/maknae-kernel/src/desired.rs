@@ -152,6 +152,8 @@ pub struct Cut {
     pub cause: CutCause,
     pub owed: BTreeSet<Component>,
     pub order: Option<Order>,
+    /// For a hold, who is contained.
+    pub held_for: Option<String>,
 }
 
 /// The tasker of a run stopped or held by order, and when it was cut, in unix seconds.
@@ -327,7 +329,17 @@ struct AckedRun {
     order: Option<Order>,
     /// The cause of the cut of exactly this run, when the kernel held one.
     cause: Option<CutCause>,
+    held_for: Option<String>,
     at: Instant,
+}
+
+/// An agent held contained: since when, in unix seconds, kept through a restart; when this
+/// kernel run first published that to the agent; and, per component told of its work, the
+/// generation first published to it this run that stops the agent whole.
+struct Containment {
+    since: u64,
+    issued: Option<Instant>,
+    told: BTreeMap<Component, u64>,
 }
 
 impl AckedStops {
@@ -353,6 +365,7 @@ impl AckedStops {
                     let kept = &mut self.runs[i];
                     if let (None, Some(c)) = (kept.cause, cut) {
                         (kept.order, kept.cause) = (c.order.clone(), Some(c.cause));
+                        kept.held_for = c.held_for.clone();
                     }
                     continue;
                 }
@@ -369,6 +382,7 @@ impl AckedStops {
                 run: *run,
                 order: cut.and_then(|c| c.order.clone()),
                 cause: cut.map(|c| c.cause),
+                held_for: cut.and_then(|c| c.held_for.clone()),
                 at,
             });
         }
@@ -427,6 +441,13 @@ struct Inner {
     notices: BTreeMap<u64, notice::Notice>,
     /// Each notice opened since the recorder last read them.
     opened: Vec<notice::Notice>,
+    /// Each agent the facts hold contained.
+    contained: BTreeMap<AgentId, Containment>,
+    /// Since when each agent was contained, as stored, until a pass has read the facts.
+    contained_stored: BTreeMap<AgentId, u64>,
+    incidents: BTreeMap<u64, notice::Incident>,
+    /// Each incident opened since the recorder last read them.
+    opened_incidents: Vec<notice::Incident>,
 }
 
 impl Inner {
@@ -468,6 +489,7 @@ impl Inner {
                 tasker: maknae_proto::tasker_text(&new.tasker),
                 at: wall_ms() / 1000,
             }),
+            held_for: new.held_for.clone(),
         };
         self.cuts.insert(new.run.task, cut);
         self.changed();
@@ -548,7 +570,63 @@ impl Inner {
             gather(&mut u.added, &change.added);
             gather(&mut u.removed, &change.removed);
         }
+        self.told(c);
         change
+    }
+
+    /// Keeps one containment for each agent the facts hold contained, stamped when first seen.
+    fn contain(&mut self) {
+        let Inner {
+            contained,
+            contained_stored,
+            facts,
+            ..
+        } = self;
+        let before = contained.len();
+        contained.retain(|a, _| facts.contained.contains(a));
+        let mut moved = contained.len() != before;
+        for a in &facts.contained {
+            if contained.contains_key(a) {
+                continue;
+            }
+            let since = contained_stored.remove(a).unwrap_or_else(|| {
+                moved = true;
+                wall_ms() / 1000
+            });
+            let k = Containment {
+                since,
+                issued: None,
+                told: BTreeMap::new(),
+            };
+            contained.insert(a.clone(), k);
+        }
+        contained_stored.clear();
+        if moved {
+            self.changed();
+        }
+    }
+
+    /// For each agent held contained whose work `c` is told of, the generation at which `c` was
+    /// first published since, which stops it whole as the facts hold it in `agents` too; for the
+    /// agent's own component, when.
+    fn told(&mut self, c: &Component) {
+        let Inner {
+            contained,
+            published,
+            ..
+        } = self;
+        let Some(p) = published.get(c) else {
+            return;
+        };
+        for (a, k) in contained
+            .iter_mut()
+            .filter(|(a, _)| project::routes_agent(c, a))
+        {
+            k.told.entry(c.clone()).or_insert(p.generation);
+            if matches!(c, Component::Agent { agent, .. } if agent == a) {
+                k.issued.get_or_insert_with(Instant::now);
+            }
+        }
     }
 
     fn unrecorded_as_is(&mut self, epoch: u64, c: &Component) {
@@ -660,10 +738,11 @@ impl Desired {
             .map(|(a, runs)| {
                 let runs = runs
                     .into_iter()
-                    .map(|(run, order, cause)| AckedRun {
-                        run,
-                        order,
-                        cause,
+                    .map(|r| AckedRun {
+                        run: r.run,
+                        order: r.order,
+                        cause: r.cause,
+                        held_for: r.held_for,
                         at: now,
                     })
                     .collect();
@@ -685,8 +764,15 @@ impl Desired {
             since: loaded.revision,
             acked,
             notices: loaded.notices,
+            incidents: loaded.incidents,
             ..Inner::default()
         };
+        for (c, s) in &inner.stored {
+            let (Component::Agent { agent, .. }, Some(since)) = (c, s.contained_since) else {
+                continue;
+            };
+            inner.contained_stored.insert(agent.clone(), since);
+        }
         let stored: Vec<Component> = inner.stored.keys().cloned().collect();
         for c in &stored {
             inner.published(epoch, c);
@@ -906,6 +992,9 @@ impl Desired {
                 if let Component::Agent { agent: a, .. } = c {
                     inner.acked.remove(a);
                 }
+                for k in inner.contained.values_mut() {
+                    k.told.remove(c);
+                }
             }
             for c in &added {
                 for cut in inner.cuts.values_mut() {
@@ -981,6 +1070,7 @@ impl Desired {
                 inner.changed();
             }
             inner.facts = facts;
+            inner.contain();
             let changes = inner.publish_held(self.epoch);
             let kernel = inner.kernel();
             self.kernel.send_if_modified(|k| {
@@ -1489,9 +1579,22 @@ impl ControlSource for Desired {
                 .published
                 .iter()
                 .map(|(c, p)| {
+                    let contained_since = match c {
+                        Component::Agent { agent, .. } => inner
+                            .contained
+                            .get(agent)
+                            .map(|k| k.since)
+                            .or_else(|| inner.contained_stored.get(agent).copied()),
+                        Component::Helper { .. }
+                        | Component::Runner(_)
+                        | Component::PersonHelper(_)
+                        | Component::Egress
+                        | Component::Proxy => None,
+                    };
                     let stored = store::Stored {
                         generation: p.generation,
                         content: p.content.clone(),
+                        contained_since,
                     };
                     (c.clone(), stored)
                 })
@@ -1506,11 +1609,17 @@ impl ControlSource for Desired {
                 .acked
                 .iter()
                 .map(|(a, acked)| {
-                    let runs = acked.runs.iter().map(|r| (r.run, r.order.clone(), r.cause));
+                    let runs = acked.runs.iter().map(|r| store::StoredRun {
+                        run: r.run,
+                        order: r.order.clone(),
+                        cause: r.cause,
+                        held_for: r.held_for.clone(),
+                    });
                     (a.clone(), runs.collect())
                 })
                 .collect(),
             notices: inner.notices.clone(),
+            incidents: inner.incidents.clone(),
             revision: inner.since,
         };
         Some(Unsaved {
