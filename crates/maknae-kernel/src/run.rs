@@ -12268,9 +12268,14 @@ async fn boot_control<E: AuditEmit>(
 }
 
 /// Boot, before any listener serves and before the boot sweep: each stored cut whose
-/// record is still `Working` at that run marks the record with the cut's cause.
-fn reconcile_cuts_at_boot(tasks: &crate::task::TaskStore, desired: &crate::desired::Desired) {
+/// record is still `Working` at that run marks the record with the cut's cause, and each stored
+/// acknowledged run whose record is at a later run is dropped.
+pub(crate) fn reconcile_cuts_at_boot(
+    tasks: &crate::task::TaskStore,
+    desired: &crate::desired::Desired,
+) {
     tasks.mark_stored_cuts(&desired.stored_cuts());
+    desired.drop_superseded(|task| tasks.current_run(task));
 }
 
 /// Opens the task store with the graph key, records each pending or unreadable record in

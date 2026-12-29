@@ -471,6 +471,46 @@ fn a_stored_cut_for_an_earlier_run_does_not_mark_the_resumed_task_on_start() {
 }
 
 #[test]
+fn at_boot_an_acknowledged_run_of_a_task_since_given_a_later_run_is_dropped() {
+    let tasks = MemTaskBlobs::default();
+    let (cuts, desired) = control();
+    let own = Component::agent_named("hobi");
+    desired.reconcile([own.clone()].into());
+    let store = over_control(&tasks, &desired);
+    let t = working_task(&store, Tasker::Uid(BOB));
+    let kept = working_task(&store, Tasker::Uid(BOB));
+    hold(&store, &[BOB]);
+    desired.refresh(&store, &containing(&[BOB]));
+    apply_all(&desired, &own, 1);
+    store.release(&t, &containing(&[])).unwrap();
+    assert_eq!(run_delivered(&store), 2);
+    desired.save().unwrap();
+    assert_eq!(cuts.layer().acked.len(), 2);
+
+    let desired = Desired::over(&cuts, 2).unwrap();
+    let store = over_control(&tasks, &desired);
+    let hobi = id("hobi");
+    let now = tokio::time::Instant::now();
+    let acted = |task| desired.acted_under(&hobi, Some(task), None, now);
+    assert_eq!(
+        acted(t),
+        Some(maknae_proto::desired::AgentResource::Task(run(t, 1))),
+        "before the boot step"
+    );
+    crate::run::reconcile_cuts_at_boot(&store, &desired);
+    assert_eq!(acted(t), None);
+    assert_eq!(
+        acted(kept),
+        Some(maknae_proto::desired::AgentResource::Task(run(kept, 1)))
+    );
+    desired.save().unwrap();
+    assert_eq!(
+        cuts.layer().acked.into_keys().collect::<Vec<_>>(),
+        [("hobi".to_owned(), kept.0)]
+    );
+}
+
+#[test]
 fn at_boot_the_stored_cause_wins_over_a_containment_lifted_meanwhile() {
     let tasks = MemTaskBlobs::default();
     let (cuts, desired) = control();

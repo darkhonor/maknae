@@ -1865,3 +1865,123 @@ async fn a_report_taken_drops_the_stored_acknowledgement_of_its_task() {
     assert_eq!(mem.commits().len(), commits + 1);
     assert!(mem.layer().acked.is_empty());
 }
+
+#[test]
+fn a_run_acknowledged_before_its_cut_takes_the_cuts_order_and_keeps_when_it_was_acknowledged() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let held = StopFacts {
+        held: [(
+            task(1),
+            crate::task::HeldRun {
+                agent: id("hobi"),
+                run: 1,
+            },
+        )]
+        .into(),
+        ..working(&[run(1, 1)])
+    };
+    d.publish(&held, Vec::new());
+    d.acknowledged(&own, &through(&d, &own));
+    let hobi = id("hobi");
+    let first = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+    {
+        let mut inner = d.lock();
+        let kept = &mut inner.acked.get_mut(&hobi).unwrap().runs[0];
+        assert_eq!((kept.run, &kept.order), (run(1, 1), &None));
+        kept.at = first;
+    }
+    d.publish(&held, vec![cut_of("hobi", 1, 1)]);
+    let order = d.lock().cuts[&task(1)].order.clone().unwrap();
+    assert_eq!(d.acknowledged(&own, &through(&d, &own)), Acked::Retired(1));
+    {
+        let inner = d.lock();
+        let runs = &inner.acked[&hobi].runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].run, runs[0].order.as_ref(), runs[0].at),
+            (run(1, 1), Some(&order), first)
+        );
+    }
+    d.save().unwrap();
+    assert_eq!(
+        mem.layer().acked[&("hobi".to_owned(), task(1).0)].order,
+        Some(store::stored_order(&order))
+    );
+}
+
+#[test]
+fn a_stored_layer_past_the_acknowledged_run_bound_is_brought_back_to_it() {
+    let over = ACKED_RUNS_MAX as u32 + 44;
+    let layer = maknae_graph::control::ControlLayer {
+        acked: (1000..1000 + over)
+            .map(|n| {
+                let entry = maknae_graph::control::AckedEntry {
+                    run: 1,
+                    order: None,
+                };
+                (("hobi".to_owned(), task(n).0), entry)
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mem = MemControl::with_layer(layer);
+    let d = open(&mem, EPOCH);
+    let hobi = id("hobi");
+    assert_eq!(d.lock().acked[&hobi].runs.len(), over as usize);
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    d.acknowledged(&own, &through(&d, &own));
+    let inner = d.lock();
+    let runs = &inner.acked[&hobi].runs;
+    assert_eq!(runs.len(), ACKED_RUNS_MAX);
+    assert_eq!(runs.back().map(|r| r.run), Some(run(1, 1)));
+}
+
+async fn saver_woken(d: &Desired) -> bool {
+    tokio::time::timeout(Duration::ZERO, d.unsaved.notified())
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn dropping_superseded_acknowledged_runs_wakes_the_saver_and_commits_only_when_one_went() {
+    let (mem, d) = fresh();
+    let (hobi, jin) = (
+        Component::agent_named("hobi"),
+        Component::agent_named("jin"),
+    );
+    d.reconcile([hobi.clone(), jin.clone()].into());
+    d.publish(
+        &working(&[run(1, 1), run(2, 1), run(3, 1)]),
+        vec![
+            cut_of("hobi", 1, 1),
+            cut_of("jin", 2, 1),
+            cut_of("jin", 3, 1),
+        ],
+    );
+    d.acknowledged(&hobi, &through(&d, &hobi));
+    d.acknowledged(&jin, &through(&d, &jin));
+    d.save().unwrap();
+    assert_eq!(mem.layer().acked.len(), 3);
+    saver_woken(&d).await;
+    let commits = mem.commits().len();
+    d.drop_superseded(|t| (*t == task(9)).then_some(5));
+    assert!(!saver_woken(&d).await, "nothing went");
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits);
+    d.drop_superseded(|t| match *t {
+        t if t == task(1) || t == task(2) => Some(2),
+        t if t == task(3) => Some(1),
+        _ => None,
+    });
+    assert!(saver_woken(&d).await);
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    assert_eq!(
+        mem.layer().acked.into_keys().collect::<Vec<_>>(),
+        [("jin".to_owned(), task(3).0)]
+    );
+}

@@ -153,7 +153,7 @@ pub struct Cut {
     pub order: Option<Order>,
 }
 
-/// Who ordered a run stopped and when it was cut, in unix seconds.
+/// The tasker of a run stopped or held by order, and when it was cut, in unix seconds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Order {
     pub tasker: String,
@@ -312,8 +312,8 @@ impl Published {
     }
 }
 
-/// What an agent has acknowledged applying, in this kernel run, of what is still in force,
-/// each with when the kernel first took its acknowledgement.
+/// What an agent has acknowledged applying of what is still in force, each with when the kernel
+/// first took its acknowledgement; a run loaded at open is taken at the open.
 #[derive(Default)]
 struct AckedStops {
     site: Option<Instant>,
@@ -344,20 +344,29 @@ impl AckedStops {
             let AgentResource::Task(run) = r else {
                 continue;
             };
+            let order = || {
+                cuts.get(&run.task)
+                    .filter(|c| c.run == *run)
+                    .and_then(|c| c.order.clone())
+            };
             match self.runs.iter().position(|kept| kept.run.task == run.task) {
-                Some(i) if self.runs[i].run.run >= run.run => continue,
+                Some(i) if self.runs[i].run == *run => {
+                    let kept = &mut self.runs[i];
+                    if kept.order.is_none() {
+                        kept.order = order();
+                    }
+                    continue;
+                }
+                Some(i) if self.runs[i].run.run > run.run => continue,
                 Some(i) => {
                     self.runs.remove(i);
                 }
                 None => {}
             }
-            if self.runs.len() == ACKED_RUNS_MAX {
+            while self.runs.len() >= ACKED_RUNS_MAX {
                 self.runs.pop_front();
             }
-            let order = cuts
-                .get(&run.task)
-                .filter(|c| c.run == *run)
-                .and_then(|c| c.order.clone());
+            let order = order();
             self.runs.push_back(AckedRun {
                 run: *run,
                 order,
@@ -1284,6 +1293,26 @@ impl Desired {
             Some(later) if later > run.run => None,
             Some(_) | None => Some(AgentResource::Task(*run)),
         }
+    }
+
+    /// Drops each acknowledged run whose task is now at a later run.
+    pub(crate) fn drop_superseded(&self, current_run: impl Fn(&TaskId) -> Option<u64>) {
+        {
+            let mut inner = self.lock();
+            let mut dropped = false;
+            for acked in inner.acked.values_mut() {
+                let before = acked.runs.len();
+                acked
+                    .runs
+                    .retain(|r| current_run(&r.run.task).is_none_or(|now| now <= r.run.run));
+                dropped |= acked.runs.len() != before;
+            }
+            if !dropped {
+                return;
+            }
+            inner.changed();
+        }
+        self.unsaved.notify_one();
     }
 
     #[cfg(test)]
