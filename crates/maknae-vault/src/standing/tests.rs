@@ -442,6 +442,25 @@ async fn each_beat_names_the_next_run_still_running() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_newer_state_still_running_names_the_run_after_the_one_named_last() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    fake.fail_with(ApplyFailure::StillRunning);
+    let b = TaskRun {
+        task: TaskId([9; 16]),
+        run: 1,
+    };
+    fake.runs(&[run(4), b]);
+    let mut k = session(&seat, &fake);
+    assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
+    assert_eq!(k.ack().await, ack(E, 1, still_on(1, run(4))));
+    assert_eq!(
+        k.exchange(state(E, 2)).await,
+        ack(E, 2, still_on(1, run(4)))
+    );
+    assert_eq!(k.ack().await, ack(E, 2, still_on(2, b)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_still_running_apply_that_named_a_run_settles_to_applied() {
     let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
     fake.fail_with(ApplyFailure::StillRunning);
