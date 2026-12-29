@@ -1020,6 +1020,13 @@ fn control_agent(p: &ControlPki) -> Arc<maknae_crypto::rustls::ClientConfig> {
     control_client(p, ml(&p.int, "spiffe://d/plane/agent/hobi"))
 }
 
+#[test]
+fn both_client_builders_send_the_policys_key_shares() {
+    for cfg in [maknae_client(&pki()), control_agent(&control_pki())] {
+        assert_eq!(maknae_crypto::tls::assert_key_shares(&cfg), Ok(()));
+    }
+}
+
 #[tokio::test]
 async fn a_control_handshake_is_ml_kem_1024_and_aes_256() {
     use tokio_rustls::TlsAcceptor;
@@ -1601,14 +1608,14 @@ async fn a_rhel_fips_shaped_client_gets_its_first_hybrid_with_no_retry() {
 }
 
 #[tokio::test]
-async fn the_server_takes_the_clients_order_not_its_own() {
+async fn the_server_takes_ml_kem_1024_over_the_clients_order() {
     use maknae_crypto::KxGroup;
     let p = pki();
     let client = peer_client(&p, &[KxGroup::Secp384r1, KxGroup::MlKem1024]);
     assert_eq!(
         negotiate(maknae_server(&p), client).await,
         Ok((
-            maknae_crypto::rustls::NamedGroup::secp384r1,
+            maknae_crypto::rustls::NamedGroup::MLKEM1024,
             maknae_crypto::rustls::HandshakeKind::Full
         ))
     );
