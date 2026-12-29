@@ -197,7 +197,9 @@ Every TLS configuration except the agents' control socket offers `MLKEM1024`,
 in that order, from the `preferred` profile of `crypto-profile`. Every connection, plane and
 external, is TLS 1.3 only; a server that speaks only TLS 1.2 is refused. Every one except
 `control.sock` offers AES-256-GCM then AES-128-GCM; `control.sock` allows AES-256-GCM alone. ML-KEM-1024
-(CNSSP 15) is offered first, not enforced: a server without it answers with one
+(CNSSP 15) is offered first, not enforced. The plane clients send a key share for it alone;
+the clients for Vault, model providers, GitHub and the web also send one for
+`SECP384R1MLKEM1024` on first contact. A server that takes neither answers with one
 HelloRetryRequest, and the connection lands on a hybrid or a classical group, whichever
 the server chooses. `X25519MLKEM768` is there for broad interoperability (every measured
 model provider accepts it); `SECP256R1MLKEM768` is the hybrid BSI TR-02102-2 (2026-01)
