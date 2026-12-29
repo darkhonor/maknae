@@ -4,6 +4,27 @@ Each release that needs an action from you lists it here, newest first. Read eve
 
 ---
 
+## Stop notices and containment incidents (#775)
+
+`maknaed` now reports a task run that is still active after it was ordered stopped (a stop notice), and an agent or its work that goes on after a containment (a containment incident). `maknae status` lists what is open before its other lines ([runbook](runbook.md#stop-notices-and-containment-incidents)). On Debian and the Red Hat family, a host whose `authz.yaml` you never edited needs nothing.
+
+**The shipped `authz.yaml` now also grants `admin` the terms `admin.notice.list` and `admin.notice.acknowledge`.** What happens to an existing file depends on the package format:
+
+- **Debian:** an unedited conffile is replaced with the new default without asking, and the grants apply. If you edited it, dpkg asks; keep yours and add the lines below.
+- **Red Hat family:** `%config(noreplace)` replaces an unedited file and keeps an edited one, writing the new default beside it as `authz.yaml.rpmnew`.
+- **macOS:** the installer never replaces an existing `authz.yaml`.
+
+An `authz.yaml` you edited keeps its grants. Add these under `roles.admin.allow`, then reload `maknaed`. Without them `maknae status` shows only how many of each are open.
+
+```yaml
+      - "admin.notice.list"
+      - "admin.notice.acknowledge"
+```
+
+**Downgrading is not supported.** A `maknaed` older than this version refuses to start on a store that holds what this one adds.
+
+---
+
 ## Task reach and forge logins (#168)
 
 A task bound to a GitHub forge is now checked against GitHub at submission, as its tasker and as its agent ([configuration §6.6](configuration.md#66-the-forges-section)). Before you upgrade a host whose `maknae.yaml` lists a `github` forge:

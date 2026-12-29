@@ -5,7 +5,7 @@ subtitle = [
   "maknae-egress and maknae-proxy are members that cut what is stopped. sees is what a frame carries, and each D entry is an open decision.",
 ]
 svg_title = "Maknae control-plane messages, built and proposed"
-svg_desc = "UML sequence diagram of the control-plane messages: the built launch outcome a kernel-ordered member returns on the order connection and maknaed records, the journal line a person's rootless helper writes when its launch does not start, the confine status pipe, the launch order, the stop state each member holds, its acknowledgement and its liveness, and what #772 and #775 still propose, each marked with its build state, what it carries, and the open decisions with a recommendation."
+svg_desc = "UML sequence diagram of the control-plane messages: the built launch outcome a kernel-ordered member returns on the order connection and maknaed records, the journal line a person's rootless helper writes when its launch does not start, the confine status pipe, the launch order, the stop state each member holds, its acknowledgement and its liveness, and what #772 still proposes, each marked with its build state, what it carries, and the open decisions with a recommendation."
 pitch = 205
 wrap_cols = 38
 
@@ -236,7 +236,7 @@ kind = "call"
 label = "received g, then applied g once its containers are stopped, or why not"
 status = "live"
 evidence = "crates/maknae-vault/src/standing.rs · crates/maknae-proto/src/desired.rs"
-sees = "epoch and generation numbers; informs, never authorizes"
+sees = "epoch and generation numbers, and a task run still running (a person's helper names none); informs, never authorizes"
 note = "Only an applied at the published generation retires a cut."
 
 [[step]]
@@ -258,7 +258,7 @@ kind = "call"
 label = "received g, then applied g"
 status = "live"
 evidence = "bins/maknae-egress/src/control.rs · crates/maknae-proto/src/desired.rs"
-sees = "epoch and generation numbers"
+sees = "epoch and generation numbers, and a task run still running"
 
 [[step]]
 id = "proxy-order"
@@ -278,7 +278,7 @@ kind = "call"
 label = "received g, then applied g"
 status = "live"
 evidence = "bins/maknae-proxy/src/control.rs · crates/maknae-proto/src/desired.rs"
-sees = "epoch and generation numbers"
+sees = "epoch and generation numbers, and a task run still running"
 
 # --- built: liveness, and the heartbeat ------------------------------------
 
@@ -305,29 +305,6 @@ decide = [
   "#772 decision 3, the heartbeat split. Liveness is the control exchange. Recommend progress stays in the work loop on the data plane, and an absolute per-task deadline sits beside the lease, with the lease fenced by a generation.",
   "#772 decision 4, metrics. Recommend renewals exported as metrics (a last-renewed gauge, renewal and lapse counters) and the audit subset limited to claim, lapse, stop, deadline exceeded and stale-holder refusal, with its AU-2 rationale in the ADR (#753).",
 ]
-
-# --- proposed: an agent that will not stop ----------------------------------
-
-[[step]]
-id = "force-down"
-from = "kernel"
-to = "helper"
-kind = "reply"
-label = "end agent a's process tree, and keep it down until released"
-status = "#775"
-evidence = "#775"
-sees = "the agent entry in the acting component's stop state"
-note = "Which trusted component acts (the launch helper, the service manager, a pod delete; launchd on macOS) is #775's to settle. Drawn on the helper as one candidate."
-
-[[step]]
-id = "force-outcome"
-from = "helper"
-to = "kernel"
-kind = "call"
-label = "the outcome: ended, or why not"
-status = "#775"
-evidence = "#775"
-sees = "an audited security event"
 
 [[fragment]]
 operator = "opt"

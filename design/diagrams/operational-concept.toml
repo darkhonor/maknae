@@ -15,7 +15,7 @@ mission = "An AI agent that does real work on your systems, learns from doing it
 # is the differentiator; ACTING is the product.
 
 [capability]
-headline = "66 action terms enumerated and decided. 26 granted as shipped. 40 recorded as not-granted (2 of them grantable per role), which is deny-by-default written down rather than assumed."
+headline = "68 action terms enumerated and decided. 28 granted as shipped. 40 recorded as not-granted (2 of them grantable per role), which is deny-by-default written down rather than assumed."
 closed_set = "No wildcard arm: a new verb is a COMPILE ERROR until someone decides what it dispatches to. The vocabulary cannot grow by accident."
 evidence = "crates/maknae-config/src/action.rs · crates/maknae-kernel/src/handler.rs:106 · design/diagrams/action-vocabulary-map.svg"
 
@@ -33,7 +33,7 @@ status = "partial"
 
 [[surface]]
 name = "Operator control"
-terms = "admin 18"
+terms = "admin 20"
 detail = "CONTAIN pulls a running agent back under control, and release lifts it. Audit tail (#163), policy reload (#164), credential rotation (#167) and session termination (#166) are not built."
 status = "partial"
 
