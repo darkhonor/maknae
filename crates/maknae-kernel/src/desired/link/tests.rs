@@ -1890,3 +1890,350 @@ fn a_replaced_links_late_close_leaves_its_successors_session_open() {
     drop(later);
     assert!(!desired.is_open(&egress));
 }
+
+fn still(generation: u64, task: TaskRun) -> Applied {
+    Applied::Failed {
+        code: ApplyFailure::StillRunning,
+        generation,
+        task: Some(task),
+    }
+}
+
+fn contained(agents: &[&str], runs: &[TaskRun]) -> StopFacts {
+    let agents: BTreeSet<AgentId> = agents.iter().map(|a| id(a)).collect();
+    StopFacts {
+        working: runs.iter().copied().collect(),
+        agents: agents.clone(),
+        contained: agents,
+        ..StopFacts::default()
+    }
+}
+
+fn held_of(agent: &str, n: u32, who: crate::task::Contained, held_for: &str) -> NewCut {
+    NewCut {
+        agent: id(agent),
+        cause: CutCause::Hold(who),
+        held_for: Some(held_for.into()),
+        ..cut_of(n)
+    }
+}
+
+/// The answer `applied`, read by the kernel before the beat after it.
+async fn answered(m: &mut Member, received: u64, applied: Applied) {
+    m.ack(received, applied).await;
+    m.beat().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_answer_naming_a_cut_run_opens_a_notice_naming_the_component() {
+    let (k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    answered(&mut m, g, still(g, run(1))).await;
+    let notices = k.desired.notices();
+    assert_eq!(notices.len(), 1);
+    let n = &notices[0];
+    assert_eq!(
+        (
+            n.run,
+            n.agent.as_str(),
+            n.order.tasker.as_str(),
+            n.trigger,
+            n.component.as_deref(),
+            n.refused
+        ),
+        (
+            run(1),
+            "hobi",
+            "uid:1002",
+            maknae_graph::control::Trigger::StillRunning,
+            Some("egress"),
+            0
+        )
+    );
+    answered(&mut m, g, still(g, run(1))).await;
+    assert_eq!(
+        k.desired.notices(),
+        notices,
+        "a second answer changes nothing"
+    );
+    assert!(k.desired.incidents().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_answer_for_a_held_run_opens_an_incident_naming_the_component() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    m.state().await;
+    let cuts = vec![
+        held_of("hobi", 1, crate::task::Contained::Agent, "agent:hobi"),
+        held_of("jin", 2, crate::task::Contained::Tasker, "uid:1002"),
+    ];
+    k.desired
+        .publish(&contained(&["hobi"], &[run(1), run(2)]), cuts);
+    let g = m.state().await.generation;
+    let other = TaskRun { run: 2, ..run(1) };
+    answered(&mut m, g, still(g, other)).await;
+    assert!(
+        k.desired.incidents().is_empty(),
+        "a contained agent's run at another run number than its cut"
+    );
+    answered(&mut m, g, still(g, run(1))).await;
+    answered(&mut m, g, still(g, run(2))).await;
+    let got: Vec<_> = k
+        .desired
+        .incidents()
+        .into_iter()
+        .map(|i| {
+            (
+                i.agent.as_str().to_owned(),
+                i.contained,
+                i.trigger,
+                i.component,
+                i.task,
+                i.refused,
+            )
+        })
+        .collect();
+    let still_running = maknae_graph::control::Trigger::StillRunning;
+    assert_eq!(
+        got,
+        [
+            (
+                "hobi".into(),
+                "agent:hobi".into(),
+                still_running,
+                Some("egress".into()),
+                Some(run(1)),
+                0
+            ),
+            (
+                "jin".into(),
+                "uid:1002".into(),
+                still_running,
+                Some("egress".into()),
+                Some(run(2)),
+                0
+            ),
+        ]
+    );
+    assert!(k.desired.notices().is_empty(), "a hold is no stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_run_still_running_after_its_agent_is_contained_opens_one_incident_beside_the_notice(
+) {
+    let (k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    answered(&mut m, g, still(g, run(1))).await;
+    let notices = k.desired.notices();
+    assert_eq!(notices.len(), 1);
+    k.desired
+        .publish(&contained(&["hobi"], &[run(1)]), Vec::new());
+    let told = m.state().await.generation;
+    assert!(told > g);
+    answered(&mut m, told, still(g, run(1))).await;
+    assert!(
+        k.desired.incidents().is_empty(),
+        "an answer to the state before the containment"
+    );
+    answered(&mut m, told, still(told, run(1))).await;
+    let since = k.desired.lock().contained[&id("hobi")].since;
+    let incidents = k.desired.incidents();
+    assert_eq!(incidents.len(), 1);
+    let i = &incidents[0];
+    assert_eq!(
+        (
+            i.agent.as_str(),
+            i.contained.as_str(),
+            i.since,
+            i.trigger,
+            i.component.as_deref(),
+            i.task,
+            i.refused
+        ),
+        (
+            "hobi",
+            "agent:hobi",
+            since,
+            maknae_graph::control::Trigger::StillRunning,
+            Some("egress"),
+            Some(run(1)),
+            0
+        )
+    );
+    assert_eq!(k.desired.notices(), notices, "the notice stays");
+    answered(&mut m, told, still(told, run(1))).await;
+    assert_eq!(k.desired.incidents(), incidents);
+    assert_eq!(k.desired.notices(), notices);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_component_still_reporting_after_the_acknowledgement_does_not_reopen() {
+    let (k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    answered(&mut m, g, still(g, run(1))).await;
+    let notice = k.desired.notices()[0].id;
+    assert_eq!(
+        k.desired.acknowledge(notice),
+        Some(crate::desired::notice::Kind::Notice)
+    );
+    for _ in 0..3 {
+        answered(&mut m, g, still(g, run(1))).await;
+    }
+    assert!(k.desired.notices().is_empty(), "the notice is not reopened");
+    let held = held_of("jin", 2, crate::task::Contained::Tasker, "uid:1002");
+    k.desired.publish(
+        &StopFacts {
+            working: [run(1), run(2)].into(),
+            ..StopFacts::default()
+        },
+        vec![held],
+    );
+    let g = m.state().await.generation;
+    answered(&mut m, g, still(g, run(2))).await;
+    let incident = k.desired.incidents()[0].id;
+    assert_eq!(
+        k.desired.acknowledge(incident),
+        Some(crate::desired::notice::Kind::Incident)
+    );
+    for _ in 0..3 {
+        answered(&mut m, g, still(g, run(2))).await;
+    }
+    assert!(
+        k.desired.incidents().is_empty(),
+        "a held run's incident is not reopened"
+    );
+    k.desired
+        .publish(&contained(&["hobi"], &[run(1), run(2)]), Vec::new());
+    let told = m.state().await.generation;
+    answered(&mut m, told, still(told, run(1))).await;
+    let incident = k.desired.incidents()[0].id;
+    assert_eq!(
+        k.desired.acknowledge(incident),
+        Some(crate::desired::notice::Kind::Incident)
+    );
+    for _ in 0..3 {
+        answered(&mut m, told, still(told, run(1))).await;
+    }
+    assert!(
+        k.desired.incidents().is_empty(),
+        "the incident is not reopened"
+    );
+    assert!(k.desired.notices().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_answer_naming_a_run_not_published_to_its_component_opens_nothing() {
+    let (k, _dial, mut m, s) = egress_with_a_cut().await;
+    let g = s.generation;
+    let nothing = |k: &Kit, what: &str| {
+        assert!(k.desired.notices().is_empty(), "{what}");
+        assert!(k.desired.incidents().is_empty(), "{what}");
+    };
+    m.ack_in(EPOCH + 1, g, still(g, run(1))).await;
+    m.state().await;
+    nothing(&k, "an answer from another kernel run");
+    answered(&mut m, g, still(g, run(9))).await;
+    nothing(&k, "a run with no cut");
+    let other = TaskRun { run: 2, ..run(1) };
+    answered(&mut m, g, still(g, other)).await;
+    nothing(&k, "a cut run at another run number");
+    let held = StopFacts {
+        held: [(
+            run(3).task,
+            crate::task::HeldRun {
+                agent: id("hobi"),
+                run: 1,
+            },
+        )]
+        .into(),
+        working: [run(1), run(3)].into(),
+        ..StopFacts::default()
+    };
+    k.desired.publish(&held, Vec::new());
+    let g = m.state().await.generation;
+    answered(&mut m, g, still(g, run(3))).await;
+    nothing(&k, "an uncut run of an agent that is not contained");
+    k.links.seat(1000);
+    k.site();
+    let helper = Component::PersonHelper(1000);
+    let at = k.desired.generation(&helper);
+    let (notes, _recorded) = Notes::channel();
+    let mut seat = Exchange::new(helper, notes);
+    for named in [run(1), run(3)] {
+        seat.ack(
+            &k.desired,
+            &Ack {
+                epoch: EPOCH,
+                received: at,
+                applied: still(at, named),
+            },
+        );
+    }
+    nothing(&k, "a person's helper under a site stop");
+    k.desired.inject_site(false);
+    k.desired.publish(&working(1), Vec::new());
+    let mut g = loop {
+        match m.down().await {
+            StandingDown::State(s) if s.generation == k.desired.generation(&Component::Egress) => {
+                break s.generation
+            }
+            StandingDown::State(_) | StandingDown::Beat { .. } | StandingDown::CrlPart(_) => {}
+        }
+    };
+    while k.desired.owes(&Component::Egress) {
+        m.ack(g, Applied::Through(g)).await;
+        g = m.state().await.generation;
+    }
+    answered(&mut m, g, still(g, run(1))).await;
+    nothing(&k, "a run whose cut the component has applied");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_turned_away_at_the_cap_is_raised_on_a_later_beat_once_a_notice_is_acknowledged() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    m.state().await;
+    let max = crate::desired::notice::NOTICES_PER_AGENT_MAX as u32;
+    let runs: Vec<TaskRun> = (1..=max + 1).map(run).collect();
+    let cuts = (1..=max + 1).map(cut_of).collect();
+    k.desired.publish(
+        &StopFacts {
+            working: runs.iter().copied().collect(),
+            ..StopFacts::default()
+        },
+        cuts,
+    );
+    let g = m.state().await.generation;
+    let hobi = id("hobi");
+    for n in 1..=max {
+        k.desired
+            .raise(run(n), &hobi, crate::desired::notice::Raise::Unacknowledged);
+    }
+    let ninth = run(max + 1);
+    answered(&mut m, g, still(g, ninth)).await;
+    let notices = k.desired.notices();
+    assert_eq!(notices.len(), max as usize);
+    assert!(
+        notices.iter().all(|n| n.run != ninth),
+        "turned away at the cap"
+    );
+    k.desired.acknowledge(notices[0].id);
+    answered(&mut m, g, still(g, ninth)).await;
+    let opened: Vec<_> = k
+        .desired
+        .notices()
+        .into_iter()
+        .filter(|n| n.run == ninth)
+        .map(|n| n.component)
+        .collect();
+    assert_eq!(
+        opened,
+        [Some("egress".to_owned())],
+        "raised on a later beat"
+    );
+}

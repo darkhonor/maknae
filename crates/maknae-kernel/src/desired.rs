@@ -322,6 +322,8 @@ struct AckedStops {
     site: Option<Instant>,
     agent: Option<Instant>,
     runs: VecDeque<AckedRun>,
+    /// When each task run in the agent's published content first appeared there, this kernel run.
+    told: BTreeMap<TaskRun, Instant>,
 }
 
 struct AckedRun {
@@ -394,6 +396,16 @@ impl AckedStops {
         }
         if !set.contains(&AgentResource::Agent) {
             self.agent = None;
+        }
+    }
+
+    fn told(&mut self, set: &BTreeSet<AgentResource>, at: Instant) {
+        self.told
+            .retain(|run, _| set.contains(&AgentResource::Task(*run)));
+        for r in set {
+            if let AgentResource::Task(run) = r {
+                self.told.entry(*run).or_insert(at);
+            }
         }
     }
 }
@@ -547,9 +559,9 @@ impl Inner {
         let work: BTreeMap<u32, u64> = self.work.iter().map(|(u, e)| (*u, e.through)).collect();
         let next = project(&self.facts, cuts, &self.backlog, &work, c);
         if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &next) {
-            if let Some(acked) = self.acked.get_mut(a) {
-                acked.lifted(set);
-            }
+            let acked = self.acked.entry(a.clone()).or_default();
+            acked.lifted(set);
+            acked.told(set, Instant::now());
         }
         self.published(epoch, c);
         let change = self
@@ -1408,6 +1420,24 @@ impl Desired {
             inner.changed();
         }
         self.unsaved.notify_one();
+    }
+
+    /// Moves back by `by` when this run told `agent` of each of its task runs and of its
+    /// containment.
+    #[cfg(test)]
+    pub(crate) fn told_earlier(&self, agent: &AgentId, by: Duration) {
+        let mut inner = self.lock();
+        let back = |at: &mut Instant| *at = at.checked_sub(by).expect("a clock past `by`");
+        if let Some(acked) = inner.acked.get_mut(agent) {
+            acked.told.values_mut().for_each(back);
+        }
+        if let Some(at) = inner
+            .contained
+            .get_mut(agent)
+            .and_then(|k| k.issued.as_mut())
+        {
+            back(at);
+        }
     }
 
     #[cfg(test)]

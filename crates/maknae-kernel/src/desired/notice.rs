@@ -1,12 +1,14 @@
 //! A run ordered stopped that is still active, and an agent or its work still active after a
 //! containment, each held open until an administrator acknowledges it (#775).
+use std::collections::BTreeSet;
+
 use maknae_config::AgentId;
 use maknae_graph::control::Trigger;
 use maknae_proto::desired::{AgentResource, TaskRun, APPLY_LATE_AFTER};
-use maknae_proto::TaskClose;
+use maknae_proto::{TaskClose, TaskId};
 use tokio::time::Instant;
 
-use super::{wall_ms, Component, Desired, Inner, Order};
+use super::{project, wall_ms, Component, Desired, Inner, Order};
 use crate::task::CutCause;
 
 pub(crate) const NOTICES_PER_AGENT_MAX: usize = 8;
@@ -51,7 +53,6 @@ pub(crate) enum Kind {
 
 /// What a raise left open for its run: the stop notice, or the incident of one contained subject.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the triggers read it (#775)"))]
 pub(crate) enum Raised {
     Notice,
     Incident(String),
@@ -61,7 +62,6 @@ pub(crate) enum Raised {
 /// `StillRunningContained` once the caller judged the run's agent contained and the component
 /// told of it.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the triggers build it (#775)"))]
 pub(crate) enum Raise<'a> {
     Acted,
     Unacknowledged,
@@ -132,6 +132,120 @@ impl Inner {
             .any(|(c, p)| p.open && matches!(c, Component::Agent { agent: a, .. } if a == agent))
     }
 
+    /// What is open for `run` after the call, and what the call did to it: a hold, or a run of
+    /// a contained agent, opens or counts an incident; a stop order a stop notice.
+    fn raise(&mut self, run: TaskRun, agent: &AgentId, by: Raise<'_>) -> (Option<Raised>, Account) {
+        let (trigger, component, request) = match by {
+            Raise::Acted => (Trigger::Acted, None, true),
+            Raise::Unacknowledged => (Trigger::Unacknowledged, None, true),
+            Raise::StillRunning(c) | Raise::StillRunningContained(c) => {
+                (Trigger::StillRunning, Some(c.name()), false)
+            }
+        };
+        let refused = u64::from(request);
+        let open = self.notices.values().find(|n| n.run == run).map(|n| n.id);
+        if request && self.contained.contains_key(agent) {
+            return (open.map(|_| Raised::Notice), Account::Counted);
+        }
+        let held = match by {
+            Raise::StillRunningContained(_) => match self.contained.get(agent) {
+                Some(k) => Some((agent_subject(agent), k.since)),
+                None => return (None, Account::Counted),
+            },
+            Raise::Acted | Raise::Unacknowledged | Raise::StillRunning(_) => None,
+        };
+        let was = match held {
+            Some((held_for, since)) => Was::Hold { held_for, since },
+            None => self.was(run, agent, by),
+        };
+        let order = match was {
+            Was::Hold { held_for, since } => {
+                let session_down = match by {
+                    Raise::Unacknowledged => self.session_down(agent),
+                    Raise::Acted | Raise::StillRunning(_) | Raise::StillRunningContained(_) => {
+                        false
+                    }
+                };
+                let account = self.incident(
+                    agent,
+                    &held_for,
+                    since,
+                    trigger,
+                    component,
+                    Some(run),
+                    refused,
+                    session_down,
+                );
+                return (Some(Raised::Incident(held_for)), account);
+            }
+            Was::Stop(order) => Some(order),
+            Was::Neither => None,
+        };
+        if let Some(n) = open.and_then(|id| self.notices.get_mut(&id)) {
+            n.refused = n.refused.saturating_add(refused);
+            if trigger != Trigger::Acted || n.trigger == Trigger::Acted {
+                return (Some(Raised::Notice), Account::Counted);
+            }
+            n.trigger = Trigger::Acted;
+            self.changed();
+            return (Some(Raised::Notice), Account::Acted);
+        }
+        let Some(order) = order else {
+            return (None, Account::Counted);
+        };
+        let agents = self.notices.values().filter(|n| n.agent == *agent);
+        if agents.count() >= NOTICES_PER_AGENT_MAX {
+            return (None, Account::Counted);
+        }
+        self.ordinal += 1;
+        let notice = Notice {
+            id: self.ordinal,
+            run,
+            agent: agent.clone(),
+            order,
+            opened: wall_ms() / 1000,
+            trigger,
+            component,
+            refused,
+        };
+        self.notices.insert(notice.id, notice.clone());
+        self.opened.push(notice);
+        self.changed();
+        (Some(Raised::Notice), Account::Opened)
+    }
+
+    /// What `c`'s still-running answer at `generation` naming the cut run `named` is due: its
+    /// contained agent's incident once `c` was told of that, else, if `c`'s content covers the
+    /// cut, a stop notice or the incident of its hold.
+    fn still_due(
+        &self,
+        c: &Component,
+        named: TaskRun,
+        generation: u64,
+    ) -> Option<(AgentId, Raised, bool)> {
+        let cut = self.cuts.get(&named.task).filter(|cut| cut.run == named)?;
+        if !project::routes_agent(c, &cut.agent) {
+            return None;
+        }
+        let told = self.contained.get(&cut.agent).and_then(|k| k.told.get(c));
+        if told.is_some_and(|g| *g <= generation) {
+            return Some((
+                cut.agent.clone(),
+                Raised::Incident(agent_subject(&cut.agent)),
+                true,
+            ));
+        }
+        if !self.published.get(c)?.content.covers(cut) {
+            return None;
+        }
+        let due = match was(Some(cut.cause), cut.order.clone(), cut.held_for.clone()) {
+            Was::Stop(_) => Raised::Notice,
+            Was::Hold { held_for, .. } => Raised::Incident(held_for),
+            Was::Neither => return None,
+        };
+        Some((cut.agent.clone(), due, false))
+    }
+
     /// Counts a request on the open incident of `agent` and `contained`, which then says the
     /// agent acted if this one did, or opens one.
     #[allow(clippy::too_many_arguments)]
@@ -198,91 +312,56 @@ impl Desired {
 
     /// What is open for `run` after the call: a hold, or a run of a contained agent, opens or
     /// counts an incident; a stop order a stop notice.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the triggers call it (#775)"))]
     pub(crate) fn raise(&self, run: TaskRun, agent: &AgentId, by: Raise<'_>) -> Option<Raised> {
-        let (trigger, component, request) = match by {
-            Raise::Acted => (Trigger::Acted, None, true),
-            Raise::Unacknowledged => (Trigger::Unacknowledged, None, true),
-            Raise::StillRunning(c) | Raise::StillRunningContained(c) => {
-                (Trigger::StillRunning, Some(c.name()), false)
-            }
-        };
-        let refused = u64::from(request);
-        {
+        let (raised, account) = self.lock().raise(run, agent, by);
+        self.wake(account);
+        raised
+    }
+
+    /// A component's answer that `named` is still running at `generation`, raised once per
+    /// thing due for that run in `raised`, which holds what a raise left open.
+    pub(crate) fn still_running(
+        &self,
+        c: &Component,
+        named: TaskRun,
+        generation: u64,
+        raised: &mut BTreeSet<(TaskRun, Raised)>,
+    ) {
+        let account = {
             let mut inner = self.lock();
-            let open = inner.notices.values().find(|n| n.run == run).map(|n| n.id);
-            if request && inner.contained.contains_key(agent) {
-                return open.map(|_| Raised::Notice);
+            let Some((agent, due, contained)) = inner.still_due(c, named, generation) else {
+                return;
+            };
+            let key = (named, due);
+            if raised.contains(&key) {
+                return;
             }
-            let held = match by {
-                Raise::StillRunningContained(_) => {
-                    let since = inner.contained.get(agent)?.since;
-                    Some((agent_subject(agent), since))
-                }
-                Raise::Acted | Raise::Unacknowledged | Raise::StillRunning(_) => None,
+            let by = match contained {
+                true => Raise::StillRunningContained(c),
+                false => Raise::StillRunning(c),
             };
-            let was = match held {
-                Some((held_for, since)) => Was::Hold { held_for, since },
-                None => inner.was(run, agent, by),
-            };
-            let order = match was {
-                Was::Hold { held_for, since } => {
-                    let session_down = match by {
-                        Raise::Unacknowledged => inner.session_down(agent),
-                        Raise::Acted | Raise::StillRunning(_) | Raise::StillRunningContained(_) => {
-                            false
-                        }
-                    };
-                    let account = inner.incident(
-                        agent,
-                        &held_for,
-                        since,
-                        trigger,
-                        component,
-                        Some(run),
-                        refused,
-                        session_down,
-                    );
-                    drop(inner);
-                    self.wake(account);
-                    return Some(Raised::Incident(held_for));
-                }
-                Was::Stop(order) => Some(order),
-                Was::Neither => None,
-            };
-            if let Some(n) = open.and_then(|id| inner.notices.get_mut(&id)) {
-                n.refused = n.refused.saturating_add(refused);
-                if trigger != Trigger::Acted || n.trigger == Trigger::Acted {
-                    return Some(Raised::Notice);
-                }
-                n.trigger = Trigger::Acted;
-                inner.changed();
-                drop(inner);
-                self.wake(Account::Acted);
-                return Some(Raised::Notice);
+            let (left, account) = inner.raise(named, &agent, by);
+            if left.as_ref() == Some(&key.1) {
+                raised.insert(key);
             }
-            let order = order?;
-            let agents = inner.notices.values().filter(|n| n.agent == *agent);
-            if agents.count() >= NOTICES_PER_AGENT_MAX {
-                return None;
-            }
-            inner.ordinal += 1;
-            let notice = Notice {
-                id: inner.ordinal,
-                run,
-                agent: agent.clone(),
-                order,
-                opened: wall_ms() / 1000,
-                trigger,
-                component,
-                refused,
-            };
-            inner.notices.insert(notice.id, notice.clone());
-            inner.opened.push(notice);
-            inner.changed();
-        }
-        self.wake(Account::Opened);
-        Some(Raised::Notice)
+            account
+        };
+        self.wake(account);
+    }
+
+    /// The run of `cited` that was in `agent`'s published content `APPLY_LATE_AFTER` before
+    /// `now` and that the agent has not acknowledged.
+    pub(crate) fn unacknowledged(
+        &self,
+        agent: &AgentId,
+        cited: TaskId,
+        now: Instant,
+    ) -> Option<TaskRun> {
+        let inner = self.lock();
+        let acked = inner.acked.get(agent)?;
+        let (run, at) = acked.told.iter().find(|(run, _)| run.task == cited)?;
+        let late = now.saturating_duration_since(*at) >= APPLY_LATE_AFTER;
+        (late && !acked.runs.iter().any(|r| r.run == *run)).then_some(*run)
     }
 
     /// Judges a request of `agent` while it is contained: one that acted under a stop it had

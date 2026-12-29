@@ -3184,3 +3184,71 @@ fn a_stored_containment_time_the_facts_no_longer_hold_is_dropped_from_the_store(
         None
     );
 }
+
+#[test]
+fn a_stop_unacknowledged_for_thirty_seconds_is_late_and_not_before() {
+    let (_mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let before = Instant::now();
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    let hobi = id("hobi");
+    let told = |d: &Desired, n: u32| d.lock().acked[&hobi].told.get(&run(n, 1)).copied();
+    let at = told(&d, 1).expect("told when it was published");
+    assert!(at >= before && at <= Instant::now());
+    let late = maknae_proto::desired::APPLY_LATE_AFTER;
+    let second = Duration::from_secs(1);
+    assert_eq!(
+        d.unacknowledged(&hobi, task(1), at + late - second),
+        None,
+        "29 s"
+    );
+    assert_eq!(
+        d.unacknowledged(&hobi, task(1), at + late),
+        Some(run(1, 1)),
+        "30 s"
+    );
+    assert_eq!(
+        d.unacknowledged(&hobi, task(2), at + late),
+        None,
+        "another task"
+    );
+    assert_eq!(
+        d.unacknowledged(&id("jin"), task(1), at + late),
+        None,
+        "another agent"
+    );
+    d.publish(
+        &working(&[run(1, 1), run(2, 1)]),
+        vec![cut_of("hobi", 2, 1)],
+    );
+    assert_eq!(told(&d, 1), Some(at), "kept from when it first appeared");
+    d.acknowledged(&own, &through(&d, &own));
+    assert_eq!(told(&d, 1), None, "gone from its content");
+    assert_eq!(
+        d.unacknowledged(&hobi, task(1), at + late),
+        None,
+        "acknowledged"
+    );
+    let held = StopFacts {
+        held: [(
+            task(3),
+            crate::task::HeldRun {
+                agent: hobi.clone(),
+                run: 1,
+            },
+        )]
+        .into(),
+        ..working(&[run(3, 1)])
+    };
+    d.publish(&held, vec![held_cut(3, Contained::Tasker, "uid:1002")]);
+    let at = told(&d, 3).unwrap();
+    assert_eq!(d.unacknowledged(&hobi, task(3), at + late), Some(run(3, 1)));
+    d.acknowledged(&own, &through(&d, &own));
+    assert_eq!(told(&d, 3), Some(at), "a held run stays in its content");
+    assert_eq!(
+        d.unacknowledged(&hobi, task(3), at + late),
+        None,
+        "its acknowledgement is kept"
+    );
+}
