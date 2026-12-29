@@ -2296,6 +2296,8 @@ mod tests {
                 "admin.baseline.accept",
                 "admin.contain",
                 "admin.release",
+                "admin.notice.list",
+                "admin.notice.acknowledge",
                 "session.prompt",
                 "session.new",
                 "session.close",
@@ -3745,6 +3747,8 @@ mod tests {
             "web.fetch",
             "web.search",
             "tool.invoke",
+            "admin.notice.list",
+            "admin.notice.acknowledge",
         ]);
         assert_eq!(allowed("admin"), admin_terms);
         let mut user = allowed("user");
@@ -5219,6 +5223,8 @@ mod tests {
                 ("admin.baseline.show", "admin.*"),
                 ("admin.config.show", "admin.*"),
                 ("admin.contain", "admin.*"),
+                ("admin.notice.acknowledge", "admin.*"),
+                ("admin.notice.list", "admin.*"),
                 ("admin.release", "admin.*"),
                 ("admin.status", "admin.*"),
                 ("admin.subject.list", "admin.*"),
@@ -7774,7 +7780,7 @@ mod tests {
                 .chain(KERNEL_TERMS.iter())
                 .copied()
                 .collect();
-            assert_eq!(terms.len(), 68);
+            assert_eq!(terms.len(), 70);
             let (uids, paths, homes, ops) = (uids(), paths(), homes(), operations());
             assert_eq!(
                 (uids.len(), paths.len(), homes.len(), ops.len()),
@@ -7802,7 +7808,7 @@ mod tests {
                     distinct(&ops),
                     distinct(&destinations),
                 ),
-                (68, 9, 22, 5, 8, 4)
+                (70, 9, 22, 5, 8, 4)
             );
             let mut cells = 0usize;
             let mut mismatches: Vec<String> = Vec::new();
@@ -7952,7 +7958,7 @@ mod tests {
                 &mismatches[..mismatches.len().min(10)]
             );
             let fs_cells = 6 * 8 * 22 * 5 + 8 * 22 * 5;
-            let other_cells = 61 + 4;
+            let other_cells = 63 + 4;
             assert_eq!(cells, 12 * 9 * (fs_cells + other_cells));
             assert_eq!(subject_entries, 1);
             assert_eq!(

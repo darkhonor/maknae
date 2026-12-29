@@ -4,12 +4,12 @@
 //! the kernel's stop state, which revokes the tickets it covers and refuses new ones.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use maknae_proto::desired::{Resource, ResourceKind, WorkScope};
+use maknae_proto::desired::{Resource, ResourceKind, TaskRun, WorkScope};
 use maknae_proto::{ProxyIdentityHex, ScreenRule};
 use maknae_vault::standing::StopSet;
 use microkosmos_proxy_engine::{revocation, Revocation, RevokeReason, Revoker};
@@ -259,6 +259,18 @@ impl Tickets {
             .values()
             .filter(|e| state.stops.cutting(&e.scope).is_some())
             .count()
+    }
+
+    /// The task runs of the held tickets the stop state in force covers, sorted, without repeats.
+    pub(crate) fn held_covered_runs(&self) -> Vec<TaskRun> {
+        let state = self.state();
+        let runs: BTreeSet<TaskRun> = state
+            .tickets
+            .values()
+            .filter(|e| state.stops.cutting(&e.scope).is_some())
+            .filter_map(|e| e.scope.task)
+            .collect();
+        runs.into_iter().collect()
     }
 
     /// Resolves once no held ticket is covered by the stop state in force.
@@ -977,6 +989,29 @@ mod tests {
         assert_eq!(t.screen_of("b"), Some(ScreenRule::Named));
         assert_eq!(scoped(&t, "c", at(5)).err(), Some(ResourceKind::User));
         assert!(scoped(&t, "d", at(6)).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_covered_ticket_still_held_is_named_by_its_task_run() {
+        let run = |task: u8, run| maknae_proto::desired::TaskRun {
+            task: maknae_proto::TaskId([task; 16]),
+            run,
+        };
+        let t = table(60_000);
+        scoped(&t, "a", agent("hobi", 2000, 1, 3)).unwrap();
+        scoped(&t, "b", agent("hobi", 2000, 1, 2)).unwrap();
+        scoped(&t, "c", agent("hobi", 2000, 1, 2)).unwrap();
+        scoped(&t, "d", agent("jin", 2001, 2, 1)).unwrap();
+        scoped(&t, "e", crate::test_fakes::a_person()).unwrap();
+        assert_eq!(t.held_covered_runs(), []);
+        t.replace_stops(vec![Resource::Agent("hobi".into()), Resource::User(1000)]);
+        assert_eq!(t.held_covered_runs(), [run(1, 2), run(1, 3)]);
+        t.release("b");
+        assert_eq!(t.held_covered_runs(), [run(1, 2), run(1, 3)]);
+        t.release("c");
+        assert_eq!(t.held_covered_runs(), [run(1, 3)]);
+        t.release("a");
+        assert_eq!(t.held_covered_runs(), []);
     }
 
     #[tokio::test(start_paused = true)]

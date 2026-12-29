@@ -505,6 +505,7 @@ mod tests {
             applied: Applied::Failed {
                 generation: 1,
                 code: ApplyFailure::Undecodable,
+                task: None,
             },
         };
         let (_, acks) = run(vec![clear(1)], &sender);

@@ -1418,6 +1418,8 @@ async fn serve_connection<S, E, P>(
         if let maknae_proto::desired::AgentResource::Task(run) = stop {
             rec.subject.task_id = Some(run.task.to_string());
         }
+        raise_acted(&session, stop, &agents);
+        judge_contained(&session, Some(stop), request.task, &agents);
         let appended = emit_outcome_record(
             &emit,
             &rec,
@@ -1442,6 +1444,7 @@ async fn serve_connection<S, E, P>(
         close_bounded(&mut stream).await;
         return;
     }
+    judge_contained(&session, None, request.task, &agents);
     let cited = match task_for(
         session.admission,
         request.task.as_ref(),
@@ -1451,6 +1454,7 @@ async fn serve_connection<S, E, P>(
     ) {
         Ok(cited) => cited,
         Err(cause) => {
+            raise_unacknowledged(&session, &cause, &agents);
             end_session(
                 &mut stream,
                 &emit,
@@ -2749,7 +2753,15 @@ async fn serve_connection<S, E, P>(
         | Dispatch::BaselineAcceptRequested
         | Dispatch::ContainRequested
         | Dispatch::ReleaseRequested
-        | Dispatch::HeldRequested => {
+        | Dispatch::HeldRequested
+        | Dispatch::NoticeListRequested
+        | Dispatch::NoticeAcknowledgeRequested => {
+            let object = match &request.verb {
+                Verb::AdminNoticeAcknowledge { id } => {
+                    Some(crate::task_verbs::notice_object(&agents.desired, *id))
+                }
+                _ => None,
+            };
             let appended = emit_request_outcome(
                 &emit,
                 &host,
@@ -2762,7 +2774,7 @@ async fn serve_connection<S, E, P>(
                 session_id,
                 seq.next(),
                 verb_to_action(&request.verb),
-                None,
+                object.as_deref(),
                 None,
                 "permit",
                 "authorized",
@@ -2820,6 +2832,8 @@ async fn serve_connection<S, E, P>(
                         .unwrap_or_default(),
                     control: agents.desired.status().view(),
                     liveness: agents.liveness.view(),
+                    incidents: agents.desired.open_incidents(),
+                    notices: agents.desired.open_notices(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -3198,6 +3212,80 @@ async fn serve_connection<S, E, P>(
                             return;
                         }
                     }
+                }
+                Dispatch::NoticeListRequested => {
+                    let Verb::AdminNoticeList { kind, after } = &request.verb else {
+                        unreachable!("dispatch keyed on the verb")
+                    };
+                    crate::task_verbs::notice_list(&agents.desired, &agents.tasks, *kind, *after)
+                }
+                Dispatch::NoticeAcknowledgeRequested => {
+                    let Verb::AdminNoticeAcknowledge { id } = &request.verb else {
+                        unreachable!("dispatch keyed on the verb")
+                    };
+                    let was = match agents
+                        .desired
+                        .acknowledge_within(*id, AUDIT_APPEND_TIMEOUT)
+                        .await
+                    {
+                        crate::desired::notice::Cleared::Was(kind) => {
+                            Some(crate::task_verbs::notice_kind(kind))
+                        }
+                        crate::desired::notice::Cleared::Nothing => None,
+                        crate::desired::notice::Cleared::Owed => {
+                            emit_request_outcome(
+                                &emit,
+                                &host,
+                                &socket,
+                                peer_uid,
+                                peer_uri.as_deref(),
+                                peer_user.as_deref(),
+                                decided_role,
+                                decided_rule.as_ref(),
+                                session_id,
+                                seq.next(),
+                                verb_to_action(&request.verb),
+                                object.as_deref(),
+                                None,
+                                "deny",
+                                &format!(
+                                    "the opening of {id} is not recorded yet; nothing cleared"
+                                ),
+                                "unavailable",
+                                &au3_1,
+                            )
+                            .await;
+                            close_bounded(&mut stream).await;
+                            return;
+                        }
+                    };
+                    if was.is_none() {
+                        let corrected = emit_request_outcome(
+                            &emit,
+                            &host,
+                            &socket,
+                            peer_uid,
+                            peer_uri.as_deref(),
+                            peer_user.as_deref(),
+                            decided_role,
+                            decided_rule.as_ref(),
+                            session_id,
+                            seq.next(),
+                            verb_to_action(&request.verb),
+                            object.as_deref(),
+                            None,
+                            "deny",
+                            &format!("nothing is open under {id}"),
+                            "unauthorized",
+                            &au3_1,
+                        )
+                        .await;
+                        if !may_respond(corrected) {
+                            close_bounded(&mut stream).await;
+                            return;
+                        }
+                    }
+                    Payload::NoticeAcknowledged(maknae_proto::NoticeAcknowledged { id: *id, was })
                 }
                 Dispatch::NoBehaviour
                 | Dispatch::ToolInvokeRequested
@@ -7522,6 +7610,59 @@ fn acted_under(
     let current = cited.and_then(|t| agents.tasks.current_run(&t));
     let opened = tokio::time::Instant::from_std(session.opened_at);
     agents.desired.acted_under(agent, cited, current, opened)
+}
+
+/// A stop notice, or the incident of a hold, for the task run an agent's request acted under.
+fn raise_acted(
+    session: &SessionRecord,
+    stop: maknae_proto::desired::AgentResource,
+    agents: &AgentAdmission,
+) {
+    if let (Some(agent), maknae_proto::desired::AgentResource::Task(run)) = (session.agent(), stop)
+    {
+        agents
+            .desired
+            .raise(run, agent, crate::desired::notice::Raise::Acted);
+    }
+}
+
+/// A contained agent's request judged for its containment's incident; `under` is what
+/// [`acted_under`] gave for it.
+fn judge_contained(
+    session: &SessionRecord,
+    under: Option<maknae_proto::desired::AgentResource>,
+    cited: Option<maknae_proto::TaskId>,
+    agents: &AgentAdmission,
+) {
+    use maknae_proto::desired::{AgentResource, TaskRun};
+    let Some(agent) = session.agent() else {
+        return;
+    };
+    let run = match under {
+        Some(AgentResource::Task(run)) => Some(run),
+        Some(AgentResource::Agent) | Some(AgentResource::Site) | None => cited.and_then(|task| {
+            Some(TaskRun {
+                task,
+                run: agents.tasks.current_run_of(&task, agent, session.uid)?,
+            })
+        }),
+    };
+    let now = tokio::time::Instant::now();
+    agents.desired.contained_request(agent, under, now, run);
+}
+
+/// A stop notice, or the incident of a hold, for a task an agent cites `APPLY_LATE_AFTER`
+/// after its stop was published to it, unacknowledged.
+fn raise_unacknowledged(session: &SessionRecord, cause: &DenyCause, agents: &AgentAdmission) {
+    let (Some(agent), DenyCause::TaskNotWorking { cited }) = (session.agent(), cause) else {
+        return;
+    };
+    let now = tokio::time::Instant::now();
+    if let Some(run) = agents.desired.unacknowledged(agent, *cited, now) {
+        agents
+            .desired
+            .raise(run, agent, crate::desired::notice::Raise::Unacknowledged);
+    }
 }
 
 /// The deny record of a session ending before its request is decided; whether it landed.
@@ -12268,9 +12409,14 @@ async fn boot_control<E: AuditEmit>(
 }
 
 /// Boot, before any listener serves and before the boot sweep: each stored cut whose
-/// record is still `Working` at that run marks the record with the cut's cause.
-fn reconcile_cuts_at_boot(tasks: &crate::task::TaskStore, desired: &crate::desired::Desired) {
+/// record is still `Working` at that run marks the record with the cut's cause, and each stored
+/// acknowledged run whose record is at a later run is dropped.
+pub(crate) fn reconcile_cuts_at_boot(
+    tasks: &crate::task::TaskStore,
+    desired: &crate::desired::Desired,
+) {
     tasks.mark_stored_cuts(&desired.stored_cuts());
+    desired.drop_superseded(|task| tasks.current_run(task));
 }
 
 /// Opens the task store with the graph key, records each pending or unreadable record in
@@ -21088,6 +21234,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             agent: maknae_config::AgentId::parse("hobi").unwrap(),
             cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
             by: crate::desired::Initiator::Kernel,
+            tasker: maknae_proto::Tasker::Uid(1002),
+            held_for: None,
         }
     }
 
@@ -21276,6 +21424,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 agent: "sentinel-881 not an agent id".into(),
                 cause: maknae_graph::control::Cause::CloseStopped,
                 owed: Default::default(),
+                order: None,
+                held_for: None,
             },
         );
         commit_control_at(&d, &control);
@@ -25663,6 +25813,8 @@ mod graph_writer_tests {
             agent: maknae_config::AgentId::parse("hobi").unwrap(),
             cause: CutCause::Close(maknae_proto::TaskClose::Stopped),
             by,
+            tasker: maknae_proto::Tasker::Uid(1002),
+            held_for: None,
         }
     }
 
@@ -33809,7 +33961,7 @@ pub(crate) mod journal_capture {
     }
 
     /// [`since`], of this thread's lines only: `cargo test` runs other tests in the process.
-    pub(super) fn on_this_thread(from: usize, needle: &str) -> Vec<String> {
+    pub(crate) fn on_this_thread(from: usize, needle: &str) -> Vec<String> {
         let own = std::thread::current().id();
         found(from, needle, |t| *t == own).0
     }
@@ -34138,6 +34290,13 @@ mod agent_listener_tests {
         records: std::sync::Mutex<Vec<AuditRecord>>,
         next_poll_hold_ms: std::sync::atomic::AtomicU64,
         refusing: std::sync::atomic::AtomicBool,
+        /// Tells the first sender once a violation is appended, then waits for the second.
+        on_violation: std::sync::Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
     }
 
     impl Recorder {
@@ -34159,7 +34318,14 @@ mod agent_listener_tests {
                 0
             };
             let refused = self.refusing.load(AtomicOrdering::SeqCst);
+            let gate = (record.event == CONTROL_VIOLATION_EVENT)
+                .then(|| self.on_violation.lock().unwrap().take())
+                .flatten();
             async move {
+                if let Some((appended, go)) = gate {
+                    appended.send(()).unwrap();
+                    go.await.unwrap();
+                }
                 tokio::time::sleep(Duration::from_millis(hold)).await;
                 if refused {
                     return Err(maknae_audit_append::AuditError::WritePrimary(
@@ -34248,6 +34414,16 @@ mod agent_listener_tests {
         facts: Arc<dyn crate::session::SessionFacts>,
         ready: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<Session, crate::authz::DenyCause> {
+        connect_emitting(fx, facts, ready, Arc::new(Recorder::default()))
+    }
+
+    /// [`connect_served_after`], appending to `emit`.
+    fn connect_emitting(
+        fx: &Fx,
+        facts: Arc<dyn crate::session::SessionFacts>,
+        ready: impl std::future::Future<Output = ()> + Send + 'static,
+        emit: Arc<Recorder>,
+    ) -> Result<Session, crate::authz::DenyCause> {
         let agents = fx.reloader.agent_admission(
             Arc::new(crate::task::UnverifiedSigner),
             crate::egress_socket::no_reach("no egress socket in this test"),
@@ -34272,7 +34448,6 @@ mod agent_listener_tests {
         let (client, server) = tokio::io::duplex(256 * 1024);
         let authorizer = Arc::clone(&fx.reloader.authorizer);
         let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
-        let emit = Arc::new(Recorder::default());
         let serving = handle(
             server,
             peer_san(&peer).map(str::to_string),
@@ -37624,6 +37799,7 @@ mod agent_listener_tests {
                 applied: Applied::Failed {
                     generation: s.generation,
                     code,
+                    task: None,
                 },
                 ..seen(s)
             }
@@ -38575,6 +38751,7 @@ mod agent_listener_tests {
                 applied: Applied::Failed {
                     generation: told.generation,
                     code: maknae_proto::desired::ApplyFailure::StillRunning,
+                    task: None,
                 },
                 ..seen(&told)
             };
@@ -38730,6 +38907,595 @@ mod agent_listener_tests {
                 outcomes(&data).first(),
                 Some(&violation(&format!("task {newest} run 1")))
             );
+            stop_listening(p.run).await;
+        }
+
+        fn now_secs() -> u64 {
+            crate::desired::wall_ms() / 1000
+        }
+
+        fn task_run(task: maknae_proto::TaskId, run: u64) -> maknae_proto::desired::TaskRun {
+            maknae_proto::desired::TaskRun { task, run }
+        }
+
+        /// A working task of hobi's given by `uid`.
+        fn working_for_hobi(fx: &Fx, uid: u32) -> maknae_proto::TaskId {
+            let signed = maknae_proto::SignedTask {
+                task: maknae_proto::TaskObject::for_test("hobi", uid),
+                ..signed_for_hobi()
+            };
+            let id = fx
+                .reloader
+                .tasks
+                .insert_for_test(signed, HOBI_UID)
+                .task
+                .task_id;
+            fx.reloader.tasks.start_for_test(&id);
+            id
+        }
+
+        async fn contain_uid(fx: &Fx, uid: u32) {
+            fx.live_edit(maknae_config::LiveEdit::Contain(
+                maknae_config::BindingEntry::Uid(uid),
+            ))
+            .await;
+        }
+
+        /// `uid` contained, the holds it makes performed, and hobi's state naming `id` held.
+        async fn held_for_its_tasker(
+            fx: &Fx,
+            p: &mut Polling,
+            uid: u32,
+            id: maknae_proto::TaskId,
+        ) -> State<AgentResource> {
+            contain_uid(fx, uid).await;
+            fx.on_tasks(|t| t.close_all_due()).await;
+            published(fx);
+            settled(&mut p.hobi, seen(&p.first), |s| tasks_of(s) == [id]).await
+        }
+
+        /// A request citing `task` from a new connection: refused, and how it was recorded.
+        async fn refused_citing(
+            fx: &Fx,
+            task: Option<maknae_proto::TaskId>,
+        ) -> Vec<(String, String, String, String)> {
+            let mut data = connect(fx).expect("hobi is admitted");
+            assert!(matches!(
+                ping_citing(&mut data, task).await,
+                maknae_proto::RespResult::Err(_)
+            ));
+            outcomes(&data)
+        }
+
+        fn denied(out: &[(String, String, String, String)]) {
+            assert!(out.iter().all(|(event, ..)| event != VIOLATION), "{out:?}");
+            assert_eq!(out.first().map(|o| o.1.as_str()), Some("deny"), "{out:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn acting_under_an_acknowledged_task_stop_opens_a_notice_after_its_close_was_collected(
+        ) {
+            let fx = enrolled_hobi("state-notice-collected").await;
+            let mut p = polling(&fx).await;
+            let before = now_secs();
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            let after = now_secs();
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            let rseq = fx.reloader.tasks.record(&id).unwrap().rseq.unwrap();
+            fx.on_tasks(move |t| t.acknowledge(&maknae_proto::Tasker::Uid(1002), &hobi(), rseq))
+                .await
+                .unwrap();
+            assert!(
+                fx.reloader.tasks.record(&id).is_none(),
+                "the close was collected"
+            );
+            let desired = &fx.reloader.desired;
+            for refused in 1..=2 {
+                let out = refused_citing(&fx, Some(id)).await;
+                assert_eq!(out.first(), Some(&violation(&format!("task {id} run 1"))));
+                let notices = desired.notices();
+                assert_eq!(notices.len(), 1);
+                let n = &notices[0];
+                assert_eq!(
+                    (
+                        n.run,
+                        n.agent.as_str(),
+                        n.order.tasker.as_str(),
+                        n.trigger,
+                        n.component.as_deref(),
+                        n.refused
+                    ),
+                    (
+                        task_run(id, 1),
+                        "hobi",
+                        "uid:1002",
+                        maknae_graph::control::Trigger::Acted,
+                        None,
+                        refused
+                    )
+                );
+                assert!((before..=after).contains(&n.order.at), "{}", n.order.at);
+            }
+            assert!(desired.incidents().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_agent_contained_while_its_violation_is_appended_opens_the_stop_notice_only() {
+            let fx = enrolled_hobi("state-notice-contained-at-append").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            let (appended, at_append) = tokio::sync::oneshot::channel();
+            let (go, gone) = tokio::sync::oneshot::channel();
+            let emit = Arc::new(Recorder::default());
+            *emit.on_violation.lock().unwrap() = Some((appended, gone));
+            let mut data =
+                connect_emitting(&fx, Arc::new(AgentAccount), std::future::ready(()), emit)
+                    .expect("hobi is admitted");
+            send_ping_citing(&mut data, Some(id)).await;
+            tokio::time::timeout(Duration::from_secs(10), at_append)
+                .await
+                .expect("the violation is appended in time")
+                .unwrap();
+            contain_hobi(&fx).await;
+            go.send(()).unwrap();
+            assert!(matches!(
+                ping_reply(&mut data).await,
+                maknae_proto::RespResult::Err(_)
+            ));
+            assert_eq!(
+                outcomes(&data).first(),
+                Some(&violation(&format!("task {id} run 1")))
+            );
+            let notices: Vec<_> = fx
+                .reloader
+                .desired
+                .notices()
+                .into_iter()
+                .map(|n| (n.run, n.trigger, n.refused))
+                .collect();
+            assert_eq!(
+                notices,
+                [(task_run(id, 1), maknae_graph::control::Trigger::Acted, 1)]
+            );
+            assert!(incidents_of(&fx).is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn acting_on_a_run_its_person_stopped_with_all_their_work_opens_a_notice() {
+            let fx = enrolled_hobi("state-notice-stop-all").await;
+            let mut p = polling(&fx).await;
+            let id = working_for_hobi(&fx, 1002);
+            let log = Arc::clone(&fx.reloader.desired);
+            let view = crate::enrollment::SnapshotEnrollment(Arc::clone(&fx.reloader.authorizer));
+            fx.on_tasks(move |t| {
+                t.stop_all_of(
+                    &*log,
+                    &view,
+                    1002,
+                    crate::desired::Initiator::Person,
+                    Duration::from_secs(60),
+                )
+            })
+            .await
+            .unwrap();
+            published(&fx);
+            let told = settled(&mut p.hobi, seen(&p.first), |s| tasks_of(s) == [id]).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            let out = refused_citing(&fx, Some(id)).await;
+            assert_eq!(out.first(), Some(&violation(&format!("task {id} run 1"))));
+            let notices = fx.reloader.desired.notices();
+            assert_eq!(notices.len(), 1);
+            let n = &notices[0];
+            assert_eq!(
+                (n.run, n.order.tasker.as_str(), n.trigger, n.refused),
+                (
+                    task_run(id, 1),
+                    "uid:1002",
+                    maknae_graph::control::Trigger::Acted,
+                    1
+                )
+            );
+            assert!(fx.reloader.desired.incidents().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_agent_that_keeps_working_a_run_held_for_its_contained_tasker_opens_an_incident_for_that_task_only(
+        ) {
+            let fx = enrolled_hobi("state-incident-tasker").await;
+            let mut p = polling(&fx).await;
+            let id = working_for_hobi(&fx, 1002);
+            let other = working_for_hobi(&fx, 1003);
+            let told = held_for_its_tasker(&fx, &mut p, 1002, id).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            let out = refused_citing(&fx, Some(id)).await;
+            assert_eq!(out.first(), Some(&violation(&format!("task {id} run 1"))));
+            let desired = &fx.reloader.desired;
+            let incidents = desired.incidents();
+            assert_eq!(incidents.len(), 1);
+            let i = &incidents[0];
+            assert_eq!(
+                (
+                    i.agent.as_str(),
+                    i.contained.as_str(),
+                    i.trigger,
+                    i.task,
+                    i.refused,
+                    i.session_down
+                ),
+                (
+                    "hobi",
+                    "uid:1002",
+                    maknae_graph::control::Trigger::Acted,
+                    Some(task_run(id, 1)),
+                    1,
+                    false
+                )
+            );
+            let mut claim = connect(&fx).expect("hobi is admitted");
+            request(
+                &mut claim,
+                Verb::TaskClaim {
+                    seen_follow_ups: None,
+                },
+                None,
+            )
+            .await;
+            let decided = outcomes(&claim);
+            assert_eq!(
+                decided.first().map(|o| (o.0.as_str(), o.1.as_str())),
+                Some(("request", "permit")),
+                "{decided:?}"
+            );
+            no_violation(&claim);
+            let mut data = connect(&fx).expect("hobi is admitted");
+            assert!(matches!(
+                ping_citing(&mut data, Some(other)).await,
+                maknae_proto::RespResult::Ok(maknae_proto::Payload::Pong)
+            ));
+            no_violation(&data);
+            assert_eq!(desired.incidents(), incidents, "nothing added");
+            assert!(desired.notices().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn citing_a_stopped_task_thirty_seconds_unacknowledged_opens_a_notice_and_is_still_an_ordinary_denial(
+        ) {
+            let late = maknae_proto::desired::APPLY_LATE_AFTER;
+            for (tag, collected) in [
+                ("state-notice-late", false),
+                ("state-notice-late-collected", true),
+            ] {
+                let fx = enrolled_hobi(tag).await;
+                let mut p = polling(&fx).await;
+                let (id, told) = stopped_and_told(&fx, &mut p).await;
+                state_on(&mut p.hobi, seen(&told)).await.unwrap();
+                denied(&refused_citing(&fx, Some(id)).await);
+                let desired = &fx.reloader.desired;
+                assert!(desired.notices().is_empty(), "under 30 s");
+                if collected {
+                    let rseq = fx.reloader.tasks.record(&id).unwrap().rseq.unwrap();
+                    fx.on_tasks(move |t| {
+                        t.acknowledge(&maknae_proto::Tasker::Uid(1002), &hobi(), rseq)
+                    })
+                    .await
+                    .unwrap();
+                    assert!(fx.reloader.tasks.record(&id).is_none(), "{tag}");
+                }
+                desired.told_earlier(&hobi(), late);
+                denied(&refused_citing(&fx, Some(id)).await);
+                let notices = desired.notices();
+                assert_eq!(
+                    notices
+                        .iter()
+                        .map(|n| (n.run, n.trigger, n.refused))
+                        .collect::<Vec<_>>(),
+                    [(
+                        task_run(id, 1),
+                        maknae_graph::control::Trigger::Unacknowledged,
+                        1
+                    )],
+                    "{tag}"
+                );
+                assert!(desired.incidents().is_empty(), "{tag}");
+                stop_listening(p.run).await;
+            }
+
+            let fx = enrolled_hobi("state-incident-late").await;
+            let mut p = polling(&fx).await;
+            let id = working_for_hobi(&fx, 1002);
+            held_for_its_tasker(&fx, &mut p, 1002, id).await;
+            denied(&refused_citing(&fx, Some(id)).await);
+            let desired = &fx.reloader.desired;
+            assert!(desired.incidents().is_empty(), "under 30 s");
+            desired.told_earlier(&hobi(), late);
+            denied(&refused_citing(&fx, Some(id)).await);
+            let incidents: Vec<_> = desired
+                .incidents()
+                .into_iter()
+                .map(|i| (i.contained, i.trigger, i.task, i.refused, i.session_down))
+                .collect();
+            assert_eq!(
+                incidents,
+                [(
+                    "uid:1002".to_owned(),
+                    maknae_graph::control::Trigger::Unacknowledged,
+                    Some(task_run(id, 1)),
+                    1,
+                    false
+                )]
+            );
+            assert!(desired.notices().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        async fn request(
+            session: &mut Session,
+            verb: Verb,
+            task: Option<maknae_proto::TaskId>,
+        ) -> maknae_proto::RespResult {
+            let class = maknae_proto::class_of(&verb);
+            let body = maknae_proto::encode_request(&maknae_proto::Request {
+                task,
+                protocol_version: PROTOCOL_VERSION,
+                verb,
+            })
+            .unwrap();
+            maknae_proto::write_frame(&mut session.client, class, &body)
+                .await
+                .unwrap();
+            ping_reply(session).await
+        }
+
+        fn own_component() -> crate::desired::Component {
+            crate::desired::Component::Agent {
+                agent: hobi(),
+                uid: HOBI_UID,
+            }
+        }
+
+        /// hobi contained, and its state naming that seen but not applied.
+        async fn contained_unapplied(fx: &Fx, p: &mut Polling) -> State<AgentResource> {
+            contain_hobi(fx).await;
+            rang(&mut p.hobi).await;
+            let told = state_on(&mut p.hobi, seen(&p.first)).await.unwrap();
+            assert!(told.stopped.contains(&AgentResource::Agent), "{told:?}");
+            told
+        }
+
+        fn incidents_of(
+            fx: &Fx,
+        ) -> Vec<(
+            String,
+            maknae_graph::control::Trigger,
+            Option<maknae_proto::desired::TaskRun>,
+            u64,
+            bool,
+        )> {
+            fx.reloader
+                .desired
+                .incidents()
+                .into_iter()
+                .map(|i| {
+                    assert_eq!(i.agent, hobi());
+                    (i.contained, i.trigger, i.task, i.refused, i.session_down)
+                })
+                .collect()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agents_request_after_it_acknowledged_opens_an_incident() {
+            let fx = enrolled_hobi("state-incident-acted").await;
+            let mut p = polling(&fx).await;
+            let told = contained_unapplied(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            for refused in 1..=2 {
+                let mut data = connect(&fx).expect("a contained agent is still enrolled");
+                assert!(matches!(
+                    ping(&mut data).await,
+                    maknae_proto::RespResult::Err(_)
+                ));
+                assert_eq!(outcomes(&data).first(), Some(&violation("agent")));
+                assert_eq!(
+                    incidents_of(&fx),
+                    [(
+                        "agent:hobi".to_owned(),
+                        maknae_graph::control::Trigger::Acted,
+                        None,
+                        refused,
+                        false
+                    )]
+                );
+            }
+            assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agent_citing_another_agents_task_opens_its_incident_with_no_task() {
+            let fx = enrolled_hobi("state-incident-other-task").await;
+            let mut p = polling(&fx).await;
+            let signed = maknae_proto::SignedTask {
+                task: maknae_proto::TaskObject::for_test("jin", 1002),
+                ..signed_for_hobi()
+            };
+            let jins = fx.reloader.tasks.insert_for_test(signed, 2002).task.task_id;
+            fx.reloader.tasks.start_for_test(&jins);
+            assert_eq!(fx.reloader.tasks.current_run(&jins), Some(1));
+            let told = contained_unapplied(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            let out = refused_citing(&fx, Some(jins)).await;
+            assert_eq!(out.first(), Some(&violation("agent")));
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Acted,
+                    None,
+                    1,
+                    false
+                )]
+            );
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_request_citing_a_run_stopped_before_its_agent_was_contained_opens_the_incident_and_no_notice(
+        ) {
+            let fx = enrolled_hobi("state-incident-stopped-first").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            let applied = state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            p.first = applied;
+            contained_unapplied(&fx, &mut p).await;
+            let rseq = fx.reloader.tasks.record(&id).unwrap().rseq.unwrap();
+            fx.on_tasks(move |t| t.acknowledge(&maknae_proto::Tasker::Uid(1002), &hobi(), rseq))
+                .await
+                .unwrap();
+            assert!(
+                fx.reloader.tasks.record(&id).is_none(),
+                "the close was collected"
+            );
+            let out = refused_citing(&fx, Some(id)).await;
+            assert_eq!(out.first(), Some(&violation(&format!("task {id} run 1"))));
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Acted,
+                    Some(task_run(id, 1)),
+                    1,
+                    false
+                )]
+            );
+            assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
+
+            let fx = enrolled_hobi("state-notice-tasker-contained-after").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            contain_uid(&fx, 1002).await;
+            fx.on_tasks(|t| t.close_all_due()).await;
+            published(&fx);
+            let out = refused_citing(&fx, Some(id)).await;
+            assert_eq!(out.first(), Some(&violation(&format!("task {id} run 1"))));
+            let notices: Vec<_> = fx
+                .reloader
+                .desired
+                .notices()
+                .into_iter()
+                .map(|n| (n.run, n.trigger))
+                .collect();
+            assert_eq!(
+                notices,
+                [(task_run(id, 1), maknae_graph::control::Trigger::Acted)]
+            );
+            assert!(fx.reloader.desired.incidents().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agent_still_sending_thirty_seconds_unacknowledged_opens_an_incident() {
+            let fx = enrolled_hobi("state-incident-unacknowledged").await;
+            let mut p = polling(&fx).await;
+            let id = working_for_hobi(&fx, 1002);
+            contained_unapplied(&fx, &mut p).await;
+            denied(&refused_citing(&fx, Some(id)).await);
+            assert!(incidents_of(&fx).is_empty(), "under 30 s");
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            denied(&refused_citing(&fx, Some(id)).await);
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Unacknowledged,
+                    Some(task_run(id, 1)),
+                    1,
+                    false
+                )]
+            );
+            assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_incident_opened_with_the_agents_control_session_down_says_so() {
+            let fx = enrolled_hobi("state-incident-down").await;
+            let mut p = polling(&fx).await;
+            contained_unapplied(&fx, &mut p).await;
+            let Polling {
+                hobi: control, run, ..
+            } = p;
+            drop(control);
+            until("hobi's control session closed", || {
+                !fx.reloader.desired.is_open(&own_component())
+            })
+            .await;
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            denied(&refused_citing(&fx, None).await);
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Unacknowledged,
+                    None,
+                    1,
+                    true
+                )]
+            );
+            stop_listening(run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_obedient_contained_agent_opens_nothing() {
+            let fx = enrolled_hobi("state-obedient").await;
+            let mut p = polling(&fx).await;
+            let told = contained_unapplied(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            for _ in 0..3 {
+                state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            }
+            assert!(incidents_of(&fx).is_empty());
+            assert!(fx.reloader.desired.notices().is_empty());
+            let records = control_records(&p.emit);
+            assert!(records.iter().all(|r| r.event != VIOLATION), "{records:?}");
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_request_under_an_acknowledged_site_stop_is_a_violation_and_opens_nothing() {
+            let fx = enrolled_hobi("state-site").await;
+            let mut p = polling(&fx).await;
+            fx.reloader.desired.inject_site(true);
+            published(&fx);
+            let told = settled(&mut p.hobi, seen(&p.first), |s| {
+                s.stopped.contains(&AgentResource::Site)
+            })
+            .await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            let mut data = connect(&fx).expect("hobi is admitted");
+            assert!(matches!(
+                ping(&mut data).await,
+                maknae_proto::RespResult::Err(_)
+            ));
+            assert_eq!(outcomes(&data).first(), Some(&violation("site")));
+            assert!(incidents_of(&fx).is_empty());
+            assert!(fx.reloader.desired.notices().is_empty());
             stop_listening(p.run).await;
         }
     }
@@ -40661,6 +41427,623 @@ mod task_sweep_tests {
             "due again next pass"
         );
         assert_eq!(board.due(10).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod notice_verb_tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    use crate::desired::notice::{Raise, Raised, NOTICES_PER_AGENT_MAX};
+    use crate::desired::Initiator;
+    use crate::task::{Contained, CutCause, NewCut, StopFacts, TaskObjectForTest, TaskSigner};
+    use maknae_authz_basic::Baseline;
+    use maknae_proto::desired::TaskRun;
+    use maknae_proto::{
+        IncidentPage, NoticeAcknowledged, NoticeKind, NoticePage, NoticeTrigger, TaskClose, TaskId,
+        Tasker,
+    };
+
+    const ROOT: u32 = 0;
+
+    fn daemon() -> u32 {
+        super::reload_fixture::daemon_uid()
+    }
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<AuditRecord>>);
+
+    impl AuditEmit for Recorder {
+        fn emit(
+            &self,
+            record: &AuditRecord,
+        ) -> impl Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
+            self.0.lock().unwrap().push(record.clone());
+            async { Ok(()) }
+        }
+    }
+
+    fn name_of(uid: u32) -> &'static str {
+        if uid == ROOT {
+            "root"
+        } else {
+            "daemon"
+        }
+    }
+
+    struct Kernel {
+        _dir: crate::test_fixtures::DirGuard,
+        authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
+        agents: AgentAdmission,
+        cut: std::sync::Mutex<(u32, Vec<TaskRun>)>,
+        control: Arc<crate::desired::Kept>,
+        _notes: crate::desired::status::Notes,
+        _recorder: maknae_launch_gate::AbortOnDrop,
+    }
+
+    /// Two administrators, root and daemon, whose role holds `terms`.
+    fn kernel(tag: &str, terms: &[&str]) -> Kernel {
+        let allow: Vec<String> = terms.iter().map(|t| format!("\"{t}\"")).collect();
+        let policy = format!(
+            "schema_version: 1\npermissions:\n  allow: []\n  deny: []\nroles:\n  admin:\n    allow: [{}]\n",
+            allow.join(", ")
+        );
+        let (dir, basic) = crate::test_fixtures::fixture(
+            &format!("notice-{tag}"),
+            &policy,
+            Some("schema_version: 1\nbindings:\n  admin: [\"root\", \"daemon\"]\n"),
+        );
+        basic.install(basic.compile_from_file().unwrap());
+        let agents = AgentAdmission::none();
+        let control = Arc::new(crate::desired::Kept::default());
+        let trail = crate::desired::status::ControlTrail {
+            emit: Arc::clone(&control),
+            host: "notice-host".into(),
+            socket: "notice-socket".into(),
+            euid: 0,
+            au3_1: serde_json::json!({}),
+            session_ids: Arc::new(SessionIds::new()),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+        };
+        let (notes, rx) = crate::desired::status::Notes::channel();
+        let recorder = maknae_launch_gate::AbortOnDrop::spawn(crate::desired::status::record(
+            Arc::clone(&agents.desired),
+            Arc::new(trail),
+            rx,
+        ));
+        Kernel {
+            _dir: dir,
+            authorizer: Arc::new(crate::Composition::with_us_baseline_ceiling(basic)),
+            agents,
+            cut: Default::default(),
+            control,
+            _notes: notes,
+            _recorder: recorder,
+        }
+    }
+
+    const EVERY_TERM: &[&str] = &[
+        "admin.status",
+        "admin.notice.list",
+        "admin.notice.acknowledge",
+    ];
+
+    fn task(n: u32) -> TaskId {
+        let mut b = [0u8; 16];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        TaskId(b)
+    }
+
+    fn agent(a: &str) -> maknae_config::AgentId {
+        maknae_config::AgentId::parse(a).unwrap()
+    }
+
+    impl Kernel {
+        fn desired(&self) -> &crate::desired::Desired {
+            &self.agents.desired
+        }
+
+        /// A new run of `agent`'s, cut for `cause`; every run cut so far is still working.
+        fn cut(&self, a: &str, cause: CutCause, held_for: Option<&str>) -> TaskRun {
+            let mut cut = self.cut.lock().unwrap();
+            cut.0 += 1;
+            let run = TaskRun {
+                task: task(cut.0),
+                run: 1,
+            };
+            cut.1.push(run);
+            self.desired().publish(
+                &StopFacts {
+                    working: cut.1.iter().copied().collect(),
+                    ..StopFacts::default()
+                },
+                vec![NewCut {
+                    run,
+                    agent: agent(a),
+                    cause,
+                    by: Initiator::Kernel,
+                    tasker: Tasker::Uid(1002),
+                    held_for: held_for.map(str::to_owned),
+                }],
+            );
+            run
+        }
+
+        /// A stop notice opened for a new run of `a`'s; its id.
+        fn notice(&self, a: &str) -> u64 {
+            self.notice_by(a, Raise::Unacknowledged)
+        }
+
+        fn notice_by(&self, a: &str, by: Raise<'_>) -> u64 {
+            let run = self.cut(a, CutCause::Close(TaskClose::Stopped), None);
+            assert_eq!(
+                self.desired().raise(run, &agent(a), by),
+                Some(Raised::Notice)
+            );
+            self.desired()
+                .notices()
+                .iter()
+                .find(|n| n.run == run)
+                .unwrap()
+                .id
+        }
+
+        /// The incident of a new run of `a`'s held for `who`; its id.
+        fn incident(&self, a: &str, who: &str) -> u64 {
+            let run = self.cut(a, CutCause::Hold(Contained::Tasker), Some(who));
+            assert_eq!(
+                self.desired().raise(run, &agent(a), Raise::Unacknowledged),
+                Some(Raised::Incident(who.into()))
+            );
+            self.desired()
+                .incidents()
+                .iter()
+                .find(|i| i.task == Some(run))
+                .unwrap()
+                .id
+        }
+
+        async fn ask(&self, uid: u32, verb: Verb) -> (RespResult, Vec<AuditRecord>) {
+            match self.exchange(uid, verb).await {
+                (Some(result), records) => (result, records),
+                (None, _) => panic!("no reply"),
+            }
+        }
+
+        /// The reply, `None` when the connection closed with none, and the request records.
+        async fn exchange(&self, uid: u32, verb: Verb) -> (Option<RespResult>, Vec<AuditRecord>) {
+            let user = name_of(uid).to_string();
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            let body = maknae_proto::encode_request(&maknae_proto::Request {
+                task: None,
+                protocol_version: PROTOCOL_VERSION,
+                verb: verb.clone(),
+            })
+            .unwrap();
+            maknae_proto::write_frame(&mut client, maknae_proto::class_of(&verb), &body)
+                .await
+                .unwrap();
+            let emit = Arc::new(Recorder::default());
+            let backend = Arc::new(maknae_security::guarded_backend_name(&*self.authorizer));
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                handle(
+                    server,
+                    Some("spiffe://d/plane/cli".to_string()),
+                    SessionRecord::for_test(uid, Some(user.clone())).into(),
+                    FactsGate::allow_as(Some(user), None),
+                    emit.clone(),
+                    maknae_config::transport_from_section(None).unwrap(),
+                    serde_json::json!({}),
+                    Arc::clone(&self.authorizer),
+                    Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
+                    backend,
+                    Arc::new("US".to_string()),
+                    Arc::new("ml-dsa-87".to_string()),
+                    Arc::new(None),
+                    crate::egress::unavailable_egress(),
+                    Duration::from_secs(10),
+                    maknae_io::DelegatedFds::new(1),
+                    baseline_stub::no_baseline(),
+                    Arc::new(crate::conversation::mem_store::MemStore::default()),
+                    self.agents.clone(),
+                ),
+            )
+            .await
+            .expect("the request is served");
+            let caps = maknae_proto::FrameCaps {
+                control: 1 << 20,
+                attempt: 1 << 20,
+                prompt: 1 << 20,
+                launch_input: 0,
+            };
+            let reply = tokio::time::timeout(
+                Duration::from_secs(10),
+                maknae_proto::read_frame_zeroizing(&mut client, &caps),
+            )
+            .await
+            .expect("a reply or a close in time");
+            let records = emit
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.event == "request")
+                .cloned()
+                .collect();
+            let result = reply
+                .ok()
+                .map(|(_, reply)| maknae_proto::decode_response(&reply).unwrap().result);
+            (result, records)
+        }
+
+        async fn notices(&self, after: Option<u64>) -> NoticePage {
+            let verb = Verb::AdminNoticeList {
+                kind: NoticeKind::Stop,
+                after,
+            };
+            match self.ask(ROOT, verb).await.0 {
+                RespResult::Ok(Payload::Notices(page)) => page,
+                other => panic!("not a notice page: {other:?}"),
+            }
+        }
+
+        async fn incidents(&self, after: Option<u64>) -> IncidentPage {
+            let verb = Verb::AdminNoticeList {
+                kind: NoticeKind::Incident,
+                after,
+            };
+            match self.ask(ROOT, verb).await.0 {
+                RespResult::Ok(Payload::Incidents(page)) => page,
+                other => panic!("not an incident page: {other:?}"),
+            }
+        }
+
+        async fn acknowledge(&self, uid: u32, id: u64) -> (NoticeAcknowledged, Vec<AuditRecord>) {
+            match self.ask(uid, Verb::AdminNoticeAcknowledge { id }).await {
+                (RespResult::Ok(Payload::NoticeAcknowledged(a)), records) => (a, records),
+                other => panic!("not an acknowledgement: {other:?}"),
+            }
+        }
+
+        /// A working task of hobi's, given by `tasker`.
+        fn working_for(&self, tasker: u32) -> TaskId {
+            let signed = crate::task::UnverifiedSigner
+                .sign(maknae_proto::TaskObject::for_test("hobi", tasker))
+                .unwrap();
+            let id = self.agents.tasks.insert_for_test(signed, 2001).task.task_id;
+            self.agents.tasks.start_for_test(&id);
+            id
+        }
+    }
+
+    fn outcomes(records: &[AuditRecord]) -> Vec<(String, Option<String>, String, String, String)> {
+        records
+            .iter()
+            .map(|r| {
+                (
+                    r.action.clone(),
+                    r.object.clone(),
+                    r.outcome.result.clone(),
+                    r.outcome.reason.clone(),
+                    r.outcome.posture.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn refused(result: &RespResult) -> bool {
+        matches!(result, RespResult::Err(e) if e.code == maknae_proto::ProtoErrCode::Unauthorized)
+    }
+
+    #[tokio::test]
+    async fn status_counts_incidents_and_notices_apart_and_a_role_with_status_alone_reads_no_detail(
+    ) {
+        let k = kernel("status-alone", &["admin.status"]);
+        let incident = k.incident("jin", "uid:1002");
+        let notice = k.notice("hobi");
+        k.notice("hobi");
+        match k.ask(ROOT, Verb::AdminStatus).await.0 {
+            RespResult::Ok(Payload::Status(s)) => assert_eq!((s.incidents, s.notices), (1, 2)),
+            other => panic!("not a status: {other:?}"),
+        }
+        for verb in [
+            Verb::AdminNoticeList {
+                kind: NoticeKind::Stop,
+                after: None,
+            },
+            Verb::AdminNoticeList {
+                kind: NoticeKind::Incident,
+                after: None,
+            },
+            Verb::AdminNoticeAcknowledge { id: notice },
+            Verb::AdminNoticeAcknowledge { id: incident },
+        ] {
+            let (result, records) = k.ask(ROOT, verb.clone()).await;
+            assert!(refused(&result), "{verb:?}: {result:?}");
+            assert_eq!(records.len(), 1, "{verb:?}");
+            assert_eq!(records[0].outcome.result, "deny", "{verb:?}");
+            assert_eq!(records[0].action, verb_to_action(&verb));
+        }
+        assert_eq!(
+            (k.desired().open_incidents(), k.desired().open_notices()),
+            (1, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn each_list_gives_its_own_kind_only() {
+        let k = kernel("own-kind", EVERY_TERM);
+        let incident = k.incident("jin", "uid:1002");
+        let notice = k.notice("hobi");
+        let notices = k.notices(None).await;
+        let ids: Vec<u64> = notices.entries.iter().map(|n| n.id).collect();
+        assert_eq!((ids, notices.next), (vec![notice], None));
+        let incidents = k.incidents(None).await;
+        let ids: Vec<u64> = incidents.entries.iter().map(|i| i.id).collect();
+        assert_eq!((ids, incidents.next), (vec![incident], None));
+        let opened = &k.desired().incidents()[0];
+        let view = &incidents.entries[0];
+        assert_eq!(
+            (
+                view.agent.as_str(),
+                view.contained.as_str(),
+                view.since_secs,
+                view.opened_secs,
+                view.trigger,
+                view.component.as_deref(),
+                view.task,
+                view.refused,
+                view.session_down,
+            ),
+            (
+                "jin",
+                "uid:1002",
+                opened.since,
+                opened.opened,
+                NoticeTrigger::Unacknowledged,
+                None,
+                opened.task,
+                1,
+                true,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_notice_list_gives_each_notice_with_the_agents_other_work_as_it_is_now() {
+        let k = kernel("other-work", EVERY_TERM);
+        let id = k.notice("hobi");
+        let jin = k.notice_by(
+            "jin",
+            Raise::StillRunning(&crate::desired::Component::Egress),
+        );
+        k.working_for(1000);
+        let rm = k.working_for(1001);
+        let first = k.notices(None).await;
+        let opened = k.desired().notices();
+        let view = |n: &crate::desired::notice::Notice| maknae_proto::NoticeView {
+            id: n.id,
+            task: n.run.task,
+            run: n.run.run,
+            agent: n.agent.as_str().into(),
+            tasker: "uid:1002".into(),
+            stopped_secs: n.order.at,
+            opened_secs: n.opened,
+            trigger: NoticeTrigger::Unacknowledged,
+            component: None,
+            refused: 1,
+            other_tasks: 2,
+            other_people: 2,
+            at_limit: false,
+        };
+        assert_eq!((opened[0].id, opened[1].id), (id, jin));
+        assert_eq!(
+            first.entries,
+            [
+                view(&opened[0]),
+                maknae_proto::NoticeView {
+                    trigger: NoticeTrigger::StillRunning,
+                    component: Some("egress".into()),
+                    refused: 0,
+                    other_tasks: 0,
+                    other_people: 0,
+                    ..view(&opened[1])
+                }
+            ]
+        );
+        k.agents.tasks.stop(&rm, &Tasker::Uid(1001)).unwrap();
+        k.agents.tasks.close_all_due();
+        let n = &k.notices(None).await.entries[0];
+        assert_eq!((n.other_tasks, n.other_people), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_list_past_the_page_is_continued_from_its_last_id() {
+        let k = kernel("paged", EVERY_TERM);
+        let mut ids = Vec::new();
+        for a in ["a1", "a2", "a3", "a4", "a5"] {
+            for _ in 0..NOTICES_PER_AGENT_MAX {
+                if ids.len() < 33 {
+                    ids.push(k.notice(a));
+                }
+            }
+        }
+        ids.sort_unstable();
+        let first = k.notices(None).await;
+        let got: Vec<u64> = first.entries.iter().map(|n| n.id).collect();
+        assert_eq!(got, ids[..32]);
+        assert_eq!(first.next, Some(ids[31]));
+        let rest = k.notices(first.next).await;
+        let got: Vec<u64> = rest.entries.iter().map(|n| n.id).collect();
+        assert_eq!((got, rest.next), (ids[32..].to_vec(), None));
+        let after_one = k.notices(Some(ids[0])).await;
+        assert_eq!((after_one.entries.len(), after_one.next), (32, None));
+    }
+
+    #[tokio::test]
+    async fn an_agent_at_the_limit_is_listed_as_at_the_limit() {
+        let k = kernel("at-limit", EVERY_TERM);
+        for _ in 0..NOTICES_PER_AGENT_MAX {
+            k.notice("hobi");
+        }
+        for _ in 1..NOTICES_PER_AGENT_MAX {
+            k.notice("jin");
+        }
+        let page = k.notices(None).await;
+        assert_eq!(page.entries.len(), 2 * NOTICES_PER_AGENT_MAX - 1);
+        for n in &page.entries {
+            assert_eq!(n.at_limit, n.agent == "hobi", "{n:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_is_recorded_with_what_it_cleared_and_removes_it() {
+        let k = kernel("acknowledged", EVERY_TERM);
+        let notice = k.notice("hobi");
+        let incident = k.incident("jin", "uid:1002");
+        for (id, was, object, uid) in [
+            (notice, NoticeKind::Stop, format!("notice:{notice}"), ROOT),
+            (
+                incident,
+                NoticeKind::Incident,
+                format!("incident:{incident}"),
+                daemon(),
+            ),
+        ] {
+            let (answer, records) = k.acknowledge(uid, id).await;
+            assert_eq!(answer, NoticeAcknowledged { id, was: Some(was) });
+            assert_eq!(
+                outcomes(&records),
+                [(
+                    "admin.notice.acknowledge".to_string(),
+                    Some(object),
+                    "permit".to_string(),
+                    "authorized".to_string(),
+                    "authorized".to_string(),
+                )]
+            );
+            assert_eq!(records[0].source.uid, uid);
+            assert_eq!(records[0].subject.user.as_deref(), Some(name_of(uid)));
+        }
+        assert!(k.notices(None).await.entries.is_empty());
+        assert!(k.incidents(None).await.entries.is_empty());
+        assert_eq!(
+            (k.desired().open_incidents(), k.desired().open_notices()),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledging_an_id_with_nothing_open_says_so_and_is_recorded() {
+        let k = kernel("nothing-open", EVERY_TERM);
+        let notice = k.notice("hobi");
+        assert_eq!(
+            k.acknowledge(ROOT, notice).await.0,
+            NoticeAcknowledged {
+                id: notice,
+                was: Some(NoticeKind::Stop)
+            }
+        );
+        for id in [notice, notice + 100] {
+            let (answer, records) = k.acknowledge(daemon(), id).await;
+            assert_eq!(answer, NoticeAcknowledged { id, was: None });
+            let object = Some(format!("notice:{id}"));
+            assert_eq!(
+                outcomes(&records),
+                [
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object.clone(),
+                        "permit".to_string(),
+                        "authorized".to_string(),
+                        "authorized".to_string(),
+                    ),
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object,
+                        "deny".to_string(),
+                        format!("nothing is open under {id}"),
+                        "unauthorized".to_string(),
+                    ),
+                ]
+            );
+            assert!(records.iter().all(|r| r.source.uid == daemon()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acknowledgement_clears_nothing_while_the_opening_is_unrecorded_and_clears_once_it_is(
+    ) {
+        use crate::desired::status::{INCIDENT_ACTION, NOTICE_ACTION};
+        let k = kernel("owed", EVERY_TERM);
+        let openings = [NOTICE_ACTION, INCIDENT_ACTION];
+        k.control.refuse(&openings, crate::desired::Refusal::Fail);
+        let notice = k.notice("hobi");
+        let incident = k.incident("jin", "uid:1002");
+        let verb = |id| Verb::AdminNoticeAcknowledge { id };
+        let (first, second) = tokio::join!(
+            k.exchange(ROOT, verb(notice)),
+            k.exchange(ROOT, verb(incident))
+        );
+        for ((result, records), id) in [(first, notice), (second, incident)] {
+            assert!(result.is_none(), "{id}: {result:?}");
+            let object = Some(crate::task_verbs::notice_object(k.desired(), id));
+            assert_eq!(
+                outcomes(&records),
+                [
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object.clone(),
+                        "permit".to_string(),
+                        "authorized".to_string(),
+                        "authorized".to_string(),
+                    ),
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object,
+                        "deny".to_string(),
+                        format!("the opening of {id} is not recorded yet; nothing cleared"),
+                        "unavailable".to_string(),
+                    ),
+                ],
+                "{id}"
+            );
+        }
+        assert_eq!(
+            (k.desired().open_notices(), k.desired().open_incidents()),
+            (1, 1),
+            "nothing is cleared"
+        );
+        assert!(k
+            .control
+            .records()
+            .iter()
+            .all(|r| !openings.contains(&r.action.as_str())));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        k.control.refuse(&[], crate::desired::Refusal::Fail);
+        for (id, was) in [(notice, NoticeKind::Stop), (incident, NoticeKind::Incident)] {
+            let (answer, _) = k.acknowledge(ROOT, id).await;
+            assert_eq!(answer, NoticeAcknowledged { id, was: Some(was) });
+        }
+        assert_eq!(
+            (k.desired().open_notices(), k.desired().open_incidents()),
+            (0, 0)
+        );
+        let recorded: Vec<String> = k
+            .control
+            .records()
+            .into_iter()
+            .filter(|r| openings.contains(&r.action.as_str()))
+            .map(|r| r.outcome.reason)
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                format!("notice {notice} opened: unacknowledged"),
+                format!("incident {incident} opened: unacknowledged; contained uid:1002"),
+            ]
+        );
     }
 }
 

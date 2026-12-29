@@ -7,26 +7,27 @@ use std::time::Duration;
 
 use maknae_config::AgentId;
 use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
-use maknae_proto::TaskId;
+use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::enrollment::EnrollmentView;
-use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
+use crate::task::{Contained, CutCause, CutLog, NewCut, StopFacts, TaskStore};
 use crate::task_store::StoreError;
 
 #[cfg(any(test, feature = "test-support"))]
 mod for_test;
 pub(crate) mod guard;
 pub(crate) mod link;
+pub(crate) mod notice;
 mod project;
 pub(crate) mod status;
 mod store;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use for_test::{
-    control_for_test, follow_once, order_endpoint, plane_endpoint, ControlForTest, Kept,
+    control_for_test, follow_once, order_endpoint, plane_endpoint, ControlForTest, Kept, Refusal,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use link::{StandingDial, StandingIo};
@@ -150,6 +151,33 @@ pub struct Cut {
     pub agent: AgentId,
     pub cause: CutCause,
     pub owed: BTreeSet<Component>,
+    pub order: Option<Order>,
+    /// For a hold, who is contained.
+    pub held_for: Option<String>,
+    /// Per component routed this cut, the generation since which its content has covered the
+    /// cut without a break, or `None` while it does not; in memory only.
+    pub told: BTreeMap<Component, Option<u64>>,
+}
+
+/// The tasker of a run stopped or held by order, and when it was cut, in unix seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    pub tasker: String,
+    pub at: u64,
+}
+
+fn ordered(cause: CutCause) -> bool {
+    match cause {
+        CutCause::Close(TaskClose::Stopped)
+        | CutCause::Close(TaskClose::Dropped)
+        | CutCause::Close(TaskClose::ParentEnded)
+        | CutCause::Hold(Contained::Tasker)
+        | CutCause::Hold(Contained::Root)
+        | CutCause::Hold(Contained::Agent) => true,
+        CutCause::Close(TaskClose::AgentGone)
+        | CutCause::Close(TaskClose::AgentLost)
+        | CutCause::Close(TaskClose::Withdrawn) => false,
+    }
 }
 
 /// A component owed too many cuts for one agent: it is sent that agent whole instead.
@@ -290,17 +318,48 @@ impl Published {
     }
 }
 
-/// What an agent has acknowledged applying, in this kernel run, of what is still in force,
-/// each with when the kernel first took its acknowledgement.
+/// What an agent has acknowledged applying of what is still in force, each with when the kernel
+/// first took its acknowledgement; a run loaded at open is taken at the open.
 #[derive(Default)]
 struct AckedStops {
     site: Option<Instant>,
     agent: Option<Instant>,
-    runs: VecDeque<(TaskRun, Instant)>,
+    runs: VecDeque<AckedRun>,
+    /// The highest `seq` taken.
+    seq: u64,
+    /// When each task run in the agent's published content first appeared there, this kernel run.
+    told: BTreeMap<TaskRun, Instant>,
+}
+
+struct AckedRun {
+    run: TaskRun,
+    /// The agent's count of acknowledged runs when this one was taken.
+    seq: u64,
+    order: Option<Order>,
+    /// The cause of the cut of exactly this run, when the kernel held one.
+    cause: Option<CutCause>,
+    held_for: Option<String>,
+    at: Instant,
+}
+
+/// An agent held contained: since when, in unix seconds, kept through a restart; when this
+/// kernel run first published that to the agent; and, per component told of its work, the
+/// generation first published to it this run that stops the agent whole.
+struct Containment {
+    /// Distinct for each containment this kernel run.
+    number: u64,
+    since: u64,
+    issued: Option<Instant>,
+    told: BTreeMap<Component, u64>,
 }
 
 impl AckedStops {
-    fn remember(&mut self, set: &BTreeSet<AgentResource>, at: Instant) {
+    fn remember(
+        &mut self,
+        set: &BTreeSet<AgentResource>,
+        cuts: &BTreeMap<TaskId, Cut>,
+        at: Instant,
+    ) {
         self.site = set
             .contains(&AgentResource::Site)
             .then_some(self.site.unwrap_or(at));
@@ -311,17 +370,34 @@ impl AckedStops {
             let AgentResource::Task(run) = r else {
                 continue;
             };
-            match self.runs.iter().position(|(kept, _)| kept.task == run.task) {
-                Some(i) if self.runs[i].0.run >= run.run => continue,
+            let cut = cuts.get(&run.task).filter(|c| c.run == *run);
+            match self.runs.iter().position(|kept| kept.run.task == run.task) {
+                Some(i) if self.runs[i].run == *run => {
+                    let kept = &mut self.runs[i];
+                    if let (None, Some(c)) = (kept.cause, cut) {
+                        (kept.order, kept.cause) = (c.order.clone(), Some(c.cause));
+                        kept.held_for = c.held_for.clone();
+                    }
+                    continue;
+                }
+                Some(i) if self.runs[i].run.run > run.run => continue,
                 Some(i) => {
                     self.runs.remove(i);
                 }
                 None => {}
             }
-            if self.runs.len() == ACKED_RUNS_MAX {
+            while self.runs.len() >= ACKED_RUNS_MAX {
                 self.runs.pop_front();
             }
-            self.runs.push_back((*run, at));
+            self.seq = self.seq.saturating_add(1);
+            self.runs.push_back(AckedRun {
+                run: *run,
+                seq: self.seq,
+                order: cut.and_then(|c| c.order.clone()),
+                cause: cut.map(|c| c.cause),
+                held_for: cut.and_then(|c| c.held_for.clone()),
+                at,
+            });
         }
     }
 
@@ -331,6 +407,16 @@ impl AckedStops {
         }
         if !set.contains(&AgentResource::Agent) {
             self.agent = None;
+        }
+    }
+
+    fn told(&mut self, set: &BTreeSet<AgentResource>, at: Instant) {
+        self.told
+            .retain(|run, _| set.contains(&AgentResource::Task(*run)));
+        for r in set {
+            if let AgentResource::Task(run) = r {
+                self.told.entry(*run).or_insert(at);
+            }
         }
     }
 }
@@ -375,6 +461,14 @@ struct Inner {
     work_version: u64,
     /// The last session token handed out.
     sessions: u64,
+    /// The last containment number handed out.
+    containments: u64,
+    notices: BTreeMap<u64, notice::Notice>,
+    /// Each agent the facts hold contained.
+    contained: BTreeMap<AgentId, Containment>,
+    /// Since when each agent was contained, as stored, until a pass has read the facts.
+    contained_stored: BTreeMap<AgentId, u64>,
+    incidents: BTreeMap<u64, notice::Incident>,
 }
 
 impl Inner {
@@ -412,6 +506,12 @@ impl Inner {
             agent: new.agent.clone(),
             cause: new.cause,
             owed,
+            order: ordered(new.cause).then(|| Order {
+                tasker: maknae_proto::tasker_text(&new.tasker),
+                at: wall_ms() / 1000,
+            }),
+            held_for: new.held_for.clone(),
+            told: BTreeMap::new(),
         };
         self.cuts.insert(new.run.task, cut);
         self.changed();
@@ -469,9 +569,9 @@ impl Inner {
         let work: BTreeMap<u32, u64> = self.work.iter().map(|(u, e)| (*u, e.through)).collect();
         let next = project(&self.facts, cuts, &self.backlog, &work, c);
         if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &next) {
-            if let Some(acked) = self.acked.get_mut(a) {
-                acked.lifted(set);
-            }
+            let acked = self.acked.entry(a.clone()).or_default();
+            acked.lifted(set);
+            acked.told(set, Instant::now());
         }
         self.published(epoch, c);
         let change = self
@@ -492,7 +592,91 @@ impl Inner {
             gather(&mut u.added, &change.added);
             gather(&mut u.removed, &change.removed);
         }
+        self.told(c);
+        self.told_cuts(c, change.is_some());
         change
+    }
+
+    /// Keeps on each cut routed to `c` the generation since which `c`'s content has covered
+    /// it, judging again only a cut new to `c` unless the content `changed`.
+    fn told_cuts(&mut self, c: &Component, changed: bool) {
+        let Inner {
+            cuts, published, ..
+        } = self;
+        let Some(p) = published.get(c) else {
+            return;
+        };
+        let mut covers = p.content.covers_each();
+        for cut in cuts
+            .values_mut()
+            .filter(|cut| project::routes_agent(c, &cut.agent))
+        {
+            if !changed && cut.told.contains_key(c) {
+                continue;
+            }
+            let covered = covers(cut);
+            let told = cut.told.entry(c.clone()).or_insert(None);
+            *told = covered.then(|| told.unwrap_or(p.generation));
+        }
+    }
+
+    /// Keeps one containment for each agent the facts hold contained, stamped when first seen.
+    fn contain(&mut self) {
+        let Inner {
+            contained,
+            contained_stored,
+            containments,
+            facts,
+            ..
+        } = self;
+        let before = contained.len();
+        contained.retain(|a, _| facts.contained.contains(a));
+        let mut moved = contained.len() != before;
+        for a in &facts.contained {
+            if contained.contains_key(a) {
+                continue;
+            }
+            let since = contained_stored.remove(a).unwrap_or_else(|| {
+                moved = true;
+                wall_ms() / 1000
+            });
+            *containments += 1;
+            let k = Containment {
+                number: *containments,
+                since,
+                issued: None,
+                told: BTreeMap::new(),
+            };
+            contained.insert(a.clone(), k);
+        }
+        moved |= !contained_stored.is_empty();
+        contained_stored.clear();
+        if moved {
+            self.changed();
+        }
+    }
+
+    /// For each agent held contained whose work `c` is told of, the generation at which `c` was
+    /// first published since, which stops it whole as the facts hold it in `agents` too; for the
+    /// agent's own component, when.
+    fn told(&mut self, c: &Component) {
+        let Inner {
+            contained,
+            published,
+            ..
+        } = self;
+        let Some(p) = published.get(c) else {
+            return;
+        };
+        for (a, k) in contained
+            .iter_mut()
+            .filter(|(a, _)| project::routes_agent(c, a))
+        {
+            k.told.entry(c.clone()).or_insert(p.generation);
+            if matches!(c, Component::Agent { agent, .. } if agent == a) {
+                k.issued.get_or_insert_with(Instant::now);
+            }
+        }
     }
 
     fn unrecorded_as_is(&mut self, epoch: u64, c: &Component) {
@@ -588,6 +772,10 @@ pub struct Desired {
     unsaved: tokio::sync::Notify,
     changed: tokio::sync::Notify,
     applied: tokio::sync::Notify,
+    /// Rung when an acknowledgement waits on an opening not yet recorded.
+    asked: tokio::sync::Notify,
+    /// Rung when an opening is marked recorded.
+    marked: tokio::sync::Notify,
     status: Arc<Status>,
     site: std::sync::atomic::AtomicBool,
 }
@@ -597,6 +785,30 @@ impl Desired {
     /// the open.
     pub(crate) fn open(store: Box<dyn ControlStore>, epoch: u64) -> Result<Self, StoreError> {
         let loaded = store.load()?;
+        let now = Instant::now();
+        let acked = loaded
+            .acked
+            .into_iter()
+            .map(|(a, runs)| {
+                let runs = runs
+                    .into_iter()
+                    .map(|r| AckedRun {
+                        run: r.run,
+                        seq: r.seq,
+                        order: r.order,
+                        cause: r.cause,
+                        held_for: r.held_for,
+                        at: now,
+                    })
+                    .collect::<VecDeque<_>>();
+                let stops = AckedStops {
+                    seq: runs.back().map_or(0, |r| r.seq),
+                    runs,
+                    ..AckedStops::default()
+                };
+                (a, stops)
+            })
+            .collect();
         let mut inner = Inner {
             held: loaded.held,
             cuts: loaded.cuts,
@@ -606,8 +818,17 @@ impl Desired {
             stored: loaded.components,
             work: loaded.work,
             since: loaded.revision,
+            acked,
+            notices: loaded.notices,
+            incidents: loaded.incidents,
             ..Inner::default()
         };
+        for (c, s) in &inner.stored {
+            let (Component::Agent { agent, .. }, Some(since)) = (c, s.contained_since) else {
+                continue;
+            };
+            inner.contained_stored.insert(agent.clone(), since);
+        }
         let stored: Vec<Component> = inner.stored.keys().cloned().collect();
         for c in &stored {
             inner.published(epoch, c);
@@ -623,6 +844,8 @@ impl Desired {
             unsaved: tokio::sync::Notify::new(),
             changed: tokio::sync::Notify::new(),
             applied: tokio::sync::Notify::new(),
+            asked: tokio::sync::Notify::new(),
+            marked: tokio::sync::Notify::new(),
             status: Arc::default(),
             site: std::sync::atomic::AtomicBool::new(false),
         })
@@ -819,6 +1042,7 @@ impl Desired {
             for c in &dropped {
                 for cut in inner.cuts.values_mut() {
                     cut.owed.remove(c);
+                    cut.told.remove(c);
                 }
                 for e in inner.work.values_mut() {
                     e.owed.remove(c);
@@ -826,6 +1050,9 @@ impl Desired {
                 inner.backlog.0.retain(|(b, _)| b != c);
                 if let Component::Agent { agent: a, .. } = c {
                     inner.acked.remove(a);
+                }
+                for k in inner.contained.values_mut() {
+                    k.told.remove(c);
                 }
             }
             for c in &added {
@@ -902,6 +1129,7 @@ impl Desired {
                 inner.changed();
             }
             inner.facts = facts;
+            inner.contain();
             let changes = inner.publish_held(self.epoch);
             let kernel = inner.kernel();
             self.kernel.send_if_modified(|k| {
@@ -1107,7 +1335,8 @@ impl Desired {
                 if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &content) {
                     if inner.held.contains(c) {
                         let at = Instant::now();
-                        inner.acked.entry(a.clone()).or_default().remember(set, at);
+                        let Inner { acked, cuts, .. } = &mut *inner;
+                        acked.entry(a.clone()).or_default().remember(set, cuts, at);
                     }
                 }
                 let mut n = 0;
@@ -1207,14 +1436,53 @@ impl Desired {
             return Some(AgentResource::Agent);
         }
         let cited = cited?;
-        let (run, _) = acked
+        let run = &acked
             .runs
             .iter()
-            .find(|(r, at)| r.task == cited && by_then(at))?;
+            .find(|r| r.run.task == cited && by_then(&r.at))?
+            .run;
         let cut = inner.cuts.get(&cited).map(|c| c.run.run);
         match current_run.max(cut) {
             Some(later) if later > run.run => None,
             Some(_) | None => Some(AgentResource::Task(*run)),
+        }
+    }
+
+    /// Drops each acknowledged run whose task is now at a later run.
+    pub(crate) fn drop_superseded(&self, current_run: impl Fn(&TaskId) -> Option<u64>) {
+        {
+            let mut inner = self.lock();
+            let mut dropped = false;
+            for acked in inner.acked.values_mut() {
+                let before = acked.runs.len();
+                acked
+                    .runs
+                    .retain(|r| current_run(&r.run.task).is_none_or(|now| now <= r.run.run));
+                dropped |= acked.runs.len() != before;
+            }
+            if !dropped {
+                return;
+            }
+            inner.changed();
+        }
+        self.unsaved.notify_one();
+    }
+
+    /// Moves back by `by` when this run told `agent` of each of its task runs and of its
+    /// containment.
+    #[cfg(test)]
+    pub(crate) fn told_earlier(&self, agent: &AgentId, by: Duration) {
+        let mut inner = self.lock();
+        let back = |at: &mut Instant| *at = at.checked_sub(by).expect("a clock past `by`");
+        if let Some(acked) = inner.acked.get_mut(agent) {
+            acked.told.values_mut().for_each(back);
+        }
+        if let Some(at) = inner
+            .contained
+            .get_mut(agent)
+            .and_then(|k| k.issued.as_mut())
+        {
+            back(at);
         }
     }
 
@@ -1342,9 +1610,19 @@ impl CutLog for Desired {
     /// A report is taken only while its run works, so every stop of `task` that `agent`
     /// acknowledged was of an earlier run.
     fn reported(&self, agent: &AgentId, task: TaskId) {
-        if let Some(acked) = self.lock().acked.get_mut(agent) {
-            acked.runs.retain(|(r, _)| r.task != task);
+        {
+            let mut inner = self.lock();
+            let Some(acked) = inner.acked.get_mut(agent) else {
+                return;
+            };
+            let before = acked.runs.len();
+            acked.runs.retain(|r| r.run.task != task);
+            if acked.runs.len() == before {
+                return;
+            }
+            inner.changed();
         }
+        self.unsaved.notify_one();
     }
 
     fn stops_person(&self, uid: u32, since: u64) -> bool {
@@ -1378,9 +1656,22 @@ impl ControlSource for Desired {
                 .published
                 .iter()
                 .map(|(c, p)| {
+                    let contained_since = match c {
+                        Component::Agent { agent, .. } => inner
+                            .contained
+                            .get(agent)
+                            .map(|k| k.since)
+                            .or_else(|| inner.contained_stored.get(agent).copied()),
+                        Component::Helper { .. }
+                        | Component::Runner(_)
+                        | Component::PersonHelper(_)
+                        | Component::Egress
+                        | Component::Proxy => None,
+                    };
                     let stored = store::Stored {
                         generation: p.generation,
                         content: p.content.clone(),
+                        contained_since,
                     };
                     (c.clone(), stored)
                 })
@@ -1391,6 +1682,22 @@ impl ControlSource for Desired {
             generations: inner.generations,
             held: inner.held.clone(),
             work: inner.work.clone(),
+            acked: inner
+                .acked
+                .iter()
+                .map(|(a, acked)| {
+                    let runs = acked.runs.iter().map(|r| store::StoredRun {
+                        run: r.run,
+                        seq: r.seq,
+                        order: r.order.clone(),
+                        cause: r.cause,
+                        held_for: r.held_for.clone(),
+                    });
+                    (a.clone(), runs.collect())
+                })
+                .collect(),
+            notices: inner.notices.clone(),
+            incidents: inner.incidents.clone(),
             revision: inner.since,
         };
         Some(Unsaved {

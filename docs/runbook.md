@@ -395,9 +395,11 @@ and any pending baseline change by class),
 names: its uid, a label and its state, from the snapshot the PDP decides from
 now, as of the last applied reload), and `maknae baseline-show` and
 `maknae baseline-accept` ([Change the configuration](#change-the-configuration)), and
-`maknae contain` and `maknae release` ([Bind a user, contain a subject](#bind-a-user-contain-a-subject)).
+`maknae contain` and `maknae release` ([Bind a user, contain a subject](#bind-a-user-contain-a-subject)),
+and `maknae notice-acknowledge` ([Stop notices and containment incidents](#stop-notices-and-containment-incidents)).
 The packaged `authz.yaml` grants the `admin` role `admin.status`,
-`admin.subject.list`, `admin.baseline.show`, `admin.baseline.accept` and `admin.release`;
+`admin.subject.list`, `admin.baseline.show`, `admin.baseline.accept`, `admin.release`,
+`admin.notice.list` and `admin.notice.acknowledge`;
 `admin.config.show` and `admin.contain` ship **ungranted** and answer `not authorized` until a site
 adds it to a `roles:` grant. A refusal of an ungranted term is the default
 posture, not a fault to debug — check the grant before the daemon.
@@ -517,13 +519,13 @@ canonical-sorted — `maknae-audit-append/src/record.rs` — not declaration ord
 ### 7. Grants, destinations and subjects (`authz.yaml`)
 
 Three additive keys govern what a role, and with `subjects:` an individual account, may DO beyond the built-in rules. The packaged
-`authz.yaml` grants `admin` five administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`; it allowlists nothing: no prompt is permitted
+`authz.yaml` grants `admin` seven administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`; it allowlists nothing: no prompt is permitted
 until you write a `destinations:` entry.
 
 ```yaml
 roles:                       # #162: per-role action grants; deny beats allow inside a role
   admin:
-    allow: ["admin.status", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage", "tool.invoke"]   # as packaged
+    allow: ["admin.status", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage", "tool.invoke", "admin.notice.list", "admin.notice.acknowledge"]   # as packaged
   user:
     allow: ["session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage", "tool.invoke"]   # as packaged
 destinations:                # #172: per-role egress allowlist for session.prompt
@@ -533,7 +535,7 @@ destinations:                # #172: per-role egress allowlist for session.promp
 
 - **Which terms a role may hold.** `admin`: `admin.status`, `admin.config.show`,
   `admin.subject.list`, `admin.baseline.show`, `admin.baseline.accept`,
-  `admin.contain`, `admin.release`, `session.prompt`, `session.new`, `session.close`,
+  `admin.contain`, `admin.release`, `admin.notice.list`, `admin.notice.acknowledge`, `session.prompt`, `session.new`, `session.close`,
   `session.list`, `session.delete`, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`. `user`: the six `session.*` terms, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke` — writing an `admin.*` term under `user` refuses at boot, naming both the role and
   the term. `guest` and `adversary` are structural and take no grants; a `roles:` or
   `destinations:` key naming them refuses at boot too.
@@ -923,6 +925,8 @@ roles:
       - "board.read"
       - "board.manage"
       - "tool.invoke"
+      - "admin.notice.list"
+      - "admin.notice.acknowledge"
   user:
     allow:
       - "session.prompt"
@@ -1924,7 +1928,7 @@ The live-edit record reads `live (operator): contain uid:4242; requested by uid 
 
 ### What a stop does
 
-A task that is stopped, held or closed by the kernel, and a containment, stop work that is already running. `maknaed` tells each component what is stopped over that component's own control connection, and keeps telling it until the component reports it applied. The stop is stored, so a restart of `maknaed` loses none.
+A task that is stopped, held or closed by the kernel, and a containment, stop work that is already running. A stop is ordinary work: a person stops a pull request review because they have more to add, then gives the task again. A containment is the `adversary` role in action. `maknaed` tells each component what is stopped over that component's own control connection, and keeps telling it until the component reports it applied. The stop is stored, so a restart of `maknaed` loses none.
 
 | Component | What it does |
 |---|---|
@@ -1962,12 +1966,137 @@ sudo jq -c 'select(.event=="control") | {ts, action, reason: .outcome.reason, co
 | `control.state` | `<component> generation <n>`: what the component must hold stopped changed; `control.added` and `control.removed` name it. An entry in both came and went, or went and came back, since the last record. | Nothing. |
 | `control.channel` | `lost` | Check that member's unit and its journal. |
 | `control.channel` | `recovered` | Nothing. |
-| `control.apply` | `failed: still-running` | Work was still running 30 seconds after the stop. Check the member's journal; restart its unit if the work does not end. |
+| `control.apply` | `failed: still-running` | Work was still running 30 seconds after the stop. Check the member's journal; restart its unit if the work does not end. When the member names a task run, this can open a stop notice or a containment incident. |
 | `control.apply` | `failed: undecodable` | The member could not read what it was sent, so it stopped everything it does. Check that every Maknae package on the host is the same version. An agent reports this in its `agent.control` poll records instead, on every poll until it reads its next state. |
 | `control.apply` | `late: applied <n>s after received` | The member applied the stop slowly. Check its load if it repeats. |
 | `control.apply` | `failed: generation` | The member reports a state `maknaed` never sent. Restart its unit. |
+| `control.notice` | `notice <id> opened: <trigger>` | A stop notice is open ([Stop notices](#stop-notices)). Records that name the same id, agent and task are one notice. |
+| `control.incident` | `incident <id> opened: <trigger>; contained <who>` | A containment incident is open ([Containment incidents](#containment-incidents)). Records that name the same id, agent and contained subject are one incident. |
 
-A `control.violation` record means an agent sent a request under a stop it had reported applying. The request is refused. Treat the agent as broken or compromised: contain it and keep its journal.
+A `control.violation` record means an agent sent a request under a stop it had reported applying. The request is refused. Under a task stop it opens a stop notice, and for a contained agent, or a task held because of a containment, it opens a containment incident instead ([Stop notices and containment incidents](#stop-notices-and-containment-incidents)). Under a stop of the whole agent or the site, with no containment, it opens neither: check the agent's process log.
+
+### Stop notices and containment incidents
+
+`maknaed` refuses work under a stop or a containment, and it tells an administrator when work went on anyway. The two are reported apart:
+
+| Report | Opened when | How to take it |
+|---|---|---|
+| Stop notice (`not stopping`) | a task run ordered stopped is still active | Ask for a look at the agent. It does not call for containing it. |
+| Containment incident | an agent or its work went on after a containment | A compromise is possible, not proven. |
+
+Neither takes any action by itself, and each stays open until an administrator acknowledges it.
+
+#### Read and acknowledge them
+
+`maknae status` shows them before its other lines, incidents first:
+
+```text
+CONTAINMENT INCIDENT: 1 open. An agent or its work went on after a containment. A compromise is possible, not proven.
+incident 7  agent hobi  contained agent:hobi since 2026-12-29T09:00:00.000Z  opened 2026-12-29T09:00:31.000Z
+  sent a request after acknowledging it was stopped; requests refused: 1
+  Treat all of agent hobi's tasks as suspect, not only the one named here.
+  Maknae has nothing stronger than containment. Check the agent's process log and the host.
+  process log: journalctl -u maknae-agent@hobi.service
+  audit trail: records with subject.agent hobi
+  acknowledge: maknae notice-acknowledge 7
+not stopping: 1 open
+notice 8  task 0f1e2d3c4b5a69788796a5b4c3d2e1f0 run 1  agent jin  tasker uid:1003  stopped 2026-12-29T09:10:00.000Z  opened 2026-12-29T09:10:31.000Z
+  cited the task without acknowledging the stop; requests refused: 1
+  other active tasks: 2 (people: 1)
+  process log: journalctl -u maknae-agent@jin.service
+  audit trail: records with subject.task_id 0f1e2d3c4b5a69788796a5b4c3d2e1f0
+  acknowledge: maknae notice-acknowledge 8
+```
+
+On macOS the process log line names `/usr/local/var/log/maknae-agent/<id>/agentd.err`. An incident that cites a task has a `task <id> run <n>` line. `requests refused` counts the agent's refused requests the report has seen; a restart of `maknaed` can lose the latest counts.
+
+Once you have looked into one, clear it by its id:
+
+```bash
+maknae notice-acknowledge 7
+```
+
+It answers `incident 7 acknowledged` or `notice 8 acknowledged`, or `nothing is open under <id>` with a failing exit status. A report is cleared only once the audit trail holds the record of its opening. While that record is not yet appended, `maknaed` waits up to 5 seconds for it, then clears nothing, records `the opening of <id> is not recorded yet; nothing cleared`, and closes the connection with no answer, so the command fails. The trail is refusing records or is slow to take them; the journal's `AUDIT WRITE FAILED` lines say which it refused. Acknowledge it again once the trail takes records; after a write error, such as a full disk, that needs a restart of `maknaed`. Notices and incidents share one id space. An id that was shown and not yet stored when `maknaed` died can be given again, so check the kind in the answer. The agent acting again opens a new one. A component that already named a run does not open another for it until the agent is contained anew or `maknaed` restarts, so nothing coming back is not proof that the work ended: check the host.
+
+- **Who may.** The list is `admin.notice.list` and the acknowledgement is `admin.notice.acknowledge`, both grantable to `admin` only, and both in the shipped `authz.yaml`. With `admin.status` alone, `maknae status` shows only the counts, as `containment incidents: <n> open (admin.notice.list shows them)` and `not stopping: <n> open (admin.notice.list shows them)`, and each run records a refused list request for each kind that is open.
+- **An edited `authz.yaml`** does not gain the two terms from a package upgrade. Add them under `roles.admin.allow`, then reload ([Reload the policy](#reload-the-policy)):
+
+  ```yaml
+      - "admin.notice.list"
+      - "admin.notice.acknowledge"
+  ```
+
+The reports are kept across a restart. Some things open neither; [ADR-0041](../design/adr/ADR-0041-control-plane-transport-and-identity.md) lists them, under its amendment 2026-12-29 (#775).
+
+#### Containment incidents
+
+An incident opens when:
+
+- a contained agent sends a request after acknowledging it was stopped;
+- a contained agent is still sending requests 30 seconds after the containment and has not acknowledged it (the incident says when its control session was down, so it may not have been told);
+- a component reports a contained agent's work still running 30 seconds after it was told of the containment;
+- an agent that is not contained goes on with a task held because its tasker, or whoever started its chain, is contained: it acts on it after acknowledging the stop, cites it 30 seconds or more after without acknowledging, or a component reports it still running.
+
+There is one incident for an agent and a contained subject; later requests are counted on it. A contained agent that obeys opens none. Releasing the containment does not clear it: only an acknowledgement does.
+
+A compromise is possible, not proven. Check:
+
+1. **The process log**, which the incident names. The agent writes it, so a compromised agent can lie in it.
+2. **The audit trail.** The agent cannot write it. Its requests carry `subject.agent`:
+
+   ```bash
+   sudo jq -c 'select(.subject.agent=="hobi") | {ts, action, task: .subject.task_id, object, result: .outcome.result, reason: .outcome.reason}' /var/log/maknae/audit.jsonl
+   ```
+
+   A network connection a tool made is recorded as `proxy.connection.*` under the proxy's account. Its `connection.invocation` is the `object` of the agent's launch record, or the `web.invocation` of its web call.
+3. **The host:** what runs as the agent's account. The account need not be named after the agent, so read its uid first:
+
+   ```bash
+   sudo grep uid /etc/maknae/agents/hobi/enrollment.yaml
+   ps -u <uid> -o pid,lstart,command
+   ```
+
+   On Linux some of a tool's processes run under other accounts, which `ps -u <uid>` does not list. List them by unit. `sudo /usr/libexec/maknae/maknae-tool-run --mode` prints the runtime mode:
+
+   ```bash
+   systemd-cgls -u maknae-agent@hobi.service
+   systemd-cgls -u maknae-launch@<uid>.service       # rootless: the agent's own helper
+   systemd-cgls -u maknae-tool-run-agent.service     # rootful: its launches are under launches/<uid>
+   ```
+4. **Stop the agent's service**, and keep it down over a reboot:
+
+   ```bash
+   sudo systemctl disable --now maknae-agent@hobi.service      # Linux
+   sudo launchctl disable system/io.maknae.maknae-agentd.hobi  # macOS
+   sudo launchctl bootout system/io.maknae.maknae-agentd.hobi  # macOS
+   ```
+
+   In rootless mode this stops the agent's helper and its tools too. In rootful mode it does not: `maknaed` orders a contained agent's launches killed, and if one is still listed, stop the agents' runner, which ends the launches of every agent on the host. Start its two sockets again when you are done:
+
+   ```bash
+   sudo systemctl stop maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket maknae-tool-run-agent.service
+   ```
+
+**Once an agent is contained, treat all of its tasks as suspect**, not only the one an incident names, and whether or not an incident is open: containment is the `adversary` role in action. An incident about the agent's own containment says so. To find them:
+
+- **Held tasks:** `maknae held --agent hobi` lists the held tasks it was given, gave, or that sit in a chain it started. A containment holds its queued and working tasks, and every task it gave or started a chain of.
+- **Everything it did, reported work included:** the audit trail's records for the agent, as above. A report it had already made on a task a person gave it is not held, and the tasker can still collect it.
+
+This is about a contained agent. It does not follow from a stop notice, nor for an agent that is not contained and only worked a task held because somebody else was contained.
+
+#### Stop notices
+
+A run is ordered stopped when its task is stopped or dropped, by itself or with all of a person's work, or, for a sub-task, when its parent stops working (stopped, reported, lapsed or removed). A notice opens when its agent, or a component working for it, goes on anyway:
+
+- the agent sends a request under the task stop after acknowledging it;
+- the agent cites the task 30 seconds or more after the stop, without acknowledging it;
+- a component reports the run still running 30 seconds after the stop.
+
+A task held because of a containment opens an incident, not a notice.
+
+A stop notice asks for a look at the agent. It does not call for containing it. Read the process log and the records for the task. `tasker` is who gave the task, not who stopped it; the task's `session.task` records say who stopped it. `other active tasks` is how many other tasks the agent has queued or working, and for how many people, so you know whose work you would touch.
+
+At most 8 notices are open for one agent. When 8 are, the list says so, and no more open for that agent until one is acknowledged. The limit does not hold back a containment incident.
 
 ### Release held tasks
 
@@ -2593,7 +2722,7 @@ A task is `queued` until the agent claims it, then `working`. The agent's report
 
 **A tasker who loses the authority to task an agent.** Before a queued task is handed out, the kernel decides its tasker's submission again under the policy in force: the role's `session.task` grant, the agent's `taskers:` and its enrollment. If the tasker no longer qualifies, the agent's claim is answered `idle` and recorded `idle: the tasker's authority was withdrawn: <reason>`, the task is never handed out, and within a minute it is closed `withdrawn` (`closed:withdrawn`). A tasker who was only removed from that agent's `taskers:` still holds the role's grant and collects the close like any other. A tasker whose role lost `session.task`, or who now has no role, cannot collect, list or ask the status of any task, this one included: the `withdrawn` close they were owed waits 30 days and then expires, unless the grant returns first. A task already running is not decided again: it finishes and reports. A decision that could not be reached withdraws nothing; the task waits for the next claim. That includes a tasker with no role in a load that could not resolve every name it binds (a directory or SSSD outage): the uid may belong to an unresolved name, so the claim is recorded `idle: the tasker's standing could not be decided: the tasker's identity could not be resolved` and the task is delivered once the name resolves at a later reload. An undecided task at the head of an agent's queue holds back that agent's whole queue: the tasks other people gave it wait behind it, and the tasker concerned, having no role, cannot drop it. Correct the binding, or restore the directory, and reload. A claim that finds the agent itself contained, or the policy replaced while it was deciding, is recorded the same way with its own cause and withdraws nothing; a contained agent's tasks are held.
 
-**A contained subject's tasks are held.** When a person is contained, every task they gave, and every sub-task under one, becomes `held`, whatever state it was in. When an agent is contained, every open task it holds becomes `held`, and so does every task it gave and every task in a chain it started. A contained agent is given no new task: a submission that names it is refused, `session.task: agent <id> is contained`. A submission caught by a containment while it is being stored is either refused (`the tasker, the root of its chain or the agent is contained`) or, if its `task stored` record was already written, recorded `task held: …` and stored `held`. A sub-task is refused (`the cited task is not held by the submitting agent`) once its parent is held, due a hold or due a close. A held task is never handed out, reported on, added to, stopped, dropped, collected, expired or closed, and its lease no longer runs: it stays exactly as it was, with the state it was held from recorded, as possible evidence. The agent learns of the hold from the state it is sent on its control channel ([What a stop does](#what-a-stop-does)) and from its next heartbeat, which answers `held`. It cuts the step in flight, closes the task's conversation and leaves the partition untouched. When the agent itself is contained, its state stops everything it does: it cuts the step, claims nothing and closes no conversation, so a conversation open at that moment stays until the kernel's 24-hour idle close. Releasing the subject from containment does not release its tasks; an administrator releases them once no cause is contained ([Release held tasks](#release-held-tasks)). The posts the subject wrote, or that sit on its board, are held and released the same way ([The board](#the-board)).
+**A contained subject's tasks are held.** When a person is contained, every task they gave, and every sub-task under one, becomes `held`, whatever state it was in. When an agent is contained, every open task it holds becomes `held`, and so does every task it gave and every task in a chain it started. A contained agent is given no new task: a submission that names it is refused, `session.task: agent <id> is contained`. A submission caught by a containment while it is being stored is either refused (`the tasker, the root of its chain or the agent is contained`) or, if its `task stored` record was already written, recorded `task held: …` and stored `held`. A sub-task is refused (`the cited task is not held by the submitting agent`) once its parent is held, due a hold or due a close. A held task is never handed out, reported on, added to, stopped, dropped, collected, expired or closed, and its lease no longer runs: it stays exactly as it was, with the state it was held from recorded, as possible evidence. The agent learns of the hold from the state it is sent on its control channel ([What a stop does](#what-a-stop-does)) and from its next heartbeat, which answers `held`. It cuts the step in flight, closes the task's conversation and leaves the partition untouched. When the agent itself is contained, its state stops everything it does: it cuts the step, claims nothing and closes no conversation, so a conversation open at that moment stays until the kernel's 24-hour idle close. Releasing the subject from containment does not release its tasks; an administrator releases them once no cause is contained ([Release held tasks](#release-held-tasks)). The posts the subject wrote, or that sit on its board, are held and released the same way ([The board](#the-board)). Treat a contained agent's other tasks as suspect too ([Containment incidents](#containment-incidents)).
 
 The kernel closes a task itself in these cases, and keeps the closed record for the tasker:
 
@@ -2660,7 +2789,7 @@ A refused store step after a permit keeps `result: permit`, the decision, and ca
 
 An agent's state poll is `action: agent.control` with `subject.control_op: state_poll`, written on `control.sock` (`where.socket`), and cites no task. The agent sends its polls on one held session, so a session's records share one `session_id`: a `connect`, then a poll record for the session's first poll and for each poll after it that changes something, then a `terminate`. A poll that changes nothing is answered and counted with no record ([Poll cadence and trail volume](#poll-cadence-and-trail-volume)). The agent reports the epoch it last read, the highest generation it has received and what it has applied, and the kernel answers with the agent's state: the tasks it must stop, and `agent` or `site` when the whole agent or the whole site is stopped. The record carries a `control` block, `{component, generation, received, applied, failed, failure, stale}`, where `component` is `agent-<id>-<uid>`, the agent and the uid it is enrolled at, `generation` the generation of the state the reply delivers, and the rest what the agent reported. `received` is the highest generation it has received. `applied` is the generation it says it has applied through, present only when it reports one. `failed` and `failure` are present only when it reports that it could not apply a generation: `failed` is that generation and `failure` why, `undecodable` or `still-running`, which means work is still running under a stop. An acknowledgement retires the stops in a state only when it names the kernel's current epoch and `applied` equals that state's generation. One that names another epoch, as an agent does after a kernel restart, or reports a lower generation received than the state's, is not taken; when it claims to have applied or failed a generation, its record carries `stale: true`, which is absent otherwise. A contained agent's state poll reads `deny`, `subject contained: role=adversary`, and is still answered, with a state holding `agent`; its session stays open. A state poll that reports a generation more than 4294967296 beyond the kernel's reads `deny`, `state poll refused: generation <n> is beyond the kernel's <m> by more than 4294967296`, with `control.code: generation`, and the session ends. A state reply that is not written, or is withheld at the session's expiry, is followed by a second record with posture `undelivered`. A poll the kernel could not decide (`authorization decision timed out`, `the live baseline changed between admission and decision` and the like) reads `deny` with posture `unavailable`. A poll whose decision finished after the session's visit lifetime or certificate ended reads `deny`, `lifetime` or `leaf-expired`, and one whose record was written after it, or whose reply was about to be written after it, is followed by a second record, `permit`, `delivery withheld: lifetime` or `delivery withheld: leaf-expired`, posture `undelivered`. Neither releases a state.
 
-A request on the agent channel, other than a poll, that the agent makes under a stop it has acknowledged applying and that is still in force is refused and recorded with `event: control.violation`, `deny`, `acted under an acknowledged stop (<stop>)`, posture `unauthorized`, where `<stop>` is `task <id> run <n>`, `agent` or `site`; for a task, `subject.task_id` names it too. The connection it came on ends. A stop the agent has not yet acknowledged produces the ordinary refusal instead, as does a request on a connection opened before the acknowledgement was taken, and a request citing a later run of an acknowledged task is not a violation. The kernel remembers the last 256 task runs each agent acknowledged, for the life of the kernel process: a request citing an older run is refused as any request citing a task that is not working.
+A request on the agent channel, other than a poll, that the agent makes under a stop it has acknowledged applying and that is still in force is refused and recorded with `event: control.violation`, `deny`, `acted under an acknowledged stop (<stop>)`, posture `unauthorized`, where `<stop>` is `task <id> run <n>`, `agent` or `site`; for a task, `subject.task_id` names it too. The connection it came on ends. A stop the agent has not yet acknowledged produces the ordinary refusal instead, as does a request on a connection opened before the acknowledgement was taken, and a request citing a later run of an acknowledged task is not a violation. The kernel stores the last 256 task runs each agent acknowledged, so a restart keeps them: a request citing an older run is refused as any request citing a task that is not working. An acknowledged stop of the whole agent or the site is not stored.
 
 ```bash
 sudo jq -c 'select(.action=="agent.control") | {ts, agent: .subject.agent, op: .subject.control_op, result: .outcome.result, reason: .outcome.reason, posture: .outcome.posture, control}' /var/log/maknae/audit.jsonl | tail -n 20

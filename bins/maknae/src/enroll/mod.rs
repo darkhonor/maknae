@@ -48,6 +48,16 @@ use std::process::ExitCode;
 use yaml_rust2::Yaml;
 use zeroize::Zeroizing;
 
+/// How an administrator reads `agent`'s process log on this host.
+pub(crate) fn agent_process_log(agent: &maknae_config::AgentId) -> String {
+    #[cfg(target_os = "macos")]
+    return agent_launchd::stderr_path(Path::new(agent_launchd::LOG_ROOT), agent)
+        .display()
+        .to_string();
+    #[cfg(not(target_os = "macos"))]
+    format!("journalctl -u {}", agent_unit::unit_name(agent))
+}
+
 // ============================================================================
 // Errors
 // ============================================================================

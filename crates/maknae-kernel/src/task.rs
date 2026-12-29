@@ -133,6 +133,27 @@ pub struct NewCut {
     pub agent: AgentId,
     pub cause: CutCause,
     pub by: Initiator,
+    pub tasker: Tasker,
+    /// For a hold, who is contained: `agent:<id>` or `uid:<n>`.
+    pub held_for: Option<String>,
+}
+
+/// Who a run cut for `cause` is held for: its tasker, the root of its chain or its own agent.
+fn held_for(cause: CutCause, rec: &TaskRecord) -> Option<String> {
+    match cause {
+        CutCause::Hold(Contained::Tasker) => Some(maknae_proto::tasker_text(&rec.tasker)),
+        CutCause::Hold(Contained::Root) => Some(match &rec.root {
+            RootTasker::Person { uid } => format!("uid:{uid}"),
+            RootTasker::Agent { agent } => format!("agent:{agent}"),
+        }),
+        CutCause::Hold(Contained::Agent) => Some(format!("agent:{}", rec.agent.as_str())),
+        CutCause::Close(TaskClose::Stopped)
+        | CutCause::Close(TaskClose::Dropped)
+        | CutCause::Close(TaskClose::AgentGone)
+        | CutCause::Close(TaskClose::AgentLost)
+        | CutCause::Close(TaskClose::Withdrawn)
+        | CutCause::Close(TaskClose::ParentEnded) => None,
+    }
 }
 
 /// Where cuts are stored; a record leaves `Working` on disk only once its cut is.
@@ -178,6 +199,9 @@ pub struct StopFacts {
     pub held: BTreeMap<TaskId, HeldRun>,
     pub working: BTreeSet<TaskRun>,
     pub agents: BTreeSet<AgentId>,
+    /// The enrolled agents whose uid is contained; `agents` also holds those stopped whole for
+    /// another reason.
+    pub contained: BTreeSet<AgentId>,
     pub people: BTreeSet<u32>,
     pub site: bool,
 }
@@ -605,7 +629,7 @@ impl Held {
         let Some(rec) = self.tasks.get(id) else {
             return Vec::new();
         };
-        let (run, agent) = (rec.starts, rec.agent.clone());
+        let (run, agent, tasker) = (rec.starts, rec.agent.clone(), rec.tasker.clone());
         let working = !rec.pending && rec.state == TaskState::Working;
         let mut cuts = Vec::new();
         if working && cut {
@@ -614,6 +638,8 @@ impl Held {
                 agent,
                 cause,
                 by,
+                tasker,
+                held_for: held_for(cause, rec),
             });
         }
         match cause {
@@ -636,7 +662,9 @@ impl Held {
         let mut cuts = Vec::new();
         let mut under = vec![(id, run)];
         while let Some((parent, start)) = under.pop() {
-            let ended: Vec<(TaskId, u64, AgentId, bool)> = self
+            let cause = CutCause::Close(TaskClose::ParentEnded);
+            type Ended = (TaskId, u64, AgentId, Tasker, Option<String>, bool);
+            let ended: Vec<Ended> = self
                 .tasks
                 .iter()
                 .filter(|(sub, r)| {
@@ -647,10 +675,18 @@ impl Held {
                 })
                 .map(|(sub, r)| {
                     let working = !r.pending && r.state == TaskState::Working;
-                    (*sub, r.starts, r.agent.clone(), working)
+                    let held = held_for(cause, r);
+                    (
+                        *sub,
+                        r.starts,
+                        r.agent.clone(),
+                        r.tasker.clone(),
+                        held,
+                        working,
+                    )
                 })
                 .collect();
-            for (sub, starts, agent, working) in ended {
+            for (sub, starts, agent, tasker, held_for, working) in ended {
                 self.closing.insert(sub, TaskClose::ParentEnded);
                 if working {
                     cuts.push(NewCut {
@@ -659,8 +695,10 @@ impl Held {
                             run: starts,
                         },
                         agent,
-                        cause: CutCause::Close(TaskClose::ParentEnded),
+                        cause,
                         by,
+                        tasker,
+                        held_for,
                     });
                 }
                 under.push((sub, starts));
@@ -681,6 +719,8 @@ impl Held {
             agent: rec.agent.clone(),
             cause,
             by,
+            tasker: rec.tasker.clone(),
+            held_for: held_for(cause, rec),
         })
     }
 
@@ -2192,12 +2232,14 @@ impl TaskStore {
         let contained = view.contained_uids();
         let enrolled = view.agents();
         let agent_uids: BTreeSet<u32> = enrolled.iter().map(|(_, uid)| *uid).collect();
+        let agents: BTreeSet<AgentId> = enrolled
+            .into_iter()
+            .filter(|(_, uid)| contained.contains(uid))
+            .map(|(agent, _)| agent)
+            .collect();
         let mut facts = StopFacts {
-            agents: enrolled
-                .into_iter()
-                .filter(|(_, uid)| contained.contains(uid))
-                .map(|(agent, _)| agent)
-                .collect(),
+            agents: agents.clone(),
+            contained: agents,
             people: contained.difference(&agent_uids).copied().collect(),
             ..StopFacts::default()
         };
@@ -2727,6 +2769,34 @@ impl TaskStore {
     /// The run `id`'s record is at now, in any state; `None` once the record is gone.
     pub(crate) fn current_run(&self, id: &TaskId) -> Option<u64> {
         self.held().live(id).map(|r| r.starts)
+    }
+
+    /// [`Self::current_run`], while the record is `agent`'s under `uid`.
+    pub(crate) fn current_run_of(&self, id: &TaskId, agent: &AgentId, uid: u32) -> Option<u64> {
+        self.held()
+            .live(id)
+            .filter(|r| r.agent == *agent && r.agent_uid == uid)
+            .map(|r| r.starts)
+    }
+
+    /// How many of `agent`'s queued and working tasks there are besides `but`, not already due a
+    /// close or a hold, and how many distinct people are at their roots.
+    pub(crate) fn other_work(&self, agent: &AgentId, but: &TaskId) -> (u32, u32) {
+        let held = self.held();
+        let mut tasks = 0u32;
+        let mut people = BTreeSet::new();
+        for (id, r) in &held.tasks {
+            let open = matches!(r.state, TaskState::Queued | TaskState::Working);
+            let due = held.closing.contains_key(id) || held.holding.contains_key(id);
+            if id == but || r.pending || !open || due || r.agent != *agent {
+                continue;
+            }
+            tasks = tasks.saturating_add(1);
+            if let RootTasker::Person { uid } = r.root {
+                people.insert(uid);
+            }
+        }
+        (tasks, u32::try_from(people.len()).unwrap_or(u32::MAX))
     }
 
     /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
@@ -5461,6 +5531,83 @@ mod tests {
         );
         store.start_for_test(&t);
         assert!(store.working(&t, &id("hobi"), HOBI).is_ok());
+    }
+
+    #[test]
+    fn other_work_leaves_out_a_task_already_due_a_close_or_a_hold() {
+        let store = Arc::new(TaskStore::new());
+        let hobi = id("hobi");
+        let by = |uid: u32| held_by(&store, Tasker::Uid(uid));
+        let but = by(1000);
+        store.start_for_test(&but);
+        let closing = by(1001);
+        store.start_for_test(&closing);
+        let holding = by(1002);
+        store.start_for_test(&holding);
+        assert_eq!(store.other_work(&hobi, &but), (2, 2));
+        store.held().closing.insert(closing, TaskClose::AgentLost);
+        store.mark_unenrolled(&crate::enrollment::Containing(
+            view(&[("hobi", HOBI)]),
+            [1002].into(),
+        ));
+        assert!(store.held().holding.contains_key(&holding));
+        assert_eq!(store.record(&closing).unwrap().state, TaskState::Working);
+        assert_eq!(store.record(&holding).unwrap().state, TaskState::Working);
+        assert_eq!(store.other_work(&hobi, &but), (0, 0));
+    }
+
+    #[test]
+    fn other_work_counts_the_agents_queued_and_working_tasks_and_their_people() {
+        let store = Arc::new(TaskStore::new());
+        let hobi = id("hobi");
+        let by = |uid: u32| held_by(&store, Tasker::Uid(uid));
+        let but = by(1006);
+        store.start_for_test(&but);
+        by(1000);
+        store.start_for_test(&by(1000));
+        store.start_for_test(&by(1001));
+        held_by(
+            &store,
+            Tasker::Agent {
+                agent: "jin".into(),
+                uid: JIN,
+            },
+        );
+        assert_eq!(store.other_work(&hobi, &but), (4, 2));
+        let reported = by(1003);
+        store.start_for_test(&reported);
+        store
+            .report(&reported, &hobi, HOBI, text("done"), None)
+            .unwrap();
+        let closed = by(1004);
+        store.start_for_test(&closed);
+        store.stop(&closed, &Tasker::Uid(1004)).unwrap();
+        let held = by(1005);
+        store.mark_unenrolled(&crate::enrollment::Containing(
+            view(&[("hobi", HOBI), ("jin", JIN)]),
+            [1005].into(),
+        ));
+        store.close_all_due();
+        assert_eq!(store.record(&closed).unwrap().state, TaskState::Closed);
+        assert_eq!(store.record(&held).unwrap().state, TaskState::Held);
+        store.insert_for_test(
+            signer().sign(TaskObject::for_test("jin", 1007)).unwrap(),
+            JIN,
+        );
+        store
+            .mint(
+                signer(),
+                &view(&[("hobi", HOBI)]),
+                at(0, HOBI),
+                Tasker::Uid(1008),
+                None,
+                sub("hobi"),
+                Vec::new(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(store.other_work(&hobi, &but), (4, 2));
+        assert_eq!(store.other_work(&id("jin"), &but), (1, 1));
     }
 
     #[test]

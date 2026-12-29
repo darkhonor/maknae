@@ -141,7 +141,7 @@ impl Framed for ComponentReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desired::{Applied, ApplyFailure};
+    use crate::desired::{Applied, ApplyFailure, TaskRun};
     use crate::launch_wire::{decode_frame, encode_frame, frame_len};
 
     #[test]
@@ -152,6 +152,10 @@ mod tests {
             applied: Applied::Failed {
                 generation: u64::MAX,
                 code: ApplyFailure::StillRunning,
+                task: Some(TaskRun {
+                    task: crate::TaskId([0xff; 16]),
+                    run: u64::MAX,
+                }),
             },
         });
         let frame = encode_frame(&up).unwrap();

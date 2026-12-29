@@ -230,7 +230,9 @@ enum Command {
     },
     /// Report daemon runtime posture: version, protocol version, listener,
     /// active authorization backend, and any pending baseline change by count and
-    /// class. The shipped `authz.yaml` grants `admin.status` to the `admin` role.
+    /// class. Open containment incidents, then stop notices, are printed first; their
+    /// details need admin.notice.list. The shipped `authz.yaml` grants `admin.status`
+    /// and `admin.notice.list` to the `admin` role.
     Status,
     /// Show the effective configuration as the daemon resolved it. Secret
     /// values render `<value set>`; some keys are withheld entirely because
@@ -271,6 +273,12 @@ enum Command {
     },
     /// The tasks containment holds, or release them. Granted by admin.release.
     Held(HeldArgs),
+    /// Clear a containment incident or a stop notice `maknae status` lists. Granted by
+    /// admin.notice.acknowledge.
+    NoticeAcknowledge {
+        /// The incident's or notice's number.
+        id: u64,
+    },
     /// Print the accounts `audit.readers` grants read on the audit trail, validated, one
     /// per line. Run as root; the packages call it after every hold of /var/log/maknae.
     /// With --stopped it refuses unless maknaed is stopped (the runbook's file grant).
@@ -624,6 +632,9 @@ pub(crate) enum Verb {
     HeldRelease {
         target: maknae_proto::HeldTarget,
     },
+    NoticeAcknowledge {
+        id: u64,
+    },
     SessionList {
         cwd: Option<PathBuf>,
     },
@@ -665,6 +676,7 @@ impl Verb {
             Verb::Release { .. } => "release",
             Verb::HeldList { .. } => "held list",
             Verb::HeldRelease { .. } => "held release",
+            Verb::NoticeAcknowledge { .. } => "notice acknowledge",
             Verb::SessionList { .. } => "session list",
             Verb::SessionClose { .. } => "session close",
             Verb::BoardSettings { .. } => "board settings",
@@ -735,6 +747,9 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::Agents(_) => "agent list",
         Payload::HeldTasks(_) => "held task list",
         Payload::HeldReleased(_) => "held task release",
+        Payload::Incidents(_) => "incident list",
+        Payload::Notices(_) => "notice list",
+        Payload::NoticeAcknowledged(_) => "notice acknowledgement",
         Payload::ToolCatalog(_) => "tool catalog",
         Payload::ToolForms(_) => "tool forms",
         Payload::BoardPosted(_) => "board post",
@@ -818,6 +833,7 @@ impl From<Verb> for maknae_proto::Verb {
                 target,
                 after: None,
             },
+            Verb::NoticeAcknowledge { id } => maknae_proto::Verb::AdminNoticeAcknowledge { id },
             Verb::SessionList { .. } => maknae_proto::Verb::SessionList { cursor: None },
             Verb::SessionClose { conversation } => {
                 maknae_proto::Verb::SessionClose { conversation }
@@ -1129,6 +1145,25 @@ async fn round_trip(
         )
         .await;
     }
+    if let Verb::AdminStatus = &verb {
+        return status_pages(
+            |v| async move {
+                send_verb(
+                    v,
+                    None,
+                    maknae_loop::mutation::WriteCheck::Unchecked,
+                    transport,
+                    client,
+                    trust,
+                    &mut |l| errln!("{l}"),
+                )
+                .await
+            },
+            &mut |l| println!("{l}"),
+            &mut |l| errln!("{l}"),
+        )
+        .await;
+    }
     if matches!(verb, Verb::HeldList { .. } | Verb::HeldRelease { .. }) {
         return held_pages(
             &verb,
@@ -1414,6 +1449,234 @@ fn release_line(o: &maknae_proto::ReleaseOutcome) -> String {
         (R::OutcomeUnknown, ..) => {
             format!("{task} outcome unknown; run maknae held to see whether it is still held")
         }
+    }
+}
+
+fn when(secs: u64) -> String {
+    maknae_proto::epoch_to_rfc3339(secs, 0)
+}
+
+fn reported_by(component: Option<&str>) -> String {
+    component.map_or_else(|| "a component".to_string(), terminal_safe)
+}
+
+/// The lines every incident and notice ends with.
+fn follow_up_lines(agent: &str, audit: String, id: u64) -> impl Iterator<Item = String> {
+    let log = maknae_config::AgentId::parse(agent).ok().map(|agent| {
+        format!(
+            "  process log: {}",
+            crate::enroll::agent_process_log(&agent)
+        )
+    });
+    log.into_iter().chain([
+        format!("  audit trail: records with {audit}"),
+        format!("  acknowledge: maknae notice-acknowledge {id}"),
+    ])
+}
+
+fn incident_lines(i: &maknae_proto::IncidentView) -> Vec<String> {
+    use maknae_proto::NoticeTrigger as T;
+    let agent = terminal_safe(&i.agent);
+    let mut lines = vec![format!(
+        "incident {}  agent {agent}  contained {} since {}  opened {}",
+        i.id,
+        terminal_safe(&i.contained),
+        when(i.since_secs),
+        when(i.opened_secs),
+    )];
+    lines.extend(i.task.map(|t| format!("  task {} run {}", t.task, t.run)));
+    let seen = match i.trigger {
+        T::Acted => "sent a request after acknowledging it was stopped".to_string(),
+        T::Unacknowledged => {
+            "still sending requests 30 seconds after the containment, unacknowledged".to_string()
+        }
+        T::StillRunning => format!(
+            "{} reported work still running 30 seconds after the containment",
+            reported_by(i.component.as_deref())
+        ),
+    };
+    lines.push(format!("  {seen}; requests refused: {}", i.refused));
+    if i.session_down {
+        lines.push("  its control session is down; it may not have been told".to_string());
+    }
+    if i.contained.strip_prefix("agent:") == Some(i.agent.as_str()) {
+        lines.push(format!(
+            "  Treat all of agent {agent}'s tasks as suspect, not only the one named here."
+        ));
+    }
+    lines.push(
+        "  Maknae has nothing stronger than containment. Check the agent's process log and the host."
+            .to_string(),
+    );
+    lines.extend(follow_up_lines(
+        &i.agent,
+        format!("subject.agent {agent}"),
+        i.id,
+    ));
+    lines
+}
+
+fn notice_lines(n: &maknae_proto::NoticeView) -> Vec<String> {
+    use maknae_proto::NoticeTrigger as T;
+    let mut lines = vec![format!(
+        "notice {}  task {} run {}  agent {}  tasker {}  stopped {}  opened {}",
+        n.id,
+        n.task,
+        n.run,
+        terminal_safe(&n.agent),
+        terminal_safe(&n.tasker),
+        when(n.stopped_secs),
+        when(n.opened_secs),
+    )];
+    let seen = match n.trigger {
+        T::Acted => "acted after acknowledging the stop".to_string(),
+        T::Unacknowledged => "cited the task without acknowledging the stop".to_string(),
+        T::StillRunning => format!(
+            "{} reported work still running 30 seconds after the stop",
+            reported_by(n.component.as_deref())
+        ),
+    };
+    lines.push(format!("  {seen}; requests refused: {}", n.refused));
+    lines.push(format!(
+        "  other active tasks: {} (people: {})",
+        n.other_tasks, n.other_people
+    ));
+    if n.at_limit {
+        lines.push(
+            "  this agent is at its limit of open notices; no more open until one is acknowledged"
+                .to_string(),
+        );
+    }
+    lines.extend(follow_up_lines(
+        &n.agent,
+        format!("subject.task_id {}", n.task),
+        n.id,
+    ));
+    lines
+}
+
+/// `maknae status`: the open containment incidents, then the open stop notices, then the
+/// daemon's posture. A list that fails keeps the rest and the answer is `false`.
+async fn status_pages<F, Fut>(
+    mut send: F,
+    emit: &mut dyn FnMut(String),
+    diag: &mut dyn FnMut(String),
+) -> Result<bool, String>
+where
+    F: FnMut(maknae_proto::Verb) -> Fut,
+    Fut: std::future::Future<Output = Result<SentOutcome, String>>,
+{
+    use maknae_proto::NoticeKind as K;
+    let status = match send(maknae_proto::Verb::AdminStatus).await? {
+        SentOutcome::Payload(Payload::Status(s)) => s,
+        SentOutcome::Payload(p) => {
+            return Err(format!(
+                "protocol error: daemon returned a {} payload for a status request",
+                payload_kind(&p)
+            ))
+        }
+        SentOutcome::NotAttempted { why } => return Err(why),
+        SentOutcome::Refused { code, message, .. } => {
+            diag(refusal_line(None, &code, &message));
+            return Ok(false);
+        }
+        _ => return Err("protocol error: a status request answered with something else".into()),
+    };
+    let mut complete = true;
+    for (kind, open) in [(K::Incident, status.incidents), (K::Stop, status.notices)] {
+        if open > 0 {
+            complete &= report_pages(kind, open, &mut send, emit, diag).await;
+        }
+    }
+    status_lines(&status).into_iter().for_each(emit);
+    Ok(complete)
+}
+
+/// One section of the status, every page of it. Without `admin.notice.list` it is the
+/// count alone.
+async fn report_pages<F, Fut>(
+    kind: maknae_proto::NoticeKind,
+    open: u64,
+    send: &mut F,
+    emit: &mut dyn FnMut(String),
+    diag: &mut dyn FnMut(String),
+) -> bool
+where
+    F: FnMut(maknae_proto::Verb) -> Fut,
+    Fut: std::future::Future<Output = Result<SentOutcome, String>>,
+{
+    use maknae_proto::NoticeKind as K;
+    let (count, heading, list) = match kind {
+        K::Incident => (
+            format!("containment incidents: {open} open"),
+            format!("CONTAINMENT INCIDENT: {open} open. An agent or its work went on after a containment. A compromise is possible, not proven."),
+            "an incident list",
+        ),
+        K::Stop => (
+            format!("not stopping: {open} open"),
+            format!("not stopping: {open} open"),
+            "a notice list",
+        ),
+    };
+    let mut after = None;
+    let mut headed = false;
+    let why = loop {
+        let payload = match send(maknae_proto::Verb::AdminNoticeList { kind, after }).await {
+            Ok(SentOutcome::Payload(p)) => p,
+            Ok(SentOutcome::Refused {
+                code: maknae_proto::ProtoErrCode::Unauthorized,
+                ..
+            }) if !headed => {
+                emit(format!("{count} (admin.notice.list shows them)"));
+                return true;
+            }
+            Ok(SentOutcome::Refused { code, message, .. }) => {
+                break refusal_line(None, &code, &message)
+            }
+            Ok(SentOutcome::NotAttempted { why }) | Err(why) => break format!("maknae: {why}"),
+            Ok(_) => {
+                break "maknae: protocol error: a list request answered with something else".into()
+            }
+        };
+        let (lines, next): (Vec<String>, _) = match (kind, payload) {
+            (K::Incident, Payload::Incidents(page)) => (
+                page.entries.iter().flat_map(incident_lines).collect(),
+                page.next,
+            ),
+            (K::Stop, Payload::Notices(page)) => (
+                page.entries.iter().flat_map(notice_lines).collect(),
+                page.next,
+            ),
+            (_, p) => {
+                break format!(
+                    "maknae: protocol error: daemon returned a {} payload for {list} request",
+                    payload_kind(&p)
+                )
+            }
+        };
+        if !headed {
+            emit(heading.clone());
+            headed = true;
+        }
+        lines.into_iter().for_each(&mut *emit);
+        match next {
+            Some(id) => after = Some(id),
+            None => return true,
+        }
+    };
+    if !headed {
+        emit(count);
+    }
+    diag(why);
+    false
+}
+
+fn acknowledged_line(a: &maknae_proto::NoticeAcknowledged) -> Result<String, String> {
+    use maknae_proto::NoticeKind as K;
+    match a.was {
+        Some(K::Incident) => Ok(format!("incident {} acknowledged", a.id)),
+        Some(K::Stop) => Ok(format!("notice {} acknowledged", a.id)),
+        None => Err(format!("nothing is open under {}", a.id)),
     }
 }
 
@@ -1727,12 +1990,6 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
             }
             Ok(())
         }
-        (Verb::AdminStatus, Payload::Status(s)) => {
-            for line in status_lines(&s) {
-                println!("{line}");
-            }
-            Ok(())
-        }
         (Verb::AdminConfigShow, Payload::ConfigView(v)) => {
             for (section, fields) in &v {
                 for (k, val) in fields {
@@ -1765,6 +2022,10 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
             Payload::Containment(c),
         ) => {
             println!("{}", containment_line(&v, &c)?);
+            Ok(())
+        }
+        (Verb::NoticeAcknowledge { id }, Payload::NoticeAcknowledged(a)) if a.id == id => {
+            println!("{}", acknowledged_line(&a)?);
             Ok(())
         }
         (Verb::SessionClose { conversation }, Payload::ConversationClosed(v))
@@ -1810,6 +2071,9 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::Agents(_))
         | (v, p @ Payload::HeldTasks(_))
         | (v, p @ Payload::HeldReleased(_))
+        | (v, p @ Payload::Incidents(_))
+        | (v, p @ Payload::Notices(_))
+        | (v, p @ Payload::NoticeAcknowledged(_))
         | (v, p @ Payload::ToolCatalog(_))
         | (v, p @ Payload::ToolForms(_))
         | (v, p @ Payload::BoardPosted(_))
@@ -1894,6 +2158,10 @@ pub async fn run_cli() -> ExitCode {
             operand_exit(release_verb(user, uid), &mut std::io::stderr()).await
         }
         Command::Held(args) => operand_exit(held_verb(args), &mut std::io::stderr()).await,
+        Command::NoticeAcknowledge { id } => wire_exit_code(
+            execute(Verb::NoticeAcknowledge { id }).await,
+            &mut std::io::stderr(),
+        ),
         Command::StopAll => crate::agent_session::run_stop_all().await,
         Command::AuditReaders { stopped } => {
             crate::audit_readers::run(nix::unistd::geteuid().as_raw(), stopped)
@@ -3621,6 +3889,8 @@ mod tests {
             containment: vec![],
             control: vec![],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4477,6 +4747,8 @@ mod tests {
             containment: vec![],
             control: vec![],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -4754,6 +5026,8 @@ mod tests {
             containment: vec!["subjects=1".into(), "kernel_refused=0".into()],
             control: vec![],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let base = status_lines(&s);
         s.control = control;
@@ -4795,6 +5069,8 @@ mod tests {
             containment: vec![],
             control: vec!["members=0".into()],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let base = status_lines(&s);
         s.liveness = liveness;
@@ -5322,6 +5598,528 @@ mod tests {
         }));
         let (result, lines, _) = run_pages(&release_all(), vec![busy]);
         assert!(result.is_err() && lines.is_empty(), "{result:?}");
+    }
+
+    fn status_view(incidents: u64, notices: u64) -> maknae_proto::StatusView {
+        maknae_proto::StatusView {
+            version: "v".into(),
+            protocol_version: 1,
+            listener: "l".into(),
+            authz_backend: "b".into(),
+            classification_policy: "US".into(),
+            plane_key: None,
+            kernel_graph_revision: Some(3),
+            kernel_graph_anchor: Some("verified".into()),
+            identity_problem_counts: vec![],
+            baseline_pending: vec!["baseline: 1 pending (live)".into()],
+            identity_sync: vec![],
+            containment: vec![],
+            control: vec!["sentinel-control-entry".into()],
+            liveness: vec![],
+            incidents,
+            notices,
+        }
+    }
+
+    const TASK_ID: maknae_proto::TaskId = maknae_proto::TaskId([0xab; 16]);
+
+    fn incident_view(id: u64) -> maknae_proto::IncidentView {
+        maknae_proto::IncidentView {
+            id,
+            agent: "jin".into(),
+            contained: "uid:1002".into(),
+            since_secs: 99,
+            opened_secs: 160,
+            trigger: maknae_proto::NoticeTrigger::Unacknowledged,
+            component: None,
+            task: Some(maknae_proto::desired::TaskRun {
+                task: TASK_ID,
+                run: 2,
+            }),
+            refused: 3,
+            session_down: true,
+        }
+    }
+
+    fn notice_view(id: u64) -> maknae_proto::NoticeView {
+        maknae_proto::NoticeView {
+            id,
+            task: TASK_ID,
+            run: 5,
+            agent: "hobi".into(),
+            tasker: "uid:1003".into(),
+            stopped_secs: 99,
+            opened_secs: 160,
+            trigger: maknae_proto::NoticeTrigger::Acted,
+            component: None,
+            refused: 2,
+            other_tasks: 4,
+            other_people: 2,
+            at_limit: true,
+        }
+    }
+
+    fn status_reply(incidents: u64, notices: u64) -> SentOutcome {
+        SentOutcome::Payload(Payload::Status(status_view(incidents, notices)))
+    }
+
+    fn incident_reply(entries: Vec<maknae_proto::IncidentView>, next: Option<u64>) -> SentOutcome {
+        SentOutcome::Payload(Payload::Incidents(maknae_proto::IncidentPage {
+            entries,
+            next,
+        }))
+    }
+
+    fn notice_reply(entries: Vec<maknae_proto::NoticeView>, next: Option<u64>) -> SentOutcome {
+        SentOutcome::Payload(Payload::Notices(maknae_proto::NoticePage { entries, next }))
+    }
+
+    fn refused_reply(code: maknae_proto::ProtoErrCode) -> SentOutcome {
+        SentOutcome::Refused {
+            code,
+            message: "sentinel-refusal".into(),
+            armed: false,
+        }
+    }
+
+    struct StatusRun {
+        result: Result<bool, String>,
+        lines: Vec<String>,
+        diag: Vec<String>,
+        sent: Vec<maknae_proto::Verb>,
+    }
+
+    fn run_status(replies: Vec<Result<SentOutcome, String>>) -> StatusRun {
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
+        let (mut lines, mut diag) = (Vec::new(), Vec::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = rt.block_on(status_pages(
+            |v| {
+                sent.push(v);
+                let r = replies.next().expect("a reply is queued");
+                async move { r }
+            },
+            &mut |l| lines.push(l),
+            &mut |l| diag.push(l),
+        ));
+        StatusRun {
+            result,
+            lines,
+            diag,
+            sent,
+        }
+    }
+
+    fn list_of(kind: maknae_proto::NoticeKind, after: Option<u64>) -> maknae_proto::Verb {
+        maknae_proto::Verb::AdminNoticeList { kind, after }
+    }
+
+    #[test]
+    fn status_prints_incidents_then_notices_then_its_present_lines() {
+        use maknae_proto::{NoticeKind as K, NoticeTrigger as T};
+        let task = "ab".repeat(16);
+        let second_incident = maknae_proto::IncidentView {
+            contained: "agent:jin".into(),
+            trigger: T::Acted,
+            task: None,
+            refused: 1,
+            session_down: false,
+            ..incident_view(8)
+        };
+        let third_incident = maknae_proto::IncidentView {
+            contained: "agent:hobi".into(),
+            trigger: T::StillRunning,
+            component: Some("egress".into()),
+            refused: 0,
+            session_down: false,
+            ..incident_view(9)
+        };
+        let second_notice = maknae_proto::NoticeView {
+            trigger: T::Unacknowledged,
+            refused: 1,
+            other_tasks: 1,
+            other_people: 1,
+            at_limit: false,
+            ..notice_view(11)
+        };
+        let third_notice = maknae_proto::NoticeView {
+            trigger: T::StillRunning,
+            component: Some("proxy".into()),
+            refused: 0,
+            at_limit: false,
+            ..notice_view(12)
+        };
+        let run = run_status(vec![
+            Ok(status_reply(3, 3)),
+            Ok(incident_reply(
+                vec![incident_view(7), second_incident, third_incident],
+                None,
+            )),
+            Ok(notice_reply(
+                vec![notice_view(10), second_notice, third_notice],
+                None,
+            )),
+        ]);
+        assert_eq!(run.result, Ok(true));
+        assert_eq!(
+            run.sent,
+            [
+                maknae_proto::Verb::AdminStatus,
+                list_of(K::Incident, None),
+                list_of(K::Stop, None),
+            ]
+        );
+        let log = |agent: &str| {
+            if cfg!(target_os = "macos") {
+                format!("  process log: /usr/local/var/log/maknae-agent/{agent}/agentd.err")
+            } else {
+                format!("  process log: journalctl -u maknae-agent@{agent}.service")
+            }
+        };
+        let stronger = "  Maknae has nothing stronger than containment. Check the agent's process log and the host.";
+        let other = "  other active tasks: 4 (people: 2)";
+        let mut want: Vec<String> = vec![
+            "CONTAINMENT INCIDENT: 3 open. An agent or its work went on after a containment. A compromise is possible, not proven.".into(),
+            "incident 7  agent jin  contained uid:1002 since 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z".into(),
+            format!("  task {task} run 2"),
+            "  still sending requests 30 seconds after the containment, unacknowledged; requests refused: 3".into(),
+            "  its control session is down; it may not have been told".into(),
+            stronger.into(),
+            log("jin"),
+            "  audit trail: records with subject.agent jin".into(),
+            "  acknowledge: maknae notice-acknowledge 7".into(),
+            "incident 8  agent jin  contained agent:jin since 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z".into(),
+            "  sent a request after acknowledging it was stopped; requests refused: 1".into(),
+            "  Treat all of agent jin's tasks as suspect, not only the one named here.".into(),
+            stronger.into(),
+            log("jin"),
+            "  audit trail: records with subject.agent jin".into(),
+            "  acknowledge: maknae notice-acknowledge 8".into(),
+            "incident 9  agent jin  contained agent:hobi since 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z".into(),
+            format!("  task {task} run 2"),
+            "  egress reported work still running 30 seconds after the containment; requests refused: 0".into(),
+            stronger.into(),
+            log("jin"),
+            "  audit trail: records with subject.agent jin".into(),
+            "  acknowledge: maknae notice-acknowledge 9".into(),
+            "not stopping: 3 open".into(),
+            format!("notice 10  task {task} run 5  agent hobi  tasker uid:1003  stopped 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z"),
+            "  acted after acknowledging the stop; requests refused: 2".into(),
+            other.into(),
+            "  this agent is at its limit of open notices; no more open until one is acknowledged".into(),
+            log("hobi"),
+            format!("  audit trail: records with subject.task_id {task}"),
+            "  acknowledge: maknae notice-acknowledge 10".into(),
+            format!("notice 11  task {task} run 5  agent hobi  tasker uid:1003  stopped 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z"),
+            "  cited the task without acknowledging the stop; requests refused: 1".into(),
+            "  other active tasks: 1 (people: 1)".into(),
+            log("hobi"),
+            format!("  audit trail: records with subject.task_id {task}"),
+            "  acknowledge: maknae notice-acknowledge 11".into(),
+            format!("notice 12  task {task} run 5  agent hobi  tasker uid:1003  stopped 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z"),
+            "  proxy reported work still running 30 seconds after the stop; requests refused: 0".into(),
+            other.into(),
+            log("hobi"),
+            format!("  audit trail: records with subject.task_id {task}"),
+            "  acknowledge: maknae notice-acknowledge 12".into(),
+        ];
+        want.extend(status_lines(&status_view(3, 3)));
+        assert_eq!(run.lines, want);
+        assert!(run.diag.is_empty(), "{:?}", run.diag);
+    }
+
+    #[test]
+    fn status_with_nothing_open_asks_for_no_list_and_prints_its_present_lines() {
+        let run = run_status(vec![Ok(status_reply(0, 0))]);
+        assert_eq!(run.result, Ok(true));
+        assert_eq!(run.sent, [maknae_proto::Verb::AdminStatus]);
+        assert_eq!(run.lines, status_lines(&status_view(0, 0)));
+    }
+
+    #[test]
+    fn status_asks_only_for_the_kind_that_is_open() {
+        use maknae_proto::NoticeKind as K;
+        let run = run_status(vec![
+            Ok(status_reply(1, 0)),
+            Ok(incident_reply(vec![incident_view(7)], None)),
+        ]);
+        assert_eq!(
+            run.sent,
+            [maknae_proto::Verb::AdminStatus, list_of(K::Incident, None)]
+        );
+        assert!(!run.lines.iter().any(|l| l.starts_with("not stopping")));
+        let run = run_status(vec![
+            Ok(status_reply(0, 1)),
+            Ok(notice_reply(vec![notice_view(10)], None)),
+        ]);
+        assert_eq!(
+            run.sent,
+            [maknae_proto::Verb::AdminStatus, list_of(K::Stop, None)]
+        );
+        assert!(!run.lines.iter().any(|l| l.starts_with("CONTAINMENT")));
+    }
+
+    #[test]
+    fn a_stop_notice_never_speaks_of_containment() {
+        let run = run_status(vec![
+            Ok(status_reply(0, 1)),
+            Ok(notice_reply(vec![notice_view(10)], None)),
+        ]);
+        let section = run.lines.len() - status_lines(&status_view(0, 1)).len();
+        assert!(section > 1, "{:?}", run.lines);
+        for line in &run.lines[..section] {
+            let line = line.to_lowercase();
+            assert!(
+                !line.contains("contain") && !line.contains("compromise"),
+                "{line}"
+            );
+            assert!(!line.contains("stopped by"), "{line}");
+        }
+    }
+
+    #[test]
+    fn status_follows_each_lists_pages_until_none_is_left() {
+        use maknae_proto::NoticeKind as K;
+        let run = run_status(vec![
+            Ok(status_reply(2, 2)),
+            Ok(incident_reply(vec![incident_view(7)], Some(7))),
+            Ok(incident_reply(vec![incident_view(8)], None)),
+            Ok(notice_reply(vec![notice_view(10)], Some(10))),
+            Ok(notice_reply(vec![notice_view(11)], None)),
+        ]);
+        assert_eq!(run.result, Ok(true));
+        assert_eq!(
+            run.sent,
+            [
+                maknae_proto::Verb::AdminStatus,
+                list_of(K::Incident, None),
+                list_of(K::Incident, Some(7)),
+                list_of(K::Stop, None),
+                list_of(K::Stop, Some(10)),
+            ]
+        );
+        let heads: Vec<&str> = run
+            .lines
+            .iter()
+            .filter(|l| {
+                ["CONTAINMENT", "incident ", "not stopping", "notice "]
+                    .iter()
+                    .any(|h| l.starts_with(h))
+            })
+            .map(|l| l.split("  ").next().unwrap())
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "CONTAINMENT INCIDENT: 2 open. An agent or its work went on after a containment. A compromise is possible, not proven.",
+                "incident 7",
+                "incident 8",
+                "not stopping: 2 open",
+                "notice 10",
+                "notice 11",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_without_the_read_term_prints_the_two_counts_alone() {
+        use maknae_proto::{NoticeKind as K, ProtoErrCode as C};
+        let run = run_status(vec![
+            Ok(status_reply(1, 2)),
+            Ok(refused_reply(C::Unauthorized)),
+            Ok(refused_reply(C::Unauthorized)),
+        ]);
+        assert_eq!(run.result, Ok(true));
+        assert_eq!(
+            run.sent,
+            [
+                maknae_proto::Verb::AdminStatus,
+                list_of(K::Incident, None),
+                list_of(K::Stop, None),
+            ]
+        );
+        let mut want: Vec<String> = vec![
+            "containment incidents: 1 open (admin.notice.list shows them)".into(),
+            "not stopping: 2 open (admin.notice.list shows them)".into(),
+        ];
+        want.extend(status_lines(&status_view(1, 2)));
+        assert_eq!(run.lines, want);
+        assert!(run.diag.is_empty(), "{:?}", run.diag);
+    }
+
+    #[test]
+    fn a_list_that_fails_for_another_reason_keeps_the_rest_of_the_status_and_exits_non_zero() {
+        use maknae_proto::ProtoErrCode as C;
+        for (reply, said) in [
+            (
+                Ok(refused_reply(C::Internal)),
+                "maknae: daemon refused: Internal: sentinel-refusal",
+            ),
+            (Err("sentinel-transport".to_string()), "maknae: sentinel-transport"),
+            (
+                Ok(SentOutcome::NotAttempted {
+                    why: "sentinel-unsent".into(),
+                }),
+                "maknae: sentinel-unsent",
+            ),
+            (
+                Ok(notice_reply(vec![notice_view(10)], None)),
+                "maknae: protocol error: daemon returned a notice list payload for an incident list request",
+            ),
+            (
+                Ok(SentOutcome::ReadDone { read: None }),
+                "maknae: protocol error: a list request answered with something else",
+            ),
+        ] {
+            let run = run_status(vec![
+                Ok(status_reply(1, 1)),
+                reply,
+                Ok(notice_reply(vec![notice_view(10)], None)),
+            ]);
+            assert_eq!(run.result, Ok(false), "{said}");
+            assert_eq!(run.diag, [said]);
+            assert_eq!(run.lines[0], "containment incidents: 1 open", "{said}");
+            assert_eq!(run.lines[1], "not stopping: 1 open", "{said}");
+            assert!(
+                run.lines.ends_with(&status_lines(&status_view(1, 1))),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_page_that_is_refused_is_said_and_exits_non_zero() {
+        use maknae_proto::ProtoErrCode as C;
+        let run = run_status(vec![
+            Ok(status_reply(2, 0)),
+            Ok(incident_reply(vec![incident_view(7)], Some(7))),
+            Ok(refused_reply(C::Unauthorized)),
+        ]);
+        assert_eq!(run.result, Ok(false));
+        assert_eq!(
+            run.diag,
+            ["maknae: daemon refused: Unauthorized: sentinel-refusal"]
+        );
+        assert!(run.lines[0].starts_with("CONTAINMENT INCIDENT: 2 open."));
+        assert!(
+            !run.lines
+                .iter()
+                .any(|l| l.starts_with("containment incidents:")),
+            "{:?}",
+            run.lines
+        );
+        assert!(run.lines.ends_with(&status_lines(&status_view(2, 0))));
+    }
+
+    #[test]
+    fn a_status_that_is_not_answered_with_a_status_prints_nothing() {
+        use maknae_proto::ProtoErrCode as C;
+        let run = run_status(vec![Ok(refused_reply(C::Unauthorized))]);
+        assert_eq!(run.result, Ok(false));
+        assert_eq!(
+            run.diag,
+            ["maknae: daemon refused: Unauthorized: sentinel-refusal"]
+        );
+        assert!(run.lines.is_empty());
+        for (reply, want) in [
+            (
+                Ok(SentOutcome::Payload(Payload::Pong)),
+                "protocol error: daemon returned a pong payload for a status request",
+            ),
+            (
+                Ok(SentOutcome::ReadDone { read: None }),
+                "protocol error: a status request answered with something else",
+            ),
+            (
+                Ok(SentOutcome::NotAttempted {
+                    why: "sentinel-unsent".into(),
+                }),
+                "sentinel-unsent",
+            ),
+            (Err("sentinel-transport".to_string()), "sentinel-transport"),
+        ] {
+            let run = run_status(vec![reply]);
+            assert_eq!(run.result, Err(want.to_string()));
+            assert!(run.lines.is_empty() && run.diag.is_empty(), "{want}");
+        }
+    }
+
+    #[test]
+    fn an_incident_or_notice_line_escapes_the_text_the_kernel_sent() {
+        let esc = |name: &str| format!("\u{1b}[2J-{name}");
+        let incident = maknae_proto::IncidentView {
+            agent: esc("agent"),
+            contained: esc("contained"),
+            trigger: maknae_proto::NoticeTrigger::StillRunning,
+            component: Some(esc("component")),
+            ..incident_view(7)
+        };
+        let notice = maknae_proto::NoticeView {
+            agent: esc("agent"),
+            tasker: esc("tasker"),
+            trigger: maknae_proto::NoticeTrigger::StillRunning,
+            component: Some(esc("reporter")),
+            ..notice_view(10)
+        };
+        let run = run_status(vec![
+            Ok(status_reply(1, 1)),
+            Ok(incident_reply(vec![incident], None)),
+            Ok(notice_reply(vec![notice], None)),
+        ]);
+        let all = run.lines.join("\n");
+        assert!(!all.contains('\u{1b}'), "{all}");
+        for name in ["agent", "contained", "component", "tasker", "reporter"] {
+            assert!(
+                all.contains(&format!("\\u{{1b}}[2J-{name}")),
+                "{name}: {all}"
+            );
+        }
+        assert!(
+            !all.contains("process log: "),
+            "no log is named for a string that is no agent id: {all}"
+        );
+    }
+
+    #[test]
+    fn notice_acknowledge_sends_the_id_and_says_what_it_cleared() {
+        use maknae_proto::{NoticeAcknowledged as A, NoticeKind as K};
+        let cli = Cli::try_parse_from(["maknae", "notice-acknowledge", "7"]).expect("parses");
+        let id = match cli.command.unwrap() {
+            Command::NoticeAcknowledge { id } => id,
+            other => panic!("{other:?}"),
+        };
+        let verb = Verb::NoticeAcknowledge { id };
+        assert_eq!(verb.kind(), "notice acknowledge");
+        assert_eq!(
+            maknae_proto::Verb::from(verb.clone()),
+            maknae_proto::Verb::AdminNoticeAcknowledge { id: 7 }
+        );
+        for bad in [
+            vec!["maknae", "notice-acknowledge"],
+            vec!["maknae", "notice-acknowledge", "-1"],
+            vec!["maknae", "notice-acknowledge", "seven"],
+        ] {
+            assert!(Cli::try_parse_from(&bad).is_err(), "{bad:?}");
+        }
+        let said = |was| acknowledged_line(&A { id: 7, was });
+        assert_eq!(
+            said(Some(K::Incident)),
+            Ok("incident 7 acknowledged".into())
+        );
+        assert_eq!(said(Some(K::Stop)), Ok("notice 7 acknowledged".into()));
+        assert_eq!(said(None), Err("nothing is open under 7".into()));
+        let answer = |id, was| {
+            print_payload_for_verb(verb.clone(), Payload::NoticeAcknowledged(A { id, was }))
+        };
+        assert_eq!(answer(7, Some(K::Stop)), Ok(()));
+        assert_eq!(answer(7, None), Err("nothing is open under 7".into()));
+        assert_eq!(
+            answer(8, Some(K::Stop)),
+            Err("protocol error: daemon returned a notice acknowledgement payload for a notice acknowledge request".into())
+        );
     }
 }
 

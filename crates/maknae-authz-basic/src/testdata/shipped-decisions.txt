@@ -64,6 +64,16 @@
 1002 admin.release None -> NotApplicable { note: Some("role guest: no rule for admin.release") } Some("guest") None
 666 admin.release None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 admin.release None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 admin.notice.list None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:18 in /etc/maknae/authz.yaml#roles.admin")
+1001 admin.notice.list None -> NotApplicable { note: Some("role user: no rule for admin.notice.list") } Some("user") None
+1002 admin.notice.list None -> NotApplicable { note: Some("role guest: no rule for admin.notice.list") } Some("guest") None
+666 admin.notice.list None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 admin.notice.list None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 admin.notice.acknowledge None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:19 in /etc/maknae/authz.yaml#roles.admin")
+1001 admin.notice.acknowledge None -> NotApplicable { note: Some("role user: no rule for admin.notice.acknowledge") } Some("user") None
+1002 admin.notice.acknowledge None -> NotApplicable { note: Some("role guest: no rule for admin.notice.acknowledge") } Some("guest") None
+666 admin.notice.acknowledge None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 admin.notice.acknowledge None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 admin.credential.rotate None -> NotApplicable { note: Some("term enumerated, not implemented: admin.credential.rotate") } Some("admin") None
 1001 admin.credential.rotate None -> NotApplicable { note: Some("role user: no rule for admin.credential.rotate") } Some("user") None
 1002 admin.credential.rotate None -> NotApplicable { note: Some("role guest: no rule for admin.credential.rotate") } Some("guest") None

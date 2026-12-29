@@ -36,6 +36,9 @@ pub trait Apply: Send + Sync {
     /// future dropped or out of time has still told them. No new work is admitted until the next
     /// `apply` ([`StopSet::stop_everything`]).
     fn stop_everything(&self) -> BoxFuture<'_, ()>;
+    /// The task runs of the covered work that has not ended, sorted and without repeats; work
+    /// with no task adds none.
+    fn running(&self) -> Vec<TaskRun>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,30 @@ struct Held {
     applied: Applied,
     /// A stop everything not yet run: whoever next holds `acting` runs it first.
     owed_stop: bool,
+}
+
+impl Held {
+    /// The run after the one the last still-running answer named, wrapping.
+    fn next_named(&self, running: &[TaskRun]) -> Option<TaskRun> {
+        let last = match self.applied {
+            Applied::Failed {
+                code: ApplyFailure::StillRunning,
+                task,
+                ..
+            } => task,
+            Applied::Failed {
+                code: ApplyFailure::Undecodable,
+                ..
+            }
+            | Applied::Nothing
+            | Applied::Through(_) => None,
+        };
+        let after = running
+            .iter()
+            .filter(|r| last.is_some_and(|l| **r > l))
+            .min();
+        after.or_else(|| running.iter().min()).copied()
+    }
 }
 
 impl Default for Seat {
@@ -132,40 +159,51 @@ impl Seat {
         Some((answer(&held), take))
     }
 
-    fn finished(&self, id: u64, generation: u64, result: Result<(), ApplyFailure>) -> Option<Ack> {
+    fn finished(
+        &self,
+        id: u64,
+        generation: u64,
+        result: Result<(), ApplyFailure>,
+        running: &[TaskRun],
+    ) -> Option<Ack> {
         let mut held = self.current(id)?;
         held.done = Some(generation);
         held.applied = match result {
             Ok(()) => Applied::Through(generation),
-            Err(code) => Applied::Failed { generation, code },
+            Err(ApplyFailure::StillRunning) => Applied::Failed {
+                generation,
+                code: ApplyFailure::StillRunning,
+                task: held.next_named(running),
+            },
+            Err(ApplyFailure::Undecodable) => Applied::Failed {
+                generation,
+                code: ApplyFailure::Undecodable,
+                task: None,
+            },
         };
         Some(answer(&held))
     }
 
     fn still_running(&self, id: u64) -> Option<Option<u64>> {
-        let held = self.current(id)?;
-        Some(match held.applied {
-            Applied::Failed {
-                generation,
-                code: ApplyFailure::StillRunning,
-            } => Some(generation),
-            Applied::Failed {
-                code: ApplyFailure::Undecodable,
-                ..
-            }
-            | Applied::Nothing
-            | Applied::Through(_) => None,
-        })
+        Some(still_running_at(self.current(id)?.applied))
     }
 
     fn settled(&self, id: u64, generation: u64) -> Option<Ack> {
         let mut held = self.current(id)?;
-        let still = Applied::Failed {
-            generation,
-            code: ApplyFailure::StillRunning,
-        };
-        if held.applied == still {
+        if still_running_at(held.applied) == Some(generation) {
             held.applied = Applied::Through(generation);
+        }
+        Some(answer(&held))
+    }
+
+    fn name_next(&self, id: u64, generation: u64, running: &[TaskRun]) -> Option<Ack> {
+        let mut held = self.current(id)?;
+        if still_running_at(held.applied) == Some(generation) {
+            held.applied = Applied::Failed {
+                generation,
+                code: ApplyFailure::StillRunning,
+                task: held.next_named(running),
+            };
         }
         Some(answer(&held))
     }
@@ -186,10 +224,27 @@ impl Seat {
         held.applied = Applied::Failed {
             generation: held.received,
             code: ApplyFailure::Undecodable,
+            task: None,
         };
         held.owed_stop = true;
         let acting = self.acting.clone().try_lock_owned();
         Some((answer(&held), acting))
+    }
+}
+
+fn still_running_at(applied: Applied) -> Option<u64> {
+    match applied {
+        Applied::Failed {
+            generation,
+            code: ApplyFailure::StillRunning,
+            ..
+        } => Some(generation),
+        Applied::Failed {
+            code: ApplyFailure::Undecodable,
+            ..
+        }
+        | Applied::Nothing
+        | Applied::Through(_) => None,
     }
 }
 
@@ -364,7 +419,13 @@ where
                 pending = None;
                 in_hand = None;
                 let ack = match outcome {
-                    Outcome::Done(generation, result) => seat.finished(id, generation, result),
+                    Outcome::Done(generation, result) => {
+                        let running = match result {
+                            Err(ApplyFailure::StillRunning) => apply.running(),
+                            Ok(()) | Err(ApplyFailure::Undecodable) => Vec::new(),
+                        };
+                        seat.finished(id, generation, result, &running)
+                    }
                     Outcome::Displaced => None,
                     Outcome::Blocked => return StandingEnd::Stalled,
                 };
@@ -415,7 +476,7 @@ where
                             Some(None) => seat.answer(id),
                             Some(Some(generation)) => match apply.settled() {
                                 true => seat.settled(id, generation),
-                                false => seat.answer(id),
+                                false => seat.name_next(id, generation, &apply.running()),
                             },
                         }
                     }

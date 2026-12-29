@@ -14,7 +14,7 @@
 <text x="60" y="200" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">attack that worked was the POLITE one: "show me all fields for a schema export."</text>
 <text x="60" y="214" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#7A2415">Model alignment is not an authorization mechanism. So the decision moves out of the runtime — which is what lets the agent be MORE capable, not less.</text>
 <text x="44" y="236" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#26215C">What it does</text>
-<text x="44" y="253" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">66 action terms enumerated and decided. 26 granted as shipped. 40 recorded as not-granted (2 of them grantable per role), which is deny-by-default</text>
+<text x="44" y="253" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">68 action terms enumerated and decided. 28 granted as shipped. 40 recorded as not-granted (2 of them grantable per role), which is deny-by-default</text>
 <text x="44" y="266" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">written down rather than assumed.</text>
 <text x="44" y="279" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">No wildcard arm: a new verb is a COMPILE ERROR until someone decides what it dispatches to. The vocabulary cannot grow by accident.</text>
 <rect x="44.0" y="304" width="228.8" height="126" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
@@ -36,7 +36,7 @@
 <text x="294.8" y="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#2C2C2A">and approval are #171 to #174.</text>
 <rect x="525.6" y="304" width="228.8" height="126" rx="7" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
 <text x="535.6" y="323" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#26215C">Operator control</text>
-<text x="535.6" y="337" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#534AB7">admin 18</text>
+<text x="535.6" y="337" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="400" fill="#534AB7">admin 20</text>
 <text x="535.6" y="352" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#2C2C2A">CONTAIN pulls a running agent back</text>
 <text x="535.6" y="364" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#2C2C2A">under control, and release lifts</text>
 <text x="535.6" y="376" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#2C2C2A">it. Audit tail (#163), policy</text>
@@ -191,5 +191,5 @@
 <text x="110" y="1135" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The entire knowledge lifecycle: the Knowledge Lake, the intake routes and review hold, the skill registry, the tier state machine, the</text>
 <text x="110" y="1148" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">promotion pipeline and the consolidation cycle. Also the remote gateway (#117) and the control plane as a trusted path (#772).</text>
 <text x="60" y="1165" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#B3452F">The kernel that makes the loop safe is substantially real. The loop is not. This graphic is the concept, not a description of a working system.</text>
-<text x="24" y="1231" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/operational-concept.toml@2781083cff · maknae fb651358 · 2026-12-25</text><text x="1256" y="1231" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">DoDAF 2.02 Change 1 · OV-1</text>
+<text x="24" y="1231" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/operational-concept.toml@adaf7d76ad · maknae d459de31 · 2026-12-28</text><text x="1256" y="1231" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">DoDAF 2.02 Change 1 · OV-1</text>
 </svg>

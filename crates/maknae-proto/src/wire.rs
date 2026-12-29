@@ -557,6 +557,15 @@ pub enum Verb {
         target: crate::HeldTarget,
         after: Option<crate::TaskCursor>,
     },
+    /// A page of the open reports of one kind, ids above `after` (#775).
+    AdminNoticeList {
+        kind: crate::NoticeKind,
+        after: Option<u64>,
+    },
+    /// Clear the open stop notice or containment incident `id` (#775).
+    AdminNoticeAcknowledge {
+        id: u64,
+    },
     /// Rotate the daemon's own credentials.
     AdminCredentialRotate,
     /// Enumerate the model providers available to the agent runtime. A disclosure
@@ -1003,6 +1012,9 @@ pub enum Payload {
     Agents(crate::AgentPage),
     HeldTasks(crate::HeldPage),
     HeldReleased(crate::ReleasePage),
+    Incidents(crate::IncidentPage),
+    Notices(crate::NoticePage),
+    NoticeAcknowledged(crate::NoticeAcknowledged),
     /// The requesting subject's catalog, released only on the `tool.catalog` Permit.
     ToolCatalog(ToolCatalogReply),
     /// A `tool_forms` listing or load (#764).
@@ -1533,6 +1545,11 @@ pub struct StatusView {
     /// with that agent's own counts, then `agents_left_out=<n>` when more were answered.
     #[serde(default)]
     pub liveness: Vec<String>,
+    /// How many containment incidents and stop notices are open (#775); counts only.
+    #[serde(default)]
+    pub incidents: u64,
+    #[serde(default)]
+    pub notices: u64,
 }
 
 impl Whole for StatusView {
@@ -1552,6 +1569,8 @@ impl Whole for StatusView {
             containment,
             control,
             liveness,
+            incidents,
+            notices,
         }) = None::<&Self>
         {
             // The daemon's own version; an operator debugging needs it and any peer that
@@ -1591,6 +1610,9 @@ impl Whole for StatusView {
             // How many replies each exemption released unrecorded, and when each agent was last
             // answered (#881): agent ids an admin already reads in `admin.subject.list`.
             let _: &&Vec<String> = &liveness;
+            // How many are open, never an id, agent or task (#775).
+            let _: &&u64 = &incidents;
+            let _: &&u64 = &notices;
         }
     };
 }
@@ -1730,6 +1752,8 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::AdminRelease { .. }
         | Verb::AdminHeldList { .. }
         | Verb::AdminHeldRelease { .. }
+        | Verb::AdminNoticeList { .. }
+        | Verb::AdminNoticeAcknowledge { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -1854,6 +1878,8 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::AdminRelease { .. }
         | Verb::AdminHeldList { .. }
         | Verb::AdminHeldRelease { .. }
+        | Verb::AdminNoticeList { .. }
+        | Verb::AdminNoticeAcknowledge { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -1995,6 +2021,9 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoCodecError> {
             Payload::Agents(v) => released(v),
             Payload::HeldTasks(v) => released(v),
             Payload::HeldReleased(v) => released(v),
+            Payload::Incidents(v) => released(v),
+            Payload::Notices(v) => released(v),
+            Payload::NoticeAcknowledged(v) => released(v),
             Payload::BoardSettings(v) => released(v),
             Payload::BoardCleared(v) => released(v),
             Payload::Pong | Payload::ListContinue | Payload::TaskIdle | Payload::BoardSeen => {}
@@ -2362,6 +2391,8 @@ mod tests {
                 containment: vec![],
                 control: vec![],
                 liveness: vec![],
+                incidents: 0,
+                notices: 0,
             })),
             None,
         )
@@ -4468,6 +4499,38 @@ mod tests {
         assert_eq!(old.listener, "l");
         let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
         assert_eq!(again.liveness, liveness);
+    }
+
+    #[test]
+    fn a_status_without_the_two_counts_decodes_zero_and_an_older_reader_ignores_them() {
+        let mut old = Vec::new();
+        ciborium::into_writer(
+            &OldStatusView {
+                version: "v".into(),
+                protocol_version: 1,
+                listener: "l".into(),
+                authz_backend: "b".into(),
+                classification_policy: "US".into(),
+            },
+            &mut old,
+        )
+        .unwrap();
+        let back: StatusView = ciborium::from_reader(old.as_slice()).unwrap();
+        assert_eq!((back.incidents, back.notices), (0, 0));
+        let mut new = Vec::new();
+        ciborium::into_writer(
+            &StatusView {
+                incidents: 2,
+                notices: 3,
+                ..back
+            },
+            &mut new,
+        )
+        .unwrap();
+        let old: OldStatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(old.listener, "l");
+        let again: StatusView = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!((again.incidents, again.notices), (2, 3));
     }
 
     mod class_tests {

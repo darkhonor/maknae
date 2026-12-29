@@ -2514,6 +2514,73 @@ async fn the_shipped_policy_grants_the_principal_its_four_admin_terms_and_no_oth
     ));
 }
 
+/// The shipped `authz.yaml` grants the principal the two notice terms (#775), and no
+/// other subject; an empty queue lists nothing and an acknowledgement clears nothing.
+#[tokio::test]
+async fn the_shipped_policy_grants_the_principal_the_notice_terms_and_no_other_subject() {
+    let me = nix::unistd::geteuid().as_raw();
+    let verbs = [
+        maknae_proto::Verb::AdminNoticeList {
+            kind: maknae_proto::NoticeKind::Stop,
+            after: None,
+        },
+        maknae_proto::Verb::AdminNoticeList {
+            kind: maknae_proto::NoticeKind::Incident,
+            after: None,
+        },
+        maknae_proto::Verb::AdminNoticeAcknowledge { id: 1 },
+    ];
+    for (i, verb) in verbs.iter().enumerate() {
+        for uid in [me, me.wrapping_add(7919)] {
+            let fx = Fixture::new(&format!("shipped-notice-{i}-{uid}"));
+            fx.write_policy(SHIPPED_POLICY);
+            let emit = RecEmit::new();
+            let frame = drive(
+                &fx.dir,
+                fx.authorizer(),
+                emit.clone(),
+                uid,
+                verb.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("a frame");
+            let result = maknae_proto::decode_response(&frame).unwrap().result;
+            let first = request_record(&emit.records()).outcome.result.clone();
+            if uid != me {
+                assert!(
+                    matches!(&result, RespResult::Err(e) if e.code == ProtoErrCode::Unauthorized),
+                    "{verb:?} uid {uid}: {result:?}"
+                );
+                assert_eq!(first, "deny", "{verb:?} uid {uid}");
+                continue;
+            }
+            assert_eq!(first, "permit", "{verb:?}");
+            match (verb, &result) {
+                (
+                    maknae_proto::Verb::AdminNoticeList {
+                        kind: maknae_proto::NoticeKind::Stop,
+                        ..
+                    },
+                    RespResult::Ok(maknae_proto::Payload::Notices(page)),
+                ) => assert_eq!((page.entries.len(), page.next), (0, None)),
+                (
+                    maknae_proto::Verb::AdminNoticeList {
+                        kind: maknae_proto::NoticeKind::Incident,
+                        ..
+                    },
+                    RespResult::Ok(maknae_proto::Payload::Incidents(page)),
+                ) => assert_eq!((page.entries.len(), page.next), (0, None)),
+                (
+                    maknae_proto::Verb::AdminNoticeAcknowledge { id },
+                    RespResult::Ok(maknae_proto::Payload::NoticeAcknowledged(a)),
+                ) => assert_eq!((a.id, a.was), (*id, None)),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
 /// An oversized `ConfigView` is refused EXPLICITLY, not written oversized.
 ///
 /// `ConfigView` is the only payload on that arm whose size scales with input --

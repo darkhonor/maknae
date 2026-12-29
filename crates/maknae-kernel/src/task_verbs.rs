@@ -7,10 +7,16 @@ use maknae_proto::{
 use maknae_security::{AttrValue, Request};
 
 use maknae_authz_basic::ListedSubject;
-use maknae_proto::{HeldCause, HeldView, ReleaseResult};
+use maknae_graph::control::Trigger;
+use maknae_proto::{
+    HeldCause, HeldView, IncidentPage, IncidentView, NoticeKind, NoticePage, NoticeTrigger,
+    NoticeView, Payload, ReleaseResult, NOTICE_PAGE_MAX,
+};
 
+use crate::desired::notice::{Incident, Kind, Notice, NOTICES_PER_AGENT_MAX};
+use crate::desired::Desired;
 use crate::handler::Stamp;
-use crate::task::{Contained, HeldTask, Holding, ReleaseRefusal, Released};
+use crate::task::{Contained, HeldTask, Holding, ReleaseRefusal, Released, TaskStore};
 use crate::task_store::{Hot, TaskRecord};
 
 /// An upper bound on one report entry's encoding beyond its text.
@@ -168,6 +174,8 @@ pub(crate) fn task_verb(verb: &Verb) -> Option<TaskVerb<'_>> {
         | Verb::AdminRelease { .. }
         | Verb::AdminHeldList { .. }
         | Verb::AdminHeldRelease { .. }
+        | Verb::AdminNoticeList { .. }
+        | Verb::AdminNoticeAcknowledge { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -606,11 +614,191 @@ pub(crate) fn release_next(
     resume.map(TaskCursor::from_seq)
 }
 
+/// The page of open reports of `kind` whose ids are above `after` (#775).
+pub(crate) fn notice_list(
+    desired: &Desired,
+    tasks: &TaskStore,
+    kind: NoticeKind,
+    after: Option<u64>,
+) -> Payload {
+    match kind {
+        NoticeKind::Stop => {
+            let all = desired.notices();
+            let (page, next) = paged(&all, after, |n| n.id);
+            let open = |agent: &AgentId| all.iter().filter(|n| n.agent == *agent).count();
+            let entries = page
+                .iter()
+                .map(|n| {
+                    let other = tasks.other_work(&n.agent, &n.run.task);
+                    notice_view(n, other, open(&n.agent) >= NOTICES_PER_AGENT_MAX)
+                })
+                .collect();
+            Payload::Notices(NoticePage { entries, next })
+        }
+        NoticeKind::Incident => {
+            let all = desired.incidents();
+            let (page, next) = paged(&all, after, |i| i.id);
+            let entries = page.iter().map(incident_view).collect();
+            Payload::Incidents(IncidentPage { entries, next })
+        }
+    }
+}
+
+fn notice_view(n: &Notice, (other_tasks, other_people): (u32, u32), at_limit: bool) -> NoticeView {
+    NoticeView {
+        id: n.id,
+        task: n.run.task,
+        run: n.run.run,
+        agent: n.agent.as_str().to_owned(),
+        tasker: n.order.tasker.clone(),
+        stopped_secs: n.order.at,
+        opened_secs: n.opened,
+        trigger: notice_trigger(n.trigger),
+        component: n.component.clone(),
+        refused: n.refused,
+        other_tasks,
+        other_people,
+        at_limit,
+    }
+}
+
+fn incident_view(i: &Incident) -> IncidentView {
+    IncidentView {
+        id: i.id,
+        agent: i.agent.as_str().to_owned(),
+        contained: i.contained.clone(),
+        since_secs: i.since,
+        opened_secs: i.opened,
+        trigger: notice_trigger(i.trigger),
+        component: i.component.clone(),
+        task: i.task,
+        refused: i.refused,
+        session_down: i.session_down,
+    }
+}
+
+/// The first [`NOTICE_PAGE_MAX`] of `all`, lowest id first, whose ids are above `after`, and
+/// the last one's id when more remain.
+fn paged<T>(all: &[T], after: Option<u64>, id: impl Fn(&T) -> u64) -> (&[T], Option<u64>) {
+    let rest = &all[all.partition_point(|x| after.is_some_and(|a| id(x) <= a))..];
+    let page = &rest[..rest.len().min(NOTICE_PAGE_MAX)];
+    let next = (rest.len() > page.len())
+        .then(|| page.last().map(&id))
+        .flatten();
+    (page, next)
+}
+
+fn notice_trigger(t: Trigger) -> NoticeTrigger {
+    match t {
+        Trigger::Acted => NoticeTrigger::Acted,
+        Trigger::Unacknowledged => NoticeTrigger::Unacknowledged,
+        Trigger::StillRunning => NoticeTrigger::StillRunning,
+    }
+}
+
+/// The audit object of an acknowledgement of `id`: `incident:<id>` while an incident is open
+/// under it, else `notice:<id>`.
+pub(crate) fn notice_object(desired: &Desired, id: u64) -> String {
+    match desired.kind_of(id) {
+        Some(Kind::Incident) => format!("incident:{id}"),
+        Some(Kind::Notice) | None => format!("notice:{id}"),
+    }
+}
+
+pub(crate) fn notice_kind(k: Kind) -> NoticeKind {
+    match k {
+        Kind::Notice => NoticeKind::Stop,
+        Kind::Incident => NoticeKind::Incident,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use maknae_io::Zeroizing;
     use maknae_proto::{SecretText, TaskClose};
+
+    #[test]
+    fn each_trigger_is_sent_under_its_own_name() {
+        let sent: Vec<NoticeTrigger> = Trigger::ALL.into_iter().map(notice_trigger).collect();
+        assert_eq!(
+            sent,
+            [
+                NoticeTrigger::Acted,
+                NoticeTrigger::Unacknowledged,
+                NoticeTrigger::StillRunning
+            ]
+        );
+    }
+
+    #[test]
+    fn each_view_carries_every_field_from_its_own_source() {
+        let run = maknae_proto::desired::TaskRun {
+            task: TaskId([7; 16]),
+            run: 3,
+        };
+        let notice = Notice {
+            id: 11,
+            run,
+            agent: AgentId::parse("hobi").unwrap(),
+            order: crate::desired::Order {
+                tasker: "uid:1002".into(),
+                at: 100,
+            },
+            opened: 200,
+            trigger: Trigger::StillRunning,
+            component: Some("egress".into()),
+            refused: 5,
+            recorded: true,
+        };
+        assert_eq!(
+            notice_view(&notice, (6, 4), true),
+            NoticeView {
+                id: 11,
+                task: run.task,
+                run: 3,
+                agent: "hobi".into(),
+                tasker: "uid:1002".into(),
+                stopped_secs: 100,
+                opened_secs: 200,
+                trigger: NoticeTrigger::StillRunning,
+                component: Some("egress".into()),
+                refused: 5,
+                other_tasks: 6,
+                other_people: 4,
+                at_limit: true,
+            }
+        );
+        let incident = Incident {
+            id: 12,
+            agent: AgentId::parse("jin").unwrap(),
+            contained: "uid:1003".into(),
+            since: 300,
+            trigger: Trigger::Acted,
+            component: Some("proxy".into()),
+            task: Some(run),
+            opened: 400,
+            refused: 9,
+            session_down: true,
+            recorded: false,
+        };
+        assert_eq!(
+            incident_view(&incident),
+            IncidentView {
+                id: 12,
+                agent: "jin".into(),
+                contained: "uid:1003".into(),
+                since_secs: 300,
+                opened_secs: 400,
+                trigger: NoticeTrigger::Acted,
+                component: Some("proxy".into()),
+                task: Some(run),
+                refused: 9,
+                session_down: true,
+            }
+        );
+    }
 
     fn rec(seq: u64, rseq: Option<u64>, text: &str) -> TaskRecord {
         use crate::task::TaskObjectForTest;

@@ -1093,6 +1093,7 @@ mod tests {
         let failed = Applied::Failed {
             generation: 3,
             code: maknae_proto::desired::ApplyFailure::Undecodable,
+            task: None,
         };
         assert_eq!(next_ack(&mut second).await, ack(0, 3, failed));
     }

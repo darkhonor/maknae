@@ -88,6 +88,10 @@ pub const STOP_ALL_REPLY_STAGES: u64 = 3;
 /// The bounded stage a person's counted reply passes through after its outcome append: the
 /// board's unseen count, one decision batch.
 pub const BOARD_UNSEEN_REPLY_STAGES: u64 = 1;
+/// The bounded stages `admin.notice.acknowledge` passes through beyond a control frame's: the
+/// wait for its report's opening to be recorded, and the record that it was not or that nothing
+/// was open.
+pub const NOTICE_ACKNOWLEDGE_REPLY_STAGES: u64 = 2;
 /// The bounded stages `admin.baseline.accept` passes through in sequence.
 pub const BASELINE_ACCEPT_REPLY_STAGES: u64 = 11;
 /// The bounded stages one held task's release passes through: the reload turn, the

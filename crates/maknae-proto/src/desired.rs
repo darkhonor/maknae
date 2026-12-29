@@ -18,7 +18,7 @@ pub(crate) const STOPPED_ENTRY_MAX: usize = 42;
 const STANDING_DOWN_ENVELOPE: usize = 54;
 pub const STANDING_DOWN_MAX: usize =
     MEMBER_STOPPED_MAX * STOPPED_ENTRY_MAX + STANDING_DOWN_ENVELOPE;
-pub const STANDING_UP_MAX: usize = 94;
+pub const STANDING_UP_MAX: usize = 135;
 /// The most of the CA's revocation list one [`CrlPart`] carries.
 pub const CRL_PART_MAX: usize = 8 * 1024;
 
@@ -166,7 +166,12 @@ impl ApplyFailure {
 pub enum Applied {
     Nothing,
     Through(u64),
-    Failed { generation: u64, code: ApplyFailure },
+    Failed {
+        generation: u64,
+        code: ApplyFailure,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskRun>,
+    },
 }
 
 /// A member's answer: the epoch it last read, the highest generation it has seen and what it
@@ -482,7 +487,7 @@ mod tests {
         assert_eq!(APPLY_LATE_AFTER, Duration::from_secs(30));
         assert_eq!(APPLY_WITHIN, Duration::from_secs(30));
         assert_eq!((AGENT_STOPPED_MAX, MEMBER_STOPPED_MAX), (258, 4096));
-        assert_eq!((STANDING_DOWN_MAX, STANDING_UP_MAX), (172_086, 94));
+        assert_eq!((STANDING_DOWN_MAX, STANDING_UP_MAX), (172_086, 135));
         use ResourceKind::*;
         assert_eq!(
             [Task, Agent, User, Site].map(ResourceKind::as_str),
@@ -714,8 +719,14 @@ mod tests {
             applied.push(Applied::Failed {
                 generation: u64::MAX,
                 code,
+                task: None,
             });
         }
+        applied.push(Applied::Failed {
+            generation: u64::MAX,
+            code: ApplyFailure::StillRunning,
+            task: Some(widest_run()),
+        });
         applied
             .into_iter()
             .map(|applied| Ack {
@@ -724,6 +735,23 @@ mod tests {
                 applied,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_failed_answer_that_names_no_task_encodes_as_it_did() {
+        let up = StandingUp::Ack(Ack {
+            epoch: 1,
+            received: 2,
+            applied: Applied::Failed {
+                generation: 3,
+                code: ApplyFailure::StillRunning,
+                task: None,
+            },
+        });
+        let before: &[u8] = b"\xa1cAck\xa3eepoch\x01hreceived\x02gapplied\
+            \xa1fFailed\xa2jgeneration\x03dcodelStillRunning";
+        assert_eq!(encoded(&up), before);
+        assert_eq!(ciborium::from_reader::<StandingUp, _>(before).unwrap(), up);
     }
 
     #[test]

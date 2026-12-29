@@ -23,6 +23,9 @@ pub const STOP: NodeKind = NodeKind(17);
 pub const CUT: NodeKind = NodeKind(18);
 pub const BACKLOG: NodeKind = NodeKind(19);
 pub const PERSON_STOP: NodeKind = NodeKind(20);
+pub const NOTICE: NodeKind = NodeKind(21);
+pub const ACKED: NodeKind = NodeKind(22);
+pub const INCIDENT: NodeKind = NodeKind(23);
 
 pub const BINDS: EdgeKind = EdgeKind(1);
 pub const CONTAINED: EdgeKind = EdgeKind(2);
@@ -95,6 +98,9 @@ pub static SCHEMA: Schema = Schema {
         (CUT, "Cut"),
         (BACKLOG, "Backlog"),
         (PERSON_STOP, "PersonStop"),
+        (NOTICE, "Notice"),
+        (ACKED, "Acked"),
+        (INCIDENT, "Incident"),
     ],
     edge_kinds: &[
         (BINDS, "binds"),
@@ -214,6 +220,9 @@ mod tests {
                 (NodeKind(18), "Cut"),
                 (NodeKind(19), "Backlog"),
                 (NodeKind(20), "PersonStop"),
+                (NodeKind(21), "Notice"),
+                (NodeKind(22), "Acked"),
+                (NodeKind(23), "Incident"),
             ]
         );
         assert_eq!(

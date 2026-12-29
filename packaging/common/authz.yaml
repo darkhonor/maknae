@@ -38,7 +38,9 @@ permissions:
 # call still needs a tools.yaml entry and a matching Tool(...) grant, and `tool.*` names
 # both tool terms. Remove the line to turn tool calls off for a role. `web.fetch` and
 # `web.search` (#566) let a role use the web tools; they reach nothing until maknae.yaml
-# has a web: section, and `web.*` names both.
+# has a web: section, and `web.*` names both. `admin.notice.list` and
+# `admin.notice.acknowledge` (#775) read and clear the open containment incidents and
+# stop notices; `admin.status` alone shows how many are open.
 roles:
   admin:
     allow:
@@ -60,6 +62,8 @@ roles:
       - "web.fetch"
       - "web.search"
       - "tool.invoke"
+      - "admin.notice.list"
+      - "admin.notice.acknowledge"
   user:
     allow:
       - "session.prompt"

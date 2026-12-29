@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maknae_audit_append::{AuditEmit, ControlAudit, SessionIds};
+use maknae_graph::control::Trigger;
 use maknae_proto::desired::{Ack, Applied, CONTROL_MISSED_MAX};
 use tokio::sync::{mpsc, Notify};
+use tokio::time::Instant;
 
+use super::notice::{Incident, Notice, Opening};
 use super::{Change, Component, Desired};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +200,8 @@ pub(crate) struct ControlTrail<E> {
 pub(crate) const STATE_ACTION: &str = "control.state";
 pub(crate) const APPLY_ACTION: &str = "control.apply";
 pub(crate) const CHANNEL_ACTION: &str = "control.channel";
+pub(crate) const NOTICE_ACTION: &str = "control.notice";
+pub(crate) const INCIDENT_ACTION: &str = "control.incident";
 
 /// The control block for `c` at `generation`: what `claim`'s acknowledgement says it received,
 /// applied or failed to apply, and whether that claim was left untaken as stale.
@@ -209,7 +214,9 @@ pub(crate) fn claimed(
     let (applied, failed) = match claim.map(|(ack, _)| ack.applied) {
         None | Some(Applied::Nothing) => (None, None),
         Some(Applied::Through(g)) => (Some(g), None),
-        Some(Applied::Failed { generation, code }) => (None, Some((generation, code.as_str()))),
+        Some(Applied::Failed {
+            generation, code, ..
+        }) => (None, Some((generation, code.as_str()))),
     };
     ControlAudit {
         component: c.name(),
@@ -225,12 +232,49 @@ pub(crate) fn claimed(
     }
 }
 
+/// The control block of a record that names a component and no generation.
+fn named(component: String) -> ControlAudit {
+    ControlAudit {
+        component,
+        generation: 0,
+        received: None,
+        applied: None,
+        failed: None,
+        failure: None,
+        stale: false,
+        added: Vec::new(),
+        removed: Vec::new(),
+        code: None,
+    }
+}
+
+/// The component a report's record names: `kernel` once the agent acted, else the component
+/// whose answer opened it, if one did.
+fn answered_by(trigger: Trigger, component: &Option<String>) -> String {
+    match trigger {
+        Trigger::Acted => "kernel".into(),
+        Trigger::StillRunning | Trigger::Unacknowledged => {
+            component.clone().unwrap_or_else(|| "kernel".into())
+        }
+    }
+}
+
 fn names(resources: &[maknae_proto::desired::Resource]) -> Vec<String> {
     resources.iter().map(super::resource_name).collect()
 }
 
 impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
     async fn write(&self, action: &str, reason: &str, control: ControlAudit) {
+        let rec = self.record(action, reason, control);
+        self.append_within(&rec, action, reason).await;
+    }
+
+    fn record(
+        &self,
+        action: &str,
+        reason: &str,
+        control: ControlAudit,
+    ) -> maknae_audit_append::AuditRecord {
         let seq = maknae_audit_append::Seq::new();
         let mut rec = crate::run::make_record(
             "control",
@@ -250,7 +294,16 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
             &self.au3_1,
         );
         rec.control = Some(Box::new(control));
-        if let Err(e) = self.emit.emit_within(&rec, self.append_bound).await {
+        rec
+    }
+
+    async fn append_within(
+        &self,
+        rec: &maknae_audit_append::AuditRecord,
+        action: &str,
+        reason: &str,
+    ) {
+        if let Err(e) = self.emit.emit_within(rec, self.append_bound).await {
             eprintln!("maknaed: AUDIT WRITE FAILED on {action} ({reason}): {e}");
         }
     }
@@ -285,41 +338,105 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
             Note::Channel(t) => {
                 let (name, what) = t.parts();
                 eprintln!("maknaed: control: {name} {what}");
-                let control = ControlAudit {
-                    component: name,
-                    generation: 0,
-                    received: None,
-                    applied: None,
-                    failed: None,
-                    failure: None,
-                    stale: false,
-                    added: Vec::new(),
-                    removed: Vec::new(),
-                    code: None,
-                };
-                self.write(CHANNEL_ACTION, what, control).await;
+                self.write(CHANNEL_ACTION, what, named(name)).await;
             }
         }
     }
+
+    fn notice(&self, n: &Notice) -> (String, maknae_audit_append::AuditRecord) {
+        let code = n.trigger.name();
+        let reason = format!("notice {} opened: {code}", n.id);
+        let component = answered_by(n.trigger, &n.component);
+        let control = ControlAudit {
+            code: Some(code.to_owned()),
+            ..named(component)
+        };
+        let mut rec = self.record(NOTICE_ACTION, &reason, control);
+        rec.subject.agent = Some(n.agent.as_str().to_owned());
+        rec.subject.task_id = Some(n.run.task.to_string());
+        (reason, rec)
+    }
+
+    fn incident(&self, i: &Incident) -> (String, maknae_audit_append::AuditRecord) {
+        let code = i.trigger.name();
+        let reason = format!(
+            "incident {} opened: {code}; contained {}",
+            i.id, i.contained
+        );
+        let component = answered_by(i.trigger, &i.component);
+        let control = ControlAudit {
+            code: Some(code.to_owned()),
+            ..named(component)
+        };
+        let mut rec = self.record(INCIDENT_ACTION, &reason, control);
+        rec.subject.agent = Some(i.agent.as_str().to_owned());
+        rec.subject.task_id = i.task.map(|r| r.task.to_string());
+        (reason, rec)
+    }
+
+    /// Appends the record of `report`'s opening; what to journal when it was not appended.
+    async fn opening(&self, report: &Opening) -> Result<(), String> {
+        let (reason, rec) = match report {
+            Opening::Notice(n) => self.notice(n),
+            Opening::Incident(i) => self.incident(i),
+        };
+        self.emit
+            .emit_within(&rec, self.append_bound)
+            .await
+            .map_err(|e| {
+                format!(
+                    "maknaed: AUDIT WRITE FAILED on {} ({reason}): {e}; retried with backoff",
+                    rec.action
+                )
+            })
+    }
 }
 
-/// Writes every generation published since the last pass (latest wins per component) and each
-/// note, one at a time; the links and the refresher never wait on it.
+/// Writes every generation published since the last pass (latest wins per component), then the
+/// opening of one report not yet recorded, then a note, one at a time; the links and the
+/// refresher never wait on it. A failed opening stays owed and is tried again after a backoff,
+/// or at once when an acknowledgement asks for it.
 pub(crate) async fn record<E: AuditEmit + Send + Sync>(
     desired: Arc<Desired>,
     trail: Arc<ControlTrail<E>>,
     mut notes: mpsc::Receiver<Note>,
 ) {
+    let mut retry: Option<(Duration, Instant)> = None;
     loop {
         for change in desired.take_changes() {
             trail.state(&change).await;
         }
+        let mut more = false;
+        if retry.is_none_or(|(_, at)| at <= Instant::now()) {
+            match desired.owed() {
+                Some(report) => match trail.opening(&report).await {
+                    Ok(()) => {
+                        desired.mark_recorded(report.id());
+                        (retry, more) = (None, true);
+                    }
+                    Err(failed) => {
+                        if retry.is_none() {
+                            crate::run::journal(failed);
+                        }
+                        let wait = super::retry_after(retry.map(|(wait, _)| wait));
+                        retry = Some((wait, Instant::now() + wait));
+                    }
+                },
+                None => retry = None,
+            }
+        }
+        let at = retry.map(|(_, at)| at);
         tokio::select! {
             note = notes.recv() => match note {
                 Some(note) => trail.note(&note).await,
                 None => return,
             },
             () = desired.changed() => {}
+            () = desired.asked() => {
+                retry = retry.map(|(wait, _)| (wait, Instant::now()));
+            }
+            () = tokio::time::sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {}
+            () = std::future::ready(()), if more => {}
         }
     }
 }

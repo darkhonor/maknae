@@ -13,7 +13,7 @@ use maknae_io::credential::LockedCredentials;
 use maknae_io::filter::ValueFilter;
 use maknae_io::{MaknaeSecretBytes, RamLocks, Zeroizing};
 use maknae_proto::component::ReportText;
-use maknae_proto::desired::{ApplyFailure, Resource, State, WorkScope, APPLY_WITHIN};
+use maknae_proto::desired::{ApplyFailure, Resource, State, TaskRun, WorkScope, APPLY_WITHIN};
 use maknae_proto::launch::{SUBJECT_UID, TASK, WORKSPACE_ROOT};
 use maknae_proto::launch_wire::{
     Framed, LaunchInputsWire, LaunchRefusalCode, OutputStream, WireExit, OUTPUT_CHUNK_MAX,
@@ -25,7 +25,7 @@ use maknae_proto::{Bytes, InvocationId, ProxyIdentityHex, TaskId, WireAttr, Wire
 use maknae_vault::framed::{read_framed, write_framed};
 use maknae_vault::standing::{serve_standing, Apply, Seat, StandingEnd, StopSet};
 use maknae_vault::{AuthenticatedStream, KernelOnly, PeerCreds, PlaneListener};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -1276,6 +1276,16 @@ impl Apply for OrderServer {
         Box::pin(async move {
             let _ = ended(covered).await;
         })
+    }
+
+    fn running(&self) -> Vec<TaskRun> {
+        let registry = self.running();
+        let runs: BTreeSet<TaskRun> = registry
+            .cutting()
+            .filter(|live| live.ended.borrow().is_none())
+            .filter_map(|live| live.scope.task)
+            .collect();
+        runs.into_iter().collect()
     }
 }
 

@@ -18,6 +18,7 @@ use maknae_vault::framed::{read_framed, write_framed};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::Instant;
 
+use super::notice::RaisedFor;
 use super::status::{ControlTrail, Note, Notes};
 use super::{Acked, Component, Desired};
 use crate::enrollment::EnrollmentView;
@@ -266,6 +267,8 @@ pub(crate) struct Exchange {
     late: Option<u64>,
     refused: Option<u64>,
     undecodable: Option<u64>,
+    /// What a still-running answer of this kernel run has left open, per run.
+    raised: RaisedFor,
 }
 
 /// Whether `generation` is above the last one noted and at most the kernel's; if so, it is
@@ -288,6 +291,7 @@ impl Exchange {
             late: None,
             refused: None,
             undecodable: None,
+            raised: RaisedFor::new(),
         }
     }
 
@@ -322,6 +326,7 @@ impl Exchange {
             Applied::Failed {
                 code: ApplyFailure::Undecodable,
                 generation,
+                ..
             } => {
                 if above(&mut self.undecodable, generation, kernel) {
                     let code = ApplyFailure::Undecodable.as_str();
@@ -331,7 +336,11 @@ impl Exchange {
             Applied::Failed {
                 code: ApplyFailure::StillRunning,
                 generation,
+                task,
             } => {
+                if let Some(named) = task.filter(|_| ours) {
+                    desired.still_running(&self.c, named, generation, &mut self.raised);
+                }
                 if ours && above(&mut self.still_running, generation, kernel) {
                     let code = ApplyFailure::StillRunning.as_str();
                     self.apply(generation, format!("failed: {code}"), None, claim);

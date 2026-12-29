@@ -258,6 +258,7 @@ fn an_undecodable_state_closes_every_tunnel() {
                 applied: Applied::Failed {
                     generation: 1,
                     code: ApplyFailure::Undecodable,
+                    task: None,
                 },
             })
         );
@@ -325,6 +326,25 @@ fn a_lost_ack_is_answered_again_on_the_next_beat() {
             ]
         );
         s.serving.abort();
+    });
+}
+
+#[test]
+fn the_stop_state_names_the_runs_of_the_tickets_it_covers() {
+    let tickets = Arc::new(Tickets::new(Duration::from_secs(600)));
+    runtime().block_on(async {
+        let run = TaskRun {
+            task: TaskId([3; 16]),
+            run: 2,
+        };
+        let scope = maknae_proto::desired::WorkScope {
+            task: Some(run),
+            ..a_person()
+        };
+        let _r = held(&tickets, "covered", scope);
+        let stops = Stops(Arc::clone(&tickets));
+        tickets.replace_stops(vec![Resource::Site]);
+        assert_eq!(stops.running(), [run]);
     });
 }
 

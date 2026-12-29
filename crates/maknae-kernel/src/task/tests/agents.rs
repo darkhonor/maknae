@@ -357,14 +357,27 @@ fn past_its_bound_the_oldest_acknowledged_run_is_forgotten() {
 
 #[test]
 fn unenrolment_drops_what_the_agent_acknowledged() {
-    let (_cuts, desired) = control();
-    let store = Arc::new(TaskStore::new());
+    let (cuts, desired) = control();
+    let store = Arc::new(over_control(&MemTaskBlobs::default(), &desired));
+    follow(&desired, &store, three());
+    let t = working_task(&store, Tasker::Uid(BOB));
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    desired.refresh(&store, &three());
+    applied(&desired, "hobi", 1);
+    desired.save().unwrap();
+    assert_eq!(
+        cuts.layer().acked.into_keys().collect::<Vec<_>>(),
+        [("hobi".to_owned(), t.0)]
+    );
     follow(&desired, &store, contained(&[HOBI]));
     applied(&desired, "hobi", 1);
     follow(&desired, &store, Containing(without_hobi(), [HOBI].into()));
     follow(&desired, &store, contained(&[HOBI]));
     assert_eq!(agent_state(&desired, "hobi"), [AgentResource::Agent].into());
     assert_eq!(desired.acted_under(&id("hobi"), None, None, now()), None);
+    assert_eq!(desired.acted_under(&id("hobi"), Some(t), None, now()), None);
+    desired.save().unwrap();
+    assert!(cuts.layer().acked.keys().all(|(a, _)| a != "hobi"));
 }
 
 #[test]
@@ -381,6 +394,23 @@ fn a_tasks_current_run_is_its_records_in_any_state() {
     );
     assert_eq!(store.current_run(&t), Some(1));
     assert_eq!(store.current_run(&TaskId([9; 16])), None);
+}
+
+#[test]
+fn a_tasks_current_run_of_an_agent_is_its_records_only_for_that_agent_and_uid() {
+    let tasks = MemTaskBlobs::default();
+    let (_cuts, desired) = control();
+    let store = Arc::new(over_control(&tasks, &desired));
+    let t = working_task(&store, Tasker::Uid(BOB));
+    let rec = store.record(&t).unwrap();
+    let (agent, uid) = (rec.agent.clone(), rec.agent_uid);
+    assert_ne!(agent, id("jin"));
+    assert_eq!(store.current_run_of(&t, &agent, uid), Some(1));
+    assert_eq!(store.current_run_of(&t, &id("jin"), uid), None);
+    assert_eq!(store.current_run_of(&t, &agent, uid + 1), None);
+    store.stop(&t, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(store.current_run_of(&t, &agent, uid), Some(1));
+    assert_eq!(store.current_run_of(&TaskId([9; 16]), &agent, uid), None);
 }
 
 /// Each enrolled agent's helper, over a dial that never answers.

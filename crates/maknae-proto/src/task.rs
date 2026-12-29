@@ -1142,6 +1142,180 @@ impl Whole for ReleasePage {
     };
 }
 
+pub const NOTICE_PAGE_MAX: usize = 32;
+
+/// Which open reports an `admin.notice.list` pages: containment incidents or stop notices.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum NoticeKind {
+    Incident,
+    Stop,
+}
+
+/// What showed the work still active: a request after the agent acknowledged, a request
+/// 30 seconds unacknowledged, or a component's still-running answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum NoticeTrigger {
+    Acted,
+    Unacknowledged,
+    StillRunning,
+}
+
+/// An open stop notice. `tasker` is who gave the task; `stopped_secs` is when its run was cut.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct NoticeView {
+    pub id: u64,
+    pub task: TaskId,
+    pub run: u64,
+    pub agent: String,
+    pub tasker: String,
+    pub stopped_secs: u64,
+    pub opened_secs: u64,
+    pub trigger: NoticeTrigger,
+    pub component: Option<String>,
+    pub refused: u64,
+    pub other_tasks: u32,
+    pub other_people: u32,
+    pub at_limit: bool,
+}
+
+impl Whole for NoticeView {
+    const FIELDS: () = {
+        if let Some(Self {
+            id,
+            task,
+            run,
+            agent,
+            tasker,
+            stopped_secs,
+            opened_secs,
+            trigger,
+            component,
+            refused,
+            other_tasks,
+            other_people,
+            at_limit,
+        }) = None::<&Self>
+        {
+            let _: &&u64 = &id;
+            let _: &&TaskId = &task;
+            let _: &&u64 = &run;
+            // The agent's id and the tasker as `uid:<n>` or `agent:<id>`, both of which an
+            // admin already reads in `admin.subject.list` (#775).
+            let _: &&String = &agent;
+            let _: &&String = &tasker;
+            let _: &&u64 = &stopped_secs;
+            let _: &&u64 = &opened_secs;
+            let _: &&NoticeTrigger = &trigger;
+            // The kernel's own name for a component: a fixed kind with an agent id or uid.
+            let _: &&Option<String> = &component;
+            // Counts only, never a task id or a person's name.
+            let _: &&u64 = &refused;
+            let _: &&u32 = &other_tasks;
+            let _: &&u32 = &other_people;
+            let _: &&bool = &at_limit;
+        }
+    };
+}
+
+/// `next` is the id of the last entry, given when more remain.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct NoticePage {
+    pub entries: Vec<NoticeView>,
+    pub next: Option<u64>,
+}
+
+impl Whole for NoticePage {
+    const FIELDS: () = {
+        if let Some(Self { entries, next }) = None::<&Self> {
+            let _: &&Vec<NoticeView> = &entries;
+            released(entries);
+            let _: &&Option<u64> = &next;
+        }
+    };
+}
+
+/// An open containment incident: `agent` acted, or a component reported its work, while
+/// `contained` (`agent:<id>` or `uid:<n>`) was contained, since `since_secs`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct IncidentView {
+    pub id: u64,
+    pub agent: String,
+    pub contained: String,
+    pub since_secs: u64,
+    pub opened_secs: u64,
+    pub trigger: NoticeTrigger,
+    pub component: Option<String>,
+    pub task: Option<crate::desired::TaskRun>,
+    pub refused: u64,
+    #[serde(default)]
+    pub session_down: bool,
+}
+
+impl Whole for IncidentView {
+    const FIELDS: () = {
+        if let Some(Self {
+            id,
+            agent,
+            contained,
+            since_secs,
+            opened_secs,
+            trigger,
+            component,
+            task,
+            refused,
+            session_down,
+        }) = None::<&Self>
+        {
+            let _: &&u64 = &id;
+            // The agent's id and the contained subject as `uid:<n>` or `agent:<id>`, both of
+            // which an admin already reads in `admin.subject.list` (#775).
+            let _: &&String = &agent;
+            let _: &&String = &contained;
+            let _: &&u64 = &since_secs;
+            let _: &&u64 = &opened_secs;
+            let _: &&NoticeTrigger = &trigger;
+            // The kernel's own name for a component: a fixed kind with an agent id or uid.
+            let _: &&Option<String> = &component;
+            let _: &&Option<crate::desired::TaskRun> = &task;
+            let _: &&u64 = &refused;
+            let _: &&bool = &session_down;
+        }
+    };
+}
+
+/// `next` is the id of the last entry, given when more remain.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct IncidentPage {
+    pub entries: Vec<IncidentView>,
+    pub next: Option<u64>,
+}
+
+impl Whole for IncidentPage {
+    const FIELDS: () = {
+        if let Some(Self { entries, next }) = None::<&Self> {
+            let _: &&Vec<IncidentView> = &entries;
+            released(entries);
+            let _: &&Option<u64> = &next;
+        }
+    };
+}
+
+/// `was` is what the id named, `None` when nothing was open under it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct NoticeAcknowledged {
+    pub id: u64,
+    pub was: Option<NoticeKind>,
+}
+
+impl Whole for NoticeAcknowledged {
+    const FIELDS: () = {
+        if let Some(Self { id, was }) = None::<&Self> {
+            let _: &&u64 = &id;
+            let _: &&Option<NoticeKind> = &was;
+        }
+    };
+}
+
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
@@ -2814,6 +2988,81 @@ mod tests {
             entries: vec![entry; HELD_PAGE_MAX],
             next: Some(TaskCursor::from_seq(u64::MAX)),
         }));
+    }
+
+    #[test]
+    fn a_maximal_notice_page_and_a_maximal_incident_page_fit_a_control_frame() {
+        let agent = "a".repeat(32);
+        let subject = format!("agent:{agent}");
+        let component = format!("helper-{agent}-{}", u32::MAX);
+        let notice = NoticeView {
+            id: u64::MAX,
+            task: TaskId([0xff; 16]),
+            run: u64::MAX,
+            agent: agent.clone(),
+            tasker: subject.clone(),
+            stopped_secs: u64::MAX,
+            opened_secs: u64::MAX,
+            trigger: NoticeTrigger::Unacknowledged,
+            component: Some(component.clone()),
+            refused: u64::MAX,
+            other_tasks: u32::MAX,
+            other_people: u32::MAX,
+            at_limit: true,
+        };
+        assert_fits_a_control_frame(crate::Payload::Notices(NoticePage {
+            entries: vec![notice; NOTICE_PAGE_MAX],
+            next: Some(u64::MAX),
+        }));
+        let incident = IncidentView {
+            id: u64::MAX,
+            agent,
+            contained: subject,
+            since_secs: u64::MAX,
+            opened_secs: u64::MAX,
+            trigger: NoticeTrigger::Unacknowledged,
+            component: Some(component),
+            task: Some(crate::desired::TaskRun {
+                task: TaskId([0xff; 16]),
+                run: u64::MAX,
+            }),
+            refused: u64::MAX,
+            session_down: true,
+        };
+        assert_fits_a_control_frame(crate::Payload::Incidents(IncidentPage {
+            entries: vec![incident; NOTICE_PAGE_MAX],
+            next: Some(u64::MAX),
+        }));
+    }
+
+    #[test]
+    fn the_notice_verbs_and_an_acknowledgement_round_trip() {
+        for verb in [
+            crate::Verb::AdminNoticeList {
+                kind: NoticeKind::Incident,
+                after: None,
+            },
+            crate::Verb::AdminNoticeList {
+                kind: NoticeKind::Stop,
+                after: Some(7),
+            },
+            crate::Verb::AdminNoticeAcknowledge { id: 9 },
+        ] {
+            assert_eq!(crate::class_of(&verb), crate::FrameClass::Control);
+            let req = crate::Request {
+                protocol_version: crate::PROTOCOL_VERSION,
+                verb,
+                task: None,
+            };
+            let back = crate::decode_request(&crate::encode_request(&req).unwrap()).unwrap();
+            assert_eq!(back, req);
+        }
+        for was in [None, Some(NoticeKind::Stop), Some(NoticeKind::Incident)] {
+            assert_fits_a_control_frame(crate::Payload::NoticeAcknowledged(NoticeAcknowledged {
+                id: 9,
+                was,
+            }));
+        }
     }
 
     #[test]

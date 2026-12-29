@@ -250,6 +250,7 @@ impl StopsSender {
             h.applied = Applied::Failed {
                 generation: h.received,
                 code: ApplyFailure::Undecodable,
+                task: None,
             };
             h.woken()
         };
@@ -596,6 +597,7 @@ mod tests {
         let failed = Applied::Failed {
             generation: 4,
             code: ApplyFailure::Undecodable,
+            task: None,
         };
         assert_eq!(sender.ack(), ack(0, 4, failed));
         drop(worked);

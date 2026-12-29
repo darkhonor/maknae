@@ -206,6 +206,8 @@ mod tests {
             containment: Vec::new(),
             control: Vec::new(),
             liveness: view,
+            incidents: u64::MAX,
+            notices: u64::MAX,
         };
         let framed = maknae_proto::encode_response(&maknae_proto::Response {
             protocol_version: maknae_proto::PROTOCOL_VERSION,

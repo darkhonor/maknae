@@ -12,7 +12,7 @@ use maknae_config::{ConfigError, ProxyPlane};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_launch_gate::accept::accepted;
 use maknae_launch_gate::throttle::{self, PerUid};
-use maknae_proto::desired::{ApplyFailure, Resource, State};
+use maknae_proto::desired::{ApplyFailure, Resource, State, TaskRun};
 use maknae_vault::standing::{serve_standing, Apply, BoxFuture, Seat, StandingEnd};
 use maknae_vault::{
     AuthenticatedStream, ControlTrust, EgressLogin, KernelOnly, PeerCreds, PlaneClient,
@@ -241,6 +241,10 @@ impl Apply for Stops {
     fn stop_everything(&self) -> BoxFuture<'_, ()> {
         self.0.stop_everything();
         Box::pin(self.0.uncovered())
+    }
+
+    fn running(&self) -> Vec<TaskRun> {
+        self.0.held_covered_runs()
     }
 }
 

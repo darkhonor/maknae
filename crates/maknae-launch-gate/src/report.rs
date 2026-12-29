@@ -243,6 +243,10 @@ mod tests {
             self.stopped_all.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {})
         }
+
+        fn running(&self) -> Vec<desired::TaskRun> {
+            Vec::new()
+        }
     }
 
     fn fake() -> Arc<Fake> {
@@ -502,7 +506,8 @@ mod tests {
                 failed.applied,
                 Applied::Failed {
                     generation: 1,
-                    code: ApplyFailure::Undecodable
+                    code: ApplyFailure::Undecodable,
+                    task: None,
                 }
             );
             assert_eq!(apply.stopped_all.load(Ordering::SeqCst), before + 1);
@@ -573,6 +578,7 @@ mod tests {
         let still = Applied::Failed {
             generation: 2,
             code: ApplyFailure::StillRunning,
+            task: None,
         };
         assert_eq!(read_ack(&mut kernel).await.applied, still, "at its bound");
         assert!(began.elapsed() >= APPLY_WITHIN);
