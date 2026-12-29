@@ -2771,15 +2771,16 @@ impl TaskStore {
         self.held().live(id).map(|r| r.starts)
     }
 
-    /// How many of `agent`'s queued and working tasks there are besides `but`, and how many
-    /// distinct people are at their roots.
+    /// How many of `agent`'s queued and working tasks there are besides `but`, not already due a
+    /// close or a hold, and how many distinct people are at their roots.
     pub(crate) fn other_work(&self, agent: &AgentId, but: &TaskId) -> (u32, u32) {
         let held = self.held();
         let mut tasks = 0u32;
         let mut people = BTreeSet::new();
         for (id, r) in &held.tasks {
             let open = matches!(r.state, TaskState::Queued | TaskState::Working);
-            if id == but || r.pending || !open || r.agent != *agent {
+            let due = held.closing.contains_key(id) || held.holding.contains_key(id);
+            if id == but || r.pending || !open || due || r.agent != *agent {
                 continue;
             }
             tasks = tasks.saturating_add(1);
@@ -5522,6 +5523,29 @@ mod tests {
         );
         store.start_for_test(&t);
         assert!(store.working(&t, &id("hobi"), HOBI).is_ok());
+    }
+
+    #[test]
+    fn other_work_leaves_out_a_task_already_due_a_close_or_a_hold() {
+        let store = Arc::new(TaskStore::new());
+        let hobi = id("hobi");
+        let by = |uid: u32| held_by(&store, Tasker::Uid(uid));
+        let but = by(1000);
+        store.start_for_test(&but);
+        let closing = by(1001);
+        store.start_for_test(&closing);
+        let holding = by(1002);
+        store.start_for_test(&holding);
+        assert_eq!(store.other_work(&hobi, &but), (2, 2));
+        store.held().closing.insert(closing, TaskClose::AgentLost);
+        store.mark_unenrolled(&crate::enrollment::Containing(
+            view(&[("hobi", HOBI)]),
+            [1002].into(),
+        ));
+        assert!(store.held().holding.contains_key(&holding));
+        assert_eq!(store.record(&closing).unwrap().state, TaskState::Working);
+        assert_eq!(store.record(&holding).unwrap().state, TaskState::Working);
+        assert_eq!(store.other_work(&hobi, &but), (0, 0));
     }
 
     #[test]

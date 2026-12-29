@@ -13,7 +13,7 @@ use maknae_proto::{
     NoticeView, Payload, ReleaseResult, NOTICE_PAGE_MAX,
 };
 
-use crate::desired::notice::{Kind, NOTICES_PER_AGENT_MAX};
+use crate::desired::notice::{Incident, Kind, Notice, NOTICES_PER_AGENT_MAX};
 use crate::desired::Desired;
 use crate::handler::Stamp;
 use crate::task::{Contained, HeldTask, Holding, ReleaseRefusal, Released, TaskStore};
@@ -629,22 +629,8 @@ pub(crate) fn notice_list(
             let entries = page
                 .iter()
                 .map(|n| {
-                    let (other_tasks, other_people) = tasks.other_work(&n.agent, &n.run.task);
-                    NoticeView {
-                        id: n.id,
-                        task: n.run.task,
-                        run: n.run.run,
-                        agent: n.agent.as_str().to_owned(),
-                        tasker: n.order.tasker.clone(),
-                        stopped_secs: n.order.at,
-                        opened_secs: n.opened,
-                        trigger: notice_trigger(n.trigger),
-                        component: n.component.clone(),
-                        refused: n.refused,
-                        other_tasks,
-                        other_people,
-                        at_limit: open(&n.agent) >= NOTICES_PER_AGENT_MAX,
-                    }
+                    let other = tasks.other_work(&n.agent, &n.run.task);
+                    notice_view(n, other, open(&n.agent) >= NOTICES_PER_AGENT_MAX)
                 })
                 .collect();
             Payload::Notices(NoticePage { entries, next })
@@ -652,23 +638,42 @@ pub(crate) fn notice_list(
         NoticeKind::Incident => {
             let all = desired.incidents();
             let (page, next) = paged(&all, after, |i| i.id);
-            let entries = page
-                .iter()
-                .map(|i| IncidentView {
-                    id: i.id,
-                    agent: i.agent.as_str().to_owned(),
-                    contained: i.contained.clone(),
-                    since_secs: i.since,
-                    opened_secs: i.opened,
-                    trigger: notice_trigger(i.trigger),
-                    component: i.component.clone(),
-                    task: i.task,
-                    refused: i.refused,
-                    session_down: i.session_down,
-                })
-                .collect();
+            let entries = page.iter().map(incident_view).collect();
             Payload::Incidents(IncidentPage { entries, next })
         }
+    }
+}
+
+fn notice_view(n: &Notice, (other_tasks, other_people): (u32, u32), at_limit: bool) -> NoticeView {
+    NoticeView {
+        id: n.id,
+        task: n.run.task,
+        run: n.run.run,
+        agent: n.agent.as_str().to_owned(),
+        tasker: n.order.tasker.clone(),
+        stopped_secs: n.order.at,
+        opened_secs: n.opened,
+        trigger: notice_trigger(n.trigger),
+        component: n.component.clone(),
+        refused: n.refused,
+        other_tasks,
+        other_people,
+        at_limit,
+    }
+}
+
+fn incident_view(i: &Incident) -> IncidentView {
+    IncidentView {
+        id: i.id,
+        agent: i.agent.as_str().to_owned(),
+        contained: i.contained.clone(),
+        since_secs: i.since,
+        opened_secs: i.opened,
+        trigger: notice_trigger(i.trigger),
+        component: i.component.clone(),
+        task: i.task,
+        refused: i.refused,
+        session_down: i.session_down,
     }
 }
 
@@ -711,6 +716,9 @@ pub(crate) fn notice_kind(k: Kind) -> NoticeKind {
 mod tests {
     use super::*;
 
+    use maknae_io::Zeroizing;
+    use maknae_proto::{SecretText, TaskClose};
+
     #[test]
     fn each_trigger_is_sent_under_its_own_name() {
         let sent: Vec<NoticeTrigger> = Trigger::ALL.into_iter().map(notice_trigger).collect();
@@ -723,8 +731,72 @@ mod tests {
             ]
         );
     }
-    use maknae_io::Zeroizing;
-    use maknae_proto::{SecretText, TaskClose};
+
+    #[test]
+    fn each_view_carries_every_field_from_its_own_source() {
+        let run = maknae_proto::desired::TaskRun {
+            task: TaskId([7; 16]),
+            run: 3,
+        };
+        let notice = Notice {
+            id: 11,
+            run,
+            agent: AgentId::parse("hobi").unwrap(),
+            order: crate::desired::Order {
+                tasker: "uid:1002".into(),
+                at: 100,
+            },
+            opened: 200,
+            trigger: Trigger::StillRunning,
+            component: Some("egress".into()),
+            refused: 5,
+        };
+        assert_eq!(
+            notice_view(&notice, (6, 4), true),
+            NoticeView {
+                id: 11,
+                task: run.task,
+                run: 3,
+                agent: "hobi".into(),
+                tasker: "uid:1002".into(),
+                stopped_secs: 100,
+                opened_secs: 200,
+                trigger: NoticeTrigger::StillRunning,
+                component: Some("egress".into()),
+                refused: 5,
+                other_tasks: 6,
+                other_people: 4,
+                at_limit: true,
+            }
+        );
+        let incident = Incident {
+            id: 12,
+            agent: AgentId::parse("jin").unwrap(),
+            contained: "uid:1003".into(),
+            since: 300,
+            trigger: Trigger::Acted,
+            component: Some("proxy".into()),
+            task: Some(run),
+            opened: 400,
+            refused: 9,
+            session_down: true,
+        };
+        assert_eq!(
+            incident_view(&incident),
+            IncidentView {
+                id: 12,
+                agent: "jin".into(),
+                contained: "uid:1003".into(),
+                since_secs: 300,
+                opened_secs: 400,
+                trigger: NoticeTrigger::Acted,
+                component: Some("proxy".into()),
+                task: Some(run),
+                refused: 9,
+                session_down: true,
+            }
+        );
+    }
 
     fn rec(seq: u64, rseq: Option<u64>, text: &str) -> TaskRecord {
         use crate::task::TaskObjectForTest;
