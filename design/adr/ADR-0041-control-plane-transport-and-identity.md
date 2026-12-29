@@ -548,7 +548,8 @@ An agent that obeys its containment opens none. Under a stop of itself it claims
 - **An attempt refused before the request is judged opens nothing:** a malformed or oversized frame, a failed revalidation, an expired session, an agent's account on the client socket.
 - **A contained agent's model turn that cites no task is named by no component.** It ends at the latest at the egress deadline.
 - **A contained agent's run that had already reported has no cut**, so a component still running it opens nothing.
-- **A contained agent that has not acknowledged opens nothing for its first 30 s**, unless a request acts under a stop it did acknowledge. A component that was already holding the agent stopped as a whole can count at once.
+- **A contained agent that has not acknowledged opens nothing for its first 30 s**, unless a request acts under a stop it did acknowledge.
+- **A component already told to stop all of an agent's work gets no new 30 s** for a containment or a cut that changes nothing in what it is told, so its next answer can count at once.
 - **A run stopped before its tasker was contained is closed, not held**, so going on with it opens a stop notice.
 - **A sub-task whose parent is stopped between the sub-task's hold and the storing of the hold's cut reads as stopped.** It was ordered stopped.
 - **A run closed because its agent was lost, whose close the disk refused, and then ordered stopped, keeps no order**, so it opens no notice.

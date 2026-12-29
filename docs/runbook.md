@@ -2056,11 +2056,12 @@ A compromise is possible, not proven. Check:
    ps -u <uid> -o pid,lstart,command
    ```
 
-   On Linux a tool's processes can run under the account's subordinate ids, which `ps -u` does not list. List them by unit:
+   On Linux some of a tool's processes run under other accounts, which `ps -u <uid>` does not list. List them by unit. `sudo /usr/libexec/maknae/maknae-tool-run --mode` prints the runtime mode:
 
    ```bash
    systemd-cgls -u maknae-agent@hobi.service
-   systemd-cgls -u maknae-launch@<uid>.service
+   systemd-cgls -u maknae-launch@<uid>.service       # rootless: the agent's own helper
+   systemd-cgls -u maknae-tool-run-agent.service     # rootful: its launches are under launches/<uid>
    ```
 4. **Stop the agent's service**, and keep it down over a reboot:
 
@@ -2068,6 +2069,12 @@ A compromise is possible, not proven. Check:
    sudo systemctl disable --now maknae-agent@hobi.service      # Linux
    sudo launchctl disable system/io.maknae.maknae-agentd.hobi  # macOS
    sudo launchctl bootout system/io.maknae.maknae-agentd.hobi  # macOS
+   ```
+
+   In rootless mode this stops the agent's helper and its tools too. In rootful mode it does not: `maknaed` orders a contained agent's launches killed, and if one is still listed, stop the agents' runner, which ends the launches of every agent on the host. Start its two sockets again when you are done:
+
+   ```bash
+   sudo systemctl stop maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket maknae-tool-run-agent.service
    ```
 
 **Once an agent is contained, treat all of its tasks as suspect**, not only the one an incident names, and whether or not an incident is open: containment is the `adversary` role in action. An incident about the agent's own containment says so. To find them:
