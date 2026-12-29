@@ -1429,6 +1429,7 @@ async fn serve_connection<S, E, P>(
         )
         .await;
         raise_acted(&session, stop, &agents);
+        judge_contained(&session, Some(stop), request.task, &agents);
         if may_respond(appended) {
             write_error_bounded(
                 &mut stream,
@@ -1443,6 +1444,7 @@ async fn serve_connection<S, E, P>(
         close_bounded(&mut stream).await;
         return;
     }
+    judge_contained(&session, None, request.task, &agents);
     let cited = match task_for(
         session.admission,
         request.task.as_ref(),
@@ -7538,6 +7540,31 @@ fn raise_acted(
             .desired
             .raise(run, agent, crate::desired::notice::Raise::Acted);
     }
+}
+
+/// A contained agent's request judged for its containment's incident; `under` is what
+/// [`acted_under`] gave for it.
+fn judge_contained(
+    session: &SessionRecord,
+    under: Option<maknae_proto::desired::AgentResource>,
+    cited: Option<maknae_proto::TaskId>,
+    agents: &AgentAdmission,
+) {
+    use maknae_proto::desired::{AgentResource, TaskRun};
+    let Some(agent) = session.agent() else {
+        return;
+    };
+    let run = match under {
+        Some(AgentResource::Task(run)) => Some(run),
+        Some(AgentResource::Agent) | Some(AgentResource::Site) | None => cited.and_then(|task| {
+            Some(TaskRun {
+                task,
+                run: agents.tasks.current_run(&task)?,
+            })
+        }),
+    };
+    let now = tokio::time::Instant::now();
+    agents.desired.contained_request(agent, under, now, run);
 }
 
 /// A stop notice, or the incident of a hold, for a task an agent cites `APPLY_LATE_AFTER`
@@ -39057,6 +39084,226 @@ mod agent_listener_tests {
                 .await
                 .unwrap();
             ping_reply(session).await
+        }
+
+        fn own_component() -> crate::desired::Component {
+            crate::desired::Component::Agent {
+                agent: hobi(),
+                uid: HOBI_UID,
+            }
+        }
+
+        /// hobi contained, and its state naming that seen but not applied.
+        async fn contained_unapplied(fx: &Fx, p: &mut Polling) -> State<AgentResource> {
+            contain_hobi(fx).await;
+            rang(&mut p.hobi).await;
+            let told = state_on(&mut p.hobi, seen(&p.first)).await.unwrap();
+            assert!(told.stopped.contains(&AgentResource::Agent), "{told:?}");
+            told
+        }
+
+        fn incidents_of(
+            fx: &Fx,
+        ) -> Vec<(
+            String,
+            maknae_graph::control::Trigger,
+            Option<maknae_proto::desired::TaskRun>,
+            u64,
+            bool,
+        )> {
+            fx.reloader
+                .desired
+                .incidents()
+                .into_iter()
+                .map(|i| {
+                    assert_eq!(i.agent, hobi());
+                    (i.contained, i.trigger, i.task, i.refused, i.session_down)
+                })
+                .collect()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agents_request_after_it_acknowledged_opens_an_incident() {
+            let fx = enrolled_hobi("state-incident-acted").await;
+            let mut p = polling(&fx).await;
+            let told = contained_unapplied(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            for refused in 1..=2 {
+                let mut data = connect(&fx).expect("a contained agent is still enrolled");
+                assert!(matches!(
+                    ping(&mut data).await,
+                    maknae_proto::RespResult::Err(_)
+                ));
+                assert_eq!(outcomes(&data).first(), Some(&violation("agent")));
+                assert_eq!(
+                    incidents_of(&fx),
+                    [(
+                        "agent:hobi".to_owned(),
+                        maknae_graph::control::Trigger::Acted,
+                        None,
+                        refused,
+                        false
+                    )]
+                );
+            }
+            assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_request_citing_a_run_stopped_before_its_agent_was_contained_opens_the_incident_and_no_notice(
+        ) {
+            let fx = enrolled_hobi("state-incident-stopped-first").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            let applied = state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            p.first = applied;
+            contained_unapplied(&fx, &mut p).await;
+            let rseq = fx.reloader.tasks.record(&id).unwrap().rseq.unwrap();
+            fx.on_tasks(move |t| t.acknowledge(&maknae_proto::Tasker::Uid(1002), &hobi(), rseq))
+                .await
+                .unwrap();
+            assert!(
+                fx.reloader.tasks.record(&id).is_none(),
+                "the close was collected"
+            );
+            let out = refused_citing(&fx, Some(id)).await;
+            assert_eq!(out.first(), Some(&violation(&format!("task {id} run 1"))));
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Acted,
+                    Some(task_run(id, 1)),
+                    1,
+                    false
+                )]
+            );
+            assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
+
+            let fx = enrolled_hobi("state-notice-tasker-contained-after").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            contain_uid(&fx, 1002).await;
+            fx.on_tasks(|t| t.close_all_due()).await;
+            published(&fx);
+            let out = refused_citing(&fx, Some(id)).await;
+            assert_eq!(out.first(), Some(&violation(&format!("task {id} run 1"))));
+            let notices: Vec<_> = fx
+                .reloader
+                .desired
+                .notices()
+                .into_iter()
+                .map(|n| (n.run, n.trigger))
+                .collect();
+            assert_eq!(
+                notices,
+                [(task_run(id, 1), maknae_graph::control::Trigger::Acted)]
+            );
+            assert!(fx.reloader.desired.incidents().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agent_still_sending_thirty_seconds_unacknowledged_opens_an_incident() {
+            let fx = enrolled_hobi("state-incident-unacknowledged").await;
+            let mut p = polling(&fx).await;
+            let id = working_for_hobi(&fx, 1002);
+            contained_unapplied(&fx, &mut p).await;
+            denied(&refused_citing(&fx, Some(id)).await);
+            assert!(incidents_of(&fx).is_empty(), "under 30 s");
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            denied(&refused_citing(&fx, Some(id)).await);
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Unacknowledged,
+                    Some(task_run(id, 1)),
+                    1,
+                    false
+                )]
+            );
+            assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_incident_opened_with_the_agents_control_session_down_says_so() {
+            let fx = enrolled_hobi("state-incident-down").await;
+            let mut p = polling(&fx).await;
+            contained_unapplied(&fx, &mut p).await;
+            let Polling {
+                hobi: control, run, ..
+            } = p;
+            drop(control);
+            until("hobi's control session closed", || {
+                !fx.reloader.desired.is_open(&own_component())
+            })
+            .await;
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            denied(&refused_citing(&fx, None).await);
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Unacknowledged,
+                    None,
+                    1,
+                    true
+                )]
+            );
+            stop_listening(run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_obedient_contained_agent_opens_nothing() {
+            let fx = enrolled_hobi("state-obedient").await;
+            let mut p = polling(&fx).await;
+            let told = contained_unapplied(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            for _ in 0..3 {
+                state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            }
+            assert!(incidents_of(&fx).is_empty());
+            assert!(fx.reloader.desired.notices().is_empty());
+            let records = control_records(&p.emit);
+            assert!(records.iter().all(|r| r.event != VIOLATION), "{records:?}");
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_request_under_an_acknowledged_site_stop_is_a_violation_and_opens_nothing() {
+            let fx = enrolled_hobi("state-site").await;
+            let mut p = polling(&fx).await;
+            fx.reloader.desired.inject_site(true);
+            published(&fx);
+            let told = settled(&mut p.hobi, seen(&p.first), |s| {
+                s.stopped.contains(&AgentResource::Site)
+            })
+            .await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            fx.reloader
+                .desired
+                .told_earlier(&hobi(), maknae_proto::desired::APPLY_LATE_AFTER);
+            let mut data = connect(&fx).expect("hobi is admitted");
+            assert!(matches!(
+                ping(&mut data).await,
+                maknae_proto::RespResult::Err(_)
+            ));
+            assert_eq!(outcomes(&data).first(), Some(&violation("site")));
+            assert!(incidents_of(&fx).is_empty());
+            assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
         }
     }
 }

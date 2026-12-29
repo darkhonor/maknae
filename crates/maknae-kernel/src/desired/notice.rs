@@ -367,10 +367,6 @@ impl Desired {
     /// Judges a request of `agent` while it is contained: one that acted under a stop it had
     /// acknowledged (`under`, as `acted_under` gave it) at once, any other once the containment
     /// was published to it `APPLY_LATE_AFTER` before `now` with no whole stop acknowledged.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the request site calls it (#775)")
-    )]
     pub(crate) fn contained_request(
         &self,
         agent: &AgentId,
