@@ -211,8 +211,8 @@ impl Inner {
     }
 
     /// What `c`'s still-running answer at `generation` naming the cut run `named` is due: its
-    /// contained agent's incident once `c` was told of that, else, if `c`'s content covers the
-    /// cut, a stop notice or the incident of its hold.
+    /// contained agent's incident once `c` was told of that, else, once `c` was told of the cut,
+    /// a stop notice or the incident of its hold.
     fn still_due(
         &self,
         c: &Component,
@@ -231,7 +231,13 @@ impl Inner {
                 true,
             ));
         }
-        if !self.published.get(c)?.content.covers(cut) {
+        if cut
+            .told
+            .get(c)
+            .copied()
+            .flatten()
+            .is_none_or(|g| g > generation)
+        {
             return None;
         }
         let due = match was(Some(cut.cause), cut.order.clone(), cut.held_for.clone()) {
@@ -331,6 +337,7 @@ impl Desired {
     ) {
         let account = {
             let mut inner = self.lock();
+            raised.retain(|(run, _)| inner.cuts.get(&run.task).is_some_and(|cut| cut.run == *run));
             let Some((agent, due, contained)) = inner.still_due(c, named, generation) else {
                 return;
             };

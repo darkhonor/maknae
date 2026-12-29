@@ -2237,3 +2237,114 @@ async fn a_run_turned_away_at_the_cap_is_raised_on_a_later_beat_once_a_notice_is
         "raised on a later beat"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_answer_from_before_a_run_was_cut_counts_only_from_the_cuts_generation() {
+    for hold in [false, true] {
+        let (dial, mut rx) = Dial::new();
+        let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+        k.links.follow();
+        let mut m = Member::accept(&mut rx, &Component::Egress).await;
+        m.state().await;
+        let whole = StopFacts {
+            working: [run(1), run(2)].into(),
+            agents: [id("hobi")].into(),
+            ..StopFacts::default()
+        };
+        k.desired.publish(&whole, Vec::new());
+        let g = m.state().await.generation;
+        answered(&mut m, g, still(g, run(1))).await;
+        let cut = if hold {
+            held_of("hobi", 1, crate::task::Contained::Tasker, "uid:1002")
+        } else {
+            cut_of(1)
+        };
+        k.desired.publish(&whole, vec![cut]);
+        let told = m.state().await.generation;
+        assert!(told > g, "hold {hold}");
+        answered(&mut m, told, still(g, run(1))).await;
+        assert!(k.desired.notices().is_empty(), "hold {hold}");
+        assert!(k.desired.incidents().is_empty(), "hold {hold}");
+        k.desired.publish(&whole, vec![cut_of(2)]);
+        let later = m.state().await.generation;
+        assert!(later > told, "hold {hold}");
+        answered(&mut m, later, still(told, run(1))).await;
+        let notices: Vec<_> = k.desired.notices().into_iter().map(|n| n.run).collect();
+        let incidents: Vec<_> = k
+            .desired
+            .incidents()
+            .into_iter()
+            .map(|i| (i.contained, i.task))
+            .collect();
+        if hold {
+            assert!(notices.is_empty());
+            assert_eq!(incidents, [("uid:1002".to_owned(), Some(run(1)))]);
+        } else {
+            assert_eq!(notices, [run(1)]);
+            assert!(incidents.is_empty());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_answers_suppression_lasts_while_its_cut_is_held_and_goes_with_it() {
+    let (dial, mut rx) = Dial::new();
+    let k = kit(&[(Component::Egress, Arc::clone(&dial))]);
+    k.links.follow();
+    let mut m = Member::accept(&mut rx, &Component::Egress).await;
+    m.state().await;
+    let (notes, _recorded) = Notes::channel();
+    let mut ex = Exchange::new(Component::Egress, notes);
+    let answer = |ex: &mut Exchange, named: TaskRun| {
+        let at = k.desired.generation(&Component::Egress);
+        ex.ack(
+            &k.desired,
+            &Ack {
+                epoch: EPOCH,
+                received: at,
+                applied: still(at, named),
+            },
+        );
+    };
+    k.desired.publish(&working(1), vec![cut_of(1)]);
+    let mut g = m.state().await.generation;
+    answer(&mut ex, run(1));
+    let first = k.desired.notices()[0].id;
+    k.desired.acknowledge(first);
+    answer(&mut ex, run(1));
+    assert!(k.desired.notices().is_empty(), "suppressed while cut");
+    assert_eq!(ex.raised, [(run(1), Raised::Notice)].into());
+    while k.desired.owes(&Component::Egress) {
+        m.ack(g, Applied::Through(g)).await;
+        g = m.state().await.generation;
+    }
+    k.desired.publish(&working(2), vec![cut_of(2)]);
+    m.state().await;
+    assert!(k.desired.lock().cuts.values().all(|c| c.run == run(2)));
+    answer(&mut ex, run(2));
+    assert_eq!(ex.raised, [(run(2), Raised::Notice)].into(), "run 1 went");
+    let second = k.desired.notices()[0].id;
+    k.desired.acknowledge(second);
+    answer(&mut ex, run(2));
+    assert!(k.desired.notices().is_empty(), "still suppressed");
+    assert_eq!(ex.raised, [(run(2), Raised::Notice)].into());
+    let again = TaskRun { run: 2, ..run(2) };
+    let facts = StopFacts {
+        working: [again].into(),
+        ..StopFacts::default()
+    };
+    k.desired.publish(
+        &facts,
+        vec![NewCut {
+            run: again,
+            ..cut_of(2)
+        }],
+    );
+    m.state().await;
+    answer(&mut ex, again);
+    assert_eq!(
+        ex.raised,
+        [(again, Raised::Notice)].into(),
+        "the earlier run went"
+    );
+}

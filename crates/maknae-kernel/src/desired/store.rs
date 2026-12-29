@@ -443,6 +443,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             owed: components(&e.owed).map_err(refused)?,
             order: e.order.as_ref().map(order_of),
             held_for: held_for(&e.held_for)?,
+            told: BTreeMap::new(),
         };
         loaded.cuts.insert(run.task, cut);
     }
@@ -783,6 +784,7 @@ mod tests {
                         owed: all.clone(),
                         order: Some(order()),
                         held_for: Some("uid:1000".into()),
+                        told: Default::default(),
                     },
                 ),
                 (
@@ -795,6 +797,7 @@ mod tests {
                         owed: BTreeSet::new(),
                         order: None,
                         held_for: None,
+                        told: Default::default(),
                     },
                 ),
             ]

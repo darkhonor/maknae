@@ -3259,6 +3259,24 @@ async fn an_incident_opened_with_the_session_down_is_up_from_the_next_late_reque
 }
 
 #[test]
+fn a_component_let_go_is_no_longer_told_of_a_cut() {
+    let (_mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone(), Component::Egress].into());
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    let told = |d: &Desired| -> BTreeSet<Component> {
+        d.lock().cuts[&run(1, 1).task]
+            .told
+            .keys()
+            .cloned()
+            .collect()
+    };
+    assert_eq!(told(&d), [own.clone(), Component::Egress].into());
+    d.reconcile([own.clone()].into());
+    assert_eq!(told(&d), [own].into());
+}
+
+#[test]
 fn a_stored_containment_time_the_facts_no_longer_hold_is_dropped_from_the_store() {
     let (mem, d) = fresh();
     d.reconcile([Component::agent_named("hobi")].into());

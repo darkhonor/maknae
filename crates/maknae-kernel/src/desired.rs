@@ -154,6 +154,9 @@ pub struct Cut {
     pub order: Option<Order>,
     /// For a hold, who is contained.
     pub held_for: Option<String>,
+    /// Per component routed this cut, the generation since which its content has covered the
+    /// cut without a break, or `None` while it does not; in memory only.
+    pub told: BTreeMap<Component, Option<u64>>,
 }
 
 /// The tasker of a run stopped or held by order, and when it was cut, in unix seconds.
@@ -502,6 +505,7 @@ impl Inner {
                 at: wall_ms() / 1000,
             }),
             held_for: new.held_for.clone(),
+            told: BTreeMap::new(),
         };
         self.cuts.insert(new.run.task, cut);
         self.changed();
@@ -583,7 +587,30 @@ impl Inner {
             gather(&mut u.removed, &change.removed);
         }
         self.told(c);
+        self.told_cuts(c, change.is_some());
         change
+    }
+
+    /// Keeps on each cut routed to `c` the generation since which `c`'s content has covered
+    /// it, judging again only a cut new to `c` unless the content `changed`.
+    fn told_cuts(&mut self, c: &Component, changed: bool) {
+        let Inner {
+            cuts, published, ..
+        } = self;
+        let Some(p) = published.get(c) else {
+            return;
+        };
+        for cut in cuts
+            .values_mut()
+            .filter(|cut| project::routes_agent(c, &cut.agent))
+        {
+            if !changed && cut.told.contains_key(c) {
+                continue;
+            }
+            let covered = p.content.covers(cut);
+            let told = cut.told.entry(c.clone()).or_insert(None);
+            *told = covered.then(|| told.unwrap_or(p.generation));
+        }
     }
 
     /// Keeps one containment for each agent the facts hold contained, stamped when first seen.
@@ -997,6 +1024,7 @@ impl Desired {
             for c in &dropped {
                 for cut in inner.cuts.values_mut() {
                     cut.owed.remove(c);
+                    cut.told.remove(c);
                 }
                 for e in inner.work.values_mut() {
                     e.owed.remove(c);

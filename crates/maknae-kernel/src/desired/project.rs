@@ -417,6 +417,7 @@ mod tests {
             owed: BTreeSet::new(),
             order: None,
             held_for: None,
+            told: Default::default(),
         };
         assert!(!held.covers(&cut));
         assert!(held.stops_person(1000, u64::MAX));
@@ -605,6 +606,7 @@ mod tests {
             owed: [Component::Egress].into(),
             order: None,
             held_for: None,
+            told: Default::default(),
         };
         let facts = StopFacts::default();
         let egress = member(project(
@@ -891,6 +893,7 @@ mod tests {
             owed: BTreeSet::new(),
             order: None,
             held_for: None,
+            told: Default::default(),
         };
         let at = Projection::Member(
             [Resource::Task(TaskRun {

@@ -278,6 +278,7 @@ fn a_release_while_a_component_is_owed_keeps_the_cut_and_does_not_cover_the_resu
         owed: BTreeSet::new(),
         order: None,
         held_for: None,
+        told: Default::default(),
     };
     assert!(!crate::desired::Projection::Member(got).covers(&resumed));
 }
