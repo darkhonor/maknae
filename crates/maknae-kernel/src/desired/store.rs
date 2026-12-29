@@ -256,6 +256,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                     agent: cut.agent.as_str().to_owned(),
                     cause: cause_of(cut.cause),
                     owed: names(&cut.owed),
+                    order: None,
                 };
                 (task.0, entry)
             })
@@ -278,6 +279,8 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 (*uid, stop)
             })
             .collect(),
+        acked: BTreeMap::new(),
+        notices: BTreeMap::new(),
     }
 }
 

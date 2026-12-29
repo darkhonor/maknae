@@ -21276,6 +21276,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 agent: "sentinel-881 not an agent id".into(),
                 cause: maknae_graph::control::Cause::CloseStopped,
                 owed: Default::default(),
+                order: None,
             },
         );
         commit_control_at(&d, &control);

@@ -4829,6 +4829,7 @@ fn cut_layer() -> ControlLayer {
                 agent: "hobi".into(),
                 cause: Cause::CloseStopped,
                 owed: names(&["agent-hobi-2001", "egress"]),
+                order: None,
             },
         )]
         .into(),
@@ -4842,6 +4843,8 @@ fn cut_layer() -> ControlLayer {
             },
         )]
         .into(),
+        acked: Default::default(),
+        notices: Default::default(),
     }
 }
 
