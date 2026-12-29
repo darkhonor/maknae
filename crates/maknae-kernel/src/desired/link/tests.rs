@@ -45,6 +45,7 @@ fn cut_of(n: u32) -> NewCut {
         agent: id("hobi"),
         cause: CutCause::Close(TaskClose::Stopped),
         by: crate::desired::Initiator::Kernel,
+        tasker: maknae_proto::Tasker::Uid(1002),
     }
 }
 

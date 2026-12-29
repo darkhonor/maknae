@@ -21088,6 +21088,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             agent: maknae_config::AgentId::parse("hobi").unwrap(),
             cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
             by: crate::desired::Initiator::Kernel,
+            tasker: maknae_proto::Tasker::Uid(1002),
         }
     }
 
@@ -25664,6 +25665,7 @@ mod graph_writer_tests {
             agent: maknae_config::AgentId::parse("hobi").unwrap(),
             cause: CutCause::Close(maknae_proto::TaskClose::Stopped),
             by,
+            tasker: maknae_proto::Tasker::Uid(1002),
         }
     }
 

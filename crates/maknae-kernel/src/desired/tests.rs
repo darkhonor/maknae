@@ -30,6 +30,7 @@ fn cut_of(agent: &str, n: u32, r: u64) -> NewCut {
         agent: id(agent),
         cause: CutCause::Close(TaskClose::Stopped),
         by: Initiator::Kernel,
+        tasker: maknae_proto::Tasker::Uid(1002),
     }
 }
 
@@ -1075,7 +1076,7 @@ fn a_higher_run_of_an_acknowledged_task_replaces_the_lower_in_the_agents_memory(
         d.lock().acked[&hobi]
             .runs
             .iter()
-            .map(|(r, _)| *r)
+            .map(|r| r.run)
             .collect::<Vec<_>>(),
         [run(1, 2)],
         "a lower run is not kept"
@@ -1700,4 +1701,166 @@ fn a_component_owed_a_backlog_entry_is_waited_for_by_a_persons_stop() {
     stop_bob(&d, &[]);
     let due = d.owing_person(&TaskStore::new(), BOB);
     assert_eq!(due.get(&runner), Some(&d.generation(&runner)), "{due:?}");
+}
+
+#[test]
+fn an_ordered_cut_keeps_its_tasker_and_when_it_was_cut_and_a_lapse_keeps_none() {
+    let (_mem, d) = fresh();
+    let causes = [
+        (CutCause::Close(TaskClose::Stopped), true),
+        (CutCause::Close(TaskClose::Dropped), true),
+        (CutCause::Close(TaskClose::ParentEnded), true),
+        (CutCause::Hold(Contained::Tasker), true),
+        (CutCause::Hold(Contained::Root), true),
+        (CutCause::Hold(Contained::Agent), true),
+        (CutCause::Close(TaskClose::AgentLost), false),
+        (CutCause::Close(TaskClose::AgentGone), false),
+        (CutCause::Close(TaskClose::Withdrawn), false),
+    ];
+    let cuts: Vec<NewCut> = (1..)
+        .zip(causes)
+        .map(|(n, (cause, _))| NewCut {
+            cause,
+            tasker: maknae_proto::Tasker::Uid(1000 + n),
+            ..cut_of("hobi", n, 1)
+        })
+        .collect();
+    let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
+    let before = wall_ms() / 1000;
+    d.publish(&working(&runs), cuts.clone());
+    let after = wall_ms() / 1000;
+    for (n, (cause, ordered)) in (1..).zip(causes) {
+        let order = d.lock().cuts[&task(n)].order.clone();
+        match (ordered, order) {
+            (true, Some(o)) => {
+                assert_eq!(o.tasker, format!("uid:{}", 1000 + n), "{cause:?}");
+                assert!((before..=after).contains(&o.at), "{cause:?}: {}", o.at);
+            }
+            (false, None) => {}
+            (_, order) => panic!("{cause:?}: {order:?}"),
+        }
+    }
+    d.lock()
+        .cuts
+        .get_mut(&task(1))
+        .and_then(|c| c.order.as_mut())
+        .unwrap()
+        .at = 5;
+    let again = NewCut {
+        tasker: maknae_proto::Tasker::Uid(7),
+        ..cuts[0].clone()
+    };
+    d.publish(&working(&runs), vec![again]);
+    assert_eq!(
+        d.lock().cuts[&task(1)].order,
+        Some(Order {
+            tasker: "uid:1001".into(),
+            at: 5
+        })
+    );
+}
+
+/// hobi's own component held and owed one cut of task 1, saved.
+fn hobi_owes_a_cut() -> (MemControl, Arc<Desired>, Component) {
+    let (mem, d) = fresh();
+    let hobi = Component::agent_named("hobi");
+    d.reconcile([hobi.clone()].into());
+    d.publish(&working(&[run(1, 1)]), vec![cut_of("hobi", 1, 1)]);
+    d.save().unwrap();
+    (mem, d, hobi)
+}
+
+#[test]
+fn an_acknowledged_run_is_stored_with_its_order_in_the_commit_that_takes_the_agent_out_of_owed() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let held = StopFacts {
+        held: [(
+            task(2),
+            crate::task::HeldRun {
+                agent: id("hobi"),
+                run: 2,
+            },
+        )]
+        .into(),
+        ..working(&[run(1, 1), run(2, 1)])
+    };
+    d.publish(&held, vec![cut_of("hobi", 1, 1), cut_of("hobi", 2, 1)]);
+    d.save().unwrap();
+    let commits = mem.commits().len();
+    assert!(mem.layer().acked.is_empty());
+    let order = d.lock().cuts[&task(1)].order.clone().unwrap();
+    assert_eq!(d.acknowledged(&own, &through(&d, &own)), Acked::Retired(2));
+    assert_eq!(owed(&d, 1), BTreeSet::new());
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    let entry = |n: u32, run: u64, order: Option<&Order>| {
+        let entry = maknae_graph::control::AckedEntry {
+            run,
+            order: order.map(store::stored_order),
+        };
+        (("hobi".to_owned(), task(n).0), entry)
+    };
+    assert_eq!(
+        mem.layer().acked,
+        [entry(1, 1, Some(&order)), entry(2, 2, None)].into(),
+        "task 2's acknowledged run is not the run of its cut"
+    );
+}
+
+#[test]
+fn the_next_kernel_run_still_judges_a_request_under_a_stored_acknowledgement() {
+    let (mem, d, own) = hobi_owes_a_cut();
+    let order = d.lock().cuts[&task(1)].order.clone();
+    d.acknowledged(&own, &through(&d, &own));
+    d.publish(&StopFacts::default(), Vec::new());
+    assert!(d.stored_cuts().is_empty(), "the cut retired");
+    d.save().unwrap();
+    let older = Instant::now();
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    let hobi = id("hobi");
+    assert_eq!(
+        next.acted_under(&hobi, Some(task(1)), None, Instant::now()),
+        Some(AgentResource::Task(run(1, 1)))
+    );
+    assert_eq!(
+        next.acted_under(&hobi, Some(task(1)), None, older),
+        None,
+        "a connection older than the kernel run"
+    );
+    let kept: Vec<(TaskRun, Option<Order>)> = next.lock().acked[&hobi]
+        .runs
+        .iter()
+        .map(|r| (r.run, r.order.clone()))
+        .collect();
+    assert_eq!(kept, [(run(1, 1), order)]);
+}
+
+#[tokio::test]
+async fn a_report_taken_drops_the_stored_acknowledgement_of_its_task() {
+    let (mem, d, own) = hobi_owes_a_cut();
+    d.acknowledged(&own, &through(&d, &own));
+    d.save().unwrap();
+    assert_eq!(mem.layer().acked.len(), 1);
+    let woken = || tokio::time::timeout(Duration::ZERO, d.unsaved.notified());
+    let _ = woken().await;
+    let commits = mem.commits().len();
+    let hobi = id("hobi");
+    d.reported(&hobi, task(9));
+    assert!(
+        woken().await.is_err(),
+        "nothing dropped, the saver is not woken"
+    );
+    d.save().unwrap();
+    assert_eq!(
+        mem.commits().len(),
+        commits,
+        "nothing dropped, nothing to commit"
+    );
+    d.reported(&hobi, task(1));
+    assert!(woken().await.is_ok(), "the saver is woken");
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    assert!(mem.layer().acked.is_empty());
 }

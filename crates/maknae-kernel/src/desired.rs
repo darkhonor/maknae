@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use maknae_config::AgentId;
 use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
-use maknae_proto::TaskId;
+use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::enrollment::EnrollmentView;
-use crate::task::{CutCause, CutLog, NewCut, StopFacts, TaskStore};
+use crate::task::{Contained, CutCause, CutLog, NewCut, StopFacts, TaskStore};
 use crate::task_store::StoreError;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -150,6 +150,28 @@ pub struct Cut {
     pub agent: AgentId,
     pub cause: CutCause,
     pub owed: BTreeSet<Component>,
+    pub order: Option<Order>,
+}
+
+/// Who ordered a run stopped and when it was cut, in unix seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    pub tasker: String,
+    pub at: u64,
+}
+
+fn ordered(cause: CutCause) -> bool {
+    match cause {
+        CutCause::Close(TaskClose::Stopped)
+        | CutCause::Close(TaskClose::Dropped)
+        | CutCause::Close(TaskClose::ParentEnded)
+        | CutCause::Hold(Contained::Tasker)
+        | CutCause::Hold(Contained::Root)
+        | CutCause::Hold(Contained::Agent) => true,
+        CutCause::Close(TaskClose::AgentGone)
+        | CutCause::Close(TaskClose::AgentLost)
+        | CutCause::Close(TaskClose::Withdrawn) => false,
+    }
 }
 
 /// A component owed too many cuts for one agent: it is sent that agent whole instead.
@@ -296,11 +318,22 @@ impl Published {
 struct AckedStops {
     site: Option<Instant>,
     agent: Option<Instant>,
-    runs: VecDeque<(TaskRun, Instant)>,
+    runs: VecDeque<AckedRun>,
+}
+
+struct AckedRun {
+    run: TaskRun,
+    order: Option<Order>,
+    at: Instant,
 }
 
 impl AckedStops {
-    fn remember(&mut self, set: &BTreeSet<AgentResource>, at: Instant) {
+    fn remember(
+        &mut self,
+        set: &BTreeSet<AgentResource>,
+        cuts: &BTreeMap<TaskId, Cut>,
+        at: Instant,
+    ) {
         self.site = set
             .contains(&AgentResource::Site)
             .then_some(self.site.unwrap_or(at));
@@ -311,8 +344,8 @@ impl AckedStops {
             let AgentResource::Task(run) = r else {
                 continue;
             };
-            match self.runs.iter().position(|(kept, _)| kept.task == run.task) {
-                Some(i) if self.runs[i].0.run >= run.run => continue,
+            match self.runs.iter().position(|kept| kept.run.task == run.task) {
+                Some(i) if self.runs[i].run.run >= run.run => continue,
                 Some(i) => {
                     self.runs.remove(i);
                 }
@@ -321,7 +354,15 @@ impl AckedStops {
             if self.runs.len() == ACKED_RUNS_MAX {
                 self.runs.pop_front();
             }
-            self.runs.push_back((*run, at));
+            let order = cuts
+                .get(&run.task)
+                .filter(|c| c.run == *run)
+                .and_then(|c| c.order.clone());
+            self.runs.push_back(AckedRun {
+                run: *run,
+                order,
+                at,
+            });
         }
     }
 
@@ -412,6 +453,10 @@ impl Inner {
             agent: new.agent.clone(),
             cause: new.cause,
             owed,
+            order: ordered(new.cause).then(|| Order {
+                tasker: maknae_proto::tasker_text(&new.tasker),
+                at: wall_ms() / 1000,
+            }),
         };
         self.cuts.insert(new.run.task, cut);
         self.changed();
@@ -597,6 +642,26 @@ impl Desired {
     /// the open.
     pub(crate) fn open(store: Box<dyn ControlStore>, epoch: u64) -> Result<Self, StoreError> {
         let loaded = store.load()?;
+        let now = Instant::now();
+        let acked = loaded
+            .acked
+            .into_iter()
+            .map(|(a, runs)| {
+                let runs = runs
+                    .into_iter()
+                    .map(|(run, order)| AckedRun {
+                        run,
+                        order,
+                        at: now,
+                    })
+                    .collect();
+                let stops = AckedStops {
+                    runs,
+                    ..AckedStops::default()
+                };
+                (a, stops)
+            })
+            .collect();
         let mut inner = Inner {
             held: loaded.held,
             cuts: loaded.cuts,
@@ -606,6 +671,7 @@ impl Desired {
             stored: loaded.components,
             work: loaded.work,
             since: loaded.revision,
+            acked,
             ..Inner::default()
         };
         let stored: Vec<Component> = inner.stored.keys().cloned().collect();
@@ -1107,7 +1173,8 @@ impl Desired {
                 if let (Component::Agent { agent: a, .. }, Projection::Agent(set)) = (c, &content) {
                     if inner.held.contains(c) {
                         let at = Instant::now();
-                        inner.acked.entry(a.clone()).or_default().remember(set, at);
+                        let Inner { acked, cuts, .. } = &mut *inner;
+                        acked.entry(a.clone()).or_default().remember(set, cuts, at);
                     }
                 }
                 let mut n = 0;
@@ -1207,10 +1274,11 @@ impl Desired {
             return Some(AgentResource::Agent);
         }
         let cited = cited?;
-        let (run, _) = acked
+        let run = &acked
             .runs
             .iter()
-            .find(|(r, at)| r.task == cited && by_then(at))?;
+            .find(|r| r.run.task == cited && by_then(&r.at))?
+            .run;
         let cut = inner.cuts.get(&cited).map(|c| c.run.run);
         match current_run.max(cut) {
             Some(later) if later > run.run => None,
@@ -1342,9 +1410,19 @@ impl CutLog for Desired {
     /// A report is taken only while its run works, so every stop of `task` that `agent`
     /// acknowledged was of an earlier run.
     fn reported(&self, agent: &AgentId, task: TaskId) {
-        if let Some(acked) = self.lock().acked.get_mut(agent) {
-            acked.runs.retain(|(r, _)| r.task != task);
+        {
+            let mut inner = self.lock();
+            let Some(acked) = inner.acked.get_mut(agent) else {
+                return;
+            };
+            let before = acked.runs.len();
+            acked.runs.retain(|r| r.run.task != task);
+            if acked.runs.len() == before {
+                return;
+            }
+            inner.changed();
         }
+        self.unsaved.notify_one();
     }
 
     fn stops_person(&self, uid: u32, since: u64) -> bool {
@@ -1391,6 +1469,14 @@ impl ControlSource for Desired {
             generations: inner.generations,
             held: inner.held.clone(),
             work: inner.work.clone(),
+            acked: inner
+                .acked
+                .iter()
+                .map(|(a, acked)| {
+                    let runs = acked.runs.iter().map(|r| (r.run, r.order.clone()));
+                    (a.clone(), runs.collect())
+                })
+                .collect(),
             revision: inner.since,
         };
         Some(Unsaved {

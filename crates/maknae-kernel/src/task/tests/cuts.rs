@@ -506,6 +506,7 @@ fn booted_with(cause: CutCause) -> (TaskStore, TaskId, TaskId, TaskId) {
             agent: id("hobi"),
             cause,
             by: crate::desired::Initiator::Kernel,
+            tasker: maknae_proto::Tasker::Uid(1002),
         }])
         .unwrap();
     let store = over_control(&tasks, &desired);
@@ -907,6 +908,7 @@ fn a_run_is_cut_once() {
         agent: id("hobi"),
         cause: stopped(),
         by: crate::desired::Initiator::Kernel,
+        tasker: maknae_proto::Tasker::Uid(1002),
     };
     desired.store(std::slice::from_ref(&cut)).unwrap();
     let facts = StopFacts {
@@ -1187,4 +1189,48 @@ fn a_stop_all_stores_each_cut_while_its_task_is_still_working_on_disk() {
     assert_eq!(f.log.seen()[0].0.cause, stopped());
     assert_eq!(f.log.seen()[0].0.by, Initiator::Person);
     assert_eq!(on_disk(&f.blobs, &working), Some(TaskState::Closed));
+}
+
+#[test]
+fn each_cut_names_the_tasker_of_its_own_record() {
+    let f = fx();
+    let (t1, t2, t3) = chain3(&f.store, true);
+    let want = [
+        (run(t1, 1), Tasker::Uid(BOB)),
+        (
+            run(t2, 1),
+            Tasker::Agent {
+                agent: "hobi".into(),
+                uid: HOBI,
+            },
+        ),
+        (
+            run(t3, 1),
+            Tasker::Agent {
+                agent: "jin".into(),
+                uid: JIN,
+            },
+        ),
+    ];
+    let taskers = |cuts: Vec<NewCut>| {
+        let mut named: Vec<(TaskRun, Tasker)> =
+            cuts.into_iter().map(|c| (c.run, c.tasker)).collect();
+        named.sort_by_key(|(r, _)| *r);
+        named.dedup();
+        named
+    };
+    let mut want = want.to_vec();
+    want.sort_by_key(|(r, _)| *r);
+    assert_eq!(
+        taskers(
+            f.store
+                .held()
+                .closing_cuts(&t1, stopped(), Initiator::Kernel)
+        ),
+        want
+    );
+    f.store.stop(&t1, &Tasker::Uid(BOB)).unwrap();
+    assert_eq!(taskers(f.store.take_cuts()), want, "marked and ended under");
+    let stored = f.log.seen().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(taskers(stored), want, "stored before the close");
 }

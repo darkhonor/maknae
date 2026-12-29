@@ -250,6 +250,7 @@ fn cut(d: &Desired, n: u32) {
         agent: id("hobi"),
         cause: CutCause::Close(TaskClose::Stopped),
         by: crate::desired::Initiator::Kernel,
+        tasker: maknae_proto::Tasker::Uid(1002),
     };
     d.publish(&facts, vec![cut]);
 }
@@ -470,6 +471,7 @@ async fn every_kind_recorded() {
         agent: id("hobi"),
         cause: CutCause::Close(TaskClose::Stopped),
         by: crate::desired::Initiator::Kernel,
+        tasker: maknae_proto::Tasker::Uid(1002),
     };
     d.publish(&facts, vec![cut]);
     let recs = until_records(&kept, 1).await;

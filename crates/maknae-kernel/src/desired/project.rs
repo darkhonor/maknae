@@ -415,6 +415,7 @@ mod tests {
             agent: id("hobi"),
             cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
             owed: BTreeSet::new(),
+            order: None,
         };
         assert!(!held.covers(&cut));
         assert!(held.stops_person(1000, u64::MAX));
@@ -601,6 +602,7 @@ mod tests {
             agent: id("hobi"),
             cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
             owed: [Component::Egress].into(),
+            order: None,
         };
         let facts = StopFacts::default();
         let egress = member(project(
@@ -885,6 +887,7 @@ mod tests {
             agent: id(agent),
             cause: crate::task::CutCause::Close(maknae_proto::TaskClose::Stopped),
             owed: BTreeSet::new(),
+            order: None,
         };
         let at = Projection::Member(
             [Resource::Task(TaskRun {

@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 
 use maknae_config::AgentId;
-use maknae_graph::control::{Cause, ComponentState, ControlLayer, CutEntry, PersonStop};
+use maknae_graph::control::{
+    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, PersonStop,
+};
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 
 use super::project::Projection;
-use super::{resource_name, Backlog, Component, Cut, PersonEntry};
+use super::{resource_name, Backlog, Component, Cut, Order, PersonEntry};
 use crate::task::{Contained, CutCause};
 use crate::task_store::StoreError;
 
@@ -60,6 +62,7 @@ pub(crate) struct Loaded {
     pub(crate) generations: u64,
     pub(crate) held: BTreeSet<Component>,
     pub(crate) work: BTreeMap<u32, PersonEntry>,
+    pub(crate) acked: BTreeMap<AgentId, Vec<(TaskRun, Option<Order>)>>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -212,6 +215,20 @@ fn projection(c: &Component, published: &BTreeSet<String>) -> Result<Projection,
     }
 }
 
+pub(super) fn stored_order(o: &Order) -> maknae_graph::control::Order {
+    maknae_graph::control::Order {
+        tasker: o.tasker.clone(),
+        at: o.at,
+    }
+}
+
+fn order_of(o: &maknae_graph::control::Order) -> Order {
+    Order {
+        tasker: o.tasker.clone(),
+        at: o.at,
+    }
+}
+
 fn names(of: &BTreeSet<Component>) -> BTreeSet<String> {
     of.iter().map(Component::name).collect()
 }
@@ -256,7 +273,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                     agent: cut.agent.as_str().to_owned(),
                     cause: cause_of(cut.cause),
                     owed: names(&cut.owed),
-                    order: None,
+                    order: cut.order.as_ref().map(stored_order),
                 };
                 (task.0, entry)
             })
@@ -279,7 +296,19 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 (*uid, stop)
             })
             .collect(),
-        acked: BTreeMap::new(),
+        acked: loaded
+            .acked
+            .iter()
+            .flat_map(|(a, runs)| {
+                runs.iter().map(move |(run, order)| {
+                    let entry = AckedEntry {
+                        run: run.run,
+                        order: order.as_ref().map(stored_order),
+                    };
+                    ((a.as_str().to_owned(), run.task.0), entry)
+                })
+            })
+            .collect(),
         notices: BTreeMap::new(),
     }
 }
@@ -326,6 +355,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             agent: agent(&e.agent).map_err(refused)?,
             cause: cut_cause(e.cause),
             owed: components(&e.owed).map_err(refused)?,
+            order: e.order.as_ref().map(order_of),
         };
         loaded.cuts.insert(run.task, cut);
     }
@@ -343,6 +373,18 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             owed: components(&p.owed).map_err(refused)?,
         };
         loaded.work.insert(*uid, entry);
+    }
+    for ((a, task), e) in &layer.acked {
+        let run = TaskRun {
+            task: TaskId(*task),
+            run: e.run,
+        };
+        let entry = (run, e.order.as_ref().map(order_of));
+        loaded
+            .acked
+            .entry(agent(a).map_err(refused)?)
+            .or_default()
+            .push(entry);
     }
     Ok(loaded)
 }
@@ -545,6 +587,13 @@ mod tests {
         }
     }
 
+    fn order() -> Order {
+        Order {
+            tasker: "agent:jin".into(),
+            at: 1_767_000_000,
+        }
+    }
+
     fn full() -> Loaded {
         let all: BTreeSet<Component> = every_component().into();
         let hobi = AgentId::parse("hobi").unwrap();
@@ -584,18 +633,32 @@ mod tests {
             .collect();
         Loaded {
             components,
-            cuts: [(
-                run(1, 2).task,
-                Cut {
-                    ordinal: 4,
-                    run: run(1, 2),
-                    agent: hobi.clone(),
-                    cause: CutCause::Hold(Contained::Root),
-                    owed: all.clone(),
-                },
-            )]
+            cuts: [
+                (
+                    run(1, 2).task,
+                    Cut {
+                        ordinal: 4,
+                        run: run(1, 2),
+                        agent: hobi.clone(),
+                        cause: CutCause::Hold(Contained::Root),
+                        owed: all.clone(),
+                        order: Some(order()),
+                    },
+                ),
+                (
+                    run(2, 5).task,
+                    Cut {
+                        ordinal: 3,
+                        run: run(2, 5),
+                        agent: hobi.clone(),
+                        cause: CutCause::Close(TaskClose::AgentLost),
+                        owed: BTreeSet::new(),
+                        order: None,
+                    },
+                ),
+            ]
             .into(),
-            backlog: Backlog([(Component::Egress, hobi)].into()),
+            backlog: Backlog([(Component::Egress, hobi.clone())].into()),
             ordinal: 4,
             generations: 11,
             work: [(
@@ -608,6 +671,7 @@ mod tests {
             )]
             .into(),
             held: all,
+            acked: [(hobi, vec![(run(1, 2), Some(order())), (run(3, 1), None)])].into(),
             revision: 0,
         }
     }
@@ -621,7 +685,8 @@ mod tests {
                 a.ordinal,
                 a.generations,
                 &a.held,
-                &a.work
+                &a.work,
+                &a.acked
             ),
             (
                 &b.components,
@@ -630,7 +695,8 @@ mod tests {
                 b.ordinal,
                 b.generations,
                 &b.held,
-                &b.work
+                &b.work,
+                &b.acked
             )
         );
     }
@@ -687,7 +753,7 @@ mod tests {
         let good = layer_of(&full());
         let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
         let task = run(1, 2).task.0;
-        let edits: [(&Edit<'_>, &str); 8] = [
+        let edits: [(&Edit<'_>, &str); 9] = [
             (
                 &|l| l.cuts.get_mut(&task).unwrap().agent = NO_AGENT.into(),
                 &why,
@@ -705,6 +771,13 @@ mod tests {
             (
                 &|l| {
                     l.backlog.insert(("egress".into(), NO_AGENT.into()));
+                },
+                &why,
+            ),
+            (
+                &|l| {
+                    let entry = l.acked.pop_first().unwrap().1;
+                    l.acked.insert((NO_AGENT.into(), task), entry);
                 },
                 &why,
             ),

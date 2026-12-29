@@ -133,6 +133,7 @@ pub struct NewCut {
     pub agent: AgentId,
     pub cause: CutCause,
     pub by: Initiator,
+    pub tasker: Tasker,
 }
 
 /// Where cuts are stored; a record leaves `Working` on disk only once its cut is.
@@ -605,7 +606,7 @@ impl Held {
         let Some(rec) = self.tasks.get(id) else {
             return Vec::new();
         };
-        let (run, agent) = (rec.starts, rec.agent.clone());
+        let (run, agent, tasker) = (rec.starts, rec.agent.clone(), rec.tasker.clone());
         let working = !rec.pending && rec.state == TaskState::Working;
         let mut cuts = Vec::new();
         if working && cut {
@@ -614,6 +615,7 @@ impl Held {
                 agent,
                 cause,
                 by,
+                tasker,
             });
         }
         match cause {
@@ -636,7 +638,7 @@ impl Held {
         let mut cuts = Vec::new();
         let mut under = vec![(id, run)];
         while let Some((parent, start)) = under.pop() {
-            let ended: Vec<(TaskId, u64, AgentId, bool)> = self
+            let ended: Vec<(TaskId, u64, AgentId, Tasker, bool)> = self
                 .tasks
                 .iter()
                 .filter(|(sub, r)| {
@@ -647,10 +649,10 @@ impl Held {
                 })
                 .map(|(sub, r)| {
                     let working = !r.pending && r.state == TaskState::Working;
-                    (*sub, r.starts, r.agent.clone(), working)
+                    (*sub, r.starts, r.agent.clone(), r.tasker.clone(), working)
                 })
                 .collect();
-            for (sub, starts, agent, working) in ended {
+            for (sub, starts, agent, tasker, working) in ended {
                 self.closing.insert(sub, TaskClose::ParentEnded);
                 if working {
                     cuts.push(NewCut {
@@ -661,6 +663,7 @@ impl Held {
                         agent,
                         cause: CutCause::Close(TaskClose::ParentEnded),
                         by,
+                        tasker,
                     });
                 }
                 under.push((sub, starts));
@@ -681,6 +684,7 @@ impl Held {
             agent: rec.agent.clone(),
             cause,
             by,
+            tasker: rec.tasker.clone(),
         })
     }
 
