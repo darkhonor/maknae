@@ -1418,6 +1418,8 @@ async fn serve_connection<S, E, P>(
         if let maknae_proto::desired::AgentResource::Task(run) = stop {
             rec.subject.task_id = Some(run.task.to_string());
         }
+        raise_acted(&session, stop, &agents);
+        judge_contained(&session, Some(stop), request.task, &agents);
         let appended = emit_outcome_record(
             &emit,
             &rec,
@@ -1428,8 +1430,6 @@ async fn serve_connection<S, E, P>(
             session_id,
         )
         .await;
-        raise_acted(&session, stop, &agents);
-        judge_contained(&session, Some(stop), request.task, &agents);
         if may_respond(appended) {
             write_error_bounded(
                 &mut stream,
@@ -7611,7 +7611,7 @@ fn judge_contained(
         Some(AgentResource::Agent) | Some(AgentResource::Site) | None => cited.and_then(|task| {
             Some(TaskRun {
                 task,
-                run: agents.tasks.current_run(&task)?,
+                run: agents.tasks.current_run_of(&task, agent, session.uid)?,
             })
         }),
     };
@@ -34258,6 +34258,13 @@ mod agent_listener_tests {
         records: std::sync::Mutex<Vec<AuditRecord>>,
         next_poll_hold_ms: std::sync::atomic::AtomicU64,
         refusing: std::sync::atomic::AtomicBool,
+        /// Tells the first sender once a violation is appended, then waits for the second.
+        on_violation: std::sync::Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
     }
 
     impl Recorder {
@@ -34279,7 +34286,14 @@ mod agent_listener_tests {
                 0
             };
             let refused = self.refusing.load(AtomicOrdering::SeqCst);
+            let gate = (record.event == CONTROL_VIOLATION_EVENT)
+                .then(|| self.on_violation.lock().unwrap().take())
+                .flatten();
             async move {
+                if let Some((appended, go)) = gate {
+                    appended.send(()).unwrap();
+                    go.await.unwrap();
+                }
                 tokio::time::sleep(Duration::from_millis(hold)).await;
                 if refused {
                     return Err(maknae_audit_append::AuditError::WritePrimary(
@@ -34368,6 +34382,16 @@ mod agent_listener_tests {
         facts: Arc<dyn crate::session::SessionFacts>,
         ready: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<Session, crate::authz::DenyCause> {
+        connect_emitting(fx, facts, ready, Arc::new(Recorder::default()))
+    }
+
+    /// [`connect_served_after`], appending to `emit`.
+    fn connect_emitting(
+        fx: &Fx,
+        facts: Arc<dyn crate::session::SessionFacts>,
+        ready: impl std::future::Future<Output = ()> + Send + 'static,
+        emit: Arc<Recorder>,
+    ) -> Result<Session, crate::authz::DenyCause> {
         let agents = fx.reloader.agent_admission(
             Arc::new(crate::task::UnverifiedSigner),
             crate::egress_socket::no_reach("no egress socket in this test"),
@@ -34392,7 +34416,6 @@ mod agent_listener_tests {
         let (client, server) = tokio::io::duplex(256 * 1024);
         let authorizer = Arc::clone(&fx.reloader.authorizer);
         let backend = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
-        let emit = Arc::new(Recorder::default());
         let serving = handle(
             server,
             peer_san(&peer).map(str::to_string),
@@ -38966,6 +38989,49 @@ mod agent_listener_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_agent_contained_while_its_violation_is_appended_opens_the_stop_notice_only() {
+            let fx = enrolled_hobi("state-notice-contained-at-append").await;
+            let mut p = polling(&fx).await;
+            let (id, told) = stopped_and_told(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            let (appended, at_append) = tokio::sync::oneshot::channel();
+            let (go, gone) = tokio::sync::oneshot::channel();
+            let emit = Arc::new(Recorder::default());
+            *emit.on_violation.lock().unwrap() = Some((appended, gone));
+            let mut data =
+                connect_emitting(&fx, Arc::new(AgentAccount), std::future::ready(()), emit)
+                    .expect("hobi is admitted");
+            send_ping_citing(&mut data, Some(id)).await;
+            tokio::time::timeout(Duration::from_secs(10), at_append)
+                .await
+                .expect("the violation is appended in time")
+                .unwrap();
+            contain_hobi(&fx).await;
+            go.send(()).unwrap();
+            assert!(matches!(
+                ping_reply(&mut data).await,
+                maknae_proto::RespResult::Err(_)
+            ));
+            assert_eq!(
+                outcomes(&data).first(),
+                Some(&violation(&format!("task {id} run 1")))
+            );
+            let notices: Vec<_> = fx
+                .reloader
+                .desired
+                .notices()
+                .into_iter()
+                .map(|n| (n.run, n.trigger, n.refused))
+                .collect();
+            assert_eq!(
+                notices,
+                [(task_run(id, 1), maknae_graph::control::Trigger::Acted, 1)]
+            );
+            assert!(incidents_of(&fx).is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn acting_on_a_run_its_person_stopped_with_all_their_work_opens_a_notice() {
             let fx = enrolled_hobi("state-notice-stop-all").await;
             let mut p = polling(&fx).await;
@@ -39068,29 +39134,44 @@ mod agent_listener_tests {
         async fn citing_a_stopped_task_thirty_seconds_unacknowledged_opens_a_notice_and_is_still_an_ordinary_denial(
         ) {
             let late = maknae_proto::desired::APPLY_LATE_AFTER;
-            let fx = enrolled_hobi("state-notice-late").await;
-            let mut p = polling(&fx).await;
-            let (id, told) = stopped_and_told(&fx, &mut p).await;
-            state_on(&mut p.hobi, seen(&told)).await.unwrap();
-            denied(&refused_citing(&fx, Some(id)).await);
-            let desired = &fx.reloader.desired;
-            assert!(desired.notices().is_empty(), "under 30 s");
-            desired.told_earlier(&hobi(), late);
-            denied(&refused_citing(&fx, Some(id)).await);
-            let notices = desired.notices();
-            assert_eq!(
-                notices
-                    .iter()
-                    .map(|n| (n.run, n.trigger, n.refused))
-                    .collect::<Vec<_>>(),
-                [(
-                    task_run(id, 1),
-                    maknae_graph::control::Trigger::Unacknowledged,
-                    1
-                )]
-            );
-            assert!(desired.incidents().is_empty());
-            stop_listening(p.run).await;
+            for (tag, collected) in [
+                ("state-notice-late", false),
+                ("state-notice-late-collected", true),
+            ] {
+                let fx = enrolled_hobi(tag).await;
+                let mut p = polling(&fx).await;
+                let (id, told) = stopped_and_told(&fx, &mut p).await;
+                state_on(&mut p.hobi, seen(&told)).await.unwrap();
+                denied(&refused_citing(&fx, Some(id)).await);
+                let desired = &fx.reloader.desired;
+                assert!(desired.notices().is_empty(), "under 30 s");
+                if collected {
+                    let rseq = fx.reloader.tasks.record(&id).unwrap().rseq.unwrap();
+                    fx.on_tasks(move |t| {
+                        t.acknowledge(&maknae_proto::Tasker::Uid(1002), &hobi(), rseq)
+                    })
+                    .await
+                    .unwrap();
+                    assert!(fx.reloader.tasks.record(&id).is_none(), "{tag}");
+                }
+                desired.told_earlier(&hobi(), late);
+                denied(&refused_citing(&fx, Some(id)).await);
+                let notices = desired.notices();
+                assert_eq!(
+                    notices
+                        .iter()
+                        .map(|n| (n.run, n.trigger, n.refused))
+                        .collect::<Vec<_>>(),
+                    [(
+                        task_run(id, 1),
+                        maknae_graph::control::Trigger::Unacknowledged,
+                        1
+                    )],
+                    "{tag}"
+                );
+                assert!(desired.incidents().is_empty(), "{tag}");
+                stop_listening(p.run).await;
+            }
 
             let fx = enrolled_hobi("state-incident-late").await;
             let mut p = polling(&fx).await;
@@ -39199,6 +39280,34 @@ mod agent_listener_tests {
                 );
             }
             assert!(fx.reloader.desired.notices().is_empty());
+            stop_listening(p.run).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_contained_agent_citing_another_agents_task_opens_its_incident_with_no_task() {
+            let fx = enrolled_hobi("state-incident-other-task").await;
+            let mut p = polling(&fx).await;
+            let signed = maknae_proto::SignedTask {
+                task: maknae_proto::TaskObject::for_test("jin", 1002),
+                ..signed_for_hobi()
+            };
+            let jins = fx.reloader.tasks.insert_for_test(signed, 2002).task.task_id;
+            fx.reloader.tasks.start_for_test(&jins);
+            assert_eq!(fx.reloader.tasks.current_run(&jins), Some(1));
+            let told = contained_unapplied(&fx, &mut p).await;
+            state_on(&mut p.hobi, applying(&told)).await.unwrap();
+            let out = refused_citing(&fx, Some(jins)).await;
+            assert_eq!(out.first(), Some(&violation("agent")));
+            assert_eq!(
+                incidents_of(&fx),
+                [(
+                    "agent:hobi".to_owned(),
+                    maknae_graph::control::Trigger::Acted,
+                    None,
+                    1,
+                    false
+                )]
+            );
             stop_listening(p.run).await;
         }
 

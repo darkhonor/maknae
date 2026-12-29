@@ -2771,6 +2771,14 @@ impl TaskStore {
         self.held().live(id).map(|r| r.starts)
     }
 
+    /// [`Self::current_run`], while the record is `agent`'s under `uid`.
+    pub(crate) fn current_run_of(&self, id: &TaskId, agent: &AgentId, uid: u32) -> Option<u64> {
+        self.held()
+            .live(id)
+            .filter(|r| r.agent == *agent && r.agent_uid == uid)
+            .map(|r| r.starts)
+    }
+
     /// How many of `agent`'s queued and working tasks there are besides `but`, not already due a
     /// close or a hold, and how many distinct people are at their roots.
     pub(crate) fn other_work(&self, agent: &AgentId, but: &TaskId) -> (u32, u32) {

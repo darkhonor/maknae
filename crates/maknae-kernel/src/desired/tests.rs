@@ -3165,6 +3165,96 @@ async fn a_held_runs_incident_and_a_stop_notice_take_acted_from_the_next_acted_r
     );
 }
 
+#[tokio::test]
+async fn an_incident_opened_with_the_session_down_is_up_from_the_next_late_request_with_it_up() {
+    let own = Component::agent_named("hobi");
+    let hobi = id("hobi");
+    let egress = Component::Egress;
+    for held in [true, false] {
+        let (mem, d) = fresh();
+        d.reconcile([own.clone()].into());
+        let late = if held {
+            let cut = held_cut(1, Contained::Tasker, "uid:1002");
+            d.publish(&working(&[run(1, 1)]), vec![cut]);
+            None
+        } else {
+            contain(&d, &[2001]);
+            Some(issued(&d, "hobi") + maknae_proto::desired::APPLY_LATE_AFTER)
+        };
+        let unacknowledged = || match late {
+            None => {
+                d.raise(run(1, 1), &hobi, Raise::Unacknowledged);
+            }
+            Some(at) => d.contained_request(&hobi, None, at, Some(run(1, 1))),
+        };
+        unacknowledged();
+        let first = d.incidents()[0].clone();
+        assert_eq!(
+            (first.trigger, first.session_down),
+            (Trigger::Unacknowledged, true),
+            "held {held}"
+        );
+        let still = if held {
+            Raise::StillRunning(&egress)
+        } else {
+            Raise::StillRunningContained(&egress)
+        };
+        d.raise(run(1, 1), &hobi, still);
+        unacknowledged();
+        assert!(d.incidents()[0].session_down, "held {held}");
+        d.take_opened_incidents();
+        d.save().unwrap();
+        saver_woken(&d).await;
+        unacknowledged();
+        assert!(!saver_woken(&d).await, "still down, held {held}");
+        d.opened(&own, true);
+        d.save().unwrap();
+        saver_woken(&d).await;
+        recorder_woken(&d).await;
+        let commits = mem.commits().len();
+        unacknowledged();
+        assert!(saver_woken(&d).await, "held {held}");
+        assert!(!recorder_woken(&d).await, "held {held}");
+        assert!(d.take_opened_incidents().is_empty());
+        assert_eq!(
+            d.incidents(),
+            [Incident {
+                session_down: false,
+                refused: 4,
+                ..first.clone()
+            }],
+            "held {held}"
+        );
+        d.save().unwrap();
+        assert_eq!(mem.commits().len(), commits + 1, "held {held}");
+        let stored = &mem.layer().incidents[&("hobi".to_owned(), first.contained.clone())];
+        assert_eq!(
+            (stored.trigger, stored.session_down),
+            (Trigger::Unacknowledged, false),
+            "held {held}"
+        );
+        unacknowledged();
+        assert!(!saver_woken(&d).await, "already up, held {held}");
+        d.opened(&own, false);
+        d.save().unwrap();
+        saver_woken(&d).await;
+        let commits = mem.commits().len();
+        unacknowledged();
+        assert!(!saver_woken(&d).await, "held {held}");
+        d.save().unwrap();
+        assert_eq!(mem.commits().len(), commits, "held {held}");
+        assert_eq!(
+            d.incidents(),
+            [Incident {
+                session_down: false,
+                refused: 6,
+                ..first
+            }],
+            "held {held}"
+        );
+    }
+}
+
 #[test]
 fn a_stored_containment_time_the_facts_no_longer_hold_is_dropped_from_the_store() {
     let (mem, d) = fresh();

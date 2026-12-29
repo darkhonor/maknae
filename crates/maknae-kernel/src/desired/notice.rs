@@ -65,12 +65,12 @@ pub(crate) enum Raise<'a> {
     StillRunningContained(&'a Component),
 }
 
-/// What a raise did to the account it landed on: opened it, made it say the agent acted, or
-/// only counted on it.
+/// What a raise did to the account it landed on: opened it, changed what it says, or only
+/// counted on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Account {
     Opened,
-    Acted,
+    Changed,
     Counted,
 }
 
@@ -184,7 +184,7 @@ impl Inner {
             }
             n.trigger = Trigger::Acted;
             self.changed();
-            return (Some(Raised::Notice), Account::Acted);
+            return (Some(Raised::Notice), Account::Changed);
         }
         let Some(order) = order else {
             return (None, Account::Counted);
@@ -243,7 +243,8 @@ impl Inner {
     }
 
     /// Counts a request on the open incident of `agent` and `contained`, which then says the
-    /// agent acted if this one did, or opens one.
+    /// agent acted if this one did, and its session up if this one was late with it up; or
+    /// opens one.
     #[allow(clippy::too_many_arguments)]
     fn incident(
         &mut self,
@@ -262,12 +263,17 @@ impl Inner {
             .find(|i| i.agent == *agent && i.contained == contained);
         if let Some(i) = open {
             i.refused = i.refused.saturating_add(refused);
-            if trigger != Trigger::Acted || i.trigger == Trigger::Acted {
+            let acted = trigger == Trigger::Acted && i.trigger != Trigger::Acted;
+            let up = trigger == Trigger::Unacknowledged && i.session_down && !session_down;
+            if !acted && !up {
                 return Account::Counted;
             }
-            (i.trigger, i.session_down) = (Trigger::Acted, false);
+            if acted {
+                i.trigger = Trigger::Acted;
+            }
+            i.session_down = false;
             self.changed();
-            return Account::Acted;
+            return Account::Changed;
         }
         self.ordinal += 1;
         let incident = Incident {
@@ -301,7 +307,7 @@ impl Desired {
                 self.unsaved.notify_one();
                 self.changed.notify_one();
             }
-            Account::Acted => self.unsaved.notify_one(),
+            Account::Changed => self.unsaved.notify_one(),
             Account::Counted => {}
         }
     }
