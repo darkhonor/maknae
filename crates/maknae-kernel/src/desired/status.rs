@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maknae_audit_append::{AuditEmit, ControlAudit, SessionIds};
+use maknae_graph::control::Trigger;
 use maknae_proto::desired::{Ack, Applied, CONTROL_MISSED_MAX};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
@@ -247,6 +248,17 @@ fn named(component: String) -> ControlAudit {
     }
 }
 
+/// The component a report's record names: `kernel` once the agent acted, else the component
+/// whose answer opened it, if one did.
+fn answered_by(trigger: Trigger, component: &Option<String>) -> String {
+    match trigger {
+        Trigger::Acted => "kernel".into(),
+        Trigger::StillRunning | Trigger::Unacknowledged => {
+            component.clone().unwrap_or_else(|| "kernel".into())
+        }
+    }
+}
+
 fn names(resources: &[maknae_proto::desired::Resource]) -> Vec<String> {
     resources.iter().map(super::resource_name).collect()
 }
@@ -334,7 +346,7 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
     fn notice(&self, n: &Notice) -> (String, maknae_audit_append::AuditRecord) {
         let code = n.trigger.name();
         let reason = format!("notice {} opened: {code}", n.id);
-        let component = n.component.clone().unwrap_or_else(|| "kernel".into());
+        let component = answered_by(n.trigger, &n.component);
         let control = ControlAudit {
             code: Some(code.to_owned()),
             ..named(component)
@@ -351,7 +363,7 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
             "incident {} opened: {code}; contained {}",
             i.id, i.contained
         );
-        let component = i.component.clone().unwrap_or_else(|| "kernel".into());
+        let component = answered_by(i.trigger, &i.component);
         let control = ControlAudit {
             code: Some(code.to_owned()),
             ..named(component)

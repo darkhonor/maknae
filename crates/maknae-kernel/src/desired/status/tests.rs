@@ -948,6 +948,60 @@ async fn an_opening_whose_append_fails_is_retried() {
 }
 
 #[test]
+fn an_opening_recorded_late_takes_the_trigger_it_holds_then_with_the_kernel_for_acted() {
+    crate::test_fixtures::within_wait_paused(recorded_late_takes_the_trigger_held);
+}
+
+async fn recorded_late_takes_the_trigger_held() {
+    use crate::desired::notice::{Raise, Raised};
+    let d = Desired::in_memory(7).unwrap();
+    let own = Component::agent_named("hobi");
+    d.reconcile(set(&[Component::Egress, own.clone()]));
+    let kept = Arc::new(Kept::default());
+    kept.refuse(&[NOTICE_ACTION], crate::desired::Refusal::Fail);
+    let (_notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    cut(&d, 1);
+    let hobi = id("hobi");
+    assert_eq!(
+        d.raise(run(1), &hobi, Raise::StillRunning(&Component::Egress)),
+        Some(Raised::Notice)
+    );
+    until("the opening is tried", || !kept.refusals().is_empty()).await;
+    let g = d.member(&own).unwrap().borrow().generation;
+    d.acknowledged(
+        &own,
+        &Ack {
+            epoch: d.epoch(),
+            received: g,
+            applied: Applied::Through(g),
+        },
+    );
+    assert_eq!(d.raise(run(1), &hobi, Raise::Acted), Some(Raised::Notice));
+    kept.refuse(&[], crate::desired::Refusal::Fail);
+    until("the opening is recorded", || d.notices()[0].recorded).await;
+    let id = d.notices()[0].id;
+    let got: Vec<_> = kept
+        .records()
+        .into_iter()
+        .filter(|r| r.action == NOTICE_ACTION)
+        .map(|r| {
+            let c = r.control.unwrap();
+            (r.outcome.reason, c.component, c.code)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [(
+            format!("notice {id} opened: acted"),
+            "kernel".to_owned(),
+            Some("acted".to_owned())
+        )]
+    );
+}
+
+#[test]
 fn other_control_records_still_flow_while_an_opening_is_failing() {
     crate::test_fixtures::within_wait_paused(other_control_records_still_flow);
 }
@@ -965,9 +1019,9 @@ async fn other_control_records_still_flow() {
     let _recorder =
         maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
     let bound = trail(&kept).append_bound;
+    let start = tokio::time::Instant::now();
     for (n, at) in [(3u32, 1u64), (4, 11), (5, 40), (6, 41)] {
-        let sent = tokio::time::Instant::now();
-        let wait = Duration::from_secs(at).saturating_sub(sent.elapsed());
+        let wait = Duration::from_secs(at).saturating_sub(start.elapsed());
         tokio::time::sleep(wait).await;
         let sent = tokio::time::Instant::now();
         let before = kept.records().len();
@@ -995,7 +1049,7 @@ async fn other_control_records_still_flow() {
 
 #[test]
 fn a_kernel_that_died_between_the_save_and_the_append_records_each_opening_at_start() {
-    crate::test_fixtures::within_wait(died_between_the_save_and_the_append);
+    crate::test_fixtures::within_wait_paused(died_between_the_save_and_the_append);
 }
 
 async fn died_between_the_save_and_the_append() {
@@ -1012,22 +1066,23 @@ async fn died_between_the_save_and_the_append() {
     assert!(stored.incidents.values().all(|i| !i.recorded));
     let d = Desired::over(&mem, 8).unwrap();
     assert_eq!(marked(&d), (false, false));
-    let _saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&d).save_loop());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let saver_woken = || async {
+        tokio::time::timeout(Duration::ZERO, d.unsaved.notified())
+            .await
+            .is_ok()
+    };
+    saver_woken().await;
+    assert!(!saver_woken().await);
     let kept = Arc::new(Kept::default());
     let (_notes, rx) = Notes::channel();
     let _recorder =
         maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
     until("both are recorded", || marked(&d) == (true, true)).await;
-    tokio::time::timeout(
-        maknae_proto::CONTROL_POLL_EVERY / 2,
-        until("the marks are stored", || {
-            let stored = mem.layer();
-            stored.notices[&notice].recorded && stored.incidents.values().all(|i| i.recorded)
-        }),
-    )
-    .await
-    .expect("a mark wakes the saver");
+    assert!(saver_woken().await, "a mark wakes the saver");
+    d.save().unwrap();
+    let stored = mem.layer();
+    assert!(stored.notices[&notice].recorded);
+    assert!(stored.incidents.values().all(|i| i.recorded));
     assert_eq!(openings(&kept), opened_as(notice, incident));
 }
 

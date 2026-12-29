@@ -3233,6 +3233,28 @@ async fn serve_connection<S, E, P>(
                         }
                         crate::desired::notice::Cleared::Nothing => None,
                         crate::desired::notice::Cleared::Owed => {
+                            emit_request_outcome(
+                                &emit,
+                                &host,
+                                &socket,
+                                peer_uid,
+                                peer_uri.as_deref(),
+                                peer_user.as_deref(),
+                                decided_role,
+                                decided_rule.as_ref(),
+                                session_id,
+                                seq.next(),
+                                verb_to_action(&request.verb),
+                                object.as_deref(),
+                                None,
+                                "deny",
+                                &format!(
+                                    "the opening of {id} is not recorded yet; nothing cleared"
+                                ),
+                                "unavailable",
+                                &au3_1,
+                            )
+                            .await;
                             close_bounded(&mut stream).await;
                             return;
                         }
@@ -41966,15 +41988,25 @@ mod notice_verb_tests {
         );
         for ((result, records), id) in [(first, notice), (second, incident)] {
             assert!(result.is_none(), "{id}: {result:?}");
+            let object = Some(crate::task_verbs::notice_object(k.desired(), id));
             assert_eq!(
                 outcomes(&records),
-                [(
-                    "admin.notice.acknowledge".to_string(),
-                    Some(crate::task_verbs::notice_object(k.desired(), id)),
-                    "permit".to_string(),
-                    "authorized".to_string(),
-                    "authorized".to_string(),
-                )],
+                [
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object.clone(),
+                        "permit".to_string(),
+                        "authorized".to_string(),
+                        "authorized".to_string(),
+                    ),
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object,
+                        "deny".to_string(),
+                        format!("the opening of {id} is not recorded yet; nothing cleared"),
+                        "unavailable".to_string(),
+                    ),
+                ],
                 "{id}"
             );
         }
