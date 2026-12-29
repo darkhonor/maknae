@@ -3223,10 +3223,20 @@ async fn serve_connection<S, E, P>(
                     let Verb::AdminNoticeAcknowledge { id } = &request.verb else {
                         unreachable!("dispatch keyed on the verb")
                     };
-                    let was = agents
+                    let was = match agents
                         .desired
-                        .acknowledge(*id)
-                        .map(crate::task_verbs::notice_kind);
+                        .acknowledge_within(*id, AUDIT_APPEND_TIMEOUT)
+                        .await
+                    {
+                        crate::desired::notice::Cleared::Was(kind) => {
+                            Some(crate::task_verbs::notice_kind(kind))
+                        }
+                        crate::desired::notice::Cleared::Nothing => None,
+                        crate::desired::notice::Cleared::Owed => {
+                            close_bounded(&mut stream).await;
+                            return;
+                        }
+                    };
                     if was.is_none() {
                         let corrected = emit_request_outcome(
                             &emit,
@@ -33929,7 +33939,7 @@ pub(crate) mod journal_capture {
     }
 
     /// [`since`], of this thread's lines only: `cargo test` runs other tests in the process.
-    pub(super) fn on_this_thread(from: usize, needle: &str) -> Vec<String> {
+    pub(crate) fn on_this_thread(from: usize, needle: &str) -> Vec<String> {
         let own = std::thread::current().id();
         found(from, needle, |t| *t == own).0
     }
@@ -41444,6 +41454,9 @@ mod notice_verb_tests {
         authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
         agents: AgentAdmission,
         cut: std::sync::Mutex<(u32, Vec<TaskRun>)>,
+        control: Arc<crate::desired::Kept>,
+        _notes: crate::desired::status::Notes,
+        _recorder: maknae_launch_gate::AbortOnDrop,
     }
 
     /// Two administrators, root and daemon, whose role holds `terms`.
@@ -41459,11 +41472,31 @@ mod notice_verb_tests {
             Some("schema_version: 1\nbindings:\n  admin: [\"root\", \"daemon\"]\n"),
         );
         basic.install(basic.compile_from_file().unwrap());
+        let agents = AgentAdmission::none();
+        let control = Arc::new(crate::desired::Kept::default());
+        let trail = crate::desired::status::ControlTrail {
+            emit: Arc::clone(&control),
+            host: "notice-host".into(),
+            socket: "notice-socket".into(),
+            euid: 0,
+            au3_1: serde_json::json!({}),
+            session_ids: Arc::new(SessionIds::new()),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+        };
+        let (notes, rx) = crate::desired::status::Notes::channel();
+        let recorder = maknae_launch_gate::AbortOnDrop::spawn(crate::desired::status::record(
+            Arc::clone(&agents.desired),
+            Arc::new(trail),
+            rx,
+        ));
         Kernel {
             _dir: dir,
             authorizer: Arc::new(crate::Composition::with_us_baseline_ceiling(basic)),
-            agents: AgentAdmission::none(),
+            agents,
             cut: Default::default(),
+            control,
+            _notes: notes,
+            _recorder: recorder,
         }
     }
 
@@ -41549,6 +41582,14 @@ mod notice_verb_tests {
         }
 
         async fn ask(&self, uid: u32, verb: Verb) -> (RespResult, Vec<AuditRecord>) {
+            match self.exchange(uid, verb).await {
+                (Some(result), records) => (result, records),
+                (None, _) => panic!("no reply"),
+            }
+        }
+
+        /// The reply, `None` when the connection closed with none, and the request records.
+        async fn exchange(&self, uid: u32, verb: Verb) -> (Option<RespResult>, Vec<AuditRecord>) {
             let user = name_of(uid).to_string();
             let (mut client, server) = tokio::io::duplex(1 << 20);
             let body = maknae_proto::encode_request(&maknae_proto::Request {
@@ -41594,13 +41635,12 @@ mod notice_verb_tests {
                 prompt: 1 << 20,
                 launch_input: 0,
             };
-            let (_, reply) = tokio::time::timeout(
+            let reply = tokio::time::timeout(
                 Duration::from_secs(10),
                 maknae_proto::read_frame_zeroizing(&mut client, &caps),
             )
             .await
-            .expect("a reply in time")
-            .expect("a reply frame");
+            .expect("a reply or a close in time");
             let records = emit
                 .0
                 .lock()
@@ -41609,10 +41649,10 @@ mod notice_verb_tests {
                 .filter(|r| r.event == "request")
                 .cloned()
                 .collect();
-            (
-                maknae_proto::decode_response(&reply).unwrap().result,
-                records,
-            )
+            let result = reply
+                .ok()
+                .map(|(_, reply)| maknae_proto::decode_response(&reply).unwrap().result);
+            (result, records)
         }
 
         async fn notices(&self, after: Option<u64>) -> NoticePage {
@@ -41908,6 +41948,70 @@ mod notice_verb_tests {
             );
             assert!(records.iter().all(|r| r.source.uid == daemon()));
         }
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_clears_nothing_while_the_opening_is_unrecorded_and_clears_once_it_is(
+    ) {
+        use crate::desired::status::{INCIDENT_ACTION, NOTICE_ACTION};
+        let k = kernel("owed", EVERY_TERM);
+        let openings = [NOTICE_ACTION, INCIDENT_ACTION];
+        k.control.refuse(&openings, crate::desired::Refusal::Fail);
+        let notice = k.notice("hobi");
+        let incident = k.incident("jin", "uid:1002");
+        let verb = |id| Verb::AdminNoticeAcknowledge { id };
+        let (first, second) = tokio::join!(
+            k.exchange(ROOT, verb(notice)),
+            k.exchange(ROOT, verb(incident))
+        );
+        for ((result, records), id) in [(first, notice), (second, incident)] {
+            assert!(result.is_none(), "{id}: {result:?}");
+            assert_eq!(
+                outcomes(&records),
+                [(
+                    "admin.notice.acknowledge".to_string(),
+                    Some(crate::task_verbs::notice_object(k.desired(), id)),
+                    "permit".to_string(),
+                    "authorized".to_string(),
+                    "authorized".to_string(),
+                )],
+                "{id}"
+            );
+        }
+        assert_eq!(
+            (k.desired().open_notices(), k.desired().open_incidents()),
+            (1, 1),
+            "nothing is cleared"
+        );
+        assert!(k
+            .control
+            .records()
+            .iter()
+            .all(|r| !openings.contains(&r.action.as_str())));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        k.control.refuse(&[], crate::desired::Refusal::Fail);
+        for (id, was) in [(notice, NoticeKind::Stop), (incident, NoticeKind::Incident)] {
+            let (answer, _) = k.acknowledge(ROOT, id).await;
+            assert_eq!(answer, NoticeAcknowledged { id, was: Some(was) });
+        }
+        assert_eq!(
+            (k.desired().open_notices(), k.desired().open_incidents()),
+            (0, 0)
+        );
+        let recorded: Vec<String> = k
+            .control
+            .records()
+            .into_iter()
+            .filter(|r| openings.contains(&r.action.as_str()))
+            .map(|r| r.outcome.reason)
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                format!("notice {notice} opened: unacknowledged"),
+                format!("incident {incident} opened: unacknowledged; contained uid:1002"),
+            ]
+        );
     }
 }
 

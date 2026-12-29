@@ -835,3 +835,231 @@ async fn an_opened_incident_is_recorded_once() {
     until_records(&kept, before + 1).await;
     assert_eq!(incidents(&kept).len(), 2, "a repeat is not recorded");
 }
+
+/// Hobi's run 1 cut stopped and run 2 held for uid 1002, each raised unacknowledged: a notice
+/// and an incident, neither recorded.
+fn a_notice_and_an_incident(d: &Desired) -> (u64, u64) {
+    use crate::desired::notice::{Raise, Raised};
+    let held = NewCut {
+        run: run(2),
+        agent: id("hobi"),
+        cause: CutCause::Hold(crate::task::Contained::Tasker),
+        by: crate::desired::Initiator::Kernel,
+        tasker: maknae_proto::Tasker::Uid(1002),
+        held_for: Some("uid:1002".into()),
+    };
+    let stopped = NewCut {
+        run: run(1),
+        cause: CutCause::Close(TaskClose::Stopped),
+        held_for: None,
+        ..held.clone()
+    };
+    let facts = StopFacts {
+        working: [run(1), run(2)].into(),
+        ..StopFacts::default()
+    };
+    d.publish(&facts, vec![stopped, held]);
+    let hobi = id("hobi");
+    assert_eq!(
+        d.raise(run(1), &hobi, Raise::Unacknowledged),
+        Some(Raised::Notice)
+    );
+    assert_eq!(
+        d.raise(run(2), &hobi, Raise::Unacknowledged),
+        Some(Raised::Incident("uid:1002".into()))
+    );
+    let (notices, incidents) = (d.notices(), d.incidents());
+    assert!(!notices[0].recorded && !incidents[0].recorded);
+    (notices[0].id, incidents[0].id)
+}
+
+/// Whether the notice and the incident are each marked recorded.
+fn marked(d: &Desired) -> (bool, bool) {
+    (d.notices()[0].recorded, d.incidents()[0].recorded)
+}
+
+fn openings(kept: &Kept) -> Vec<(String, String)> {
+    kept.records()
+        .into_iter()
+        .filter(|r| [NOTICE_ACTION, INCIDENT_ACTION].contains(&r.action.as_str()))
+        .map(|r| (r.action, r.outcome.reason))
+        .collect()
+}
+
+/// Each once, lowest id first.
+fn opened_as(notice: u64, incident: u64) -> Vec<(String, String)> {
+    assert!(notice < incident);
+    vec![
+        (
+            NOTICE_ACTION.to_owned(),
+            format!("notice {notice} opened: unacknowledged"),
+        ),
+        (
+            INCIDENT_ACTION.to_owned(),
+            format!("incident {incident} opened: unacknowledged; contained uid:1002"),
+        ),
+    ]
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what}");
+}
+
+#[test]
+fn an_opening_whose_append_fails_is_retried_with_backoff_and_recorded_once_it_lands() {
+    crate::test_fixtures::within_wait_paused(an_opening_whose_append_fails_is_retried);
+}
+
+async fn an_opening_whose_append_fails_is_retried() {
+    let d = Desired::in_memory(7).unwrap();
+    d.reconcile(set(&[Component::Egress]));
+    let kept = Arc::new(Kept::default());
+    kept.refuse(
+        &[NOTICE_ACTION, INCIDENT_ACTION],
+        crate::desired::Refusal::Fail,
+    );
+    let (_, from) = crate::run::journal_capture::since(usize::MAX, "");
+    let (notice, incident) = a_notice_and_an_incident(&d);
+    let (_notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        kept.refusals().len(),
+        4,
+        "tried at 0, 5, 15 and 35 s: {:?}",
+        kept.refusals()
+    );
+    assert_eq!(marked(&d), (false, false), "a failed append marks nothing");
+    assert!(openings(&kept).is_empty());
+    kept.refuse(&[], crate::desired::Refusal::Fail);
+    until("both are recorded", || marked(&d) == (true, true)).await;
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(openings(&kept), opened_as(notice, incident));
+    let journaled = crate::run::journal_capture::on_this_thread(from, "sentinel-775-refused");
+    assert_eq!(journaled.len(), 1, "{journaled:?}");
+    assert!(journaled[0].contains("AUDIT WRITE FAILED"), "{journaled:?}");
+}
+
+#[test]
+fn other_control_records_still_flow_while_an_opening_is_failing() {
+    crate::test_fixtures::within_wait_paused(other_control_records_still_flow);
+}
+
+async fn other_control_records_still_flow() {
+    let d = Desired::in_memory(7).unwrap();
+    d.reconcile(set(&[Component::Egress]));
+    let kept = Arc::new(Kept::default());
+    kept.refuse(
+        &[NOTICE_ACTION, INCIDENT_ACTION],
+        crate::desired::Refusal::Stall,
+    );
+    a_notice_and_an_incident(&d);
+    let (notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    let bound = trail(&kept).append_bound;
+    for (n, at) in [(3u32, 1u64), (4, 11), (5, 40), (6, 41)] {
+        let sent = tokio::time::Instant::now();
+        let wait = Duration::from_secs(at).saturating_sub(sent.elapsed());
+        tokio::time::sleep(wait).await;
+        let sent = tokio::time::Instant::now();
+        let before = kept.records().len();
+        cut(&d, n);
+        notes.send(Note::Channel(Transition::Lost(Component::Egress)));
+        until("the cut and the note are recorded", || {
+            kept.records().len() >= before + 2
+        })
+        .await;
+        assert!(
+            sent.elapsed() <= bound,
+            "cut {n} waited {:?} behind the openings",
+            sent.elapsed()
+        );
+        let mut got: Vec<String> = kept.records()[before..]
+            .iter()
+            .map(|r| r.action.clone())
+            .collect();
+        got.sort();
+        assert_eq!(got, [CHANNEL_ACTION, STATE_ACTION], "cut {n}");
+    }
+    assert_eq!(marked(&d), (false, false));
+    assert!(openings(&kept).is_empty());
+}
+
+#[test]
+fn a_kernel_that_died_between_the_save_and_the_append_records_each_opening_at_start() {
+    crate::test_fixtures::within_wait(died_between_the_save_and_the_append);
+}
+
+async fn died_between_the_save_and_the_append() {
+    let mem = crate::desired::MemControl::default();
+    let (notice, incident) = {
+        let d = Desired::over(&mem, 7).unwrap();
+        d.reconcile(set(&[Component::Egress]));
+        let opened = a_notice_and_an_incident(&d);
+        d.save().unwrap();
+        opened
+    };
+    let stored = mem.layer();
+    assert!(!stored.notices[&notice].recorded);
+    assert!(stored.incidents.values().all(|i| !i.recorded));
+    let d = Desired::over(&mem, 8).unwrap();
+    assert_eq!(marked(&d), (false, false));
+    let _saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&d).save_loop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let kept = Arc::new(Kept::default());
+    let (_notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    until("both are recorded", || marked(&d) == (true, true)).await;
+    tokio::time::timeout(
+        maknae_proto::CONTROL_POLL_EVERY / 2,
+        until("the marks are stored", || {
+            let stored = mem.layer();
+            stored.notices[&notice].recorded && stored.incidents.values().all(|i| i.recorded)
+        }),
+    )
+    .await
+    .expect("a mark wakes the saver");
+    assert_eq!(openings(&kept), opened_as(notice, incident));
+}
+
+#[test]
+fn a_stored_report_already_recorded_is_not_recorded_again_at_start() {
+    crate::test_fixtures::within_wait(already_recorded_is_not_recorded_again);
+}
+
+async fn already_recorded_is_not_recorded_again() {
+    let mem = crate::desired::MemControl::default();
+    {
+        let d = Desired::over(&mem, 7).unwrap();
+        d.reconcile(set(&[Component::Egress]));
+        let kept = Arc::new(Kept::default());
+        let (_notes, rx) = Notes::channel();
+        let _recorder =
+            maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+        a_notice_and_an_incident(&d);
+        until("both are recorded", || marked(&d) == (true, true)).await;
+        d.save().unwrap();
+        assert_eq!(openings(&kept).len(), 2);
+    }
+    let d = Desired::over(&mem, 8).unwrap();
+    assert_eq!(marked(&d), (true, true));
+    let kept = Arc::new(Kept::default());
+    let (_notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    for n in [3, 4] {
+        let before = kept.records().len();
+        cut(&d, n);
+        until("the cut is recorded", || kept.records().len() > before).await;
+    }
+    assert!(openings(&kept).is_empty(), "{:?}", openings(&kept));
+}

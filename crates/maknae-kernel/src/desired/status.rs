@@ -8,8 +8,9 @@ use std::time::Duration;
 use maknae_audit_append::{AuditEmit, ControlAudit, SessionIds};
 use maknae_proto::desired::{Ack, Applied, CONTROL_MISSED_MAX};
 use tokio::sync::{mpsc, Notify};
+use tokio::time::Instant;
 
-use super::notice::{Incident, Notice};
+use super::notice::{Incident, Notice, Opening};
 use super::{Change, Component, Desired};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,7 +331,7 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
         }
     }
 
-    async fn notice(&self, n: &Notice) {
+    fn notice(&self, n: &Notice) -> (String, maknae_audit_append::AuditRecord) {
         let code = n.trigger.name();
         let reason = format!("notice {} opened: {code}", n.id);
         let component = n.component.clone().unwrap_or_else(|| "kernel".into());
@@ -341,10 +342,10 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
         let mut rec = self.record(NOTICE_ACTION, &reason, control);
         rec.subject.agent = Some(n.agent.as_str().to_owned());
         rec.subject.task_id = Some(n.run.task.to_string());
-        self.append_within(&rec, NOTICE_ACTION, &reason).await;
+        (reason, rec)
     }
 
-    async fn incident(&self, i: &Incident) {
+    fn incident(&self, i: &Incident) -> (String, maknae_audit_append::AuditRecord) {
         let code = i.trigger.name();
         let reason = format!(
             "incident {} opened: {code}; contained {}",
@@ -358,33 +359,72 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
         let mut rec = self.record(INCIDENT_ACTION, &reason, control);
         rec.subject.agent = Some(i.agent.as_str().to_owned());
         rec.subject.task_id = i.task.map(|r| r.task.to_string());
-        self.append_within(&rec, INCIDENT_ACTION, &reason).await;
+        (reason, rec)
+    }
+
+    /// Appends the record of `report`'s opening; what to journal when it was not appended.
+    async fn opening(&self, report: &Opening) -> Result<(), String> {
+        let (reason, rec) = match report {
+            Opening::Notice(n) => self.notice(n),
+            Opening::Incident(i) => self.incident(i),
+        };
+        self.emit
+            .emit_within(&rec, self.append_bound)
+            .await
+            .map_err(|e| {
+                format!(
+                    "maknaed: AUDIT WRITE FAILED on {} ({reason}): {e}; retried with backoff",
+                    rec.action
+                )
+            })
     }
 }
 
-/// Writes every generation published since the last pass (latest wins per component), each
-/// incident and notice opened and each note, one at a time; the links and the refresher never wait on it.
+/// Writes every generation published since the last pass (latest wins per component), then the
+/// opening of one report not yet recorded, then a note, one at a time; the links and the
+/// refresher never wait on it. A failed opening stays owed and is tried again after a backoff,
+/// or at once when an acknowledgement asks for it.
 pub(crate) async fn record<E: AuditEmit + Send + Sync>(
     desired: Arc<Desired>,
     trail: Arc<ControlTrail<E>>,
     mut notes: mpsc::Receiver<Note>,
 ) {
+    let mut retry: Option<(Duration, Instant)> = None;
     loop {
         for change in desired.take_changes() {
             trail.state(&change).await;
         }
-        for incident in desired.take_opened_incidents() {
-            trail.incident(&incident).await;
+        let mut more = false;
+        if retry.is_none_or(|(_, at)| at <= Instant::now()) {
+            match desired.owed() {
+                Some(report) => match trail.opening(&report).await {
+                    Ok(()) => {
+                        desired.mark_recorded(report.id());
+                        (retry, more) = (None, true);
+                    }
+                    Err(failed) => {
+                        if retry.is_none() {
+                            crate::run::journal(failed);
+                        }
+                        let wait = super::retry_after(retry.map(|(wait, _)| wait));
+                        retry = Some((wait, Instant::now() + wait));
+                    }
+                },
+                None => retry = None,
+            }
         }
-        for notice in desired.take_opened() {
-            trail.notice(&notice).await;
-        }
+        let at = retry.map(|(_, at)| at);
         tokio::select! {
             note = notes.recv() => match note {
                 Some(note) => trail.note(&note).await,
                 None => return,
             },
             () = desired.changed() => {}
+            () = desired.asked() => {
+                retry = retry.map(|(wait, _)| (wait, Instant::now()));
+            }
+            () = tokio::time::sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {}
+            () = std::future::ready(()), if more => {}
         }
     }
 }

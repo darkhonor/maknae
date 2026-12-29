@@ -29,6 +29,7 @@ const ATTR_ID: &str = "id";
 const ATTR_SINCE: &str = "since";
 const ATTR_SESSION: &str = "session";
 const ATTR_SEQ: &str = "seq";
+const ATTR_RECORDED: &str = "recorded";
 const SESSION_DOWN: &str = "down";
 
 /// What ended a cut run, as the graph stores it.
@@ -160,6 +161,8 @@ pub struct NoticeEntry {
     pub trigger: Trigger,
     pub component: Option<String>,
     pub refused: u64,
+    /// Its opening is in the audit trail.
+    pub recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +176,8 @@ pub struct IncidentEntry {
     pub opened: u64,
     pub refused: u64,
     pub session_down: bool,
+    /// Its opening is in the audit trail.
+    pub recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +333,7 @@ pub(crate) fn build(
             (ATTR_OPENED, AttrValue::U64(notice.opened)),
             (ATTR_TRIGGER, AttrValue::Str(notice.trigger.name().into())),
             (ATTR_REFUSED, AttrValue::U64(notice.refused)),
+            (ATTR_RECORDED, AttrValue::U64(u64::from(notice.recorded))),
         ]);
         let fields = with(fields, ATTR_COMPONENT, text(&notice.component));
         let fields = with_order(fields, Some(&notice.order));
@@ -340,6 +346,7 @@ pub(crate) fn build(
             (ATTR_OPENED, AttrValue::U64(incident.opened)),
             (ATTR_TRIGGER, AttrValue::Str(incident.trigger.name().into())),
             (ATTR_REFUSED, AttrValue::U64(incident.refused)),
+            (ATTR_RECORDED, AttrValue::U64(u64::from(incident.recorded))),
         ]);
         if let Some((task, run)) = incident.task {
             fields.insert(ATTR_TASK.into(), AttrValue::Str(hex(&task)));
@@ -362,6 +369,14 @@ fn ambiguous(n: &NodeRecord, what: &'static str) -> IdentityError {
 fn u64_attr(n: &NodeRecord, attr: &'static str) -> Result<u64, IdentityError> {
     match n.attrs.get(attr) {
         Some(AttrValue::U64(v)) => Ok(*v),
+        _ => Err(IdentityError::ControlAttr { node: n.id.0, attr }),
+    }
+}
+
+fn flag_attr(n: &NodeRecord, attr: &'static str) -> Result<bool, IdentityError> {
+    match u64_attr(n, attr)? {
+        0 => Ok(false),
+        1 => Ok(true),
         _ => Err(IdentityError::ControlAttr { node: n.id.0, attr }),
     }
 }
@@ -491,20 +506,10 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             .insert(entry.to_string());
     }
     for n in g.nodes().iter().filter(|n| n.kind == COMPONENT) {
-        let held = match u64_attr(n, ATTR_HELD)? {
-            0 => false,
-            1 => true,
-            _ => {
-                return Err(IdentityError::ControlAttr {
-                    node: n.id.0,
-                    attr: ATTR_HELD,
-                })
-            }
-        };
         let state = ComponentState {
             generation: u64_attr(n, ATTR_GENERATION)?,
             shared: u64_attr(n, ATTR_SHARED)?,
-            held,
+            held: flag_attr(n, ATTR_HELD)?,
             published: published.remove(n.key.as_str()).unwrap_or_default(),
             contained_since: optional(n, ATTR_CONTAINED_SINCE, || {
                 u64_attr(n, ATTR_CONTAINED_SINCE)
@@ -567,6 +572,7 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             trigger: parsed_attr(n, ATTR_TRIGGER, Trigger::parse)?,
             component: text_if_any(n, ATTR_COMPONENT)?,
             refused: u64_attr(n, ATTR_REFUSED)?,
+            recorded: flag_attr(n, ATTR_RECORDED)?,
         };
         layer.notices.insert(id, notice);
     }
@@ -587,6 +593,7 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             refused: u64_attr(n, ATTR_REFUSED)?,
             session_down: optional(n, ATTR_SESSION, || parsed_attr(n, ATTR_SESSION, down))?
                 .is_some(),
+            recorded: flag_attr(n, ATTR_RECORDED)?,
         };
         if !incident_ids.insert(incident.id) {
             return Err(ambiguous(n, "two incidents with one id"));
@@ -729,6 +736,7 @@ mod tests {
                         trigger,
                         component: (trigger == Trigger::StillRunning).then(|| "egress".into()),
                         refused: id - 1,
+                        recorded: trigger != Trigger::Acted,
                     };
                     (id, notice)
                 })
@@ -745,6 +753,7 @@ mod tests {
                         opened: 1_760_000_200,
                         refused: 0,
                         session_down: false,
+                        recorded: true,
                     },
                 ),
                 (
@@ -758,6 +767,7 @@ mod tests {
                         opened: 1_760_000_330,
                         refused: 1,
                         session_down: true,
+                        recorded: false,
                     },
                 ),
                 (
@@ -771,6 +781,7 @@ mod tests {
                         opened: u64::MAX,
                         refused: u64::MAX,
                         session_down: false,
+                        recorded: true,
                     },
                 ),
             ]
@@ -840,10 +851,15 @@ mod tests {
                 ("opened", AttrValue::U64(1_760_000_200)),
                 ("trigger", text("still-running")),
                 ("refused", AttrValue::U64(u64::MAX - 1)),
+                ("recorded", AttrValue::U64(1)),
                 ("component", text("egress")),
             ])
         );
         assert!(!stored(NOTICE, "1").contains_key("component"));
+        assert_eq!(
+            stored(NOTICE, "1").get("recorded"),
+            Some(&AttrValue::U64(0))
+        );
         assert_eq!(
             stored(ACKED, "hobi/a1000000000000000000000000000001"),
             attrs([
@@ -881,6 +897,7 @@ mod tests {
                 ("opened", AttrValue::U64(1_760_000_200)),
                 ("trigger", text("still-running")),
                 ("refused", AttrValue::U64(0)),
+                ("recorded", AttrValue::U64(1)),
                 ("component", text("egress")),
                 ("task", text("a2000000000000000000000000000002")),
                 ("run", AttrValue::U64(5)),
@@ -894,6 +911,7 @@ mod tests {
                 ("opened", AttrValue::U64(1_760_000_330)),
                 ("trigger", text("unacknowledged")),
                 ("refused", AttrValue::U64(1)),
+                ("recorded", AttrValue::U64(0)),
                 ("session", text("down")),
             ])
         );
@@ -1174,11 +1192,13 @@ mod tests {
             (NOTICE, "1", ATTR_OPENED),
             (NOTICE, "1", ATTR_TRIGGER),
             (NOTICE, "1", ATTR_REFUSED),
+            (NOTICE, "1", ATTR_RECORDED),
             (INCIDENT, incident, "id"),
             (INCIDENT, incident, "since"),
             (INCIDENT, incident, ATTR_OPENED),
             (INCIDENT, incident, ATTR_TRIGGER),
             (INCIDENT, incident, ATTR_REFUSED),
+            (INCIDENT, incident, ATTR_RECORDED),
             (INCIDENT, incident, ATTR_TASK),
             (INCIDENT, incident, ATTR_RUN),
         ];
@@ -1252,6 +1272,8 @@ mod tests {
             (INCIDENT, incident, ATTR_COMPONENT, AttrValue::U64(1)),
             (INCIDENT, incident, "session", AttrValue::Str("up".into())),
             (INCIDENT, incident, "session", AttrValue::U64(1)),
+            (NOTICE, "1", ATTR_RECORDED, AttrValue::U64(2)),
+            (INCIDENT, incident, ATTR_RECORDED, AttrValue::U64(2)),
         ];
         for (kind, key, attr, v) in bad_values {
             let id = node(&g, kind, key).id.0;

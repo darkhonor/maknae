@@ -12,23 +12,69 @@ use super::{Component, Desired};
 use crate::enrollment::EnrollmentView;
 use crate::task::TaskStore;
 
-/// The records the control plane wrote, in order.
+/// The records the control plane wrote, in order; a record of an action set to fail is
+/// refused, and one set to stall never finishes.
 #[derive(Default)]
-pub struct Kept(Mutex<Vec<AuditRecord>>);
+pub struct Kept {
+    records: Mutex<Vec<AuditRecord>>,
+    failing: Mutex<BTreeMap<String, Refusal>>,
+    refusals: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Fail,
+    Stall,
+}
 
 impl Kept {
     pub fn records(&self) -> Vec<AuditRecord> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// From now on, each record of an action in `actions` meets `refusal`; the rest are kept.
+    pub fn refuse(&self, actions: &[&str], refusal: Refusal) {
+        *self.failing.lock().unwrap_or_else(|p| p.into_inner()) =
+            actions.iter().map(|a| ((*a).to_owned(), refusal)).collect();
+    }
+
+    /// The action of each record refused or stalled, in order.
+    pub fn refusals(&self) -> Vec<String> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
 impl AuditEmit for Kept {
     async fn emit(&self, rec: &AuditRecord) -> Result<(), AuditError> {
-        self.0
+        let refusal = self
+            .failing
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(rec.clone());
-        Ok(())
+            .get(&rec.action)
+            .copied();
+        if refusal.is_some() {
+            self.refusals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(rec.action.clone());
+        }
+        match refusal {
+            Some(Refusal::Fail) => Err(AuditError::WritePrimary("sentinel-775-refused".into())),
+            Some(Refusal::Stall) => std::future::pending().await,
+            None => {
+                self.records
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(rec.clone());
+                Ok(())
+            }
+        }
     }
 }
 

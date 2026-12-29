@@ -1,6 +1,7 @@
 //! A run ordered stopped that is still active, and an agent or its work still active after a
 //! containment, each held open until an administrator acknowledges it (#775).
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use maknae_config::AgentId;
 use maknae_graph::control::Trigger;
@@ -23,6 +24,8 @@ pub(crate) struct Notice {
     pub(crate) trigger: Trigger,
     pub(crate) component: Option<String>,
     pub(crate) refused: u64,
+    /// Its opening is in the audit trail.
+    pub(crate) recorded: bool,
 }
 
 /// A containment not obeyed: `agent` acted, or a component reported its work, while `contained`
@@ -39,12 +42,39 @@ pub(crate) struct Incident {
     pub(crate) opened: u64,
     pub(crate) refused: u64,
     pub(crate) session_down: bool,
+    /// Its opening is in the audit trail.
+    pub(crate) recorded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Notice,
     Incident,
+}
+
+/// An open report whose opening is not yet recorded.
+#[derive(Debug)]
+pub(crate) enum Opening {
+    Notice(Notice),
+    Incident(Incident),
+}
+
+impl Opening {
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Opening::Notice(n) => n.id,
+            Opening::Incident(i) => i.id,
+        }
+    }
+}
+
+/// What an acknowledgement did: removed a report, found none open, or found one whose opening
+/// is not yet recorded and left it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Cleared {
+    Was(Kind),
+    Nothing,
+    Owed,
 }
 
 /// What a raise left open for its run: the stop notice, or the incident of one contained subject.
@@ -207,9 +237,9 @@ impl Inner {
             trigger,
             component,
             refused,
+            recorded: false,
         };
-        self.notices.insert(notice.id, notice.clone());
-        self.opened.push(notice);
+        self.notices.insert(notice.id, notice);
         self.changed();
         (Some(Raised::Notice), Account::Opened)
     }
@@ -299,9 +329,9 @@ impl Inner {
             opened: wall_ms() / 1000,
             refused,
             session_down,
+            recorded: false,
         };
-        self.incidents.insert(incident.id, incident.clone());
-        self.opened_incidents.push(incident);
+        self.incidents.insert(incident.id, incident);
         self.changed();
         Account::Opened
     }
@@ -457,32 +487,129 @@ impl Desired {
         u64::try_from(self.lock().notices.len()).unwrap_or(u64::MAX)
     }
 
-    /// Removes the notice or the incident `id`; `None` when neither is open.
-    pub(crate) fn acknowledge(&self, id: u64) -> Option<Kind> {
+    /// The open report of lowest id whose opening is not yet recorded.
+    pub(crate) fn owed(&self) -> Option<Opening> {
+        let inner = self.lock();
+        let notice = inner.notices.values().find(|n| !n.recorded);
+        let incident = inner.incidents.values().find(|i| !i.recorded);
+        match (notice, incident) {
+            (Some(n), Some(i)) if i.id < n.id => Some(Opening::Incident(i.clone())),
+            (Some(n), _) => Some(Opening::Notice(n.clone())),
+            (None, Some(i)) => Some(Opening::Incident(i.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// Marks the opening of `id` recorded, while that report is open.
+    pub(crate) fn mark_recorded(&self, id: u64) {
+        {
+            let mut inner = self.lock();
+            let Inner {
+                notices, incidents, ..
+            } = &mut *inner;
+            let recorded = match notices.get_mut(&id) {
+                Some(n) => &mut n.recorded,
+                None => match incidents.get_mut(&id) {
+                    Some(i) => &mut i.recorded,
+                    None => return,
+                },
+            };
+            if std::mem::replace(recorded, true) {
+                return;
+            }
+            inner.changed();
+        }
+        self.unsaved.notify_one();
+        self.marked.notify_waiters();
+    }
+
+    /// Asked for a record of an opening now, whatever the recorder's backoff.
+    pub(crate) async fn asked(&self) {
+        self.asked.notified().await;
+    }
+
+    /// Removes the notice or the incident `id` once its opening is recorded.
+    fn clear(&self, id: u64) -> Cleared {
         let kind = {
             let mut inner = self.lock();
-            let kind = if inner.notices.remove(&id).is_some() {
-                Kind::Notice
-            } else if inner.incidents.remove(&id).is_some() {
-                Kind::Incident
-            } else {
-                return None;
+            let notice = inner.notices.get(&id).map(|n| n.recorded);
+            let incident = inner.incidents.get(&id).map(|i| i.recorded);
+            let kind = match (notice, incident) {
+                (Some(false), _) | (_, Some(false)) => return Cleared::Owed,
+                (Some(true), _) => {
+                    inner.notices.remove(&id);
+                    Kind::Notice
+                }
+                (None, Some(true)) => {
+                    inner.incidents.remove(&id);
+                    Kind::Incident
+                }
+                (None, None) => return Cleared::Nothing,
             };
             inner.changed();
             inner.person = Some(inner.version);
             kind
         };
         self.unsaved.notify_one();
-        Some(kind)
+        Cleared::Was(kind)
     }
 
-    /// Every notice opened since the last call.
-    pub(crate) fn take_opened(&self) -> Vec<Notice> {
-        std::mem::take(&mut self.lock().opened)
+    /// Removes the notice or the incident `id`, waiting at most `within` for its opening to be
+    /// recorded and asking the recorder for it.
+    pub(crate) async fn acknowledge_within(&self, id: u64, within: Duration) -> Cleared {
+        let cleared = tokio::time::timeout(within, async {
+            loop {
+                let marked = self.marked.notified();
+                match self.clear(id) {
+                    Cleared::Owed => self.asked.notify_one(),
+                    done @ (Cleared::Was(_) | Cleared::Nothing) => return done,
+                }
+                marked.await;
+            }
+        });
+        cleared.await.unwrap_or(Cleared::Owed)
     }
 
-    /// Every incident opened since the last call.
-    pub(crate) fn take_opened_incidents(&self) -> Vec<Incident> {
-        std::mem::take(&mut self.lock().opened_incidents)
+    /// As the verb clears `id` once its opening is recorded.
+    #[cfg(test)]
+    pub(crate) fn acknowledge(&self, id: u64) -> Option<Kind> {
+        self.mark_recorded(id);
+        match self.clear(id) {
+            Cleared::Was(kind) => Some(kind),
+            Cleared::Nothing => None,
+            Cleared::Owed => panic!("{id} was marked recorded"),
+        }
+    }
+
+    /// Every notice owed a record, each marked recorded as the recorder marks it.
+    #[cfg(test)]
+    pub(crate) fn mark_owed_notices(&self) -> Vec<Notice> {
+        let owed: Vec<Notice> = self
+            .lock()
+            .notices
+            .values()
+            .filter(|n| !n.recorded)
+            .cloned()
+            .collect();
+        for n in &owed {
+            self.mark_recorded(n.id);
+        }
+        owed
+    }
+
+    /// Every incident owed a record, each marked recorded as the recorder marks it.
+    #[cfg(test)]
+    pub(crate) fn mark_owed_incidents(&self) -> Vec<Incident> {
+        let owed: Vec<Incident> = self
+            .lock()
+            .incidents
+            .values()
+            .filter(|i| !i.recorded)
+            .cloned()
+            .collect();
+        for i in &owed {
+            self.mark_recorded(i.id);
+        }
+        owed
     }
 }

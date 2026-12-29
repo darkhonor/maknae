@@ -344,6 +344,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                     trigger: n.trigger,
                     component: n.component.clone(),
                     refused: n.refused,
+                    recorded: n.recorded,
                 };
                 (*id, entry)
             })
@@ -361,6 +362,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                     opened: i.opened,
                     refused: i.refused,
                     session_down: i.session_down,
+                    recorded: i.recorded,
                 };
                 ((i.agent.as_str().to_owned(), i.contained.clone()), entry)
             })
@@ -499,6 +501,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             trigger: e.trigger,
             component: e.component.clone(),
             refused: e.refused,
+            recorded: e.recorded,
         };
         if let Some(c) = &e.component {
             component_named(c).map_err(refused)?;
@@ -524,6 +527,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             opened: e.opened,
             refused: e.refused,
             session_down: e.session_down,
+            recorded: e.recorded,
         };
         loaded.incidents.insert(e.id, incident);
     }
@@ -858,6 +862,7 @@ mod tests {
                     trigger: maknae_graph::control::Trigger::Acted,
                     component: None,
                     refused: u64::MAX,
+                    recorded: true,
                 },
                 Notice {
                     id: 9,
@@ -868,6 +873,7 @@ mod tests {
                     trigger: maknae_graph::control::Trigger::StillRunning,
                     component: Some("egress".into()),
                     refused: 0,
+                    recorded: false,
                 },
             ]
             .map(|n| (n.id, n))
@@ -884,6 +890,7 @@ mod tests {
                     opened: 1_767_000_200,
                     refused: 0,
                     session_down: false,
+                    recorded: false,
                 },
                 Incident {
                     id: 7,
@@ -896,6 +903,7 @@ mod tests {
                     opened: 1_767_000_300,
                     refused: u64::MAX,
                     session_down: true,
+                    recorded: true,
                 },
             ]
             .map(|n| (n.id, n))

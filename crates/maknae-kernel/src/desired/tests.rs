@@ -2304,7 +2304,7 @@ fn a_ninth_run_of_one_agent_opens_nothing_and_another_agents_still_opens() {
             "{n}"
         );
     }
-    assert_eq!(d.take_opened().len(), NOTICES_PER_AGENT_MAX);
+    assert_eq!(d.mark_owed_notices().len(), NOTICES_PER_AGENT_MAX);
     d.save().unwrap();
     let counts = |d: &Desired| {
         let inner = d.lock();
@@ -2317,7 +2317,7 @@ fn a_ninth_run_of_one_agent_opens_nothing_and_another_agents_still_opens() {
         assert_eq!(d.raise(run(9, 1), &hobi, by), None, "{by:?}");
     }
     assert_eq!(d.notices(), notices);
-    assert!(d.take_opened().is_empty());
+    assert!(d.mark_owed_notices().is_empty());
     assert_eq!(counts(&d), before);
     d.save().unwrap();
     assert_eq!(mem.commits().len(), commits);
@@ -2534,7 +2534,7 @@ fn a_stop_never_opens_an_incident_and_a_containment_never_opens_a_stop_notice() 
         )
     );
     assert!(i.id > notices[0].id, "one ordinal names both");
-    let opened: Vec<u64> = d.take_opened_incidents().iter().map(|i| i.id).collect();
+    let opened: Vec<u64> = d.mark_owed_incidents().iter().map(|i| i.id).collect();
     assert_eq!(opened, [i.id]);
     contain(&d, &[2001]);
     d.acknowledged(&own, &through(&d, &own));
@@ -2623,7 +2623,8 @@ async fn one_incident_is_open_per_agent_and_containment_and_a_repeat_counts_with
     );
     assert!(!saver_woken(&d).await, "a repeat wakes no saver");
     assert!(!recorder_woken(&d).await, "nor the recorder");
-    assert!(d.take_opened_incidents().len() == 1, "the first open only");
+    let owed = d.incidents().into_iter().filter(|i| !i.recorded).count();
+    assert_eq!(owed, 1, "the first open only");
     d.save().unwrap();
     assert_eq!(mem.commits().len(), commits, "a repeat commits nothing");
     let incidents = d.incidents();
@@ -3112,7 +3113,7 @@ async fn a_contained_agents_incident_opened_unacknowledged_takes_acted_from_its_
         (first.trigger, first.session_down),
         (Trigger::Unacknowledged, true)
     );
-    assert_eq!(d.take_opened_incidents(), std::slice::from_ref(&first));
+    assert_eq!(d.mark_owed_incidents(), std::slice::from_ref(&first));
     d.save().unwrap();
     saver_woken(&d).await;
     recorder_woken(&d).await;
@@ -3120,13 +3121,14 @@ async fn a_contained_agents_incident_opened_unacknowledged_takes_acted_from_its_
     d.contained_request(&hobi, Some(AgentResource::Agent), late, None);
     assert!(saver_woken(&d).await, "the saver is woken");
     assert!(!recorder_woken(&d).await, "nothing new to record");
-    assert!(d.take_opened_incidents().is_empty());
+    assert!(d.mark_owed_incidents().is_empty());
     assert_eq!(
         d.incidents(),
         [Incident {
             trigger: Trigger::Acted,
             session_down: false,
             refused: 2,
+            recorded: true,
             ..first.clone()
         }]
     );
@@ -3169,8 +3171,8 @@ async fn a_held_runs_incident_and_a_stop_notice_take_acted_from_the_next_acted_r
         (notice.trigger, incident.trigger, incident.session_down),
         (Trigger::StillRunning, Trigger::Unacknowledged, true)
     );
-    d.take_opened();
-    d.take_opened_incidents();
+    d.mark_owed_notices();
+    d.mark_owed_incidents();
     d.acknowledged(&own, &through(&d, &own));
     d.save().unwrap();
     saver_woken(&d).await;
@@ -3182,12 +3184,13 @@ async fn a_held_runs_incident_and_a_stop_notice_take_acted_from_the_next_acted_r
     );
     assert!(saver_woken(&d).await, "the saver is woken");
     assert!(!recorder_woken(&d).await, "nothing new to record");
-    assert!(d.take_opened().is_empty());
+    assert!(d.mark_owed_notices().is_empty());
     assert_eq!(
         d.notices(),
         [Notice {
             trigger: Trigger::Acted,
             refused: 1,
+            recorded: true,
             ..notice.clone()
         }]
     );
@@ -3200,13 +3203,14 @@ async fn a_held_runs_incident_and_a_stop_notice_take_acted_from_the_next_acted_r
     );
     assert!(saver_woken(&d).await, "the saver is woken");
     assert!(!recorder_woken(&d).await, "nothing new to record");
-    assert!(d.take_opened_incidents().is_empty());
+    assert!(d.mark_owed_incidents().is_empty());
     assert_eq!(
         d.incidents(),
         [Incident {
             trigger: Trigger::Acted,
             session_down: false,
             refused: 2,
+            recorded: true,
             ..incident.clone()
         }]
     );
@@ -3261,7 +3265,7 @@ async fn an_incident_opened_with_the_session_down_is_up_from_the_next_late_reque
         d.raise(run(1, 1), &hobi, still);
         unacknowledged();
         assert!(d.incidents()[0].session_down, "held {held}");
-        d.take_opened_incidents();
+        d.mark_owed_incidents();
         d.save().unwrap();
         saver_woken(&d).await;
         unacknowledged();
@@ -3274,12 +3278,13 @@ async fn an_incident_opened_with_the_session_down_is_up_from_the_next_late_reque
         unacknowledged();
         assert!(saver_woken(&d).await, "held {held}");
         assert!(!recorder_woken(&d).await, "held {held}");
-        assert!(d.take_opened_incidents().is_empty());
+        assert!(d.mark_owed_incidents().is_empty());
         assert_eq!(
             d.incidents(),
             [Incident {
                 session_down: false,
                 refused: 4,
+                recorded: true,
                 ..first.clone()
             }],
             "held {held}"
@@ -3307,6 +3312,7 @@ async fn an_incident_opened_with_the_session_down_is_up_from_the_next_late_reque
             [Incident {
                 session_down: false,
                 refused: 6,
+                recorded: true,
                 ..first
             }],
             "held {held}"

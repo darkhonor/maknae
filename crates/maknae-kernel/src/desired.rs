@@ -27,7 +27,7 @@ mod store;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use for_test::{
-    control_for_test, follow_once, order_endpoint, plane_endpoint, ControlForTest, Kept,
+    control_for_test, follow_once, order_endpoint, plane_endpoint, ControlForTest, Kept, Refusal,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use link::{StandingDial, StandingIo};
@@ -464,15 +464,11 @@ struct Inner {
     /// The last containment number handed out.
     containments: u64,
     notices: BTreeMap<u64, notice::Notice>,
-    /// Each notice opened since the recorder last read them.
-    opened: Vec<notice::Notice>,
     /// Each agent the facts hold contained.
     contained: BTreeMap<AgentId, Containment>,
     /// Since when each agent was contained, as stored, until a pass has read the facts.
     contained_stored: BTreeMap<AgentId, u64>,
     incidents: BTreeMap<u64, notice::Incident>,
-    /// Each incident opened since the recorder last read them.
-    opened_incidents: Vec<notice::Incident>,
 }
 
 impl Inner {
@@ -776,6 +772,10 @@ pub struct Desired {
     unsaved: tokio::sync::Notify,
     changed: tokio::sync::Notify,
     applied: tokio::sync::Notify,
+    /// Rung when an acknowledgement waits on an opening not yet recorded.
+    asked: tokio::sync::Notify,
+    /// Rung when an opening is marked recorded.
+    marked: tokio::sync::Notify,
     status: Arc<Status>,
     site: std::sync::atomic::AtomicBool,
 }
@@ -844,6 +844,8 @@ impl Desired {
             unsaved: tokio::sync::Notify::new(),
             changed: tokio::sync::Notify::new(),
             applied: tokio::sync::Notify::new(),
+            asked: tokio::sync::Notify::new(),
+            marked: tokio::sync::Notify::new(),
             status: Arc::default(),
             site: std::sync::atomic::AtomicBool::new(false),
         })

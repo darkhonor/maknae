@@ -750,6 +750,7 @@ mod tests {
             trigger: Trigger::StillRunning,
             component: Some("egress".into()),
             refused: 5,
+            recorded: true,
         };
         assert_eq!(
             notice_view(&notice, (6, 4), true),
@@ -780,6 +781,7 @@ mod tests {
             opened: 400,
             refused: 9,
             session_down: true,
+            recorded: false,
         };
         assert_eq!(
             incident_view(&incident),
