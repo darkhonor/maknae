@@ -2727,10 +2727,13 @@ fn an_incident_outlives_release_and_a_restart_and_only_acknowledgement_clears_it
     contain(&d, &[2001]);
     d.lock().contained.get_mut(&id("hobi")).unwrap().since = 1_000;
     let hobi = id("hobi");
+    let before = wall_ms() / 1000;
     d.contained_request(&hobi, Some(AgentResource::Agent), Instant::now(), None);
+    let after = wall_ms() / 1000;
     let opened = d.incidents();
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].since, 1_000);
+    assert!((before..=after).contains(&opened[0].opened));
     contain(&d, &[]);
     assert!(d.lock().contained.is_empty(), "released");
     assert_eq!(d.incidents(), opened, "a release does not clear it");

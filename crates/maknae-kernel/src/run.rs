@@ -41743,7 +41743,7 @@ mod notice_verb_tests {
                 None,
                 opened.task,
                 1,
-                false,
+                true,
             )
         );
     }
