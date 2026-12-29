@@ -6,7 +6,9 @@ use crate::records::{self, FileState, Seen, StateDir, Unpublished};
 use crate::{delivery_slot, LaunchExit, LaunchInputs, MAX_CONCURRENT_LAUNCHES};
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::IoError;
-use maknae_proto::desired::{ApplyFailure, Resource, State as StopState, WorkScope, APPLY_WITHIN};
+use maknae_proto::desired::{
+    ApplyFailure, Resource, State as StopState, TaskRun, WorkScope, APPLY_WITHIN,
+};
 use maknae_proto::launch::{
     CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA256, IMAGE_CREDENTIAL,
     IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, SINCE, STDIN_SHA256,
@@ -781,6 +783,10 @@ impl Apply for StopFeed {
         Box::pin(async move {
             let _ = self.0.covered_ended().await;
         })
+    }
+
+    fn running(&self) -> Vec<TaskRun> {
+        Vec::new()
     }
 }
 

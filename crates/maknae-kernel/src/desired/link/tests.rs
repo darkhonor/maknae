@@ -1583,6 +1583,10 @@ impl maknae_vault::standing::Apply for Recorded {
     fn stop_everything(&self) -> maknae_vault::standing::BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+
+    fn running(&self) -> Vec<maknae_proto::desired::TaskRun> {
+        Vec::new()
+    }
 }
 
 impl Recorded {

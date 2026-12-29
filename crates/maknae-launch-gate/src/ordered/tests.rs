@@ -2280,6 +2280,34 @@ async fn applied_is_answered_only_after_the_launch_has_ended() {
 }
 
 #[tokio::test]
+async fn a_tool_run_that_outlives_its_stop_is_named_by_its_task_run() {
+    let h = harness(Options {
+        serves: Serves::Agents,
+        ..holding()
+    })
+    .await;
+    let t = task_of(6);
+    let ob = h.rig.signed(1, Some(t));
+    let mut l = h
+        .launch_scoped(&ob, scope(me(), Some("hobi"), Some((t, 2))))
+        .await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    assert_eq!(Apply::running(&*h.server), []);
+    let mut control = h.control().await;
+    let (at, go) = h.server.hook("run.sent");
+    write_framed(&mut control, &state(1, vec![run_of(t, 2)]))
+        .await
+        .unwrap();
+    assert_eq!(ack(&mut control).await.applied, Applied::Nothing);
+    reached(at).await;
+    assert_eq!(Apply::running(&*h.server), [TaskRun { task: t, run: 2 }]);
+    go.send(()).unwrap();
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Stopped));
+    assert_eq!(h.server.running_ids(), [invocation_of(&ob).unwrap()]);
+    assert_eq!(Apply::running(&*h.server), []);
+}
+
+#[tokio::test]
 async fn a_launch_that_will_not_end_is_reported_still_running() {
     let h = harness(holding()).await;
     let ob = h.rig.signed(1, None);

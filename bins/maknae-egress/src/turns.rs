@@ -1,9 +1,9 @@
 //! The turns, mints and reaches egress is running, and the kernel's stop state that refuses new
 //! ones and cuts those it covers (#875).
 
-use maknae_proto::desired::{ApplyFailure, Resource, ResourceKind, State, WorkScope};
+use maknae_proto::desired::{ApplyFailure, Resource, ResourceKind, State, TaskRun, WorkScope};
 use maknae_vault::standing::{Apply, BoxFuture, StopSet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{watch, Notify};
@@ -179,12 +179,22 @@ impl Apply for Turns {
         Turns::stop_everything(self);
         Box::pin(self.settle())
     }
+
+    fn running(&self) -> Vec<TaskRun> {
+        let runs: BTreeSet<TaskRun> = self
+            .held()
+            .running
+            .values()
+            .filter(|u| u.cut.is_some())
+            .filter_map(|u| u.scope.task)
+            .collect();
+        runs.into_iter().collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_proto::desired::TaskRun;
     use maknae_proto::TaskId;
     use std::time::Duration;
 
@@ -280,6 +290,27 @@ mod tests {
             assert_eq!(turns.running_covered(), covered.len(), "{entry:?}");
             assert_eq!(turns.replace(vec![entry.clone()]), 0, "a unit is cut once");
         }
+    }
+
+    #[test]
+    fn a_cut_turn_still_running_is_named_by_its_task_run() {
+        let turns = Turns::default();
+        let later = turns.begin(agents(2001, "coder", Some(run(5)))).unwrap();
+        let cut = turns.begin(agents(2001, "coder", Some(run(3)))).unwrap();
+        let again = turns.begin(agents(2002, "coder", Some(run(3)))).unwrap();
+        let _untasked = turns.begin(agents(2001, "coder", None)).unwrap();
+        let other = TaskRun {
+            task: TaskId([9; 16]),
+            run: 1,
+        };
+        let _uncut = turns.begin(agents(2003, "tester", Some(other))).unwrap();
+        assert_eq!(Apply::running(&turns), []);
+        turns.replace(vec![Resource::Agent("coder".into())]);
+        assert_eq!(Apply::running(&turns), [run(3), run(5)]);
+        drop((cut, again));
+        assert_eq!(Apply::running(&turns), [run(5)]);
+        drop(later);
+        assert_eq!(Apply::running(&turns), []);
     }
 
     #[test]

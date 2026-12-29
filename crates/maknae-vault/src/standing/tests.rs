@@ -33,6 +33,7 @@ struct Fake {
     fail: Mutex<Option<ApplyFailure>>,
     settled: AtomicBool,
     asked: AtomicUsize,
+    running: Mutex<Vec<TaskRun>>,
 }
 
 impl Fake {
@@ -47,6 +48,7 @@ impl Fake {
             fail: Mutex::new(None),
             settled: AtomicBool::new(false),
             asked: AtomicUsize::new(0),
+            running: Mutex::new(Vec::new()),
         })
     }
 
@@ -70,6 +72,10 @@ impl Fake {
 
     fn fail_with(&self, code: ApplyFailure) {
         *self.fail.lock().unwrap() = Some(code);
+    }
+
+    fn runs(&self, runs: &[TaskRun]) {
+        *self.running.lock().unwrap() = runs.to_vec();
     }
 }
 
@@ -106,6 +112,10 @@ impl Apply for Fake {
             wait_on(&self.hold_stop, &self.stops).await;
             self.see(Seen::StopEnded);
         })
+    }
+
+    fn running(&self) -> Vec<TaskRun> {
+        self.running.lock().unwrap().clone()
     }
 }
 
@@ -162,6 +172,18 @@ fn still(generation: u64) -> Applied {
         code: ApplyFailure::StillRunning,
         task: None,
     }
+}
+
+fn still_on(generation: u64, task: TaskRun) -> Applied {
+    Applied::Failed {
+        generation,
+        code: ApplyFailure::StillRunning,
+        task: Some(task),
+    }
+}
+
+fn run(n: u64) -> TaskRun {
+    TaskRun { task: T, run: n }
 }
 
 impl Kernel {
@@ -381,6 +403,54 @@ async fn a_still_running_apply_is_checked_on_every_beat_and_answered_applied_whe
     assert_eq!(k.exchange(beat()).await, ack(E, 1, Applied::Through(1)));
     assert_eq!(k.exchange(beat()).await, ack(E, 1, Applied::Through(1)));
     assert_eq!(fake.asked.load(SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_answer_names_the_run_still_running() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    fake.fail_with(ApplyFailure::StillRunning);
+    fake.runs(&[run(4)]);
+    let mut k = session(&seat, &fake);
+    assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
+    assert_eq!(k.ack().await, ack(E, 1, still_on(1, run(4))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_beat_names_the_next_run_still_running() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    fake.fail_with(ApplyFailure::StillRunning);
+    let (a, b) = (
+        run(4),
+        TaskRun {
+            task: TaskId([9; 16]),
+            run: 1,
+        },
+    );
+    fake.runs(&[a, b]);
+    let mut k = session(&seat, &fake);
+    assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
+    assert_eq!(k.ack().await, ack(E, 1, still_on(1, a)));
+    for named in [b, a, b] {
+        assert_eq!(k.exchange(beat()).await, ack(E, 1, still_on(1, named)));
+    }
+    fake.runs(&[a]);
+    assert_eq!(k.exchange(beat()).await, ack(E, 1, still_on(1, a)));
+    fake.runs(&[]);
+    assert_eq!(k.exchange(beat()).await, ack(E, 1, still(1)));
+    fake.runs(&[b]);
+    assert_eq!(k.exchange(beat()).await, ack(E, 1, still_on(1, b)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_running_apply_that_named_a_run_settles_to_applied() {
+    let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
+    fake.fail_with(ApplyFailure::StillRunning);
+    fake.runs(&[run(4)]);
+    let mut k = session(&seat, &fake);
+    assert_eq!(k.exchange(state(E, 1)).await, ack(E, 1, Applied::Nothing));
+    assert_eq!(k.ack().await, ack(E, 1, still_on(1, run(4))));
+    fake.settled.store(true, SeqCst);
+    assert_eq!(k.exchange(beat()).await, ack(E, 1, Applied::Through(1)));
 }
 
 #[tokio::test(start_paused = true)]

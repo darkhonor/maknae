@@ -243,6 +243,10 @@ mod tests {
             self.stopped_all.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {})
         }
+
+        fn running(&self) -> Vec<desired::TaskRun> {
+            Vec::new()
+        }
     }
 
     fn fake() -> Arc<Fake> {

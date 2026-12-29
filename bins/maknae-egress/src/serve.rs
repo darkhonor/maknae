@@ -3417,7 +3417,7 @@ mod tests {
                 let still = Applied::Failed {
                     generation: 1,
                     code: ApplyFailure::StillRunning,
-                    task: None,
+                    task: crate::test_frames::coders_task_scope().task,
                 };
                 write_framed(&mut kernel, &state).await.unwrap();
                 let got: StandingUp = read_framed(&mut kernel).await.unwrap();
