@@ -645,7 +645,8 @@ mod tests {
                     1,
                     Applied::Failed {
                         generation: 1,
-                        code: ApplyFailure::Undecodable
+                        code: ApplyFailure::Undecodable,
+                        task: None,
                     }
                 )
             );

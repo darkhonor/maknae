@@ -137,7 +137,11 @@ impl Seat {
         held.done = Some(generation);
         held.applied = match result {
             Ok(()) => Applied::Through(generation),
-            Err(code) => Applied::Failed { generation, code },
+            Err(code) => Applied::Failed {
+                generation,
+                code,
+                task: None,
+            },
         };
         Some(answer(&held))
     }
@@ -148,6 +152,7 @@ impl Seat {
             Applied::Failed {
                 generation,
                 code: ApplyFailure::StillRunning,
+                ..
             } => Some(generation),
             Applied::Failed {
                 code: ApplyFailure::Undecodable,
@@ -163,6 +168,7 @@ impl Seat {
         let still = Applied::Failed {
             generation,
             code: ApplyFailure::StillRunning,
+            task: None,
         };
         if held.applied == still {
             held.applied = Applied::Through(generation);
@@ -186,6 +192,7 @@ impl Seat {
         held.applied = Applied::Failed {
             generation: held.received,
             code: ApplyFailure::Undecodable,
+            task: None,
         };
         held.owed_stop = true;
         let acting = self.acting.clone().try_lock_owned();

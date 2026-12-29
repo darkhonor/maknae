@@ -322,6 +322,7 @@ impl Exchange {
             Applied::Failed {
                 code: ApplyFailure::Undecodable,
                 generation,
+                ..
             } => {
                 if above(&mut self.undecodable, generation, kernel) {
                     let code = ApplyFailure::Undecodable.as_str();
@@ -331,6 +332,7 @@ impl Exchange {
             Applied::Failed {
                 code: ApplyFailure::StillRunning,
                 generation,
+                ..
             } => {
                 if ours && above(&mut self.still_running, generation, kernel) {
                     let code = ApplyFailure::StillRunning.as_str();

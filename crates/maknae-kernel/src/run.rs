@@ -37627,6 +37627,7 @@ mod agent_listener_tests {
                 applied: Applied::Failed {
                     generation: s.generation,
                     code,
+                    task: None,
                 },
                 ..seen(s)
             }
@@ -38578,6 +38579,7 @@ mod agent_listener_tests {
                 applied: Applied::Failed {
                     generation: told.generation,
                     code: maknae_proto::desired::ApplyFailure::StillRunning,
+                    task: None,
                 },
                 ..seen(&told)
             };

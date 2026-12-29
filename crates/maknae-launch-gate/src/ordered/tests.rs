@@ -2311,6 +2311,7 @@ async fn a_launch_that_will_not_end_is_reported_still_running() {
     let still = Applied::Failed {
         generation: 1,
         code: ApplyFailure::StillRunning,
+        task: None,
     };
     assert_eq!(ack(&mut kernel).await.applied, still, "at its bound");
     assert!(began.elapsed() >= APPLY_WITHIN, "{:?}", began.elapsed());

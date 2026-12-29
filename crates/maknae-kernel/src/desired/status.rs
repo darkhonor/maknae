@@ -209,7 +209,9 @@ pub(crate) fn claimed(
     let (applied, failed) = match claim.map(|(ack, _)| ack.applied) {
         None | Some(Applied::Nothing) => (None, None),
         Some(Applied::Through(g)) => (Some(g), None),
-        Some(Applied::Failed { generation, code }) => (None, Some((generation, code.as_str()))),
+        Some(Applied::Failed {
+            generation, code, ..
+        }) => (None, Some((generation, code.as_str()))),
     };
     ControlAudit {
         component: c.name(),

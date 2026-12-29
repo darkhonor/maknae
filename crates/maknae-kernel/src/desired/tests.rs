@@ -168,6 +168,7 @@ fn only_an_ack_behind_in_epoch_or_received_asks_for_a_resend() {
         Applied::Failed {
             generation: 1,
             code: maknae_proto::desired::ApplyFailure::StillRunning,
+            task: None,
         },
         Applied::Through(0),
     ] {

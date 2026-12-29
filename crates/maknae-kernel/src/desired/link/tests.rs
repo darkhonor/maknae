@@ -219,7 +219,11 @@ impl Member {
 }
 
 fn failed(code: ApplyFailure, generation: u64) -> Applied {
-    Applied::Failed { code, generation }
+    Applied::Failed {
+        code,
+        generation,
+        task: None,
+    }
 }
 
 struct Kit {

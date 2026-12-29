@@ -160,6 +160,7 @@ fn still(generation: u64) -> Applied {
     Applied::Failed {
         generation,
         code: ApplyFailure::StillRunning,
+        task: None,
     }
 }
 
@@ -266,6 +267,7 @@ async fn an_undecodable_frame_stops_everything_and_reports_the_failure() {
     let failed = |generation| Applied::Failed {
         generation,
         code: ApplyFailure::Undecodable,
+        task: None,
     };
     let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
     let mut k = session(&seat, &fake);
@@ -296,6 +298,7 @@ async fn an_undecodable_failure_the_kernel_never_read_is_answered_on_the_next_se
     let failed = Applied::Failed {
         generation: 3,
         code: ApplyFailure::Undecodable,
+        task: None,
     };
     let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
     let mut k = session(&seat, &fake);
@@ -323,6 +326,7 @@ async fn an_undecodable_frame_during_a_cut_stops_everything_at_once() {
     let failed = Applied::Failed {
         generation: 1,
         code: ApplyFailure::Undecodable,
+        task: None,
     };
     assert_eq!(k.ack().await, ack(0, 1, failed));
     assert!(began.elapsed() < IO, "{:?}", began.elapsed());
@@ -436,6 +440,7 @@ async fn a_failed_apply_is_reported_with_its_code_and_never_as_applied() {
     let failed = Applied::Failed {
         generation: 1,
         code: ApplyFailure::Undecodable,
+        task: None,
     };
     let (seat, fake) = (Arc::new(Seat::new()), Fake::new());
     fake.fail_with(ApplyFailure::Undecodable);

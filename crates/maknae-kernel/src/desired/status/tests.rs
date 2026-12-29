@@ -514,6 +514,7 @@ async fn each_note_is_recorded() {
                 applied: Applied::Failed {
                     code: ApplyFailure::StillRunning,
                     generation: 4,
+                    task: None,
                 },
             },
             true,

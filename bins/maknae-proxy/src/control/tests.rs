@@ -258,6 +258,7 @@ fn an_undecodable_state_closes_every_tunnel() {
                 applied: Applied::Failed {
                     generation: 1,
                     code: ApplyFailure::Undecodable,
+                    task: None,
                 },
             })
         );

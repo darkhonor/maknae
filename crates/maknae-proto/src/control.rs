@@ -97,7 +97,7 @@ pub fn decode_control_down(b: &[u8]) -> Result<ControlDown, ProtoCodecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desired::ApplyFailure;
+    use crate::desired::{ApplyFailure, TaskRun};
     use crate::{
         decode_request, decode_response, encode_request, encode_response, ProtoErrCode, Request,
         RespResult, Response, Verb, CONTROL_REQUEST_MAX, CONTROL_RESPONSE_MAX,
@@ -309,6 +309,10 @@ mod tests {
                 applied: Applied::Failed {
                     generation: u64::MAX,
                     code: ApplyFailure::StillRunning,
+                    task: Some(TaskRun {
+                        task: crate::TaskId([0xff; 16]),
+                        run: u64::MAX,
+                    }),
                 },
             },
         };
