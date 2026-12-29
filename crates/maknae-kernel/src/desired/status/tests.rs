@@ -645,3 +645,81 @@ fn a_full_note_queue_drops_the_note_and_never_waits() {
     drop(rx);
     notes.send(Note::Channel(Transition::KernelLost));
 }
+
+#[test]
+fn an_opened_notice_is_recorded_once_under_control_notice() {
+    crate::test_fixtures::within_wait(an_opened_notice_is_recorded_once);
+}
+
+async fn an_opened_notice_is_recorded_once() {
+    use crate::desired::notice::Raise;
+    let d = Desired::in_memory(7).unwrap();
+    d.reconcile(set(&[Component::Egress]));
+    let kept = Arc::new(Kept::default());
+    let (_notes, rx) = Notes::channel();
+    let _recorder =
+        maknae_launch_gate::AbortOnDrop::spawn(record(Arc::clone(&d), trail(&kept), rx));
+    cut(&d, 1);
+    cut(&d, 2);
+    let hobi = id("hobi");
+    assert!(d.raise(run(1), &hobi, Raise::StillRunning(&Component::Egress)));
+    assert!(d.raise(run(2), &hobi, Raise::Unacknowledged));
+    let notices = |kept: &Kept| -> Vec<maknae_audit_append::AuditRecord> {
+        kept.records()
+            .into_iter()
+            .filter(|r| r.action == NOTICE_ACTION)
+            .collect()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while notices(&kept).len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the recorder wrote in time");
+    let got: Vec<_> = notices(&kept)
+        .iter()
+        .map(|r| {
+            let c = r.control.as_deref().unwrap();
+            (
+                r.event.clone(),
+                recorded(r).2.to_owned(),
+                r.subject.agent.clone(),
+                r.subject.task_id.clone(),
+                c.component.clone(),
+                c.generation,
+                c.code.clone(),
+            )
+        })
+        .collect();
+    let named = |n: u32| Some(task(n).to_string());
+    assert_eq!(
+        got,
+        [
+            (
+                "control".to_owned(),
+                "notice 3 opened: still-running".to_owned(),
+                Some("hobi".to_owned()),
+                named(1),
+                "egress".to_owned(),
+                0,
+                Some("still-running".to_owned()),
+            ),
+            (
+                "control".to_owned(),
+                "notice 4 opened: unacknowledged".to_owned(),
+                Some("hobi".to_owned()),
+                named(2),
+                "kernel".to_owned(),
+                0,
+                Some("unacknowledged".to_owned()),
+            ),
+        ]
+    );
+    assert!(d.raise(run(1), &hobi, Raise::StillRunning(&Component::Egress)));
+    assert!(d.raise(run(2), &hobi, Raise::Unacknowledged));
+    let before = kept.records().len();
+    cut(&d, 3);
+    until_records(&kept, before + 1).await;
+    assert_eq!(notices(&kept).len(), 2, "a repeat is not recorded");
+}

@@ -1,7 +1,9 @@
 //! `Desired`: cuts, retirement, generations and the control store.
+use super::notice::{Raise, NOTICES_PER_AGENT_MAX};
 use super::*;
 use crate::task::Contained;
 use crate::task_store::MemTaskBlobs;
+use maknae_graph::control::Trigger;
 use maknae_proto::{TaskClose, TaskId};
 use std::time::Duration;
 
@@ -2034,4 +2036,294 @@ fn an_acknowledged_run_keeps_whether_its_cut_was_a_stop_a_hold_or_a_lapse() {
     assert_eq!(stored, causes.map(|c| Some(store::cause_of(c))));
     let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
     assert_eq!(kept(&next), want, "read back");
+}
+
+async fn recorder_woken(d: &Desired) -> bool {
+    tokio::time::timeout(Duration::ZERO, d.changed.notified())
+        .await
+        .is_ok()
+}
+
+/// hobi's acknowledged stop of task 1 at run 1, its cut retired and saved.
+fn hobi_acknowledged() -> (MemControl, Arc<Desired>, Order) {
+    let (mem, d, own) = hobi_owes_a_cut();
+    let order = d.lock().cuts[&task(1)].order.clone().unwrap();
+    d.acknowledged(&own, &through(&d, &own));
+    d.publish(&StopFacts::default(), Vec::new());
+    assert!(d.stored_cuts().is_empty(), "the cut retired");
+    d.save().unwrap();
+    (mem, d, order)
+}
+
+#[tokio::test]
+async fn a_raise_opens_one_notice_for_a_run_and_a_repeat_counts_without_a_commit() {
+    let (mem, d, order) = hobi_acknowledged();
+    let hobi = id("hobi");
+    let commits = mem.commits().len();
+    saver_woken(&d).await;
+    recorder_woken(&d).await;
+    let before = wall_ms() / 1000;
+    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    let after = wall_ms() / 1000;
+    assert!(
+        !d.raise(run(1, 2), &hobi, Raise::Acted),
+        "another run of the task"
+    );
+    assert!(saver_woken(&d).await, "the saver is woken");
+    assert!(recorder_woken(&d).await, "the recorder is woken");
+    d.save().unwrap();
+    assert_eq!(
+        mem.commits(),
+        [&mem.commits()[..commits], &[Initiator::Kernel]].concat()
+    );
+    assert_eq!(mem.layer().ordinal, 2, "the id is drawn from the ordinal");
+    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert!(!saver_woken(&d).await, "a repeat wakes no saver");
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1, "a repeat commits nothing");
+    assert_eq!(mem.layer().notices[&2].refused, 1);
+    let notices = d.notices();
+    assert_eq!(notices.len(), 1);
+    let n = &notices[0];
+    assert_eq!(
+        (
+            n.id,
+            n.run,
+            &n.agent,
+            &n.order,
+            n.trigger,
+            &n.component,
+            n.refused
+        ),
+        (2, run(1, 1), &hobi, &order, Trigger::Acted, &None, 2)
+    );
+    assert!((before..=after).contains(&n.opened), "{}", n.opened);
+    assert_eq!(d.open_notices(), 1);
+    d.lock().notices.get_mut(&2).unwrap().refused = u64::MAX;
+    assert!(d.raise(run(1, 1), &hobi, Raise::Unacknowledged));
+    assert_eq!(d.notices()[0].refused, u64::MAX, "the count saturates");
+}
+
+#[test]
+fn the_count_is_stored_with_the_next_transition() {
+    let (mem, d, _) = hobi_acknowledged();
+    let hobi = id("hobi");
+    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    d.save().unwrap();
+    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    assert!(d.raise(run(1, 1), &hobi, Raise::Unacknowledged));
+    d.publish(&working(&[run(2, 1)]), vec![cut_of("hobi", 2, 1)]);
+    d.save().unwrap();
+    let layer = mem.layer();
+    assert!(layer.cuts.contains_key(&task(2).0));
+    assert_eq!(layer.notices[&2].refused, 3);
+}
+
+#[test]
+fn acknowledge_then_restart_then_cite_opens_one_notice() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    d.publish(
+        &working(&[run(1, 1), run(2, 1)]),
+        vec![cut_of("hobi", 1, 1), cut_of("hobi", 2, 1)],
+    );
+    let order = d.lock().cuts[&task(1)].order.clone().unwrap();
+    d.acknowledged(&own, &through(&d, &own));
+    let hobi = id("hobi");
+    assert!(d.raise(run(2, 1), &hobi, Raise::Acted));
+    let before = d.notices();
+    d.publish(&StopFacts::default(), Vec::new());
+    assert!(d.stored_cuts().is_empty(), "the cuts retired");
+    d.save().unwrap();
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    assert_eq!(next.notices(), before, "read back as it was");
+    let cited = next.acted_under(&hobi, Some(task(1)), None, Instant::now());
+    let Some(AgentResource::Task(acted)) = cited else {
+        panic!("{cited:?}");
+    };
+    assert!(next.raise(acted, &hobi, Raise::Acted));
+    let notices = next.notices();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0], before[0]);
+    let n = &notices[1];
+    assert_eq!((n.run, &n.order, n.refused), (run(1, 1), &order, 1));
+    assert!(n.id > before[0].id, "{} after {}", n.id, before[0].id);
+}
+
+#[tokio::test]
+async fn an_acknowledged_notice_is_gone_and_acting_again_opens_a_new_one() {
+    let (mem, d, _) = hobi_acknowledged();
+    let hobi = id("hobi");
+    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    d.save().unwrap();
+    let commits = mem.commits().len();
+    let first = d.notices()[0].id;
+    saver_woken(&d).await;
+    assert!(d.acknowledge(first));
+    assert!(saver_woken(&d).await, "the saver is woken");
+    assert!(!d.acknowledge(first), "acknowledged once");
+    assert!(!saver_woken(&d).await);
+    assert_eq!((d.notices(), d.open_notices()), (Vec::new(), 0));
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits + 1);
+    assert_eq!(mem.commits().last(), Some(&Initiator::Person));
+    assert!(mem.layer().notices.is_empty());
+    assert!(!d.acknowledge(first + 1), "no such notice");
+    d.save().unwrap();
+    assert_eq!(
+        mem.commits().len(),
+        commits + 1,
+        "nothing removed, nothing to commit"
+    );
+    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    let again = d.notices();
+    assert_eq!(again.len(), 1);
+    assert!(again[0].id > first, "{} after {first}", again[0].id);
+    d.save().unwrap();
+    assert_eq!(mem.commits().last(), Some(&Initiator::Kernel));
+}
+
+#[test]
+fn a_ninth_run_of_one_agent_opens_nothing_and_another_agents_still_opens() {
+    let (mem, d) = fresh();
+    d.reconcile(
+        [
+            Component::agent_named("hobi"),
+            Component::agent_named("jin"),
+        ]
+        .into(),
+    );
+    let mut cuts: Vec<NewCut> = (1..=9).map(|n| cut_of("hobi", n, 1)).collect();
+    cuts.push(cut_of("jin", 10, 1));
+    let runs: Vec<TaskRun> = cuts.iter().map(|c| c.run).collect();
+    d.publish(&working(&runs), cuts);
+    let (hobi, jin) = (id("hobi"), id("jin"));
+    assert!(
+        !d.raise(run(1, 2), &hobi, Raise::Unacknowledged),
+        "the cut is of run 1"
+    );
+    assert!(
+        !d.raise(run(10, 1), &hobi, Raise::Unacknowledged),
+        "jin's run is not hobi's"
+    );
+    for n in 1..=NOTICES_PER_AGENT_MAX as u32 {
+        assert!(d.raise(run(n, 1), &hobi, Raise::Unacknowledged), "{n}");
+    }
+    assert_eq!(d.take_opened().len(), NOTICES_PER_AGENT_MAX);
+    d.save().unwrap();
+    let counts = |d: &Desired| {
+        let inner = d.lock();
+        (inner.version, inner.ordinal)
+    };
+    let (notices, before) = (d.notices(), counts(&d));
+    let commits = mem.commits().len();
+    let egress = Component::Egress;
+    for by in [Raise::Unacknowledged, Raise::StillRunning(&egress)] {
+        assert!(!d.raise(run(9, 1), &hobi, by), "{by:?}");
+    }
+    assert_eq!(d.notices(), notices);
+    assert!(d.take_opened().is_empty());
+    assert_eq!(counts(&d), before);
+    d.save().unwrap();
+    assert_eq!(mem.commits().len(), commits);
+    assert!(d.raise(run(10, 1), &jin, Raise::Unacknowledged));
+    assert_eq!(d.notices().last().unwrap().agent, jin);
+    assert!(d.acknowledge(notices[0].id));
+    assert!(d.raise(run(9, 1), &hobi, Raise::Unacknowledged));
+    let hobis = d.notices().iter().filter(|n| n.agent == hobi).count();
+    assert_eq!(hobis, NOTICES_PER_AGENT_MAX);
+}
+
+#[test]
+fn a_run_closed_because_its_agent_was_lost_raises_nothing() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone(), Component::Egress].into());
+    let lost = NewCut {
+        cause: CutCause::Close(TaskClose::AgentLost),
+        ..cut_of("hobi", 1, 1)
+    };
+    d.publish(&working(&[run(1, 1)]), vec![lost]);
+    d.acknowledged(&own, &through(&d, &own));
+    let hobi = id("hobi");
+    assert_eq!(
+        d.acted_under(&hobi, Some(task(1)), None, Instant::now()),
+        Some(AgentResource::Task(run(1, 1)))
+    );
+    let egress = Component::Egress;
+    for by in [
+        Raise::Acted,
+        Raise::Unacknowledged,
+        Raise::StillRunning(&egress),
+    ] {
+        assert!(!d.raise(run(1, 1), &hobi, by), "{by:?}");
+    }
+    assert!(d.notices().is_empty());
+    d.save().unwrap();
+    assert!(mem.layer().notices.is_empty());
+}
+
+#[test]
+fn a_contained_agents_request_and_a_held_run_open_no_stop_notice() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone(), Component::Egress].into());
+    let held = NewCut {
+        cause: CutCause::Hold(Contained::Tasker),
+        ..cut_of("hobi", 3, 1)
+    };
+    let runs = [run(1, 1), run(2, 1), run(3, 1)];
+    d.publish(
+        &working(&runs),
+        vec![cut_of("hobi", 1, 1), cut_of("hobi", 2, 1), held],
+    );
+    d.acknowledged(&own, &through(&d, &own));
+    let hobi = id("hobi");
+    assert!(
+        d.lock().cuts[&task(3)].order.is_some(),
+        "a hold keeps its tasker"
+    );
+    let egress = Component::Egress;
+    for by in [
+        Raise::Acted,
+        Raise::Unacknowledged,
+        Raise::StillRunning(&egress),
+    ] {
+        assert!(!d.raise(run(3, 1), &hobi, by), "{by:?}: a hold is no stop");
+    }
+    assert!(d.raise(run(1, 1), &hobi, Raise::Acted));
+    let contained = StopFacts {
+        agents: [hobi.clone()].into(),
+        ..working(&runs)
+    };
+    d.publish(&contained, Vec::new());
+    for by in [Raise::Acted, Raise::Unacknowledged] {
+        assert!(d.raise(run(1, 1), &hobi, by), "{by:?}: the notice stays");
+        assert!(!d.raise(run(2, 1), &hobi, by), "{by:?}");
+        assert!(!d.raise(run(3, 1), &hobi, by), "{by:?}");
+    }
+    let notices = d.notices();
+    assert_eq!(
+        notices.iter().map(|n| n.run).collect::<Vec<_>>(),
+        [run(1, 1)]
+    );
+    assert_eq!(
+        notices[0].refused, 1,
+        "a contained agent's requests add nothing"
+    );
+    assert!(
+        d.raise(run(2, 1), &hobi, Raise::StillRunning(&egress)),
+        "a component's answer on a contained agent's stopped run is a stop"
+    );
+    assert!(!d.raise(run(3, 1), &hobi, Raise::StillRunning(&egress)));
+    assert_eq!(d.notices().len(), 2);
+    d.publish(&StopFacts::default(), Vec::new());
+    d.save().unwrap();
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    assert!(
+        !next.raise(run(3, 1), &hobi, Raise::Acted),
+        "a hold acknowledged before a restart is still no stop"
+    );
+    assert_eq!(next.notices().len(), 2);
 }

@@ -6,12 +6,13 @@ use std::sync::Weak;
 
 use maknae_config::AgentId;
 use maknae_graph::control::{
-    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, PersonStop,
+    AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, NoticeEntry, PersonStop,
 };
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
 
+use super::notice::Notice;
 use super::project::Projection;
 use super::{resource_name, Backlog, Component, Cut, Order, PersonEntry};
 use crate::task::{Contained, CutCause};
@@ -66,6 +67,7 @@ pub(crate) struct Loaded {
     pub(crate) held: BTreeSet<Component>,
     pub(crate) work: BTreeMap<u32, PersonEntry>,
     pub(crate) acked: BTreeMap<AgentId, Vec<StoredRun>>,
+    pub(crate) notices: BTreeMap<u64, Notice>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -313,7 +315,23 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 })
             })
             .collect(),
-        notices: BTreeMap::new(),
+        notices: loaded
+            .notices
+            .iter()
+            .map(|(id, n)| {
+                let entry = NoticeEntry {
+                    task: n.run.task.0,
+                    run: n.run.run,
+                    agent: n.agent.as_str().to_owned(),
+                    order: stored_order(&n.order),
+                    opened: n.opened,
+                    trigger: n.trigger,
+                    component: n.component.clone(),
+                    refused: n.refused,
+                };
+                (*id, entry)
+            })
+            .collect(),
     }
 }
 
@@ -389,6 +407,22 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             .entry(agent(a).map_err(refused)?)
             .or_default()
             .push(entry);
+    }
+    for (id, e) in &layer.notices {
+        let notice = Notice {
+            id: *id,
+            run: TaskRun {
+                task: TaskId(e.task),
+                run: e.run,
+            },
+            agent: agent(&e.agent).map_err(refused)?,
+            order: order_of(&e.order),
+            opened: e.opened,
+            trigger: e.trigger,
+            component: e.component.clone(),
+            refused: e.refused,
+        };
+        loaded.notices.insert(*id, notice);
     }
     Ok(loaded)
 }
@@ -688,6 +722,30 @@ mod tests {
                 ],
             )]
             .into(),
+            notices: [
+                Notice {
+                    id: 2,
+                    run: run(1, 2),
+                    agent: AgentId::parse("hobi").unwrap(),
+                    order: order(),
+                    opened: 1_767_000_100,
+                    trigger: maknae_graph::control::Trigger::Acted,
+                    component: None,
+                    refused: u64::MAX,
+                },
+                Notice {
+                    id: 9,
+                    run: run(5, 1),
+                    agent: AgentId::parse("jin").unwrap(),
+                    order: order(),
+                    opened: 0,
+                    trigger: maknae_graph::control::Trigger::StillRunning,
+                    component: Some("egress".into()),
+                    refused: 0,
+                },
+            ]
+            .map(|n| (n.id, n))
+            .into(),
             revision: 0,
         }
     }
@@ -702,7 +760,8 @@ mod tests {
                 a.generations,
                 &a.held,
                 &a.work,
-                &a.acked
+                &a.acked,
+                &a.notices
             ),
             (
                 &b.components,
@@ -712,7 +771,8 @@ mod tests {
                 b.generations,
                 &b.held,
                 &b.work,
-                &b.acked
+                &b.acked,
+                &b.notices
             )
         );
     }
@@ -769,7 +829,7 @@ mod tests {
         let good = layer_of(&full());
         let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
         let task = run(1, 2).task.0;
-        let edits: [(&Edit<'_>, &str); 9] = [
+        let edits: [(&Edit<'_>, &str); 10] = [
             (
                 &|l| l.cuts.get_mut(&task).unwrap().agent = NO_AGENT.into(),
                 &why,
@@ -795,6 +855,10 @@ mod tests {
                     let entry = l.acked.pop_first().unwrap().1;
                     l.acked.insert((NO_AGENT.into(), task), entry);
                 },
+                &why,
+            ),
+            (
+                &|l| l.notices.get_mut(&9).unwrap().agent = NO_AGENT.into(),
                 &why,
             ),
             (

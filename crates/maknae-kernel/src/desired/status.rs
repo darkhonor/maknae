@@ -9,6 +9,7 @@ use maknae_audit_append::{AuditEmit, ControlAudit, SessionIds};
 use maknae_proto::desired::{Ack, Applied, CONTROL_MISSED_MAX};
 use tokio::sync::{mpsc, Notify};
 
+use super::notice::Notice;
 use super::{Change, Component, Desired};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +198,7 @@ pub(crate) struct ControlTrail<E> {
 pub(crate) const STATE_ACTION: &str = "control.state";
 pub(crate) const APPLY_ACTION: &str = "control.apply";
 pub(crate) const CHANNEL_ACTION: &str = "control.channel";
+pub(crate) const NOTICE_ACTION: &str = "control.notice";
 
 /// The control block for `c` at `generation`: what `claim`'s acknowledgement says it received,
 /// applied or failed to apply, and whether that claim was left untaken as stale.
@@ -227,12 +229,38 @@ pub(crate) fn claimed(
     }
 }
 
+/// The control block of a record that names a component and no generation.
+fn named(component: String) -> ControlAudit {
+    ControlAudit {
+        component,
+        generation: 0,
+        received: None,
+        applied: None,
+        failed: None,
+        failure: None,
+        stale: false,
+        added: Vec::new(),
+        removed: Vec::new(),
+        code: None,
+    }
+}
+
 fn names(resources: &[maknae_proto::desired::Resource]) -> Vec<String> {
     resources.iter().map(super::resource_name).collect()
 }
 
 impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
     async fn write(&self, action: &str, reason: &str, control: ControlAudit) {
+        let rec = self.record(action, reason, control);
+        self.append_within(&rec, action, reason).await;
+    }
+
+    fn record(
+        &self,
+        action: &str,
+        reason: &str,
+        control: ControlAudit,
+    ) -> maknae_audit_append::AuditRecord {
         let seq = maknae_audit_append::Seq::new();
         let mut rec = crate::run::make_record(
             "control",
@@ -252,7 +280,16 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
             &self.au3_1,
         );
         rec.control = Some(Box::new(control));
-        if let Err(e) = self.emit.emit_within(&rec, self.append_bound).await {
+        rec
+    }
+
+    async fn append_within(
+        &self,
+        rec: &maknae_audit_append::AuditRecord,
+        action: &str,
+        reason: &str,
+    ) {
+        if let Err(e) = self.emit.emit_within(rec, self.append_bound).await {
             eprintln!("maknaed: AUDIT WRITE FAILED on {action} ({reason}): {e}");
         }
     }
@@ -287,26 +324,28 @@ impl<E: AuditEmit + Send + Sync> ControlTrail<E> {
             Note::Channel(t) => {
                 let (name, what) = t.parts();
                 eprintln!("maknaed: control: {name} {what}");
-                let control = ControlAudit {
-                    component: name,
-                    generation: 0,
-                    received: None,
-                    applied: None,
-                    failed: None,
-                    failure: None,
-                    stale: false,
-                    added: Vec::new(),
-                    removed: Vec::new(),
-                    code: None,
-                };
-                self.write(CHANNEL_ACTION, what, control).await;
+                self.write(CHANNEL_ACTION, what, named(name)).await;
             }
         }
     }
+
+    async fn notice(&self, n: &Notice) {
+        let code = n.trigger.name();
+        let reason = format!("notice {} opened: {code}", n.id);
+        let component = n.component.clone().unwrap_or_else(|| "kernel".into());
+        let control = ControlAudit {
+            code: Some(code.to_owned()),
+            ..named(component)
+        };
+        let mut rec = self.record(NOTICE_ACTION, &reason, control);
+        rec.subject.agent = Some(n.agent.as_str().to_owned());
+        rec.subject.task_id = Some(n.run.task.to_string());
+        self.append_within(&rec, NOTICE_ACTION, &reason).await;
+    }
 }
 
-/// Writes every generation published since the last pass (latest wins per component) and each
-/// note, one at a time; the links and the refresher never wait on it.
+/// Writes every generation published since the last pass (latest wins per component), each
+/// notice opened and each note, one at a time; the links and the refresher never wait on it.
 pub(crate) async fn record<E: AuditEmit + Send + Sync>(
     desired: Arc<Desired>,
     trail: Arc<ControlTrail<E>>,
@@ -315,6 +354,9 @@ pub(crate) async fn record<E: AuditEmit + Send + Sync>(
     loop {
         for change in desired.take_changes() {
             trail.state(&change).await;
+        }
+        for notice in desired.take_opened() {
+            trail.notice(&notice).await;
         }
         tokio::select! {
             note = notes.recv() => match note {

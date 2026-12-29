@@ -20,6 +20,7 @@ use crate::task_store::StoreError;
 mod for_test;
 pub(crate) mod guard;
 pub(crate) mod link;
+pub(crate) mod notice;
 mod project;
 pub(crate) mod status;
 mod store;
@@ -423,6 +424,9 @@ struct Inner {
     work_version: u64,
     /// The last session token handed out.
     sessions: u64,
+    notices: BTreeMap<u64, notice::Notice>,
+    /// Each notice opened since the recorder last read them.
+    opened: Vec<notice::Notice>,
 }
 
 impl Inner {
@@ -680,6 +684,7 @@ impl Desired {
             work: loaded.work,
             since: loaded.revision,
             acked,
+            notices: loaded.notices,
             ..Inner::default()
         };
         let stored: Vec<Component> = inner.stored.keys().cloned().collect();
@@ -1505,6 +1510,7 @@ impl ControlSource for Desired {
                     (a.clone(), runs.collect())
                 })
                 .collect(),
+            notices: inner.notices.clone(),
             revision: inner.since,
         };
         Some(Unsaved {
