@@ -41972,7 +41972,7 @@ mod notice_verb_tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_acknowledgement_clears_nothing_while_the_opening_is_unrecorded_and_clears_once_it_is(
     ) {
         use crate::desired::status::{INCIDENT_ACTION, NOTICE_ACTION};
