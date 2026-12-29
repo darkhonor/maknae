@@ -66,8 +66,24 @@ impl Projection {
         }
     }
 
+    /// [`Self::covers`] for each cut it is handed, the entries built once for each agent.
+    pub(crate) fn covers_each(&self) -> impl FnMut(&Cut) -> bool + '_ {
+        let mut built: BTreeMap<AgentId, Vec<Resource>> = BTreeMap::new();
+        move |cut| {
+            let entries = built
+                .entry(cut.agent.clone())
+                .or_insert_with(|| self.entries(&cut.agent));
+            covered(entries, &cut.agent, Some(cut.run))
+        }
+    }
+
     fn covering(&self, agent: &AgentId, task: Option<TaskRun>) -> bool {
-        let entries: Vec<Resource> = match self {
+        covered(&self.entries(agent), agent, task)
+    }
+
+    /// What a component holding this has stopped, as `agent`'s work is tested against it.
+    fn entries(&self, agent: &AgentId) -> Vec<Resource> {
+        match self {
             Projection::Agent(set) => set.iter().map(|r| r.for_member(agent.as_str())).collect(),
             Projection::Member(set) => set
                 .iter()
@@ -77,15 +93,18 @@ impl Projection {
                 })
                 .cloned()
                 .collect(),
-        };
-        let scope = WorkScope {
-            uid: 0,
-            agent: Some(agent.as_str().to_owned()),
-            task,
-            since: 0,
-        };
-        scope.covering(&entries).is_some()
+        }
     }
+}
+
+fn covered(entries: &[Resource], agent: &AgentId, task: Option<TaskRun>) -> bool {
+    let scope = WorkScope {
+        uid: 0,
+        agent: Some(agent.as_str().to_owned()),
+        task,
+        since: 0,
+    };
+    scope.covering(entries).is_some()
 }
 
 /// Whether `to` is told of an agent's work: its own session, its helper, the agents'
@@ -938,6 +957,14 @@ mod tests {
                 p.covers(&cut("hobi", 5)) && p.stops_agent(&id("hobi")),
                 "{whole:?}"
             );
+        }
+        let cuts = [cut("hobi", 1), cut("jin", 1), cut("hobi", 3), cut("jin", 7)];
+        let whole = Projection::Agent([AgentResource::Agent].into());
+        for p in [&at, &other, &agent, &user, &site, &own, &whole] {
+            let mut covers = p.covers_each();
+            let each: Vec<bool> = cuts.iter().map(&mut covers).collect();
+            let one: Vec<bool> = cuts.iter().map(|c| p.covers(c)).collect();
+            assert_eq!(each, one, "{p:?}");
         }
     }
 }

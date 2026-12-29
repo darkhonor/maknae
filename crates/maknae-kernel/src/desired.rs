@@ -610,6 +610,7 @@ impl Inner {
         let Some(p) = published.get(c) else {
             return;
         };
+        let mut covers = p.content.covers_each();
         for cut in cuts
             .values_mut()
             .filter(|cut| project::routes_agent(c, &cut.agent))
@@ -617,7 +618,7 @@ impl Inner {
             if !changed && cut.told.contains_key(c) {
                 continue;
             }
-            let covered = p.content.covers(cut);
+            let covered = covers(cut);
             let told = cut.told.entry(c.clone()).or_insert(None);
             *told = covered.then(|| told.unwrap_or(p.generation));
         }
