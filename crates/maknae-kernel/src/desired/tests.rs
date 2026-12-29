@@ -1800,9 +1800,15 @@ fn an_acknowledged_run_is_stored_with_its_order_in_the_commit_that_takes_the_age
     assert_eq!(owed(&d, 1), BTreeSet::new());
     d.save().unwrap();
     assert_eq!(mem.commits().len(), commits + 1);
+    let seq = |n: u32| {
+        let inner = d.lock();
+        let runs = &inner.acked[&id("hobi")].runs;
+        runs.iter().find(|r| r.run.task == task(n)).unwrap().seq
+    };
     let entry = |n: u32, run: u64, order: Option<&Order>| {
         let entry = maknae_graph::control::AckedEntry {
             run,
+            seq: seq(n),
             order: order.map(store::stored_order),
             cause: order.map(|_| maknae_graph::control::Cause::CloseStopped),
             held_for: None,
@@ -1935,6 +1941,7 @@ fn a_stored_layer_past_the_acknowledged_run_bound_is_brought_back_to_it() {
             .map(|n| {
                 let entry = maknae_graph::control::AckedEntry {
                     run: 1,
+                    seq: u64::from(n - 999),
                     order: None,
                     cause: None,
                     held_for: None,
@@ -1956,6 +1963,55 @@ fn a_stored_layer_past_the_acknowledged_run_bound_is_brought_back_to_it() {
     let runs = &inner.acked[&hobi].runs;
     assert_eq!(runs.len(), ACKED_RUNS_MAX);
     assert_eq!(runs.back().map(|r| r.run), Some(run(1, 1)));
+}
+
+#[test]
+fn after_a_restart_the_acknowledgement_past_the_bound_forgets_the_oldest_run() {
+    let (mem, d) = fresh();
+    let own = Component::agent_named("hobi");
+    d.reconcile([own.clone()].into());
+    let max = ACKED_RUNS_MAX as u32;
+    let acknowledge = |d: &Desired, n: u32| {
+        d.publish(&working(&[run(n, 1)]), vec![cut_of("hobi", n, 1)]);
+        d.acknowledged(&own, &through(d, &own));
+        d.publish(&StopFacts::default(), Vec::new());
+    };
+    for n in (1..=max).rev() {
+        acknowledge(&d, n);
+    }
+    d.save().unwrap();
+    let mem = MemControl::with_layer(mem.layer());
+    let next = open(&mem, EPOCH + 1);
+    next.reconcile([own.clone()].into());
+    acknowledge(&next, max + 1);
+    let hobi = id("hobi");
+    let kept: BTreeSet<TaskRun> = next.lock().acked[&hobi]
+        .runs
+        .iter()
+        .map(|r| r.run)
+        .collect();
+    assert_eq!(kept.len(), ACKED_RUNS_MAX);
+    assert!(!kept.contains(&run(max, 1)), "the oldest is forgotten");
+    assert!(kept.contains(&run(1, 1)) && kept.contains(&run(max + 1, 1)));
+    assert_eq!(
+        next.raise(run(1, 1), &hobi, Raise::Acted),
+        Some(Raised::Notice)
+    );
+    assert_eq!(next.raise(run(max, 1), &hobi, Raise::Acted), None);
+    next.save().unwrap();
+    let last = open(&MemControl::with_layer(mem.layer()), EPOCH + 2);
+    last.reconcile([own.clone()].into());
+    acknowledge(&last, max + 2);
+    let kept: BTreeSet<TaskRun> = last.lock().acked[&hobi]
+        .runs
+        .iter()
+        .map(|r| r.run)
+        .collect();
+    assert!(
+        !kept.contains(&run(max - 1, 1)),
+        "the next oldest is forgotten"
+    );
+    assert!(kept.contains(&run(max + 1, 1)) && kept.contains(&run(max + 2, 1)));
 }
 
 async fn saver_woken(d: &Desired) -> bool {

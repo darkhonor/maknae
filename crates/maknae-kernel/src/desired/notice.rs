@@ -54,6 +54,10 @@ pub(crate) enum Raised {
     Incident(String),
 }
 
+/// A run, what a still-running answer left open for it, and the number of the containment
+/// it was raised under, if any.
+pub(crate) type RaisedFor = (TaskRun, Raised, Option<u64>);
+
 /// What showed the run still active: a request from its agent, or a component's answer;
 /// `StillRunningContained` once the caller judged the run's agent contained and the component
 /// told of it.
@@ -211,24 +215,26 @@ impl Inner {
     }
 
     /// What `c`'s still-running answer at `generation` naming the cut run `named` is due: its
-    /// contained agent's incident once `c` was told of that, else, once `c` was told of the cut,
-    /// a stop notice or the incident of its hold.
+    /// contained agent's incident, with the containment's number, once `c` was told of that,
+    /// else, once `c` was told of the cut, a stop notice or the incident of its hold.
     fn still_due(
         &self,
         c: &Component,
         named: TaskRun,
         generation: u64,
-    ) -> Option<(AgentId, Raised, bool)> {
+    ) -> Option<(AgentId, Raised, Option<u64>)> {
         let cut = self.cuts.get(&named.task).filter(|cut| cut.run == named)?;
         if !project::routes_agent(c, &cut.agent) {
             return None;
         }
-        let told = self.contained.get(&cut.agent).and_then(|k| k.told.get(c));
-        if told.is_some_and(|g| *g <= generation) {
+        let k = self.contained.get(&cut.agent);
+        if k.and_then(|k| k.told.get(c))
+            .is_some_and(|g| *g <= generation)
+        {
             return Some((
                 cut.agent.clone(),
                 Raised::Incident(agent_subject(&cut.agent)),
-                true,
+                k.map(|k| k.number),
             ));
         }
         if cut
@@ -245,7 +251,7 @@ impl Inner {
             Was::Hold { held_for, .. } => Raised::Incident(held_for),
             Was::Neither => return None,
         };
-        Some((cut.agent.clone(), due, false))
+        Some((cut.agent.clone(), due, None))
     }
 
     /// Counts a request on the open incident of `agent` and `contained`, which then says the
@@ -333,21 +339,21 @@ impl Desired {
         c: &Component,
         named: TaskRun,
         generation: u64,
-        raised: &mut BTreeSet<(TaskRun, Raised)>,
+        raised: &mut BTreeSet<RaisedFor>,
     ) {
         let account = {
             let mut inner = self.lock();
-            raised.retain(|(run, _)| inner.cuts.get(&run.task).is_some_and(|cut| cut.run == *run));
-            let Some((agent, due, contained)) = inner.still_due(c, named, generation) else {
+            raised.retain(|(run, ..)| inner.cuts.get(&run.task).is_some_and(|cut| cut.run == *run));
+            let Some((agent, due, containment)) = inner.still_due(c, named, generation) else {
                 return;
             };
-            let key = (named, due);
+            let key = (named, due, containment);
             if raised.contains(&key) {
                 return;
             }
-            let by = match contained {
-                true => Raise::StillRunningContained(c),
-                false => Raise::StillRunning(c),
+            let by = match containment {
+                Some(_) => Raise::StillRunningContained(c),
+                None => Raise::StillRunning(c),
             };
             let (left, account) = inner.raise(named, &agent, by);
             if left.as_ref() == Some(&key.1) {

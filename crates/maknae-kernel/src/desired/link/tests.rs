@@ -1,5 +1,6 @@
 //! Standing links over fake members on in-memory duplexes, under paused time.
 use super::*;
+use crate::desired::notice::Raised;
 use crate::desired::status::Transition;
 use crate::desired::{MemControl, RECEIVED_AHEAD_MAX};
 use crate::enrollment::{EnrollmentView, FixedEnrollment};
@@ -2313,7 +2314,7 @@ async fn a_still_running_answers_suppression_lasts_while_its_cut_is_held_and_goe
     k.desired.acknowledge(first);
     answer(&mut ex, run(1));
     assert!(k.desired.notices().is_empty(), "suppressed while cut");
-    assert_eq!(ex.raised, [(run(1), Raised::Notice)].into());
+    assert_eq!(ex.raised, [(run(1), Raised::Notice, None)].into());
     while k.desired.owes(&Component::Egress) {
         m.ack(g, Applied::Through(g)).await;
         g = m.state().await.generation;
@@ -2322,12 +2323,16 @@ async fn a_still_running_answers_suppression_lasts_while_its_cut_is_held_and_goe
     m.state().await;
     assert!(k.desired.lock().cuts.values().all(|c| c.run == run(2)));
     answer(&mut ex, run(2));
-    assert_eq!(ex.raised, [(run(2), Raised::Notice)].into(), "run 1 went");
+    assert_eq!(
+        ex.raised,
+        [(run(2), Raised::Notice, None)].into(),
+        "run 1 went"
+    );
     let second = k.desired.notices()[0].id;
     k.desired.acknowledge(second);
     answer(&mut ex, run(2));
     assert!(k.desired.notices().is_empty(), "still suppressed");
-    assert_eq!(ex.raised, [(run(2), Raised::Notice)].into());
+    assert_eq!(ex.raised, [(run(2), Raised::Notice, None)].into());
     let again = TaskRun { run: 2, ..run(2) };
     let facts = StopFacts {
         working: [again].into(),
@@ -2344,7 +2349,34 @@ async fn a_still_running_answers_suppression_lasts_while_its_cut_is_held_and_goe
     answer(&mut ex, again);
     assert_eq!(
         ex.raised,
-        [(again, Raised::Notice)].into(),
+        [(again, Raised::Notice, None)].into(),
         "the earlier run went"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_containment_is_judged_afresh_for_a_run_still_cut() {
+    let (k, _dial, mut m, _) = egress_with_a_cut().await;
+    k.desired
+        .publish(&contained(&["hobi"], &[run(1)]), Vec::new());
+    let told = m.state().await.generation;
+    answered(&mut m, told, still(told, run(1))).await;
+    let first = k.desired.incidents()[0].id;
+    assert_eq!(
+        k.desired.acknowledge(first),
+        Some(crate::desired::notice::Kind::Incident)
+    );
+    k.desired.publish(&working(1), Vec::new());
+    m.state().await;
+    k.desired
+        .publish(&contained(&["hobi"], &[run(1)]), Vec::new());
+    let again = m.state().await.generation;
+    answered(&mut m, again, still(again, run(1))).await;
+    let incidents: Vec<_> = k
+        .desired
+        .incidents()
+        .into_iter()
+        .map(|i| (i.contained, i.task, i.id > first))
+        .collect();
+    assert_eq!(incidents, [("agent:hobi".to_owned(), Some(run(1)), true)]);
 }

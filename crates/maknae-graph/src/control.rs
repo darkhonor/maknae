@@ -28,6 +28,7 @@ const ATTR_CONTAINED_SINCE: &str = "contained_since";
 const ATTR_ID: &str = "id";
 const ATTR_SINCE: &str = "since";
 const ATTR_SESSION: &str = "session";
+const ATTR_SEQ: &str = "seq";
 const SESSION_DOWN: &str = "down";
 
 /// What ended a cut run, as the graph stores it.
@@ -140,6 +141,9 @@ pub struct CutEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AckedEntry {
     pub run: u64,
+    /// The agent's count of acknowledged runs when this one was taken; an agent's runs are
+    /// forgotten lowest first.
+    pub seq: u64,
     pub order: Option<Order>,
     /// The cause of the cut of that run, when the kernel held one.
     pub cause: Option<Cause>,
@@ -304,7 +308,10 @@ pub(crate) fn build(
     }
     for ((agent, task), acked) in &c.acked {
         let cause = acked.cause.map(|c| AttrValue::Str(c.name().into()));
-        let fields = attrs([(ATTR_RUN, AttrValue::U64(acked.run))]);
+        let fields = attrs([
+            (ATTR_RUN, AttrValue::U64(acked.run)),
+            (ATTR_SEQ, AttrValue::U64(acked.seq)),
+        ]);
         let fields = with(fields, ATTR_CAUSE, cause);
         let fields = with(fields, ATTR_HELD_FOR, text(&acked.held_for));
         b = b.node(a.node(
@@ -542,6 +549,7 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             .ok_or(ambiguous(n, "an acknowledged run keyed by no task"))?;
         let acked = AckedEntry {
             run: u64_attr(n, ATTR_RUN)?,
+            seq: u64_attr(n, ATTR_SEQ)?,
             order: order_if_any(n)?,
             cause: optional(n, ATTR_CAUSE, || parsed_attr(n, ATTR_CAUSE, Cause::parse))?,
             held_for: text_if_any(n, ATTR_HELD_FOR)?,
@@ -690,6 +698,7 @@ mod tests {
                     ("hobi".to_string(), task(1)),
                     AckedEntry {
                         run: 4,
+                        seq: 77,
                         order: Some(order(1)),
                         cause: Some(Cause::HoldRoot),
                         held_for: Some("uid:1001".into()),
@@ -699,6 +708,7 @@ mod tests {
                     ("jin".to_string(), task(1)),
                     AckedEntry {
                         run: u64::MAX,
+                        seq: u64::MAX,
                         order: None,
                         cause: None,
                         held_for: None,
@@ -838,6 +848,7 @@ mod tests {
             stored(ACKED, "hobi/a1000000000000000000000000000001"),
             attrs([
                 ("run", AttrValue::U64(4)),
+                ("seq", AttrValue::U64(77)),
                 ("tasker", text("uid:1001")),
                 ("stopped", AttrValue::U64(1_760_000_001)),
                 ("cause", text("hold.root")),
@@ -846,7 +857,10 @@ mod tests {
         );
         assert_eq!(
             stored(ACKED, &acked_key("jin", 1)),
-            attrs([("run", AttrValue::U64(u64::MAX))])
+            attrs([
+                ("run", AttrValue::U64(u64::MAX)),
+                ("seq", AttrValue::U64(u64::MAX)),
+            ])
         );
         let ordered = stored(CUT, &hex(&task(0)));
         assert_eq!(ordered.get("tasker"), Some(&text("uid:1000")));
@@ -1149,6 +1163,7 @@ mod tests {
             (CUT, ordered.as_str(), ATTR_TASKER),
             (CUT, ordered.as_str(), ATTR_STOPPED),
             (ACKED, acked.as_str(), ATTR_RUN),
+            (ACKED, acked.as_str(), ATTR_SEQ),
             (ACKED, acked.as_str(), ATTR_TASKER),
             (ACKED, acked.as_str(), ATTR_STOPPED),
             (NOTICE, "1", ATTR_TASK),

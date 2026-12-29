@@ -61,6 +61,7 @@ pub(crate) struct Stored {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredRun {
     pub(crate) run: TaskRun,
+    pub(crate) seq: u64,
     pub(crate) order: Option<Order>,
     pub(crate) cause: Option<CutCause>,
     pub(crate) held_for: Option<String>,
@@ -321,6 +322,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 runs.iter().map(move |r| {
                     let entry = AckedEntry {
                         run: r.run.run,
+                        seq: r.seq,
                         order: r.order.as_ref().map(stored_order),
                         cause: r.cause.map(cause_of),
                         held_for: r.held_for.clone(),
@@ -469,6 +471,7 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
         };
         let entry = StoredRun {
             run,
+            seq: e.seq,
             order: e.order.as_ref().map(order_of),
             cause: e.cause.map(cut_cause),
             held_for: held_for(&e.held_for)?,
@@ -478,6 +481,9 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             .entry(agent(a).map_err(refused)?)
             .or_default()
             .push(entry);
+    }
+    for runs in loaded.acked.values_mut() {
+        runs.sort_by_key(|r| r.seq);
     }
     for (id, e) in &layer.notices {
         within(layer.ordinal, "notice", *id)?;
@@ -819,21 +825,24 @@ mod tests {
                 hobi,
                 vec![
                     StoredRun {
+                        run: run(4, 1),
+                        seq: 5,
+                        order: None,
+                        cause: Some(CutCause::Close(TaskClose::AgentLost)),
+                        held_for: None,
+                    },
+                    StoredRun {
                         run: run(1, 2),
+                        seq: 7,
                         order: Some(order()),
                         cause: Some(CutCause::Hold(Contained::Root)),
                         held_for: Some("uid:1000".into()),
                     },
                     StoredRun {
                         run: run(3, 1),
+                        seq: 9,
                         order: None,
                         cause: None,
-                        held_for: None,
-                    },
-                    StoredRun {
-                        run: run(4, 1),
-                        order: None,
-                        cause: Some(CutCause::Close(TaskClose::AgentLost)),
                         held_for: None,
                     },
                 ],

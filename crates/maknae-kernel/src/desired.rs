@@ -325,12 +325,16 @@ struct AckedStops {
     site: Option<Instant>,
     agent: Option<Instant>,
     runs: VecDeque<AckedRun>,
+    /// The highest `seq` taken.
+    seq: u64,
     /// When each task run in the agent's published content first appeared there, this kernel run.
     told: BTreeMap<TaskRun, Instant>,
 }
 
 struct AckedRun {
     run: TaskRun,
+    /// The agent's count of acknowledged runs when this one was taken.
+    seq: u64,
     order: Option<Order>,
     /// The cause of the cut of exactly this run, when the kernel held one.
     cause: Option<CutCause>,
@@ -342,6 +346,8 @@ struct AckedRun {
 /// kernel run first published that to the agent; and, per component told of its work, the
 /// generation first published to it this run that stops the agent whole.
 struct Containment {
+    /// Distinct for each containment this kernel run.
+    number: u64,
     since: u64,
     issued: Option<Instant>,
     told: BTreeMap<Component, u64>,
@@ -383,8 +389,10 @@ impl AckedStops {
             while self.runs.len() >= ACKED_RUNS_MAX {
                 self.runs.pop_front();
             }
+            self.seq = self.seq.saturating_add(1);
             self.runs.push_back(AckedRun {
                 run: *run,
+                seq: self.seq,
                 order: cut.and_then(|c| c.order.clone()),
                 cause: cut.map(|c| c.cause),
                 held_for: cut.and_then(|c| c.held_for.clone()),
@@ -453,6 +461,8 @@ struct Inner {
     work_version: u64,
     /// The last session token handed out.
     sessions: u64,
+    /// The last containment number handed out.
+    containments: u64,
     notices: BTreeMap<u64, notice::Notice>,
     /// Each notice opened since the recorder last read them.
     opened: Vec<notice::Notice>,
@@ -618,6 +628,7 @@ impl Inner {
         let Inner {
             contained,
             contained_stored,
+            containments,
             facts,
             ..
         } = self;
@@ -632,7 +643,9 @@ impl Inner {
                 moved = true;
                 wall_ms() / 1000
             });
+            *containments += 1;
             let k = Containment {
+                number: *containments,
                 since,
                 issued: None,
                 told: BTreeMap::new(),
@@ -780,13 +793,15 @@ impl Desired {
                     .into_iter()
                     .map(|r| AckedRun {
                         run: r.run,
+                        seq: r.seq,
                         order: r.order,
                         cause: r.cause,
                         held_for: r.held_for,
                         at: now,
                     })
-                    .collect();
+                    .collect::<VecDeque<_>>();
                 let stops = AckedStops {
+                    seq: runs.back().map_or(0, |r| r.seq),
                     runs,
                     ..AckedStops::default()
                 };
@@ -1670,6 +1685,7 @@ impl ControlSource for Desired {
                 .map(|(a, acked)| {
                     let runs = acked.runs.iter().map(|r| store::StoredRun {
                         run: r.run,
+                        seq: r.seq,
                         order: r.order.clone(),
                         cause: r.cause,
                         held_for: r.held_for.clone(),
