@@ -1495,9 +1495,14 @@ fn incident_lines(i: &maknae_proto::IncidentView) -> Vec<String> {
             reported_by(i.component.as_deref())
         ),
     };
-    lines.push(format!("  {seen}; {} requests refused", i.refused));
+    lines.push(format!("  {seen}; requests refused: {}", i.refused));
     if i.session_down {
         lines.push("  its control session is down; it may not have been told".to_string());
+    }
+    if i.contained.strip_prefix("agent:") == Some(i.agent.as_str()) {
+        lines.push(format!(
+            "  Treat all of agent {agent}'s tasks as suspect, not only the one named here."
+        ));
     }
     lines.push(
         "  Maknae has nothing stronger than containment. Check the agent's process log and the host."
@@ -1531,9 +1536,9 @@ fn notice_lines(n: &maknae_proto::NoticeView) -> Vec<String> {
             reported_by(n.component.as_deref())
         ),
     };
-    lines.push(format!("  {seen}; {} requests refused", n.refused));
+    lines.push(format!("  {seen}; requests refused: {}", n.refused));
     lines.push(format!(
-        "  the agent has {} other active tasks for {} people",
+        "  other active tasks: {} (people: {})",
         n.other_tasks, n.other_people
     ));
     if n.at_limit {
@@ -5725,6 +5730,7 @@ mod tests {
             ..incident_view(8)
         };
         let third_incident = maknae_proto::IncidentView {
+            contained: "agent:hobi".into(),
             trigger: T::StillRunning,
             component: Some("egress".into()),
             refused: 0,
@@ -5734,6 +5740,8 @@ mod tests {
         let second_notice = maknae_proto::NoticeView {
             trigger: T::Unacknowledged,
             refused: 1,
+            other_tasks: 1,
+            other_people: 1,
             at_limit: false,
             ..notice_view(11)
         };
@@ -5772,46 +5780,47 @@ mod tests {
             }
         };
         let stronger = "  Maknae has nothing stronger than containment. Check the agent's process log and the host.";
-        let other = "  the agent has 4 other active tasks for 2 people";
+        let other = "  other active tasks: 4 (people: 2)";
         let mut want: Vec<String> = vec![
             "CONTAINMENT INCIDENT: 3 open. An agent or its work went on after a containment. A compromise is possible, not proven.".into(),
             "incident 7  agent jin  contained uid:1002 since 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z".into(),
             format!("  task {task} run 2"),
-            "  still sending requests 30 seconds after the containment, unacknowledged; 3 requests refused".into(),
+            "  still sending requests 30 seconds after the containment, unacknowledged; requests refused: 3".into(),
             "  its control session is down; it may not have been told".into(),
             stronger.into(),
             log("jin"),
             "  audit trail: records with subject.agent jin".into(),
             "  acknowledge: maknae notice-acknowledge 7".into(),
             "incident 8  agent jin  contained agent:jin since 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z".into(),
-            "  sent a request after acknowledging it was stopped; 1 requests refused".into(),
+            "  sent a request after acknowledging it was stopped; requests refused: 1".into(),
+            "  Treat all of agent jin's tasks as suspect, not only the one named here.".into(),
             stronger.into(),
             log("jin"),
             "  audit trail: records with subject.agent jin".into(),
             "  acknowledge: maknae notice-acknowledge 8".into(),
-            "incident 9  agent jin  contained uid:1002 since 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z".into(),
+            "incident 9  agent jin  contained agent:hobi since 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z".into(),
             format!("  task {task} run 2"),
-            "  egress reported work still running 30 seconds after the containment; 0 requests refused".into(),
+            "  egress reported work still running 30 seconds after the containment; requests refused: 0".into(),
             stronger.into(),
             log("jin"),
             "  audit trail: records with subject.agent jin".into(),
             "  acknowledge: maknae notice-acknowledge 9".into(),
             "not stopping: 3 open".into(),
             format!("notice 10  task {task} run 5  agent hobi  tasker uid:1003  stopped 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z"),
-            "  acted after acknowledging the stop; 2 requests refused".into(),
+            "  acted after acknowledging the stop; requests refused: 2".into(),
             other.into(),
             "  this agent is at its limit of open notices; no more open until one is acknowledged".into(),
             log("hobi"),
             format!("  audit trail: records with subject.task_id {task}"),
             "  acknowledge: maknae notice-acknowledge 10".into(),
             format!("notice 11  task {task} run 5  agent hobi  tasker uid:1003  stopped 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z"),
-            "  cited the task without acknowledging the stop; 1 requests refused".into(),
-            other.into(),
+            "  cited the task without acknowledging the stop; requests refused: 1".into(),
+            "  other active tasks: 1 (people: 1)".into(),
             log("hobi"),
             format!("  audit trail: records with subject.task_id {task}"),
             "  acknowledge: maknae notice-acknowledge 11".into(),
             format!("notice 12  task {task} run 5  agent hobi  tasker uid:1003  stopped 1970-01-01T00:01:39.000Z  opened 1970-01-01T00:02:40.000Z"),
-            "  proxy reported work still running 30 seconds after the stop; 0 requests refused".into(),
+            "  proxy reported work still running 30 seconds after the stop; requests refused: 0".into(),
             other.into(),
             log("hobi"),
             format!("  audit trail: records with subject.task_id {task}"),
