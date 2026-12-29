@@ -250,6 +250,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
         shared: loaded.generations,
         held: loaded.held.contains(c),
         published: s.map(|s| entries(&s.content)).unwrap_or_default(),
+        contained_since: None,
     };
     let mut components: BTreeMap<String, ComponentState> = loaded
         .components
@@ -279,6 +280,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                     cause: cause_of(cut.cause),
                     owed: names(&cut.owed),
                     order: cut.order.as_ref().map(stored_order),
+                    held_for: None,
                 };
                 (task.0, entry)
             })
@@ -310,6 +312,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                         run: run.run,
                         order: order.as_ref().map(stored_order),
                         cause: cause.map(cause_of),
+                        held_for: None,
                     };
                     ((a.as_str().to_owned(), run.task.0), entry)
                 })
@@ -332,6 +335,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 (*id, entry)
             })
             .collect(),
+        incidents: BTreeMap::new(),
     }
 }
 

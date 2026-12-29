@@ -1803,6 +1803,7 @@ fn an_acknowledged_run_is_stored_with_its_order_in_the_commit_that_takes_the_age
             run,
             order: order.map(store::stored_order),
             cause: order.map(|_| maknae_graph::control::Cause::CloseStopped),
+            held_for: None,
         };
         (("hobi".to_owned(), task(n).0), entry)
     };
@@ -1934,6 +1935,7 @@ fn a_stored_layer_past_the_acknowledged_run_bound_is_brought_back_to_it() {
                     run: 1,
                     order: None,
                     cause: None,
+                    held_for: None,
                 };
                 (("hobi".to_owned(), task(n).0), entry)
             })

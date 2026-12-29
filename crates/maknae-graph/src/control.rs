@@ -1,7 +1,7 @@
 use crate::graph::{Graph, GraphBuilder};
 use crate::identity::{hex, unhex_n, Alloc, IdentityError};
 use crate::kernel::{
-    ACKED, BACKLOG, COMPONENT, CONTROL, CUT, NOTICE, OWES, PERSON_STOP, PUBLISHES, STOP,
+    ACKED, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, NOTICE, OWES, PERSON_STOP, PUBLISHES, STOP,
 };
 use crate::record::{AttrValue, Attrs, EdgeKind, NodeId, NodeRecord};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,12 @@ const ATTR_OPENED: &str = "opened";
 const ATTR_TRIGGER: &str = "trigger";
 const ATTR_REFUSED: &str = "refused";
 const ATTR_COMPONENT: &str = "component";
+const ATTR_HELD_FOR: &str = "held_for";
+const ATTR_CONTAINED_SINCE: &str = "contained_since";
+const ATTR_ID: &str = "id";
+const ATTR_SINCE: &str = "since";
+const ATTR_SESSION: &str = "session";
+const SESSION_DOWN: &str = "down";
 
 /// What ended a cut run, as the graph stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -70,7 +76,7 @@ impl Cause {
     }
 }
 
-/// What showed that a stopped run was still active, as the graph stores it.
+/// What showed that a stop or a containment was not obeyed, as the graph stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Trigger {
     Acted,
@@ -113,6 +119,8 @@ pub struct ComponentState {
     pub shared: u64,
     pub held: bool,
     pub published: BTreeSet<String>,
+    /// When the kernel first saw this component's agent contained, in unix seconds.
+    pub contained_since: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +132,8 @@ pub struct CutEntry {
     pub owed: BTreeSet<String>,
     /// `None` when nobody ordered the run stopped.
     pub order: Option<Order>,
+    /// Who is contained, `agent:<id>` or `uid:<n>`, when the cut is a hold.
+    pub held_for: Option<String>,
 }
 
 /// A task run an agent acknowledged the stop of.
@@ -133,6 +143,7 @@ pub struct AckedEntry {
     pub order: Option<Order>,
     /// The cause of the cut of that run, when the kernel held one.
     pub cause: Option<Cause>,
+    pub held_for: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +156,19 @@ pub struct NoticeEntry {
     pub trigger: Trigger,
     pub component: Option<String>,
     pub refused: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentEntry {
+    pub id: u64,
+    pub since: u64,
+    pub trigger: Trigger,
+    pub component: Option<String>,
+    /// The task and run, when the activity cited one.
+    pub task: Option<([u8; 16], u64)>,
+    pub opened: u64,
+    pub refused: u64,
+    pub session_down: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +192,8 @@ pub struct ControlLayer {
     pub acked: BTreeMap<(String, [u8; 16]), AckedEntry>,
     /// Keyed by notice id.
     pub notices: BTreeMap<u64, NoticeEntry>,
+    /// Keyed by `(acting agent, who is contained)`.
+    pub incidents: BTreeMap<(String, String), IncidentEntry>,
 }
 
 fn attrs<const N: usize>(pairs: [(&str, AttrValue); N]) -> Attrs {
@@ -176,6 +202,17 @@ fn attrs<const N: usize>(pairs: [(&str, AttrValue); N]) -> Attrs {
 
 fn entry_key(component: &str, entry: &str) -> String {
     format!("{component}/{entry}")
+}
+
+fn with(mut attrs: Attrs, attr: &str, v: Option<AttrValue>) -> Attrs {
+    if let Some(v) = v {
+        attrs.insert(attr.into(), v);
+    }
+    attrs
+}
+
+fn text(v: &Option<String>) -> Option<AttrValue> {
+    v.clone().map(AttrValue::Str)
 }
 
 fn with_order(mut attrs: Attrs, order: Option<&Order>) -> Attrs {
@@ -202,14 +239,16 @@ pub(crate) fn build(
     ));
     let mut ids: BTreeMap<&str, NodeId> = BTreeMap::new();
     for (name, s) in &c.components {
+        let fields = attrs([
+            (ATTR_GENERATION, AttrValue::U64(s.generation)),
+            (ATTR_SHARED, AttrValue::U64(s.shared)),
+            (ATTR_HELD, AttrValue::U64(u64::from(s.held))),
+        ]);
+        let since = s.contained_since.map(AttrValue::U64);
         let n = a.node(
             COMPONENT,
             name.clone(),
-            attrs([
-                (ATTR_GENERATION, AttrValue::U64(s.generation)),
-                (ATTR_SHARED, AttrValue::U64(s.shared)),
-                (ATTR_HELD, AttrValue::U64(u64::from(s.held))),
-            ]),
+            with(fields, ATTR_CONTAINED_SINCE, since),
         );
         let id = n.id;
         ids.insert(name, id);
@@ -235,6 +274,7 @@ pub(crate) fn build(
             (ATTR_AGENT, AttrValue::Str(cut.agent.clone())),
             (ATTR_CAUSE, AttrValue::Str(cut.cause.name().into())),
         ]);
+        let fields = with(fields, ATTR_HELD_FOR, text(&cut.held_for));
         let n = a.node(CUT, hex(task), with_order(fields, cut.order.as_ref()));
         let id = n.id;
         b = b.node(n);
@@ -263,10 +303,10 @@ pub(crate) fn build(
         }
     }
     for ((agent, task), acked) in &c.acked {
-        let mut fields = attrs([(ATTR_RUN, AttrValue::U64(acked.run))]);
-        if let Some(cause) = acked.cause {
-            fields.insert(ATTR_CAUSE.into(), AttrValue::Str(cause.name().into()));
-        }
+        let cause = acked.cause.map(|c| AttrValue::Str(c.name().into()));
+        let fields = attrs([(ATTR_RUN, AttrValue::U64(acked.run))]);
+        let fields = with(fields, ATTR_CAUSE, cause);
+        let fields = with(fields, ATTR_HELD_FOR, text(&acked.held_for));
         b = b.node(a.node(
             ACKED,
             entry_key(agent, &hex(task)),
@@ -282,11 +322,28 @@ pub(crate) fn build(
             (ATTR_TRIGGER, AttrValue::Str(notice.trigger.name().into())),
             (ATTR_REFUSED, AttrValue::U64(notice.refused)),
         ]);
-        let mut fields = with_order(fields, Some(&notice.order));
-        if let Some(component) = &notice.component {
-            fields.insert(ATTR_COMPONENT.into(), AttrValue::Str(component.clone()));
-        }
+        let fields = with(fields, ATTR_COMPONENT, text(&notice.component));
+        let fields = with_order(fields, Some(&notice.order));
         b = b.node(a.node(NOTICE, id.to_string(), fields));
+    }
+    for ((agent, contained), incident) in &c.incidents {
+        let mut fields = attrs([
+            (ATTR_ID, AttrValue::U64(incident.id)),
+            (ATTR_SINCE, AttrValue::U64(incident.since)),
+            (ATTR_OPENED, AttrValue::U64(incident.opened)),
+            (ATTR_TRIGGER, AttrValue::Str(incident.trigger.name().into())),
+            (ATTR_REFUSED, AttrValue::U64(incident.refused)),
+        ]);
+        if let Some((task, run)) = incident.task {
+            fields.insert(ATTR_TASK.into(), AttrValue::Str(hex(&task)));
+            fields.insert(ATTR_RUN.into(), AttrValue::U64(run));
+        }
+        let session = incident
+            .session_down
+            .then(|| AttrValue::Str(SESSION_DOWN.into()));
+        let fields = with(fields, ATTR_SESSION, session);
+        let fields = with(fields, ATTR_COMPONENT, text(&incident.component));
+        b = b.node(a.node(INCIDENT, entry_key(agent, contained), fields));
     }
     Ok(b)
 }
@@ -322,6 +379,32 @@ fn order(n: &NodeRecord) -> Result<Order, IdentityError> {
         tasker: str_attr(n, ATTR_TASKER)?.to_string(),
         at: u64_attr(n, ATTR_STOPPED)?,
     })
+}
+
+fn optional<T>(
+    n: &NodeRecord,
+    attr: &str,
+    read: impl FnOnce() -> Result<T, IdentityError>,
+) -> Result<Option<T>, IdentityError> {
+    n.attrs.contains_key(attr).then(read).transpose()
+}
+
+fn text_if_any(n: &NodeRecord, attr: &'static str) -> Result<Option<String>, IdentityError> {
+    optional(n, attr, || str_attr(n, attr).map(str::to_string))
+}
+
+/// Both attributes of a task run, or neither.
+fn task_run_if_any(n: &NodeRecord) -> Result<Option<([u8; 16], u64)>, IdentityError> {
+    [ATTR_TASK, ATTR_RUN]
+        .iter()
+        .any(|a| n.attrs.contains_key(*a))
+        .then(|| {
+            Ok((
+                parsed_attr(n, ATTR_TASK, unhex_n::<16>)?,
+                u64_attr(n, ATTR_RUN)?,
+            ))
+        })
+        .transpose()
 }
 
 /// Both attributes of an order, or neither.
@@ -371,11 +454,19 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         control = Some(n);
     }
     let Some(control) = control else {
-        return match g
-            .nodes()
-            .iter()
-            .find(|n| [COMPONENT, STOP, CUT, BACKLOG, PERSON_STOP, NOTICE, ACKED].contains(&n.kind))
-        {
+        return match g.nodes().iter().find(|n| {
+            [
+                COMPONENT,
+                STOP,
+                CUT,
+                BACKLOG,
+                PERSON_STOP,
+                NOTICE,
+                ACKED,
+                INCIDENT,
+            ]
+            .contains(&n.kind)
+        }) {
             Some(n) => Err(ambiguous(n, "control state without the control node")),
             None => Ok(ControlLayer::default()),
         };
@@ -408,6 +499,9 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             shared: u64_attr(n, ATTR_SHARED)?,
             held,
             published: published.remove(n.key.as_str()).unwrap_or_default(),
+            contained_since: optional(n, ATTR_CONTAINED_SINCE, || {
+                u64_attr(n, ATTR_CONTAINED_SINCE)
+            })?,
         };
         layer.components.insert(n.key.clone(), state);
     }
@@ -421,6 +515,7 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             cause,
             owed: owed_by(g, n),
             order: order_if_any(n)?,
+            held_for: text_if_any(n, ATTR_HELD_FOR)?,
         };
         layer.cuts.insert(task, cut);
     }
@@ -448,21 +543,13 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         let acked = AckedEntry {
             run: u64_attr(n, ATTR_RUN)?,
             order: order_if_any(n)?,
-            cause: n
-                .attrs
-                .contains_key(ATTR_CAUSE)
-                .then(|| parsed_attr(n, ATTR_CAUSE, Cause::parse))
-                .transpose()?,
+            cause: optional(n, ATTR_CAUSE, || parsed_attr(n, ATTR_CAUSE, Cause::parse))?,
+            held_for: text_if_any(n, ATTR_HELD_FOR)?,
         };
         layer.acked.insert((agent.to_string(), task), acked);
     }
     for n in g.nodes().iter().filter(|n| n.kind == NOTICE) {
         let id = decimal::<u64>(&n.key).ok_or(ambiguous(n, "a notice keyed by no id"))?;
-        let component = n
-            .attrs
-            .contains_key(ATTR_COMPONENT)
-            .then(|| str_attr(n, ATTR_COMPONENT))
-            .transpose()?;
         let notice = NoticeEntry {
             task: parsed_attr(n, ATTR_TASK, unhex_n::<16>)?,
             run: u64_attr(n, ATTR_RUN)?,
@@ -470,10 +557,35 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
             order: order(n)?,
             opened: u64_attr(n, ATTR_OPENED)?,
             trigger: parsed_attr(n, ATTR_TRIGGER, Trigger::parse)?,
-            component: component.map(str::to_string),
+            component: text_if_any(n, ATTR_COMPONENT)?,
             refused: u64_attr(n, ATTR_REFUSED)?,
         };
         layer.notices.insert(id, notice);
+    }
+    let mut incident_ids = BTreeSet::new();
+    for n in g.nodes().iter().filter(|n| n.kind == INCIDENT) {
+        let (agent, contained) = n
+            .key
+            .split_once('/')
+            .ok_or(ambiguous(n, "an incident keyed by no pair"))?;
+        let down = |v: &str| (v == SESSION_DOWN).then_some(());
+        let incident = IncidentEntry {
+            id: u64_attr(n, ATTR_ID)?,
+            since: u64_attr(n, ATTR_SINCE)?,
+            trigger: parsed_attr(n, ATTR_TRIGGER, Trigger::parse)?,
+            component: text_if_any(n, ATTR_COMPONENT)?,
+            task: task_run_if_any(n)?,
+            opened: u64_attr(n, ATTR_OPENED)?,
+            refused: u64_attr(n, ATTR_REFUSED)?,
+            session_down: optional(n, ATTR_SESSION, || parsed_attr(n, ATTR_SESSION, down))?
+                .is_some(),
+        };
+        if !incident_ids.insert(incident.id) {
+            return Err(ambiguous(n, "two incidents with one id"));
+        }
+        layer
+            .incidents
+            .insert((agent.to_string(), contained.to_string()), incident);
     }
     Ok(layer)
 }
@@ -510,6 +622,11 @@ mod tests {
                     shared: 100 + i,
                     held: i.is_multiple_of(2),
                     published: (0..i).map(|e| format!("task {e:032x} run {i}")).collect(),
+                    contained_since: match i {
+                        0 => Some(1_760_000_300),
+                        1 => Some(u64::MAX),
+                        _ => None,
+                    },
                 };
                 ((*name).to_string(), state)
             })
@@ -528,6 +645,12 @@ mod tests {
                     cause: *cause,
                     owed: names(&COMPONENTS[..i % COMPONENTS.len()]),
                     order: i.is_multiple_of(2).then(|| order(i as u64)),
+                    held_for: match cause {
+                        Cause::HoldTasker => Some("uid:1006".into()),
+                        Cause::HoldRoot => Some("uid:1007".into()),
+                        Cause::HoldAgent => Some("agent:agent8".into()),
+                        _ => None,
+                    },
                 };
                 (task, cut)
             })
@@ -569,6 +692,7 @@ mod tests {
                         run: 4,
                         order: Some(order(1)),
                         cause: Some(Cause::HoldRoot),
+                        held_for: Some("uid:1001".into()),
                     },
                 ),
                 (
@@ -577,6 +701,7 @@ mod tests {
                         run: u64::MAX,
                         order: None,
                         cause: None,
+                        held_for: None,
                     },
                 ),
             ]
@@ -598,6 +723,49 @@ mod tests {
                     (id, notice)
                 })
                 .collect(),
+            incidents: [
+                (
+                    ("hobi", "uid:1002"),
+                    IncidentEntry {
+                        id: 2,
+                        since: 1_760_000_002,
+                        trigger: Trigger::StillRunning,
+                        component: Some("egress".into()),
+                        task: Some((task(2), 5)),
+                        opened: 1_760_000_200,
+                        refused: 0,
+                        session_down: false,
+                    },
+                ),
+                (
+                    ("hobi", "agent:hobi"),
+                    IncidentEntry {
+                        id: 79,
+                        since: 1_760_000_300,
+                        trigger: Trigger::Unacknowledged,
+                        component: None,
+                        task: None,
+                        opened: 1_760_000_330,
+                        refused: 1,
+                        session_down: true,
+                    },
+                ),
+                (
+                    ("jin", "agent:jin"),
+                    IncidentEntry {
+                        id: u64::MAX - 1,
+                        since: u64::MAX,
+                        trigger: Trigger::Acted,
+                        component: None,
+                        task: None,
+                        opened: u64::MAX,
+                        refused: u64::MAX,
+                        session_down: false,
+                    },
+                ),
+            ]
+            .map(|((agent, contained), i)| ((agent.to_string(), contained.to_string()), i))
+            .into(),
         }
     }
 
@@ -673,6 +841,7 @@ mod tests {
                 ("tasker", text("uid:1001")),
                 ("stopped", AttrValue::U64(1_760_000_001)),
                 ("cause", text("hold.root")),
+                ("held_for", text("uid:1001")),
             ])
         );
         assert_eq!(
@@ -684,6 +853,41 @@ mod tests {
         assert_eq!(ordered.get("stopped"), Some(&AttrValue::U64(1_760_000_000)));
         let lapsed = stored(CUT, &hex(&task(1)));
         assert!(!lapsed.contains_key("tasker") && !lapsed.contains_key("stopped"));
+        assert!(!lapsed.contains_key("held_for"));
+        assert_eq!(
+            stored(CUT, &hex(&task(7))).get("held_for"),
+            Some(&text("uid:1007"))
+        );
+
+        assert_eq!(
+            stored(INCIDENT, "hobi/uid:1002"),
+            attrs([
+                ("id", AttrValue::U64(2)),
+                ("since", AttrValue::U64(1_760_000_002)),
+                ("opened", AttrValue::U64(1_760_000_200)),
+                ("trigger", text("still-running")),
+                ("refused", AttrValue::U64(0)),
+                ("component", text("egress")),
+                ("task", text("a2000000000000000000000000000002")),
+                ("run", AttrValue::U64(5)),
+            ])
+        );
+        assert_eq!(
+            stored(INCIDENT, "hobi/agent:hobi"),
+            attrs([
+                ("id", AttrValue::U64(79)),
+                ("since", AttrValue::U64(1_760_000_300)),
+                ("opened", AttrValue::U64(1_760_000_330)),
+                ("trigger", text("unacknowledged")),
+                ("refused", AttrValue::U64(1)),
+                ("session", text("down")),
+            ])
+        );
+        assert_eq!(
+            stored(COMPONENT, "agent-hobi-2001").get("contained_since"),
+            Some(&AttrValue::U64(1_760_000_300))
+        );
+        assert!(!stored(COMPONENT, "egress").contains_key("contained_since"));
     }
 
     #[test]
@@ -723,7 +927,8 @@ mod tests {
             BACKLOG,
             PERSON_STOP,
             NOTICE,
-            ACKED
+            ACKED,
+            INCIDENT
         ]
         .contains(&n.kind)));
         assert_eq!(extract_graph(&g).unwrap().control, ControlLayer::default());
@@ -930,6 +1135,7 @@ mod tests {
         let cut = hex(&task(1));
         let ordered = hex(&task(0));
         let acked = acked_key("hobi", 1);
+        let incident = "hobi/uid:1002";
         let required = [
             (CONTROL, CONTROL_KEY, ATTR_ORDINAL),
             (COMPONENT, "egress", ATTR_GENERATION),
@@ -953,6 +1159,13 @@ mod tests {
             (NOTICE, "1", ATTR_OPENED),
             (NOTICE, "1", ATTR_TRIGGER),
             (NOTICE, "1", ATTR_REFUSED),
+            (INCIDENT, incident, "id"),
+            (INCIDENT, incident, "since"),
+            (INCIDENT, incident, ATTR_OPENED),
+            (INCIDENT, incident, ATTR_TRIGGER),
+            (INCIDENT, incident, ATTR_REFUSED),
+            (INCIDENT, incident, ATTR_TASK),
+            (INCIDENT, incident, ATTR_RUN),
         ];
         for (kind, key, attr) in required {
             let id = node(&g, kind, key).id.0;
@@ -1006,6 +1219,24 @@ mod tests {
                 ATTR_COMPONENT,
                 AttrValue::U64(1),
             ),
+            (CUT, cut.as_str(), "held_for", AttrValue::U64(1)),
+            (ACKED, acked.as_str(), "held_for", AttrValue::U64(1)),
+            (
+                COMPONENT,
+                "egress",
+                "contained_since",
+                AttrValue::Str("1".into()),
+            ),
+            (
+                INCIDENT,
+                incident,
+                ATTR_TRIGGER,
+                AttrValue::Str("vanished".into()),
+            ),
+            (INCIDENT, incident, ATTR_TASK, AttrValue::Str(short.into())),
+            (INCIDENT, incident, ATTR_COMPONENT, AttrValue::U64(1)),
+            (INCIDENT, incident, "session", AttrValue::Str("up".into())),
+            (INCIDENT, incident, "session", AttrValue::U64(1)),
         ];
         for (kind, key, attr, v) in bad_values {
             let id = node(&g, kind, key).id.0;
@@ -1110,6 +1341,24 @@ mod tests {
             );
             assert_eq!(extract_graph(&bad), want, "{key}");
         }
+        for key in ["hobi", "hobi:uid:1002"] {
+            let (bad, want) = ambiguous(
+                &rekeyed(&g, INCIDENT, incident, key),
+                INCIDENT,
+                key,
+                "an incident keyed by no pair",
+            );
+            assert_eq!(extract_graph(&bad), want, "{key}");
+        }
+        let twice = with_attr(&g, INCIDENT, incident, "id", Some(AttrValue::U64(79)));
+        assert!(matches!(
+            extract_graph(&twice),
+            Err(IdentityError::ControlAmbiguous {
+                what: "two incidents with one id",
+                ..
+            })
+        ));
+
         let id_of_task = hex(&task(1));
         for key in [
             "hobi".to_string(),
@@ -1128,7 +1377,16 @@ mod tests {
             assert_eq!(extract_graph(&bad), want, "{key}");
         }
 
-        let kinds = [COMPONENT, STOP, CUT, BACKLOG, PERSON_STOP, NOTICE, ACKED];
+        let kinds = [
+            COMPONENT,
+            STOP,
+            CUT,
+            BACKLOG,
+            PERSON_STOP,
+            NOTICE,
+            ACKED,
+            INCIDENT,
+        ];
         for kind in kinds {
             let lone = g.nodes().iter().find(|n| n.kind == kind).unwrap().id;
             let control_kind = |k| k == CONTROL || kinds.contains(&k);
