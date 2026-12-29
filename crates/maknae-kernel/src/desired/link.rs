@@ -268,7 +268,7 @@ pub(crate) struct Exchange {
     refused: Option<u64>,
     undecodable: Option<u64>,
     /// What a still-running answer of this kernel run has left open, per run.
-    raised: BTreeSet<RaisedFor>,
+    raised: RaisedFor,
 }
 
 /// Whether `generation` is above the last one noted and at most the kernel's; if so, it is
@@ -291,7 +291,7 @@ impl Exchange {
             late: None,
             refused: None,
             undecodable: None,
-            raised: BTreeSet::new(),
+            raised: RaisedFor::new(),
         }
     }
 

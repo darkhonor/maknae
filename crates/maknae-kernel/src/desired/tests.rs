@@ -3338,7 +3338,7 @@ fn a_reopen_over_unchanged_facts_counts_a_still_running_answer_at_the_stored_gen
         g,
         "the reopen publishes nothing new"
     );
-    next.still_running(&egress, run(1, 1), g, &mut BTreeSet::new());
+    next.still_running(&egress, run(1, 1), g, &mut BTreeMap::new());
     assert_eq!(notices_by(&next), [(run(1, 1), Some("egress".to_owned()))]);
 }
 
@@ -3356,7 +3356,7 @@ fn a_run_cut_for_an_agent_folded_counts_a_still_running_answer_at_the_current_ge
     };
     d.publish(&working(&runs), vec![cut]);
     assert_eq!(d.generation(&egress), g, "folded, the cut changes nothing");
-    d.still_running(&egress, one_more, g, &mut BTreeSet::new());
+    d.still_running(&egress, one_more, g, &mut BTreeMap::new());
     assert_eq!(notices_by(&d), [(one_more, Some("egress".to_owned()))]);
 }
 

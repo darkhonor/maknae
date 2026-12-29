@@ -1,6 +1,6 @@
 //! A run ordered stopped that is still active, and an agent or its work still active after a
 //! containment, each held open until an administrator acknowledges it (#775).
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use maknae_config::AgentId;
 use maknae_graph::control::Trigger;
@@ -54,9 +54,9 @@ pub(crate) enum Raised {
     Incident(String),
 }
 
-/// A run, what a still-running answer left open for it, and the number of the containment
-/// it was raised under, if any.
-pub(crate) type RaisedFor = (TaskRun, Raised, Option<u64>);
+/// What still-running answers left open for a run, and the number of its agent's containment
+/// then, 0 for none.
+pub(crate) type RaisedFor = BTreeMap<(TaskRun, Raised), u64>;
 
 /// What showed the run still active: a request from its agent, or a component's answer;
 /// `StillRunningContained` once the caller judged the run's agent contained and the component
@@ -333,31 +333,36 @@ impl Desired {
     }
 
     /// A component's answer that `named` is still running at `generation`, raised once per
-    /// thing due for that run in `raised`, which holds what a raise left open.
+    /// thing due for that run in `raised`, and once more for each later containment of its agent.
     pub(crate) fn still_running(
         &self,
         c: &Component,
         named: TaskRun,
         generation: u64,
-        raised: &mut BTreeSet<RaisedFor>,
+        raised: &mut RaisedFor,
     ) {
         let account = {
             let mut inner = self.lock();
-            raised.retain(|(run, ..)| inner.cuts.get(&run.task).is_some_and(|cut| cut.run == *run));
+            raised
+                .retain(|(run, _), _| inner.cuts.get(&run.task).is_some_and(|cut| cut.run == *run));
             let Some((agent, due, containment)) = inner.still_due(c, named, generation) else {
                 return;
             };
-            let key = (named, due, containment);
-            if raised.contains(&key) {
+            let key = (named, due);
+            if raised
+                .get(&key)
+                .is_some_and(|last| containment.is_none_or(|n| n <= *last))
+            {
                 return;
             }
+            let under = inner.contained.get(&agent).map_or(0, |k| k.number);
             let by = match containment {
                 Some(_) => Raise::StillRunningContained(c),
                 None => Raise::StillRunning(c),
             };
             let (left, account) = inner.raise(named, &agent, by);
             if left.as_ref() == Some(&key.1) {
-                raised.insert(key);
+                raised.insert(key, under);
             }
             account
         };

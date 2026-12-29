@@ -2314,7 +2314,7 @@ async fn a_still_running_answers_suppression_lasts_while_its_cut_is_held_and_goe
     k.desired.acknowledge(first);
     answer(&mut ex, run(1));
     assert!(k.desired.notices().is_empty(), "suppressed while cut");
-    assert_eq!(ex.raised, [(run(1), Raised::Notice, None)].into());
+    assert_eq!(ex.raised, [((run(1), Raised::Notice), 0)].into());
     while k.desired.owes(&Component::Egress) {
         m.ack(g, Applied::Through(g)).await;
         g = m.state().await.generation;
@@ -2325,14 +2325,14 @@ async fn a_still_running_answers_suppression_lasts_while_its_cut_is_held_and_goe
     answer(&mut ex, run(2));
     assert_eq!(
         ex.raised,
-        [(run(2), Raised::Notice, None)].into(),
+        [((run(2), Raised::Notice), 0)].into(),
         "run 1 went"
     );
     let second = k.desired.notices()[0].id;
     k.desired.acknowledge(second);
     answer(&mut ex, run(2));
     assert!(k.desired.notices().is_empty(), "still suppressed");
-    assert_eq!(ex.raised, [(run(2), Raised::Notice, None)].into());
+    assert_eq!(ex.raised, [((run(2), Raised::Notice), 0)].into());
     let again = TaskRun { run: 2, ..run(2) };
     let facts = StopFacts {
         working: [again].into(),
@@ -2349,7 +2349,7 @@ async fn a_still_running_answers_suppression_lasts_while_its_cut_is_held_and_goe
     answer(&mut ex, again);
     assert_eq!(
         ex.raised,
-        [(again, Raised::Notice, None)].into(),
+        [((again, Raised::Notice), 0)].into(),
         "the earlier run went"
     );
 }
@@ -2379,4 +2379,30 @@ async fn a_new_containment_is_judged_afresh_for_a_run_still_cut() {
         .map(|i| (i.contained, i.task, i.id > first))
         .collect();
     assert_eq!(incidents, [("agent:hobi".to_owned(), Some(run(1)), true)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_does_not_reopen_an_acknowledged_incident_for_a_run_held_with_its_agent() {
+    let (k, _dial, mut m, _) = egress_with_a_cut().await;
+    let runs = [run(1), run(2)];
+    let held = held_of("hobi", 2, crate::task::Contained::Agent, "agent:hobi");
+    k.desired
+        .publish(&contained(&["hobi"], &runs), vec![held.clone()]);
+    let g = m.state().await.generation;
+    answered(&mut m, g, still(g, run(2))).await;
+    let first = k.desired.incidents()[0].id;
+    k.desired.acknowledge(first);
+    let released = StopFacts {
+        working: runs.into(),
+        ..StopFacts::default()
+    };
+    k.desired.publish(&released, Vec::new());
+    let g = m.state().await.generation;
+    answered(&mut m, g, still(g, run(2))).await;
+    assert!(k.desired.incidents().is_empty(), "released");
+    k.desired.publish(&contained(&["hobi"], &runs), Vec::new());
+    let g = m.state().await.generation;
+    answered(&mut m, g, still(g, run(2))).await;
+    let ids: Vec<u64> = k.desired.incidents().iter().map(|i| i.id).collect();
+    assert!(matches!(ids[..], [again] if again > first), "{ids:?}");
 }
