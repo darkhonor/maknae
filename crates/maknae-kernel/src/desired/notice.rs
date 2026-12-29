@@ -42,10 +42,6 @@ pub(crate) struct Incident {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the notice verbs read it (#775)")
-)]
 pub(crate) enum Kind {
     Notice,
     Incident,
@@ -409,26 +405,14 @@ impl Desired {
     }
 
     /// Lowest id first.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the notice verbs call it (#775)")
-    )]
     pub(crate) fn incidents(&self) -> Vec<Incident> {
         self.lock().incidents.values().cloned().collect()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the status verb calls it (#775)")
-    )]
     pub(crate) fn open_incidents(&self) -> u64 {
         u64::try_from(self.lock().incidents.len()).unwrap_or(u64::MAX)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the notice verbs call it (#775)")
-    )]
     pub(crate) fn kind_of(&self, id: u64) -> Option<Kind> {
         let inner = self.lock();
         if inner.notices.contains_key(&id) {
@@ -441,27 +425,15 @@ impl Desired {
     }
 
     /// Lowest id first.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the notice verbs call it (#775)")
-    )]
     pub(crate) fn notices(&self) -> Vec<Notice> {
         self.lock().notices.values().cloned().collect()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the status verb calls it (#775)")
-    )]
     pub(crate) fn open_notices(&self) -> u64 {
         u64::try_from(self.lock().notices.len()).unwrap_or(u64::MAX)
     }
 
     /// Removes the notice or the incident `id`; `None` when neither is open.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the notice verbs call it (#775)")
-    )]
     pub(crate) fn acknowledge(&self, id: u64) -> Option<Kind> {
         let kind = {
             let mut inner = self.lock();

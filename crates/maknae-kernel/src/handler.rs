@@ -120,6 +120,10 @@ pub enum Dispatch {
     ReleaseRequested,
     /// The peer asked to list or release held tasks; the operands are read from the verb by the arm, never passed to the PDP.
     HeldRequested,
+    /// The peer asked for a page of open incidents or stop notices; the operands are read from the verb by the arm.
+    NoticeListRequested,
+    /// The peer asked to clear an open incident or stop notice; the id is read from the verb by the arm.
+    NoticeAcknowledgeRequested,
     ConversationNewRequested,
     ConversationCloseRequested,
     ConversationListRequested,
@@ -167,6 +171,8 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         Verb::AdminContain { .. } => Dispatch::ContainRequested,
         Verb::AdminRelease { .. } => Dispatch::ReleaseRequested,
         Verb::AdminHeldList { .. } | Verb::AdminHeldRelease { .. } => Dispatch::HeldRequested,
+        Verb::AdminNoticeList { .. } => Dispatch::NoticeListRequested,
+        Verb::AdminNoticeAcknowledge { .. } => Dispatch::NoticeAcknowledgeRequested,
         Verb::SessionPrompt { .. } => Dispatch::PromptRequested,
         Verb::SessionNew { .. } => Dispatch::ConversationNewRequested,
         Verb::SessionClose { .. } => Dispatch::ConversationCloseRequested,
@@ -275,6 +281,8 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::AdminRelease { .. }
         | Verb::AdminHeldList { .. }
         | Verb::AdminHeldRelease { .. }
+        | Verb::AdminNoticeList { .. }
+        | Verb::AdminNoticeAcknowledge { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -363,6 +371,8 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::AdminRelease { .. }
         | Verb::AdminHeldList { .. }
         | Verb::AdminHeldRelease { .. }
+        | Verb::AdminNoticeList { .. }
+        | Verb::AdminNoticeAcknowledge { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -463,6 +473,8 @@ pub(crate) fn ordered(verb: Verb) -> Option<Ordered> {
         | Verb::AdminRelease { .. }
         | Verb::AdminHeldList { .. }
         | Verb::AdminHeldRelease { .. }
+        | Verb::AdminNoticeList { .. }
+        | Verb::AdminNoticeAcknowledge { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -658,6 +670,8 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::AdminRelease { .. } => Action::AdminRelease,
         Verb::AdminHeldList { .. } => Action::AdminRelease,
         Verb::AdminHeldRelease { .. } => Action::AdminRelease,
+        Verb::AdminNoticeList { .. } => Action::AdminNoticeList,
+        Verb::AdminNoticeAcknowledge { .. } => Action::AdminNoticeAcknowledge,
         Verb::AdminCredentialRotate => Action::AdminCredentialRotate,
         Verb::AdminProviderList => Action::AdminProviderList,
         Verb::AdminProviderSet => Action::AdminProviderSet,
@@ -2211,6 +2225,19 @@ mod tests {
             }),
             Dispatch::HeldRequested
         );
+        for kind in [
+            maknae_proto::NoticeKind::Stop,
+            maknae_proto::NoticeKind::Incident,
+        ] {
+            assert_eq!(
+                dispatch_verb(&Verb::AdminNoticeList { kind, after: None }),
+                Dispatch::NoticeListRequested
+            );
+        }
+        assert_eq!(
+            dispatch_verb(&Verb::AdminNoticeAcknowledge { id: 1 }),
+            Dispatch::NoticeAcknowledgeRequested
+        );
         // And EVERY term that is not grantable still has no behaviour --
         // DERIVED, not hand-typed.
         //
@@ -2343,6 +2370,8 @@ mod tests {
                 "admin.baseline.accept",
                 "admin.contain",
                 "admin.release",
+                "admin.notice.list",
+                "admin.notice.acknowledge",
                 "session.prompt",
                 "session.new",
                 "session.close",
@@ -3184,6 +3213,11 @@ mod tests {
                 target: maknae_proto::HeldTarget::Task(task_ref()),
                 after: None,
             },
+            Verb::AdminNoticeList {
+                kind: maknae_proto::NoticeKind::Stop,
+                after: None,
+            },
+            Verb::AdminNoticeAcknowledge { id: 1 },
             Verb::AdminCredentialRotate,
             Verb::AdminProviderList,
             Verb::AdminProviderSet,
@@ -3513,11 +3547,11 @@ mod tests {
 
     /// #67 D4: the vocabulary is the size the spec says.
     #[test]
-    fn the_vocabulary_is_sixty_six_client_reachable_terms() {
+    fn the_vocabulary_is_sixty_eight_client_reachable_terms() {
         let terms: std::collections::BTreeSet<&str> =
             all_verbs().iter().map(verb_to_action).collect();
-        assert_eq!(terms.len(), 66);
-        assert_eq!(all_verbs().len(), 82);
+        assert_eq!(terms.len(), 68);
+        assert_eq!(all_verbs().len(), 84);
     }
 
     /// Two terms sharing an action string would be decided as one another —

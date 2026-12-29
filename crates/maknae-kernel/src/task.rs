@@ -2771,6 +2771,25 @@ impl TaskStore {
         self.held().live(id).map(|r| r.starts)
     }
 
+    /// How many of `agent`'s queued and working tasks there are besides `but`, and how many
+    /// distinct people are at their roots.
+    pub(crate) fn other_work(&self, agent: &AgentId, but: &TaskId) -> (u32, u32) {
+        let held = self.held();
+        let mut tasks = 0u32;
+        let mut people = BTreeSet::new();
+        for (id, r) in &held.tasks {
+            let open = matches!(r.state, TaskState::Queued | TaskState::Working);
+            if id == but || r.pending || !open || r.agent != *agent {
+                continue;
+            }
+            tasks = tasks.saturating_add(1);
+            if let RootTasker::Person { uid } = r.root {
+                people.insert(uid);
+            }
+        }
+        (tasks, u32::try_from(people.len()).unwrap_or(u32::MAX))
+    }
+
     /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
     /// it was cited in; `None` once it is not.
     pub(crate) fn while_working<T>(
@@ -5503,6 +5522,60 @@ mod tests {
         );
         store.start_for_test(&t);
         assert!(store.working(&t, &id("hobi"), HOBI).is_ok());
+    }
+
+    #[test]
+    fn other_work_counts_the_agents_queued_and_working_tasks_and_their_people() {
+        let store = Arc::new(TaskStore::new());
+        let hobi = id("hobi");
+        let by = |uid: u32| held_by(&store, Tasker::Uid(uid));
+        let but = by(1006);
+        store.start_for_test(&but);
+        by(1000);
+        store.start_for_test(&by(1000));
+        store.start_for_test(&by(1001));
+        held_by(
+            &store,
+            Tasker::Agent {
+                agent: "jin".into(),
+                uid: JIN,
+            },
+        );
+        assert_eq!(store.other_work(&hobi, &but), (4, 2));
+        let reported = by(1003);
+        store.start_for_test(&reported);
+        store
+            .report(&reported, &hobi, HOBI, text("done"), None)
+            .unwrap();
+        let closed = by(1004);
+        store.start_for_test(&closed);
+        store.stop(&closed, &Tasker::Uid(1004)).unwrap();
+        let held = by(1005);
+        store.mark_unenrolled(&crate::enrollment::Containing(
+            view(&[("hobi", HOBI), ("jin", JIN)]),
+            [1005].into(),
+        ));
+        store.close_all_due();
+        assert_eq!(store.record(&closed).unwrap().state, TaskState::Closed);
+        assert_eq!(store.record(&held).unwrap().state, TaskState::Held);
+        store.insert_for_test(
+            signer().sign(TaskObject::for_test("jin", 1007)).unwrap(),
+            JIN,
+        );
+        store
+            .mint(
+                signer(),
+                &view(&[("hobi", HOBI)]),
+                at(0, HOBI),
+                Tasker::Uid(1008),
+                None,
+                sub("hobi"),
+                Vec::new(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(store.other_work(&hobi, &but), (4, 2));
+        assert_eq!(store.other_work(&id("jin"), &but), (1, 1));
     }
 
     #[test]

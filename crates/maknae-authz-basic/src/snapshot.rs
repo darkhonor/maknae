@@ -882,17 +882,17 @@ mod tests {
         let s = shipped_with_bindings();
         let snap = snap(&s);
         let g = snap.graph();
-        assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 68);
+        assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 70);
         assert_eq!(g.nodes().iter().filter(|n| n.kind == CLASS).count(), 11);
         let rules: Vec<_> = g.nodes().iter().filter(|n| n.kind == RULE).collect();
-        assert_eq!(rules.len(), 51);
+        assert_eq!(rules.len(), 53);
         let admin = g.lookup(ROLE, "admin").unwrap();
         assert_eq!(g.out_edges(admin.id, DENIES).count(), 18);
-        assert_eq!(g.out_edges(admin.id, PERMITS).count(), 20);
+        assert_eq!(g.out_edges(admin.id, PERMITS).count(), 22);
         let grants = g
             .lookup(SECTION, "/etc/maknae/authz.yaml#roles.admin")
             .unwrap();
-        assert_eq!(g.in_edges(grants.id, DECLARED_BY).count(), 18);
+        assert_eq!(g.in_edges(grants.id, DECLARED_BY).count(), 20);
         let user = g.lookup(ROLE, "user").unwrap();
         assert_eq!(g.out_edges(user.id, DENIES).count(), 18);
         assert_eq!(g.out_edges(user.id, PERMITS).count(), 15);
@@ -930,7 +930,7 @@ mod tests {
         }
         assert_eq!(
             g.edges().len() - snap.persisted().edges().len(),
-            68 + 1 + 20 * 3 + 2 + 31 * 3
+            70 + 1 + 20 * 3 + 2 + 33 * 3
         );
 
         let deny0 = g.lookup(RULE, "rule:permissions:deny:0").unwrap();
@@ -1765,7 +1765,7 @@ mod tests {
             shown.starts_with("Snapshot { revision: 5, nodes: "),
             "{shown}"
         );
-        assert!(shown.ends_with(", rules: 51 }"), "{shown}");
+        assert!(shown.ends_with(", rules: 53 }"), "{shown}");
     }
 
     #[test]
@@ -1943,6 +1943,8 @@ mod tests {
                 "admin.baseline.show",
                 "admin.config.show",
                 "admin.contain",
+                "admin.notice.acknowledge",
+                "admin.notice.list",
                 "admin.release",
                 "admin.status",
                 "admin.subject.list"

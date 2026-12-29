@@ -735,6 +735,9 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::Agents(_) => "agent list",
         Payload::HeldTasks(_) => "held task list",
         Payload::HeldReleased(_) => "held task release",
+        Payload::Incidents(_) => "incident list",
+        Payload::Notices(_) => "notice list",
+        Payload::NoticeAcknowledged(_) => "notice acknowledgement",
         Payload::ToolCatalog(_) => "tool catalog",
         Payload::ToolForms(_) => "tool forms",
         Payload::BoardPosted(_) => "board post",
@@ -1810,6 +1813,9 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::Agents(_))
         | (v, p @ Payload::HeldTasks(_))
         | (v, p @ Payload::HeldReleased(_))
+        | (v, p @ Payload::Incidents(_))
+        | (v, p @ Payload::Notices(_))
+        | (v, p @ Payload::NoticeAcknowledged(_))
         | (v, p @ Payload::ToolCatalog(_))
         | (v, p @ Payload::ToolForms(_))
         | (v, p @ Payload::BoardPosted(_))
@@ -3621,6 +3627,8 @@ mod tests {
             containment: vec![],
             control: vec![],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let base = status_lines(&s);
         assert_eq!(
@@ -4477,6 +4485,8 @@ mod tests {
             containment: vec![],
             control: vec![],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let lines = status_lines(&s);
         assert_eq!(
@@ -4754,6 +4764,8 @@ mod tests {
             containment: vec!["subjects=1".into(), "kernel_refused=0".into()],
             control: vec![],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let base = status_lines(&s);
         s.control = control;
@@ -4795,6 +4807,8 @@ mod tests {
             containment: vec![],
             control: vec!["members=0".into()],
             liveness: vec![],
+            incidents: 0,
+            notices: 0,
         };
         let base = status_lines(&s);
         s.liveness = liveness;

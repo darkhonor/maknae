@@ -2753,7 +2753,15 @@ async fn serve_connection<S, E, P>(
         | Dispatch::BaselineAcceptRequested
         | Dispatch::ContainRequested
         | Dispatch::ReleaseRequested
-        | Dispatch::HeldRequested => {
+        | Dispatch::HeldRequested
+        | Dispatch::NoticeListRequested
+        | Dispatch::NoticeAcknowledgeRequested => {
+            let object = match &request.verb {
+                Verb::AdminNoticeAcknowledge { id } => {
+                    Some(crate::task_verbs::notice_object(&agents.desired, *id))
+                }
+                _ => None,
+            };
             let appended = emit_request_outcome(
                 &emit,
                 &host,
@@ -2766,7 +2774,7 @@ async fn serve_connection<S, E, P>(
                 session_id,
                 seq.next(),
                 verb_to_action(&request.verb),
-                None,
+                object.as_deref(),
                 None,
                 "permit",
                 "authorized",
@@ -2824,6 +2832,8 @@ async fn serve_connection<S, E, P>(
                         .unwrap_or_default(),
                     control: agents.desired.status().view(),
                     liveness: agents.liveness.view(),
+                    incidents: agents.desired.open_incidents(),
+                    notices: agents.desired.open_notices(),
                 }),
                 // The current snapshot, via the seam. `None` means the backend cannot
                 // enumerate, and that is reported as unavailable below --
@@ -3202,6 +3212,48 @@ async fn serve_connection<S, E, P>(
                             return;
                         }
                     }
+                }
+                Dispatch::NoticeListRequested => {
+                    let Verb::AdminNoticeList { kind, after } = &request.verb else {
+                        unreachable!("dispatch keyed on the verb")
+                    };
+                    crate::task_verbs::notice_list(&agents.desired, &agents.tasks, *kind, *after)
+                }
+                Dispatch::NoticeAcknowledgeRequested => {
+                    let Verb::AdminNoticeAcknowledge { id } = &request.verb else {
+                        unreachable!("dispatch keyed on the verb")
+                    };
+                    let was = agents
+                        .desired
+                        .acknowledge(*id)
+                        .map(crate::task_verbs::notice_kind);
+                    if was.is_none() {
+                        let corrected = emit_request_outcome(
+                            &emit,
+                            &host,
+                            &socket,
+                            peer_uid,
+                            peer_uri.as_deref(),
+                            peer_user.as_deref(),
+                            decided_role,
+                            decided_rule.as_ref(),
+                            session_id,
+                            seq.next(),
+                            verb_to_action(&request.verb),
+                            object.as_deref(),
+                            None,
+                            "deny",
+                            &format!("nothing is open under {id}"),
+                            "unauthorized",
+                            &au3_1,
+                        )
+                        .await;
+                        if !may_respond(corrected) {
+                            close_bounded(&mut stream).await;
+                            return;
+                        }
+                    }
+                    Payload::NoticeAcknowledged(maknae_proto::NoticeAcknowledged { id: *id, was })
                 }
                 Dispatch::NoBehaviour
                 | Dispatch::ToolInvokeRequested
@@ -41234,6 +41286,519 @@ mod task_sweep_tests {
             "due again next pass"
         );
         assert_eq!(board.due(10).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod notice_verb_tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    use crate::desired::notice::{Raise, Raised, NOTICES_PER_AGENT_MAX};
+    use crate::desired::Initiator;
+    use crate::task::{Contained, CutCause, NewCut, StopFacts, TaskObjectForTest, TaskSigner};
+    use maknae_authz_basic::Baseline;
+    use maknae_proto::desired::TaskRun;
+    use maknae_proto::{
+        IncidentPage, NoticeAcknowledged, NoticeKind, NoticePage, NoticeTrigger, TaskClose, TaskId,
+        Tasker,
+    };
+
+    const ROOT: u32 = 0;
+
+    fn daemon() -> u32 {
+        super::reload_fixture::daemon_uid()
+    }
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<AuditRecord>>);
+
+    impl AuditEmit for Recorder {
+        fn emit(
+            &self,
+            record: &AuditRecord,
+        ) -> impl Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
+            self.0.lock().unwrap().push(record.clone());
+            async { Ok(()) }
+        }
+    }
+
+    fn name_of(uid: u32) -> &'static str {
+        if uid == ROOT {
+            "root"
+        } else {
+            "daemon"
+        }
+    }
+
+    struct Kernel {
+        _dir: crate::test_fixtures::DirGuard,
+        authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
+        agents: AgentAdmission,
+        cut: std::sync::Mutex<(u32, Vec<TaskRun>)>,
+    }
+
+    /// Two administrators, root and daemon, whose role holds `terms`.
+    fn kernel(tag: &str, terms: &[&str]) -> Kernel {
+        let allow: Vec<String> = terms.iter().map(|t| format!("\"{t}\"")).collect();
+        let policy = format!(
+            "schema_version: 1\npermissions:\n  allow: []\n  deny: []\nroles:\n  admin:\n    allow: [{}]\n",
+            allow.join(", ")
+        );
+        let (dir, basic) = crate::test_fixtures::fixture(
+            &format!("notice-{tag}"),
+            &policy,
+            Some("schema_version: 1\nbindings:\n  admin: [\"root\", \"daemon\"]\n"),
+        );
+        basic.install(basic.compile_from_file().unwrap());
+        Kernel {
+            _dir: dir,
+            authorizer: Arc::new(crate::Composition::with_us_baseline_ceiling(basic)),
+            agents: AgentAdmission::none(),
+            cut: Default::default(),
+        }
+    }
+
+    const EVERY_TERM: &[&str] = &[
+        "admin.status",
+        "admin.notice.list",
+        "admin.notice.acknowledge",
+    ];
+
+    fn task(n: u32) -> TaskId {
+        let mut b = [0u8; 16];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        TaskId(b)
+    }
+
+    fn agent(a: &str) -> maknae_config::AgentId {
+        maknae_config::AgentId::parse(a).unwrap()
+    }
+
+    impl Kernel {
+        fn desired(&self) -> &crate::desired::Desired {
+            &self.agents.desired
+        }
+
+        /// A new run of `agent`'s, cut for `cause`; every run cut so far is still working.
+        fn cut(&self, a: &str, cause: CutCause, held_for: Option<&str>) -> TaskRun {
+            let mut cut = self.cut.lock().unwrap();
+            cut.0 += 1;
+            let run = TaskRun {
+                task: task(cut.0),
+                run: 1,
+            };
+            cut.1.push(run);
+            self.desired().publish(
+                &StopFacts {
+                    working: cut.1.iter().copied().collect(),
+                    ..StopFacts::default()
+                },
+                vec![NewCut {
+                    run,
+                    agent: agent(a),
+                    cause,
+                    by: Initiator::Kernel,
+                    tasker: Tasker::Uid(1002),
+                    held_for: held_for.map(str::to_owned),
+                }],
+            );
+            run
+        }
+
+        /// A stop notice opened for a new run of `a`'s; its id.
+        fn notice(&self, a: &str) -> u64 {
+            self.notice_by(a, Raise::Unacknowledged)
+        }
+
+        fn notice_by(&self, a: &str, by: Raise<'_>) -> u64 {
+            let run = self.cut(a, CutCause::Close(TaskClose::Stopped), None);
+            assert_eq!(
+                self.desired().raise(run, &agent(a), by),
+                Some(Raised::Notice)
+            );
+            self.desired()
+                .notices()
+                .iter()
+                .find(|n| n.run == run)
+                .unwrap()
+                .id
+        }
+
+        /// The incident of a new run of `a`'s held for `who`; its id.
+        fn incident(&self, a: &str, who: &str) -> u64 {
+            let run = self.cut(a, CutCause::Hold(Contained::Tasker), Some(who));
+            assert_eq!(
+                self.desired().raise(run, &agent(a), Raise::Unacknowledged),
+                Some(Raised::Incident(who.into()))
+            );
+            self.desired()
+                .incidents()
+                .iter()
+                .find(|i| i.task == Some(run))
+                .unwrap()
+                .id
+        }
+
+        async fn ask(&self, uid: u32, verb: Verb) -> (RespResult, Vec<AuditRecord>) {
+            let user = name_of(uid).to_string();
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            let body = maknae_proto::encode_request(&maknae_proto::Request {
+                task: None,
+                protocol_version: PROTOCOL_VERSION,
+                verb: verb.clone(),
+            })
+            .unwrap();
+            maknae_proto::write_frame(&mut client, maknae_proto::class_of(&verb), &body)
+                .await
+                .unwrap();
+            let emit = Arc::new(Recorder::default());
+            let backend = Arc::new(maknae_security::guarded_backend_name(&*self.authorizer));
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                handle(
+                    server,
+                    Some("spiffe://d/plane/cli".to_string()),
+                    SessionRecord::for_test(uid, Some(user.clone())).into(),
+                    FactsGate::allow_as(Some(user), None),
+                    emit.clone(),
+                    maknae_config::transport_from_section(None).unwrap(),
+                    serde_json::json!({}),
+                    Arc::clone(&self.authorizer),
+                    Arc::new(crate::live::LiveConfig::new(ConfigView::default(), None)),
+                    backend,
+                    Arc::new("US".to_string()),
+                    Arc::new("ml-dsa-87".to_string()),
+                    Arc::new(None),
+                    crate::egress::unavailable_egress(),
+                    Duration::from_secs(10),
+                    maknae_io::DelegatedFds::new(1),
+                    baseline_stub::no_baseline(),
+                    Arc::new(crate::conversation::mem_store::MemStore::default()),
+                    self.agents.clone(),
+                ),
+            )
+            .await
+            .expect("the request is served");
+            let caps = maknae_proto::FrameCaps {
+                control: 1 << 20,
+                attempt: 1 << 20,
+                prompt: 1 << 20,
+                launch_input: 0,
+            };
+            let (_, reply) = tokio::time::timeout(
+                Duration::from_secs(10),
+                maknae_proto::read_frame_zeroizing(&mut client, &caps),
+            )
+            .await
+            .expect("a reply in time")
+            .expect("a reply frame");
+            let records = emit
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.event == "request")
+                .cloned()
+                .collect();
+            (
+                maknae_proto::decode_response(&reply).unwrap().result,
+                records,
+            )
+        }
+
+        async fn notices(&self, after: Option<u64>) -> NoticePage {
+            let verb = Verb::AdminNoticeList {
+                kind: NoticeKind::Stop,
+                after,
+            };
+            match self.ask(ROOT, verb).await.0 {
+                RespResult::Ok(Payload::Notices(page)) => page,
+                other => panic!("not a notice page: {other:?}"),
+            }
+        }
+
+        async fn incidents(&self, after: Option<u64>) -> IncidentPage {
+            let verb = Verb::AdminNoticeList {
+                kind: NoticeKind::Incident,
+                after,
+            };
+            match self.ask(ROOT, verb).await.0 {
+                RespResult::Ok(Payload::Incidents(page)) => page,
+                other => panic!("not an incident page: {other:?}"),
+            }
+        }
+
+        async fn acknowledge(&self, uid: u32, id: u64) -> (NoticeAcknowledged, Vec<AuditRecord>) {
+            match self.ask(uid, Verb::AdminNoticeAcknowledge { id }).await {
+                (RespResult::Ok(Payload::NoticeAcknowledged(a)), records) => (a, records),
+                other => panic!("not an acknowledgement: {other:?}"),
+            }
+        }
+
+        /// A working task of hobi's, given by `tasker`.
+        fn working_for(&self, tasker: u32) -> TaskId {
+            let signed = crate::task::UnverifiedSigner
+                .sign(maknae_proto::TaskObject::for_test("hobi", tasker))
+                .unwrap();
+            let id = self.agents.tasks.insert_for_test(signed, 2001).task.task_id;
+            self.agents.tasks.start_for_test(&id);
+            id
+        }
+    }
+
+    fn outcomes(records: &[AuditRecord]) -> Vec<(String, Option<String>, String, String, String)> {
+        records
+            .iter()
+            .map(|r| {
+                (
+                    r.action.clone(),
+                    r.object.clone(),
+                    r.outcome.result.clone(),
+                    r.outcome.reason.clone(),
+                    r.outcome.posture.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn refused(result: &RespResult) -> bool {
+        matches!(result, RespResult::Err(e) if e.code == maknae_proto::ProtoErrCode::Unauthorized)
+    }
+
+    #[tokio::test]
+    async fn status_counts_incidents_and_notices_apart_and_a_role_with_status_alone_reads_no_detail(
+    ) {
+        let k = kernel("status-alone", &["admin.status"]);
+        let incident = k.incident("jin", "uid:1002");
+        let notice = k.notice("hobi");
+        k.notice("hobi");
+        match k.ask(ROOT, Verb::AdminStatus).await.0 {
+            RespResult::Ok(Payload::Status(s)) => assert_eq!((s.incidents, s.notices), (1, 2)),
+            other => panic!("not a status: {other:?}"),
+        }
+        for verb in [
+            Verb::AdminNoticeList {
+                kind: NoticeKind::Stop,
+                after: None,
+            },
+            Verb::AdminNoticeList {
+                kind: NoticeKind::Incident,
+                after: None,
+            },
+            Verb::AdminNoticeAcknowledge { id: notice },
+            Verb::AdminNoticeAcknowledge { id: incident },
+        ] {
+            let (result, records) = k.ask(ROOT, verb.clone()).await;
+            assert!(refused(&result), "{verb:?}: {result:?}");
+            assert_eq!(records.len(), 1, "{verb:?}");
+            assert_eq!(records[0].outcome.result, "deny", "{verb:?}");
+            assert_eq!(records[0].action, verb_to_action(&verb));
+        }
+        assert_eq!(
+            (k.desired().open_incidents(), k.desired().open_notices()),
+            (1, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn each_list_gives_its_own_kind_only() {
+        let k = kernel("own-kind", EVERY_TERM);
+        let incident = k.incident("jin", "uid:1002");
+        let notice = k.notice("hobi");
+        let notices = k.notices(None).await;
+        let ids: Vec<u64> = notices.entries.iter().map(|n| n.id).collect();
+        assert_eq!((ids, notices.next), (vec![notice], None));
+        let incidents = k.incidents(None).await;
+        let ids: Vec<u64> = incidents.entries.iter().map(|i| i.id).collect();
+        assert_eq!((ids, incidents.next), (vec![incident], None));
+        let opened = &k.desired().incidents()[0];
+        let view = &incidents.entries[0];
+        assert_eq!(
+            (
+                view.agent.as_str(),
+                view.contained.as_str(),
+                view.since_secs,
+                view.opened_secs,
+                view.trigger,
+                view.component.as_deref(),
+                view.task,
+                view.refused,
+                view.session_down,
+            ),
+            (
+                "jin",
+                "uid:1002",
+                opened.since,
+                opened.opened,
+                NoticeTrigger::Unacknowledged,
+                None,
+                opened.task,
+                1,
+                false,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_notice_list_gives_each_notice_with_the_agents_other_work_as_it_is_now() {
+        let k = kernel("other-work", EVERY_TERM);
+        let id = k.notice("hobi");
+        let jin = k.notice_by(
+            "jin",
+            Raise::StillRunning(&crate::desired::Component::Egress),
+        );
+        k.working_for(1000);
+        let rm = k.working_for(1001);
+        let first = k.notices(None).await;
+        let opened = k.desired().notices();
+        let view = |n: &crate::desired::notice::Notice| maknae_proto::NoticeView {
+            id: n.id,
+            task: n.run.task,
+            run: n.run.run,
+            agent: n.agent.as_str().into(),
+            tasker: "uid:1002".into(),
+            stopped_secs: n.order.at,
+            opened_secs: n.opened,
+            trigger: NoticeTrigger::Unacknowledged,
+            component: None,
+            refused: 1,
+            other_tasks: 2,
+            other_people: 2,
+            at_limit: false,
+        };
+        assert_eq!((opened[0].id, opened[1].id), (id, jin));
+        assert_eq!(
+            first.entries,
+            [
+                view(&opened[0]),
+                maknae_proto::NoticeView {
+                    trigger: NoticeTrigger::StillRunning,
+                    component: Some("egress".into()),
+                    refused: 0,
+                    other_tasks: 0,
+                    other_people: 0,
+                    ..view(&opened[1])
+                }
+            ]
+        );
+        k.agents.tasks.stop(&rm, &Tasker::Uid(1001)).unwrap();
+        k.agents.tasks.close_all_due();
+        let n = &k.notices(None).await.entries[0];
+        assert_eq!((n.other_tasks, n.other_people), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_list_past_the_page_is_continued_from_its_last_id() {
+        let k = kernel("paged", EVERY_TERM);
+        let mut ids = Vec::new();
+        for a in ["a1", "a2", "a3", "a4", "a5"] {
+            for _ in 0..NOTICES_PER_AGENT_MAX {
+                if ids.len() < 33 {
+                    ids.push(k.notice(a));
+                }
+            }
+        }
+        ids.sort_unstable();
+        let first = k.notices(None).await;
+        let got: Vec<u64> = first.entries.iter().map(|n| n.id).collect();
+        assert_eq!(got, ids[..32]);
+        assert_eq!(first.next, Some(ids[31]));
+        let rest = k.notices(first.next).await;
+        let got: Vec<u64> = rest.entries.iter().map(|n| n.id).collect();
+        assert_eq!((got, rest.next), (ids[32..].to_vec(), None));
+        let after_one = k.notices(Some(ids[0])).await;
+        assert_eq!((after_one.entries.len(), after_one.next), (32, None));
+    }
+
+    #[tokio::test]
+    async fn an_agent_at_the_limit_is_listed_as_at_the_limit() {
+        let k = kernel("at-limit", EVERY_TERM);
+        for _ in 0..NOTICES_PER_AGENT_MAX {
+            k.notice("hobi");
+        }
+        for _ in 1..NOTICES_PER_AGENT_MAX {
+            k.notice("jin");
+        }
+        let page = k.notices(None).await;
+        assert_eq!(page.entries.len(), 2 * NOTICES_PER_AGENT_MAX - 1);
+        for n in &page.entries {
+            assert_eq!(n.at_limit, n.agent == "hobi", "{n:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_is_recorded_with_what_it_cleared_and_removes_it() {
+        let k = kernel("acknowledged", EVERY_TERM);
+        let notice = k.notice("hobi");
+        let incident = k.incident("jin", "uid:1002");
+        for (id, was, object, uid) in [
+            (notice, NoticeKind::Stop, format!("notice:{notice}"), ROOT),
+            (
+                incident,
+                NoticeKind::Incident,
+                format!("incident:{incident}"),
+                daemon(),
+            ),
+        ] {
+            let (answer, records) = k.acknowledge(uid, id).await;
+            assert_eq!(answer, NoticeAcknowledged { id, was: Some(was) });
+            assert_eq!(
+                outcomes(&records),
+                [(
+                    "admin.notice.acknowledge".to_string(),
+                    Some(object),
+                    "permit".to_string(),
+                    "authorized".to_string(),
+                    "authorized".to_string(),
+                )]
+            );
+            assert_eq!(records[0].source.uid, uid);
+            assert_eq!(records[0].subject.user.as_deref(), Some(name_of(uid)));
+        }
+        assert!(k.notices(None).await.entries.is_empty());
+        assert!(k.incidents(None).await.entries.is_empty());
+        assert_eq!(
+            (k.desired().open_incidents(), k.desired().open_notices()),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledging_an_id_with_nothing_open_says_so_and_is_recorded() {
+        let k = kernel("nothing-open", EVERY_TERM);
+        let notice = k.notice("hobi");
+        assert_eq!(
+            k.acknowledge(ROOT, notice).await.0,
+            NoticeAcknowledged {
+                id: notice,
+                was: Some(NoticeKind::Stop)
+            }
+        );
+        for id in [notice, notice + 100] {
+            let (answer, records) = k.acknowledge(daemon(), id).await;
+            assert_eq!(answer, NoticeAcknowledged { id, was: None });
+            let object = Some(format!("notice:{id}"));
+            assert_eq!(
+                outcomes(&records),
+                [
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object.clone(),
+                        "permit".to_string(),
+                        "authorized".to_string(),
+                        "authorized".to_string(),
+                    ),
+                    (
+                        "admin.notice.acknowledge".to_string(),
+                        object,
+                        "deny".to_string(),
+                        format!("nothing is open under {id}"),
+                        "unauthorized".to_string(),
+                    ),
+                ]
+            );
+            assert!(records.iter().all(|r| r.source.uid == daemon()));
+        }
     }
 }
 
