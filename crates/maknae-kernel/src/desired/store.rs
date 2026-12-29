@@ -413,6 +413,10 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             .push(entry);
     }
     for (id, e) in &layer.notices {
+        if *id > layer.ordinal {
+            let why = format!("notice {id} is above the ordinal {}", layer.ordinal);
+            return Err(refused(why));
+        }
         let notice = Notice {
             id: *id,
             run: TaskRun {
@@ -426,6 +430,9 @@ pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
             component: e.component.clone(),
             refused: e.refused,
         };
+        if let Some(c) = &e.component {
+            component_named(c).map_err(refused)?;
+        }
         loaded.notices.insert(*id, notice);
     }
     Ok(loaded)
@@ -701,7 +708,7 @@ mod tests {
             ]
             .into(),
             backlog: Backlog([(Component::Egress, hobi.clone())].into()),
-            ordinal: 4,
+            ordinal: 9,
             generations: 11,
             work: [(
                 1000,
@@ -833,7 +840,7 @@ mod tests {
         let good = layer_of(&full());
         let why = AgentId::parse(NO_AGENT).unwrap_err().to_string();
         let task = run(1, 2).task.0;
-        let edits: [(&Edit<'_>, &str); 10] = [
+        let edits: [(&Edit<'_>, &str); 12] = [
             (
                 &|l| l.cuts.get_mut(&task).unwrap().agent = NO_AGENT.into(),
                 &why,
@@ -870,6 +877,17 @@ mod tests {
                     l.backlog.insert(("nobody".into(), "hobi".into()));
                 },
                 "nobody names no component",
+            ),
+            (
+                &|l| l.notices.get_mut(&9).unwrap().component = Some("nobody".into()),
+                "nobody names no component",
+            ),
+            (
+                &|l| {
+                    let n = l.notices.pop_last().unwrap().1;
+                    l.notices.insert(10, n);
+                },
+                "notice 10 is above the ordinal 9",
             ),
             (
                 &|l| {
