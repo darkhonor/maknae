@@ -25,7 +25,7 @@ use crate::client::{PlaneClient, SupervisorCtx};
 use crate::error::VaultError;
 use crate::secrets_login::SecretsLogin;
 use crate::supervisor::{
-    leaf_rotate_deadline, next_wake, retry_action, retry_deadline, rotate_now,
+    leaf_rotate_deadline, next_wake, retry_action, retry_deadline, rotate_now, sleep_secs,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -166,11 +166,11 @@ impl SupervisorDriver for Arc<SecretsLogin> {
 /// drive the whole loop against a fake (no live Vault).
 ///
 /// Token renewal and leaf rotation are INDEPENDENTLY scheduled, single-attempt-per-wake
-/// (codex round-4 P1). Each holds its own absolute wall-clock deadline; a failed single
+/// (codex round-4 P1). Each holds its own deadline; a failed single
 /// attempt re-arms only THAT operation's deadline (via `retry_deadline`) to a sooner
 /// wake — it never loops inline, so the other operation's due attempt is never blocked.
-/// `next_wake` sleeps until the earliest of the two deadlines (each already folding in
-/// any pending retry-backoff deadline).
+/// The loop sleeps toward the earliest of the two deadlines (each already folding in
+/// any pending retry-backoff deadline), at most `LONGEST_SLEEP_SECS` at a time.
 async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
     // Fail closed if spawned before mint() — no token to renew, and we must never
     // guess an interval that could outlast a short lease. A client with no token is held
@@ -184,13 +184,6 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
     if !minted {
         return ctx.expire_now();
     }
-    // The scheduling clock is a MONOTONIC `tokio::time::Instant` (not wall-clock): it
-    // advances at the same rate as `tokio::time::sleep` — the two agree in production
-    // AND under `#[tokio::test(start_paused)]` (where sleeps auto-advance virtual time)
-    // — and it is immune to wall-clock steps (NTP/leap-second) that could otherwise jump
-    // a deadline. `now()` is whole seconds since loop start; every deadline below is in
-    // that same "seconds since start" base. The leaf's age/ttl are RELATIVE durations
-    // (`leaf_age_and_ttl_secs`), so mixing them with this relative clock is sound.
     let clock = Instant::now();
     let now = || clock.elapsed().as_secs();
 
@@ -231,7 +224,7 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
             leaf_backoff_until.unwrap_or_else(|| leaf_rotate_deadline(t, leaf_age, leaf_ttl));
         let wake =
             next_wake(t, token_deadline, leaf_deadline).min(superseded_at.unwrap_or(u64::MAX));
-        tokio::time::sleep(Duration::from_secs(wake.saturating_sub(t))).await;
+        tokio::time::sleep(Duration::from_secs(sleep_secs(t, wake))).await;
 
         // --- Leaf rotation: at most ONE attempt when it is due. --------------------
         // Due = rotation is warranted (`rotate_now`, the mutation-tested T1 decision)
@@ -346,6 +339,7 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervisor::LONGEST_SLEEP_SECS;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -529,6 +523,67 @@ mod tests {
         assert_eq!(Shared::count(&shared.login_calls), 0);
         assert_eq!(Shared::count(&shared.revoke_calls), 0);
         assert!(!shared.expired.load(Ordering::Relaxed));
+    }
+
+    fn a_leaf_only_driver(leaf_ttl: u64) -> Shared {
+        let shared = Shared::new(0, 0, leaf_ttl);
+        shared.renews.store(false, Ordering::Relaxed);
+        shared
+    }
+
+    const PAST_THE_CAP: Duration = Duration::from_secs(LONGEST_SLEEP_SECS + 1);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_clock_jump_past_the_rotation_point_rotates_within_the_cap() {
+        let shared = a_leaf_only_driver(72 * 3600);
+        let supervisor = tokio::spawn(supervisor_loop(FakeDriver(shared.clone())));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(Shared::count(&shared.rotate_calls), 0);
+
+        shared.leaf_age.fetch_add(60 * 3600, Ordering::Relaxed);
+        tokio::time::sleep(PAST_THE_CAP).await;
+        assert_eq!(Shared::count(&shared.rotate_calls), 1);
+        assert!(!shared.expired.load(Ordering::Relaxed));
+        assert!(!supervisor.is_finished());
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leaf_found_expired_after_a_jump_is_rotated_and_kept() {
+        let shared = a_leaf_only_driver(72 * 3600);
+        let supervisor = tokio::spawn(supervisor_loop(FakeDriver(shared.clone())));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+
+        shared.leaf_age.fetch_add(100 * 3600, Ordering::Relaxed);
+        tokio::time::sleep(PAST_THE_CAP).await;
+        assert_eq!(Shared::count(&shared.rotate_calls), 1);
+        assert!(!shared.expired.load(Ordering::Relaxed));
+        assert!(!supervisor.is_finished());
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_capped_wakes_call_nothing_on_the_driver() {
+        let shared = Shared::new(1_000_000, 0, 1_000_000);
+        let probe = shared.clone();
+        let hours = 10;
+
+        assert!(run_for(FakeDriver(shared), hours * 3600).await.is_none());
+        let wakes = hours * 3600 / LONGEST_SLEEP_SECS;
+        assert!(
+            u64::from(Shared::count(&probe.probes)) >= 2 * wakes,
+            "{} probes in {hours} hours",
+            Shared::count(&probe.probes)
+        );
+        assert_eq!(Shared::count(&probe.rotate_calls), 0);
+        assert_eq!(Shared::count(&probe.renew_calls), 0);
+        assert_eq!(Shared::count(&probe.login_calls), 0);
+        assert_eq!(
+            Shared::count(&probe.revoke_calls),
+            1,
+            "only the start's revoke"
+        );
+        assert!(!probe.expired.load(Ordering::Relaxed));
     }
 
     #[tokio::test(start_paused = true)]
