@@ -584,6 +584,8 @@ files = [
   "bins/maknae/src/screen/tui/place.rs",
   # #887: the one measure of text on screen. A unit measured narrower than a terminal draws it, or wrapped and placed by two rules, counts as read a row the person never saw.
   "bins/maknae/src/screen/tui/measure.rs",
+  # #887: the view. A string placed but not escaped writes an agent's or an operator's escape sequences; a banner drawn cut, or reports waiting with no row that names them, tells the person less than the kernel said.
+  "bins/maknae/src/screen/tui/view/mod.rs",
   # #886: the screen's owner. A frame reported shown that the window cut, or text left under what a terminal drew wider, tells the kernel a person read what they did not see.
   "bins/maknae/src/screen/tui/screen.rs",
   # #885: the client core. A buffer that grows leaves an unwiped copy of the conversation.
@@ -1040,6 +1042,10 @@ why = "#630: module declarations only; the text and the session are its submodul
 [[t3]]
 path = "bins/maknae/src/tasking/book_tests.rs"
 why = "#885: maknae-client's task book, tested through Session, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "bins/maknae/src/screen/tui/view/tests.rs"
+why = "#887: the view's test suite, a #[cfg(test)] module in its own file so view/mod.rs stays readable; report-only test code"
 
 [[t3]]
 path = "bins/maknae/src/tasking/testing.rs"

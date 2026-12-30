@@ -1,0 +1,932 @@
+use super::measure::{first_unit, Fill};
+use super::place::{place_row, Placed, CUT};
+use super::theme::{Glyph, Look, Role};
+use super::{CELL_BYTES, MAX_COLS};
+use crate::screen::editor::Editor;
+use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
+use crate::screen::rows::{draw_text, text_rows, Page, Row};
+use crate::screen::viewport::Viewport;
+use crate::screen::{HeaderState, MenuItem, Summary};
+use crate::tasking::text::{header_state, spin, task_words};
+use maknae_client::{FixedText, Flow};
+use maknae_proto::BannerSpec;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use std::iter::{once, repeat_n};
+use zeroize::Zeroizing;
+
+pub(crate) use crate::screen::frame::TOO_SMALL;
+
+pub(crate) const MIN_COLS: u16 = 40;
+/// Logo 2, rule 1, conversation 3, input box 3, bottom row 1.
+pub(crate) const MIN_ROWS: u16 = 10;
+const INPUT_ROWS_MAX: usize = 3;
+const MENU_ROWS_MAX: usize = 5;
+const MENU_COLS: u16 = 62;
+/// Above this width the conversation and the input are centred in [`CENTRED_COLS`].
+const WIDE_COLS: u16 = 130;
+const CENTRED_COLS: u16 = 114;
+/// From this width the header, the bottom row and the first screen show in full.
+const FULL_COLS: u16 = 100;
+const FULL_FIRST_ROWS: u16 = 20;
+/// The header's lines start in this column, right of the logo.
+const BESIDE_LOGO: u16 = 28;
+/// A row of the widest window, and room for one more piece: a row copied short
+/// is always past its byte budget.
+const LINE_BYTES: usize = MAX_COLS as usize * CELL_BYTES + DISPLAY_PIECE_MAX;
+const NEWLINE: &str = "\\u{000a}";
+
+const LOGO: [&str; 2] = ["█▀▄▀█ ▄▀█ █▄▀ █▄ █ ▄▀█ █▀▀", "█ ▀ █ █▀█ █ █ █ ▀█ █▀█ ██▄"];
+const LARGE_LOGO: [&str; 6] = [
+    "███╗   ███╗ █████╗ ██╗  ██╗███╗   ██╗ █████╗ ███████╗",
+    "████╗ ████║██╔══██╗██║ ██╔╝████╗  ██║██╔══██╗██╔════╝",
+    "██╔████╔██║███████║█████╔╝ ██╔██╗ ██║███████║█████╗  ",
+    "██║╚██╔╝██║██╔══██║██╔═██╗ ██║╚██╗██║██╔══██║██╔══╝  ",
+    "██║ ╚═╝ ██║██║  ██║██║  ██╗██║ ╚████║██║  ██║███████╗",
+    "╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝╚══════╝",
+];
+const STICK: [&str; 6] = [
+    "  ▄█████▄  ",
+    " ██✦██████ ",
+    " █████✧███ ",
+    "  ▀█████▀  ",
+    "    ▐█▌    ",
+    "    ▐█▌    ",
+];
+const CONSOLE_STICK: [&str; 6] = [
+    "  ▄█████▄  ",
+    " ██•██████ ",
+    " █████•███ ",
+    "  ▀█████▀  ",
+    "    ███    ",
+    "    ███    ",
+];
+const STICK_COLS: u16 = 11;
+const LARGE_COLS: u16 = 64;
+const SMALL_FIRST_COLS: u16 = 62;
+const TAGLINE: &str = "the youngest in the room. asks the kernel first.";
+const HINT_COLS: u16 = 7;
+
+/// What the session knows of where it runs, read once at its start.
+pub(crate) struct Facts {
+    pub agent: String,
+    /// The agents the person may task.
+    pub agents: usize,
+    pub directory: String,
+    /// What a request sent now would ask to bind.
+    pub binds: Vec<String>,
+}
+
+pub(crate) struct Scene<'a> {
+    pub banner: Option<&'a BannerSpec>,
+    pub facts: &'a Facts,
+    pub summary: &'a Summary,
+    pub page: &'a mut Page,
+    pub viewport: &'a mut Viewport,
+    pub editor: &'a Editor,
+    pub menu: &'a [MenuItem],
+}
+
+/// Draws the session's regions into a buffer, every string escaped and placed by
+/// [`place_row`] through one row buffer.
+pub(crate) struct View {
+    look: Look,
+    line: FixedText,
+    input: Vec<Row>,
+    /// The editor's revision and the width `input` was made for.
+    input_of: Option<(u64, u16)>,
+    #[cfg(test)]
+    wraps: usize,
+}
+
+impl View {
+    pub(crate) fn new(look: Look) -> View {
+        View {
+            look,
+            line: FixedText::with_capacity(LINE_BYTES),
+            input: Vec::new(),
+            input_of: None,
+            #[cfg(test)]
+            wraps: 0,
+        }
+    }
+
+    /// Draws `scene` into `buf`; where the cursor shows, if it does.
+    pub(crate) fn draw(&mut self, scene: Scene<'_>, buf: &mut Buffer) -> Option<Position> {
+        let Rect {
+            width: w,
+            height: h,
+            ..
+        } = buf.area;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        buf.set_style(buf.area, self.look.style(Role::Text));
+        let mut paint = Paint {
+            look: self.look,
+            line: &mut self.line,
+            buf,
+        };
+        let b = u16::from(scene.banner.is_some());
+        let banner_x = scene
+            .banner
+            .map(|spec| paint.banner_x(&spec.text, w.saturating_sub(2)));
+        if w < MIN_COLS || h < MIN_ROWS + 2 * b || banner_x.is_some_and(|x| x.is_none()) {
+            paint.too_small(scene.banner);
+            return None;
+        }
+        let col = if w > WIDE_COLS { CENTRED_COLS } else { w };
+        let cx = (w - col) / 2;
+        let text_cols = col - 6;
+        let revision = (scene.editor.revision(), text_cols);
+        if self.input_of != Some(revision) {
+            text_rows(scene.editor.text(), text_cols, &mut self.input);
+            self.input_of = Some(revision);
+            #[cfg(test)]
+            {
+                self.wraps += 1;
+            }
+        }
+
+        let summary = scene.summary;
+        let header = Header::new(summary, scene.facts.agents, self.look);
+        let state = header.state();
+        let counts = header.counts();
+        let news = header.news();
+        let joined = [&state[..], &[Header::SEPARATOR], &counts[..]].concat();
+        let beside = w - BESIDE_LOGO - 1;
+        let one_row = w >= FULL_COLS && paint.fit(&joined, beside).is_some();
+        let news_beside = one_row && paint.fit(&news, beside).is_some();
+        let state_own = !one_row && paint.fit(&state, beside).is_none();
+        let counts_own = !one_row && paint.fit(&counts, beside).is_none();
+
+        let mut spare = h - 2 * b - MIN_ROWS;
+        let state_row = take(&mut spare, state_own);
+        let counts_row = take(&mut spare, counts_own);
+        let news_row = take(&mut spare, !news_beside && !news.is_empty());
+        let task_row = take(&mut spare, summary.newest.is_some());
+        let mut shown = 1;
+        while shown < self.input.len().min(INPUT_ROWS_MAX) && take(&mut spare, true) {
+            shown += 1;
+        }
+        let items = if spare < 3 {
+            0
+        } else {
+            scene
+                .menu
+                .len()
+                .min(MENU_ROWS_MAX)
+                .min(usize::from(spare - 2))
+        };
+
+        let top = b;
+        for (y, row) in (top..).zip(LOGO) {
+            paint.art(1, y, w - 1, row, gradient);
+        }
+        if one_row {
+            paint.right(BESIDE_LOGO, top, beside, &joined);
+            if !news_row {
+                paint.right(BESIDE_LOGO, top + 1, beside, &news);
+            }
+        } else {
+            if !state_row {
+                paint.right(BESIDE_LOGO, top, beside, &state);
+            }
+            if !counts_row {
+                paint.right(BESIDE_LOGO, top + 1, beside, &counts);
+            }
+        }
+        let mut y = top + 2;
+        for (own, parts) in [
+            (state_row, &state[..]),
+            (counts_row, &counts),
+            (news_row, &news),
+        ] {
+            if own {
+                paint.right(1, y, w - 2, parts);
+                y += 1;
+            }
+        }
+        paint.put(0, y, w, repeat_n('─', usize::from(w)), Role::Line);
+        let region = y + 1;
+
+        let bottom = h - 1 - b;
+        let input_top = bottom - u16::try_from(shown).unwrap_or(0) - 2;
+        let menu_rows = if items > 0 {
+            u16::try_from(items).unwrap_or(0) + 2
+        } else {
+            0
+        };
+        let menu_top = input_top - menu_rows;
+        let region_end = menu_top - u16::from(task_row);
+        if task_row {
+            paint.task_line(cx + 1, region_end, col - 2, summary);
+        }
+        if items > 0 {
+            paint.menu(cx, menu_top, MENU_COLS.min(col), &scene.menu[..items]);
+        }
+        if scene.page.first_item().is_none() && scene.menu.is_empty() {
+            let area = Rect::new(cx, region, col, region_end - region);
+            paint.first_screen(area, &scene.facts.agent);
+        }
+        let cursor = paint.input(cx, input_top, col, scene.editor, &self.input, shown);
+        let waiting = !(one_row || news_row) && header.waiting();
+        paint.bottom_row(
+            bottom,
+            scene.facts,
+            scene.viewport.following(),
+            waiting.then(|| header.waiting_pill()),
+        );
+        if let (Some(spec), Some(Some(x))) = (scene.banner, banner_x) {
+            paint.banner(spec, x, 0);
+            paint.banner(spec, x, h - 1);
+        }
+        Some(cursor)
+    }
+}
+
+/// Takes one of the `spare` rows for a region that wants it.
+fn take(spare: &mut u16, want: bool) -> bool {
+    let got = want && *spare > 0;
+    *spare -= u16::from(got);
+    got
+}
+
+/// The connection is not known: the counts are as they were last read.
+fn stale(state: HeaderState) -> bool {
+    match state {
+        HeaderState::LoginEnded
+        | HeaderState::Unreachable
+        | HeaderState::Unreadable
+        | HeaderState::NoIdentity
+        | HeaderState::Clock => true,
+        HeaderState::Removed
+        | HeaderState::Contained
+        | HeaderState::Withdrawn
+        | HeaderState::Connecting
+        | HeaderState::Connected => false,
+    }
+}
+
+fn gradient(at: usize, of: usize, _: char) -> Role {
+    Role::Logo(u8::try_from(at * 6 / of.max(1)).unwrap_or(u8::MAX))
+}
+
+#[derive(Clone, Copy)]
+struct Part<'t> {
+    text: &'t str,
+    role: Role,
+}
+
+impl<'t> Part<'t> {
+    fn new(text: &'t str, role: Role) -> Part<'t> {
+        Part { text, role }
+    }
+}
+
+/// The header's words for a [`Summary`]: counts and states only, never text of the conversation.
+struct Header {
+    look: Look,
+    state: HeaderState,
+    stale: bool,
+    ended: bool,
+    agents: String,
+    agents_word: &'static str,
+    tasks: String,
+    tasks_word: &'static str,
+    held: String,
+    news: String,
+    quiet: bool,
+    waiting: String,
+}
+
+impl Header {
+    const SEPARATOR: Part<'static> = Part {
+        text: " │ ",
+        role: Role::Line,
+    };
+
+    fn new(summary: &Summary, agents: usize, look: Look) -> Header {
+        let state = summary.state;
+        let stale = stale(state);
+        let ended = state == HeaderState::LoginEnded;
+        let held = if ended { 0 } else { summary.held };
+        let reports = summary.reports_waiting;
+        let mut news = Vec::new();
+        if reports > 0 {
+            news.push(format!(
+                "{} waiting: scroll down to read on",
+                plural(reports, "report")
+            ));
+        }
+        if summary.notice_waiting {
+            news.push("a notice is waiting: scroll down to read on".to_string());
+        }
+        if held > 0 {
+            news.push(format!("{} on hold", plural(held, "task")));
+        }
+        let quiet = news.is_empty();
+        if quiet && !stale {
+            news.push("nothing waiting".to_string());
+        }
+        let waiting = if reports > 0 {
+            format!(" {} waiting ", plural(reports, "report"))
+        } else if summary.notice_waiting {
+            " a notice is waiting ".to_string()
+        } else {
+            String::new()
+        };
+        Header {
+            look,
+            state,
+            stale,
+            ended,
+            agents: agents.to_string(),
+            agents_word: if agents == 1 { " agent" } else { " agents" },
+            tasks: summary.tasks.to_string(),
+            tasks_word: if summary.tasks == 1 {
+                " task"
+            } else {
+                " tasks"
+            },
+            held: if held > 0 {
+                format!(" {held} held ")
+            } else {
+                String::new()
+            },
+            news: news.join(" · "),
+            quiet,
+            waiting,
+        }
+    }
+
+    fn state(&self) -> [Part<'_>; 3] {
+        let (glyph, role, word) = match self.state {
+            HeaderState::LoginEnded
+            | HeaderState::Unreachable
+            | HeaderState::Unreadable
+            | HeaderState::NoIdentity
+            | HeaderState::Clock => (Glyph::LinkDown, Role::Bad, Role::Bad),
+            HeaderState::Removed | HeaderState::Contained | HeaderState::Withdrawn => {
+                (Glyph::LinkUp, Role::Warn, Role::Warn)
+            }
+            HeaderState::Connecting => (Glyph::LinkUp, Role::Dim, Role::Dim),
+            HeaderState::Connected => (Glyph::LinkUp, Role::Good, Role::Dim),
+        };
+        [
+            Part::new(self.look.glyph(glyph), role),
+            Part::new(" ", word),
+            Part::new(header_state(self.state), word),
+        ]
+    }
+
+    fn counts(&self) -> Vec<Part<'_>> {
+        let mut parts = vec![
+            Part::new(&self.agents, Role::Agent),
+            Part::new(self.agents_word, Role::Text),
+        ];
+        if self.ended {
+            return parts;
+        }
+        parts.extend([
+            Self::SEPARATOR,
+            Part::new(&self.tasks, Role::Agent),
+            Part::new(self.tasks_word, Role::Text),
+        ]);
+        if !self.held.is_empty() {
+            parts.extend([
+                Part::new(" ", Role::Text),
+                Part::new(&self.held, Role::WarnPill),
+            ]);
+        }
+        if self.stale {
+            parts.push(Part::new(" (last known)", Role::Dim));
+        }
+        parts
+    }
+
+    /// Empty when nothing is to be said.
+    fn news(&self) -> Vec<Part<'_>> {
+        if self.news.is_empty() {
+            return Vec::new();
+        }
+        let role = if self.quiet { Role::Dim } else { Role::Warn };
+        vec![Part::new(&self.news, role)]
+    }
+
+    /// Reports or a notice wait for room.
+    fn waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    fn waiting_pill(&self) -> Part<'_> {
+        Part::new(&self.waiting, Role::WarnPill)
+    }
+}
+
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+/// The view's one way into the buffer.
+struct Paint<'v, 'b> {
+    look: Look,
+    line: &'v mut FixedText,
+    buf: &'b mut Buffer,
+}
+
+impl Paint<'_, '_> {
+    /// Places what `text` shows in one row from (`x`, `y`), in at most `width` columns.
+    fn put(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        text: impl IntoIterator<Item = char>,
+        role: Role,
+    ) -> Placed {
+        self.put_styled(x, y, width, text, self.look.style(role))
+    }
+
+    fn put_styled(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        text: impl IntoIterator<Item = char>,
+        style: Style,
+    ) -> Placed {
+        self.copy(text, width);
+        let placed = place_row(self.buf, x, y, width, self.line.as_str(), style);
+        self.line.clear();
+        placed
+    }
+
+    /// Copies what `text` shows into the row buffer, past `width`'s bytes no further.
+    fn copy(&mut self, text: impl IntoIterator<Item = char>, width: u16) {
+        let mut piece = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
+        for c in text {
+            if push(self.line, c, &mut piece, width) == Flow::Stop {
+                break;
+            }
+        }
+    }
+
+    /// The columns `text` takes placed whole in `width` columns, if it is.
+    fn cols(&mut self, text: impl IntoIterator<Item = char>, width: u16) -> Option<u16> {
+        self.copy(text, width);
+        let cols = whole(self.line.as_str(), width);
+        self.line.clear();
+        cols
+    }
+
+    /// The columns `parts` take placed whole one after another in `width`, if they are.
+    fn fit(&mut self, parts: &[Part<'_>], width: u16) -> Option<u16> {
+        let mut used = 0;
+        for part in parts {
+            used += self.cols(part.text.chars(), width - used)?;
+        }
+        Some(used)
+    }
+
+    /// Places `parts` one after another from `x`; when they do not all fit, the
+    /// row ends in [`CUT`] after the last that does.
+    fn parts(&mut self, x: u16, y: u16, width: u16, parts: &[Part<'_>]) {
+        let fits = self.fit(parts, width).is_some();
+        let last = parts.iter().rposition(|p| !p.text.is_empty());
+        let mut used = 0;
+        for (i, part) in parts.iter().enumerate().filter(|(_, p)| !p.text.is_empty()) {
+            let left = width - used;
+            let room = if fits || Some(i) == last {
+                left
+            } else {
+                left.saturating_sub(1)
+            };
+            if room == 0 {
+                self.put(x + used, y, left, CUT.chars(), part.role);
+                return;
+            }
+            let placed = self.put(x + used, y, room, part.text.chars(), part.role);
+            used += placed.cols;
+            if !placed.whole {
+                return;
+            }
+        }
+    }
+
+    /// Places `parts` against the right end of `x..x + width` when they fit, else
+    /// as [`Paint::parts`] does; the column they start in.
+    fn right(&mut self, x: u16, y: u16, width: u16, parts: &[Part<'_>]) -> u16 {
+        let at = self.fit(parts, width).map_or(x, |cols| x + width - cols);
+        self.parts(at, y, x + width - at, parts);
+        at
+    }
+
+    /// Places `row` of art from `x`, each run of characters in the role `role` gives it.
+    fn art(&mut self, x: u16, y: u16, width: u16, row: &str, role: fn(usize, usize, char) -> Role) {
+        let of = row.chars().count();
+        let mut used = 0;
+        let mut run: Option<(usize, Role)> = None;
+        for (i, (at, c)) in row.char_indices().chain(once((row.len(), ' '))).enumerate() {
+            let next = (i < of).then(|| role(i, of, c));
+            match run {
+                Some((start, current)) if Some(current) != next => {
+                    let placed =
+                        self.put(x + used, y, width - used, row[start..at].chars(), current);
+                    used += placed.cols;
+                    if !placed.whole {
+                        return;
+                    }
+                    run = next.map(|r| (at, r));
+                }
+                None => run = next.map(|r| (at, r)),
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// The column the banner's text starts in when it is placed whole in `room`
+    /// columns of the row, centred when its bytes allow.
+    fn banner_x(&mut self, text: &str, room: u16) -> Option<u16> {
+        let w = self.buf.area.width;
+        let cols = self.cols(text.chars(), room)?;
+        let centred = (w - cols) / 2;
+        Some(if self.cols(text.chars(), w - centred).is_some() {
+            centred
+        } else {
+            (w - room) / 2
+        })
+    }
+
+    fn banner(&mut self, spec: &BannerSpec, x: u16, y: u16) {
+        let style = self.look.banner(spec.color);
+        let w = self.buf.area.width;
+        self.buf.set_style(Rect::new(0, y, w, 1), style);
+        let placed = self.put_styled(x, y, w - x, spec.text.chars(), style);
+        debug_assert!(placed.whole);
+    }
+
+    fn too_small(&mut self, banner: Option<&BannerSpec>) {
+        let Rect {
+            width: w,
+            height: h,
+            ..
+        } = self.buf.area;
+        if let Some(spec) = banner.filter(|_| h >= 3) {
+            if let Some(x) = self.banner_x(&spec.text, w) {
+                self.banner(spec, x, 0);
+                self.banner(spec, x, h - 1);
+            }
+        }
+        let x = self
+            .cols(TOO_SMALL.chars(), w)
+            .map_or(0, |cols| (w - cols) / 2);
+        self.put(x, (h - 1) / 2, w - x, TOO_SMALL.chars(), Role::Text);
+    }
+
+    fn frame(&mut self, area: Rect, role: Role) {
+        let (tl, tr, bl, br) = if self.look.console {
+            ('┌', '┐', '└', '┘')
+        } else {
+            ('╭', '╮', '╰', '╯')
+        };
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = area;
+        let across = usize::from(width - 2);
+        let edge = |l, r| once(l).chain(repeat_n('─', across)).chain(once(r));
+        self.put(x, y, width, edge(tl, tr), role);
+        for row in y + 1..y + height - 1 {
+            self.put(x, row, 1, once('│'), role);
+            self.put(x + width - 1, row, 1, once('│'), role);
+        }
+        self.put(x, y + height - 1, width, edge(bl, br), role);
+    }
+
+    /// The newest open task, and how many more there are.
+    fn task_line(&mut self, x: u16, y: u16, width: u16, summary: &Summary) {
+        let Some(task) = summary.newest else {
+            return;
+        };
+        let glyph = if task.running {
+            self.look.spinner(spin(summary.at_ms))
+        } else {
+            self.look.glyph(Glyph::Idle)
+        };
+        let words = task_words(&task);
+        let more = if summary.tasks > 1 {
+            format!(" · {} more", summary.tasks - 1)
+        } else {
+            String::new()
+        };
+        let parts = [
+            Part::new(glyph, Role::Accent),
+            Part::new(" ", Role::Text),
+            Part::new(&words, Role::Text),
+            Part::new(&more, Role::Dim),
+        ];
+        self.parts(x, y, width, &parts);
+    }
+
+    fn menu(&mut self, x: u16, y: u16, width: u16, items: &[MenuItem]) {
+        let height = u16::try_from(items.len()).unwrap_or(0) + 2;
+        self.frame(Rect::new(x, y, width, height), Role::Accent);
+        self.parts(
+            x + 2,
+            y,
+            width - 4,
+            &[Part::new(" Commands ", Role::Accent)],
+        );
+        let inner = width - 4;
+        let names = inner / 2;
+        let name_cols = items
+            .iter()
+            .map(|item| self.cols(item.name.chars(), names).unwrap_or(names))
+            .max()
+            .unwrap_or(0);
+        for (row, item) in (y + 1..).zip(items) {
+            self.parts(
+                x + 2,
+                row,
+                name_cols,
+                &[Part::new(&item.name, Role::Accent)],
+            );
+            let help = x + 2 + name_cols + 2;
+            self.parts(
+                help,
+                row,
+                inner - name_cols - 2,
+                &[Part::new(&item.help, Role::Text)],
+            );
+        }
+    }
+
+    /// The input box from row `y`; where the cursor shows.
+    fn input(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        editor: &Editor,
+        rows: &[Row],
+        shown: usize,
+    ) -> Position {
+        let height = u16::try_from(shown).unwrap_or(0) + 2;
+        self.frame(Rect::new(x, y, width, height), Role::Agent);
+        let text = editor.text();
+        let cursor = editor.cursor();
+        let text_x = x + 4;
+        let cols = width - 6;
+        let at = rows
+            .iter()
+            .rposition(|r| r.source() < cursor || r.source() == cursor && !r.mid_piece())
+            .unwrap_or(0);
+        let first = at.saturating_sub(shown - 1);
+        let mut cursor_at = Position {
+            x: text_x,
+            y: y + 1,
+        };
+        for (k, row) in rows.iter().enumerate().skip(first).take(shown) {
+            let row_y = y + 1 + u16::try_from(k - first).unwrap_or(0);
+            if k == 0 {
+                self.put(
+                    x + 2,
+                    row_y,
+                    2,
+                    self.look.glyph(Glyph::Prompt).chars(),
+                    Role::Agent,
+                );
+            }
+            let mut piece = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
+            let mut before = 0;
+            draw_text(text, row, &mut |source, c| {
+                let flow = push(self.line, c, &mut piece, cols);
+                if source < cursor {
+                    before = self.line.len();
+                }
+                flow
+            });
+            if k == at {
+                cursor_at = Position {
+                    x: text_x + cols_before(self.line.as_str(), before, cols),
+                    y: row_y,
+                };
+            }
+            let placed = place_row(
+                self.buf,
+                text_x,
+                row_y,
+                cols,
+                self.line.as_str(),
+                self.look.style(Role::Text),
+            );
+            debug_assert!(placed.whole);
+            self.line.clear();
+        }
+        if text.is_empty() {
+            self.put(
+                text_x,
+                y + 1,
+                cols,
+                "What are we working on?".chars(),
+                Role::Dim,
+            );
+        }
+        cursor_at
+    }
+
+    fn bottom_row(&mut self, y: u16, facts: &Facts, following: bool, waiting: Option<Part<'_>>) {
+        let w = self.buf.area.width;
+        self.buf
+            .set_style(Rect::new(0, y, w, 1), self.look.style(Role::Surface));
+        let full = w >= FULL_COLS;
+        let mut keys = vec![
+            Part::new("Enter", Role::Accent),
+            Part::new(" send", Role::Dim),
+        ];
+        if full {
+            keys.extend([
+                Part::new("  Ctrl-J", Role::Accent),
+                Part::new(" new line", Role::Dim),
+            ]);
+        }
+        keys.extend(if following {
+            [
+                Part::new("  /", Role::Accent),
+                Part::new(" commands", Role::Dim),
+            ]
+        } else {
+            [
+                Part::new("  End", Role::Accent),
+                Part::new(" newest", Role::Dim),
+            ]
+        });
+        let right = match waiting {
+            Some(pill) => vec![pill],
+            None => keys,
+        };
+        let at = self.right(0, y, w - 1, &right);
+        let more = facts
+            .binds
+            .len()
+            .checked_sub(1)
+            .filter(|n| *n > 0)
+            .map(|n| format!(" +{n}"))
+            .unwrap_or_default();
+        let mut left = vec![
+            Part::new(" TASK ", Role::AgentPill),
+            Part::new(self.look.glyph(Glyph::Arrow), Role::AgentPill),
+            Part::new(" ", Role::AgentPill),
+            Part::new(&facts.agent, Role::AgentPill),
+            Part::new(" ", Role::AgentPill),
+        ];
+        if full {
+            if !facts.directory.is_empty() {
+                left.extend([
+                    Part::new("  ", Role::Surface),
+                    Part::new(&facts.directory, Role::Surface),
+                ]);
+            }
+            if let Some(first) = facts.binds.first() {
+                left.extend([
+                    Part::new("  binds ", Role::Dim),
+                    Part::new(first, Role::Surface),
+                    Part::new(&more, Role::Dim),
+                ]);
+            }
+        }
+        self.parts(0, y, at.saturating_sub(1), &left);
+    }
+
+    /// The lightstick, the logo when there is room, the tagline and the hints.
+    fn first_screen(&mut self, area: Rect, agent: &str) {
+        let hints = [
+            ("type", ["ask ", agent, " for something; it becomes a task"]),
+            ("/", ["commands", "", ""]),
+            ("/bye", ["leave; tasks keep running", "", ""]),
+        ];
+        let stick = if self.look.console {
+            CONSOLE_STICK
+        } else {
+            STICK
+        };
+        let end = area.x + area.width;
+        if area.width < FULL_COLS || area.height < FULL_FIRST_ROWS {
+            let cols = SMALL_FIRST_COLS.min(area.width);
+            let x = area.x + (area.width - cols) / 2;
+            let y = area.y + area.height.saturating_sub(6) / 2;
+            let text_x = x + STICK_COLS + 3;
+            for (k, art) in (0..area.height.min(6)).zip(stick) {
+                self.art(x, y + k, end - x, art, if k < 4 { head } else { stem });
+                match k {
+                    1 => self.parts(
+                        text_x,
+                        y + k,
+                        end - text_x,
+                        &[Part::new(TAGLINE, Role::Text)],
+                    ),
+                    3..=5 => self.hint(text_x, y + k, end - text_x, hints[usize::from(k - 3)]),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let x = area.x + (area.width - LARGE_COLS) / 2;
+        let y = area.y + area.height.saturating_sub(12) / 2;
+        let text_x = area.x + (area.width - TAGLINE.len() as u16) / 2;
+        for (k, (art, logo)) in (0..area.height.min(12)).zip(stick.iter().zip(LARGE_LOGO)) {
+            self.art(x, y + k, end - x, art, if k < 4 { head } else { stem });
+            self.art(
+                x + STICK_COLS + 1,
+                y + k,
+                end - x - STICK_COLS - 1,
+                logo,
+                gradient,
+            );
+        }
+        if area.height > 7 {
+            self.parts(
+                text_x,
+                y + 7,
+                end - text_x,
+                &[Part::new(TAGLINE, Role::Text)],
+            );
+        }
+        for (k, hint) in (9..area.height.min(12)).zip(hints) {
+            self.hint(text_x, y + k, end - text_x, hint);
+        }
+    }
+
+    fn hint(&mut self, x: u16, y: u16, width: u16, (key, words): (&str, [&str; 3])) {
+        self.parts(x, y, HINT_COLS.min(width), &[Part::new(key, Role::Accent)]);
+        let words = words.map(|text| Part::new(text, Role::Dim));
+        self.parts(x + HINT_COLS, y, width.saturating_sub(HINT_COLS), &words);
+    }
+}
+
+fn sparkle(c: char) -> bool {
+    matches!(c, '✦' | '✧' | '•')
+}
+
+fn head(_: usize, _: usize, c: char) -> Role {
+    if sparkle(c) {
+        Role::AgentPill
+    } else {
+        Role::Agent
+    }
+}
+
+fn stem(_: usize, _: usize, _: char) -> Role {
+    Role::Accent
+}
+
+/// Pushes what `c` shows, a line break escaped too; `Stop` once the row is past
+/// `width`'s bytes, so a row cut short is never whole.
+fn push(line: &mut FixedText, c: char, piece: &mut [u8; DISPLAY_PIECE_MAX], width: u16) -> Flow {
+    let shown = if c == '\n' {
+        NEWLINE
+    } else {
+        display_piece(c, piece)
+    };
+    if line.len() > usize::from(width) * CELL_BYTES || line.push_str(shown).is_err() {
+        return Flow::Stop;
+    }
+    Flow::More
+}
+
+/// The columns `text` takes placed whole in `width` columns, if it is.
+fn whole(text: &str, width: u16) -> Option<u16> {
+    let mut fill = Fill::default();
+    let mut rest = text;
+    while let Some(unit) = first_unit(rest) {
+        if !fill.take(&unit, width, width) {
+            return None;
+        }
+        rest = &rest[unit.text.len()..];
+    }
+    Some(fill.cols())
+}
+
+/// The columns of the units of `row` that end within its first `bytes`.
+fn cols_before(row: &str, bytes: usize, width: u16) -> u16 {
+    let mut fill = Fill::default();
+    let mut at = 0;
+    while let Some(unit) = first_unit(&row[at..]) {
+        at += unit.text.len();
+        if at > bytes || !fill.take(&unit, width, width) {
+            break;
+        }
+    }
+    fill.cols()
+}
+
+#[cfg(test)]
+mod tests;

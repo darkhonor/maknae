@@ -1,11 +1,13 @@
 //! The session screen drawn by Ratatui (#886): a backend that encodes into one
 //! bounded, zeroizing frame, the one measure of text, the placing of a row of
-//! escaped text by it, and the colour and glyph table.
+//! escaped text by it, the colour and glyph table, and the view that draws the
+//! session's regions.
 pub(crate) mod encode;
 pub(crate) mod measure;
 pub(crate) mod place;
 pub(crate) mod screen;
 pub(crate) mod theme;
+pub(crate) mod view;
 
 /// The largest window the screen lays out; a larger one is drawn at this size.
 pub(crate) const MAX_ROWS: u16 = 512;

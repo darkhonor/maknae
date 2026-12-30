@@ -41,6 +41,7 @@ pub struct Editor {
     browsing: Option<usize>,
     draft: Option<FixedText>,
     leave_armed: bool,
+    revision: u64,
 }
 
 impl std::fmt::Debug for Editor {
@@ -66,6 +67,7 @@ impl Editor {
             browsing: None,
             draft: None,
             leave_armed: false,
+            revision: 0,
         }
     }
 
@@ -76,6 +78,12 @@ impl Editor {
     /// A byte offset into [`Editor::text`].
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Moves on every change of the text, never on a move of the cursor.
+    #[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn capacity(&self) -> usize {
@@ -153,6 +161,7 @@ impl Editor {
         {
             Ok(()) => {
                 self.cursor += c.len_utf8();
+                self.revision += 1;
                 EditOutcome::Changed
             }
             Err(_) => EditOutcome::Full,
@@ -176,6 +185,7 @@ impl Editor {
     fn wipe(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.revision += 1;
     }
 
     fn delete(&mut self) -> EditOutcome {
@@ -191,6 +201,7 @@ impl Editor {
         }
         self.cursor = range.start;
         self.text.remove_range(range);
+        self.revision += 1;
         EditOutcome::Changed
     }
 
@@ -278,6 +289,7 @@ impl Editor {
             return EditOutcome::Nothing;
         };
         self.text.clear();
+        self.revision += 1;
         if self.text.push_str(slot.as_str()).is_err() {
             return EditOutcome::Full;
         }

@@ -38,7 +38,7 @@ impl Viewport {
         self.height = height;
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's bottom row"))]
     pub(crate) fn following(&self) -> bool {
         self.anchor.is_none()
     }

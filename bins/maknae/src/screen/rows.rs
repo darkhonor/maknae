@@ -111,6 +111,23 @@ fn chars_from(
     from: Mark,
     each: &mut dyn FnMut(Mark, char) -> Flow,
 ) {
+    each_char(from, each, |to| {
+        read_from(store, words, id, from.source, to)
+    });
+}
+
+/// The characters of `text`'s shown text from `from`, as an entry's are read.
+fn text_chars(text: &str, from: Mark, each: &mut dyn FnMut(Mark, char) -> Flow) {
+    each_char(from, each, |to| {
+        to.raw(text.get(from.source..).unwrap_or_default());
+    });
+}
+
+fn each_char(
+    from: Mark,
+    each: &mut dyn FnMut(Mark, char) -> Flow,
+    read: impl FnOnce(&mut Shown<'_>),
+) {
     let mut pieces = |at: Mark, piece: &str| {
         for (i, c) in piece.char_indices() {
             if each(at.within(i), c) == Flow::Stop {
@@ -119,11 +136,75 @@ fn chars_from(
         }
         Flow::More
     };
-    let mut to = Shown {
+    read(&mut Shown {
         at: from,
         each: &mut pieces,
-    };
-    read_from(store, words, id, from.source, &mut to);
+    });
+}
+
+/// Rows `rows` of the shown text `chars` reads from a checkpoint `from` at row
+/// `row`, wrapped at `width`, into `out`.
+fn wrap_rows(
+    width: u16,
+    from: Mark,
+    mut row: u32,
+    rows: Range<u32>,
+    chars: impl FnOnce(Mark, &mut dyn FnMut(Mark, char) -> Flow),
+    out: &mut Vec<Row>,
+) {
+    let mut wrapper = Wrapper::new(width, from.shown);
+    let mut start = from;
+    let mut end = from.shown;
+    chars(from, &mut |at, c| {
+        if row >= rows.end {
+            return Flow::Stop;
+        }
+        end = at.shown + c.len_utf8();
+        if let Some(closed) = wrapper.feed(at, at.shown, c) {
+            if rows.contains(&row) {
+                out.push(Row {
+                    span: closed.span,
+                    from: start,
+                });
+            }
+            row += 1;
+            start = closed.next.unwrap_or_else(|| at.next_row(c));
+        }
+        Flow::More
+    });
+    if rows.contains(&row) {
+        out.push(Row {
+            span: wrapper.finish(end),
+            from: start,
+        });
+    }
+}
+
+/// The rows `text` shows at `width`, made as an entry's are, into `out` (cleared first).
+#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
+pub(crate) fn text_rows(text: &str, width: u16, out: &mut Vec<Row>) {
+    out.clear();
+    wrap_rows(
+        width,
+        Mark::default(),
+        0,
+        0..u32::MAX,
+        |from, each| text_chars(text, from, each),
+        out,
+    );
+}
+
+/// Hands each character `row` of `text` shows to `put`, with the offset in
+/// `text` of the character it is shown for, until `put` says stop.
+#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
+pub(crate) fn draw_text(text: &str, row: &Row, put: &mut dyn FnMut(usize, char) -> Flow) {
+    let end = row.span.end;
+    text_chars(text, row.from, &mut |at, c| {
+        if at.shown >= end {
+            return Flow::Stop;
+        }
+        put(at.source, c)
+    });
 }
 
 /// Hands on the text entry `id` shows, in pieces, until `to` says stop.
@@ -146,6 +227,19 @@ pub(crate) fn shown(
 pub(crate) struct Row {
     pub span: RowSpan,
     from: Mark,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's input rows"))]
+impl Row {
+    /// The offset in the source text of the character the row starts in.
+    pub(crate) fn source(&self) -> usize {
+        self.from.source
+    }
+
+    /// Whether the row starts inside the piece of that character.
+    pub(crate) fn mid_piece(&self) -> bool {
+        self.from.skip > 0
+    }
 }
 
 struct WrapIndex {
@@ -292,33 +386,15 @@ impl Page {
         else {
             return;
         };
-        let mut row = checkpoint as u32 * CHECKPOINT_ROWS;
-        let mut wrapper = Wrapper::new(width, from.shown);
-        let mut start = from;
-        let mut end = from.shown;
-        chars_from(&self.store, &self.words, id, from, &mut |at, c| {
-            if row >= rows.end {
-                return Flow::Stop;
-            }
-            end = at.shown + c.len_utf8();
-            if let Some(closed) = wrapper.feed(at, at.shown, c) {
-                if rows.contains(&row) {
-                    out.push(Row {
-                        span: closed.span,
-                        from: start,
-                    });
-                }
-                row += 1;
-                start = closed.next.unwrap_or_else(|| at.next_row(c));
-            }
-            Flow::More
-        });
-        if rows.contains(&row) {
-            out.push(Row {
-                span: wrapper.finish(end),
-                from: start,
-            });
-        }
+        let (store, words) = (&self.store, &self.words);
+        wrap_rows(
+            width,
+            from,
+            checkpoint as u32 * CHECKPOINT_ROWS,
+            rows,
+            |from, each| chars_from(store, words, id, from, each),
+            out,
+        );
     }
 
     /// Hands the characters of `row` of `id` to `put`, until it says stop.
