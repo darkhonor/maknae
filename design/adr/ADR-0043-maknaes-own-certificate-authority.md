@@ -44,7 +44,7 @@ Vault still has a job: it holds people's and agents' provider keys and forge cre
    The root key is read only by `maknae first-start` and `maknae ca renew`, run as root. It is never in the daemon.
 
 3. **First start makes what is missing, and only that.** `sudo maknae first-start` runs at boot from `maknae-first-start.service` (`Type=oneshot`, `RemainAfterExit=yes`, `After=tpm2.target`), which each unit that reads what it makes `Requires=` and follows: `maknaed`, `maknae-egress`, `maknae-proxy`, `maknae-agent@`, an agent's helper `maknae-launch@` and the two runners. The socket units, the sync-back job, the agent fence and a person's helper (a user unit) do not. On macOS the LaunchDaemon `io.maknae.first-start` runs it at load, and the package's postinstall bootstraps that job.
-   - It refuses a caller that is not root, and takes a lock on `/etc/maknae` so that it never runs beside another first start or a `ca renew`.
+   - It refuses a caller that is not root, and takes a lock on `/etc/maknae` so that it never runs beside another first start, a `ca renew` or an `enroll --rotate-seal-key`.
    - With no root key it makes the whole CA. With the root in place and an issuer's key missing, it makes a new issuer under the existing root and writes its certificate over the old one in place. A CA key present without its certificate is refused, and nothing is written.
    - It makes the Egress Daemon's sealing key pair when none is in place, and the identity key of each fixed component (decision 4).
    - It writes the posture marker `/etc/maknae/private/posture.yaml`, which names the issuer key's custody (`tpm2` or `keychain`).
