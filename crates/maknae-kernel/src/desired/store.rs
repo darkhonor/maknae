@@ -7,7 +7,7 @@ use std::sync::Weak;
 use maknae_config::AgentId;
 use maknae_graph::control::{
     AckedEntry, Cause, ComponentState, ControlLayer, CutEntry, IncidentEntry, NoticeEntry,
-    PersonStop,
+    PersonStop, Revoked,
 };
 use maknae_proto::desired::{AgentResource, Resource, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
@@ -80,7 +80,7 @@ pub(crate) struct Loaded {
     pub(crate) acked: BTreeMap<AgentId, Vec<StoredRun>>,
     pub(crate) notices: BTreeMap<u64, Notice>,
     pub(crate) incidents: BTreeMap<u64, Incident>,
-    pub(crate) revoked: BTreeMap<Vec<u8>, u64>,
+    pub(crate) revoked: BTreeMap<Vec<u8>, Revoked>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -818,7 +818,14 @@ mod tests {
             backlog: Backlog([(Component::Egress, hobi.clone())].into()),
             ordinal: 9,
             generations: 11,
-            revoked: [(vec![0x5a; 16], 1_767_000_000)].into(),
+            revoked: [(
+                vec![0x5a; 16],
+                Revoked {
+                    at: 1_766_000_000,
+                    until: 1_767_000_000,
+                },
+            )]
+            .into(),
             work: [(
                 1000,
                 PersonEntry {

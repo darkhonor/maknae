@@ -21441,7 +21441,8 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let _g = env_lock();
         let d = fixture("revoked-stored");
         let _ = boot(&d);
-        let until = crate::desired::wall_ms() / 1000 + 3600;
+        let before = crate::desired::wall_ms() / 1000;
+        let until = before + 3600;
         let writer = |m: MergedBoot| {
             crate::graph_writer::GraphWriter::new(
                 m.booted.dir,
@@ -21460,7 +21461,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 },
             )
         };
-        {
+        let revoked = {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let first = writer(stored_at(&d));
             let (control, committer) = first.control();
@@ -21469,11 +21470,20 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             desired.revoke(vec![0x3c; 16], until, crate::desired::Initiator::Person);
             desired.save().unwrap();
             committing.abort();
-        }
-        assert_eq!(stored_control(&d).revoked, [(vec![0x3c; 16], until)].into());
+            desired.revoked()
+        };
+        let [(serial, listed)] = &revoked[..] else {
+            panic!("{revoked:?}");
+        };
+        assert_eq!((serial, listed.until), (&vec![0x3c; 16], until));
+        assert!((before..=crate::desired::wall_ms() / 1000).contains(&listed.at));
+        assert_eq!(
+            stored_control(&d).revoked,
+            revoked.iter().cloned().collect()
+        );
         let next = writer(stored_at(&d));
         let desired = open_control(Box::new(next.control().0)).unwrap();
-        assert_eq!(desired.revoked(), [(vec![0x3c; 16], until)]);
+        assert_eq!(desired.revoked(), revoked);
     }
 
     static FOUND_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =

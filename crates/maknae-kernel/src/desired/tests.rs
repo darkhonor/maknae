@@ -3480,20 +3480,29 @@ fn now_secs() -> u64 {
     wall_ms() / 1000
 }
 
+fn listed(at: u64, until: u64) -> Revoked {
+    Revoked { at, until }
+}
+
 #[test]
 fn a_revocation_is_committed_by_its_initiator_and_read_back_by_the_next_kernel_run() {
     let (mem, d) = fresh();
-    let until = now_secs() + 3600;
+    let before = now_secs();
+    let until = before + 3600;
     d.revoke(serial(0x0a), until, Initiator::Person);
     d.save().unwrap();
     d.revoke(serial(0x0b), until + 1, Initiator::Kernel);
     d.save().unwrap();
+    let after = now_secs();
     assert_eq!(mem.commits(), [Initiator::Person, Initiator::Kernel]);
+    let revoked = d.revoked();
+    let ends: Vec<_> = revoked.iter().map(|(s, r)| (s.clone(), r.until)).collect();
+    assert_eq!(ends, [(serial(0x0a), until), (serial(0x0b), until + 1)]);
+    assert!(revoked
+        .iter()
+        .all(|(_, r)| (before..=after).contains(&r.at)));
     let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
-    assert_eq!(
-        next.revoked(),
-        [(serial(0x0a), until), (serial(0x0b), until + 1)]
-    );
+    assert_eq!(next.revoked(), revoked);
 }
 
 #[test]
@@ -3501,14 +3510,15 @@ fn a_serial_past_its_time_leaves_at_the_next_revocation() {
     let (mem, d) = fresh();
     d.revoke_at(serial(1), 100, Initiator::Kernel, 40);
     d.revoke_at(serial(2), 101, Initiator::Kernel, 100);
-    assert_eq!(d.revoked(), [(serial(1), 100), (serial(2), 101)]);
-    d.revoke_at(serial(3), 500, Initiator::Kernel, 101);
-    assert_eq!(d.revoked(), [(serial(2), 101), (serial(3), 500)]);
-    d.save().unwrap();
     assert_eq!(
-        mem.layer().revoked,
-        [(serial(2), 101), (serial(3), 500)].into()
+        d.revoked(),
+        [(serial(1), listed(40, 100)), (serial(2), listed(100, 101))]
     );
+    d.revoke_at(serial(3), 500, Initiator::Kernel, 101);
+    let kept = [(serial(2), listed(100, 101)), (serial(3), listed(101, 500))];
+    assert_eq!(d.revoked(), kept);
+    d.save().unwrap();
+    assert_eq!(mem.layer().revoked, kept.into());
 }
 
 #[test]
@@ -3517,12 +3527,29 @@ fn a_revocation_judges_the_stored_serials_by_the_clock() {
     let now = now_secs();
     d.revoke(serial(1), now - 10, Initiator::Person);
     d.revoke(serial(2), now + 3600, Initiator::Person);
-    assert_eq!(d.revoked(), [(serial(2), now + 3600)]);
+    let ends: Vec<_> = d.revoked().into_iter().map(|(s, r)| (s, r.until)).collect();
+    assert_eq!(ends, [(serial(2), now + 3600)]);
+}
+
+#[test]
+fn a_serial_revoked_twice_keeps_its_first_time_and_the_later_end() {
+    let (mem, d) = fresh();
+    let end = now_secs() + 3600;
+    d.revoke_at(serial(1), end, Initiator::Kernel, 100);
+    d.revoke_at(serial(1), end + 100, Initiator::Person, 200);
+    assert_eq!(d.revoked(), [(serial(1), listed(100, end + 100))]);
+    d.revoke_at(serial(1), end + 50, Initiator::Kernel, 300);
+    assert_eq!(d.revoked(), [(serial(1), listed(100, end + 100))]);
+    d.save().unwrap();
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    next.revoke(serial(1), end, Initiator::Person);
+    assert_eq!(next.revoked(), [(serial(1), listed(100, end + 100))]);
 }
 
 #[test]
 fn a_serial_past_its_time_leaves_at_the_next_boot() {
-    let (past, later) = (now_secs() - 10, now_secs() + 3600);
+    let past = listed(1, now_secs() - 10);
+    let later = listed(2, now_secs() + 3600);
     let layer = maknae_graph::control::ControlLayer {
         revoked: [(serial(1), past), (serial(2), later)].into(),
         ..Default::default()

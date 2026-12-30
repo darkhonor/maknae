@@ -32,6 +32,7 @@ const ATTR_SESSION: &str = "session";
 const ATTR_SEQ: &str = "seq";
 const ATTR_RECORDED: &str = "recorded";
 const ATTR_UNTIL: &str = "until";
+const ATTR_AT: &str = "at";
 const SESSION_DOWN: &str = "down";
 
 /// What ended a cut run, as the graph stores it.
@@ -189,6 +190,13 @@ pub struct PersonStop {
     pub owed: BTreeSet<String>,
 }
 
+/// When a certificate serial was revoked, and the last second it is listed, in unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revoked {
+    pub at: u64,
+    pub until: u64,
+}
+
 /// Components are keyed by name; every name a cut, a backlog entry or a person stop is
 /// owed by is one of them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -205,8 +213,8 @@ pub struct ControlLayer {
     pub notices: BTreeMap<u64, NoticeEntry>,
     /// Keyed by `(acting agent, who is contained)`.
     pub incidents: BTreeMap<(String, String), IncidentEntry>,
-    /// Each revoked certificate serial, with when it leaves the list, in unix seconds.
-    pub revoked: BTreeMap<Vec<u8>, u64>,
+    /// Keyed by certificate serial.
+    pub revoked: BTreeMap<Vec<u8>, Revoked>,
 }
 
 fn attrs<const N: usize>(pairs: [(&str, AttrValue); N]) -> Attrs {
@@ -363,8 +371,11 @@ pub(crate) fn build(
         let fields = with(fields, ATTR_COMPONENT, text(&incident.component));
         b = b.node(a.node(INCIDENT, entry_key(agent, contained), fields));
     }
-    for (serial, until) in &c.revoked {
-        let fields = attrs([(ATTR_UNTIL, AttrValue::U64(*until))]);
+    for (serial, revoked) in &c.revoked {
+        let fields = attrs([
+            (ATTR_AT, AttrValue::U64(revoked.at)),
+            (ATTR_UNTIL, AttrValue::U64(revoked.until)),
+        ]);
         b = b.node(a.node(REVOKED, hex(serial), fields));
     }
     Ok(b)
@@ -614,7 +625,11 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
     for n in g.nodes().iter().filter(|n| n.kind == REVOKED) {
         let serial =
             unhex_bytes(&n.key).ok_or(ambiguous(n, "a revoked serial keyed by no serial"))?;
-        layer.revoked.insert(serial, u64_attr(n, ATTR_UNTIL)?);
+        let revoked = Revoked {
+            at: u64_attr(n, ATTR_AT)?,
+            until: u64_attr(n, ATTR_UNTIL)?,
+        };
+        layer.revoked.insert(serial, revoked);
     }
     Ok(layer)
 }
@@ -801,8 +816,16 @@ mod tests {
             ]
             .map(|((agent, contained), i)| ((agent.to_string(), contained.to_string()), i))
             .into(),
-            revoked: [(vec![0x0a, 0xff], 1_760_259_200), (vec![0x00], u64::MAX)].into(),
+            revoked: [
+                (vec![0x0a, 0xff], listed(1_760_000_000, 1_760_259_200)),
+                (vec![0x00], listed(u64::MAX - 1, u64::MAX)),
+            ]
+            .into(),
         }
+    }
+
+    fn listed(at: u64, until: u64) -> Revoked {
+        Revoked { at, until }
     }
 
     fn order(i: u64) -> Order {
@@ -941,7 +964,11 @@ mod tests {
     fn revoked_serials_round_trip_through_the_graph() {
         let serial: Vec<u8> = (0x70..0x80).collect();
         let layer = ControlLayer {
-            revoked: [(serial, 1_760_259_200), (vec![0x00, 0x0f], u64::MAX)].into(),
+            revoked: [
+                (serial, listed(1_760_000_000, 1_760_259_200)),
+                (vec![0x00, 0x0f], listed(0, u64::MAX)),
+            ]
+            .into(),
             ..ControlLayer::default()
         };
         let g = graph(&layer).unwrap();
@@ -950,11 +977,17 @@ mod tests {
         assert_eq!(graph(&e.control).unwrap(), g);
         assert_eq!(
             node(&g, REVOKED, "707172737475767778797a7b7c7d7e7f").attrs,
-            attrs([("until", AttrValue::U64(1_760_259_200))])
+            attrs([
+                ("at", AttrValue::U64(1_760_000_000)),
+                ("until", AttrValue::U64(1_760_259_200)),
+            ])
         );
         assert_eq!(
             node(&g, REVOKED, "000f").attrs,
-            attrs([("until", AttrValue::U64(u64::MAX))])
+            attrs([
+                ("at", AttrValue::U64(0)),
+                ("until", AttrValue::U64(u64::MAX)),
+            ])
         );
     }
 
@@ -968,7 +1001,7 @@ mod tests {
         assert!(extract_graph(&bare).unwrap().control.revoked.is_empty());
 
         let one = ControlLayer {
-            revoked: [(vec![1], 2)].into(),
+            revoked: [(vec![1], listed(1, 2))].into(),
             ..ControlLayer::default()
         };
         let g = graph(&one).unwrap();
@@ -982,7 +1015,7 @@ mod tests {
     #[test]
     fn a_revoked_node_keyed_by_no_serial_or_holding_no_time_is_refused() {
         let layer = ControlLayer {
-            revoked: [(vec![0xab, 0xcd], 7)].into(),
+            revoked: [(vec![0xab, 0xcd], listed(3, 7))].into(),
             ..ControlLayer::default()
         };
         let g = graph(&layer).unwrap();
@@ -998,15 +1031,14 @@ mod tests {
             );
         }
         let id = node(&g, REVOKED, "abcd").id.0;
-        for v in [None, Some(AttrValue::Str("7".into()))] {
-            assert_eq!(
-                extract_graph(&with_attr(&g, REVOKED, "abcd", "until", v.clone())),
-                Err(IdentityError::ControlAttr {
-                    node: id,
-                    attr: "until"
-                }),
-                "{v:?}"
-            );
+        for attr in ["at", "until"] {
+            for v in [None, Some(AttrValue::Str("7".into()))] {
+                assert_eq!(
+                    extract_graph(&with_attr(&g, REVOKED, "abcd", attr, v.clone())),
+                    Err(IdentityError::ControlAttr { node: id, attr }),
+                    "{attr} {v:?}"
+                );
+            }
         }
     }
 

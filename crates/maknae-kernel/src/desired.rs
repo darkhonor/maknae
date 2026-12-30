@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use maknae_config::AgentId;
+use maknae_graph::control::Revoked;
 use maknae_proto::desired::{Ack, AgentResource, Applied, Resource, State, TaskRun};
 use maknae_proto::{TaskClose, TaskId};
 use maknae_vault::Audience;
@@ -469,8 +470,8 @@ struct Inner {
     /// Since when each agent was contained, as stored, until a pass has read the facts.
     contained_stored: BTreeMap<AgentId, u64>,
     incidents: BTreeMap<u64, notice::Incident>,
-    /// Each revoked certificate serial, with the last second it is listed.
-    revoked: BTreeMap<Vec<u8>, u64>,
+    /// Keyed by certificate serial.
+    revoked: BTreeMap<Vec<u8>, Revoked>,
 }
 
 impl Inner {
@@ -480,7 +481,7 @@ impl Inner {
 
     fn expire_revoked(&mut self, now: u64) {
         let before = self.revoked.len();
-        self.revoked.retain(|_, until| *until >= now);
+        self.revoked.retain(|_, r| r.until >= now);
         if self.revoked.len() != before {
             self.changed();
         }
@@ -1045,7 +1046,8 @@ impl Desired {
     }
 
     /// Lists `serial` until `until`, in unix seconds, and drops every serial whose time has
-    /// passed. Nothing is committed here.
+    /// passed. One already listed keeps its first time and the later end. Nothing is committed
+    /// here.
     pub fn revoke(&self, serial: Vec<u8>, until: u64, by: Initiator) {
         self.revoke_at(serial, until, by, wall_ms() / 1000);
     }
@@ -1053,7 +1055,11 @@ impl Desired {
     fn revoke_at(&self, serial: Vec<u8>, until: u64, by: Initiator, now: u64) {
         {
             let mut inner = self.lock();
-            inner.revoked.insert(serial, until);
+            let listed = inner
+                .revoked
+                .entry(serial)
+                .or_insert(Revoked { at: now, until });
+            listed.until = listed.until.max(until);
             inner.changed();
             inner.expire_revoked(now);
             match by {
@@ -1064,10 +1070,10 @@ impl Desired {
         self.unsaved.notify_one();
     }
 
-    /// Each revoked serial and the last second it is listed.
-    pub fn revoked(&self) -> Vec<(Vec<u8>, u64)> {
+    /// The revoked serials, in serial order.
+    pub fn revoked(&self) -> Vec<(Vec<u8>, Revoked)> {
         let inner = self.lock();
-        inner.revoked.iter().map(|(s, u)| (s.clone(), *u)).collect()
+        inner.revoked.iter().map(|(s, r)| (s.clone(), *r)).collect()
     }
 
     /// The components the kernel links. One dropped owes nothing any more and keeps its
