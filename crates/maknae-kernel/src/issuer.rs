@@ -20,9 +20,11 @@ const HELD_PAST_END: u64 = crate::desired::REVOKED_KEPT_SECS;
 /// many unexpired is refused another.
 pub(crate) const LEAVES_PER_NAME: usize = 256;
 
-/// Why a leaf was not issued: it could not be signed, or its record was not appended.
+/// Why a leaf was not issued: its name holds its bound of unexpired leaves, it could not be
+/// signed, or its record was not appended.
 #[derive(Debug)]
 pub(crate) enum Withheld {
+    LeafLimit,
     Signing(CaError),
     Record(VaultError),
 }
@@ -38,6 +40,8 @@ pub(crate) struct KernelIssuer {
     issuer: Issuer,
     deployment_id: String,
     held: Mutex<BTreeMap<String, Vec<Held>>>,
+    #[cfg(test)]
+    holding: Mutex<Option<(Arc<tokio::sync::Barrier>, usize)>>,
 }
 
 impl KernelIssuer {
@@ -72,6 +76,8 @@ impl KernelIssuer {
             issuer,
             deployment_id: deployment_id.to_string(),
             held: Mutex::default(),
+            #[cfg(test)]
+            holding: Mutex::new(None),
         }))
     }
 
@@ -79,37 +85,72 @@ impl KernelIssuer {
         self.issuer.certificate_der()
     }
 
-    /// `subject`'s leaf for `public_key`, signed at `now` for its lifetime, and held.
+    /// The next `calls` issues wait for each other just before they sign.
+    #[cfg(test)]
+    pub(crate) fn hold_signings(&self, calls: usize) {
+        *self.holding.lock().unwrap() = Some((Arc::new(tokio::sync::Barrier::new(calls)), calls));
+    }
+
+    #[cfg(test)]
+    fn held_signing(&self) -> Option<Arc<tokio::sync::Barrier>> {
+        let mut holding = self.holding.lock().unwrap();
+        let barrier = holding.as_ref().map(|(barrier, _)| Arc::clone(barrier));
+        if let Some((_, left)) = holding.as_mut() {
+            *left -= 1;
+            if *left == 0 {
+                *holding = None;
+            }
+        }
+        barrier
+    }
+
+    /// `subject`'s leaf for `public_key`, signed at `now` for its lifetime, and held; counted
+    /// against its name's bound in the same step. Room past the bound is made from the oldest
+    /// ended leaves first, so an agent's or helper's unexpired leaf is never dropped.
     pub(crate) fn sign(
         &self,
         subject: &PlaneSubject,
         public_key: &[u8],
         now: u64,
-    ) -> Result<Signed, CaError> {
+    ) -> Result<Signed, Withheld> {
         let validity = Validity::from_now(now, leaf_lifetime(subject).as_secs());
-        let signed = self.issuer.sign_leaf(&Leaf {
-            public_key,
-            uri: &subject.san(&self.deployment_id),
-            validity,
-        })?;
         let mut held = self.leaves();
         held.retain(|_, leaves| {
             leaves.retain(|leaf| leaf.not_after.saturating_add(HELD_PAST_END) >= now);
             !leaves.is_empty()
         });
-        let leaves = held
-            .entry(subject.identity_name().into_owned())
-            .or_default();
+        let name = subject.identity_name();
+        let unexpired = held.get(&*name).map_or(0, |leaves| {
+            leaves.iter().filter(|l| l.not_after >= now).count()
+        });
+        if !crate::issue_socket::within_bound(subject, unexpired) {
+            return Err(Withheld::LeafLimit);
+        }
+        let signed = self
+            .issuer
+            .sign_leaf(&Leaf {
+                public_key,
+                uri: &subject.san(&self.deployment_id),
+                validity,
+            })
+            .map_err(Withheld::Signing)?;
+        let leaves = held.entry(name.into_owned()).or_default();
         leaves.push(Held {
             serial: signed.serial.clone(),
             not_after: validity.not_after,
         });
-        let over = leaves.len().saturating_sub(LEAVES_PER_NAME);
+        let mut over = leaves.len().saturating_sub(LEAVES_PER_NAME);
+        leaves.retain(|leaf| {
+            let ended = over > 0 && leaf.not_after < now;
+            over -= usize::from(ended);
+            !ended
+        });
         leaves.drain(..over);
         Ok(signed)
     }
 
     /// The leaves held for `name` that have not ended by `now`, oldest first.
+    #[cfg(test)]
     pub(crate) fn held(&self, name: &str, now: u64) -> Vec<Held> {
         self.leaves()
             .get(name)
@@ -275,9 +316,11 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
         now: u64,
         still: impl FnOnce() -> bool,
     ) -> Result<Option<Vec<u8>>, Withheld> {
-        let signed = issuer
-            .sign(subject, public_key, now)
-            .map_err(Withheld::Signing)?;
+        #[cfg(test)]
+        if let Some(barrier) = issuer.held_signing() {
+            barrier.wait().await;
+        }
+        let signed = issuer.sign(subject, public_key, now)?;
         let name = subject.identity_name();
         if !still() {
             issuer.discard(&name, &signed.serial);
@@ -324,6 +367,9 @@ impl<E: AuditEmit + Send + Sync + 'static> LeafSource for KernelLeaves<E> {
                 )
                 .await
                 .map_err(|withheld| match withheld {
+                    Withheld::LeafLimit => {
+                        VaultError::Issue("the kernel's own leaves are at their bound".into())
+                    }
                     Withheld::Signing(e) => VaultError::Issue(e.to_string()),
                     Withheld::Record(e) => e,
                 })?
@@ -657,6 +703,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             [kept]
         );
+    }
+
+    #[test]
+    fn an_unexpired_agent_leaf_is_never_dropped_for_the_bound_and_an_ended_one_goes_first() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        let hobi = PlaneSubject::Agent(AgentId::parse("hobi").unwrap());
+        let key = identity_key();
+        let live = issuer.sign(&hobi, &key, now).unwrap().serial;
+        let ended = issuer.sign(&hobi, &key, now - 10).unwrap().serial;
+        let at = now + 3_595;
+        for _ in 0..LEAVES_PER_NAME - 2 {
+            issuer.sign(&hobi, &key, at).unwrap();
+        }
+        assert_eq!(
+            issuer.held("maknae-agent-hobi", at).len(),
+            LEAVES_PER_NAME - 1
+        );
+        let last = issuer.sign(&hobi, &key, at).unwrap().serial;
+        assert_eq!(
+            issuer.held_as(&live),
+            Some(("maknae-agent-hobi".to_string(), now + 3_600)),
+            "an unexpired leaf is still known"
+        );
+        assert_eq!(issuer.held_as(&ended), None, "the ended leaf made the room");
+        assert!(issuer.held_as(&last).is_some());
+        assert_eq!(issuer.held("maknae-agent-hobi", at).len(), LEAVES_PER_NAME);
     }
 
     #[test]

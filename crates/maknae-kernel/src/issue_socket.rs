@@ -468,9 +468,6 @@ async fn issue<E: AuditEmit + Send + Sync>(
 ) -> Result<Vec<u8>, Option<Refusal>> {
     let now = crate::run::unix_now();
     let name = subject.identity_name();
-    if !within_bound(subject, issuing.issuer.held(&name, now).len()) {
-        return Err(Some(Refusal::LeafLimit));
-    }
     let leaf = issuing
         .trail
         .issue_unless(&issuing.issuer, subject, key, peer.uid, now, || {
@@ -481,6 +478,7 @@ async fn issue<E: AuditEmit + Send + Sync>(
     match leaf {
         Ok(Some(leaf)) => Ok(leaf),
         Ok(None) => Err(Some(Refusal::NotEnrolled)),
+        Err(Withheld::LeafLimit) => Err(Some(Refusal::LeafLimit)),
         Err(Withheld::Signing(e)) => {
             eprintln!(
                 "maknaed: issue socket: {name}'s leaf for uid {} could not be signed: {e}",
@@ -1745,6 +1743,56 @@ mod tests {
         s.issuer.sign(&egress(), &spare, now).unwrap();
         let member = component(&s, egress(), s.keys.register(&egress()));
         member.mint().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_requests_for_one_name_at_one_below_the_limit_give_one_leaf_and_one_leaf_limit() {
+        let trail = Trail::new();
+        let view = FixedEnrollment([(hobi(), me())].into());
+        let accounts = Accounts {
+            runners: NO_UID,
+            egress: None,
+            proxy: None,
+        };
+        let s = serving(accounts, view, &trail, uid_only).await;
+        let agent = PlaneSubject::Agent(hobi());
+        let now = crate::run::unix_now();
+        let spare =
+            maknae_vault::identity_public_from_hex(&IdentityKey::generate().unwrap().public_hex())
+                .unwrap();
+        for _ in 0..LEAVES_PER_NAME - 1 {
+            s.issuer.sign(&agent, &spare, now).unwrap();
+        }
+        let key = s.keys.register(&agent);
+        let twin = IdentityKey::from_pkcs8(&key.to_pkcs8().unwrap()).unwrap();
+        let (one, other) = (
+            component(&s, agent.clone(), key),
+            component(&s, agent.clone(), twin),
+        );
+        s.issuer.hold_signings(2);
+        let (one, other) = within(async { tokio::join!(one.mint(), other.mint()) }).await;
+        assert_eq!(
+            usize::from(one.is_ok()) + usize::from(other.is_ok()),
+            1,
+            "one leaf and one refusal"
+        );
+        assert_eq!(
+            s.issuer.held(&agent.identity_name(), now).len(),
+            LEAVES_PER_NAME
+        );
+        let outcomes: Vec<(String, String)> = trail
+            .issues()
+            .into_iter()
+            .map(|r| (r.outcome.result, r.outcome.reason))
+            .collect();
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(
+            outcomes.contains(&(
+                "deny".to_string(),
+                "refused: leaf-limit; no peer context".to_string()
+            )),
+            "{outcomes:?}"
+        );
     }
 
     /// Enrolls hobi at `uid` for the first enrollment check of his name and for none after,
