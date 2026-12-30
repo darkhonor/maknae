@@ -1020,7 +1020,11 @@ why = "#170: module declarations only; the chain logic is chain.rs (T1)"
 
 [[t3]]
 path = "bins/maknae/src/tasking/mod.rs"
-why = "#630: module declarations only; the task book, parser and text are its submodules (T1)"
+why = "#630: module declarations only; the task book, parser, text and session are its submodules (T1)"
+
+[[t3]]
+path = "bins/maknae/src/tasking/book_tests.rs"
+why = "#885: the task book's tests through Session, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
 path = "crates/maknae-kernel/src/lib.rs"

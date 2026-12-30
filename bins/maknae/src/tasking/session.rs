@@ -84,6 +84,21 @@ impl Session {
         self.book.stopped()
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> bool {
+        self.book.in_flight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unanswered(&self) -> usize {
+        self.book.unanswered()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.book.queued()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.book.busy()
     }

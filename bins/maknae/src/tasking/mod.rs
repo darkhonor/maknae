@@ -2,6 +2,8 @@
 //! the session's fixed text. The `maknae` binary supplies the tasker client
 //! and the terminal.
 pub mod book;
+#[cfg(test)]
+mod book_tests;
 pub mod commands;
 pub mod session;
 pub mod text;
