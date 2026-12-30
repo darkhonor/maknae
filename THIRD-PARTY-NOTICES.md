@@ -15,6 +15,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | crate | version | license expression |
 |---|---|---|
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
+| allocator-api2 | 0.2.22 | MIT OR Apache-2.0 |
 | anstream | 1.0.0 | MIT OR Apache-2.0 |
 | anstyle | 1.0.14 | MIT OR Apache-2.0 |
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 |
@@ -36,6 +37,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | bindgen | 0.73.0 | BSD-3-Clause |
 | bitflags | 2.13.1 | MIT OR Apache-2.0 |
 | bytes | 1.12.2 | MIT |
+| castaway | 0.2.4 | MIT |
 | cc | 1.4.2 | MIT OR Apache-2.0 |
 | cexpr | 0.6.0 | Apache-2.0 OR MIT |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 |
@@ -50,13 +52,17 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 |
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
+| compact_str | 0.9.1 | MIT |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | crypto-profile | 0.10.3 | MIT OR Apache-2.0 |
 | crypto-profile-awslc4 | 0.10.3 | MIT OR Apache-2.0 |
 | darling | 0.20.11 | MIT |
+| darling | 0.24.1 | MIT |
 | darling_core | 0.20.11 | MIT |
+| darling_core | 0.24.1 | MIT |
 | darling_macro | 0.20.11 | MIT |
+| darling_macro | 0.24.1 | MIT |
 | data-encoding | 2.11.1 | MIT |
 | der-parser | 10.0.0 | MIT OR Apache-2.0 |
 | deranged | 0.5.8 | MIT OR Apache-2.0 |
@@ -65,7 +71,9 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | derive_builder_macro | 0.20.2 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
+| either | 1.19.0 | MIT OR Apache-2.0 |
 | encoding_rs | 0.8.35 | Apache-2.0 OR MIT OR BSD-3-Clause |
+| equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | errno | 0.3.14 | MIT OR Apache-2.0 |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | find-msvc-tools | 0.1.10 | MIT OR Apache-2.0 |
@@ -103,17 +111,23 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | ident_case | 1.0.1 | MIT OR Apache-2.0 |
 | idna | 1.1.0 | MIT OR Apache-2.0 |
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT |
+| indoc | 2.0.9 | MIT OR Apache-2.0 |
+| instability | 0.3.14 | MIT |
 | ipnet | 2.12.1 | MIT OR Apache-2.0 |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
+| itertools | 0.14.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.18 | MIT OR Apache-2.0 |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 |
+| kasuari | 0.4.13 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.0 | MIT OR Apache-2.0 |
 | libc | 0.2.192 | MIT OR Apache-2.0 |
 | libloading | 0.8.9 | ISC |
+| line-clipping | 0.3.9 | MIT OR Apache-2.0 |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | listenfd | 1.0.2 | Apache-2.0 |
 | litemap | 0.8.2 | Unicode-3.0 |
 | log | 0.4.33 | MIT OR Apache-2.0 |
+| lru | 0.18.5 | MIT |
 | maknae | 0.0.0 | Apache-2.0 |
 | maknae-agent | 0.0.0 | Apache-2.0 |
 | maknae-agentd | 0.0.0 | Apache-2.0 |
@@ -175,6 +189,9 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | prettyplease | 0.3.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
+| ratatui | 0.30.2 | MIT |
+| ratatui-core | 0.1.2 | MIT |
+| ratatui-widgets | 0.3.2 | MIT |
 | rcgen | 0.14.10 | MIT OR Apache-2.0 |
 | regex | 1.13.2 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
@@ -207,7 +224,10 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | smallvec | 1.15.2 | MIT OR Apache-2.0 |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
+| static_assertions | 1.1.0 | MIT OR Apache-2.0 |
 | strsim | 0.11.1 | MIT |
+| strum | 0.28.0 | MIT |
+| strum_macros | 0.28.0 | MIT |
 | subtle | 2.6.1 | BSD-3-Clause |
 | syn | 1.0.109 | MIT OR Apache-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
@@ -237,6 +257,8 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | tracing-core | 0.1.36 | MIT |
 | try-lock | 0.2.5 | MIT |
 | unicode-ident | 1.0.24 | MIT OR Apache-2.0 OR Unicode-3.0 |
+| unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
+| unicode-truncate | 2.0.1 | MIT OR Apache-2.0 |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | unicode-xid | 0.2.6 | MIT OR Apache-2.0 |
 | untrusted | 0.7.1 | ISC |
