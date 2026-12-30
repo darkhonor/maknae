@@ -31,8 +31,8 @@ pub fn generate_plane_csr(
     let key =
         maknae_crypto::tls::CertificateKey::generate(maknae_crypto::policy()?, plane_key.into())?;
     let csr_pem = maknae_crypto::csr::generate_csr(&key, &params)?;
-    // Fail-closed self-check via the T1 shape predicate (never hand Vault a CSR whose
-    // shape we did not intend). The reject path is proven by csr.rs's negative tests.
+    // Fail-closed self-check via the T1 shape predicate (never send a CSR whose shape we
+    // did not intend). The reject path is proven by csr.rs's negative tests.
     if !csr_matches_plane_shape(&csr_pem, &want, plane_key) {
         return Err(VaultError::CsrGen(
             "generated CSR failed its shape self-check (subject/SAN/key algorithm)".to_string(),

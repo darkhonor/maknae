@@ -3,7 +3,8 @@
 //! (leaf rotation), `next_wake` (earliest-deadline sleep) and `retry_deadline`
 //! (RetryAction → next single-attempt deadline) — live in `supervisor.rs` (T1, pure,
 //! mutation-tested to 0-missed); this module is the I/O loop that consults them and
-//! calls back into `PlaneClient`/`SupervisorCtx` for the actual Vault work. Excluded
+//! calls back into `SupervisorCtx` (a `PlaneClient`'s leaf) or a `SecretsLogin` (a Vault
+//! token) for the actual work. Excluded
 //! from mutation testing (`.cargo/mutants.toml`) — it is a driver, not a decision; the
 //! decisions it drives ARE mutation-tested.
 //!
@@ -22,9 +23,11 @@
 use crate::auth::LoginRefusal;
 use crate::client::{PlaneClient, SupervisorCtx};
 use crate::error::VaultError;
+use crate::secrets_login::SecretsLogin;
 use crate::supervisor::{
     leaf_rotate_deadline, next_wake, retry_action, retry_deadline, rotate_now,
 };
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -37,31 +40,15 @@ fn token_renew_after(lease_secs: u64) -> u64 {
 }
 
 impl PlaneClient {
-    /// Spawn the background credential-supervisor loop on a SHARED handle (not
-    /// `&mut self`, so serving, renewal, and rotation all proceed concurrently).
-    /// **MUST be called after a successful `mint()`** — there is no token to renew
-    /// before minting; a zero lease fails closed immediately rather than guessing an
-    /// interval (mirrors the removed `spawn_renewal`, which this replaces).
+    /// Spawn the background leaf supervisor on a SHARED handle (not `&mut self`, so
+    /// serving and rotation proceed concurrently). **MUST be called after a successful
+    /// `mint()`**: with no leaf held it fails closed at once.
     ///
-    /// Two INDEPENDENTLY-scheduled responsibilities, both driven by the T1 pure
-    /// decisions in `supervisor.rs` (ADR-0018 Decision 3), each attempted at most ONCE
-    /// per wake so neither can starve the other:
-    ///
-    /// - **Token renewal.** When its own deadline (~2/3 of the current lease) is due,
-    ///   attempt `renew_self` ONCE. On success the lease + next deadline recompute from
-    ///   the fresh lease; on a transient failure `retry_action` → `retry_deadline`
-    ///   re-arms the renewal deadline to a sooner wake (identity left intact — a Vault
-    ///   blip is absorbed). A renewal capped below the previous lease, a zero lease, or
-    ///   an exhausted budget logs in again with the standing SecretID; a failed login
-    ///   retries on the capped backoff. Renewal is attempted WHENEVER its deadline is
-    ///   due, regardless of rotation state.
-    /// - **Leaf rotation.** Independently tracks leaf age off the ACTUAL issued
-    ///   validity window (`SupervisorCtx::leaf_age_and_ttl_secs`); once
-    ///   `leaf_rotate_deadline` is due, attempt `rotate_leaf()` ONCE on the still-valid
-    ///   token. A rotation failure does NOT loop inline: `retry_action` →
-    ///   `retry_deadline` re-arms the rotation deadline to a sooner wake and control
-    ///   returns to the loop (so a due renewal is still attempted); sustained failure
-    ///   past the leaf's own remaining validity fails closed.
+    /// The leaf's age is tracked off its ACTUAL issued validity window
+    /// (`SupervisorCtx::leaf_age_and_ttl_secs`); once `leaf_rotate_deadline` is due,
+    /// `rotate_leaf()` is attempted ONCE. A failure re-arms the rotation deadline through
+    /// `retry_action` → `retry_deadline`; sustained failure past the leaf's own remaining
+    /// validity fails closed.
     ///
     /// The handle resolves to `RenewalExpired` when the leaf cannot be kept; at that
     /// point the shared identity is CLEARED (`SupervisorCtx::expire_now`) so
@@ -73,55 +60,104 @@ impl PlaneClient {
     }
 }
 
+impl SecretsLogin {
+    /// Spawn the background token supervisor. **MUST be called after a successful
+    /// `log_in()`**: with no lease it fails closed at once.
+    ///
+    /// When its deadline (~2/3 of the current lease) is due, `renew_self` is attempted
+    /// ONCE. On success the lease and next deadline recompute from the fresh lease; on a
+    /// transient failure `retry_action` → `retry_deadline` re-arms the renewal to a
+    /// sooner wake. A renewal capped below the previous lease, a zero lease, or an
+    /// exhausted budget logs in again with the standing SecretID, and the token it
+    /// replaced is revoked, retried until Vault confirms it. The handle resolves to
+    /// `RenewalExpired` when Vault denies the login once the token has lapsed.
+    pub fn spawn_supervisor(self: &Arc<Self>) -> tokio::task::JoinHandle<VaultError> {
+        let login = Arc::clone(self);
+        tokio::spawn(async move { supervisor_loop(login).await })
+    }
+}
+
 /// Seam so the FULL supervisor loop (both token renewal AND leaf rotation) is
-/// unit-testable without a live Vault. `SupervisorCtx` (Vault-backed) is the real
-/// implementation used by `spawn_supervisor`; tests substitute a fake that tracks call
-/// counts instead of talking to Vault — letting a test drive a persistently-failing
+/// unit-testable without a live Vault. A `PlaneClient` keeps a leaf and a `SecretsLogin`
+/// a token, so each real driver answers for one side alone; tests substitute a fake that
+/// drives both and tracks call counts — letting a test drive a persistently-failing
 /// rotation and assert a due token renewal is STILL attempted on its own deadline.
 trait SupervisorDriver {
-    /// False for a client with no token: only its leaf is kept.
+    /// False for a driver with no token: only its leaf is kept.
     fn renews_a_token(&self) -> bool;
-    /// The last-known token lease (seconds); 0 before the first mint.
+    /// The last-known token lease (seconds); 0 before the first login.
     fn current_lease_secs(&self) -> u64;
     /// `(leaf_age_secs, leaf_ttl_secs)` off the current leaf's ACTUAL issued
-    /// validity window — `rotate_now`/`leaf_rotate_deadline`'s inputs.
+    /// validity window — `rotate_now`/`leaf_rotate_deadline`'s inputs; `(0, 0)` with no
+    /// leaf to keep.
     fn leaf_age_and_ttl_secs(&self) -> (u64, u64);
     /// One token-renewal attempt on the current token; returns the fresh lease.
     async fn renew_token_once(&self) -> Result<u64, VaultError>;
-    /// Re-mint the leaf on the current token.
+    /// A fresh leaf.
     async fn rotate_leaf(&self) -> Result<(), VaultError>;
     /// A fresh AppRole login; returns its lease.
     async fn log_in_again(&self) -> Result<u64, LoginRefusal>;
     /// Revokes the tokens logins replaced; true once none is left.
     async fn revoke_superseded(&self) -> bool;
-    /// Fail-closed retirement (clears the shared identity).
+    /// Fail-closed retirement of what the driver keeps.
     fn expire_now(&self) -> VaultError;
+}
+
+fn no_token() -> VaultError {
+    VaultError::Renew("a plane client holds no Vault token".into())
 }
 
 impl SupervisorDriver for SupervisorCtx {
     fn renews_a_token(&self) -> bool {
-        SupervisorCtx::renews_a_token(self)
+        false
     }
     fn current_lease_secs(&self) -> u64 {
-        SupervisorCtx::current_lease_secs(self)
+        0
     }
     fn leaf_age_and_ttl_secs(&self) -> (u64, u64) {
         SupervisorCtx::leaf_age_and_ttl_secs(self)
     }
     async fn renew_token_once(&self) -> Result<u64, VaultError> {
-        SupervisorCtx::renew_token_once(self).await
+        Err(no_token())
     }
     async fn rotate_leaf(&self) -> Result<(), VaultError> {
-        SupervisorCtx::rotate_leaf(self).await
+        self.issue().await.map(drop)
     }
     async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
-        SupervisorCtx::log_in_again(self).await
+        Err(LoginRefusal::Refused(no_token()))
     }
     async fn revoke_superseded(&self) -> bool {
-        SupervisorCtx::revoke_superseded(self).await
+        true
     }
     fn expire_now(&self) -> VaultError {
         SupervisorCtx::expire_now(self)
+    }
+}
+
+impl SupervisorDriver for Arc<SecretsLogin> {
+    fn renews_a_token(&self) -> bool {
+        true
+    }
+    fn current_lease_secs(&self) -> u64 {
+        SecretsLogin::current_lease_secs(self)
+    }
+    fn leaf_age_and_ttl_secs(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    async fn renew_token_once(&self) -> Result<u64, VaultError> {
+        SecretsLogin::renew_token_once(self).await
+    }
+    async fn rotate_leaf(&self) -> Result<(), VaultError> {
+        Err(VaultError::Issue("a Vault login holds no leaf".into()))
+    }
+    async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
+        SecretsLogin::log_in_again(self).await
+    }
+    async fn revoke_superseded(&self) -> bool {
+        SecretsLogin::revoke_superseded(self).await
+    }
+    fn expire_now(&self) -> VaultError {
+        VaultError::RenewalExpired
     }
 }
 
@@ -427,7 +463,7 @@ mod tests {
         async fn rotate_leaf(&self) -> Result<(), VaultError> {
             let n = self.0.rotate_calls.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= self.0.rotate_fail_first.load(Ordering::Relaxed) {
-                return Err(VaultError::Sign("fake rotate_leaf failure".into()));
+                return Err(VaultError::Issue("fake rotate_leaf failure".into()));
             }
             self.0.leaf_age.store(0, Ordering::Relaxed);
             *self.0.leaf_issued.lock().unwrap() = Instant::now();

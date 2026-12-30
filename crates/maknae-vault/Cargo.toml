@@ -27,7 +27,7 @@ maknae-proto = { path = "../maknae-proto" }
 # with every test still green. vaultrs and rustify move TOGETHER (0.7.4 needs rustify
 # 0.6, 0.8.0 needs 0.7); Dependabot #254 and #255 each bumped one and failed to build.
 # SECOND consequence, found while closing #318 and now asserted by two tests in
-# client.rs (one reads this line, one asks the linked crate): vaultrs's
+# secrets_login.rs (one reads this line, one asks the linked crate): vaultrs's
 # `default_identity` always reads $VAULT_CLIENT_CERT/$VAULT_CLIENT_KEY, but the
 # `Identity` construction it would return is `#[cfg(feature = "rustls")]`. This
 # feature choice is therefore also what keeps that env path shut on every plane.

@@ -184,21 +184,6 @@ fn chain_part(e: &(dyn std::error::Error + 'static)) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// A `pki/sign` refusal's message, with a hint when Vault's message concerns the key: the
-/// PKI role issues a different algorithm than `vault.plane_key`, or the Vault predates the
-/// algorithm.
-pub fn sign_refusal_detail(vault_message: &str, plane_key: PlaneKey) -> String {
-    if vault_message.to_ascii_lowercase().contains("key") {
-        format!(
-            "{vault_message} (check that vault.plane_key {} matches the key type of the Vault PKI \
-             role (key_type/key_bits), and that Vault is 2.2.0 or later for ml-dsa-87)",
-            plane_key.as_str()
-        )
-    } else {
-        vault_message.to_string()
-    }
-}
-
 /// The non-sensitive Vault settings.
 pub struct VaultConfig {
     pub addr: String,
@@ -384,8 +369,7 @@ pub fn validate_vault_addr(addr: &str) -> Result<(), VaultError> {
 }
 
 /// Load `vault.addr` + `deployment_id` (from `core` first, else `vault`) from the
-/// config dir; validate both. Fail-closed on any absent/invalid field. Kept for
-/// back-compat (the live-smoke tests + `PlaneClient::from_config_dir`); processes that
+/// config dir; validate both. Fail-closed on any absent/invalid field. Processes that
 /// also read other sections load the config ONCE and call
 /// [`vault_config_from_document`] on the shared document instead.
 pub fn load_vault_config(dir: &Path) -> Result<VaultConfig, VaultError> {
@@ -574,26 +558,6 @@ mod tests {
         assert_eq!(
             text,
             "An error occurred with the request: Error parsing HTTP response"
-        );
-    }
-
-    #[test]
-    fn a_key_refusal_names_plane_key_and_others_pass_through() {
-        for msg in [
-            "Vault returned 400: role requires keys of type ec",
-            "Vault returned 400: role requires a minimum of 521 Key bits",
-            "Vault returned 400: unknown public key algorithm",
-        ] {
-            let m = sign_refusal_detail(msg, PlaneKey::MlDsa87);
-            assert!(m.starts_with(&format!("{msg} (")), "{m}");
-            assert!(
-                m.contains("vault.plane_key ml-dsa-87") && m.contains("key_type"),
-                "{m}"
-            );
-        }
-        assert_eq!(
-            sign_refusal_detail("Vault returned 403: permission denied", PlaneKey::MlDsa87),
-            "Vault returned 403: permission denied"
         );
     }
 

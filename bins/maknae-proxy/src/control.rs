@@ -205,7 +205,7 @@ pub async fn until_ended(
 
 /// Retires the leaf and journals why the proxy ended.
 async fn retired(client: &PlaneClient, failed: Option<String>, journal: &Journal) -> i32 {
-    let _ = client.shutdown().await;
+    client.retire();
     let line = match &failed {
         None => "stopped by SIGTERM or SIGINT; the leaf is retired",
         Some(why) => why,

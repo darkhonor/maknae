@@ -2,7 +2,7 @@
 //! enroll` Vault surface. Needs a REAL Vault reachable with an operator's OWN
 //! (already-authenticated) token, so this is `#[ignore]` and NEVER runs in CI. Run it
 //! manually WITH the operator present (they supply their own live Vault token — this
-//! does NOT do the AppRole login `PlaneClient`/`live_smoke.rs` do):
+//! does NOT do an AppRole login):
 //!
 //!   MAKNAE_VAULT_ADDR=https://vault.example:8200 \
 //!   MAKNAE_VAULT_CA=~/.maknae/tls/vault-ca.crt \

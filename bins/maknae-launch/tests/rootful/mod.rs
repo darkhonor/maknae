@@ -499,18 +499,34 @@ async fn agent_plane() -> AgentFront {
     let cfg = maknae_config::load_agent_client(config_dir, &id).unwrap();
     let uid = maknae_io::effective_uid();
     let secret = maknae_vault::read_agent_secret(&id, uid).expect("the unit holds the SecretID");
-    let login = maknae_vault::AgentLogin::from_client(config_dir, &cfg).unwrap();
-    let client = Arc::new(PlaneClient::for_agent(&login, secret).unwrap());
-    client.mint().await.expect("the agent's leaf is minted");
+    let login = maknae_vault::AgentLogin::from_client(config_dir, &cfg);
+    let login = Arc::new(maknae_vault::SecretsLogin::for_agent(&login, secret).unwrap());
+    login.log_in().await.expect("the agent logs in to Vault");
     let ca = maknae_vault::load_ca_pin(config_dir).unwrap();
     let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
+    let key =
+        maknae_vault::read_agent_identity_key(&id, uid).expect("the unit holds the identity key");
+    let subject = maknae_vault::PlaneSubject::Agent(id.clone());
+    let issuer = maknae_vault::SocketIssuer::new(
+        PathBuf::from(maknae_config::ISSUE_SOCKET),
+        subject.clone(),
+        key,
+        Arc::clone(&trust),
+        &cfg.trust_domain,
+    );
+    let client =
+        Arc::new(PlaneClient::with_source(subject, &cfg.trust_domain, Arc::new(issuer)).unwrap());
+    client
+        .mint()
+        .await
+        .expect("the kernel issues the agent's leaf");
     let seal_key =
         maknae_seal::SealPublicKey::from_pem(&maknae_vault::read_seal_pub_pem().unwrap()).unwrap();
     let mut transport = maknae_config::transport_from_section(None).unwrap();
     transport.agent_socket_path = cfg.agent_socket_path.clone();
     transport.prompt_max_bytes = cfg.prompt_max_bytes;
     let keys = AgentKeys::new(
-        Arc::clone(&client),
+        login,
         cfg.provider.clone(),
         cfg.kv_mount.clone(),
         cfg.agent_prefix.clone(),
@@ -523,6 +539,7 @@ async fn agent_plane() -> AgentFront {
         None,
         cfg.prompt_max_bytes,
         keys,
+        client,
     )
     .unwrap();
     let task_trust = TaskTrust {

@@ -711,7 +711,8 @@ impl<P: DecidesPinned> PinnedPolicy for Unpinned<'_, P> {
     }
 }
 
-/// A kernel plane client built offline over `ca`, as the daemon builds one before its first mint.
+/// A kernel plane client over `ca` whose issue socket answers nothing, never minted, beside a
+/// config dir holding the `tls/` pins.
 pub(crate) fn offline_client(
     ca: &maknae_vault::test_pki::TestCa,
 ) -> (tempfile::TempDir, std::sync::Arc<maknae_vault::PlaneClient>) {
@@ -722,38 +723,20 @@ pub(crate) fn offline_client(
     let p = dir.path();
     std::fs::create_dir_all(p.join("tls")).unwrap();
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let yaml = "core:\n  deployment_id: dev-01\nvault:\n  addr: https://127.0.0.1:1\n";
-    std::fs::write(p.join("maknae.yaml"), yaml).unwrap();
-    std::fs::set_permissions(
-        p.join("maknae.yaml"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
     std::fs::write(p.join("tls/maknae-root-ca.crt"), ca.pem()).unwrap();
     let int = ca.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
     std::fs::write(p.join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
-    let params = rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-    let vault_ca = params.self_signed(&key).unwrap().pem();
-    std::fs::write(p.join("tls/vault-ca.crt"), vault_ca).unwrap();
-    let doc = maknae_config::load_config(
-        p,
-        &[maknae_config::SectionSpec {
-            name: "vault".to_string(),
-            required: true,
-        }],
-    )
-    .unwrap();
-    std::fs::write(p.join("maknaed-approle-id"), "role-sentinel-874").unwrap();
-    let secret =
-        maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("hvs.sentinel-874".into())).unwrap();
-    let client = maknae_vault::PlaneClient::from_document_with_secret(
-        &doc,
-        p,
-        maknae_vault::Plane::Kernel,
-        secret,
-    )
-    .unwrap();
+    let kernel = maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel);
+    let source = maknae_vault::SocketIssuer::new(
+        "/nonexistent/issue.sock".into(),
+        kernel.clone(),
+        maknae_vault::IdentityKey::generate().unwrap(),
+        ca.trust(),
+        "dev-01",
+    );
+    let client =
+        maknae_vault::PlaneClient::with_source(kernel, "dev-01", std::sync::Arc::new(source))
+            .unwrap();
     (dir, std::sync::Arc::new(client))
 }
 

@@ -606,16 +606,14 @@ pub struct AgentProvider {
 }
 
 /// `agents/<id>/agent.yaml`: what `maknae-agentd` needs to log in and reach the kernel.
-/// `vault_addr`, `trust_domain` and `plane_key` are shape-checked here and validated
-/// where the Vault client is built.
+/// `vault_addr` and `trust_domain` are shape-checked here and validated where they are
+/// used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentClientConfig {
     pub agent: AgentId,
     pub vault_addr: String,
     pub approle_mount: String,
     pub role_id: String,
-    pub pki_int_mount: String,
-    pub plane_key: String,
     pub kv_mount: String,
     pub agent_prefix: String,
     pub trust_domain: String,
@@ -635,12 +633,10 @@ const CLIENT_KEYS: [&str; 7] = [
     "provider",
     "persona",
 ];
-const CLIENT_VAULT_KEYS: [&str; 7] = [
+const CLIENT_VAULT_KEYS: [&str; 5] = [
     "addr",
     "approle_mount",
     "role_id",
-    "pki_int_mount",
-    "plane_key",
     "kv_mount",
     "agent_prefix",
 ];
@@ -799,8 +795,6 @@ pub fn parse_agent_client(dir: &AgentId, text: &str) -> Result<AgentClientConfig
         vault_addr: text_in(vault, "vault.", "addr")?,
         approle_mount: mount("approle_mount")?,
         role_id: text_in(vault, "vault.", "role_id")?,
-        pki_int_mount: mount("pki_int_mount")?,
-        plane_key: text_in(vault, "vault.", "plane_key")?,
         kv_mount: kv("kv_mount")?,
         agent_prefix: kv("agent_prefix")?,
         trust_domain: text_in(&map, "", "trust_domain")?,
@@ -2031,7 +2025,7 @@ mod tests {
         );
     }
 
-    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  pki_int_mount: maknae-pki-int\n  plane_key: ml-dsa-87\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
+    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: maknae.example\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
 
     fn client() -> AgentClientConfig {
         AgentClientConfig {
@@ -2039,8 +2033,6 @@ mod tests {
             vault_addr: "https://vault.example:8200".into(),
             approle_mount: "maknae-agent-approle".into(),
             role_id: "role-uuid-1".into(),
-            pki_int_mount: "maknae-pki-int".into(),
-            plane_key: "ml-dsa-87".into(),
             kv_mount: "maknae-kv".into(),
             agent_prefix: "maknae/agents".into(),
             trust_domain: "maknae.example".into(),
@@ -2147,6 +2139,18 @@ mod tests {
                 "token",
             ),
             (
+                "  agent_prefix: maknae/agents\n",
+                "  pki_int_mount: maknae-pki-int\n",
+                "agent.vault",
+                "pki_int_mount",
+            ),
+            (
+                "  agent_prefix: maknae/agents\n",
+                "  plane_key: ml-dsa-87\n",
+                "agent.vault",
+                "plane_key",
+            ),
+            (
                 "  output_tokens: 16000\n",
                 "  default: true\n",
                 "agent.provider",
@@ -2195,12 +2199,6 @@ mod tests {
             ("role_id: role-uuid-1", "role_id: \"\"".into()),
             ("role_id: role-uuid-1", "role_id: \"a b\"".into()),
             ("role_id: role-uuid-1", "role_id: \"a\\x01b\"".into()),
-            (
-                "pki_int_mount: maknae-pki-int",
-                "pki_int_mount: /pki".into(),
-            ),
-            ("plane_key: ml-dsa-87", "plane_key: \"\"".into()),
-            ("plane_key: ml-dsa-87", "plane_key: \"ml dsa\"".into()),
             ("kv_mount: maknae-kv", "kv_mount: maknae-kv/data".into()),
             (
                 "agent_prefix: maknae/agents",

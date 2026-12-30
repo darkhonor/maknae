@@ -321,16 +321,16 @@ fn agent_subject(subject: &PlaneSubject, agent: &AgentId) -> Result<(), String> 
 }
 
 impl LoopPlane<AgentKeys, PlaneDial> {
-    /// The agent's loop: the kernel's agent socket, under the leaf of the same
-    /// client its keys read with.
+    /// The agent's loop: the kernel's agent socket, under the leaf of the agent's own
+    /// plane client.
     pub fn for_agent(
         transport: TransportConfig,
         trust: Arc<ControlTrust>,
         output_tokens: Option<u64>,
         write_max: usize,
         keys: AgentKeys,
+        client: Arc<PlaneClient>,
     ) -> Result<Self, String> {
-        let client = Arc::clone(keys.reader());
         agent_subject(client.subject(), keys.agent())?;
         let dial = PlaneDial::new(transport.agent_socket_path.clone(), client, trust);
         Ok(Self::dialled(
@@ -1399,30 +1399,38 @@ mod tests {
         params.self_signed(&key).unwrap().pem()
     }
 
-    /// A real agent client: CA pins on disk, a dead Vault, never minted.
-    fn agent_client(dir: &std::path::Path, agent: &str) -> PlaneClient {
+    /// A real agent plane client whose issue socket answers nothing, never minted.
+    fn agent_client(agent: &str) -> Arc<PlaneClient> {
+        maknae_crypto::init().unwrap();
+        let subject = PlaneSubject::Agent(AgentId::parse(agent).unwrap());
+        let source = maknae_vault::SocketIssuer::new(
+            "/nonexistent/issue.sock".into(),
+            subject.clone(),
+            maknae_vault::IdentityKey::generate().unwrap(),
+            trust(),
+            "dev-01",
+        );
+        Arc::new(PlaneClient::with_source(subject, "dev-01", Arc::new(source)).unwrap())
+    }
+
+    /// A real agent Vault login against a dead Vault, never logged in.
+    fn agent_login(dir: &std::path::Path) -> maknae_vault::SecretsLogin {
         maknae_crypto::init().unwrap();
         std::fs::create_dir_all(dir.join("tls")).unwrap();
-        for f in ["maknae-root-ca.crt", "maknae-int-ca.crt", "vault-ca.crt"] {
-            std::fs::write(dir.join("tls").join(f), pem()).unwrap();
-        }
+        std::fs::write(dir.join("tls/vault-ca.crt"), pem()).unwrap();
         let login = maknae_vault::AgentLogin {
             config_dir: dir.to_path_buf(),
             addr: "https://127.0.0.1:1".into(),
-            trust_domain: "dev-01".into(),
-            pki_int_mount: maknae_vault::DEFAULT_PKI_INT_MOUNT.into(),
-            plane_key: maknae_crypto::plane_key::PlaneKey::ALL[0],
             approle_mount: "agents-approle".into(),
             role_id: "agent-role".into(),
-            agent: AgentId::parse(agent).unwrap(),
         };
         let secret = maknae_io::MaknaeSecret::new(zeroize::Zeroizing::new("s".into())).unwrap();
-        PlaneClient::for_agent(&login, secret).unwrap()
+        maknae_vault::SecretsLogin::for_agent(&login, secret).unwrap()
     }
 
-    fn agent_keys(client: PlaneClient, agent: &str) -> AgentKeys {
+    fn agent_keys(login: maknae_vault::SecretsLogin, agent: &str) -> AgentKeys {
         AgentKeys::new(
-            Arc::new(client),
+            Arc::new(login),
             maknae_config::AgentProvider {
                 provider: "openai".into(),
                 model: "m".into(),
@@ -1446,9 +1454,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unminted_agent_client_reads_no_provider_key() {
+    async fn an_agent_that_never_logged_in_reads_no_provider_key() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut keys = agent_keys(agent_client(dir.path(), "hobi"), "hobi");
+        let mut keys = agent_keys(agent_login(dir.path()), "hobi");
         let got = keys
             .choice("sentinel-168-conversation", 0)
             .await
@@ -1460,18 +1468,26 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_loop_dials_the_agent_socket_with_its_keys_own_client() {
+    fn the_agent_loop_dials_the_agent_socket_with_the_agents_own_client() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keys = agent_keys(agent_client(dir.path(), "hobi"), "hobi");
-        let reader = Arc::clone(keys.reader());
+        let keys = agent_keys(agent_login(dir.path()), "hobi");
+        let client = agent_client("hobi");
         let transport = TransportConfig {
             socket_path: "/run/maknae/sentinel-client.sock".into(),
             agent_socket_path: "/run/maknae/sentinel-agent.sock".into(),
             ..Default::default()
         };
-        let plane = LoopPlane::for_agent(transport.clone(), trust(), None, 4096, keys).unwrap();
+        let plane = LoopPlane::for_agent(
+            transport.clone(),
+            trust(),
+            None,
+            4096,
+            keys,
+            Arc::clone(&client),
+        )
+        .unwrap();
         assert_eq!(plane.link.dial.socket, transport.agent_socket_path);
-        assert!(Arc::ptr_eq(&plane.link.dial.client, &reader));
+        assert!(Arc::ptr_eq(&plane.link.dial.client, &client));
         let kernel = SanRule::for_plane(PlaneKind::Kernel, "dev-01");
         let cli = LoopPlane::new(
             transport.clone(),
@@ -1488,8 +1504,15 @@ mod tests {
     #[test]
     fn the_agent_loop_refuses_a_client_that_is_not_its_agents() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keys = agent_keys(agent_client(dir.path(), "suga"), "hobi");
-        let refused = LoopPlane::for_agent(TransportConfig::default(), trust(), None, 4096, keys);
+        let keys = agent_keys(agent_login(dir.path()), "hobi");
+        let refused = LoopPlane::for_agent(
+            TransportConfig::default(),
+            trust(),
+            None,
+            4096,
+            keys,
+            agent_client("suga"),
+        );
         assert!(
             matches!(&refused, Err(m) if m.contains("agent suga's, not agent hobi's")),
             "{:?}",
@@ -1508,11 +1531,10 @@ mod tests {
     #[tokio::test]
     async fn the_agents_dial_presents_its_leaf_and_refuses_a_listener_that_is_not_the_kernel() {
         use maknae_crypto::plane_key::PlaneKey;
-        let dir = tempfile::TempDir::new().unwrap();
         let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
         let hobi = AgentId::parse("hobi").unwrap();
         let agent_san = maknae_vault::agent_uri_san("dev-01", &hobi);
-        let client = Arc::new(agent_client(dir.path(), "hobi"));
+        let client = agent_client("hobi");
         client.install_identity_for_test(ca.leaf(&agent_san, PlaneKey::MlDsa87, None));
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         for (served, is_kernel) in [

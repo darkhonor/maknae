@@ -251,7 +251,7 @@ pub async fn until_ended(
 
 /// Retires the leaf and journals why the daemon ended.
 async fn retired(client: &PlaneClient, failed: Option<String>, say: &Say) -> i32 {
-    let _ = client.shutdown().await;
+    client.retire();
     match &failed {
         None => say("stopped by SIGTERM or SIGINT; the leaf is retired"),
         Some(why) => say(why),

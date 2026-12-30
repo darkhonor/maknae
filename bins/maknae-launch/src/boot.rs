@@ -1221,7 +1221,7 @@ mod tests {
         assert!(before <= read && read <= after, "{before} {read} {after}");
     }
 
-    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  pki_int_mount: maknae-pki-int\n  plane_key: ml-dsa-87\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: sentinel-806-agent\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
+    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: sentinel-806-agent\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
 
     fn id(s: &str) -> AgentId {
         AgentId::parse(s).unwrap()

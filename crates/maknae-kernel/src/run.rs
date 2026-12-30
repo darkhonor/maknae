@@ -18500,8 +18500,8 @@ mod boot_gate_tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     // A real, self-signed P-384 CA certificate (generated once via `openssl req
-    // -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 ...`) — `load_ca_pin` and
-    // `PlaneClient::from_document` both parse-validate whatever sits at
+    // -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 ...`) — `load_ca_pin`
+    // parse-validates whatever sits at
     // `tls/*.crt`, so a placeholder string would fail closed before ever reaching
     // the authz gate this suite exercises.
     const SELF_SIGNED_PEM: &str = "-----BEGIN CERTIFICATE-----\n\

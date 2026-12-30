@@ -1194,7 +1194,11 @@ why = "AppRole login (standing SecretID) — live-Vault I/O; exercised by the ga
 
 [[t3]]
 path = "crates/maknae-vault/src/client.rs"
-why = "PlaneClient mint/renew/shutdown — network + keygen orchestration; exercised by the gated live-smoke, mutation-excluded"
+why = "PlaneClient mint/rotate over the kernel's issue socket — keygen and socket orchestration; exercised against the test issuer, mutation-excluded"
+
+[[t3]]
+path = "crates/maknae-vault/src/secrets_login.rs"
+why = "SecretsLogin — the agent's AppRole login, renewal, re-login and revoke-self, network I/O; exercised against the in-process stub Vault, mutation-excluded like client.rs"
 
 [[t3]]
 path = "crates/maknae-vault/src/http.rs"

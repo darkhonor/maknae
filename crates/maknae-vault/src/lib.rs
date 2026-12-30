@@ -1,6 +1,6 @@
-//! maknae-vault — shared, NON-PRIVILEGED Vault plane-cert client (ADR-0005, amended
-//! by ADR-0018). Stage 1: config -> AppRole auth (standing raw SecretID) -> CSR (`vault.plane_key`) ->
-//! pki/sign -> memory-only leaf, plus the CA-pin loader + URI-SAN verifier.
+//! maknae-vault — shared, NON-PRIVILEGED plane and Vault client (ADR-0005, amended by
+//! ADR-0018): the plane leaf asked of the kernel's issue socket and held in memory only,
+//! the agent's own AppRole login for its secrets, the CA-pin loader and URI-SAN verifier.
 //! FIPS: the runtime `.fips()` assertion (`maknae_crypto::assert_fips_provider`) is
 //! authoritative; the load-bearing install-before-first-Vault-client ordering keeps
 //! vaultrs's reqwest on the FIPS provider (spec §6.1).
@@ -44,6 +44,7 @@ mod seal_pub_io;
 mod seal_pub_store;
 mod secret_io;
 mod secret_source;
+mod secrets_login;
 #[cfg(unix)]
 mod socket;
 pub mod standing;
@@ -78,16 +79,12 @@ pub use ca::{
     certificate_der_from_pem, certificate_pem, load_ca_pin, load_ca_pin_in, CaBundle,
     CLIENT_CA_FILE, INT_CA_FILE, ROOT_CA_FILE,
 };
-pub use client::{
-    runner_role_id_credential, runner_secret_id_credential, AgentLogin, EgressLogin, Member,
-    PlaneClient, PlaneIdentity, RevokeFailure, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
-};
+pub use client::{PlaneClient, PlaneIdentity};
 pub use config::{
-    error_chain, load_vault_config, sign_refusal_detail, user_auth_from_value,
-    validate_deployment_id, validate_vault_addr, vault_config_from_document, vault_error_text,
-    UserAuth, UserAuthConfig, UserAuthMethod, VaultConfig, DEFAULT_APPROLE_MOUNT,
-    DEFAULT_PKI_INT_MOUNT, DEFAULT_RUNNER_APPROLE_MOUNT, DEFAULT_USERPASS_MOUNT,
-    EGRESS_VAULT_CA_FILE, VAULT_SECTION,
+    error_chain, load_vault_config, user_auth_from_value, validate_deployment_id,
+    validate_vault_addr, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
+    UserAuthMethod, VaultConfig, DEFAULT_APPROLE_MOUNT, DEFAULT_PKI_INT_MOUNT,
+    DEFAULT_RUNNER_APPROLE_MOUNT, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
 pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
@@ -135,14 +132,18 @@ pub use secret_source::{
     credentials_directory_env, daemon_sealed_credential, generate_graph_key, graph_key_from_bytes,
     graph_key_from_hex, issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
     resolve_daemon_secret_source, resolve_egress_seal_key_source, resolve_graph_key_source,
-    resolve_issuer_key_source, seal_key_from_hex, seal_key_to_hex, CredentialSourceKind,
-    DaemonSecretSource, EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
+    resolve_issuer_key_source, runner_role_id_credential, runner_secret_id_credential,
+    seal_key_from_hex, seal_key_to_hex, CredentialSourceKind, DaemonSecretSource,
+    EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
     AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
     DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME, EGRESS_IDENTITY_KEY_CRED_NAME,
     EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME, GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME,
     HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
     MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
     PROXY_SECRET_ID_CRED_NAME, ROOT_CA_KEY_CRED_NAME,
+};
+pub use secrets_login::{
+    AgentLogin, RevokeFailure, SecretsLogin, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
 };
 #[cfg(unix)]
 pub use socket::bind_listener as bind_group_gated_uds;
@@ -182,11 +183,9 @@ pub use wrap::{
 #[used]
 pub static CRATE_MARKER: &[u8] = b"MAKNAE_VAULT";
 
-/// Read a non-sensitive regular file (CA pins, sealed-source artifacts, plaintext
-/// credential files after their own gate) through `maknae-io`'s anchor-relative
-/// checked read — `regular_file: true`, no owner/mode/nlink requirement of its own
-/// (callers that need a permission gate apply it separately, e.g.
-/// `client::read_secret_credential`'s `mode & 0o077` check). The target shape is
+/// Read a non-sensitive regular file (CA pins, sealed-source artifacts) through
+/// `maknae-io`'s anchor-relative checked read — `regular_file: true`, no
+/// owner/mode/nlink requirement of its own. The target shape is
 /// fixed and built internally so no `maknae_io` type crosses this function's
 /// signature — `#[cfg(unix)]` callers never need to name it, and the non-unix arm
 /// below never needs it to exist.

@@ -1,6 +1,6 @@
 //! `OperatorClient` — the token-authenticated Vault surface for `maknae enroll`
-//! (PR-J1 Task 3, spec §4.1/§4.5). Distinct from `PlaneClient` (`client.rs`): that
-//! client logs ITSELF in via AppRole (a standing raw SecretID). `OperatorClient`
+//! (PR-J1 Task 3, spec §4.1/§4.5). Distinct from `SecretsLogin` (`secrets_login.rs`):
+//! that client logs ITSELF in via AppRole (a standing raw SecretID). `OperatorClient`
 //! instead wraps an ALREADY-AUTHENTICATED operator token — the operator authenticates
 //! out-of-band (their own `vault login`) and hands the resulting token to `new()` —
 //! and exposes exactly the four operations `enroll` needs against it: read a role's
@@ -84,8 +84,8 @@ pub struct OperatorClient {
 
 impl OperatorClient {
     /// Build a token-authed client against `addr`, trusting `ca_path` as the Vault
-    /// server's TLS CA. Mirrors `PlaneClient::from_document_with_secret`'s builder
-    /// use (`client.rs`'s `VaultClientSettingsBuilder` block) minus the AppRole
+    /// server's TLS CA. Mirrors `SecretsLogin`'s builder use
+    /// (`secrets_login.rs`'s `VaultClientSettingsBuilder` block) minus the AppRole
     /// login step — the caller already holds a valid token (e.g. from their own
     /// `vault login`) and hands it straight in.
     pub fn new(
@@ -101,7 +101,7 @@ impl OperatorClient {
         crate::config::validate_vault_addr(addr)?;
         // A HARD per-request HTTP timeout on every Vault operation this client makes
         // during `maknae enroll` (role-id read, secret-id mint/destroy, CA-chain
-        // fetch) — matches `client.rs`'s `from_document_with_secret` exactly (same
+        // fetch) — matches `secrets_login.rs`'s `login_settings` exactly (same
         // 30s value, same rationale): vaultrs defaults `timeout` to None (an
         // UNBOUNDED reqwest client), so a hung Vault (network drop with no RST, a
         // stalled LB) would otherwise wedge enroll indefinitely rather than
@@ -119,7 +119,7 @@ impl OperatorClient {
             // the asymmetry between them was the bug. `token` is already
             // supplied above (the operator's own, from `--token-file` or the
             // no-echo prompt), so only the identity is added here; see
-            // `client.rs`'s `plane_settings` for why that one is a statement
+            // `secrets_login.rs`'s `login_settings` for why that one is a statement
             // against a feature change rather than a live control.
             .identity(None)
             .timeout(Some(std::time::Duration::from_secs(30)))

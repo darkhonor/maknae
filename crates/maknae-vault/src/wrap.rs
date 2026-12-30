@@ -117,9 +117,7 @@ pub(crate) fn client_token<'a>(
     service: Option<&'a MaknaeSecret>,
 ) -> Result<Option<&'a str>, VaultError> {
     match op {
-        VaultOp::UserpassLogin | VaultOp::WrapLookup | VaultOp::AppRoleLogin | VaultOp::CrlRead => {
-            Ok(None)
-        }
+        VaultOp::UserpassLogin | VaultOp::WrapLookup | VaultOp::AppRoleLogin => Ok(None),
         VaultOp::WrappedRead
         | VaultOp::WrappedWrite
         | VaultOp::DeleteMetadata

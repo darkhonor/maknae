@@ -54,8 +54,6 @@ pub enum VaultError {
     Auth(String),
     /// Local keypair / CSR generation failed.
     CsrGen(String),
-    /// `pki/sign` was rejected (e.g. a SAN mismatch surfaced by Vault).
-    Sign(String),
     /// The renewable token hit `token_max_ttl` — the caller must re-authenticate.
     RenewalExpired,
     /// A single background `renew_self` attempt failed (transient or terminal — the
@@ -230,7 +228,6 @@ impl std::fmt::Display for VaultError {
             VaultError::Pem(what) => write!(f, "malformed PEM: {what}"),
             VaultError::Auth(msg) => write!(f, "AppRole login failed: {msg}"),
             VaultError::CsrGen(msg) => write!(f, "keypair/CSR generation failed: {msg}"),
-            VaultError::Sign(msg) => write!(f, "pki/sign rejected: {msg}"),
             VaultError::RenewalExpired => write!(
                 f,
                 "token reached max_ttl — re-authentication with a fresh SecretID required"

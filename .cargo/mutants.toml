@@ -137,12 +137,14 @@ exclude_re = [
 exclude_globs = [
   "crates/maknae-io/src/error.rs",       # IoError/IoKind enum + Display; no From impl exists
   "crates/maknae-vault/src/auth.rs",       # AppRole login (standing SecretID) — live-Vault I/O
-  "crates/maknae-vault/src/client.rs",     # mint/renew/shutdown/rotate_leaf — network I/O
+  "crates/maknae-vault/src/client.rs",     # mint/rotate_leaf over the issue socket — keygen + socket I/O
+  "crates/maknae-vault/src/secrets_login.rs", # the agent's AppRole login, renew and revoke — network I/O
   # NOTED 2026-09-19 (#318), because this glob is now wider than its own
   # justification and an over-wide exclusion is a finding this file records
-  # elsewhere: #318 added `plane_settings` to this file, and it is NOT network
+  # elsewhere: #318 added `login_settings` (then `plane_settings` in client.rs) to
+  # this file, and it is NOT network
   # I/O — it is the pure builder that STATES `.verify(true)`, `.token("")` and
-  # `.identity(None)` for the daemon plane. `cargo mutants --file client.rs`
+  # `.identity(None)` for the login. `cargo mutants --file secrets_login.rs`
   # therefore reports "Found 0 mutants to test" — measured, not assumed.
   # The glob is LEFT AS IS rather than narrowed, because the compensating
   # controls are direct and demonstrated, which a mutation run would not

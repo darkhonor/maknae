@@ -3,8 +3,8 @@
 //! daemon), fast-close at capacity, and audit of a handshake-timeout rejection —
 //! against a SCRIPTED [`maknae_kernel::PlaneAccept`] fake.
 //!
-//! Why a fake instead of a live `PlaneListener`: a real listener requires a
-//! Vault-minted plane leaf (`PlaneClient::mint`), unavailable in CI. The transport's
+//! Why a fake instead of a live `PlaneListener`: a real listener requires the
+//! kernel's issued plane leaf. The transport's
 //! own rejection *classification* (wrong-plane → `AcceptRejection` with peer-creds) is
 //! already proven in `maknae-vault`'s `transport_tests::accept_reject_wrong_plane_
 //! carries_peer_creds`; this suite proves what the KERNEL does with those outcomes:

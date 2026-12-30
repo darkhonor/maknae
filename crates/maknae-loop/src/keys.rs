@@ -5,7 +5,7 @@ use maknae_config::{AgentId, AgentProvider};
 use maknae_proto::{ProviderChoice, SealedForgeToken, SealedKey};
 use maknae_seal::{ForgePurpose, ForgeSealContext, SealAad, SealContext, SealPublicKey};
 use maknae_vault::{
-    aad_parts, forge_token_subpath, PlaneClient, VaultError, WrapExpectation, WrappedSecret,
+    aad_parts, forge_token_subpath, SecretsLogin, VaultError, WrapExpectation, WrappedSecret,
     FORGE_TOKEN_FIELD, USER_KEY_WRAP_TTL,
 };
 use std::future::Future;
@@ -203,7 +203,7 @@ pub trait WrappedRead: Send + Sync {
     ) -> impl Future<Output = Result<WrappedSecret, VaultError>> + Send;
 }
 
-impl WrappedRead for PlaneClient {
+impl WrappedRead for SecretsLogin {
     fn read_wrapped(
         &self,
         kv_mount: &str,
@@ -214,8 +214,8 @@ impl WrappedRead for PlaneClient {
 }
 
 /// The agent host's key supply: each turn reads the agent's own wrapped key as
-/// the agent's plane client and seals it to exactly that request.
-pub struct AgentKeys<R: WrappedRead = PlaneClient> {
+/// the agent's Vault login and seals it to exactly that request.
+pub struct AgentKeys<R: WrappedRead = SecretsLogin> {
     reader: Arc<R>,
     provider: AgentProvider,
     kv_mount: String,
@@ -241,10 +241,6 @@ impl<R: WrappedRead> AgentKeys<R> {
             agent,
             seal_key,
         }
-    }
-
-    pub fn reader(&self) -> &Arc<R> {
-        &self.reader
     }
 
     pub fn agent(&self) -> &AgentId {

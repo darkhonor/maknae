@@ -114,10 +114,10 @@ impl BootConfig {
         self.document.shadowed_sections(name)
     }
 
-    /// The full loaded document — handed to `PlaneClient::from_document` so the daemon
-    /// loads its config ONCE (this boot, registering every section it uses) instead of
-    /// the plane client re-loading under a `vault`-only registry that would reject
-    /// boot's `lake`/`transport`/`audit` sections as `UnknownSection` (P1-A).
+    /// The full loaded document, so the daemon loads its config ONCE (this boot,
+    /// registering every section it uses) instead of a reader re-loading under a
+    /// one-section registry that would reject boot's other sections as `UnknownSection`
+    /// (P1-A).
     pub fn document(&self) -> &Document {
         &self.document
     }
@@ -775,8 +775,7 @@ mod tests {
     // A realistic combined config (core + vault + transport + audit) must boot AND
     // carry every section — the P1-A gap: the old boot registry omitted `vault`, so a
     // real /etc/maknae config was rejected with UnknownSection before the daemon could
-    // start. The vault block must parse out of the SAME booted document that
-    // `PlaneClient::from_document` consumes.
+    // start. The vault block must parse out of the SAME booted document.
     #[cfg(unix)]
     #[test]
     fn combined_core_vault_transport_audit_boots() {

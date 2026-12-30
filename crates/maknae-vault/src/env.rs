@@ -71,7 +71,7 @@
 //!
 //!   **What makes them harmless anyway is a different fact:** `http.rs`'s
 //!   `harden()` REPLACES `client.http` before any request is sent — at
-//!   `client.rs`, `operator.rs` and `egress.rs` alike, each immediately after
+//!   `secrets_login.rs`, `operator.rs` and `egress.rs` alike, each immediately after
 //!   `VaultClient::new` — with a client pinned by `tls_certs_only`. The
 //!   verifier that read the environment therefore never verifies a connection.
 //!   That is a narrower guarantee than "not read": it holds only while every
@@ -151,7 +151,7 @@ pub const SCRUBBED_ENV: &[&str] = &[
 pub const NEVER_SCRUB_ENV: &[&str] = &[
     // THE MECHANISM, not a convenience: systemd decrypts the sealed credential
     // (maknaed's SecretID, the Egress Daemon's seal key) into this directory.
-    // `client.rs` (daemon) and `bins/maknae-egress/src/main.rs` read it; on
+    // `issue.rs` (identity keys) and `bins/maknae-egress/src/main.rs` read it; on
     // Linux the deputy refuses to start without it, and on macOS a keychain
     // pointer replaces it (`seal_key_io.rs`).
     "CREDENTIALS_DIRECTORY",

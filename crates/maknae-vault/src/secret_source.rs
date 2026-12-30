@@ -38,6 +38,14 @@ pub const MAX_ISSUER_KEY_BYTES: usize = 512;
 pub const ROOT_CA_KEY_CRED_NAME: &str = "maknae-root-ca-key";
 pub const CLIENT_ISSUER_KEY_CRED_NAME: &str = "maknae-client-issuer-key";
 pub const GRAPH_KEY_BYTES: usize = 32;
+
+pub fn runner_role_id_credential(audience: crate::Audience) -> String {
+    format!("maknae-tool-run-{}-approle-id", audience.as_str())
+}
+
+pub fn runner_secret_id_credential(audience: crate::Audience) -> String {
+    format!("maknae-tool-run-{}-secret-id", audience.as_str())
+}
 pub(crate) const GRAPH_KEY_LENGTH: &str = "not exactly 32 bytes";
 const GRAPH_KEY_NOT_HEX: &str = "not 64 lower-case hexadecimal characters";
 const SEAL_KEY_LENGTH: &str = "empty or over 512 bytes";
@@ -57,8 +65,7 @@ pub enum DaemonSecretSource {
     PlaintextPath(PathBuf),
 }
 
-/// A small `Copy` classifier mirroring the three DAEMON source kinds — the posture
-/// record `PlaneClient::secret_source()` exposes for Task 7's audit.
+/// A small `Copy` classifier mirroring the three DAEMON source kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialSourceKind {
     CredentialsDirectory,
@@ -123,30 +130,6 @@ pub fn resolve_daemon_secret_source(
          keychain item (macOS), or configure vault.insecure_plaintext_secret_path"
             .to_string(),
     ))
-}
-
-/// A self-logging member's SecretID source (the Egress Daemon, the proxy):
-/// `$CREDENTIALS_DIRECTORY/<credential>` when set, else the keychain pointer, else a refusal; an
-/// exported-empty variable is refused.
-pub(crate) fn resolve_member_login_source(
-    who: &str,
-    credentials_dir_env: Option<&str>,
-    credential: &str,
-    keychain_pointer: Option<&Path>,
-) -> Result<DaemonSecretSource, VaultError> {
-    match (credentials_dir_env, keychain_pointer) {
-        (Some(""), _) => Err(VaultError::CredentialSource(
-            "$CREDENTIALS_DIRECTORY is exported but empty — refusing rather than falling through"
-                .to_string(),
-        )),
-        (Some(dir), _) => Ok(DaemonSecretSource::CredentialsDirectory(
-            Path::new(dir).join(credential),
-        )),
-        (None, Some(p)) => Ok(DaemonSecretSource::Keychain(p.to_path_buf())),
-        (None, None) => Err(VaultError::CredentialSource(format!(
-            "no {who} SecretID source: $CREDENTIALS_DIRECTORY is unset and no keychain pointer is enrolled"
-        ))),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,33 +451,6 @@ fn classify(r: Result<String, VarError>) -> Result<Option<String>, VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_egress_login_source_follows_the_kernels_order() {
-        let pointer = Path::new("/p/egress.keychain");
-        let resolve = |env, ptr| resolve_member_login_source("egress", env, "name", ptr);
-        assert_eq!(
-            resolve(Some("/run/c"), Some(pointer)).unwrap(),
-            DaemonSecretSource::CredentialsDirectory(PathBuf::from("/run/c/name"))
-        );
-        assert_eq!(
-            resolve(None, Some(pointer)).unwrap(),
-            DaemonSecretSource::Keychain(pointer.to_path_buf())
-        );
-        assert!(resolve(None, None).is_err());
-        assert!(resolve(Some(""), Some(pointer)).is_err());
-    }
-
-    #[test]
-    fn a_member_without_a_source_is_refused_by_its_own_name() {
-        for who in ["egress", "proxy"] {
-            assert!(matches!(
-                resolve_member_login_source(who, None, "name", None),
-                Err(VaultError::CredentialSource(m)) if m.starts_with(&format!("no {who} SecretID source"))
-            ));
-        }
-        assert_eq!(PROXY_SECRET_ID_CRED_NAME, "maknae-proxy-secret-id");
-    }
 
     #[test]
     fn the_sealed_daemon_credential_is_under_private() {

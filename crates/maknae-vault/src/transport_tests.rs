@@ -1664,51 +1664,28 @@ mod members {
         crate::agent_enroll::AgentId::parse("hobi").unwrap()
     }
 
-    /// A kernel plane client under `p`'s trust domain, holding `identity` as its minted leaf.
-    fn plane_client(
-        p: &ControlPki,
-        identity: Option<crate::PlaneIdentity>,
-    ) -> (tempfile::TempDir, crate::PlaneClient) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path();
-        std::fs::create_dir_all(d.join("tls")).unwrap();
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let yaml = d.join("maknae.yaml");
-        std::fs::write(
-            &yaml,
-            "core:\n  deployment_id: d\nvault:\n  addr: https://127.0.0.1:1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::write(d.join("tls/maknae-root-ca.crt"), p.root.pem()).unwrap();
-        std::fs::write(d.join("tls/maknae-int-ca.crt"), p.int.pem()).unwrap();
-        std::fs::write(d.join("tls/vault-ca.crt"), p.root.pem()).unwrap();
-        let doc = maknae_config::load_config(
-            d,
-            &[maknae_config::SectionSpec {
-                name: "vault".to_string(),
-                required: true,
-            }],
-        )
-        .unwrap();
-        std::fs::write(d.join("maknaed-approle-id"), "role-sentinel-874").unwrap();
-        let secret =
-            maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("hvs.sentinel-874".into()))
-                .unwrap();
+    /// A kernel plane client under `p`'s trust domain, holding `identity` as its leaf.
+    fn plane_client(p: &ControlPki, identity: Option<crate::PlaneIdentity>) -> crate::PlaneClient {
+        let kernel = crate::PlaneSubject::Fixed(Plane::Kernel);
+        let source = crate::SocketIssuer::new(
+            "/nonexistent/issue.sock".into(),
+            kernel.clone(),
+            crate::IdentityKey::generate().unwrap(),
+            std::sync::Arc::clone(&p.trust),
+            "d",
+        );
         let client =
-            crate::PlaneClient::from_document_with_secret(&doc, d, crate::Plane::Kernel, secret)
-                .unwrap();
+            crate::PlaneClient::with_source(kernel, "d", std::sync::Arc::new(source)).unwrap();
         if let Some(identity) = identity {
             client.install_identity_for_test(identity);
         }
-        (dir, client)
+        client
     }
 
     #[tokio::test]
     async fn member_end_connects_under_the_clients_minted_leaf() {
         let p = control_pki();
-        let (_config, client) = plane_client(&p, Some(p.int.kernel(MLDSA87, None)));
+        let client = plane_client(&p, Some(p.int.kernel(MLDSA87, None)));
         let dir = socket_dir();
         let path = dir.path().join("order.sock");
         let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
@@ -1729,7 +1706,7 @@ mod members {
     #[tokio::test]
     async fn member_end_without_a_minted_leaf_dials_nothing() {
         let p = control_pki();
-        let (_config, client) = plane_client(&p, None);
+        let client = plane_client(&p, None);
         let dir = socket_dir();
         let path = dir.path().join("order.sock");
         let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
