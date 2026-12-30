@@ -351,6 +351,7 @@ pub(crate) mod testing {
 
     #[test]
     fn the_composers_frame_may_hold_no_mode_clear_cursor_or_joined_style() {
+        let _one = one_session();
         let frame = |seq: &str| format!("\x1b[?2026h\x1b[1;1H\x1b[K{seq}\x1b[?2026l");
         emulate(frame("\x1b[0m").as_bytes(), 1, 4);
         for seq in [
