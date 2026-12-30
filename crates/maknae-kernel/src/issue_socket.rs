@@ -1,6 +1,6 @@
 //! The kernel's issue socket: a component with no leaf asks here, presenting no certificate,
 //! with a request its registered identity key proves on this one connection.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -206,11 +206,15 @@ pub(crate) fn component_uid(uid: u32, view: &dyn EnrollmentView, accounts: &Acco
         || view.is_enrolled(uid)
 }
 
-/// The peer uids with an issue connection open.
-#[derive(Default)]
-pub(crate) struct InFlight(Mutex<BTreeSet<u32>>);
+/// The issue connections one uid may hold open at once: two components may share an account,
+/// as both rootful runners do, and an agent and its launch helper.
+pub(crate) const CONNECTIONS_PER_UID: usize = 2;
 
-/// A uid's place in [`InFlight`], left when dropped.
+/// The issue connections open, by peer uid.
+#[derive(Default)]
+pub(crate) struct InFlight(Mutex<BTreeMap<u32, usize>>);
+
+/// One of a uid's places in [`InFlight`], left when dropped.
 pub(crate) struct Slot {
     of: Arc<InFlight>,
     uid: u32,
@@ -218,26 +222,37 @@ pub(crate) struct Slot {
 
 impl InFlight {
     pub(crate) fn enter(self: &Arc<Self>, uid: u32) -> Option<Slot> {
-        self.uids().insert(uid).then(|| Slot {
-            of: Arc::clone(self),
-            uid,
+        let mut uids = self.uids();
+        let open = uids.entry(uid).or_default();
+        (*open < CONNECTIONS_PER_UID).then(|| {
+            *open += 1;
+            Slot {
+                of: Arc::clone(self),
+                uid,
+            }
         })
     }
 
     #[cfg(test)]
     pub(crate) fn holds(&self, uid: u32) -> bool {
-        self.uids().contains(&uid)
+        self.uids().contains_key(&uid)
     }
 
-    // Each change is one insert or one remove, so a panic leaves the set whole.
-    fn uids(&self) -> std::sync::MutexGuard<'_, BTreeSet<u32>> {
+    // Each change is one count's step or one remove, so a panic leaves the map whole.
+    fn uids(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, usize>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.of.uids().remove(&self.uid);
+        let mut uids = self.of.uids();
+        if let Some(open) = uids.get_mut(&self.uid) {
+            *open -= 1;
+            if *open == 0 {
+                uids.remove(&self.uid);
+            }
+        }
     }
 }
 
@@ -356,7 +371,7 @@ pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
                 uid,
                 creds.gid,
                 creds.pid,
-                &format!("uid {uid} already has an issue connection open"),
+                &format!("uid {uid} already has {CONNECTIONS_PER_UID} issue connections open"),
             );
             continue;
         };
@@ -968,17 +983,24 @@ mod tests {
     }
 
     #[test]
-    fn a_uid_holds_one_slot_until_it_leaves() {
+    fn a_uid_holds_two_slots_and_a_slot_frees_when_it_is_left() {
+        assert_eq!(CONNECTIONS_PER_UID, 2);
         let in_flight = Arc::new(InFlight::default());
         let first = in_flight.enter(7).expect("a free uid enters");
-        assert!(in_flight.enter(7).is_none(), "one per uid");
+        let second = in_flight
+            .enter(7)
+            .expect("a uid's second connection enters");
+        assert!(in_flight.enter(7).is_none(), "a third is refused");
         let other = in_flight.enter(8).expect("another uid is apart");
         drop(first);
+        assert!(in_flight.holds(7), "one is still open");
+        let again = in_flight.enter(7).expect("the freed slot is taken again");
+        assert!(in_flight.enter(7).is_none());
+        drop((second, again));
         assert!(!in_flight.holds(7));
         assert!(in_flight.holds(8));
-        let again = in_flight.enter(7).expect("a uid enters again once it left");
-        drop((other, again));
-        assert!(!in_flight.holds(7) && !in_flight.holds(8));
+        drop(other);
+        assert!(!in_flight.holds(8));
     }
 
     #[test]
@@ -1064,7 +1086,7 @@ mod tests {
         refuse_issue: AtomicBool,
         held: fn(&AuditRecord) -> bool,
         gate: tokio::sync::Semaphore,
-        entered: tokio::sync::Notify,
+        waiting: std::sync::atomic::AtomicUsize,
     }
 
     impl Trail {
@@ -1078,7 +1100,7 @@ mod tests {
                 refuse_issue: AtomicBool::new(false),
                 held,
                 gate: tokio::sync::Semaphore::new(0),
-                entered: tokio::sync::Notify::new(),
+                waiting: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
@@ -1113,7 +1135,7 @@ mod tests {
             let rec = rec.clone();
             async move {
                 if (self.held)(&rec) {
-                    self.entered.notify_one();
+                    self.waiting.fetch_add(1, Ordering::SeqCst);
                     drop(self.gate.acquire().await);
                 }
                 if self.refuse_issue.load(Ordering::SeqCst) && rec.action == ISSUE_ACTION {
@@ -1555,32 +1577,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_connection_from_a_uid_with_one_open_is_dropped_before_the_handshake_and_recorded(
-    ) {
-        let trail = Trail::new();
-        let s = serving(as_egress(), nobody_enrolled(), &trail, uid_only).await;
-        let first = PlaneConnector::connect_certless(&s.path, &s.trust, kernel_san())
-            .await
-            .unwrap();
-        assert!(reads_end_of_file(&s.path).await);
-        until("one record", || trail.connections().len() == 1).await;
-        let rec = &trail.connections()[0];
-        assert_eq!(
-            (
-                rec.outcome.result.as_str(),
-                rec.source.uid,
-                rec.outcome.reason.as_str()
-            ),
-            (
-                "deny",
-                me(),
-                format!("uid {} already has an issue connection open", me()).as_str()
-            )
-        );
-        drop(first);
-    }
-
-    #[tokio::test]
     async fn a_failed_handshake_is_one_connection_record_and_leaves_its_slot() {
         let trail = Trail::new();
         let s = serving(as_egress(), nobody_enrolled(), &trail, uid_only).await;
@@ -1627,7 +1623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_runners_at_one_uid_both_hold_a_leaf_after_the_dropped_one_asks_again() {
+    async fn two_runners_at_one_uid_are_served_at_once_and_a_third_connection_is_refused() {
         let trail = Trail::holding(|r| r.action == ISSUE_ACTION && r.outcome.result == "permit");
         let runners = Accounts {
             runners: me(),
@@ -1639,42 +1635,36 @@ mod tests {
         let agents = PlaneSubject::Fixed(Plane::Runner(Audience::Agents));
         let first = component(&s, people.clone(), s.keys.register(&people));
         let second = component(&s, agents.clone(), s.keys.register(&agents));
-        let first = tokio::spawn(async move {
-            first.mint_until_held(&|_| {}).await;
-            first
-        });
-        within(trail.entered.notified()).await;
-        let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let second = tokio::spawn(async move {
-            second
-                .mint_until_held(&move |line: &str| {
-                    let _ = said.send(line.to_string());
-                })
-                .await;
-            second
-        });
-        let dropped = within(heard.recv()).await.unwrap();
-        assert!(dropped.contains("asking again"), "{dropped}");
+        let minting = |client: PlaneClient| {
+            tokio::spawn(async move {
+                client.mint().await.unwrap();
+                client
+            })
+        };
+        let (first, second) = (minting(first), minting(second));
+        until("both are being issued at once", || {
+            trail.waiting.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        assert!(reads_end_of_file(&s.path).await);
+        until("one refusal", || trail.connections().len() == 1).await;
+        assert_eq!(
+            trail.connections()[0].outcome.reason,
+            format!("uid {} already has 2 issue connections open", me())
+        );
         trail.release();
         let (first, second) = (within(first).await.unwrap(), within(second).await.unwrap());
-        assert_eq!(
-            uri_sans(&maknae_vault::test_pki::identity_leaf_der(
-                &first.current_identity().unwrap()
-            )),
-            [people.san(TD)]
-        );
-        assert_eq!(
-            uri_sans(&maknae_vault::test_pki::identity_leaf_der(
-                &second.current_identity().unwrap()
-            )),
-            [agents.san(TD)]
-        );
-        let drops = trail.connections();
-        assert!(!drops.is_empty());
-        assert!(drops.iter().all(|r| r
-            .outcome
-            .reason
-            .ends_with("already has an issue connection open")));
+        for (client, subject) in [(&first, &people), (&second, &agents)] {
+            assert_eq!(
+                uri_sans(&maknae_vault::test_pki::identity_leaf_der(
+                    &client.current_identity().unwrap()
+                )),
+                [subject.san(TD)]
+            );
+        }
+        assert_eq!(trail.connections().len(), 1, "neither runner was refused");
+        until("the slots are left", || !s.in_flight.holds(me())).await;
+        first.mint().await.unwrap();
     }
 
     #[tokio::test]
