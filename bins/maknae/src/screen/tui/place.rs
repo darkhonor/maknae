@@ -4,6 +4,7 @@ use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Position;
 use ratatui::style::Style;
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthChar;
 
 /// Ends a row whose text did not all fit.
 pub(crate) const CUT: &str = "…";
@@ -78,8 +79,16 @@ fn shown(cluster: &str) -> (&str, u16) {
     }
     match cluster.cell_width() {
         0 => (REPLACEMENT, 1),
+        w if overdrawn(cluster, w) => (REPLACEMENT, 1),
         w => (cluster, w),
     }
+}
+
+/// A terminal that advances by character draws `symbol` past its `width`
+/// columns, over text the next frame does not send again.
+pub(super) fn overdrawn(symbol: &str, width: u16) -> bool {
+    let drawn: usize = symbol.chars().filter_map(|c| c.width()).sum();
+    drawn > usize::from(width)
 }
 
 struct Row<'b> {
@@ -349,6 +358,26 @@ mod tests {
         let placed = place_row(&mut buf, 0, 0, 10, &text, Style::default());
         assert!(!placed.whole);
         assert_eq!(shown(&buf, 0), CUT);
+    }
+
+    #[test]
+    fn clusters_a_terminal_draws_within_their_columns_are_placed_as_they_are() {
+        for (text, cols) in [
+            ("\u{1112}\u{1161}\u{11ab}", 2),
+            ("\u{1f44d}", 2),
+            ("\u{2764}\u{fe0f}", 2),
+            ("1\u{fe0f}\u{20e3}", 2),
+            ("\u{1f1f0}\u{1f1f7}", 2),
+            ("e\u{301}", 1),
+        ] {
+            let mut buf = row(10);
+            assert_eq!(
+                place_row(&mut buf, 0, 0, 10, text, Style::default()),
+                Placed { cols, whole: true },
+                "{text:?}"
+            );
+            assert_eq!(shown(&buf, 0), text);
+        }
     }
 
     #[test]
