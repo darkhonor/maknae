@@ -58,7 +58,7 @@ cosign_flags() {
 }
 
 up() {
-  local bin="${1:?usage: up <test binary>}" ip digest unsigned u se
+  local bin="${1:?usage: up <test binary>}" ip digest unsigned u se since
   [ -x "$bin" ] || die "$bin is not an executable"
   [ "$(getenforce)" = Enforcing ] || die "SELinux is not enforcing"
   rpm -q maknae maknae-launch >/dev/null || die "maknae and maknae-launch are not installed"
@@ -74,7 +74,6 @@ up() {
     systemctl is-active --quiet "$s" && touch "$state/$s.was-active" || :
   done
   systemctl stop maknaed
-  say "maknae units active during the run: $(systemctl list-units --state=active --no-legend 'maknae*' | awk '{print $1}' | tr '\n' ' ')"
   cosign version >/dev/null 2>&1 || die "cosign does not run (fapolicyd trust?)"
 
   openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj /CN=installed-live-828-ca \
@@ -161,9 +160,17 @@ up() {
     "$libexec/kernel" --ignored --exact serve_the_stand_in_kernel --nocapture --test-threads=1
   for _ in $(seq 50); do [ -S "$kernel_socket" ] && break; sleep 0.2; done
   [ -S "$kernel_socket" ] || die "the stand-in kernel did not bind $kernel_socket: $(journalctl -u "$kernel_unit" -n 20 --no-pager)"
+  # maknaed finds the stand-in live on the proxy socket and leaves it, and issues the proxy's leaf.
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  systemctl start maknaed || die "maknaed did not start: $(journalctl -u maknaed -n 20 --no-pager)"
+  journalctl -u maknaed --since "$since" --no-pager | grep -qF "maknaed: $kernel_socket is not bound: " \
+    || die "maknaed did not leave $kernel_socket to the stand-in: $(journalctl -u maknaed -n 20 --no-pager)"
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
   systemctl restart maknae-proxy
-  for _ in $(seq 50); do ss -ltn 'sport = :9797' | grep -q 9797 && break; sleep 0.2; done
-  ss -ltn 'sport = :9797' | grep -q 9797 || die "maknae-proxy is not listening: $(journalctl -u maknae-proxy -n 20 --no-pager)"
+  for _ in $(seq 150); do journalctl -u maknae-proxy --since "$since" --no-pager | grep -q 'maknae-proxy: listening on ' && break; sleep 0.2; done
+  journalctl -u maknae-proxy --since "$since" --no-pager | grep -q 'maknae-proxy: listening on ' \
+    || die "maknae-proxy has no leaf from maknaed: $(journalctl -u maknae-proxy -n 20 --no-pager)"
+  say "maknae units active during the run: $(systemctl list-units --state=active --no-legend 'maknae*' | awk '{print $1}' | tr '\n' ' ')"
 
   {
     echo "MAKNAE_828_IMAGE=$ip:$port/t828/curl@$digest"
@@ -366,8 +373,8 @@ down() {
   systemctl stop "$kernel_unit" 2>/dev/null || :
   rm -f "$kernel_socket"
   [ -f "$issuer_kept" ] && { mv -f "$issuer_kept" "$issuer"; restorecon "$issuer"; }
+  if [ -f "$state/maknaed.was-active" ]; then systemctl restart maknaed || say "maknaed did not start again"; else systemctl stop maknaed || :; fi
   if [ -f "$state/maknae-proxy.was-active" ]; then systemctl restart maknae-proxy || :; else systemctl stop maknae-proxy || :; fi
-  [ -f "$state/maknaed.was-active" ] && { systemctl start maknaed || say "maknaed did not start again"; }
   rm -f "$anchor"; update-ca-trust
   [ -f "$state/fapolicyd" ] && { fapolicyd-cli --file delete "$libexec" --trust-file installed-live-828 || :; fapolicyd-cli --update || :; }
   [ -f "$state/launch.yaml.orig" ] && { cp -a "$state/launch.yaml.orig" "$site"; restorecon "$site"; }

@@ -24,5 +24,4 @@ SELinuxContext=system_u:system_r:maknae_tool_run_agents_t:s0
 LimitCORE=0
 Restart=always
 RestartSec=5s
-TimeoutStopSec=75
 LoadCredentialEncrypted=maknae-tool-run-agents-identity-key:/etc/maknae/private/maknae-tool-run-agents-identity-key.cred

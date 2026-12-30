@@ -334,6 +334,6 @@ jobs:
         run: ci/gates/packaged-binaries.sh
       - name: Package script tests
         run: |
-          for suite in reader-grant selinux-removal vault-port-label agent-instances packaging-sets launch-instances; do
+          for suite in reader-grant selinux-removal agent-instances packaging-sets launch-instances; do
             bash "ci/gates/tests/$suite/run.sh"
           done

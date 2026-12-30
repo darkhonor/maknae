@@ -128,10 +128,11 @@ for line in "Sockets=maknae-launch-order@%i.socket maknae-launch-relay@%i.socket
 done
 for line in "Sockets=maknae-egress.socket maknae-egress-control.socket" \
     "Requires=maknae-first-start.service maknae-egress.socket maknae-egress-control.socket" \
-    "LoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred" \
     "LoadCredentialEncrypted=maknae-egress-identity-key:/etc/maknae/private/maknae-egress-identity-key.cred"; do
   [ "$(grep -cxF -- "$line" "$ct/maknae-egress.service")" = 1 ] && ok "maknae-egress.service: $line" || bad "maknae-egress.service: not exactly one '$line'"
 done
+grep -q 'secret-id' "$ct/maknae-egress.service" && bad "maknae-egress.service loads a SecretID: a host that does not mint has none" \
+  || ok "maknae-egress.service loads no SecretID; enroll's drop-in adds it where minting is configured"
 for line in Type=oneshot RemainAfterExit=yes "ExecStart=/usr/bin/maknae first-start" After=tpm2.target; do
   key "$ct/maknae-first-start.service" "$line"
 done
@@ -194,7 +195,7 @@ for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
       ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes LimitCORE=0 \
       "StateDirectory=maknae-tool-run/$aud" StateDirectoryMode=0711 "RuntimeDirectory=maknae-tool-run/$aud" \
       RuntimeDirectoryMode=0711 RuntimeDirectoryPreserve=yes Delegate=yes Restart=always \
-      OOMPolicy=continue TimeoutStopSec=75 TasksMax=infinity MemoryMax=infinity MemorySwapMax=0; do
+      OOMPolicy=continue TasksMax=infinity MemoryMax=infinity MemorySwapMax=0; do
     key "$lt/$u.service" "$line"
   done
   grep -qE '^(User|DynamicUser)=' "$lt/$u.service" && bad "$u.service sets a User=: the runner is root" || ok "$u.service runs as root"

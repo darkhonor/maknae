@@ -15,7 +15,6 @@ ExecStart=/usr/bin/maknae-egress
 # systemd (root) TPM-decrypts the sealed seal key into $CREDENTIALS_DIRECTORY
 # (0400, _maknae-egress-only, memory-backed).
 LoadCredentialEncrypted=maknae-egress-seal-key:/etc/maknae/private/maknae-egress-seal-key.cred
-LoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred
 LoadCredentialEncrypted=maknae-egress-identity-key:/etc/maknae/private/maknae-egress-identity-key.cred
 # #240b: DefaultEnvironment= (system.conf) and `systemctl set-environment` reach
 # every unit, and a proxied estate sets HTTPS_PROXY that way as routine practice.
