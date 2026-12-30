@@ -1,4 +1,4 @@
-use super::fixed::{FixedText, Full};
+use maknae_client::{FixedText, Full};
 use zeroize::Zeroizing;
 
 /// The longest piece one character can become on screen: `\u{` and `}`

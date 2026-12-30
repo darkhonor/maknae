@@ -1071,6 +1071,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "maknae-agent",
+ "maknae-client",
  "maknae-config",
  "maknae-crypto",
  "maknae-forge",
@@ -1153,6 +1154,13 @@ name = "maknae-classification-aus"
 version = "0.0.0"
 dependencies = [
  "maknae-security",
+]
+
+[[package]]
+name = "maknae-client"
+version = "0.0.0"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]

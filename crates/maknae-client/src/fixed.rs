@@ -1,15 +1,16 @@
+use alloc::string::String;
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Full;
 
-impl std::fmt::Display for Full {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Full {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("buffer full")
     }
 }
 
-impl std::error::Error for Full {}
+impl core::error::Error for Full {}
 
 /// Text in one zeroizing allocation made at construction; a write that does not
 /// fit is refused, never grown into.
@@ -42,8 +43,7 @@ impl FixedText {
         self.cap - self.text.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn allocated(&self) -> usize {
+    pub fn allocated(&self) -> usize {
         self.text.capacity()
     }
 
@@ -59,10 +59,6 @@ impl FixedText {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#885: public once in maknae-client")
-    )]
     pub fn push(&mut self, c: char) -> Result<(), Full> {
         self.push_str(c.encode_utf8(&mut [0; 4]))
     }
@@ -77,11 +73,11 @@ impl FixedText {
     }
 
     /// Removes `range` (char boundaries) and wipes the bytes the shift left behind.
-    pub fn remove_range(&mut self, range: std::ops::Range<usize>) {
+    pub fn remove_range(&mut self, range: core::ops::Range<usize>) {
         let removed = range.len();
         let len = self.text.len() - removed;
         self.text.drain(range);
-        self.text.extend(std::iter::repeat_n('\0', removed));
+        self.text.extend(core::iter::repeat_n('\0', removed));
         self.text.truncate(len);
     }
 
@@ -90,8 +86,8 @@ impl FixedText {
     }
 }
 
-impl std::fmt::Debug for FixedText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for FixedText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "FixedText(<{} of {} bytes>)", self.len(), self.cap)
     }
 }

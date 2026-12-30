@@ -572,13 +572,14 @@ files = [
   # #713: the board settings and clear flows. A wrong arm resets a setting the person did not name, reports a change the kernel did not confirm, or loops.
   "bins/maknae/src/board.rs",
   # #630: the session screen's pure core. A key read as Enter submits a half-typed task; a store that drops an unseen report loses it after the kernel was told it was delivered; a composer that writes report text raw lets it move the cursor over the banner.
-  "bins/maknae/src/screen/fixed.rs",
   "bins/maknae/src/screen/keys.rs",
   "bins/maknae/src/screen/editor.rs",
   "bins/maknae/src/screen/blocks.rs",
   "bins/maknae/src/screen/wrap.rs",
   "bins/maknae/src/screen/frame.rs",
   "bins/maknae/src/screen/escape.rs",
+  # #885: the client core. A buffer that grows leaves an unwiped copy of the conversation.
+  "crates/maknae-client/src/fixed.rs",
   # #630: the agent session's task book. A bare /stop that reaches a reported task stops the wrong one; an acknowledgement sent before its report is drawn removes a report nobody saw; a close read from report text lets an agent forge "stopped".
   "bins/maknae/src/tasking/book.rs",
   "bins/maknae/src/tasking/commands.rs",
@@ -738,7 +739,7 @@ files = [
 # The security-critical crates developers run mutation testing on (operator decision 2026-08-04).
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
 # maknae carries the session's screen and task book and the board flows (T1).
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine", "maknae-tool-run", "maknae"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine", "maknae-tool-run", "maknae", "maknae-client"]
 
 [t2]
 floor_production_region = 90
@@ -1023,6 +1024,10 @@ why = "module declarations + re-exports + PRIVILEGED_MARKER; the boot logic is b
 [[t3]]
 path = "crates/maknae-agent/src/lib.rs"
 why = "module declarations only; the loop logic is transcript.rs (T1) and the other module files (call.rs, render.rs, drive.rs, budget.rs, session.rs, wire.rs)"
+
+[[t3]]
+path = "crates/maknae-client/src/lib.rs"
+why = "#885: the no_std attribute, module declarations and re-exports only; the logic is fixed.rs (T1)"
 
 [[t3]]
 path = "crates/maknae-loop/src/lib.rs"
@@ -1361,7 +1366,7 @@ why = "#630: the screen's module root: module declarations, two plain data types
 
 [[t3]]
 path = "bins/maknae/src/screen/term.rs"
-why = "#630: the session screen's terminal I/O — raw mode over tty.rs's Restore, the enter and leave mode sequences, the panic hook that restores the terminal and ends the session, the stop that is taken only where a shell can continue it, and the readiness wait for input. Proven on a real pseudo-terminal: the exact termios and mode bytes come back on drop and on a panic (observed by the panic's own hook before unwinding), and dropping the wait releases its thread. The decisions it serves are T1 in maknae::screen's blocks, editor, escape, fixed, frame, keys and wrap."
+why = "#630: the session screen's terminal I/O — raw mode over tty.rs's Restore, the enter and leave mode sequences, the panic hook that restores the terminal and ends the session, the stop that is taken only where a shell can continue it, and the readiness wait for input. Proven on a real pseudo-terminal: the exact termios and mode bytes come back on drop and on a panic (observed by the panic's own hook before unwinding), and dropping the wait releases its thread. The decisions it serves are T1 in maknae::screen's blocks, editor, escape, frame, keys and wrap, and in maknae-client::fixed."
 
 [[t3]]
 path = "bins/maknae/src/screen/run.rs"

@@ -5,7 +5,6 @@
 pub(crate) mod blocks;
 pub(crate) mod editor;
 pub(crate) mod escape;
-pub(crate) mod fixed;
 pub(crate) mod frame;
 pub(crate) mod keys;
 pub(crate) mod plain;

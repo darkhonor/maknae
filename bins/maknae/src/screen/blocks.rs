@@ -1,6 +1,6 @@
-use super::fixed::{FixedText, Full};
 use super::wrap::{cell_width, RowSpan, Wrapper};
 use crate::screen::escape::{display_piece, DISPLAY_EXPANSION, DISPLAY_PIECE_MAX};
+use maknae_client::{FixedText, Full};
 use std::collections::VecDeque;
 use std::ops::{Range, RangeInclusive};
 

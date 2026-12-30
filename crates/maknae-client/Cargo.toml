@@ -1,0 +1,15 @@
+[package]
+name = "maknae-client"
+publish.workspace = true
+description = "The UI-neutral client core (ADR-0042): the session's rules for any front end. No operating-system calls. Untrusted; never linked into maknaed."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zeroize = { version = "1", default-features = false, features = ["alloc"] }

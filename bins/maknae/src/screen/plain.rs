@@ -1,6 +1,6 @@
 use super::term::{write_all, Readable, TermError};
 use crate::screen::escape::display_safe;
-use crate::screen::fixed::FixedText;
+use maknae_client::FixedText;
 use nix::errno::Errno;
 use std::os::fd::{AsFd, OwnedFd};
 use zeroize::{Zeroize, Zeroizing};
