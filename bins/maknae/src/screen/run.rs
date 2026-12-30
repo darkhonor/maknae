@@ -1,8 +1,9 @@
 use super::term::{Readable, Session, TermError, Writer, Written, LEAVE_WAIT};
-use crate::screen::store::{Conversation, EntryKind};
 use crate::screen::editor::{EditOutcome, Editor};
 use crate::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
 use crate::screen::keys::{Decoder, Key};
+use crate::screen::rows::Page;
+use crate::screen::store::{Conversation, EntryKind};
 use crate::screen::Commands;
 use maknae_proto::BannerSpec;
 use nix::errno::Errno;
@@ -82,7 +83,7 @@ pub(crate) struct Driver<C: Caller> {
     caller: C,
     events: Option<mpsc::Receiver<C::Event>>,
     banner: Option<BannerSpec>,
-    conversation: Conversation,
+    conversation: Page,
     viewport: Viewport,
     editor: Editor,
     size: TerminalSize,
@@ -138,7 +139,7 @@ impl<C: Caller> Driver<C> {
             caller,
             events: Some(events),
             banner,
-            conversation,
+            conversation: Page::new(conversation),
             viewport: Viewport::new(),
             editor: Editor::new(input_cap),
             size,
@@ -221,7 +222,7 @@ impl<C: Caller> Driver<C> {
                 Ok(None)
             }
             Wake::Event(Some(event)) => {
-                let step = self.caller.event(event, &mut self.conversation);
+                let step = self.caller.event(event, &mut self.conversation.store);
                 Ok(self.step(step))
             }
             Wake::Event(None) => {
@@ -230,7 +231,7 @@ impl<C: Caller> Driver<C> {
             }
             Wake::Tick => {
                 self.tick = None;
-                let step = self.caller.tick(&mut self.conversation);
+                let step = self.caller.tick(&mut self.conversation.store);
                 Ok(self.step(step))
             }
             Wake::LeaveWindow => {
@@ -267,7 +268,7 @@ impl<C: Caller> Driver<C> {
         if self.session.suspend()? {
             self.enter_owed = true;
         } else {
-            let _ = self.conversation.push(EntryKind::Notice, NO_SUSPEND);
+            let _ = self.conversation.store.push(EntryKind::Notice, NO_SUSPEND);
         }
         self.resize(true)
     }
@@ -331,7 +332,7 @@ impl<C: Caller> Driver<C> {
         let exit = match outcome {
             EditOutcome::Submitted(text) => {
                 self.dirty = true;
-                let step = self.caller.submit(text, &mut self.conversation);
+                let step = self.caller.submit(text, &mut self.conversation.store);
                 self.step(step)
             }
             EditOutcome::Changed | EditOutcome::Cleared => {
@@ -343,13 +344,13 @@ impl<C: Caller> Driver<C> {
                     "the request is at its limit of {} bytes",
                     self.editor.capacity()
                 );
-                let _ = self.conversation.push(EntryKind::Notice, &notice);
+                let _ = self.conversation.store.push(EntryKind::Notice, &notice);
                 self.dirty = true;
                 None
             }
             EditOutcome::Full | EditOutcome::Nothing => None,
             EditOutcome::LeaveRequested => {
-                let step = self.caller.leave(&mut self.conversation);
+                let step = self.caller.leave(&mut self.conversation.store);
                 self.step(step)
             }
         };

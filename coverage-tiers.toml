@@ -571,10 +571,11 @@ files = [
   "crates/maknae-agent/src/conversations.rs",
   # #713: the board settings and clear flows. A wrong arm resets a setting the person did not name, reports a change the kernel did not confirm, or loops.
   "bins/maknae/src/board.rs",
-  # #630: the session screen's pure core. A key read as Enter submits a half-typed task; a store that drops an unseen report loses it after the kernel was told it was delivered; a composer that writes report text raw lets it move the cursor over the banner.
+  # #630: the session screen's pure core. A key read as Enter submits a half-typed task; a store that drops an unseen report loses it after the kernel was told it was delivered; a row that resumes in the wrong place of an escape or a tab draws text the entry does not hold; a composer that writes report text raw lets it move the cursor over the banner.
   "bins/maknae/src/screen/keys.rs",
   "bins/maknae/src/screen/editor.rs",
   "bins/maknae/src/screen/store.rs",
+  "bins/maknae/src/screen/rows.rs",
   "bins/maknae/src/screen/wrap.rs",
   "bins/maknae/src/screen/frame.rs",
   "bins/maknae/src/screen/escape.rs",
@@ -1372,7 +1373,7 @@ why = "#630: the screen's module root: module declarations, two plain data types
 
 [[t3]]
 path = "bins/maknae/src/screen/term.rs"
-why = "#630: the session screen's terminal I/O — raw mode over tty.rs's Restore, the enter and leave mode sequences, the panic hook that restores the terminal and ends the session, the stop that is taken only where a shell can continue it, and the readiness wait for input. Proven on a real pseudo-terminal: the exact termios and mode bytes come back on drop and on a panic (observed by the panic's own hook before unwinding), and dropping the wait releases its thread. The decisions it serves are T1 in maknae::screen's blocks, editor, escape, frame, keys and wrap, and in maknae-client::fixed."
+why = "#630: the session screen's terminal I/O — raw mode over tty.rs's Restore, the enter and leave mode sequences, the panic hook that restores the terminal and ends the session, the stop that is taken only where a shell can continue it, and the readiness wait for input. Proven on a real pseudo-terminal: the exact termios and mode bytes come back on drop and on a panic (observed by the panic's own hook before unwinding), and dropping the wait releases its thread. The decisions it serves are T1 in maknae::screen's store, rows, editor, escape, frame, keys and wrap, and in maknae-client::fixed."
 
 [[t3]]
 path = "bins/maknae/src/screen/run.rs"

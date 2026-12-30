@@ -2,17 +2,18 @@
 //! full-screen session over `screen::run`, and the plain-line session, wired
 //! to the kernel's tasker verbs. What the session decides is
 //! `crate::tasking::book::Book`'s.
-use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::plain::{Line, Lines};
+use crate::screen::rows::shown;
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
+use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::term::{both_terminals, Session, TermError};
 use crate::screen::{Commands, HeaderLine, MenuItem};
 use crate::stderr::errln;
-use crate::tasking::book::{joined, Alloc, Answer, Book, Entered, Failure, Op, Standing};
+use crate::tasking::book::{alloc_of, Alloc, Answer, Book, Entered, Failure, Op, Standing};
 use crate::tasking::text;
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
-use maknae_client::Untrusted;
+use maknae_client::{Flow, Untrusted};
 use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
@@ -838,7 +839,7 @@ fn print_new(
     };
     let mut at = match *printed {
         Some(p) if p >= last => return Ok(()),
-        Some(p) if conv.has_item(p) => conv.next_item(p),
+        Some(p) if conv.has(p) => conv.next(p),
         Some(_) => conv.first(),
         None => conv.first(),
     };
@@ -847,16 +848,28 @@ fn print_new(
             let (entry, _) = entry_text(conv, id);
             lines.write_line(&entry)?;
         }
-        conv.mark_seen(id..=id);
+        conv.seen(id, id);
         *printed = Some(id);
-        at = conv.next_item(id).filter(|next| *next <= last);
+        at = conv.next(id).filter(|next| *next <= last);
     }
     Ok(())
 }
 
+/// The text entry `id` shows, in one zeroizing buffer allocated at its length,
+/// and where it was allocated.
 fn entry_text(conv: &Conversation, id: EntryId) -> (Zeroizing<String>, Alloc) {
-    let segments: Vec<&str> = conv.segments(id).collect();
-    joined(segments.iter().map(|s| s.len()).sum(), &segments)
+    let mut len = 0;
+    shown(conv, id, &mut |piece| {
+        len += piece.len();
+        Flow::More
+    });
+    let mut text = Zeroizing::new(String::with_capacity(len));
+    let at = alloc_of(&text, text.capacity());
+    shown(conv, id, &mut |piece| {
+        text.push_str(piece);
+        Flow::More
+    });
+    (text, at)
 }
 
 async fn plain<T: Tasker, L: Leaf, S: TokenSupply>(

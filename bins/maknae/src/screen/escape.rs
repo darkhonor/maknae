@@ -36,7 +36,7 @@ pub fn display_safe_len(s: &str) -> usize {
 /// `s` for a terminal: every control character but the line break, U+2028,
 /// U+2029 and every format character as visible `\u{XXXX}`, everything else
 /// verbatim. A line break stays, because the screen ends a row at it and never
-/// writes it. A tab is escaped here; the conversation store expands it to
+/// writes it. A tab is escaped here; a conversation row expands it to
 /// spaces instead. Writes all of `s` or, when it does not fit, nothing.
 pub fn display_safe(s: &str, out: &mut FixedText) -> Result<(), Full> {
     if display_safe_len(s) > out.room() {

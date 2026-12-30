@@ -1,7 +1,6 @@
 use super::commands::{parse, Parsed};
 use super::text::{self, Unknown};
 use crate::screen::store::{Conversation, EntryId, EntryKind};
-use crate::screen::escape::display_safe_len;
 use crate::screen::HeaderLine;
 use maknae_client::Unbound;
 use maknae_proto::{
@@ -899,7 +898,7 @@ impl Book {
                 Some(close) => text::close_line(close),
                 None => report.text.expose(),
             };
-            if conv.would_drop_unseen(display_safe_len(&head) + 1 + display_safe_len(body)) {
+            if conv.would_drop_unseen(head.len() + 1 + body.len()) {
                 return;
             }
             let (entry, _) = report_entry(&head, body);
@@ -1255,6 +1254,8 @@ fn read_failure(e: &Failure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::rows::{shown, Page};
+    use maknae_client::Flow;
     use maknae_proto::{TaskClose, TaskId};
 
     fn task(n: u8) -> TaskRef {
@@ -1393,7 +1394,14 @@ mod tests {
                 return vec![];
             };
             (first.get()..=last.get())
-                .map(|n| self.conv.segments(EntryId::nth(n)).collect())
+                .map(|n| {
+                    let mut text = String::new();
+                    shown(&self.conv, EntryId::nth(n), &mut |piece| {
+                        text.push_str(piece);
+                        Flow::More
+                    });
+                    text
+                })
                 .collect()
         }
 
@@ -1403,7 +1411,7 @@ mod tests {
 
         fn draw_all(&mut self) {
             if let (Some(first), Some(last)) = (self.conv.first(), self.conv.last()) {
-                self.conv.mark_seen(first..=last);
+                self.conv.seen(first, last);
             }
         }
 
@@ -1679,7 +1687,7 @@ mod tests {
             "an unacknowledged report is not shown twice"
         );
         let first = run.conv.first().unwrap();
-        run.conv.mark_seen(first..=first);
+        run.conv.seen(first, first);
         run.now += COLLECT_IDLE_MS;
         assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 4));
         run.answer(reports(vec![report(8, 5, "also done", None)]));
@@ -1872,16 +1880,20 @@ mod tests {
         ]));
         let _ = run.op();
         run.answer(Ok(Answer::Tasks(vec![])));
-        let first = run.conv.first().unwrap();
-        let rows = run.conv.item_rows(first, 10);
-        run.conv.mark_rows(first, 10, 1..rows);
+        let mut page = Page::new(std::mem::replace(&mut run.conv, Conversation::new(0, 0)));
+        let first = page.store.first().unwrap();
+        let rows = page.item_rows(first, 10);
+        page.mark_rows(first, 10, 1..rows);
+        std::mem::swap(&mut run.conv, &mut page.store);
         run.wait(60_000);
         assert_eq!(run.texts().len(), 1, "the head was never drawn");
         assert_eq!(
             run.book.header().right,
             "1 report waiting: scroll down to read on"
         );
-        run.conv.mark_rows(first, 10, 0..1);
+        std::mem::swap(&mut run.conv, &mut page.store);
+        page.mark_rows(first, 10, 0..1);
+        run.conv = page.store;
         run.wait(1_000);
         let texts = run.texts();
         assert!(
@@ -2790,7 +2802,7 @@ mod tests {
 
     #[test]
     fn a_report_waits_while_its_worst_case_size_would_push_out_an_unseen_one() {
-        for (body, shown) in [(102, 2), (103, 1)] {
+        for (body, shown) in [(114, 2), (115, 1)] {
             let mut run = Run::new(Standing::Enrolled);
             run.conv = Conversation::new(3 * 64, 64);
             run.now = COLLECT_IDLE_MS;

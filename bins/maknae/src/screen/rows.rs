@@ -1,0 +1,599 @@
+use super::store::{Conversation, EntryId};
+use super::wrap::{cell_width, RowSpan, Wrapper};
+use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
+use maknae_client::{Escaper, Flow};
+use std::collections::VecDeque;
+use std::ops::Range;
+use zeroize::Zeroizing;
+
+pub(crate) const EARLIER_OUTPUT_DROPPED: &str = "earlier output dropped";
+const CHECKPOINT_ROWS: u32 = 256;
+const TAB_STOP: usize = 8;
+const TAB_SPACES: &str = "        ";
+
+/// A place in an entry's shown text: `shown` is its offset there, `source` the
+/// offset in the stored text of the character whose piece holds it, `col` the
+/// tab column before that character, and `skip` the bytes of its piece before it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Mark {
+    shown: usize,
+    source: usize,
+    col: usize,
+    skip: u8,
+}
+
+impl Mark {
+    fn within(self, bytes: usize) -> Mark {
+        Mark {
+            shown: self.shown + bytes,
+            skip: self.skip + bytes as u8,
+            ..self
+        }
+    }
+
+    /// Where the row after the one `c` here closed begins.
+    fn next_row(self, c: char) -> Mark {
+        if c == '\n' {
+            Mark {
+                shown: self.shown + 1,
+                source: self.source + 1,
+                col: 0,
+                skip: 0,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Hands on an entry's shown text from a mark: each stored character as its
+/// display piece, a tab as the spaces to the next stop counted from the start
+/// of its line.
+struct Shown<'f> {
+    at: Mark,
+    each: &'f mut dyn FnMut(Mark, &str) -> Flow,
+}
+
+impl Escaper for Shown<'_> {
+    fn raw(&mut self, text: &str) -> Flow {
+        let mut buf = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
+        for c in text.chars() {
+            let at = self.at;
+            let (piece, col) = match c {
+                '\t' => {
+                    let n = TAB_STOP - at.col % TAB_STOP;
+                    (&TAB_SPACES[..n], at.col + n)
+                }
+                '\n' => ("\n", 0),
+                _ => (display_piece(c, &mut buf), at.col + cell_width(c)),
+            };
+            let rest = piece.get(usize::from(at.skip)..).unwrap_or_default();
+            self.at = Mark {
+                shown: at.shown + rest.len(),
+                source: at.source + c.len_utf8(),
+                col,
+                skip: 0,
+            };
+            if (self.each)(at, rest) == Flow::Stop {
+                return Flow::Stop;
+            }
+        }
+        Flow::More
+    }
+}
+
+fn chars_from(
+    store: &Conversation,
+    id: EntryId,
+    from: Mark,
+    each: &mut dyn FnMut(Mark, char) -> Flow,
+) {
+    let mut pieces = |at: Mark, piece: &str| {
+        for (i, c) in piece.char_indices() {
+            if each(at.within(i), c) == Flow::Stop {
+                return Flow::Stop;
+            }
+        }
+        Flow::More
+    };
+    store.read(
+        id,
+        from.source,
+        &mut Shown {
+            at: from,
+            each: &mut pieces,
+        },
+    );
+}
+
+/// Hands on the text entry `id` shows, in pieces, until `to` says stop.
+pub(crate) fn shown(store: &Conversation, id: EntryId, to: &mut dyn FnMut(&str) -> Flow) {
+    store.read(
+        id,
+        0,
+        &mut Shown {
+            at: Mark::default(),
+            each: &mut |_, piece| to(piece),
+        },
+    );
+}
+
+/// One row of an entry: its span in the entry's shown text, and where it starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Row {
+    pub span: RowSpan,
+    from: Mark,
+}
+
+struct WrapIndex {
+    width: u16,
+    rows: u32,
+    checkpoints: Vec<Mark>,
+}
+
+struct Record {
+    id: EntryId,
+    /// The rows drawn so far at `Page::drawn_width`, while not yet seen.
+    drawn: Option<Range<u32>>,
+    index: Option<WrapIndex>,
+}
+
+/// The conversation as rows: the store, each entry's wrap at the width last
+/// asked, and the rows drawn of each entry not yet seen.
+pub(crate) struct Page {
+    pub store: Conversation,
+    records: VecDeque<Record>,
+    drawn_width: u16,
+}
+
+impl Page {
+    pub(crate) fn new(store: Conversation) -> Page {
+        Page {
+            store,
+            records: VecDeque::new(),
+            drawn_width: 0,
+        }
+    }
+
+    /// Forgets the records of entries the store dropped and adds one for each new entry.
+    fn sync(&mut self) {
+        match self.store.first() {
+            Some(first) => {
+                while self.records.front().is_some_and(|r| r.id < first) {
+                    self.records.pop_front();
+                }
+            }
+            None => self.records.clear(),
+        }
+        let mut next = match self.records.back() {
+            Some(last) => self.store.next(last.id),
+            None => self.store.first(),
+        };
+        while let Some(id) = next {
+            self.records.push_back(Record {
+                id,
+                drawn: None,
+                index: None,
+            });
+            next = self.store.next(id);
+        }
+    }
+
+    fn record_at(&mut self, id: EntryId) -> Option<usize> {
+        self.sync();
+        let first = self.records.front()?.id.get();
+        let at = usize::try_from(id.get().checked_sub(first)?).ok()?;
+        (at < self.records.len()).then_some(at)
+    }
+
+    /// The first row source: the dropped notice once output was dropped, else the oldest entry.
+    pub(crate) fn first_item(&self) -> Option<EntryId> {
+        if self.store.dropped_earlier() {
+            Some(EntryId::DROPPED_NOTICE)
+        } else {
+            self.store.first()
+        }
+    }
+
+    pub(crate) fn last_item(&self) -> Option<EntryId> {
+        self.store.last().or_else(|| self.first_item())
+    }
+
+    pub(crate) fn next_item(&self, id: EntryId) -> Option<EntryId> {
+        if id == EntryId::DROPPED_NOTICE {
+            return self.store.first();
+        }
+        self.store.next(id)
+    }
+
+    pub(crate) fn prev_item(&self, id: EntryId) -> Option<EntryId> {
+        if id == EntryId::DROPPED_NOTICE {
+            return None;
+        }
+        match self.store.prev(id) {
+            Some(prev) => Some(prev),
+            None if self.store.dropped_earlier() => Some(EntryId::DROPPED_NOTICE),
+            None => None,
+        }
+    }
+
+    /// Whether `id` is still a row source.
+    pub(crate) fn has_item(&self, id: EntryId) -> bool {
+        if id == EntryId::DROPPED_NOTICE {
+            self.store.dropped_earlier()
+        } else {
+            self.store.has(id)
+        }
+    }
+
+    /// Entries after `id` not yet seen.
+    pub(crate) fn unseen_after(&self, id: EntryId) -> u32 {
+        self.store.unseen_after(id)
+    }
+
+    /// Rows `id` takes at `width`; the dropped notice is one row.
+    pub(crate) fn item_rows(&mut self, id: EntryId, width: u16) -> u32 {
+        if id == EntryId::DROPPED_NOTICE {
+            return 1;
+        }
+        self.index(id, width).map_or(0, |i| i.rows)
+    }
+
+    /// Rows `rows` of `id` at `width`, into `out` (cleared first).
+    pub(crate) fn rows_of(
+        &mut self,
+        id: EntryId,
+        width: u16,
+        rows: Range<u32>,
+        out: &mut Vec<Row>,
+    ) {
+        out.clear();
+        if id == EntryId::DROPPED_NOTICE {
+            if rows.contains(&0) {
+                out.push(Row {
+                    span: RowSpan {
+                        start: 0,
+                        end: EARLIER_OUTPUT_DROPPED.len(),
+                    },
+                    from: Mark::default(),
+                });
+            }
+            return;
+        }
+        let checkpoint = (rows.start / CHECKPOINT_ROWS) as usize;
+        let Some(&from) = self
+            .index(id, width)
+            .and_then(|i| i.checkpoints.get(checkpoint))
+        else {
+            return;
+        };
+        let mut row = checkpoint as u32 * CHECKPOINT_ROWS;
+        let mut wrapper = Wrapper::new(width, from.shown);
+        let mut start = from;
+        let mut end = from.shown;
+        chars_from(&self.store, id, from, &mut |at, c| {
+            if row >= rows.end {
+                return Flow::Stop;
+            }
+            end = at.shown + c.len_utf8();
+            if let Some(span) = wrapper.feed(at.shown, c) {
+                if rows.contains(&row) {
+                    out.push(Row { span, from: start });
+                }
+                row += 1;
+                start = at.next_row(c);
+            }
+            Flow::More
+        });
+        if rows.contains(&row) {
+            out.push(Row {
+                span: wrapper.finish(end),
+                from: start,
+            });
+        }
+    }
+
+    /// Hands the characters of `row` of `id` to `put`, until it says stop.
+    pub(crate) fn draw(&self, id: EntryId, row: &Row, put: &mut dyn FnMut(char) -> Flow) {
+        if id == EntryId::DROPPED_NOTICE {
+            let text = EARLIER_OUTPUT_DROPPED
+                .get(row.span.start..row.span.end)
+                .unwrap_or_default();
+            for c in text.chars() {
+                if put(c) == Flow::Stop {
+                    return;
+                }
+            }
+            return;
+        }
+        let end = row.span.end;
+        chars_from(&self.store, id, row.from, &mut |at, c| {
+            if at.shown >= end {
+                return Flow::Stop;
+            }
+            put(c)
+        });
+    }
+
+    /// Forgets the rows drawn of every entry not yet seen when `width` is not the
+    /// width they were drawn at.
+    pub(crate) fn drawn_at(&mut self, width: u16) {
+        if width != self.drawn_width {
+            self.drawn_width = width;
+            for record in &mut self.records {
+                record.drawn = None;
+            }
+        }
+    }
+
+    /// Rows `rows` of `id` were drawn at `width`. The entry is seen once the rows
+    /// drawn, joined while each new run overlaps or touches them, cover all of it.
+    pub(crate) fn mark_rows(&mut self, id: EntryId, width: u16, rows: Range<u32>) {
+        self.drawn_at(width);
+        if rows.is_empty() || self.store.is_seen(id) != Some(false) {
+            return;
+        }
+        let total = self.item_rows(id, width);
+        let Some(at) = self.record_at(id) else {
+            return;
+        };
+        let record = &mut self.records[at];
+        let drawn = match record.drawn.take() {
+            Some(d) if rows.start <= d.end && d.start <= rows.end => {
+                d.start.min(rows.start)..d.end.max(rows.end)
+            }
+            Some(d) => d,
+            None => rows,
+        };
+        if drawn.start == 0 && drawn.end >= total {
+            self.store.seen(id, id);
+        } else {
+            record.drawn = Some(drawn);
+        }
+    }
+
+    /// The entries from `first` to `last` were drawn whole.
+    pub(crate) fn mark_seen(&mut self, first: EntryId, last: EntryId) {
+        self.store.seen(first, last);
+    }
+
+    fn index(&mut self, id: EntryId, width: u16) -> Option<&WrapIndex> {
+        let at = self.record_at(id)?;
+        let fresh = self.records[at]
+            .index
+            .as_ref()
+            .is_some_and(|i| i.width == width);
+        if !fresh {
+            let mut wrapper = Wrapper::new(width, 0);
+            let mut rows = 0u32;
+            let mut checkpoints = vec![Mark::default()];
+            chars_from(&self.store, id, Mark::default(), &mut |at, c| {
+                if wrapper.feed(at.shown, c).is_some() {
+                    rows += 1;
+                    if rows.is_multiple_of(CHECKPOINT_ROWS) {
+                        checkpoints.push(at.next_row(c));
+                    }
+                }
+                Flow::More
+            });
+            self.records[at].index = Some(WrapIndex {
+                width,
+                rows: rows + 1,
+                checkpoints,
+            });
+        }
+        self.records[at].index.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen::escape::{display_safe_len, DISPLAY_EXPANSION};
+    use crate::screen::store::{EntryKind, BLOCK_BYTES};
+    use crate::screen::wrap::rows_for;
+
+    fn shown_text(c: &Conversation, id: EntryId) -> String {
+        let mut text = String::new();
+        shown(c, id, &mut |piece| {
+            text.push_str(piece);
+            Flow::More
+        });
+        text
+    }
+
+    fn drawn(page: &Page, id: EntryId, row: &Row) -> String {
+        let mut text = String::new();
+        page.draw(id, row, &mut |c| {
+            text.push(c);
+            Flow::More
+        });
+        text
+    }
+
+    fn rows(page: &mut Page, id: EntryId, width: u16, rows: Range<u32>) -> Vec<String> {
+        let mut out = Vec::new();
+        page.rows_of(id, width, rows, &mut out);
+        out.iter().map(|r| drawn(page, id, r)).collect()
+    }
+
+    fn pieces_read(c: &Conversation, id: EntryId) -> usize {
+        struct Count(usize);
+        impl Escaper for Count {
+            fn raw(&mut self, _: &str) -> Flow {
+                self.0 += 1;
+                Flow::More
+            }
+        }
+        let mut count = Count(0);
+        c.read(id, 0, &mut count);
+        count.0
+    }
+
+    #[test]
+    fn one_maximal_hostile_report_fits_the_cap() {
+        let ceiling = maknae_config::PROMPT_MAX_CEILING;
+        let mut c = Conversation::for_prompt_ceiling(ceiling);
+        let hostile = "\u{1b}".repeat(ceiling);
+        assert_eq!(display_safe_len(&hostile), DISPLAY_EXPANSION * ceiling);
+        let report = c.push(EntryKind::Report, &hostile).unwrap();
+        drop(hostile);
+        let (mut len, mut escapes) = (0, true);
+        shown(&c, report, &mut |piece| {
+            len += piece.len();
+            escapes &= piece == "\\u{001b}";
+            Flow::More
+        });
+        assert_eq!(len, DISPLAY_EXPANSION * ceiling);
+        assert!(escapes);
+    }
+
+    #[test]
+    fn small_entries_share_a_block_and_a_large_one_spans_blocks_without_splitting_a_piece() {
+        let mut c = Conversation::new(64 * 8, 64);
+        let l = c
+            .push(EntryKind::Report, &"가나다\u{1b}".repeat(10))
+            .unwrap();
+        assert_eq!(shown_text(&c, l), "가나다\\u{001b}".repeat(10));
+    }
+
+    #[test]
+    fn rows_drawn_with_an_empty_run_still_join() {
+        let mut page = Page::new(Conversation::new(64 * 4, 64));
+        let id = page.store.push(EntryKind::Report, "ab\ncd").unwrap();
+        page.mark_rows(id, 10, 0..0);
+        page.mark_rows(id, 10, 1..2);
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 10, 0..1);
+        assert_eq!(page.store.is_seen(id), Some(true));
+    }
+
+    #[test]
+    fn a_tab_expands_to_the_next_eight_column_stop() {
+        let mut c = Conversation::new(64 * 8, 64);
+        let cases = [
+            ("a\tb", format!("a{}b", " ".repeat(7))),
+            ("12345678\tx", format!("12345678{}x", " ".repeat(8))),
+            (
+                "a\tb\n\tc",
+                format!("a{}b\n{}c", " ".repeat(7), " ".repeat(8)),
+            ),
+            ("가\tx", format!("가{}x", " ".repeat(6))),
+            ("\u{1b}\tx", format!("\\u{{001b}}{}x", " ".repeat(8))),
+            ("\t\t", " ".repeat(16)),
+            ("ab\t\tx", format!("ab{}x", " ".repeat(14))),
+        ];
+        for (input, want) in cases {
+            let id = c.push(EntryKind::Report, input).unwrap();
+            assert_eq!(shown_text(&c, id), want, "{input:?}");
+            assert!(!shown_text(&c, id).contains('\t'));
+        }
+    }
+
+    #[test]
+    fn an_entry_spanning_blocks_wraps_as_one_text() {
+        let mut page = Page::new(Conversation::new(64 * 8, 64));
+        let long = "abcdefghij".repeat(20);
+        let id = page.store.push(EntryKind::Report, &long).unwrap();
+        assert!(pieces_read(&page.store, id) > 2);
+        assert_eq!(page.item_rows(id, 30), 7);
+        assert_eq!(
+            rows(&mut page, id, 30, 2..4),
+            [long[60..90].to_string(), long[90..120].to_string()]
+        );
+        assert_eq!(page.item_rows(id, 200), 1);
+        assert_eq!(page.item_rows(EntryId::DROPPED_NOTICE, 10), 1);
+    }
+
+    #[test]
+    fn row_lookups_past_a_checkpoint_match_a_full_wrap() {
+        let mut page = Page::new(Conversation::new(BLOCK_BYTES * 4, BLOCK_BYTES));
+        let long: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let id = page.store.push(EntryKind::Report, &long).unwrap();
+        assert_eq!(page.item_rows(id, 40), 2001);
+        assert_eq!(
+            rows(&mut page, id, 40, 700..703),
+            ["line 700", "line 701", "line 702"]
+        );
+        assert_eq!(rows(&mut page, id, 40, 1999..2005), ["line 1999", ""]);
+    }
+
+    #[test]
+    fn a_row_that_starts_inside_an_escape_or_a_tab_resumes_there() {
+        let escapes = "a\u{1b}".repeat(400);
+        let tabs = vec!["\u{1b}\t"; 200].join("\n");
+        for (text, width) in [(escapes, 5), (tabs, 6)] {
+            let mut page = Page::new(Conversation::new(1 << 20, 4096));
+            let id = page.store.push(EntryKind::Report, &text).unwrap();
+            let full = shown_text(&page.store, id);
+            let mut want = Vec::new();
+            rows_for(&full, width, &mut want);
+            let total = page.item_rows(id, width);
+            assert_eq!(total as usize, want.len());
+            assert!(total > 2 * CHECKPOINT_ROWS, "{total}");
+            let mut out = Vec::new();
+            for r in 0..total {
+                page.rows_of(id, width, r..r + 1, &mut out);
+                let span = want[r as usize];
+                assert_eq!(out.len(), 1, "row {r}");
+                assert_eq!(out[0].span, span, "row {r}");
+                assert_eq!(
+                    drawn(&page, id, &out[0]),
+                    full[span.start..span.end],
+                    "row {r}"
+                );
+            }
+            let index = page.records[0].index.as_ref().unwrap();
+            assert!(index.checkpoints[1..].iter().all(|m| m.skip > 0));
+        }
+    }
+
+    #[test]
+    fn the_rows_of_a_dropped_entry_are_none_and_its_record_is_gone() {
+        let mut page = Page::new(Conversation::new(64 * 2, 64));
+        let a = page
+            .store
+            .push(EntryKind::Request, &"a".repeat(64))
+            .unwrap();
+        assert_eq!(page.item_rows(a, 10), 7);
+        let mut out = Vec::new();
+        page.rows_of(a, 10, 0..1, &mut out);
+        let row = out[0];
+        assert_eq!(drawn(&page, a, &row), "a".repeat(10));
+        assert!(!page.has_item(EntryId::DROPPED_NOTICE));
+        let b = page
+            .store
+            .push(EntryKind::Request, &"b".repeat(128))
+            .unwrap();
+        assert!(!page.has_item(a));
+        assert!(page.has_item(EntryId::DROPPED_NOTICE));
+        assert_eq!(page.item_rows(a, 10), 0);
+        page.rows_of(a, 10, 0..7, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(drawn(&page, a, &row), "");
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].id, b);
+    }
+
+    #[test]
+    fn an_entry_is_seen_once_every_row_was_drawn_and_not_before() {
+        let mut page = Page::new(Conversation::new(1 << 16, 4096));
+        let id = page
+            .store
+            .push(EntryKind::Report, "one\ntwo\nthree\nfour")
+            .unwrap();
+        let n = page.item_rows(id, 10);
+        assert_eq!(n, 4);
+        page.mark_rows(id, 10, 1..n);
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 10, 0..1);
+        assert_eq!(page.store.is_seen(id), Some(true));
+
+        let other = page.store.push(EntryKind::Report, "five\nsix").unwrap();
+        page.mark_rows(other, 10, 1..2);
+        page.mark_rows(other, 20, 0..1);
+        assert_eq!(page.store.is_seen(other), Some(false));
+        page.mark_rows(other, 20, 1..2);
+        assert_eq!(page.store.is_seen(other), Some(true));
+    }
+}

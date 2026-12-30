@@ -1,14 +1,16 @@
 //! The session screen (#630). The pure core: key decoding, the line editor, the
-//! conversation's block store, display-width wrapping and the frame composer. The
-//! terminal driver over it: raw mode and the full-screen modes, signals, the run loop,
-//! and the plain-line reader and writer for a session without a terminal.
-pub(crate) mod store;
+//! conversation's store of entries and its rows, display-width wrapping and the
+//! frame composer. The terminal driver over it: raw mode and the full-screen
+//! modes, signals, the run loop, and the plain-line reader and writer for a
+//! session without a terminal.
 pub(crate) mod editor;
 pub(crate) mod escape;
 pub(crate) mod frame;
 pub(crate) mod keys;
 pub(crate) mod plain;
+pub(crate) mod rows;
 pub(crate) mod run;
+pub(crate) mod store;
 pub(crate) mod term;
 pub(crate) mod wrap;
 
