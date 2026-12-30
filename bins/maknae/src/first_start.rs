@@ -532,8 +532,9 @@ fn preflight(euid: u32, verb: &'static str) -> Result<(), Error> {
     }
 }
 
-/// Held for the whole of a command, on a directory every installed host has.
-fn lock(layout: &Layout<'_>, verb: &'static str) -> Result<maknae_io::AnchorLock, Error> {
+/// Held while a command changes this host's keys, on a directory every installed host has.
+/// `outcome` says what a refused caller left undone.
+pub(crate) fn lock(layout: &Layout<'_>, outcome: &str) -> Result<maknae_io::AnchorLock, Error> {
     let dir = layout.at(Path::new("/etc/maknae"));
     let failed = |e: IoError| Error::Read {
         path: dir.clone(),
@@ -546,7 +547,7 @@ fn lock(layout: &Layout<'_>, verb: &'static str) -> Result<maknae_io::AnchorLock
     let anchor = maknae_io::open_anchor(&dir, required, StrategyPref::Auto).map_err(failed)?;
     anchor.try_lock_exclusive().map_err(|e| match e {
         IoError::Locked { .. } => Error::Refused(format!(
-            "another maknae first-start or maknae ca renew is running; {verb} changed nothing"
+            "another maknae first-start, maknae ca renew or maknae enroll --rotate-seal-key is running; {outcome}"
         )),
         e => failed(e),
     })
@@ -1060,7 +1061,7 @@ where
     Fut: Future<Output = Result<S, EnrollError>>,
 {
     preflight(euid, FIRST_START)?;
-    let _lock = lock(layout, FIRST_START)?;
+    let _lock = lock(layout, "first-start changed nothing")?;
     let store = open().await?;
     first_start_on(&store, layout, now, detect_locale()).await
 }
@@ -1078,7 +1079,7 @@ where
     Fut: Future<Output = Result<S, EnrollError>>,
 {
     preflight(euid, CA_RENEW)?;
-    let _lock = lock(layout, CA_RENEW)?;
+    let _lock = lock(layout, "ca renew changed nothing")?;
     let store = open().await?;
     ca_renew_on(&store, layout, now).await
 }
@@ -2783,7 +2784,7 @@ pub(crate) mod tests {
         let e = run_first_start(0, open, &l, NOW).await.unwrap_err();
         assert_eq!(
             e.to_string(),
-            "another maknae first-start or maknae ca renew is running; first-start changed nothing"
+            "another maknae first-start, maknae ca renew or maknae enroll --rotate-seal-key is running; first-start changed nothing"
         );
         let open = || async {
             opened.set(true);
@@ -2792,7 +2793,7 @@ pub(crate) mod tests {
         let e = run_ca_renew(0, open, &l, NOW).await.unwrap_err();
         assert_eq!(
             e.to_string(),
-            "another maknae first-start or maknae ca renew is running; ca renew changed nothing"
+            "another maknae first-start, maknae ca renew or maknae enroll --rotate-seal-key is running; ca renew changed nothing"
         );
         assert!(!opened.get());
         assert_eq!(std::fs::read_dir(at(&l, "/etc/maknae")).unwrap().count(), 0);
@@ -2994,6 +2995,15 @@ pub(crate) mod tests {
         assert!(!kept.unwrap());
         assert_eq!(*store.calls.borrow(), []);
         assert!(!seal_pub.exists());
+
+        let held = lock(&l, "").unwrap();
+        let refused = crate::enroll::seal_key_on_enroll(&store, &l, true, Locale::EnUs).await;
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "another maknae first-start, maknae ca renew or maknae enroll --rotate-seal-key is running; the sealing key was not replaced; run enroll again once it has finished"
+        );
+        assert_eq!(*store.calls.borrow(), []);
+        drop(held);
 
         let rotated = crate::enroll::seal_key_on_enroll(&store, &l, true, Locale::EnUs).await;
         assert!(rotated.unwrap());

@@ -47,7 +47,7 @@ You can also run it yourself, which `maknae enroll` asks for on a host where it 
 sudo maknae first-start
 ```
 
-It refuses a caller that is not root (``maknae first-start must run as root: run `sudo maknae first-start` ``), and refuses to run beside another first start or a `ca renew` (`another maknae first-start or maknae ca renew is running; first-start changed nothing`). If a CA key is present but its certificate is missing, it refuses and writes nothing.
+It refuses a caller that is not root (``maknae first-start must run as root: run `sudo maknae first-start` ``), and refuses to run beside another first start, a `ca renew` or an `enroll --rotate-seal-key` (`another maknae first-start, maknae ca renew or maknae enroll --rotate-seal-key is running; first-start changed nothing`). If a CA key is present but its certificate is missing, it refuses and writes nothing.
 
 ### Show the root certificate
 

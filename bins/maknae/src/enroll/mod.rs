@@ -1600,6 +1600,11 @@ pub(crate) async fn seal_key_on_enroll(
     if !rotate {
         return Ok(false);
     }
+    let _lock = crate::first_start::lock(
+        layout,
+        "the sealing key was not replaced; run enroll again once it has finished",
+    )
+    .map_err(|e| EnrollError::State(e.to_string()))?;
     place_seal_key(store, layout, crate::first_start::KeyWrite::Replace, locale).await?;
     Ok(true)
 }

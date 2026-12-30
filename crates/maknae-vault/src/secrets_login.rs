@@ -82,10 +82,9 @@ impl Superseded {
             tokens.retain(|h| !h.lapsed());
             tokens
                 .iter()
-                .filter_map(|h| {
-                    MaknaeSecret::new(zeroize::Zeroizing::new(h.token.expose().to_owned())).ok()
-                })
-                .collect()
+                .map(|h| MaknaeSecret::new(zeroize::Zeroizing::new(h.token.expose().to_owned())))
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("a superseded Vault token could not be copied: {}", e.why()))?
         };
         if held.is_empty() {
             return Ok(());
