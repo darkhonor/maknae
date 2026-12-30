@@ -16,6 +16,16 @@ const MEMBER_LEAF: Duration = Duration::from_secs(259_200);
 pub(crate) const LIST_LIFETIME: u64 = 259_200;
 /// How long a leaf is kept past its end, the margin a stored revocation is kept by.
 const HELD_PAST_END: u64 = crate::desired::REVOKED_KEPT_SECS;
+/// The most leaves held under one name, the newest kept; an agent or its helper holding this
+/// many unexpired is refused another.
+pub(crate) const LEAVES_PER_NAME: usize = 256;
+
+/// Why a leaf was not issued: it could not be signed, or its record was not appended.
+#[derive(Debug)]
+pub(crate) enum Withheld {
+    Signing(CaError),
+    Record(VaultError),
+}
 
 /// An unexpired leaf the kernel issued.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,12 +95,15 @@ impl KernelIssuer {
             leaves.retain(|leaf| leaf.not_after.saturating_add(HELD_PAST_END) >= now);
             !leaves.is_empty()
         });
-        held.entry(subject.identity_name().into_owned())
-            .or_default()
-            .push(Held {
-                serial: signed.serial.clone(),
-                not_after: validity.not_after,
-            });
+        let leaves = held
+            .entry(subject.identity_name().into_owned())
+            .or_default();
+        leaves.push(Held {
+            serial: signed.serial.clone(),
+            not_after: validity.not_after,
+        });
+        let over = leaves.len().saturating_sub(LEAVES_PER_NAME);
+        leaves.drain(..over);
         Ok(signed)
     }
 
@@ -239,7 +252,8 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
     }
 
     /// `subject`'s leaf for `public_key`, signed at `now` and recorded as issued to `uid`, or
-    /// `None` when `still` no longer holds once it is signed. A leaf not returned is not held.
+    /// `None` when `still`, asked once the leaf is held, no longer holds. A leaf not returned is
+    /// not held, and nothing is recorded for it.
     pub(crate) async fn issue_unless(
         &self,
         issuer: &KernelIssuer,
@@ -248,10 +262,10 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
         uid: u32,
         now: u64,
         still: impl FnOnce() -> bool,
-    ) -> Result<Option<Vec<u8>>, VaultError> {
+    ) -> Result<Option<Vec<u8>>, Withheld> {
         let signed = issuer
             .sign(subject, public_key, now)
-            .map_err(|e| VaultError::Issue(e.to_string()))?;
+            .map_err(Withheld::Signing)?;
         let name = subject.identity_name();
         if !still() {
             issuer.discard(&name, &signed.serial);
@@ -264,7 +278,7 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
             .await
         {
             issuer.discard(&name, &signed.serial);
-            return Err(e);
+            return Err(Withheld::Record(e));
         }
         Ok(Some(signed.certificate_der))
     }
@@ -296,7 +310,11 @@ impl<E: AuditEmit + Send + Sync + 'static> LeafSource for KernelLeaves<E> {
                     crate::run::unix_now(),
                     || true,
                 )
-                .await?
+                .await
+                .map_err(|withheld| match withheld {
+                    Withheld::Signing(e) => VaultError::Issue(e.to_string()),
+                    Withheld::Record(e) => e,
+                })?
                 .ok_or_else(|| VaultError::Issue("the kernel's own leaf was withdrawn".into()))
         })
     }
@@ -572,6 +590,60 @@ mod tests {
             issuer.forget("maknae-agent-jin"),
             [],
             "a leaf ended more than 72 hours ago is dropped at the next signing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaf_is_held_before_its_enrollment_is_checked_again_and_dropped_when_it_fails() {
+        maknae_crypto::init().unwrap();
+        let recorder = Arc::new(Recorder(Default::default(), false));
+        let trail = trail(&recorder);
+        let issuer = issuer();
+        let hobi = PlaneSubject::Agent(AgentId::parse("hobi").unwrap());
+        let now = crate::run::unix_now();
+        let checked = std::sync::atomic::AtomicBool::new(false);
+        let issued = trail
+            .issue_unless(&issuer, &hobi, &identity_key(), 2001, now, || {
+                assert_eq!(
+                    issuer.held("maknae-agent-hobi", now).len(),
+                    1,
+                    "the leaf is held when the enrollment is checked"
+                );
+                checked.store(true, std::sync::atomic::Ordering::SeqCst);
+                false
+            })
+            .await;
+        assert!(matches!(issued, Ok(None)));
+        assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(issuer.names().is_empty());
+        assert!(recorder.records().is_empty(), "the refusal is the caller's");
+    }
+
+    #[test]
+    fn each_name_keeps_only_its_newest_leaves() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        let egress = PlaneSubject::Fixed(Plane::Egress);
+        let hobi = PlaneSubject::Agent(AgentId::parse("hobi").unwrap());
+        let key = identity_key();
+        let kept = issuer.sign(&hobi, &key, now).unwrap().serial;
+        let serials: Vec<Vec<u8>> = (0..=LEAVES_PER_NAME)
+            .map(|_| issuer.sign(&egress, &key, now).unwrap().serial)
+            .collect();
+        let held: Vec<Vec<u8>> = issuer
+            .held("maknae-egress", now)
+            .into_iter()
+            .map(|h| h.serial)
+            .collect();
+        assert_eq!(held, serials[1..], "the oldest is dropped");
+        assert_eq!(
+            issuer
+                .held("maknae-agent-hobi", now)
+                .into_iter()
+                .map(|h| h.serial)
+                .collect::<Vec<_>>(),
+            [kept]
         );
     }
 

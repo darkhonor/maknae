@@ -872,7 +872,7 @@ fn within_wait_on<F: std::future::Future<Output = ()> + 'static>(
     }
 }
 
-type Material = (Vec<u8>, maknae_io::Zeroizing<Vec<u8>>);
+pub(crate) type Material = (Vec<u8>, maknae_io::Zeroizing<Vec<u8>>);
 
 fn make_issuer() -> Material {
     use maknae_crypto::ca::{create_root, Root, Validity};
@@ -881,6 +881,18 @@ fn make_issuer() -> Material {
     let root = Root::load(&root.certificate_der, &root.key_pkcs8).unwrap();
     let issuer = root
         .create_issuer("test issuer", Validity::from_now(now, 157_680_000))
+        .unwrap();
+    (issuer.certificate_der, issuer.key_pkcs8)
+}
+
+/// An internal issuer whose certificate ends `secs` from now.
+pub(crate) fn issuer_ending_in(secs: u64) -> Material {
+    use maknae_crypto::ca::{create_root, Root, Validity};
+    let now = crate::run::unix_now();
+    let root = create_root("test root", Validity::from_now(now, 315_360_000)).unwrap();
+    let root = Root::load(&root.certificate_der, &root.key_pkcs8).unwrap();
+    let issuer = root
+        .create_issuer("test issuer", Validity::from_now(now, secs))
         .unwrap();
     (issuer.certificate_der, issuer.key_pkcs8)
 }

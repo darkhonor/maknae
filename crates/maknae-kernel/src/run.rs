@@ -8046,9 +8046,31 @@ pub(crate) fn offload_refusal(
     rec: AuditRecord,
     dropped: &std::sync::atomic::AtomicU64,
 ) {
-    if let Err(err) = tx.try_send(rec) {
+    if tx.try_send(rec).is_err() {
         dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("maknaed: connection-refusal audit offload dropped a record: {err}");
+    }
+}
+
+/// Closes the refusal queue and waits for `drain` to write what it holds, within
+/// `AUDIT_DRAIN_SHUTDOWN_TIMEOUT`; says what was lost.
+pub(crate) async fn finish_refusal_drain(
+    tx: mpsc::Sender<AuditRecord>,
+    drain: &mut tokio::task::JoinHandle<()>,
+    dropped: &std::sync::atomic::AtomicU64,
+) {
+    drop(tx);
+    if await_drain_with_timeout(drain, AUDIT_DRAIN_SHUTDOWN_TIMEOUT).await == DrainOutcome::Aborted
+    {
+        eprintln!(
+            "maknaed: audit drain did not complete within {}s during shutdown; aborting drain to allow exit — some queued audit records may be lost",
+            AUDIT_DRAIN_SHUTDOWN_TIMEOUT.as_secs()
+        );
+    }
+    let unrecorded = dropped.load(std::sync::atomic::Ordering::Relaxed);
+    if unrecorded > 0 {
+        eprintln!(
+            "maknaed: {unrecorded} dropped connection-refusal record(s) were not counted on the trail before exit"
+        );
     }
 }
 
@@ -8590,21 +8612,7 @@ where
     // outcomes that can end the loop above (`GracefulShutdown` and
     // `SupervisorExited` share it), so bounding it here bounds both shutdown paths:
     // neither can hang here, and both still reach process exit.
-    drop(atcap_audit_tx);
-    if await_drain_with_timeout(&mut atcap_audit_task, AUDIT_DRAIN_SHUTDOWN_TIMEOUT).await
-        == DrainOutcome::Aborted
-    {
-        eprintln!(
-            "maknaed: audit drain did not complete within {}s during shutdown; aborting drain to allow exit — some queued audit records may be lost",
-            AUDIT_DRAIN_SHUTDOWN_TIMEOUT.as_secs()
-        );
-    }
-    let unrecorded = atcap_audit_dropped.load(std::sync::atomic::Ordering::Relaxed);
-    if unrecorded > 0 {
-        eprintln!(
-            "maknaed: {unrecorded} dropped connection-refusal record(s) were not counted on the trail before exit"
-        );
-    }
+    finish_refusal_drain(atcap_audit_tx, &mut atcap_audit_task, &atcap_audit_dropped).await;
 
     outcome
 }
@@ -9790,6 +9798,7 @@ pub(crate) struct Revocation {
 }
 
 /// A leaf revoked because the agent it names, or whose helper it names, is no longer enrolled.
+#[derive(Clone)]
 struct Unenrolled {
     name: String,
     agent: maknae_config::AgentId,
@@ -9848,17 +9857,47 @@ impl Revocation {
         }
         if let Err(e) = self.publish(unix_now()) {
             journal(format!(
-                "maknaed: crl: an unenrolled agent's leaves are revoked but the list was not                  published: {e}"
+                "maknaed: crl: an unenrolled agent's leaves are revoked but the list was not published: {e}"
             ));
         }
         self.unrecorded().extend(gone);
     }
 
-    fn take_unrecorded(&self) -> Vec<Unenrolled> {
-        std::mem::take(&mut *self.unrecorded())
+    /// Writes a `cert.revoke` record for each leaf an unenroll revoked, each taken off the queue
+    /// only once its append was tried, so one cut short is written by the next call.
+    async fn record_unenrolled<E: AuditEmit>(&self, sink: &E, ctx: &BootCtx<'_>, bound: Duration) {
+        let cert = BootCtx {
+            event: "cert",
+            ..*ctx
+        };
+        while let Some(gone) = self.next_unrecorded() {
+            let reason = format!(
+                "revoked: serial {}, until {}; by unenroll of agent {}",
+                lower_hex(&gone.held.serial),
+                gone.held.not_after,
+                gone.agent.as_str()
+            );
+            let mut rec = cert.record(
+                crate::issuer::REVOKE_ACTION,
+                "permit",
+                &reason,
+                "authorized",
+                None,
+            );
+            rec.object = Some(gone.name);
+            if let Err(e) = sink.emit_within(&rec, bound).await {
+                eprintln!("maknaed: AUDIT WRITE FAILED on a cert.revoke record ({reason}): {e}");
+            }
+            self.unrecorded()
+                .retain(|u| u.held.serial != gone.held.serial);
+        }
     }
 
-    // Changed only by whole extends and takes.
+    fn next_unrecorded(&self) -> Option<Unenrolled> {
+        self.unrecorded().first().cloned()
+    }
+
+    // Changed only by whole extends and retains.
     fn unrecorded(&self) -> std::sync::MutexGuard<'_, Vec<Unenrolled>> {
         self.unrecorded
             .lock()
@@ -10107,29 +10146,9 @@ where
             false,
         )
         .await;
-        let cert = BootCtx {
-            event: "cert",
-            ..ctx
-        };
-        for gone in self.revocation.take_unrecorded() {
-            let reason = format!(
-                "revoked: serial {}, until {}; by unenroll of agent {}",
-                lower_hex(&gone.held.serial),
-                gone.held.not_after,
-                gone.agent.as_str()
-            );
-            let mut rec = cert.record(
-                crate::issuer::REVOKE_ACTION,
-                "permit",
-                &reason,
-                "authorized",
-                None,
-            );
-            rec.object = Some(gone.name);
-            if let Err(e) = self.sink.emit_within(&rec, self.append_bound).await {
-                eprintln!("maknaed: AUDIT WRITE FAILED on a cert.revoke record ({reason}): {e}");
-            }
-        }
+        self.revocation
+            .record_unenrolled(self.sink.as_ref(), &ctx, self.append_bound)
+            .await;
     }
 
     /// A live edit; `released` is set to the uid a release acted on, resolved in the turn.
@@ -14549,8 +14568,11 @@ where
     if let Some(component) = component {
         component.abort();
     }
-    if let Some(issuing) = issuing {
-        issuing.abort();
+    if let Some((mut issuing, stop)) = issuing {
+        stop.notify_one();
+        if (&mut issuing).await.is_err() {
+            eprintln!("maknaed: the issue socket's serve task ended abnormally at stop");
+        }
     }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
@@ -14570,7 +14592,8 @@ where
     Ok(crate::handler::after_drain(outcome, drained))
 }
 
-/// The issue socket's serve task, or `None` with the reason journaled when it is not bound.
+/// The issue socket's serve task and its stop, or `None` with the reason journaled when it is not
+/// bound.
 fn serve_issue_socket<B: maknae_authz_basic::Baseline>(
     path: &Path,
     (identity, trust): (
@@ -14585,7 +14608,7 @@ fn serve_issue_socket<B: maknae_authz_basic::Baseline>(
     ),
     transport: &maknae_config::TransportConfig,
     members: &crate::desired::link::Members,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<(tokio::task::JoinHandle<()>, Arc<tokio::sync::Notify>)> {
     let listener = match PlaneListener::bind(
         path,
         Arc::clone(identity),
@@ -14596,7 +14619,7 @@ fn serve_issue_socket<B: maknae_authz_basic::Baseline>(
         Ok(listener) => listener,
         Err(e) => {
             journal(format!(
-                "maknaed: the issue socket {} is not bound: {e}; no component can be issued a                  leaf",
+                "maknaed: the issue socket {} is not bound: {e}; no component can be issued a leaf",
                 path.display()
             ));
             return None;
@@ -14629,10 +14652,15 @@ fn serve_issue_socket<B: maknae_authz_basic::Baseline>(
         handshake: Duration::from_millis(transport.handshake_timeout_ms),
         io: Duration::from_millis(transport.read_timeout_ms),
     };
-    Some(tokio::spawn(crate::issue_socket::serve_issue(
-        listener,
-        Arc::new(issuing),
-    )))
+    let stop = Arc::new(tokio::sync::Notify::new());
+    Some((
+        tokio::spawn(crate::issue_socket::serve_issue(
+            listener,
+            Arc::new(issuing),
+            Arc::clone(&stop),
+        )),
+        stop,
+    ))
 }
 
 /// The component socket's serve task (#772), or `None` with the reason journaled when it is
@@ -34359,11 +34387,19 @@ mod revocation_tests {
             issuer.names(),
             ["maknae-agent-hobi", "maknae-egress", "maknae-helper-hobi"]
         );
-        let recorded: Vec<(String, String, Vec<u8>)> = r
-            .take_unrecorded()
-            .into_iter()
-            .map(|u| (u.name, u.agent.as_str().to_string(), u.held.serial))
-            .collect();
+        let unrecorded = || -> Vec<(String, String, Vec<u8>)> {
+            r.unrecorded()
+                .iter()
+                .map(|u| {
+                    (
+                        u.name.clone(),
+                        u.agent.as_str().to_string(),
+                        u.held.serial.clone(),
+                    )
+                })
+                .collect()
+        };
+        let recorded = unrecorded();
         assert_eq!(
             recorded,
             [
@@ -34372,9 +34408,98 @@ mod revocation_tests {
                 ("maknae-helper-jin".into(), "jin".into(), jin[2].clone()),
             ]
         );
-        assert!(r.take_unrecorded().is_empty(), "each is recorded once");
         r.revoke_unenrolled(&view);
-        assert!(r.take_unrecorded().is_empty(), "a leaf is revoked once");
+        assert_eq!(unrecorded(), recorded, "a leaf is revoked once");
+    }
+
+    /// Keeps every record it is given; with `stalled`, never finishes an append.
+    #[derive(Default)]
+    struct Kept {
+        recs: std::sync::Mutex<Vec<AuditRecord>>,
+        stalled: bool,
+    }
+
+    impl AuditEmit for Kept {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
+            let stalled = self.stalled;
+            if !stalled {
+                self.recs.lock().unwrap().push(rec.clone());
+            }
+            async move {
+                if stalled {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unenrolls_records_cut_short_are_written_by_the_next_settle() {
+        use maknae_vault::PlaneSubject;
+        use std::task::{Context, Poll, Waker};
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::in_memory(1).unwrap(),
+            Arc::new(|| None),
+        );
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let jin = maknae_config::AgentId::parse("jin").unwrap();
+        for subject in [PlaneSubject::Agent(jin.clone()), PlaneSubject::Helper(jin)] {
+            r.issuer.sign(&subject, &key, unix_now()).unwrap();
+        }
+        r.revoke_unenrolled(&crate::enrollment::FixedEnrollment(Default::default()));
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "task",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let stalled = Kept {
+            stalled: true,
+            ..Kept::default()
+        };
+        {
+            let settle =
+                std::pin::pin!(r.record_unenrolled(&stalled, &ctx, Duration::from_secs(60)));
+            assert!(settle.poll(&mut cx).is_pending());
+        }
+        let kept = Kept::default();
+        let settle = std::pin::pin!(r.record_unenrolled(&kept, &ctx, Duration::from_secs(60)));
+        assert_eq!(settle.poll(&mut cx), Poll::Ready(()));
+        let objects: Vec<Option<String>> = kept
+            .recs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rec| rec.object.clone())
+            .collect();
+        assert_eq!(
+            objects,
+            [
+                Some("maknae-agent-jin".to_string()),
+                Some("maknae-helper-jin".to_string())
+            ]
+        );
+        let again = Kept::default();
+        let settle = std::pin::pin!(r.record_unenrolled(&again, &ctx, Duration::from_secs(60)));
+        assert_eq!(settle.poll(&mut cx), Poll::Ready(()));
+        assert!(
+            again.recs.lock().unwrap().is_empty(),
+            "each is written once"
+        );
     }
 
     #[test]
@@ -37363,7 +37488,8 @@ mod agent_listener_tests {
             Mute,
         }
 
-        /// The uid hobi was enrolled at when the member was told to stop him, once per stop.
+        /// The uid hobi was enrolled at when the member was told to stop him, once per stop;
+        /// `None` once the list names a serial in `Members::watched`.
         type Told = Arc<std::sync::Mutex<Vec<Option<u32>>>>;
 
         /// Hobi's enrolled uid in the installed snapshot.
@@ -37439,6 +37565,7 @@ mod agent_listener_tests {
         struct Members {
             fx: Fx,
             told: Vec<(Component, Told)>,
+            watched: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         }
 
         /// Hobi enrolled with a working task, and each member linked and sent its first state.
@@ -37466,8 +37593,20 @@ mod agent_listener_tests {
             .await;
             fx.baseline().set_hosts(crate::test_fixtures::BTS_HOSTS);
             let authorizer = Arc::clone(&fx.reloader.authorizer);
+            let revocation = Arc::clone(&fx.reloader.revocation);
+            let watched: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+            let watching = Arc::clone(&watched);
             let _ = slot.set(Arc::new(move || {
-                authorizer.baseline().snapshot().agent_uid("hobi")
+                let listed = watching
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|serial| revocation.crl.lists(serial));
+                authorizer
+                    .baseline()
+                    .snapshot()
+                    .agent_uid("hobi")
+                    .filter(|_| !listed)
             }));
             fx.write_agent("hobi", "hobi-svc", HOBI_UID, "user");
             reload(&fx).await;
@@ -37490,7 +37629,7 @@ mod agent_listener_tests {
                 all.iter().all(|c| links.desired().is_open(c))
             })
             .await;
-            (Members { fx, told }, task)
+            (Members { fx, told, watched }, task)
         }
 
         fn told(m: &[(Component, Told)], c: &Component) -> Vec<Option<u32>> {
@@ -37593,13 +37732,17 @@ mod agent_listener_tests {
             let agent = sign(PlaneSubject::Agent(hobi()));
             let helper = sign(PlaneSubject::Helper(hobi()));
             let member = sign(PlaneSubject::Fixed(Plane::Egress));
+            m.watched
+                .lock()
+                .unwrap()
+                .extend([agent.serial.clone(), helper.serial.clone()]);
             m.fx.remove_enrollment("hobi");
             reload(&m.fx).await;
             for c in three() {
                 assert_eq!(
                     told(&m.told, &c).first(),
                     Some(&Some(HOBI_UID)),
-                    "{c:?} was told to stop hobi while he was still enrolled, before any listing"
+                    "{c:?} was told to stop hobi while he was enrolled and none of his leaves listed"
                 );
             }
             assert!(revocation.crl.lists(&agent.serial));
@@ -37652,7 +37795,12 @@ mod agent_listener_tests {
                 (Component::Egress, Answer::Mute),
                 (Component::Proxy, Answer::Applies),
             ];
-            let (Members { fx, told: members }, task) = hobi_with("removal-mute", &answers).await;
+            let (
+                Members {
+                    fx, told: members, ..
+                },
+                task,
+            ) = hobi_with("removal-mute", &answers).await;
             fx.remove_enrollment("hobi");
             let fx = Arc::new(fx);
             let reloading = {

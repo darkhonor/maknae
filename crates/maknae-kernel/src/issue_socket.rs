@@ -16,11 +16,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::enrollment::EnrollmentView;
-use crate::issuer::{IssueTrail, KernelIssuer};
+use crate::issuer::{IssueTrail, KernelIssuer, Withheld, LEAVES_PER_NAME};
 use crate::run::{WhereCtx, ATCAP_AUDIT_QUEUE_DEPTH};
 
-/// The most unexpired leaves an agent, or its helper, may hold under its name.
-pub(crate) const AGENT_LEAVES_MAX: usize = 256;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 /// A public key's lowercase hex.
 const REGISTRY_FILE_BYTES: u64 = 5_184;
@@ -49,6 +47,7 @@ pub(crate) enum Refusal {
     Peer,
     Proof,
     LeafLimit,
+    Issuer,
 }
 
 impl Refusal {
@@ -61,6 +60,7 @@ impl Refusal {
             Refusal::Peer => "peer",
             Refusal::Proof => "proof",
             Refusal::LeafLimit => "leaf-limit",
+            Refusal::Issuer => "issuer",
         }
     }
 }
@@ -117,8 +117,8 @@ pub(crate) trait Registry: Send + Sync {
     fn public_key(&self, name: &str) -> Option<Vec<u8>>;
 }
 
-/// `<dir>/<name>.pub`, read at each request: owned by `owner`, writable by no one else, holding
-/// exactly the key's lowercase hex.
+/// `<dir>/<name>.pub`, read at each request through `dir`: the directory and the file owned by
+/// `owner` and writable by no one else, the file holding exactly the key's lowercase hex.
 pub(crate) struct FileRegistry {
     dir: PathBuf,
     owner: u32,
@@ -142,12 +142,18 @@ impl Registry for FileRegistry {
             regular_file: true,
             max_bytes: Some(REGISTRY_FILE_BYTES),
         };
-        let read = maknae_io::read_absolute(
-            &self.dir.join(format!("{name}.pub")),
-            target,
+        let dir = maknae_io::open_anchor(
+            &self.dir,
+            maknae_io::AnchorRequired {
+                owner: Some(self.owner),
+                mode_mask: Some(0o022),
+            },
             maknae_io::StrategyPref::Auto,
         )
         .ok()?;
+        let read = dir
+            .read(Path::new(&format!("{name}.pub")), None, target)
+            .ok()?;
         maknae_vault::identity_public_from_hex(std::str::from_utf8(&read.value).ok()?).ok()
     }
 }
@@ -186,7 +192,7 @@ pub(crate) fn decide(
 /// Whether `subject` may be issued another leaf while it holds `held` unexpired ones.
 pub(crate) fn within_bound(subject: &PlaneSubject, held: usize) -> bool {
     match subject {
-        PlaneSubject::Agent(_) | PlaneSubject::Helper(_) => held < AGENT_LEAVES_MAX,
+        PlaneSubject::Agent(_) | PlaneSubject::Helper(_) => held < LEAVES_PER_NAME,
         PlaneSubject::Fixed(_) => true,
     }
 }
@@ -271,6 +277,7 @@ fn context_line(peer: &OsPeer) -> String {
 pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
     listener: PlaneListener,
     issuing: Arc<Issuing<E>>,
+    stop: Arc<tokio::sync::Notify>,
 ) {
     let trail = &issuing.trail;
     let wctx = WhereCtx {
@@ -280,7 +287,7 @@ pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
     };
     let (tx, rx) = mpsc::channel(ATCAP_AUDIT_QUEUE_DEPTH);
     let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    tokio::spawn(crate::run::drain_refusal_audit(
+    let mut drain = tokio::spawn(crate::run::drain_refusal_audit(
         rx,
         Arc::clone(&trail.emit),
         Arc::clone(&dropped),
@@ -309,7 +316,12 @@ pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
     };
     let listener = Arc::new(listener);
     loop {
-        let (raw, creds) = match listener.accept_raw().await {
+        let accepted = tokio::select! {
+            biased;
+            () = stop.notified() => break,
+            accepted = listener.accept_raw() => accepted,
+        };
+        let (raw, creds) = match accepted {
             Ok(accepted) => accepted,
             Err(RawAcceptError::Accept(e)) => {
                 eprintln!("maknaed: issue socket: accept failed (continuing): {e}");
@@ -381,6 +393,7 @@ pub(crate) async fn serve_issue<E: AuditEmit + Send + Sync + 'static>(
             }
         });
     }
+    crate::run::finish_refusal_drain(tx, &mut drain, &dropped).await;
 }
 
 /// One request and one answer, each within the transport's read bound; every outcome is one
@@ -403,7 +416,7 @@ async fn serve_connection<E: AuditEmit + Send + Sync>(
         }
     };
     let IssueUp::Request { name, .. } = &up;
-    let claimed = Some(name.as_str());
+    let claimed = up.over_bound().is_none().then_some(name.as_str());
     let reply = match decide(
         &up,
         &binding,
@@ -431,7 +444,7 @@ async fn serve_connection<E: AuditEmit + Send + Sync>(
 }
 
 /// `subject`'s leaf for `key`, signed, still enrolled once signed, and recorded; `Err(None)`
-/// when the refusal is already recorded or cannot be.
+/// only when the leaf's own record could not be appended.
 async fn issue<E: AuditEmit + Send + Sync>(
     issuing: &Issuing<E>,
     peer: &OsPeer,
@@ -453,7 +466,14 @@ async fn issue<E: AuditEmit + Send + Sync>(
     match leaf {
         Ok(Some(leaf)) => Ok(leaf),
         Ok(None) => Err(Some(Refusal::NotEnrolled)),
-        Err(e) => {
+        Err(Withheld::Signing(e)) => {
+            eprintln!(
+                "maknaed: issue socket: {name}'s leaf for uid {} could not be signed: {e}",
+                peer.uid
+            );
+            Err(Some(Refusal::Issuer))
+        }
+        Err(Withheld::Record(e)) => {
             eprintln!(
                 "maknaed: issue socket: {name}'s leaf was not issued to uid {}: {e}",
                 peer.uid
@@ -503,7 +523,7 @@ mod tests {
         CertificateDer, CertificateSigningRequestDer, ServerName, UnixTime,
     };
     use maknae_crypto::rustls::server::danger::ClientCertVerifier;
-    use maknae_proto::issue::{IssueReply, IssueUp, ISSUE_CSR_MAX};
+    use maknae_proto::issue::{IssueReply, IssueUp, ISSUE_CSR_MAX, ISSUE_NAME_MAX};
     use maknae_vault::framed::{read_framed, write_framed};
     use maknae_vault::test_pki::{public_key, serial, uri_sans, validity};
     use maknae_vault::{
@@ -904,6 +924,7 @@ mod tests {
             Refusal::Peer,
             Refusal::Proof,
             Refusal::LeafLimit,
+            Refusal::Issuer,
         ]
         .into_iter()
         .map(Refusal::as_str)
@@ -917,7 +938,8 @@ mod tests {
                 "not-registered",
                 "peer",
                 "proof",
-                "leaf-limit"
+                "leaf-limit",
+                "issuer"
             ]
         );
     }
@@ -961,10 +983,10 @@ mod tests {
 
     #[test]
     fn an_agent_or_its_helper_is_bounded_by_the_leaves_it_holds_and_a_member_is_not() {
-        assert_eq!(AGENT_LEAVES_MAX, 256);
+        assert_eq!(LEAVES_PER_NAME, 256);
         for subject in [PlaneSubject::Agent(hobi()), PlaneSubject::Helper(hobi())] {
-            assert!(within_bound(&subject, AGENT_LEAVES_MAX - 1), "{subject:?}");
-            assert!(!within_bound(&subject, AGENT_LEAVES_MAX), "{subject:?}");
+            assert!(within_bound(&subject, LEAVES_PER_NAME - 1), "{subject:?}");
+            assert!(!within_bound(&subject, LEAVES_PER_NAME), "{subject:?}");
         }
         for plane in [
             Plane::Runner(Audience::People),
@@ -1015,6 +1037,19 @@ mod tests {
         std::fs::write(&elsewhere, key.public_hex()).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
         assert_eq!(ours.public_key("maknae-egress"), None, "a symlink");
+        std::fs::remove_file(&file).unwrap();
+        put(&key.public_hex(), 0o644);
+        assert!(ours.public_key("maknae-egress").is_some());
+        for mode in [0o775, 0o757] {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                ours.public_key("maknae-egress"),
+                None,
+                "a directory others may write, {mode:o}"
+            );
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ours.public_key("maknae-egress").is_some());
         let host = FileRegistry::host(Path::new("/etc/maknae"));
         assert_eq!(
             (host.dir.as_path(), host.owner),
@@ -1123,6 +1158,7 @@ mod tests {
         issuer: Arc<KernelIssuer>,
         keys: Arc<Keys>,
         in_flight: Arc<InFlight>,
+        stop: Arc<tokio::sync::Notify>,
         task: tokio::task::JoinHandle<()>,
         _kernel: (Arc<PlaneClient>, tempfile::TempDir),
     }
@@ -1139,10 +1175,23 @@ mod tests {
         trail: &Arc<Trail>,
         os_peer: OsPeerOf,
     ) -> Served {
+        serving_signing(accounts, view, trail, os_peer, None).await
+    }
+
+    /// As [`serving`], the socket signing with `signing` when given; the kernel's own leaf is
+    /// always the test issuer's.
+    async fn serving_signing(
+        accounts: Accounts,
+        view: impl EnrollmentView + 'static,
+        trail: &Arc<Trail>,
+        os_peer: OsPeerOf,
+        signing: Option<Arc<KernelIssuer>>,
+    ) -> Served {
         maknae_crypto::init().unwrap();
         let (cert, key) = crate::test_fixtures::issuer_material();
-        let issuer = KernelIssuer::from_parts(cert, key, TD).unwrap();
-        let own = KernelLeaves::new(Arc::clone(&issuer), trail_over(&Trail::new(), "own"));
+        let own_issuer = KernelIssuer::from_parts(cert, key, TD).unwrap();
+        let issuer = signing.unwrap_or_else(|| Arc::clone(&own_issuer));
+        let own = KernelLeaves::new(own_issuer, trail_over(&Trail::new(), "own"));
         let kernel =
             PlaneClient::with_source(PlaneSubject::Fixed(Plane::Kernel), TD, Arc::new(own))
                 .unwrap();
@@ -1178,13 +1227,15 @@ mod tests {
             handshake: Duration::from_secs(60),
             io: Duration::from_secs(60),
         });
-        let task = tokio::spawn(serve_issue(listener, issuing));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(serve_issue(listener, issuing, Arc::clone(&stop)));
         Served {
             path,
             trust,
             issuer,
             keys,
             in_flight,
+            stop,
             task,
             _kernel: (kernel, dir),
         }
@@ -1352,6 +1403,39 @@ mod tests {
             .unwrap();
         drop(silent);
         until("four records", || trail.issues().len() == 4).await;
+        let mut long = PlaneConnector::connect_certless(&s.path, &s.trust, kernel_san())
+            .await
+            .unwrap();
+        let over = IssueUp::Request {
+            name: format!("maknae-egress{}", "x".repeat(ISSUE_NAME_MAX)),
+            csr: maknae_proto::Bytes::new(csr_for(&egress(), TD).into()),
+            proof: maknae_proto::Bytes::new(vec![0; 10].into()),
+        };
+        let mut body = Vec::new();
+        ciborium::into_writer(&over, &mut body).unwrap();
+        let frame = [&u32::try_from(body.len()).unwrap().to_be_bytes()[..], &body].concat();
+        tokio::io::AsyncWriteExt::write_all(&mut long, &frame)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_framed::<IssueReply, _>(&mut long).await.unwrap(),
+            IssueReply::Refused
+        );
+        until("five records", || trail.issues().len() == 5).await;
+        let (ending, ending_key) = crate::test_fixtures::issuer_ending_in(3_600);
+        let ending = KernelIssuer::from_parts(&ending, &ending_key, TD).unwrap();
+        let e = serving_signing(
+            as_egress(),
+            nobody_enrolled(),
+            &trail,
+            uid_only,
+            Some(ending),
+        )
+        .await;
+        let unsignable = component(&e, egress(), e.keys.register(&egress()));
+        assert!(unsignable.mint().await.is_err());
+        until("six records", || trail.issues().len() == 6).await;
+        assert!(e.issuer.names().is_empty());
         let recs = trail.issues();
         let facts: Vec<_> = recs
             .iter()
@@ -1400,6 +1484,20 @@ mod tests {
                     None,
                     me(),
                     "refused: request; no peer context"
+                ),
+                (
+                    "cert",
+                    "deny",
+                    None,
+                    me(),
+                    "refused: request; no peer context"
+                ),
+                (
+                    "cert",
+                    "deny",
+                    Some("maknae-egress"),
+                    me(),
+                    "refused: issuer; no peer context"
                 ),
             ]
         );
@@ -1612,6 +1710,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_refusals_are_written_before_the_socket_stops() {
+        let trail = Trail::holding(|_| true);
+        let mut s = serving(at_no_component(), nobody_enrolled(), &trail, uid_only).await;
+        for _ in 0..3 {
+            assert!(reads_end_of_file(&s.path).await);
+        }
+        assert!(trail.records().is_empty(), "the trail is blocked");
+        s.stop.notify_one();
+        trail.release();
+        within(&mut s.task).await.unwrap();
+        assert_eq!(trail.connections().len(), 3);
+    }
+
+    #[tokio::test]
     async fn an_agent_holding_its_bound_of_leaves_is_refused_and_a_member_is_not() {
         let trail = Trail::new();
         let view = FixedEnrollment([(hobi(), me())].into());
@@ -1626,7 +1738,7 @@ mod tests {
         let spare =
             maknae_vault::identity_public_from_hex(&IdentityKey::generate().unwrap().public_hex())
                 .unwrap();
-        for _ in 0..AGENT_LEAVES_MAX - 1 {
+        for _ in 0..LEAVES_PER_NAME - 1 {
             s.issuer.sign(&agent, &spare, now).unwrap();
             s.issuer.sign(&egress(), &spare, now).unwrap();
         }
