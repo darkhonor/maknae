@@ -42,7 +42,7 @@ use maknae_proto::{
     FrameCaps, FrameClass, Payload, ProtoErrCode, Request, RespResult, SecretText, Verb,
     ATTEMPT_REQUEST_MAX, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
-use maknae_vault::{load_ca_pin, ControlTrust, PlaneConnector, SanRule, VAULT_SECTION};
+use maknae_vault::{read_public_issuer, ControlTrust, PlaneConnector, SanRule, VAULT_SECTION};
 
 const TEST: &str = "a_web_call_reaches_its_listed_site_through_the_proxy_and_nothing_else";
 const ROLE: &str = "MAKNAE_E2E_ROLE";
@@ -362,7 +362,7 @@ impl Plane {
         let doc = load_config(dir, &specs).unwrap();
         let transport = transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
         let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
-        let ca = load_ca_pin(dir).unwrap();
+        let ca = read_public_issuer().unwrap();
         let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
         Plane {
             trust,

@@ -76,15 +76,14 @@ pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
 pub use ca::{
-    certificate_der_from_pem, certificate_pem, load_ca_pin, load_ca_pin_in, load_owned_ca_pin_in,
-    CaBundle, CLIENT_CA_FILE, INT_CA_FILE, ROOT_CA_FILE,
+    certificate_der_from_pem, certificate_pem, load_owned_ca_pin_in, CaBundle, CLIENT_CA_FILE,
+    INT_CA_FILE, ROOT_CA_FILE,
 };
 pub use client::{PlaneClient, PlaneIdentity};
 pub use config::{
     error_chain, user_auth_from_value, validate_deployment_id, validate_vault_addr,
     vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig, UserAuthMethod,
-    VaultConfig, DEFAULT_APPROLE_MOUNT, DEFAULT_PKI_INT_MOUNT, DEFAULT_RUNNER_APPROLE_MOUNT,
-    DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
+    VaultConfig, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
 pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
@@ -102,11 +101,10 @@ pub use issuer_key_io::read_issuer_key;
 #[cfg(target_os = "macos")]
 pub use keychain::read_plane_key;
 pub use keychain_policy::{
-    agent_identity_keychain_item, agent_keychain_item, daemon_keychain_pointer, gate,
-    graph_keychain_pointer, issuer_keychain_pointer, parse_pointer, pointer_document,
-    read_agent_gated, read_agent_identity_gated, read_gated, KeychainDelete, KeychainItem,
-    KeychainPlane, AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT,
-    SYSTEM_KEYCHAIN,
+    agent_identity_keychain_item, agent_keychain_item, gate, graph_keychain_pointer,
+    issuer_keychain_pointer, parse_pointer, pointer_document, read_agent_gated,
+    read_agent_identity_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
+    AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
 };
 pub use maknae_io::peer_identity::{
     creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,
@@ -124,22 +122,20 @@ pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
 pub use seal_pub_io::{read_public_issuer, read_seal_pub_pem};
 #[cfg(unix)]
 pub use seal_pub_store::{
-    choose_present, linux_home_from_os_release, public_home_dir, seal_pub_path, SealPubHome,
+    linux_home_from_os_release, public_home_dir, seal_pub_path, SealPubHome,
     MAX_PUBLIC_ISSUER_BYTES, MAX_SEAL_PUB_BYTES,
 };
 pub use secret_io::read_agent_secret;
 pub use secret_source::{
-    credentials_directory_env, daemon_sealed_credential, generate_graph_key, graph_key_from_bytes,
-    graph_key_from_hex, issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
+    credentials_directory_env, generate_graph_key, graph_key_from_bytes, graph_key_from_hex,
+    issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
     resolve_egress_seal_key_source, resolve_graph_key_source, resolve_issuer_key_source,
-    runner_role_id_credential, runner_secret_id_credential, seal_key_from_hex, seal_key_to_hex,
-    EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
-    AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
-    DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME, EGRESS_IDENTITY_KEY_CRED_NAME,
-    EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME, GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME,
-    HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
-    MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
-    PROXY_SECRET_ID_CRED_NAME, ROOT_CA_KEY_CRED_NAME,
+    seal_key_from_hex, seal_key_to_hex, EgressSealKeySource, GraphKeySource, IssuerKeySource,
+    SecretSourceError, AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
+    EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
+    GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME,
+    MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
+    ROOT_CA_KEY_CRED_NAME,
 };
 pub use secrets_login::{
     AgentLogin, RevokeFailure, SecretsLogin, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
@@ -162,9 +158,7 @@ pub use token_record::{
     TOKEN_RESIDUAL_FILE, USER_CREDS_MIN_SYSTEMD,
 };
 #[cfg(unix)]
-pub use token_store::{
-    erase_user_token, load_user_token, observe_systemd_creds, read_user_token, store_user_token,
-};
+pub use token_store::{erase_user_token, observe_systemd_creds, read_user_token, store_user_token};
 pub use transit::{parse_transit_signature, ServiceLogin, TRANSIT_SIGN_INPUT_MAX_BYTES};
 pub use trust_bundle::ControlTrust;
 pub use user_login::{

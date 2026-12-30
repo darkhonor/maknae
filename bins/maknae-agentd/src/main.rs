@@ -88,10 +88,7 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?,
     );
-    let ca = maknae_vault::load_ca_pin(&config_dir).map_err(|e| e.to_string())?;
-    let crl = maknae_vault::Crl::none();
-    let trust =
-        maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    let (trust, crl) = plane_impl::issuer_trust(&config_dir, 0, std::path::Path::new("/"))?;
     let key = maknae_vault::read_agent_identity_key(&id, enrollment.uid)
         .map_err(|e| format!("the agent's identity key: {e}"))?;
     let subject = maknae_vault::PlaneSubject::Agent(id.clone());

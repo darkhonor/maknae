@@ -123,7 +123,7 @@ files_type(maknae_vendor_grammar_t)
 # Self-exec
 allow maknaed_t maknaed_exec_t:file { read execute execute_no_trans open getattr };
 
-# Read config + private (posture marker + degraded path; the ENCRYPTED .cred is
+# Read config + private (posture marker; the ENCRYPTED .cred is
 # read by init_t, NOT here — this grants only the daemon-read artifacts).
 allow maknaed_t maknae_etc_t:dir { open read search getattr };
 allow maknaed_t maknae_etc_t:file { read open getattr };

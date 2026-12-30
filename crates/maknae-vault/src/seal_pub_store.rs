@@ -106,10 +106,6 @@ pub(crate) fn not_one_public_issuer(both: Option<[SealPubHome; 2]>) -> VaultErro
     }
 }
 
-pub fn choose_present(found: &[(SealPubHome, bool)]) -> Result<SealPubHome, VaultError> {
-    one_present(found).map_err(not_one_seal_pub)
-}
-
 pub(crate) fn seal_pub_dir_required(owner: u32) -> AnchorRequired {
     AnchorRequired {
         owner: Some(owner),
@@ -281,6 +277,8 @@ mod tests {
     #[test]
     fn exactly_one_present_location_is_chosen() {
         use SealPubHome::{Debian, MacOs, RedHat};
+        let choose_present =
+            |found: &[(SealPubHome, bool)]| one_present(found).map_err(not_one_seal_pub);
         assert_eq!(
             choose_present(&[(RedHat, true), (Debian, false)]).unwrap(),
             RedHat

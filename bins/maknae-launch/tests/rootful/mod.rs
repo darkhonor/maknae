@@ -502,7 +502,8 @@ async fn agent_plane() -> AgentFront {
     let login = maknae_vault::AgentLogin::from_client(config_dir, &cfg);
     let login = Arc::new(maknae_vault::SecretsLogin::for_agent(&login, secret).unwrap());
     login.log_in().await.expect("the agent logs in to Vault");
-    let ca = maknae_vault::load_ca_pin(config_dir).unwrap();
+    let ca =
+        maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), 0, Path::new("/")).unwrap();
     let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
     let key =
         maknae_vault::read_agent_identity_key(&id, uid).expect("the unit holds the identity key");

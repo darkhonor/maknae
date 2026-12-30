@@ -26,7 +26,7 @@ use maknae_proto::{
     FrameCaps, FrameClass, Payload, ProxyIdentityHex, Request, RespResult, ToolCall, Verb,
     ATTEMPT_REQUEST_MAX, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
-use maknae_vault::{load_ca_pin, ControlTrust, PlaneConnector, VAULT_SECTION};
+use maknae_vault::{read_public_issuer, ControlTrust, PlaneConnector, VAULT_SECTION};
 
 const TEST: &str = "a_proxied_invocation_reaches_its_site_and_nothing_else";
 const ROLE: &str = "MAKNAE_E2E_ROLE";
@@ -325,7 +325,7 @@ async fn mint() -> ProxyIdentityHex {
     let transport: TransportConfig =
         transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
     let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
-    let ca = load_ca_pin(&dir).unwrap();
+    let ca = read_public_issuer().unwrap();
     let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
     let kernel =
         maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id);

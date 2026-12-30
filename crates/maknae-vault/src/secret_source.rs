@@ -12,20 +12,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-/// The credential name `$CREDENTIALS_DIRECTORY` always carries for the daemon
-/// (systemd `LoadCredential=maknaed-secret-id:...` / `SetCredentialEncrypted`).
-pub const DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME: &str = "maknaed-secret-id";
-
-/// The TPM2-sealed file enroll writes and the posture marker names as its target.
-pub fn daemon_sealed_credential(config_dir: &Path) -> PathBuf {
-    config_dir
-        .join("private")
-        .join(format!("{DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME}.cred"))
-}
-
 pub const EGRESS_SEAL_KEY_CRED_NAME: &str = "maknae-egress-seal-key";
 pub const EGRESS_SECRET_ID_CRED_NAME: &str = "maknae-egress-secret-id";
-pub const PROXY_SECRET_ID_CRED_NAME: &str = "maknae-proxy-secret-id";
 pub const EGRESS_IDENTITY_KEY_CRED_NAME: &str = "maknae-egress-identity-key";
 pub const PROXY_IDENTITY_KEY_CRED_NAME: &str = "maknae-proxy-identity-key";
 pub const AGENT_IDENTITY_KEY_CRED_NAME: &str = "maknae-agent-identity-key";
@@ -38,13 +26,6 @@ pub const ROOT_CA_KEY_CRED_NAME: &str = "maknae-root-ca-key";
 pub const CLIENT_ISSUER_KEY_CRED_NAME: &str = "maknae-client-issuer-key";
 pub const GRAPH_KEY_BYTES: usize = 32;
 
-pub fn runner_role_id_credential(audience: crate::Audience) -> String {
-    format!("maknae-tool-run-{}-approle-id", audience.as_str())
-}
-
-pub fn runner_secret_id_credential(audience: crate::Audience) -> String {
-    format!("maknae-tool-run-{}-secret-id", audience.as_str())
-}
 pub(crate) const GRAPH_KEY_LENGTH: &str = "not exactly 32 bytes";
 const GRAPH_KEY_NOT_HEX: &str = "not 64 lower-case hexadecimal characters";
 const SEAL_KEY_LENGTH: &str = "empty or over 512 bytes";
@@ -370,13 +351,6 @@ fn classify(r: Result<String, VarError>) -> Result<Option<String>, VaultError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_sealed_daemon_credential_is_under_private() {
-        assert_eq!(
-            daemon_sealed_credential(Path::new("/etc/maknae")),
-            PathBuf::from("/etc/maknae/private/maknaed-secret-id.cred")
-        );
-    }
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 

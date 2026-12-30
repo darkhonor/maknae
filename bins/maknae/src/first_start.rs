@@ -2614,8 +2614,6 @@ pub(crate) mod tests {
             maknae_vault::GRAPH_KEY_CRED_NAME,
             maknae_vault::EGRESS_SEAL_KEY_CRED_NAME,
             maknae_vault::EGRESS_SECRET_ID_CRED_NAME,
-            maknae_vault::PROXY_SECRET_ID_CRED_NAME,
-            maknae_vault::DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME,
             maknae_vault::EGRESS_IDENTITY_KEY_CRED_NAME,
             maknae_vault::PROXY_IDENTITY_KEY_CRED_NAME,
             maknae_vault::AGENT_IDENTITY_KEY_CRED_NAME,

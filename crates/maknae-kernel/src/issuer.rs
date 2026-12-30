@@ -41,14 +41,16 @@ pub(crate) struct KernelIssuer {
 }
 
 impl KernelIssuer {
-    /// The issuer whose certificate is `config_dir/tls/maknae-int-ca.crt`, with its key from
-    /// `source`.
+    /// The issuer whose certificate is `config_dir/tls/maknae-int-ca.crt`, `owner`'s from `from`
+    /// down, with its key from `source`.
     pub(crate) fn open(
         source: &IssuerKeySource,
         config_dir: &Path,
+        owner: u32,
+        from: &Path,
         deployment_id: &str,
     ) -> Result<Arc<Self>, String> {
-        let pin = maknae_vault::load_ca_pin(config_dir)
+        let pin = maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), owner, from)
             .map_err(|e| format!("the internal issuer certificate: {e}"))?;
         let key = maknae_vault::read_issuer_key(source)
             .map_err(|e| format!("the internal issuer key: {e}"))?;
@@ -721,7 +723,8 @@ mod tests {
         maknae_crypto::init().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let source = crate::test_fixtures::write_issuer(dir.path(), issuer_material());
-        let opened = KernelIssuer::open(&source, dir.path(), TD).unwrap();
+        let me = maknae_io::effective_uid();
+        let opened = KernelIssuer::open(&source, dir.path(), me, dir.path(), TD).unwrap();
         assert_eq!(opened.certificate_der(), issuer_material().0);
         crate::test_fixtures::write_issuer(dir.path(), other_issuer_material());
         let (cert, _) = issuer_material();
@@ -730,13 +733,36 @@ mod tests {
             maknae_vault::test_pki::certificate_pem(cert),
         )
         .unwrap();
-        let refused = KernelIssuer::open(&source, dir.path(), TD).err().unwrap();
+        let refused = KernelIssuer::open(&source, dir.path(), me, dir.path(), TD)
+            .err()
+            .unwrap();
         assert!(refused.contains("is not the certificate's"), "{refused}");
         let missing = maknae_vault::IssuerKeySource::CredentialsDirectory(
             dir.path().join("no-such-credential"),
         );
-        let refused = KernelIssuer::open(&missing, dir.path(), TD).err().unwrap();
+        let refused = KernelIssuer::open(&missing, dir.path(), me, dir.path(), TD)
+            .err()
+            .unwrap();
         assert!(refused.starts_with("the internal issuer key"), "{refused}");
+    }
+
+    #[test]
+    fn the_kernel_refuses_an_issuer_certificate_that_is_not_its_owners() {
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = crate::test_fixtures::write_issuer(dir.path(), issuer_material());
+        let me = maknae_io::effective_uid();
+        let refused = KernelIssuer::open(&source, dir.path(), me + 1, dir.path(), TD)
+            .err()
+            .unwrap();
+        let pin = dir.path().join("tls").join(maknae_vault::INT_CA_FILE);
+        assert!(
+            refused.starts_with(&format!(
+                "the internal issuer certificate: the CA pin {} cannot be trusted",
+                pin.display()
+            )),
+            "{refused}"
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ profile maknaed /usr/bin/maknaed {
   # The local include is the operator's override file.
   include if exists <local/usr.bin.maknaed>
 
-  # Configuration + private tree (posture marker, CA pins, degraded path) — READ ONLY. The daemon traverses /etc/maknae but never writes it
+  # Configuration + private tree (posture marker, CA pins) — READ ONLY. The daemon traverses /etc/maknae but never writes it
   # (Jackrabbit §4.6 makes it root-owned; a compromised daemon cannot widen its
   # own DAC or credential posture).
   /etc/maknae/                           r,

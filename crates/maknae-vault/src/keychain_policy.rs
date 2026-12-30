@@ -87,10 +87,6 @@ pub fn daemon_keychain_dir(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("private")
 }
 
-pub fn daemon_keychain_pointer(config_dir: &std::path::Path) -> std::path::PathBuf {
-    daemon_keychain_dir(config_dir).join(KeychainPlane::Daemon.pointer_file())
-}
-
 pub fn graph_keychain_pointer(config_dir: &std::path::Path) -> std::path::PathBuf {
     daemon_keychain_dir(config_dir).join(KeychainPlane::Graph.pointer_file())
 }
@@ -240,14 +236,6 @@ mod tests {
 
     fn never_item(_: &KeychainItem) -> Result<Zeroizing<String>, VaultError> {
         panic!("the keychain must not be touched")
-    }
-
-    #[test]
-    fn daemon_keychain_pointer_is_under_private() {
-        assert_eq!(
-            daemon_keychain_pointer(std::path::Path::new("/etc/maknae")),
-            std::path::PathBuf::from("/etc/maknae/private/maknaed-secret-id.keychain")
-        );
     }
 
     #[test]

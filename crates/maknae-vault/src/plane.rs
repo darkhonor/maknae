@@ -44,13 +44,6 @@ impl Plane {
         }
     }
 
-    pub fn config_prefix(&self) -> Option<&'static str> {
-        match self {
-            Plane::Kernel => Some("maknaed"),
-            Plane::Runner(_) | Plane::Egress | Plane::Proxy => None,
-        }
-    }
-
     /// The URI-SAN this plane's leaf must carry.
     pub fn uri_san(&self, trust_domain: &str) -> String {
         let plane = match self {
@@ -132,7 +125,6 @@ mod tests {
     #[test]
     fn kernel_names() {
         assert_eq!(Plane::Kernel.identity_name(), "maknae-kernel");
-        assert_eq!(Plane::Kernel.config_prefix(), Some("maknaed"));
         assert_eq!(
             Plane::Kernel.uri_san("dev-01"),
             "spiffe://dev-01/plane/kernel"
@@ -223,8 +215,6 @@ mod tests {
         }
         assert_eq!(Audience::People.as_str(), "people");
         assert_eq!(Audience::Agents.as_str(), "agents");
-        assert_eq!(Plane::Runner(Audience::People).config_prefix(), None);
-        assert_eq!(Plane::Egress.config_prefix(), None);
     }
 
     #[test]
@@ -232,7 +222,6 @@ mod tests {
         let subject = PlaneSubject::Fixed(Plane::Proxy);
         assert_eq!(subject.identity_name(), "maknae-proxy");
         assert_eq!(subject.san("dev-01"), "spiffe://dev-01/plane/proxy");
-        assert_eq!(Plane::Proxy.config_prefix(), None);
         assert_eq!(
             crate::SanRule::for_subject(&subject, "dev-01"),
             crate::SanRule::Exact("spiffe://dev-01/plane/proxy".into())

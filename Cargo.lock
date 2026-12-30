@@ -1668,7 +1668,6 @@ dependencies = [
  "nix",
  "reqwest",
  "rustify",
- "rustify_derive",
  "security-framework",
  "serde",
  "serde_json",

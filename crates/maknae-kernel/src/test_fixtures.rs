@@ -711,6 +711,11 @@ impl<P: DecidesPinned> PinnedPolicy for Unpinned<'_, P> {
 
 /// A kernel plane client over `ca` whose issue socket answers nothing, never minted, beside a
 /// config dir holding the `tls/` pins.
+/// The issuer pin [`offline_client`] wrote under `dir`.
+pub(crate) fn offline_pin(dir: &Path) -> maknae_vault::CaBundle {
+    maknae_vault::load_owned_ca_pin_in(&dir.join("tls"), maknae_io::effective_uid(), dir).unwrap()
+}
+
 pub(crate) fn offline_client(
     ca: &maknae_vault::test_pki::TestCa,
 ) -> (tempfile::TempDir, std::sync::Arc<maknae_vault::PlaneClient>) {
@@ -724,6 +729,12 @@ pub(crate) fn offline_client(
     std::fs::write(p.join("tls/maknae-root-ca.crt"), ca.pem()).unwrap();
     let int = ca.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
     std::fs::write(p.join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
+    std::fs::set_permissions(p.join("tls"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        p.join("tls/maknae-int-ca.crt"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     let kernel = maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel);
     let source = maknae_vault::SocketIssuer::new(
         "/nonexistent/issue.sock".into(),

@@ -11,10 +11,6 @@ use maknae_config::{Disclose, Document, Field, Value, USER_AUTH_FIELDS, VAULT_FI
 /// per-call registry that would reject the other sections with `UnknownSection`.
 pub const VAULT_SECTION: &str = "vault";
 
-pub const DEFAULT_APPROLE_MOUNT: &str = "maknae-approle";
-pub const DEFAULT_PKI_INT_MOUNT: &str = "maknae-pki-int";
-pub const DEFAULT_RUNNER_APPROLE_MOUNT: &str = "maknae-runner-approle";
-
 pub const DEFAULT_USERPASS_MOUNT: &str = "maknae-userpass";
 
 pub const EGRESS_VAULT_CA_FILE: &str = "vault-ca.crt";

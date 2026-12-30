@@ -50,29 +50,19 @@ pub fn certificate_pem(der: &[u8]) -> String {
     pem
 }
 
-/// Load `<dir>/tls/maknae-int-ca.crt`.
-pub fn load_ca_pin(dir: &Path) -> Result<CaBundle, VaultError> {
-    load_ca_pin_in(&dir.join("tls"))
-}
-
-/// Load `<tls>/maknae-int-ca.crt`.
-pub fn load_ca_pin_in(tls: &Path) -> Result<CaBundle, VaultError> {
-    Ok(CaBundle {
-        int_der: cert_der_from_pem(&crate::read_storage(&tls.join(INT_CA_FILE))?)?,
-    })
-}
-
-/// [`load_ca_pin_in`], once the pin and every directory and link from `from` down to it belong to
-/// `owner` and none of them is writable by group or others.
+/// `<tls>/maknae-int-ca.crt`, once the pin and every directory and link from `from` down to it
+/// belong to `owner` and none of them is writable by group or others.
 pub fn load_owned_ca_pin_in(tls: &Path, owner: u32, from: &Path) -> Result<CaBundle, VaultError> {
     let path = tls.join(INT_CA_FILE);
     maknae_io::root_owned_target_from(from, &path, owner, maknae_io::Kind::File).map_err(|e| {
         VaultError::UntrustedCaPin {
             detail: e.to_string(),
-            path,
+            path: path.clone(),
         }
     })?;
-    load_ca_pin_in(tls)
+    Ok(CaBundle {
+        int_der: cert_der_from_pem(&crate::read_storage(&path)?)?,
+    })
 }
 
 #[cfg(test)]
@@ -80,6 +70,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use maknae_crypto::rcgen;
+    use std::os::unix::fs::PermissionsExt;
 
     struct TempDir(std::path::PathBuf);
     impl TempDir {
@@ -91,7 +82,20 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(p.join("tls")).unwrap();
+            for dir in [p.clone(), p.join("tls")] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             TempDir(p)
+        }
+
+        fn write(&self, file: &str, contents: impl AsRef<[u8]>) {
+            let path = self.0.join("tls").join(file);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        fn load(&self) -> Result<CaBundle, VaultError> {
+            load_owned_ca_pin_in(&self.0.join("tls"), maknae_io::effective_uid(), &self.0)
         }
     }
     impl Drop for TempDir {
@@ -110,8 +114,8 @@ mod tests {
     fn the_issuer_is_loaded_with_no_root_beside_it() {
         let d = TempDir::new("ok");
         let pem = self_signed_pem();
-        std::fs::write(d.0.join("tls").join(INT_CA_FILE), &pem).unwrap();
-        let b = load_ca_pin(&d.0).unwrap();
+        d.write(INT_CA_FILE, &pem);
+        let b = d.load().unwrap();
         let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
         assert_eq!(b.int_der, want.contents);
     }
@@ -129,8 +133,8 @@ mod tests {
     #[test]
     fn a_missing_issuer_fails_closed_whatever_the_root() {
         let d = TempDir::new("noint");
-        std::fs::write(d.0.join("tls").join(ROOT_CA_FILE), self_signed_pem()).unwrap();
-        assert!(matches!(load_ca_pin(&d.0), Err(VaultError::Io { .. })));
+        d.write(ROOT_CA_FILE, self_signed_pem());
+        assert!(matches!(d.load(), Err(VaultError::UntrustedCaPin { .. })));
     }
 
     #[test]
@@ -141,26 +145,18 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----\nAAAAAAAA\n-----END PRIVATE KEY-----\n",
         ] {
             let d = TempDir::new("bad");
-            std::fs::write(d.0.join("tls").join(INT_CA_FILE), bad).unwrap();
-            assert!(
-                matches!(load_ca_pin(&d.0), Err(VaultError::Pem(_))),
-                "{bad}"
-            );
+            d.write(INT_CA_FILE, bad);
+            assert!(matches!(d.load(), Err(VaultError::Pem(_))), "{bad}");
         }
     }
 
     #[test]
     fn an_owned_pin_is_its_owners_all_the_way_down_and_a_refusal_names_it() {
-        use std::os::unix::fs::PermissionsExt;
         let d = TempDir::new("owned");
         let tls = d.0.join("tls");
-        for dir in [&d.0, &tls] {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let pin = tls.join(INT_CA_FILE);
         let pem = self_signed_pem();
-        std::fs::write(&pin, &pem).unwrap();
-        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        d.write(INT_CA_FILE, &pem);
         let me = maknae_io::effective_uid();
         let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
         assert_eq!(

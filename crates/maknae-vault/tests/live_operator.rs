@@ -7,14 +7,12 @@
 //!   MAKNAE_VAULT_ADDR=https://vault.example:8200 \
 //!   MAKNAE_VAULT_CA=~/.maknae/tls/vault-ca.crt \
 //!   MAKNAE_VAULT_TOKEN=$(vault print token) \
-//!   MAKNAE_APPROLE_MOUNT=maknae-approle \
-//!   MAKNAE_APPROLE_ROLE=maknae-kernel \
-//!   MAKNAE_PKI_INT_MOUNT=maknae-pki-int \
+//!   MAKNAE_APPROLE_MOUNT=maknae-egress-approle \
+//!   MAKNAE_APPROLE_ROLE=maknae-egress \
 //!     cargo test -p maknae-vault --test live_operator -- --ignored --nocapture
 //!
-//! `MAKNAE_APPROLE_MOUNT`/`MAKNAE_APPROLE_ROLE`/`MAKNAE_PKI_INT_MOUNT` default to the
-//! Terraform module's own defaults (`maknae-approle` / `maknae-kernel` /
-//! `maknae-pki-int`) if unset.
+//! `MAKNAE_APPROLE_MOUNT`/`MAKNAE_APPROLE_ROLE` default to the Terraform module's
+//! Egress Daemon login (`maknae-egress-approle` / `maknae-egress`) if unset.
 #![cfg(unix)]
 
 use std::path::Path;
@@ -24,14 +22,13 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-/// Exercises the full `OperatorClient` surface `enroll` needs, in the order enroll
+/// Exercises the `OperatorClient` surface `enroll` needs, in the order enroll
 /// would use it: read the role's RoleID, mint a SecretID (capturing its accessor),
-/// fetch the PKI CA chain, then destroy the just-minted SecretID by accessor (the
-/// same rollback path enroll takes on a mid-flow failure) — leaving no live SecretID
-/// behind.
+/// then destroy the just-minted SecretID by accessor (the same rollback path enroll
+/// takes on a mid-flow failure) — leaving no live SecretID behind.
 #[tokio::test]
 #[ignore = "needs live Vault + an operator's own token (operator-gated)"]
-async fn operator_client_role_id_secret_id_ca_chain_roundtrip() {
+async fn operator_client_role_id_and_secret_id_roundtrip() {
     maknae_crypto::init().unwrap();
 
     let addr = std::env::var("MAKNAE_VAULT_ADDR")
@@ -43,9 +40,8 @@ async fn operator_client_role_id_secret_id_ca_chain_roundtrip() {
             .expect("set MAKNAE_VAULT_TOKEN to your own live Vault token"),
     ))
     .unwrap();
-    let approle_mount = env_or("MAKNAE_APPROLE_MOUNT", "maknae-approle");
-    let approle_role = env_or("MAKNAE_APPROLE_ROLE", "maknae-kernel");
-    let pki_int_mount = env_or("MAKNAE_PKI_INT_MOUNT", "maknae-pki-int");
+    let approle_mount = env_or("MAKNAE_APPROLE_MOUNT", "maknae-egress-approle");
+    let approle_role = env_or("MAKNAE_APPROLE_ROLE", "maknae-egress");
 
     let client = maknae_vault::OperatorClient::new(&addr, Path::new(&ca_path), token)
         .expect("build OperatorClient from the operator's own token");
@@ -63,22 +59,13 @@ async fn operator_client_role_id_secret_id_ca_chain_roundtrip() {
     assert!(!secret_id.expose().is_empty(), "SecretID is non-empty");
     assert!(!accessor.is_empty(), "accessor is non-empty");
 
-    let ca_chain = client
-        .fetch_ca_chain(&pki_int_mount)
-        .await
-        .expect("fetch the PKI intermediate's CA chain");
-    assert!(
-        ca_chain.contains("BEGIN CERTIFICATE"),
-        "CA chain is PEM-formatted"
-    );
-
     client
         .destroy_accessor(&approle_mount, &approle_role, &accessor)
         .await
         .expect("destroy the just-minted SecretID by accessor (rollback path)");
 
     println!(
-        "LIVE SMOKE OK: OperatorClient read RoleID, minted+destroyed a SecretID by \
-         accessor, and fetched the PKI CA chain"
+        "LIVE SMOKE OK: OperatorClient read RoleID and minted+destroyed a SecretID by \
+         accessor"
     );
 }

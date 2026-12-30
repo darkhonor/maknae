@@ -3,26 +3,19 @@
 //! that client logs ITSELF in via AppRole (a standing raw SecretID). `OperatorClient`
 //! instead wraps an ALREADY-AUTHENTICATED operator token — the operator authenticates
 //! out-of-band (their own `vault login`) and hands the resulting token to `new()` —
-//! and exposes exactly the four operations `enroll` needs against it: read a role's
-//! RoleID (non-secret), mint a new SecretID (capturing its accessor so a failed
-//! enrollment can be rolled back), destroy a SecretID by accessor, and fetch the
-//! maknae PKI intermediate's CA chain (for pinning on the new deployment).
+//! and exposes the operations `enroll` needs against it: read a role's RoleID
+//! (non-secret), mint a new SecretID (capturing its accessor so a failed enrollment
+//! can be rolled back), list and destroy SecretIDs by accessor, and manage an
+//! agent's entity.
 //!
 //! Pure I/O adapter (T3, `coverage-tiers.toml`): every op below is a thin
-//! pass-through to a verified `vaultrs` 0.7.4 call, EXCEPT `fetch_ca_chain`, which
-//! hand-rolls a `rustify::Endpoint` — `vaultrs` 0.7.4 has no `issuer/default/json`
-//! operation (verified against the vendored source: no such op in `src/pki.rs`, and
-//! no `pub use rustify` in its `lib.rs`, so `rustify`/`rustify_derive` are added here
-//! as direct deps — both already transitive via `vaultrs`, so `cargo deny` stays
-//! green). The hand-rolled endpoint mirrors the pattern in vaultrs' own
-//! `src/api/pki/requests.rs` (`#[derive(Endpoint)]` + `#[endpoint(path = ..., ...)]`).
+//! pass-through to a verified `vaultrs` call.
 use crate::agent_enroll::{AgentId, BindCidrs};
 use crate::error::secret_error;
 use crate::VaultError;
 use maknae_config::AGENT_ENTITY_PREFIX;
 use maknae_crypto::assert_fips_provider;
 use maknae_io::MaknaeSecret;
-use serde::Deserialize;
 use vaultrs::api::auth::approle::requests::GenerateNewSecretIDRequestBuilder;
 use vaultrs::api::identity::entity::responses::ReadEntityByNameResponse;
 use vaultrs::client::{VaultClient, VaultClientSettingsBuilder};
@@ -289,21 +282,6 @@ impl OperatorClient {
         .await
         .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))
     }
-
-    /// Fetch the maknae PKI intermediate's default issuer CA chain (PEM), for
-    /// pinning on the newly enrolled deployment. `vaultrs` has no op for this
-    /// endpoint, so it is executed via the hand-rolled `ReadDefaultIssuerJsonRequest`
-    /// below, through the same `vaultrs::api::exec_with_result` driver every
-    /// built-in vaultrs call uses.
-    pub async fn fetch_ca_chain(&self, pki_int_mount: &str) -> Result<String, VaultError> {
-        let endpoint = ReadDefaultIssuerJsonRequest {
-            mount: pki_int_mount.to_string(),
-        };
-        let resp = vaultrs::api::exec_with_result(&self.inner, endpoint)
-            .await
-            .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))?;
-        join_ca_chain(resp.ca_chain)
-    }
 }
 
 pub fn bound_secret_id_request(cidrs: &BindCidrs) -> GenerateNewSecretIDRequestBuilder {
@@ -311,46 +289,6 @@ pub fn bound_secret_id_request(cidrs: &BindCidrs) -> GenerateNewSecretIDRequestB
     b.cidr_list(cidrs.as_slice().to_vec())
         .token_bound_cidrs(cidrs.as_slice().to_vec());
     b
-}
-
-/// `GET {mount}/issuer/default/json` — absent from `vaultrs` 0.7.4 (verified against
-/// the vendored source). Modeled on vaultrs' own PKI endpoints
-/// (`src/api/pki/requests.rs`'s `ReadCertificateRequest`): a GET with the mount
-/// templated into the path and no body (the only field is `#[endpoint(skip)]`).
-#[derive(rustify_derive::Endpoint, Debug)]
-#[endpoint(
-    path = "{self.mount}/issuer/default/json",
-    response = "IssuerJsonResponse"
-)]
-struct ReadDefaultIssuerJsonRequest {
-    #[endpoint(skip)]
-    mount: String,
-}
-
-/// The fields of Vault's `issuer/default/json` response this crate needs. Extra
-/// upstream fields (`issuer_id`, `issuer_name`, `key_id`, `revocation_time`, ...) are
-/// ignored by default (no `deny_unknown_fields`).
-#[derive(Deserialize, Debug)]
-struct IssuerJsonResponse {
-    ca_chain: Vec<String>,
-}
-
-/// Join Vault's `ca_chain` (one PEM cert per array element) into a single PEM
-/// document, newline-separated. Fails closed on an empty chain — Vault should
-/// always return at least the issuer's own certificate, so an empty response means
-/// something is wrong upstream (e.g. wrong mount) rather than a legitimately empty
-/// chain.
-fn join_ca_chain(chain: Vec<String>) -> Result<String, VaultError> {
-    if chain.is_empty() {
-        return Err(VaultError::Operator(
-            "issuer/default/json returned an empty ca_chain".to_string(),
-        ));
-    }
-    Ok(chain
-        .iter()
-        .map(|pem| pem.trim())
-        .collect::<Vec<_>>()
-        .join("\n"))
 }
 
 fn undestroyed_line(accessor: &str, e: &VaultError) -> String {
@@ -474,37 +412,6 @@ mod tests {
                 "{bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn join_ca_chain_rejects_empty() {
-        assert!(matches!(
-            join_ca_chain(vec![]),
-            Err(VaultError::Operator(_))
-        ));
-    }
-
-    #[test]
-    fn join_ca_chain_joins_and_trims() {
-        let chain = vec![
-            "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n".to_string(),
-            "  -----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----  ".to_string(),
-        ];
-        let joined = join_ca_chain(chain).unwrap();
-        assert_eq!(
-            joined,
-            "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n\
-             -----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----"
-        );
-    }
-
-    #[test]
-    fn join_ca_chain_single_cert() {
-        let chain = vec!["-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----".to_string()];
-        assert_eq!(
-            join_ca_chain(chain).unwrap(),
-            "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----"
-        );
     }
 
     #[tokio::test]

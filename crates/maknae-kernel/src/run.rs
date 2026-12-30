@@ -8819,6 +8819,7 @@ pub fn run(config_dir: &Path) -> ExitCode {
     let seams = BootSeams {
         graph_key: production_graph_key,
         issuer_source: production_issuer_source,
+        issuer_owner: production_issuer_owner,
         state_dir_open: StateDir::open,
         files: crate::boot::read_files,
         env: Arc::new(crate::host_env::HostEnv {
@@ -12619,6 +12620,7 @@ type PolicyLoader =
 struct BootSeams {
     graph_key: GraphKeyReader,
     issuer_source: fn(&Path) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError>,
+    issuer_owner: fn(&Path) -> (u32, PathBuf),
     state_dir_open: fn(&Path, u32) -> Result<StateDir, StoreError>,
     files: FileReader,
     env: Arc<dyn crate::baseline_check::Env>,
@@ -13592,6 +13594,11 @@ fn production_issuer_source(
     maknae_vault::resolve_issuer_key_source(creds.as_deref().map(Path::new), config_dir)
 }
 
+/// The issuer's certificate is root's, from `/` down.
+fn production_issuer_owner(_config_dir: &Path) -> (u32, PathBuf) {
+    (0, PathBuf::from("/"))
+}
+
 async fn run_inner(
     config_dir: &Path,
     state_dir: &Path,
@@ -14438,8 +14445,10 @@ async fn boot_after_sink(
         );
     }
 
-    let issuer = crate::issuer::KernelIssuer::open(&issuer_source, config_dir, &trust_domain)
-        .map_err(RunError::Other)?;
+    let (owner, from) = (seams.issuer_owner)(config_dir);
+    let issuer =
+        crate::issuer::KernelIssuer::open(&issuer_source, config_dir, owner, &from, &trust_domain)
+            .map_err(RunError::Other)?;
     let ca = maknae_vault::CaBundle {
         int_der: issuer.certificate_der().to_vec(),
     };
@@ -18475,7 +18484,7 @@ mod boot_gate_tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     // A real, self-signed P-384 CA certificate (generated once via `openssl req
-    // -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 ...`) — `load_ca_pin`
+    // -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 ...`) — `load_owned_ca_pin_in`
     // parse-validates whatever sits at
     // `tls/*.crt`, so a placeholder string would fail closed before ever reaching
     // the authz gate this suite exercises.
@@ -21406,6 +21415,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         BootSeams {
             graph_key: test_graph_key,
             issuer_source: production_issuer_source,
+            issuer_owner: |dir| (maknae_io::effective_uid(), dir.to_path_buf()),
             state_dir_open: StateDir::open,
             files: crate::boot::read_files_as_owner,
             env: Arc::new(TestEnv::default()),
@@ -21697,6 +21707,35 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
         let at = |action: &str| recs.iter().position(|r| r.action == action).unwrap();
         assert!(at("posture") < at(crate::issuer::ISSUE_ACTION));
+    }
+
+    #[test]
+    fn a_kernel_refuses_an_issuer_certificate_root_does_not_own_from_the_root_down() {
+        let _g = env_lock();
+        assert_eq!(
+            production_issuer_owner(Path::new("/etc/maknae")),
+            (0, PathBuf::from("/"))
+        );
+        let d = issuing_fixture("issuer-owner");
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_credentials,
+                issuer_owner: production_issuer_owner,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        let pin = d.0.join("tls").join(maknae_vault::INT_CA_FILE);
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with(&format!(
+                "the internal issuer certificate: the CA pin {} cannot be trusted",
+                pin.display()
+            ))),
+            "{r:?}"
+        );
+        assert!(trail_of(&d, "audit.jsonl")
+            .iter()
+            .all(|r| r.action != crate::issuer::ISSUE_ACTION));
     }
 
     #[test]

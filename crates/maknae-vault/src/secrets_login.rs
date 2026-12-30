@@ -281,12 +281,6 @@ impl SecretsLogin {
         validate_vault_addr(&login.addr)?;
         maknae_config::mount_path_is_acceptable(&login.approle_mount)
             .map_err(|why| VaultError::InvalidMount(format!("agent approle_mount {why}")))?;
-        if login.approle_mount == crate::DEFAULT_APPROLE_MOUNT {
-            return Err(VaultError::InvalidMount(format!(
-                "agent approle_mount {:?} is the kernel's mount",
-                login.approle_mount
-            )));
-        }
         if login.role_id.trim().is_empty() {
             return Err(VaultError::ConfigShape {
                 key: "role_id",
@@ -775,13 +769,6 @@ mod tests {
                 ..agent_login(dir.path(), DEAD_VAULT)
             }),
             Some(VaultError::InvalidMount(m)) if m.starts_with("agent approle_mount")
-        ));
-        assert!(matches!(
-            refused(AgentLogin {
-                approle_mount: crate::DEFAULT_APPROLE_MOUNT.into(),
-                ..agent_login(dir.path(), DEAD_VAULT)
-            }),
-            Some(VaultError::InvalidMount(m)) if m.contains("kernel")
         ));
         for role_id in ["", "  "] {
             assert!(matches!(

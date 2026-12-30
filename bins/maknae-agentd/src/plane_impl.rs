@@ -337,6 +337,20 @@ where
     }
 }
 
+/// The trust anchored on the internal issuer under `config_dir`, its file `owner`'s from `from`
+/// down, and the revocation list that trust checks against.
+pub fn issuer_trust(
+    config_dir: &Path,
+    owner: u32,
+    from: &Path,
+) -> Result<(Arc<ControlTrust>, Arc<maknae_vault::Crl>), String> {
+    let ca = maknae_vault::load_owned_ca_pin_in(&config_dir.join("tls"), owner, from)
+        .map_err(|e| e.to_string())?;
+    let crl = maknae_vault::Crl::none();
+    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
+    Ok((trust, crl))
+}
+
 pub fn agent_id(args: &[String]) -> Result<AgentId, String> {
     match args {
         [id] => AgentId::parse(id).map_err(|e| format!("{id:?} is not an agent id: {}", e.0)),
@@ -951,5 +965,26 @@ mod tests {
             .unwrap_err()
             .contains("usage"));
         assert!(agent_id(&[arg("../etc")]).is_err());
+    }
+
+    #[test]
+    fn the_issuer_is_trusted_only_when_its_owners_from_the_root_given_down() {
+        use std::os::unix::fs::PermissionsExt;
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tls = dir.path().join("tls");
+        std::fs::create_dir(&tls).unwrap();
+        std::fs::set_permissions(&tls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, ca.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let me = maknae_io::effective_uid();
+        assert!(issuer_trust(dir.path(), me, dir.path()).is_ok());
+        let refused = issuer_trust(dir.path(), me + 1, dir.path()).err().unwrap();
+        assert!(
+            refused.starts_with(&format!("the CA pin {} cannot be trusted", pin.display())),
+            "{refused}"
+        );
     }
 }

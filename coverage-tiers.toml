@@ -1214,7 +1214,7 @@ why = "#76: the System-keychain read through Security.framework — the ACL, the
 
 [[t3]]
 path = "crates/maknae-vault/src/operator.rs"
-why = "OperatorClient — token-authed role-id/secret-id/accessor/CA-chain I/O adapter for enroll (Task 3); thin pass-throughs to verified vaultrs calls + one hand-rolled rustify Endpoint, exercised by a gated live test. The one pure helper (join_ca_chain) has real unit tests."
+why = "OperatorClient — token-authed role-id/secret-id/accessor and entity I/O adapter for enroll; thin pass-throughs to verified vaultrs calls, exercised by a gated live test. Its pure helpers (agent_entity_name, bound_secret_id_request) have unit tests."
 
 [[t3]]
 path = "crates/maknae-vault/src/api_request.rs"

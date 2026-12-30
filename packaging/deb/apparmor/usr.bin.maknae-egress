@@ -59,8 +59,7 @@ profile maknae-egress /usr/bin/maknae-egress {
   # (TLS verified against the SYSTEM trust store — reqwest's platform verifier
   # reads the distribution bundle on Linux, which is what abstractions/ssl_certs
   # grants). WHICH endpoint is reached is the kernel's decision over root-owned
-  # configuration; the deputy originates nothing — the same division as
-  # maknaed's Vault leg.
+  # configuration; the deputy originates nothing.
   network inet stream,
   network inet6 stream,
   #include <abstractions/ssl_certs>

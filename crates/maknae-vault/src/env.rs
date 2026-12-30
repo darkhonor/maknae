@@ -15,7 +15,7 @@
 //! its own is a footgun: several of the variables these binaries read ARE the
 //! mechanism by which a shipped feature works, and scrubbing one would break it
 //! *silently*. `CREDENTIALS_DIRECTORY` is where systemd decrypts the sealed credentials
-//! (`maknaed`'s SecretID, the Egress Daemon's seal key);
+//! (`maknaed`'s keys, each component's identity key, the Egress Daemon's seal key);
 //! `LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES` carry the deputy's
 //! socket-activated fd (read by `listenfd::ListenFd::from_env()` AFTER the
 //! scrub runs); `XDG_RUNTIME_DIR` is how `systemd-creds --user` finds the
@@ -150,7 +150,8 @@ pub const SCRUBBED_ENV: &[&str] = &[
 /// each agent rediscovering it — is what produced #318.
 pub const NEVER_SCRUB_ENV: &[&str] = &[
     // THE MECHANISM, not a convenience: systemd decrypts the sealed credential
-    // (maknaed's SecretID, the Egress Daemon's seal key) into this directory.
+    // (maknaed's keys, each component's identity key, the Egress Daemon's seal key)
+    // into this directory.
     // `issue.rs` (identity keys) and `bins/maknae-egress/src/main.rs` read it; on
     // Linux the deputy refuses to start without it, and on macOS a keychain
     // pointer replaces it (`seal_key_io.rs`).
