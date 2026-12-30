@@ -1,9 +1,17 @@
-//! The session screen's terminal driver (#630): raw mode and the full-screen
-//! modes, signals, the run loop over the pure core in `maknae_agent::screen`,
+//! The session screen (#630). The pure core: key decoding, the line editor, the
+//! conversation's block store, display-width wrapping and the frame composer. The
+//! terminal driver over it: raw mode and the full-screen modes, signals, the run loop,
 //! and the plain-line reader and writer for a session without a terminal.
+pub(crate) mod blocks;
+pub(crate) mod editor;
+pub(crate) mod escape;
+pub(crate) mod fixed;
+pub(crate) mod frame;
+pub(crate) mod keys;
 pub(crate) mod plain;
 pub(crate) mod run;
 pub(crate) mod term;
+pub(crate) mod wrap;
 
 use nix::errno::Errno;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -13,6 +21,25 @@ use term::TermError;
 pub(crate) fn dup(fd: BorrowedFd<'_>, err: fn(Errno) -> TermError) -> Result<OwnedFd, TermError> {
     fd.try_clone_to_owned()
         .map_err(|e| err(Errno::from_raw(e.raw_os_error().unwrap_or(0))))
+}
+
+/// The header row: `left` from the first column, `right` against the last.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct HeaderLine {
+    pub left: String,
+    pub right: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MenuItem {
+    pub name: String,
+    pub help: String,
+}
+
+/// The screen's caller: what its header says and which commands a `/` offers.
+pub trait Commands {
+    fn header(&self) -> HeaderLine;
+    fn menu(&self, prefix: &str) -> Vec<MenuItem>;
 }
 
 #[cfg(test)]

@@ -1837,8 +1837,6 @@ mod tests {
             }]
         );
         assert!(!format!("{c:?}").contains("o/r0#5"));
-        let lines = crate::tasking::text::echo_lines(&[], &[], &c.unbound);
-        assert_eq!(lines[0], "not bound: o/r0#5: no forge list");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 use super::term::{Readable, Session, TermError, Writer, Written, LEAVE_WAIT};
-use maknae_agent::screen::blocks::{Conversation, EntryKind};
-use maknae_agent::screen::editor::{EditOutcome, Editor};
-use maknae_agent::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
-use maknae_agent::screen::keys::{Decoder, Key};
-use maknae_agent::screen::Commands;
+use crate::screen::blocks::{Conversation, EntryKind};
+use crate::screen::editor::{EditOutcome, Editor};
+use crate::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
+use crate::screen::keys::{Decoder, Key};
+use crate::screen::Commands;
 use maknae_proto::BannerSpec;
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
@@ -90,7 +90,7 @@ pub(crate) struct Driver<C: Caller> {
     /// The frame buffer, or `None` while the writer holds it.
     frame: Option<Zeroizing<Vec<u8>>>,
     /// What the frame the writer holds shows.
-    showing: Option<maknae_agent::screen::frame::Drawn>,
+    showing: Option<crate::screen::frame::Drawn>,
     enter_owed: bool,
     suspend_owed: bool,
     dirty: bool,
@@ -569,7 +569,7 @@ mod tests {
     use super::*;
     use crate::screen::term::{ENTER, LEAVE};
     use crate::screen::testing::{modes, one_session, pty, Mode, Pty, FRAME_END, WAIT};
-    use maknae_agent::screen::{HeaderLine, MenuItem};
+    use crate::screen::{HeaderLine, MenuItem};
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
     use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};

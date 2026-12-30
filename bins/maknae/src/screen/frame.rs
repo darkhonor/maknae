@@ -3,7 +3,7 @@ use super::editor::Editor;
 use super::keys::Key;
 use super::wrap::{rows_for, RowSpan};
 use super::{HeaderLine, MenuItem};
-use crate::render::{display_piece, DISPLAY_PIECE_MAX};
+use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
 use maknae_proto::{BannerColor, BannerSpec, Contrast};
 use std::ops::{Range, RangeInclusive};
 use unicode_width::UnicodeWidthChar;
@@ -27,7 +27,7 @@ pub const CELL_BYTES: usize = 16;
 pub const ROW_CONTROL_BYTES: usize = 48;
 /// The most bytes a banner's text takes in its row.
 pub const BANNER_ROW_TEXT_BYTES: usize =
-    crate::render::DISPLAY_EXPANSION * maknae_proto::BANNER_TEXT_MAX;
+    crate::screen::escape::DISPLAY_EXPANSION * maknae_proto::BANNER_TEXT_MAX;
 /// The frame's own control bytes: synchronized output on and off and the cursor.
 pub const FRAME_CONTROL_BYTES: usize = 32;
 

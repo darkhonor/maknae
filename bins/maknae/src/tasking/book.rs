@@ -1,9 +1,9 @@
 use super::commands::{parse, Parsed};
 use super::text::{self, Unknown};
-use crate::hints::Unbound;
-use crate::render::display_safe_len;
 use crate::screen::blocks::{Conversation, EntryId, EntryKind};
+use crate::screen::escape::display_safe_len;
 use crate::screen::HeaderLine;
+use maknae_agent::hints::Unbound;
 use maknae_proto::{
     AgentStanding, Binding, SecretText, TaskCursor, TaskPage, TaskRef, TaskReportPage,
     TaskReportView, TaskState, TaskView,
@@ -1586,9 +1586,9 @@ mod tests {
         added.bindings.push(bound("o/s"));
         let none = maknae_proto::ReachSummary::try_from((0, Some(1))).unwrap();
         added.reach = vec![none, none];
-        let unbound = crate::hints::Unbound {
-            subject: crate::hints::Subject::Host("evil.example".into()),
-            reason: crate::hints::Reason::UnknownServer,
+        let unbound = maknae_agent::hints::Unbound {
+            subject: maknae_agent::hints::Subject::Host("evil.example".into()),
+            reason: maknae_agent::hints::Reason::UnknownServer,
         };
         run.answer(Ok(Answer::Added(added, vec![unbound])));
         let texts = run.texts();
@@ -3173,7 +3173,7 @@ mod tests {
 
     #[test]
     fn a_submission_echoes_what_the_kernel_sealed_not_what_was_sent() {
-        use crate::hints::{Reason, Subject};
+        use maknae_agent::hints::{Reason, Subject};
         for announce in [false, true] {
             let mut run = Run::with(Standing::Enrolled, announce, vec![], vec![]);
             run.enter("review https://github.com/o/r/pull/12 and https://github.com/o/r/pull/13");

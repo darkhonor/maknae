@@ -1,6 +1,6 @@
 use super::fixed::{FixedText, Full};
 use super::wrap::{cell_width, RowSpan, Wrapper};
-use crate::render::{display_piece, DISPLAY_EXPANSION, DISPLAY_PIECE_MAX};
+use crate::screen::escape::{display_piece, DISPLAY_EXPANSION, DISPLAY_PIECE_MAX};
 use std::collections::VecDeque;
 use std::ops::{Range, RangeInclusive};
 
@@ -235,7 +235,7 @@ impl Conversation {
     }
 
     /// Whether storing `incoming` escaped bytes (see
-    /// [`crate::render::display_safe_len`]) could drop a report not yet seen,
+    /// [`crate::screen::escape::display_safe_len`]) could drop a report not yet seen,
     /// or could not be stored at all.
     pub fn would_drop_unseen(&self, incoming: usize) -> bool {
         let with_tail = blocks_for(incoming.saturating_sub(self.tail_room()), self.block_bytes);
@@ -529,7 +529,7 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::display_safe_len;
+    use crate::screen::escape::display_safe_len;
 
     fn text(c: &Conversation, id: EntryId) -> String {
         c.segments(id).collect()

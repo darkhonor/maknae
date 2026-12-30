@@ -434,7 +434,7 @@ struct BoardArgs {
         value_name = "N",
         conflicts_with_all = ["all", "new"],
         value_parser = clap::value_parser!(u16)
-            .range(1..=i64::from(maknae_agent::board::BOARD_LIST_LAST_MAX))
+            .range(1..=i64::from(crate::board::BOARD_LIST_LAST_MAX))
     )]
     last: Option<u16>,
     /// List every post on your board.
@@ -476,9 +476,9 @@ enum BoardSub {
         #[arg(
             long,
             value_name = "SECONDS",
-            default_value_t = maknae_agent::board::BOARD_WATCH_INTERVAL_DEFAULT,
+            default_value_t = crate::board::BOARD_WATCH_INTERVAL_DEFAULT,
             value_parser = clap::value_parser!(u16)
-                .range(1..=i64::from(maknae_agent::board::BOARD_WATCH_INTERVAL_MAX))
+                .range(1..=i64::from(crate::board::BOARD_WATCH_INTERVAL_MAX))
         )]
         interval: u16,
     },
@@ -515,8 +515,8 @@ fn board_report(value: ReportArg) -> maknae_proto::BoardReport {
 fn settings_change(
     enabled: Option<OnOff>,
     report: Option<ReportArg>,
-) -> maknae_agent::board::SettingsChange {
-    maknae_agent::board::SettingsChange {
+) -> crate::board::SettingsChange {
+    crate::board::SettingsChange {
         enabled: enabled.map(on_off),
         report: report.map(board_report),
     }
@@ -524,7 +524,7 @@ fn settings_change(
 
 /// Prints what a board flow said. A board flow's exit is its own `ok`.
 fn print_said(
-    said: &maknae_agent::board::Said,
+    said: &crate::board::Said,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> bool {
@@ -537,8 +537,8 @@ fn print_said(
     said.ok
 }
 
-fn list_want(last: Option<u16>, all: bool, new: bool) -> maknae_agent::board::ListWant {
-    use maknae_agent::board::ListWant;
+fn list_want(last: Option<u16>, all: bool, new: bool) -> crate::board::ListWant {
+    use crate::board::ListWant;
     match (last, all, new) {
         (_, _, true) => ListWant::New,
         (_, true, false) => ListWant::All,
@@ -549,15 +549,15 @@ fn list_want(last: Option<u16>, all: bool, new: bool) -> maknae_agent::board::Li
 
 /// The posts, then what follows them; the stop lines are printed even when the posts cannot be.
 fn show_listing(
-    want: maknae_agent::board::ListWant,
+    want: crate::board::ListWant,
     attachments: bool,
-    listed: &maknae_agent::board::Listed,
-    stop: Option<maknae_agent::board::Said>,
+    listed: &crate::board::Listed,
+    stop: Option<crate::board::Said>,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<bool, String> {
-    let said = maknae_agent::board::listing_said(want, listed, stop);
-    if let Err(e) = maknae_agent::board::print_listing(listed, attachments, out) {
+    let said = crate::board::listing_said(want, listed, stop);
+    if let Err(e) = crate::board::print_listing(listed, attachments, out) {
         for line in &said.err {
             crate::stderr::line(err, format_args!("maknae: {line}"));
         }
@@ -578,8 +578,8 @@ fn clear_gate(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Option<ExitCode> {
-    let confirmed = maknae_agent::board::confirm(yes, terminal, answer, prompt);
-    let said = maknae_agent::board::clear_gate(confirmed).err()?;
+    let confirmed = crate::board::confirm(yes, terminal, answer, prompt);
+    let said = crate::board::clear_gate(confirmed).err()?;
     Some(if print_said(&said, out, err) {
         ExitCode::SUCCESS
     } else {
@@ -642,7 +642,7 @@ pub(crate) enum Verb {
         conversation: maknae_proto::ConversationId,
     },
     BoardSettings {
-        change: maknae_agent::board::SettingsChange,
+        change: crate::board::SettingsChange,
     },
     BoardClear,
     BoardSeen,
@@ -650,7 +650,7 @@ pub(crate) enum Verb {
         interval: u16,
     },
     BoardList {
-        want: maknae_agent::board::ListWant,
+        want: crate::board::ListWant,
         before: Option<u64>,
         attachments: bool,
     },
@@ -852,7 +852,7 @@ impl From<Verb> for maknae_proto::Verb {
             },
             Verb::BoardList { want, before, .. } => maknae_proto::Verb::BoardList {
                 before,
-                new: want == maknae_agent::board::ListWant::New,
+                new: want == crate::board::ListWant::New,
             },
         }
     }
@@ -1051,7 +1051,7 @@ async fn round_trip(
         .map(maknae_agent::wire::WireOutcome::from)
     };
     if let Verb::BoardSettings { change } = &verb {
-        let said = maknae_agent::board::settings(*change, board_send).await;
+        let said = crate::board::settings(*change, board_send).await;
         return Ok(print_said(
             &said,
             &mut std::io::stdout(),
@@ -1059,7 +1059,7 @@ async fn round_trip(
         ));
     }
     if let Verb::BoardClear = &verb {
-        let said = maknae_agent::board::clear(board_send).await;
+        let said = crate::board::clear(board_send).await;
         return Ok(print_said(
             &said,
             &mut std::io::stdout(),
@@ -1067,7 +1067,7 @@ async fn round_trip(
         ));
     }
     if let Verb::BoardSeen = &verb {
-        let said = maknae_agent::board::seen(board_send).await;
+        let said = crate::board::seen(board_send).await;
         return Ok(print_said(
             &said,
             &mut std::io::stdout(),
@@ -1080,7 +1080,7 @@ async fn round_trip(
             board_send(v).await
         };
         let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-        let said = maknae_agent::board::watch(
+        let said = crate::board::watch(
             std::time::Duration::from_secs(u64::from(*interval)),
             &mut out,
             &mut err,
@@ -1101,7 +1101,7 @@ async fn round_trip(
         attachments,
     } = &verb
     {
-        let (listed, stop) = maknae_agent::board::list(*want, *before, board_send).await;
+        let (listed, stop) = crate::board::list(*want, *before, board_send).await;
         return show_listing(
             *want,
             *attachments,
@@ -1400,7 +1400,7 @@ fn held_line(v: &maknae_proto::HeldView) -> String {
     use maknae_proto::{HeldCause as C, TaskState as S};
     let from = match v.held_from {
         S::Held => "unknown",
-        s => maknae_agent::tasking::text::state_word(s),
+        s => crate::tasking::text::state_word(s),
     };
     let cause = match v.held_for {
         Some(C::Tasker) => "tasker contained",
@@ -1427,7 +1427,7 @@ fn release_line(o: &maknae_proto::ReleaseOutcome) -> String {
     match (o.result, &o.parent, o.state) {
         (R::Released, _, Some(s)) => format!(
             "{task} released, now {}",
-            maknae_agent::tasking::text::state_word(s)
+            crate::tasking::text::state_word(s)
         ),
         (R::Released, _, None) => format!("{task} released"),
         (R::TaskerContained, ..) => refused("tasker still contained"),
@@ -2384,7 +2384,7 @@ mod tests {
         }
     }
 
-    fn board_change(args: &[&str]) -> maknae_agent::board::SettingsChange {
+    fn board_change(args: &[&str]) -> crate::board::SettingsChange {
         match board_sub(args) {
             BoardSub::Settings { enabled, report } => settings_change(enabled, report),
             other => panic!("{other:?}"),
@@ -2395,7 +2395,7 @@ mod tests {
     fn board_settings_without_flags_changes_nothing() {
         assert_eq!(
             board_change(&["maknae", "board", "settings"]),
-            maknae_agent::board::SettingsChange::default()
+            crate::board::SettingsChange::default()
         );
     }
 
@@ -2405,7 +2405,7 @@ mod tests {
         for (value, want) in [("on", true), ("off", false)] {
             assert_eq!(
                 board_change(&["maknae", "board", "settings", "--enabled", value]),
-                maknae_agent::board::SettingsChange {
+                crate::board::SettingsChange {
                     enabled: Some(want),
                     ..Default::default()
                 }
@@ -2418,7 +2418,7 @@ mod tests {
         ] {
             assert_eq!(
                 board_change(&["maknae", "board", "settings", "--report", value]),
-                maknae_agent::board::SettingsChange {
+                crate::board::SettingsChange {
                     report: Some(want),
                     ..Default::default()
                 }
@@ -2434,7 +2434,7 @@ mod tests {
                 "--report",
                 "every"
             ]),
-            maknae_agent::board::SettingsChange {
+            crate::board::SettingsChange {
                 enabled: Some(false),
                 report: Some(BoardReport::Every),
             }
@@ -2479,7 +2479,7 @@ mod tests {
 
     #[test]
     fn bare_board_lists_the_latest_page() {
-        use maknae_agent::board::ListWant;
+        use crate::board::ListWant;
         let a = board_args(&["maknae", "board"]);
         assert!(a.sub.is_none());
         assert_eq!(list_want(a.last, a.all, a.new), ListWant::Latest);
@@ -2496,7 +2496,7 @@ mod tests {
 
     #[test]
     fn board_last_takes_1_to_1024() {
-        use maknae_agent::board::ListWant;
+        use crate::board::ListWant;
         for n in ["1", "1024"] {
             let a = board_args(&["maknae", "board", "--last", n]);
             assert_eq!(
@@ -2561,7 +2561,7 @@ mod tests {
     #[test]
     fn the_board_listing_is_sent_as_board_list_from_the_top() {
         let v = Verb::BoardList {
-            want: maknae_agent::board::ListWant::All,
+            want: crate::board::ListWant::All,
             before: None,
             attachments: true,
         };
@@ -2577,7 +2577,7 @@ mod tests {
 
     #[test]
     fn board_new_conflicts_with_all_and_last() {
-        use maknae_agent::board::ListWant;
+        use crate::board::ListWant;
         for args in [
             &["maknae", "board", "--new", "--all"][..],
             &["maknae", "board", "--all", "--new"],
@@ -2616,7 +2616,7 @@ mod tests {
 
     #[test]
     fn board_before_combines_with_new_last_and_all() {
-        use maknae_agent::board::ListWant;
+        use crate::board::ListWant;
         for (flags, want) in [
             (&["--new"][..], ListWant::New),
             (&["--last", "3"], ListWant::Last(3)),
@@ -2644,7 +2644,7 @@ mod tests {
             board_sub(&["maknae", "board", "watch"]),
             BoardSub::Watch { interval: 30 }
         ));
-        assert_eq!(maknae_agent::board::BOARD_WATCH_INTERVAL_DEFAULT, 30);
+        assert_eq!(crate::board::BOARD_WATCH_INTERVAL_DEFAULT, 30);
         for (n, want) in [("1", 1), ("3600", 3600)] {
             match board_sub(&["maknae", "board", "watch", "--interval", n]) {
                 BoardSub::Watch { interval } => assert_eq!(interval, want),
@@ -2739,7 +2739,7 @@ mod tests {
 
     #[test]
     fn the_board_verbs_map_to_their_first_request() {
-        use maknae_agent::board::ListWant;
+        use crate::board::ListWant;
         assert_eq!(Verb::BoardSeen.kind(), "board seen");
         assert_eq!(Verb::BoardWatch { interval: 10 }.kind(), "board watch");
         assert_eq!(
@@ -2852,7 +2852,7 @@ mod tests {
     async fn an_expired_login_ends_the_watch_though_its_leaf_is_fresh() {
         let leaf = test_leaf(Some(NOW + 3600), false);
         let sent = std::cell::Cell::new(0);
-        let said = maknae_agent::board::watch(
+        let said = crate::board::watch(
             std::time::Duration::from_secs(30),
             &mut Vec::new(),
             &mut Vec::new(),
@@ -2887,7 +2887,7 @@ mod tests {
     async fn an_expired_login_ends_the_watch_with_the_login_line() {
         let leaf = test_leaf(Some(NOW + 10), false);
         let mut sent = 0;
-        let said = maknae_agent::board::watch(
+        let said = crate::board::watch(
             std::time::Duration::from_secs(10),
             &mut Vec::new(),
             &mut Vec::new(),
@@ -2915,7 +2915,7 @@ mod tests {
 
     #[test]
     fn the_board_verbs_are_named_and_sent_as_board_manage() {
-        let change = maknae_agent::board::SettingsChange::default();
+        let change = crate::board::SettingsChange::default();
         assert_eq!(Verb::BoardSettings { change }.kind(), "board settings");
         assert_eq!(Verb::BoardClear.kind(), "board clear");
         assert_eq!(
@@ -2932,8 +2932,8 @@ mod tests {
         );
     }
 
-    fn said(out: &[&str], err: &[&str], ok: bool) -> maknae_agent::board::Said {
-        maknae_agent::board::Said {
+    fn said(out: &[&str], err: &[&str], ok: bool) -> crate::board::Said {
+        crate::board::Said {
             out: out.iter().map(|l| l.to_string()).collect(),
             err: err.iter().map(|l| l.to_string()).collect(),
             ok,
@@ -2974,7 +2974,7 @@ mod tests {
         ));
     }
 
-    fn one_post() -> maknae_agent::board::Listed {
+    fn one_post() -> crate::board::Listed {
         let entry = maknae_proto::BoardEntry {
             seq: 3,
             post: maknae_proto::Post {
@@ -2993,7 +2993,7 @@ mod tests {
             },
             held: vec![],
         };
-        maknae_agent::board::Listed {
+        crate::board::Listed {
             entries: vec![entry],
             older: true,
         }
@@ -3001,7 +3001,7 @@ mod tests {
 
     #[test]
     fn a_listing_that_cannot_be_printed_still_says_why_the_walk_stopped() {
-        use maknae_agent::board::ListWant;
+        use crate::board::ListWant;
         let stop = said(
             &[],
             &["stopped after 64 requests and 1 post; older posts remain"],

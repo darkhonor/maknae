@@ -1084,6 +1084,7 @@ dependencies = [
  "nix",
  "rpassword",
  "tokio",
+ "unicode-width",
  "yaml-rust2",
  "zeroize",
 ]
@@ -1098,7 +1099,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "unicode-width",
  "url",
  "zeroize",
 ]

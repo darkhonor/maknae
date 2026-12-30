@@ -9,7 +9,6 @@
 //! alone; linked into `bins/maknae`, feature unification gives it that
 //! binary's tokio, `process` included, so "its dependency surface
 //! cannot open a file or a socket" would be false of the shipped graph.
-pub mod board;
 pub mod budget;
 pub mod call;
 pub mod conversations;
@@ -18,13 +17,11 @@ pub mod hints;
 pub mod notice;
 pub mod plane;
 pub mod render;
-pub mod screen;
 pub mod session;
 pub mod stops;
 pub mod task;
 pub mod task_agent;
 pub mod task_driver;
-pub mod tasking;
 #[cfg(test)]
 mod testutil;
 pub mod transcript;

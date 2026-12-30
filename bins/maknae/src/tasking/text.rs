@@ -1,7 +1,7 @@
-use crate::hints::{Reason, Subject, Unbound};
-use crate::render::display_piece;
-use crate::render::DISPLAY_PIECE_MAX;
+use crate::screen::escape::display_piece;
+use crate::screen::escape::DISPLAY_PIECE_MAX;
 use crate::screen::MenuItem;
+use maknae_agent::hints::{Reason, Subject, Unbound};
 use maknae_proto::{
     Addressee, AgentEntry, AgentStanding, Attachment, Author, Binding, BoardDefect, BoardEntry,
     BoardHold, BoardReport, BoardSettings, BoardUnseen, EmptyReason, ForgeOp, ForgeOps, Media,
@@ -476,7 +476,7 @@ fn unbound_reason(reason: Reason) -> String {
         Reason::AmbiguousGitlabPath => "ambiguous GitLab path".into(),
         Reason::NotListed => format!(
             "notes past the first {} are not listed",
-            crate::hints::NOTES_MAX
+            maknae_agent::hints::NOTES_MAX
         ),
     }
 }
@@ -1240,5 +1240,15 @@ mod tests {
             binding_name(&sealed("x\u{202e}", "o/r", None)),
             "x\\u{202e}/o/r"
         );
+    }
+
+    #[test]
+    fn an_unbound_written_candidate_is_named_with_its_reason() {
+        let unbound = [Unbound {
+            subject: Subject::Written("o/r0#5".into()),
+            reason: Reason::NoForgeList,
+        }];
+        let lines = echo_lines(&[], &[], &unbound);
+        assert_eq!(lines[0], "not bound: o/r0#5: no forge list");
     }
 }

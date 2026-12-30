@@ -1,17 +1,17 @@
 //! `maknae agent list` and `maknae agent <name>` (#630): the agent list, the
 //! full-screen session over `screen::run`, and the plain-line session, wired
 //! to the kernel's tasker verbs. What the session decides is
-//! `maknae_agent::tasking::Book`'s.
+//! `crate::tasking::book::Book`'s.
+use crate::screen::blocks::{Conversation, EntryId, EntryKind};
 use crate::screen::plain::{Line, Lines};
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
 use crate::screen::term::{both_terminals, Session, TermError};
+use crate::screen::{Commands, HeaderLine, MenuItem};
 use crate::stderr::errln;
+use crate::tasking::book::{joined, Alloc, Answer, Book, Entered, Failure, Op, Standing};
+use crate::tasking::text;
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
-use maknae_agent::screen::blocks::{Conversation, EntryId, EntryKind};
-use maknae_agent::screen::{Commands, HeaderLine, MenuItem};
-use maknae_agent::tasking::book::{joined, Alloc, Answer, Book, Entered, Failure, Op, Standing};
-use maknae_agent::tasking::text;
 use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
@@ -2347,10 +2347,7 @@ mod tests {
             .push(EntryKind::Report, &"report text ✓ ".repeat(20))
             .unwrap();
         let (entry, at) = entry_text(&conv, id);
-        assert_eq!(
-            maknae_agent::tasking::book::alloc_of(&entry, entry.capacity()),
-            at
-        );
+        assert_eq!(crate::tasking::book::alloc_of(&entry, entry.capacity()), at);
         assert_eq!(entry.as_str(), "report text ✓ ".repeat(20));
     }
 
@@ -2554,7 +2551,7 @@ mod tests {
 
     #[test]
     fn a_submit_typed_after_a_collect_falls_due_is_still_sent() {
-        use maknae_agent::tasking::book::{COLLECT_IDLE_MS, COLLECT_OPEN_MS};
+        use crate::tasking::book::{COLLECT_IDLE_MS, COLLECT_OPEN_MS};
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let (mut pty, done) = full_screen(&fake, Arc::new(fresh_leaf()), u64::MAX);
