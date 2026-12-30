@@ -32,7 +32,24 @@ impl TestCa {
 
     /// A self-signed root on any algorithm, plane key or not.
     pub fn root_on(alg: &'static rcgen::SignatureAlgorithm) -> Self {
-        let params = root_params();
+        Self::self_signed(alg, root_params())
+    }
+
+    /// A self-signed certificate `maknaed` accepts as its internal issuer.
+    pub fn issuer() -> Self {
+        let mut params = root_params();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        Self::self_signed(&rcgen::PKCS_ML_DSA_87, params)
+    }
+
+    fn self_signed(
+        alg: &'static rcgen::SignatureAlgorithm,
+        params: rcgen::CertificateParams,
+    ) -> Self {
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
         let cert = params.self_signed(&kp).unwrap();
         TestCa {

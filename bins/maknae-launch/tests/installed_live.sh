@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The host runner for installed_live.rs (#828). Test hosts only: it adds accounts, a
-# registry, a trust anchor and a site key, puts a test CA in place of the host's public
+# registry, a trust anchor and a site key, puts a test CA in place of the host's internal
 # issuer, and turns dontaudit off while it runs. up and down refuse unless
 # MAKNAE_828_TEST_HOST=replace-this-hosts-issuer is set.
 #   installed_live.sh up <test binary>   provision the host
@@ -27,7 +27,7 @@ as_user_write() { as_user "$1" sh -c 'umask 077; cat >"$2" && chmod "$1" "$2"' s
 [ "$(id -u)" = 0 ] || die "run as root"
 test_host() {
   [ "${MAKNAE_828_TEST_HOST:-}" = replace-this-hosts-issuer ] \
-    || die "this replaces the host's public issuer and stops its services: on a test host, set MAKNAE_828_TEST_HOST=replace-this-hosts-issuer"
+    || die "this replaces the host's internal issuer and stops its services: on a test host, set MAKNAE_828_TEST_HOST=replace-this-hosts-issuer"
 }
 
 state=/var/lib/installed-live-828
@@ -36,7 +36,9 @@ anchor=/etc/pki/ca-trust/source/anchors/installed-live-828.pem
 site=/etc/maknae-launch/launch.yaml
 key=/etc/maknae-launch/keys/installed-live-828.pub
 issuer=/etc/pki/maknae/maknae-int-ca.crt
-issuer_kept="$issuer.installed-live-828"
+issuer_key=/etc/maknae/private/maknae-internal-issuer-key.cred
+issuer_files="$issuer /etc/maknae/tls/maknae-int-ca.crt /etc/maknae/proxy/maknae-int-ca.crt /etc/maknae/egress/maknae-int-ca.crt $issuer_key"
+kept=.installed-live-828
 kernel_socket=/run/maknae/proxy.sock
 registry_name=installed-live-828-registry
 registry_user=t828reg
@@ -63,15 +65,17 @@ cosign_flags() {
 }
 
 up() {
-  local bin="${1:?usage: up <test binary>}" ip digest unsigned u se since
+  local bin="${1:?usage: up <test binary>}" ip digest unsigned u se since f
   test_host
   [ -x "$bin" ] || die "$bin is not an executable"
   [ "$(getenforce)" = Enforcing ] || die "SELinux is not enforcing"
   rpm -q maknae maknae-launch >/dev/null || die "maknae and maknae-launch are not installed"
   for t in podman cosign openssl semanage sesearch ausearch; do command -v "$t" >/dev/null || die "$t is not installed"; done
   [ ! -e "$state" ] && [ ! -e "$registry_home" ] || die "$state or $registry_home exists: run down first"
-  [ ! -e "$issuer_kept" ] || die "$issuer_kept exists: the test issuer is still in place; run down first"
-  [ -f "$issuer" ] || die "$issuer is absent: this host has no public issuer to stand in for"
+  for f in $issuer_files; do
+    [ ! -e "$f$kept" ] || die "$f$kept exists: the test issuer is still in place; run down first"
+    [ -f "$f" ] || die "$f is absent: this host has no issuer to stand in for"
+  done
   install -d -m 0700 "$state" "$state/tls"
   ip="$(lan_ip)"; [ -n "$ip" ] || die "no LAN address"
 
@@ -142,11 +146,14 @@ up() {
   fi
   MAKNAE_828_ISSUER_OUT="$state" "$libexec/installed_live" --ignored --exact write_the_test_issuer >/dev/null \
     || die "the test issuer was not written"
-  cp -a "$issuer" "$issuer_kept.part"
-  mv -f "$issuer_kept.part" "$issuer_kept"
-  install -m 0644 -o root -g root "$state/issuer.pem" "$issuer"
+  grep -v -- ----- "$state/issuer.key" | base64 -d | systemd-creds encrypt --name=maknae-internal-issuer-key - "$state/issuer.cred"
+  for f in $issuer_files; do
+    cp -a "$f" "$f$kept.part"
+    mv -f "$f$kept.part" "$f$kept"
+    if [ "$f" = "$issuer_key" ]; then cat "$state/issuer.cred" >"$f"; else cat "$state/issuer.pem" >"$f"; fi
+  done
   install -m 0640 -o root -g maknae "$state/issuer.key" "$libexec/issuer.key"
-  restorecon "$issuer" "$libexec/issuer.key"
+  restorecon "$libexec/issuer.key"
 
   ssh-keygen -q -t ecdsa -b 384 -N '' -C installed-live-828 -f "$state/ssh"
   for p in $people; do
@@ -170,6 +177,7 @@ up() {
   # maknaed finds the stand-in live on the proxy socket and leaves it, and issues the proxy's leaf.
   since="$(date '+%Y-%m-%d %H:%M:%S')"
   systemctl start maknaed || die "maknaed did not start: $(journalctl -u maknaed -n 20 --no-pager)"
+  for _ in $(seq 50); do journalctl -u maknaed --since "$since" --no-pager | grep -qF "maknaed: $kernel_socket is not bound: " && break; sleep 0.2; done
   journalctl -u maknaed --since "$since" --no-pager | grep -qF "maknaed: $kernel_socket is not bound: " \
     || die "maknaed did not leave $kernel_socket to the stand-in: $(journalctl -u maknaed -n 20 --no-pager)"
   since="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -362,7 +370,7 @@ run() {
       --ignored --test-threads=1 --nocapture --exact a_cold_store_pulls_and_verifies_the_signed_image || one=1
     as_person "$u" /usr/bin/env "${envs[@]}" MAKNAE_828_SEUSER="$se" MAKNAE_828_DOMAIN="$dom" "$libexec/installed_live" \
       --ignored --test-threads=1 --nocapture --skip a_cold_store_pulls_and_verifies_the_signed_image \
-      --skip serve_the_stand_in_kernel || one=1
+      --skip serve_the_stand_in_kernel --skip write_the_test_issuer --skip rootful:: || one=1
     as_person "$u" systemctl --user stop maknae-launch.service 2>/dev/null || :
     sleep 2
     journalctl -u "$kernel_unit" --since "$since" --no-pager | grep -q "admit $registry for uid $uid identity 8280abcd" \
@@ -376,12 +384,14 @@ run() {
 }
 
 down() {
-  local u
+  local u f
   test_host
   systemctl stop "$kernel_unit" 2>/dev/null || :
   rm -f "$kernel_socket"
-  [ -f "$issuer_kept" ] && { mv -f "$issuer_kept" "$issuer"; restorecon "$issuer"; }
-  rm -f "$issuer_kept.part"
+  for f in $issuer_files; do
+    if [ -f "$f$kept" ]; then mv -f "$f$kept" "$f"; fi
+    rm -f "$f$kept.part"
+  done
   if [ -f "$state/maknaed.was-active" ]; then systemctl restart maknaed || say "maknaed did not start again"; else systemctl stop maknaed || :; fi
   if [ -f "$state/maknae-proxy.was-active" ]; then systemctl restart maknae-proxy || :; else systemctl stop maknae-proxy || :; fi
   rm -f "$anchor"; update-ca-trust

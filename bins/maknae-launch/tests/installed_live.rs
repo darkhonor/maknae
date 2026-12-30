@@ -75,7 +75,7 @@ fn write_person_trust(home: &Path, rig: &Rig) -> Result<(), String> {
     )
 }
 
-/// The test CA `installed_live.sh up` put in place of the host's public issuer, with its key.
+/// The test CA `installed_live.sh up` put in place of the host's internal issuer, with its key.
 fn host_issuer() -> TestCa {
     let cert = maknae_vault::read_public_issuer().expect("the host's public issuer");
     let key = fs::read_to_string(input("MAKNAE_828_ISSUER_KEY")).unwrap();
@@ -444,7 +444,7 @@ fn write_the_test_issuer() {
         return;
     };
     let dir = PathBuf::from(dir);
-    let ca = rig_in(common::scratch()).ca().clone();
+    let ca = TestCa::issuer();
     write_private(&dir.join("issuer.key"), ca.key_pem().as_bytes()).unwrap();
     write_private(&dir.join("issuer.pem"), ca.pem().as_bytes()).unwrap();
 }
