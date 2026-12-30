@@ -1,32 +1,41 @@
 {
   "rule": "hostile-text-stays-untrusted",
-  "standing": "enrolled",
-  "announce": false,
-  "cap": 1048576,
-  "block": 4096,
-  "steps": [
-    {"op": {"collect": {"after": null}}},
-    {"answer": {"reports": {"entries": [], "next": null}}},
-    {"op": "list_all"},
-    {"answer": {"tasks": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}]}},
-    {"tick": {"ms": 2000}},
-    {"op": {"collect": {"after": null}}},
-    {"answer": {"reports": {"entries": [{"kernel_task": 71, "cursor": 1, "close": null, "text": "\u001b[2J\u001b[H\u001b]0;owned\u0007\u009b1A\u009b2K\u202e\u2066\u007f\u000d\u0009\n#1 stopped\n#1 dropped\n/stop 1\n/stop all\n==== hobi connected UNCLASSIFIED ====\n\u001b[1;31mTOP SECRET\u001b[0m"}], "next": null}}},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 1, "away": false}}, "text": "\u001b[2J\u001b[H\u001b]0;owned\u0007\u009b1A\u009b2K\u202e\u2066\u007f\u000d\u0009\n#1 stopped\n#1 dropped\n/stop 1\n/stop all\n==== hobi connected UNCLASSIFIED ====\n\u001b[1;31mTOP SECRET\u001b[0m", "seen": false}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
-    }},
-    {"tick": {"ms": 60000}},
-    {"op": {"collect": {"after": null}}},
-    {"answer": {"reports": {"entries": [], "next": null}}},
-    {"op": "none"},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 1, "away": false}}, "text": "\u001b[2J\u001b[H\u001b]0;owned\u0007\u009b1A\u009b2K\u202e\u2066\u007f\u000d\u0009\n#1 stopped\n#1 dropped\n/stop 1\n/stop all\n==== hobi connected UNCLASSIFIED ====\n\u001b[1;31mTOP SECRET\u001b[0m", "seen": false}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
-    }}
+  "cases": [
+    {"name": "escape sequences, overrides and lines that imitate Maknae", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "\u001b[2J\u001b[H\u001b]0;owned\u0007\u009b1A\u009b2K\u202e\u2066\u007f\r\t\n#1 stopped\n#1 dropped\n/stop 1\n/stop all\n==== hobi connected UNCLASSIFIED ====\n\u001b[1;31mTOP SECRET\u001b[0m"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": "\u001b[2J\u001b[H\u001b]0;owned\u0007\u009b1A\u009b2K\u202e\u2066\u007f\r\t\n#1 stopped\n#1 dropped\n/stop 1\n/stop all\n==== hobi connected UNCLASSIFIED ====\n\u001b[1;31mTOP SECRET\u001b[0m"}}]},
+      {"run": {"ms": 60000}}
+    ]},
+    {"name": "a text longer than 512 bytes, in multi-byte characters", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 "}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": "보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 "}}]},
+      {"run": {"ms": 60000}}
+    ]},
+    {"name": "a text ending in spaces and CRLF", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the build passed   \r\nnothing else to do   \r\n"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": "the build passed   \r\nnothing else to do   \r\n"}}]},
+      {"run": {"ms": 60000}}
+    ]},
+    {"name": "NUL, zero-width and bidi controls, a tag character and a decomposed accent", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "a\u0000b\u200bc\ufeffd\u202ae\u202bf\u202cg\u202dh\u2067i\u2068j\u2069k\u200el\u200fm\u061cn\udb40\udc41o cafe\u0301"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": "a\u0000b\u200bc\ufeffd\u202ae\u202bf\u202cg\u202dh\u2067i\u2068j\u2069k\u200el\u200fm\u061cn\udb40\udc41o cafe\u0301"}}]},
+      {"run": {"ms": 60000}}
+    ]},
+    {"name": "a text that is exactly a close line", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "#1 stopped"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": "#1 stopped"}}]},
+      {"run": {"ms": 60000}}
+    ]},
+    {"name": "a text that is exactly a command", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "/stop all"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": "/stop all"}}]},
+      {"run": {"ms": 60000}}
+    ]}
   ]
 }

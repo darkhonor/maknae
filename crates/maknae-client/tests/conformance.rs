@@ -1,9 +1,9 @@
-//! Runs the shared cases in `conformance/` against this crate. The session clock starts at 0.
+//! Runs the shared cases in `conformance/`, as `conformance/FORMAT.md` describes, against this crate.
 #![allow(clippy::disallowed_methods)]
 
 use maknae_client::{
-    Action, Answer, Body, Book, Cause, Conversation, Entered, EntryId, Escaper, Failure, Flow,
-    Link, Notice, Op, Sent, Standing,
+    Action, Answer, Body, Book, Conversation, EntryId, Escaper, Failure, Flow, Notice, Op, Sent,
+    Standing,
 };
 use maknae_proto::{
     SecretText, TaskClose, TaskCursor, TaskId, TaskPage, TaskRef, TaskReportPage, TaskReportView,
@@ -11,150 +11,77 @@ use maknae_proto::{
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+const BLOCK: usize = 64;
+const PLENTY: usize = 1 << 20;
+const READS_PER_RUN: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    rule: String,
+    cases: Vec<Case>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
-    rule: String,
-    standing: StandingName,
-    announce: bool,
-    cap: usize,
-    block: usize,
+    name: String,
+    #[serde(deserialize_with = "nullable")]
+    room: Option<usize>,
     steps: Vec<Step>,
-}
-
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "snake_case")]
-enum StandingName {
-    Enrolled,
-    Contained,
-    Withdrawn,
-    Removed,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Step {
+    Kernel(KernelNow),
+    Run { ms: u64 },
     Act(Act),
-    Enter {
-        line: String,
-        entered: EnteredName,
-    },
-    Leave {
-        entered: EnteredName,
-    },
-    /// Positions in the entries as they now stand, the oldest held being 1.
-    Seen {
-        first_entry: usize,
-        last_entry: usize,
-    },
-    Tick {
-        ms: u64,
-    },
-    Op(OpName),
-    Answer(Reply),
-    Fail(Fault),
-    SignedOut,
-    Expect(Expected),
+    Sends(Request),
+    Fails(Fault),
+    NextCollectFails(Fault),
+    Seen(u32),
+    Holds(Vec<Entry>),
+    Includes(Vec<Entry>),
+    Acknowledged(Option<u64>),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Act {
-    Submit {
-        text: String,
-    },
-    Add {
-        #[serde(deserialize_with = "nullable")]
-        task: Option<u32>,
-        text: String,
-    },
-    Stop {
-        #[serde(deserialize_with = "nullable")]
-        task: Option<u32>,
-    },
-    Drop {
-        #[serde(deserialize_with = "nullable")]
-        task: Option<u32>,
-    },
-    StopAll,
+impl Step {
+    fn checks(&self) -> bool {
+        matches!(
+            self,
+            Step::Sends(_) | Step::Holds(_) | Step::Includes(_) | Step::Acknowledged(_)
+        )
+    }
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
-#[serde(rename_all = "snake_case")]
-enum EnteredName {
-    Stay,
-    Leave,
-}
-
-#[derive(Deserialize, PartialEq, Debug)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum OpName {
-    #[serde(rename = "none")]
-    Nothing,
-    Collect {
-        #[serde(deserialize_with = "nullable")]
-        after: Option<u64>,
-    },
-    Poll {
-        #[serde(deserialize_with = "nullable")]
-        after: Option<u64>,
-    },
-    ListAll,
-    Submit {
-        text: String,
-    },
-    Add {
-        kernel_task: u8,
-        text: String,
-    },
-    Stop {
-        kernel_task: u8,
-    },
-    Drop {
-        kernel_task: u8,
-    },
-    StopAll,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Reply {
-    Reports {
-        entries: Vec<ReportRow>,
-        #[serde(deserialize_with = "nullable")]
-        next: Option<u64>,
-    },
-    Page {
-        entries: Vec<ViewRow>,
-        #[serde(deserialize_with = "nullable")]
-        next: Option<u64>,
-    },
-    Tasks(Vec<ViewRow>),
-}
-
-/// A report or a close as the kernel sends it; `cursor` is its arrival order.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReportRow {
-    kernel_task: u8,
-    cursor: u64,
-    #[serde(deserialize_with = "nullable")]
-    close: Option<CloseName>,
-    text: String,
+struct KernelNow {
+    tasks: Vec<KernelTask>,
+    reports: Vec<KernelReport>,
 }
 
-/// A task as the kernel lists it; `cursor` is its submission order.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct ViewRow {
-    kernel_task: u8,
-    cursor: u64,
+struct KernelTask {
     state: StateName,
     #[serde(deserialize_with = "nullable")]
     close: Option<CloseName>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KernelReport {
+    arrival: u64,
+    task: u32,
+    #[serde(deserialize_with = "nullable")]
+    close: Option<CloseName>,
+    text: String,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -180,85 +107,72 @@ enum CloseName {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Fault {
-    Refused { outcome_unknown: bool },
-    Unreachable { maybe_sent: bool },
-    Unreadable,
-}
-
-/// Every entry the conversation holds, oldest first, and the session's counts.
-#[derive(Deserialize, PartialEq, Debug)]
-#[serde(deny_unknown_fields)]
-struct Expected {
-    entries: Vec<Shown>,
-    not_taken: usize,
-    unsent: usize,
-    unanswered: usize,
-    reports_waiting: usize,
-    link: LinkName,
-}
-
-#[derive(Deserialize, PartialEq, Debug)]
-#[serde(deny_unknown_fields)]
-struct Shown {
-    body: BodyName,
-    text: String,
-    seen: bool,
-}
-
-#[derive(Deserialize, PartialEq, Debug)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum BodyName {
-    Request {
+enum Act {
+    Submit {
+        text: String,
+    },
+    Add {
         #[serde(deserialize_with = "nullable")]
-        add_to: Option<u32>,
+        task: Option<u32>,
+        text: String,
     },
-    Report {
-        task: u32,
-        away: bool,
+    Stop {
+        #[serde(deserialize_with = "nullable")]
+        task: Option<u32>,
     },
-    Closed {
-        task: u32,
-        away: bool,
-        close: CloseName,
+    Drop {
+        #[serde(deserialize_with = "nullable")]
+        task: Option<u32>,
     },
-    Notice(NoticeName),
+    StopAll,
 }
 
 #[derive(Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum NoticeName {
-    OutcomeUnknown { sent: SentName },
-    NotSent { sent: SentName, cause: CauseName },
-    Unanswered { count: u32 },
-    SignedOut,
-}
-
-#[derive(Deserialize, PartialEq, Debug)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum SentName {
-    Submit,
-    Add { task: u32 },
+enum Request {
+    Submit { text: String },
+    Add { task: u32, text: String },
     Stop { task: u32 },
     Drop { task: u32 },
     StopAll,
 }
 
-#[derive(Deserialize, PartialEq, Debug)]
+#[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
-enum CauseName {
-    Unreachable,
+enum Fault {
+    RefusedOutcomeUnknown,
+    UnreachableMaybeSent,
+    Unreadable,
 }
 
 #[derive(Deserialize, PartialEq, Debug)]
-#[serde(rename_all = "snake_case")]
-enum LinkName {
-    Connecting,
-    Connected,
-    Unreachable,
-    Unreadable,
-    Unauthenticated,
-    Clock,
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Entry {
+    Request {
+        #[serde(deserialize_with = "nullable")]
+        task: Option<u32>,
+        text: String,
+    },
+    Report {
+        task: u32,
+        text: String,
+    },
+    Close {
+        task: u32,
+        close: CloseName,
+    },
+    OutcomeUnknown(Said),
+}
+
+#[derive(Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Said {
+    Submit,
+    Add(u32),
+    Stop(u32),
+    Drop(u32),
+    StopAll,
+    Collect,
 }
 
 /// A key that may be `null` but may not be left out.
@@ -268,12 +182,15 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::deserialize(deserializer)
 }
 
-fn kernel_task(n: u8) -> TaskRef {
-    TaskRef::from_id(&TaskId([n; 16]))
+fn kernel_task(n: u32) -> TaskRef {
+    let mut id = [0; 16];
+    id[..4].copy_from_slice(&n.to_be_bytes());
+    TaskRef::from_id(&TaskId(id))
 }
 
-fn kernel_number(task: &TaskRef) -> u8 {
-    task.to_id().0[0]
+fn kernel_number(task: &TaskRef) -> u32 {
+    let id = task.to_id().0;
+    u32::from_be_bytes([id[0], id[1], id[2], id[3]])
 }
 
 fn close(name: CloseName) -> TaskClose {
@@ -298,58 +215,123 @@ fn close_name(close: TaskClose) -> CloseName {
     }
 }
 
-fn view(row: &ViewRow) -> TaskView {
-    TaskView {
-        task: kernel_task(row.kernel_task),
-        agent: "agent".into(),
-        state: match row.state {
-            StateName::Queued => TaskState::Queued,
-            StateName::Working => TaskState::Working,
-            StateName::Reported => TaskState::Reported,
-            StateName::Closed => TaskState::Closed,
-            StateName::Held => TaskState::Held,
+fn failure(fault: Fault) -> Failure {
+    match fault {
+        Fault::RefusedOutcomeUnknown => Failure::Refused {
+            outcome_unknown: true,
         },
-        close: row.close.map(close),
-        submitted_secs: 0,
-        elapsed_secs: 0,
-        actions: 0,
-        last_action_secs: None,
-        cursor: TaskCursor::from_seq(row.cursor),
-        bindings: Vec::new(),
-        reach: Vec::new(),
-    }
-}
-
-fn report(row: &ReportRow) -> TaskReportView {
-    TaskReportView {
-        task: kernel_task(row.kernel_task),
-        agent: "agent".into(),
-        close: row.close.map(close),
-        text: SecretText::new(row.text.as_str()),
-        at_secs: 0,
-        cursor: TaskCursor::from_seq(row.cursor),
-    }
-}
-
-fn answer(reply: &Reply) -> Answer {
-    match reply {
-        Reply::Reports { entries, next } => Answer::Reports(TaskReportPage {
-            entries: entries.iter().map(report).collect(),
-            next: next.map(TaskCursor::from_seq),
-        }),
-        Reply::Page { entries, next } => Answer::Page(TaskPage {
-            entries: entries.iter().map(view).collect(),
-            next: next.map(TaskCursor::from_seq),
-        }),
-        Reply::Tasks(entries) => Answer::Tasks(entries.iter().map(view).collect()),
-    }
-}
-
-fn failure(fault: &Fault) -> Failure {
-    match *fault {
-        Fault::Refused { outcome_unknown } => Failure::Refused { outcome_unknown },
-        Fault::Unreachable { maybe_sent } => Failure::Unreachable { maybe_sent },
+        Fault::UnreachableMaybeSent => Failure::Unreachable { maybe_sent: true },
         Fault::Unreadable => Failure::Unreadable,
+    }
+}
+
+/// What the kernel holds, and what the client has acknowledged to it.
+#[derive(Default)]
+struct Kernel {
+    tasks: Vec<KernelTask>,
+    reports: Vec<KernelReport>,
+    arrived: Option<u64>,
+    acknowledged: Option<u64>,
+    collect_fails: Option<Fault>,
+}
+
+impl Kernel {
+    fn view(&self, n: u32, at: &str) -> TaskView {
+        let row = usize::try_from(n)
+            .ok()
+            .and_then(|n| self.tasks.get(n.checked_sub(1)?))
+            .unwrap_or_else(|| panic!("{at}: the kernel holds no task {n}"));
+        TaskView {
+            task: kernel_task(n),
+            agent: "agent".into(),
+            state: match row.state {
+                StateName::Queued => TaskState::Queued,
+                StateName::Working => TaskState::Working,
+                StateName::Reported => TaskState::Reported,
+                StateName::Closed => TaskState::Closed,
+                StateName::Held => TaskState::Held,
+            },
+            close: row.close.map(close),
+            submitted_secs: 0,
+            elapsed_secs: 0,
+            actions: 0,
+            last_action_secs: None,
+            cursor: TaskCursor::from_seq(n.into()),
+            bindings: Vec::new(),
+            reach: Vec::new(),
+        }
+    }
+
+    fn views(&self, after: Option<u64>, at: &str) -> Vec<TaskView> {
+        (1..=u32::try_from(self.tasks.len()).unwrap())
+            .filter(|n| after.is_none_or(|after| u64::from(*n) > after))
+            .map(|n| self.view(n, at))
+            .collect()
+    }
+
+    fn collect(&mut self, after: Option<u64>) -> Result<Answer, Failure> {
+        if let Some(upto) = after {
+            self.acknowledged = self.acknowledged.max(Some(upto));
+            self.reports.retain(|r| r.arrival > upto);
+        }
+        if let Some(fault) = self.collect_fails.take() {
+            return Err(failure(fault));
+        }
+        let entries = self.reports.iter().map(|r| TaskReportView {
+            task: kernel_task(r.task),
+            agent: "agent".into(),
+            close: r.close.map(close),
+            text: SecretText::new(r.text.as_str()),
+            at_secs: 0,
+            cursor: TaskCursor::from_seq(r.arrival),
+        });
+        Ok(Answer::Reports(TaskReportPage {
+            entries: entries.collect(),
+            next: None,
+        }))
+    }
+
+    /// Answers every read the client asks for until it asks for nothing, or
+    /// hands out a request, which is returned.
+    fn serve(
+        &mut self,
+        book: &mut Book,
+        conv: &mut Conversation,
+        now: u64,
+        at: &str,
+    ) -> Option<Request> {
+        for _ in 0..READS_PER_RUN {
+            let answer = match book.next_op(now, conv)? {
+                Op::Collect { after } => self.collect(after.map(|c| c.seq())),
+                Op::Poll { after } => Ok(Answer::Page(TaskPage {
+                    entries: self.views(after.map(|c| c.seq()), at),
+                    next: None,
+                })),
+                Op::ListAll => Ok(Answer::Tasks(self.views(None, at))),
+                Op::Status { task } => Ok(Answer::View(self.view(kernel_number(&task), at))),
+                Op::Submit { text } => {
+                    let text = text.expose().into();
+                    return Some(Request::Submit { text });
+                }
+                Op::Add { task, text, .. } => {
+                    let (task, text) = (kernel_number(&task), text.expose().into());
+                    return Some(Request::Add { task, text });
+                }
+                Op::Stop { task } => {
+                    return Some(Request::Stop {
+                        task: kernel_number(&task),
+                    })
+                }
+                Op::Drop { task } => {
+                    return Some(Request::Drop {
+                        task: kernel_number(&task),
+                    })
+                }
+                Op::StopAll => return Some(Request::StopAll),
+            };
+            book.done(answer, now, conv);
+        }
+        panic!("{at}: more than {READS_PER_RUN} reads without a pause")
     }
 }
 
@@ -370,72 +352,6 @@ fn action(act: &Act) -> Action {
     }
 }
 
-fn entered_name(entered: Entered) -> EnteredName {
-    match entered {
-        Entered::Stay => EnteredName::Stay,
-        Entered::Leave => EnteredName::Leave,
-    }
-}
-
-fn op_name(op: Option<Op>, at: &str) -> OpName {
-    let Some(op) = op else {
-        return OpName::Nothing;
-    };
-    match op {
-        Op::Collect { after } => OpName::Collect {
-            after: after.map(|c| c.seq()),
-        },
-        Op::Poll { after } => OpName::Poll {
-            after: after.map(|c| c.seq()),
-        },
-        Op::ListAll => OpName::ListAll,
-        Op::Submit { text } => OpName::Submit {
-            text: text.expose().into(),
-        },
-        Op::Add { task, text, .. } => OpName::Add {
-            kernel_task: kernel_number(&task),
-            text: text.expose().into(),
-        },
-        Op::Stop { task } => OpName::Stop {
-            kernel_task: kernel_number(&task),
-        },
-        Op::Drop { task } => OpName::Drop {
-            kernel_task: kernel_number(&task),
-        },
-        Op::StopAll => OpName::StopAll,
-        Op::Status { .. } => panic!("{at}: the format has no name for {op:?}"),
-    }
-}
-
-fn sent_name(sent: Sent, at: &str) -> SentName {
-    match sent {
-        Sent::Submit => SentName::Submit,
-        Sent::Add(task) => SentName::Add { task },
-        Sent::Stop(task) => SentName::Stop { task },
-        Sent::Drop(task) => SentName::Drop { task },
-        Sent::StopAll => SentName::StopAll,
-        Sent::Collect => panic!("{at}: the format has no name for {sent:?}"),
-    }
-}
-
-fn notice_name(notice: &Notice, at: &str) -> NoticeName {
-    match notice {
-        Notice::OutcomeUnknown(sent) => NoticeName::OutcomeUnknown {
-            sent: sent_name(*sent, at),
-        },
-        Notice::NotSent {
-            sent,
-            cause: Cause::Unreachable,
-        } => NoticeName::NotSent {
-            sent: sent_name(*sent, at),
-            cause: CauseName::Unreachable,
-        },
-        Notice::Unanswered(count) => NoticeName::Unanswered { count: *count },
-        Notice::SignedOut => NoticeName::SignedOut,
-        other => panic!("{at}: the format has no name for the notice {other:?}"),
-    }
-}
-
 struct Text(String);
 
 impl Escaper for Text {
@@ -449,135 +365,173 @@ fn entry_ids(conv: &Conversation) -> Vec<EntryId> {
     std::iter::successors(conv.first(), |id| conv.next(*id)).collect()
 }
 
-fn shown(conv: &Conversation, id: EntryId, at: &str) -> Shown {
-    let body = match conv.body(id).expect("a listed entry has a body") {
-        Body::Request { add_to } => BodyName::Request { add_to },
-        Body::Report { task, away } => BodyName::Report { task, away },
-        Body::Closed { task, away, close } => BodyName::Closed {
+/// The entries the format names, oldest first; the client's other lines are not compared.
+fn entries(conv: &Conversation) -> Vec<Entry> {
+    let text = |id| {
+        let mut text = Text(String::new());
+        conv.read(id, 0, &mut text);
+        text.0
+    };
+    let said = |sent| match sent {
+        Sent::Submit => Said::Submit,
+        Sent::Add(n) => Said::Add(n),
+        Sent::Stop(n) => Said::Stop(n),
+        Sent::Drop(n) => Said::Drop(n),
+        Sent::StopAll => Said::StopAll,
+        Sent::Collect => Said::Collect,
+    };
+    let entry = |id| match conv.body(id)? {
+        Body::Request { add_to } => Some(Entry::Request {
+            task: add_to,
+            text: text(id),
+        }),
+        Body::Report { task, .. } => Some(Entry::Report {
             task,
-            away,
+            text: text(id),
+        }),
+        Body::Closed { task, close, .. } => Some(Entry::Close {
+            task,
             close: close_name(close),
-        },
-        Body::Notice(notice) => BodyName::Notice(notice_name(&notice, at)),
-        Body::Note => panic!("{at}: the core wrote a note, which only a front end does"),
+        }),
+        Body::Notice(Notice::OutcomeUnknown(sent)) => Some(Entry::OutcomeUnknown(said(sent))),
+        Body::Notice(_) | Body::Note => None,
     };
-    let mut text = Text(String::new());
-    conv.read(id, 0, &mut text);
-    Shown {
-        body,
-        text: text.0,
-        seen: conv.is_seen(id) == Some(true),
-    }
+    entry_ids(conv).into_iter().filter_map(entry).collect()
 }
 
-fn observed(book: &Book, conv: &Conversation, at: &str) -> Expected {
-    Expected {
-        entries: entry_ids(conv)
-            .into_iter()
-            .map(|id| shown(conv, id, at))
-            .collect(),
-        not_taken: book.not_taken(),
-        unsent: book.unsent(),
-        unanswered: book.unanswered(),
-        reports_waiting: book.reports_waiting(),
-        link: match book.link() {
-            Link::Connecting => LinkName::Connecting,
-            Link::Connected => LinkName::Connected,
-            Link::Unreachable => LinkName::Unreachable,
-            Link::Unreadable => LinkName::Unreadable,
-            Link::Unauthenticated => LinkName::Unauthenticated,
-            Link::Clock => LinkName::Clock,
-        },
-    }
-}
-
-fn run(case: &Case) {
-    let standing = match case.standing {
-        StandingName::Enrolled => Standing::Enrolled,
-        StandingName::Contained => Standing::Contained,
-        StandingName::Withdrawn => Standing::Withdrawn,
-        StandingName::Removed => Standing::Removed,
-    };
-    let mut book = Book::new(standing, case.announce);
-    let mut conv = Conversation::new(case.cap, case.block);
-    let mut now = 0;
+fn run(rule: &str, case: &Case) {
+    let mut book = Book::new(Standing::Enrolled, false);
+    let mut conv = Conversation::new(case.room.unwrap_or(PLENTY), BLOCK);
+    let mut kernel = Kernel::default();
+    let (mut now, mut flight) = (0, false);
     for (index, step) in case.steps.iter().enumerate() {
-        let at = format!("{}, step {}", case.rule, index + 1);
+        let at = format!("{rule}: {}, step {}", case.name, index + 1);
+        assert!(
+            !flight || matches!(step, Step::Fails(_)),
+            "{at}: a request is in flight"
+        );
         match step {
-            Step::Act(act) => {
-                let entered = book.act(action(act), now, &mut conv);
-                assert_eq!(entered, Entered::Stay, "{at}");
+            Step::Kernel(KernelNow { tasks, reports }) => {
+                kernel.tasks.clone_from(tasks);
+                for r in reports {
+                    assert!(
+                        Some(r.arrival) > kernel.arrived,
+                        "{at}: arrival {} is not new",
+                        r.arrival
+                    );
+                    let _known = kernel.view(r.task, &at);
+                    kernel.arrived = Some(r.arrival);
+                    kernel.reports.push(KernelReport {
+                        text: r.text.clone(),
+                        ..*r
+                    });
+                }
             }
-            Step::Enter { line, entered } => {
-                let got = book.enter(typed(line), now, &mut conv);
-                assert_eq!(entered_name(got), *entered, "{at}");
-            }
-            Step::Leave { entered } => {
-                assert_eq!(entered_name(book.leave(&mut conv)), *entered, "{at}");
-            }
-            Step::Seen {
-                first_entry,
-                last_entry,
-            } => {
-                let ids = entry_ids(&conv);
-                assert!(
-                    (1..=*last_entry).contains(first_entry) && *last_entry <= ids.len(),
-                    "{at}: no entries {first_entry} to {last_entry} among {}",
-                    ids.len()
-                );
-                conv.seen(ids[first_entry - 1], ids[last_entry - 1]);
-            }
-            Step::Tick { ms } => {
+            Step::Run { ms } => {
                 now += ms;
                 book.tick(now, &mut conv);
+                if let Some(request) = kernel.serve(&mut book, &mut conv, now, &at) {
+                    panic!("{at}: the client sent {request:?} in a run");
+                }
             }
-            Step::Op(want) => {
-                let got = op_name(book.next_op(now, &conv), &at);
-                assert_eq!(&got, want, "{at}: the next operation");
+            Step::Act(act) => {
+                book.act(action(act), now, &mut conv);
             }
-            Step::Answer(reply) => {
-                assert!(book.in_flight(), "{at}: no operation is waiting");
-                book.done(Ok(answer(reply)), now, &mut conv);
+            Step::Sends(want) => {
+                let got = kernel.serve(&mut book, &mut conv, now, &at);
+                assert_eq!(got.as_ref(), Some(want), "{at}");
+                flight = true;
             }
-            Step::Fail(fault) => {
-                assert!(book.in_flight(), "{at}: no operation is waiting");
-                book.done(Err(failure(fault)), now, &mut conv);
+            Step::Fails(fault) => {
+                assert!(flight, "{at}: no request is in flight");
+                book.done(Err(failure(*fault)), now, &mut conv);
+                flight = false;
             }
-            Step::SignedOut => book.signed_out(&mut conv),
-            Step::Expect(want) => assert_eq!(&observed(&book, &conv, &at), want, "{at}"),
+            Step::NextCollectFails(fault) => kernel.collect_fails = Some(*fault),
+            Step::Seen(n) => {
+                let ids: Vec<EntryId> = entry_ids(&conv)
+                    .into_iter()
+                    .filter(|id| {
+                        matches!(conv.body(*id), Some(Body::Report { task, .. } | Body::Closed { task, .. }) if task == *n)
+                    })
+                    .collect();
+                assert!(
+                    !ids.is_empty(),
+                    "{at}: task {n}'s report or close is not shown"
+                );
+                for id in ids {
+                    conv.seen(id, id);
+                }
+            }
+            Step::Holds(want) => assert_eq!(&entries(&conv), want, "{at}"),
+            Step::Includes(want) => {
+                let got = entries(&conv);
+                let mut rest = got.iter();
+                assert!(
+                    want.iter().all(|w| rest.any(|g| g == w)),
+                    "{at}: {got:?} does not include {want:?} in order"
+                );
+            }
+            Step::Acknowledged(want) => assert_eq!(&kernel.acknowledged, want, "{at}"),
         }
     }
+    let at = format!("{rule}: {}", case.name);
+    assert!(!flight, "{at}: a request is still in flight");
+    assert!(
+        kernel.collect_fails.is_none(),
+        "{at}: no collect came to fail"
+    );
 }
 
-/// Serde also reads an object's fields from an array in order, so only these keys may hold one.
-fn arrays_are_lists(value: &Value, key: &str) -> bool {
+/// Serde reads a struct from an array and a fieldless variant from `{"name": null}`,
+/// so only these keys may hold an array or a null.
+fn shaped(value: &Value, key: &str) -> bool {
     match value {
         Value::Array(items) => {
-            matches!(key, "steps" | "entries" | "tasks")
-                && items.iter().all(|item| arrays_are_lists(item, ""))
+            matches!(
+                key,
+                "cases" | "steps" | "tasks" | "reports" | "holds" | "includes"
+            ) && items.iter().all(|item| shaped(item, ""))
         }
-        Value::Object(fields) => fields.iter().all(|(k, v)| arrays_are_lists(v, k)),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+        Value::Object(fields) => fields.iter().all(|(k, v)| shaped(v, k)),
+        Value::Null => matches!(key, "room" | "task" | "close" | "acknowledged"),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
     }
 }
 
-fn parse(rule: &str, json: &str) -> Result<Case, String> {
+fn parse(rule: &str, json: &str) -> Result<File, String> {
     let why = |e: serde_json::Error| format!("{rule}: {e}");
-    if !arrays_are_lists(&serde_json::from_str(json).map_err(why)?, "") {
-        return Err(format!("{rule}: an array where an object belongs"));
+    if !shaped(&serde_json::from_str(json).map_err(why)?, "") {
+        return Err(format!("{rule}: an array or a null where neither belongs"));
     }
-    let case: Case = serde_json::from_str(json).map_err(why)?;
-    if case.rule != rule {
-        return Err(format!("{rule}: the file's rule is {}", case.rule));
+    let file: File = serde_json::from_str(json).map_err(why)?;
+    if file.rule != rule {
+        return Err(format!("{rule}: the file's rule is {}", file.rule));
     }
-    if case.steps.is_empty() {
-        return Err(format!("{rule}: no steps"));
+    if file.cases.is_empty() {
+        return Err(format!("{rule}: no cases"));
     }
-    Ok(case)
+    let mut names = BTreeSet::new();
+    for case in &file.cases {
+        let at = format!("{rule}: {}", case.name);
+        if !names.insert(case.name.as_str()) {
+            return Err(format!("{at}: a second case of this name"));
+        }
+        if case.steps.is_empty() {
+            return Err(format!("{at}: no steps"));
+        }
+        if !case.steps.iter().any(Step::checks) {
+            return Err(format!("{at}: checks nothing"));
+        }
+        if case.room.is_some() && case.steps.iter().any(|s| matches!(s, Step::Holds(_))) {
+            return Err(format!("{at}: holds in a case with a room"));
+        }
+    }
+    Ok(file)
 }
 
-/// Every file in `dir`, which must be exactly one `<rule>.json` for each of `rules`.
-fn load(dir: &Path, rules: &[&str]) -> Result<Vec<Case>, String> {
+/// Every file in `dir`, which must be exactly `FORMAT.md` and one `<rule>.json` for each of `rules`.
+fn load(dir: &Path, rules: &[&str]) -> Result<Vec<File>, String> {
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(io)? {
@@ -591,6 +545,7 @@ fn load(dir: &Path, rules: &[&str]) -> Result<Vec<Case>, String> {
     }
     found.sort();
     let mut named: Vec<String> = rules.iter().map(|rule| format!("{rule}.json")).collect();
+    named.push("FORMAT.md".into());
     named.sort();
     if found != named {
         return Err(format!(
@@ -608,9 +563,11 @@ fn load(dir: &Path, rules: &[&str]) -> Result<Vec<Case>, String> {
 
 fn run_file(rule: &str) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("conformance");
-    let cases = load(&dir, RULES).unwrap_or_else(|e| panic!("{e}"));
-    let case = cases.iter().find(|case| case.rule == rule);
-    run(case.expect("load returns a case for each rule"));
+    let files = load(&dir, RULES).unwrap_or_else(|e| panic!("{e}"));
+    let file = files.iter().find(|file| file.rule == rule);
+    for case in &file.expect("load returns a file for each rule").cases {
+        run(rule, case);
+    }
 }
 
 macro_rules! rules {
@@ -632,54 +589,70 @@ rules! {
     hostile_text_stays_untrusted: "hostile-text-stays-untrusted",
 }
 
-fn inline(steps: &str) -> String {
-    format!(
-        r#"{{"rule":"inline","standing":"enrolled","announce":false,"cap":1048576,"block":4096,"steps":[{steps}]}}"#
-    )
+fn inline(cases: &str) -> String {
+    format!(r#"{{"rule":"inline","cases":[{cases}]}}"#)
 }
 
-const OPENING: &str = r#"
-    {"op":{"collect":{"after":null}}},
-    {"answer":{"reports":{"entries":[],"next":null}}},
-    {"op":"list_all"},
-    {"answer":{"tasks":[]}}"#;
+fn case(name: &str, steps: &str) -> String {
+    format!(r#"{{"name":"{name}","room":null,"steps":[{steps}]}}"#)
+}
 
 #[test]
 fn the_runner_refuses_what_it_does_not_know() {
-    let tick = r#"{"tick":{"ms":1}}"#;
-    assert!(parse("inline", &inline(tick)).is_ok());
+    let check = r#"{"acknowledged":null}"#;
+    let good = inline(&case("a", check));
+    assert!(parse("inline", &good).is_ok());
 
     let refused = |json: &str, why: &str| match parse("inline", json) {
         Ok(_) => panic!("accepted {json}"),
         Err(e) => assert!(e.contains(why), "{e}"),
     };
-    refused(&inline(r#"{"sleep":{"ms":1}}"#), "unknown variant `sleep`");
+    let with = |steps: &str| inline(&case("a", &format!("{steps},{check}")));
+    refused(&with(r#"{"sleep":{"ms":1}}"#), "unknown variant `sleep`");
     refused(
-        &inline(r#"{"tick":{"ms":1,"jitter":2}}"#),
+        &with(r#"{"run":{"ms":1,"jitter":2}}"#),
         "unknown field `jitter`",
     );
     refused(
-        &inline(tick).replace(r#""announce""#, r#""mode":1,"announce""#),
-        "unknown field `mode`",
+        &good.replace(r#""room""#, r#""block":64,"room""#),
+        "unknown field `block`",
     );
-    refused(&inline(r#"{"op":{"collect":{}}}"#), "missing field `after`");
-    refused(&inline(r#"{"act":{"stop":{}}}"#), "missing field `task`");
+    refused(&with(r#"{"run":{}}"#), "missing field `ms`");
+    refused(&with(r#"{"act":{"stop":{}}}"#), "missing field `task`");
+    refused(&good.replace(r#""room":null,"#, ""), "missing field `room`");
+    refused(&with(r#"{"run":{"ms":1,"ms":2}}"#), "duplicate field `ms`");
     refused(
-        &inline(tick).replace(r#""announce":false,"#, ""),
-        "missing field `announce`",
+        &good.replace(r#""rule""#, r#""rule":"inline","rule""#),
+        "duplicate field `rule`",
     );
-    refused(&inline(r#"{"tick":{"ms":1},"leave":{}}"#), "expected value");
+    refused(&with(r#"{"run":{"ms":1},"seen":1}"#), "expected value");
+    refused(&with(r#"{"run":[1]}"#), "an array or a null");
     refused(
-        &inline(r#"{"tick":[1]}"#),
-        "an array where an object belongs",
+        &with(r#"{"kernel":{"tasks":[["working",null]],"reports":[]}}"#),
+        "an array or a null",
+    );
+    refused(&with(r#"{"act":{"stop_all":null}}"#), "an array or a null");
+    refused(
+        &with(r#"{"fails":{"unreadable":null}}"#),
+        "an array or a null",
+    );
+    refused(&with(r#"{"seen":null}"#), "an array or a null");
+    refused(&inline(""), "no cases");
+    refused(&inline(&case("a", "")), "a: no steps");
+    refused(
+        &inline(&case("a", r#"{"run":{"ms":1}}"#)),
+        "a: checks nothing",
     );
     refused(
-        &inline(r#"{"answer":{"tasks":[[71,1,"working",null]]}}"#),
-        "an array where an object belongs",
+        &inline(&format!("{},{}", case("a", check), case("a", check))),
+        "a: a second case",
     );
-    refused(&inline(""), "no steps");
     refused(
-        &inline(tick).replace(r#""inline""#, r#""other""#),
+        &inline(&case("a", r#"{"holds":[]}"#)).replace(r#""room":null"#, r#""room":4096"#),
+        "a: holds in a case with a room",
+    );
+    refused(
+        &good.replace(r#""inline""#, r#""other""#),
         "the file's rule is other",
     );
 
@@ -690,42 +663,11 @@ fn the_runner_refuses_what_it_does_not_know() {
         Ok(_) => panic!("loaded a directory that should fail: {why}"),
         Err(e) => assert!(e.contains(why), "{e}"),
     };
-    held("holds []");
-    std::fs::write(dir.join("inline.json"), inline(tick)).unwrap();
+    std::fs::write(dir.join("inline.json"), &good).unwrap();
+    held(r#"holds ["inline.json"]"#);
+    std::fs::write(dir.join("FORMAT.md"), "").unwrap();
     assert!(load(&dir, &["inline"]).is_ok());
-    std::fs::write(dir.join("extra.json"), inline(tick)).unwrap();
-    held(r#"holds ["extra.json", "inline.json"]"#);
+    std::fs::write(dir.join("extra.json"), &good).unwrap();
+    held(r#"holds ["FORMAT.md", "extra.json", "inline.json"]"#);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_runner_drives_enter_leave_and_sign_out() {
-    let steps = format!(
-        r#"{OPENING},
-        {{"enter":{{"line":"tidy","entered":"stay"}}}},
-        {{"leave":{{"entered":"stay"}}}},
-        {{"enter":{{"line":"/bye","entered":"leave"}}}},
-        "signed_out",
-        {{"op":"none"}},
-        {{"expect":{{"entries":[
-            {{"body":{{"request":{{"add_to":null}}}},"text":"tidy","seen":false}},
-            {{"body":{{"notice":{{"unanswered":{{"count":1}}}}}},"text":"","seen":false}},
-            {{"body":{{"notice":"signed_out"}},"text":"","seen":false}}
-        ],"not_taken":0,"unsent":1,"unanswered":0,"reports_waiting":0,"link":"connected"}}}}"#
-    );
-    run(&parse("inline", &inline(&steps)).unwrap());
-}
-
-#[test]
-#[should_panic(expected = "no operation is waiting")]
-fn an_answer_that_no_operation_waits_for_fails_the_case() {
-    let steps = format!(r#"{OPENING},{{"answer":{{"tasks":[]}}}}"#);
-    run(&parse("inline", &inline(&steps)).unwrap());
-}
-
-#[test]
-#[should_panic(expected = "no entries 1 to 1 among 0")]
-fn seeing_an_entry_that_is_not_there_fails_the_case() {
-    let steps = r#"{"seen":{"first_entry":1,"last_entry":1}}"#;
-    run(&parse("inline", &inline(steps)).unwrap());
 }

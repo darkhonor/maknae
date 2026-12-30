@@ -1,66 +1,111 @@
 {
   "rule": "unread-reports-are-kept",
-  "standing": "enrolled",
-  "announce": false,
-  "cap": 64,
-  "block": 64,
-  "steps": [
-    {"op": {"collect": {"after": null}}},
-    {"answer": {"reports": {"entries": [{"kernel_task": 71, "cursor": 1, "close": null, "text": "first report: the logs are clean"}, {"kernel_task": 72, "cursor": 2, "close": null, "text": "second report: the config is wrong"}], "next": null}}},
-    {"op": "list_all"},
-    {"answer": {"tasks": []}},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 1, "away": true}}, "text": "first report: the logs are clean", "seen": false}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 1, "link": "connected"
-    }},
-    {"tick": {"ms": 60000}},
-    {"op": "none"},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 1, "away": true}}, "text": "first report: the logs are clean", "seen": false}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 1, "link": "connected"
-    }},
-    {"seen": {"first_entry": 1, "last_entry": 1}},
-    {"tick": {"ms": 1000}},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": false}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
-    }},
-    {"op": {"collect": {"after": 1}}},
-    {"answer": {"reports": {"entries": [{"kernel_task": 72, "cursor": 2, "close": null, "text": "second report: the config is wrong"}, {"kernel_task": 73, "cursor": 3, "close": null, "text": "ok"}], "next": null}}},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": false},
-        {"body": {"report": {"task": 3, "away": false}}, "text": "ok", "seen": false}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
-    }},
-    {"seen": {"first_entry": 2, "last_entry": 2}},
-    {"tick": {"ms": 5000}},
-    {"op": {"collect": {"after": null}}},
-    {"answer": {"reports": {"entries": [{"kernel_task": 72, "cursor": 2, "close": null, "text": "second report: the config is wrong"}, {"kernel_task": 73, "cursor": 3, "close": null, "text": "ok"}], "next": null}}},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": false},
-        {"body": {"report": {"task": 3, "away": false}}, "text": "ok", "seen": true}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
-    }},
-    {"seen": {"first_entry": 1, "last_entry": 1}},
-    {"tick": {"ms": 5000}},
-    {"op": {"collect": {"after": 3}}},
-    {"answer": {"reports": {"entries": [], "next": null}}},
-    {"expect": {
-      "entries": [
-        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": true},
-        {"body": {"report": {"task": 3, "away": false}}, "text": "ok", "seen": true}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
-    }}
+  "cases": [
+    {"name": "an unseen report is never acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}]}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": "the logs are clean"}}]},
+      {"acknowledged": null}
+    ]},
+    {"name": "an unseen close is never acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "stopped"}}]},
+      {"acknowledged": null}
+    ]},
+    {"name": "seeing a later report does not acknowledge an earlier one", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"acknowledged": null}
+    ]},
+    {"name": "seeing the earlier report acknowledges it alone", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "seeing both reports acknowledges both", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"seen": 1},
+      {"run": {"ms": 60000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "in a small room each report waits for the one before it to be seen", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "report 1: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}, {"arrival": 2, "task": 2, "close": null, "text": "report 2: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}, {"arrival": 3, "task": 3, "close": null, "text": "report 3: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}]}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 1, "text": "report 1: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}}]},
+      {"seen": 1},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 2, "text": "report 2: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}}]},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 3, "text": "report 3: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}}]}
+    ]},
+    {"name": "a request typed into a full room does not push out an unread report", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "report 1: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}]}},
+      {"run": {"ms": 60000}},
+      {"act": {"submit": {"text": "a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the room that is left, a request as long as the roo"}}},
+      {"includes": [{"report": {"task": 1, "text": "report 1: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}}]}
+    ]},
+    {"name": "an unread close stays when long reports follow it", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "working", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}, {"arrival": 2, "task": 2, "close": null, "text": "report 2: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 3, "task": 3, "close": null, "text": "report 3: the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs are clean. the build is green and the logs"}]}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"close": {"task": 1, "close": "stopped"}}]}
+    ]},
+    {"name": "after a collect refused with its outcome unknown, the unseen report is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "refused_outcome_unknown"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 1, "text": "the logs are clean"}}, {"report": {"task": 2, "text": "the config is wrong"}}]},
+      {"acknowledged": 1},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "after a collect unreachable and maybe sent, the unseen report is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreachable_maybe_sent"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 1, "text": "the logs are clean"}}, {"report": {"task": 2, "text": "the config is wrong"}}]},
+      {"acknowledged": 1},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "after a collect answered unreadably, the unseen report is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreadable"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 1, "text": "the logs are clean"}}, {"report": {"task": 2, "text": "the config is wrong"}}]},
+      {"acknowledged": 1},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"acknowledged": 2}
+    ]}
   ]
 }

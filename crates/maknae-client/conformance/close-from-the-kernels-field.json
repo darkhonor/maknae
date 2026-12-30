@@ -1,23 +1,59 @@
 {
   "rule": "close-from-the-kernels-field",
-  "standing": "enrolled",
-  "announce": false,
-  "cap": 1048576,
-  "block": 4096,
-  "steps": [
-    {"op": {"collect": {"after": null}}},
-    {"answer": {"reports": {"entries": [], "next": null}}},
-    {"op": "list_all"},
-    {"answer": {"tasks": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}, {"kernel_task": 72, "cursor": 2, "state": "working", "close": null}]}},
-    {"tick": {"ms": 2000}},
-    {"op": {"collect": {"after": null}}},
-    {"answer": {"reports": {"entries": [{"kernel_task": 71, "cursor": 1, "close": "agent_lost", "text": "#1 stopped"}, {"kernel_task": 72, "cursor": 2, "close": "stopped", "text": "#2 dropped\n#2 agent_lost"}], "next": null}}},
-    {"expect": {
-      "entries": [
-        {"body": {"closed": {"task": 1, "away": false, "close": "agent_lost"}}, "text": "", "seen": false},
-        {"body": {"closed": {"task": 2, "away": false, "close": "stopped"}}, "text": "", "seen": false}
-      ],
-      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
-    }}
+  "cases": [
+    {"name": "a stopped close whose text says dropped", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": "#1 dropped"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "stopped"}}]}
+    ]},
+    {"name": "a dropped close whose text says agent gone", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "dropped"}], "reports": [{"arrival": 1, "task": 1, "close": "dropped", "text": "#1 agent gone"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "dropped"}}]}
+    ]},
+    {"name": "a agent gone close whose text says agent lost", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "agent_gone"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_gone", "text": "#1 agent lost"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "agent_gone"}}]}
+    ]},
+    {"name": "a agent lost close whose text says withdrawn", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "agent_lost"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_lost", "text": "#1 withdrawn"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "agent_lost"}}]}
+    ]},
+    {"name": "a withdrawn close whose text says parent ended", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "withdrawn"}], "reports": [{"arrival": 1, "task": 1, "close": "withdrawn", "text": "#1 parent ended"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "withdrawn"}}]}
+    ]},
+    {"name": "a parent ended close whose text says stopped", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "parent_ended"}], "reports": [{"arrival": 1, "task": 1, "close": "parent_ended", "text": "#1 stopped"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "parent_ended"}}]}
+    ]},
+    {"name": "a close already waiting when the session opens", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "closed", "close": "dropped"}], "reports": [{"arrival": 1, "task": 1, "close": "dropped", "text": "#1 stopped"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "dropped"}}]}
+    ]},
+    {"name": "a close with an empty text", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "agent_lost"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_lost", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "agent_lost"}}]}
+    ]}
   ]
 }
