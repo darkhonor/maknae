@@ -346,7 +346,8 @@ if [ $1 -eq 0 ]; then
         rm -f "$c" || exit 1
         rmdir "${c%%/*}" 2>/dev/null || :
     done
-    rm -rf /etc/systemd/system/maknae-egress.service.d || exit 1
+    rm -f /etc/systemd/system/maknae-egress.service.d/50-minting.conf || exit 1
+    rmdir /etc/systemd/system/maknae-egress.service.d 2>/dev/null || :
     systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
 fi
 %systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-egress-control.socket maknae-proxy.service maknae-proxy-control.socket maknae-policy-sync.path maknae-policy-sync.service maknae-first-start.service

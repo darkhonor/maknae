@@ -30,7 +30,8 @@ disable_agent_instances() {
         rm -f "/etc/systemd/system/multi-user.target.wants/$u" "/etc/systemd/system/nftables.service.wants/$u"
         rm -rf "/etc/systemd/system/$u.d"
     done
-    rm -rf /etc/systemd/system/maknae-egress.service.d
+    rm -f /etc/systemd/system/maknae-egress.service.d/50-minting.conf
+    rmdir /etc/systemd/system/maknae-egress.service.d 2>/dev/null || :
 }
 
 remove_fence_user_dropins() {

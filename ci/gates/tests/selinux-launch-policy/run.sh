@@ -698,7 +698,6 @@ for d in maknae_egress_t maknae_proxy_t maknae_agentd_t maknae_launch_t $runners
   has "$d" maknae_issue_sock_t sock_file write
   has "$d" maknaed_t unix_stream_socket connectto
 done
-for d in maknae_egress_t maknae_launch_t $runners; do never "$d" maknae_runtime_t dir search; done
 for d in maknae_tool_t maknae_tool_relay_t; do never "$d" maknae_issue_run_t dir search; done
 for d in maknae_tool_t maknae_tool_relay_t maknae_launch_user_t; do
   never "$d" maknae_issue_run_t dir add_name

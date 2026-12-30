@@ -84,7 +84,7 @@ plant() { # each enrolled instance's drop-in and link, and units that are not ag
   done
   : >"$units/user@1001.service.d/maknae-fence-hobi.conf"; : >"$units/user@1001.service.d/local.conf"
   : >"$units/user@1002.service.d/maknae-fence-jin.conf"
-  mkdir "$units/maknae-egress.service.d"; : >"$units/maknae-egress.service.d/minting.conf"
+  mkdir "$units/maknae-egress.service.d"; : >"$units/maknae-egress.service.d/50-minting.conf"
   mkdir -p "$root/sys/module/apparmor/parameters"
   echo Y >"$root/sys/module/apparmor/parameters/enabled"
 }
