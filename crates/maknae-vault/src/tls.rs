@@ -179,6 +179,7 @@ pub(crate) fn control_client_config_with(
         .with_client_auth_cert(chain, key)
         .map_err(|e| VaultError::Handshake(format!("client auth cert: {e}")))?;
     config.resumption = Resumption::disabled();
+    config.kx_selector = maknae_crypto::tls::KEY_SHARES;
     Ok(Arc::new(config))
 }
 
@@ -224,6 +225,7 @@ pub(crate) fn plane_client_config(
         None => builder.with_no_client_auth(),
     };
     config.resumption = Resumption::disabled();
+    config.kx_selector = maknae_crypto::tls::KEY_SHARES;
     Ok(config)
 }
 

@@ -69,8 +69,8 @@ $ otool -l target/debug/maknaed | grep -c LC_RPATH
 ```
 
 *(The measurement above is left at its observed value. **The dylib's basename carries the
-`aws-lc-fips-sys` crate version, so it moved with the 4.x module: on and after 2026-09-19 (#320)
-it is `libaws_lc_fips_0_14_2_crypto.dylib`.** Nothing in the packaging depends on the literal name
+`aws-lc-fips-sys` crate version, so it moves with every crypto-profile release that changes
+the module.** Nothing in the packaging depends on the literal name
 — `build-pkg.sh` globs `libaws_lc_fips_*_crypto.dylib` and `smoke.sh` normalises it to `FIPSDYLIB`
 before comparing the bill of materials — but a reader matching this block against a fresh `otool`
 would otherwise see a mismatch and suspect the wrong thing.)*
