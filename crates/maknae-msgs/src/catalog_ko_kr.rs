@@ -30,7 +30,6 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollTokenPrompt => "Vault 토큰: ",
         MsgId::EnrollVaultOpsStarted => "Vault에서 자격 증명을 요청하고 있어요",
         MsgId::EnrollWritingDaemonConfig => "데몬 설정을 기록하고 있어요",
-        MsgId::EnrollSealingDaemonCredential => "데몬 자격 증명을 봉인하고 있어요",
         MsgId::EnrollSealKeyGenerated => {
             "Egress Daemon의 봉인 키를 만들고 공개 키를 {path}에 게시했어요. 이미 실행 중인 Egress Daemon은 이전 키를 그대로 쓰고 있으니 `sudo {restart}`로 다시 시작하세요"
         }
@@ -60,12 +59,6 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         }
         MsgId::EnrollEnableDaemonHintMacos => {
             "다음 명령으로 데몬을 시작하세요: sudo launchctl enable system/io.maknae.maknaed && sudo launchctl bootstrap system /Library/LaunchDaemons/io.maknae.maknaed.plist"
-        }
-        MsgId::EnrollRotating => "기존 등록을 발견했어요 — 자격 증명을 교체하고 있어요",
-        MsgId::EnrollRotatePreviousDestroyed => "이전 등록의 자격 증명을 폐기했어요",
-        MsgId::EnrollRollbackDestroyed => "등록에 실패했어요 — 방금 발급된 자격 증명을 폐기했어요",
-        MsgId::EnrollRollbackDestroyPartial => {
-            "등록에 실패했어요 — 방금 발급된 자격 증명을 폐기하려 했지만 일부는 실패했어요 (아래 내용을 확인하세요)"
         }
         MsgId::EnrollBindingsWritten => {
             "bindings.yaml에 {user}님을 admin으로 기록했어요"
@@ -98,8 +91,8 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollMintingEnrolled => {
             "{member}의 SecretID를 AppRole 마운트 {mount}에 대해 봉인했어요. 이전 SecretID {count}개를 폐기했어요"
         }
-        MsgId::EnrollMemberRestartMacos => {
-            "{member}이(가) launchd에 로드되어 있고 시작할 때 읽은 SecretID를 그대로 갖고 있어요. enroll이 그 SecretID를 교체했으므로 다음 Vault 로그인이 실패해요. `sudo {restart}`로 다시 시작하세요"
+        MsgId::EnrollMintingWithdrawn => {
+            "minting.yaml에 GitHub App이 없어요. Egress Daemon의 발급 로그인을 지우고 SecretID {count}개를 폐기했어요"
         }
         MsgId::EnrollAgentRetired => "이 에이전트의 이전 SecretID {count}개를 폐기했어요",
         MsgId::EnrollAgentReload => {

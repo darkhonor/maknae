@@ -51,7 +51,6 @@ pub(crate) fn resolve_mount(
     agent: &AgentId,
     record_mount: Option<&str>,
     state_mount: &str,
-    host_mount: &str,
 ) -> Result<String, EnrollError> {
     let mount = match (record_mount, state_mount.is_empty()) {
         (None, true) => {
@@ -69,9 +68,6 @@ pub(crate) fn resolve_mount(
         }
         (_, false) => state_mount,
     };
-    if mount == host_mount {
-        return Err(EnrollError::AgentMountIsDaemons(mount.to_string()));
-    }
     Ok(mount.to_string())
 }
 
@@ -301,11 +297,9 @@ pub(crate) fn remove_identity_files(
 ) -> Result<(), EnrollError> {
     let registry = registry_anchor(etc, owner)?;
     for f in identity_files(private, registry.as_ref(), agent, macos) {
-        match f.anchor.remove(&f.leaf, None) {
-            Ok(_) => {}
-            Err(e) if is_not_found(&e) => {}
-            Err(e) => return Err(io_error(&f.row.path, e)),
-        }
+        f.anchor
+            .remove(&f.leaf, None)
+            .map_err(|e| io_error(&f.row.path, e))?;
     }
     Ok(())
 }
@@ -567,7 +561,6 @@ pub(crate) async fn run_remove_agent(
 
     let agent = AgentId::parse(&args.id)?;
     let host = read_host()?;
-    check_mount("maknae.yaml vault.approle_mount", &host.approle_mount)?;
 
     let agents = open_dir(AGENTS_DIR, 0o022)?;
     let _lock = agents.try_lock_exclusive().map_err(|e| match e {
@@ -584,7 +577,6 @@ pub(crate) async fn run_remove_agent(
         &agent,
         record.as_ref().map(|r| r.approle_mount.as_str()),
         &state.approle_mount,
-        &host.approle_mount,
     )?;
     check_mount("the agent's AppRole mount", &mount)?;
     state.approle_mount = mount;
@@ -1465,21 +1457,17 @@ mod tests {
     #[test]
     fn resolve_mount_branches() {
         let a = hobi();
-        let r = |rec, st, host| resolve_mount(&a, rec, st, host);
-        assert_eq!(r(Some("m"), "", "d").unwrap(), "m");
-        assert_eq!(r(None, "m", "d").unwrap(), "m");
-        assert_eq!(r(Some("m"), "m", "d").unwrap(), "m");
-        let e = r(None, "", "d").unwrap_err();
+        let r = |rec, st| resolve_mount(&a, rec, st);
+        assert_eq!(r(Some("m"), "").unwrap(), "m");
+        assert_eq!(r(None, "m").unwrap(), "m");
+        assert_eq!(r(Some("m"), "m").unwrap(), "m");
+        let e = r(None, "").unwrap_err();
         assert!(e.to_string().contains("not enrolled"), "{e}");
-        let e = r(Some("m1"), "m2", "d").unwrap_err();
+        let e = r(Some("m1"), "m2").unwrap_err();
         assert!(
             e.to_string().contains("m1") && e.to_string().contains("m2"),
             "{e}"
         );
-        let e = r(Some("d"), "", "d").unwrap_err();
-        assert!(matches!(e, EnrollError::AgentMountIsDaemons(m) if m == "d"));
-        let e = r(None, "d", "d").unwrap_err();
-        assert!(matches!(e, EnrollError::AgentMountIsDaemons(_)));
     }
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1866,6 +1854,32 @@ mod tests {
                 .filter(|f| f.extension().is_some_and(|x| x == "cred"))
             {
                 assert!(f.exists(), "{}", f.display());
+            }
+        }
+
+        #[test]
+        fn a_registry_directory_refused_for_its_mode_fails_the_removal_and_the_leftover_check() {
+            use std::os::unix::fs::PermissionsExt;
+            for macos in [false, true] {
+                let e = etc(&format!("rm-identity-mode-{macos}"));
+                place(&e, &hobi(), macos);
+                std::fs::set_permissions(
+                    e.etc.join("identity"),
+                    std::fs::Permissions::from_mode(0o775),
+                )
+                .unwrap();
+                let dir = e.etc.join("identity").display().to_string();
+                let err = remove_identity_files(&e.private, &e.etc, owner(), &hobi(), macos)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&dir), "macos {macos}: {err}");
+                for f in files(&e, &hobi(), macos) {
+                    assert!(f.exists(), "macos {macos}: {}", f.display());
+                }
+                let err = identity_leftovers(&e.private, &e.etc, owner(), &hobi(), macos)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&dir), "macos {macos}: {err}");
             }
         }
 

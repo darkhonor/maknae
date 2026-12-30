@@ -29,7 +29,7 @@ pub trait OwnerResolver {
 
 /// The root-context resolver `mod.rs` uses for the daemon's `/etc/maknae` set:
 /// `Operator` resolves to the already-known operator uid/gid (from preflight);
-/// `RootRoot`/`RootMaknaeGroup`/`MaknaeMaknae` resolve via passwd/group lookups.
+/// the root-owned rows resolve their group by name.
 pub struct RealOwnerResolver {
     pub operator_uid: u32,
     pub operator_gid: u32,
@@ -49,10 +49,6 @@ impl OwnerResolver for RealOwnerResolver {
             }
             Owner::RootMaknaeProxyGroup => {
                 Ok((Some(Uid::from_raw(0)), Some(group_gid("_maknae-proxy")?)))
-            }
-            Owner::MaknaeMaknae => {
-                let (uid, gid) = user_uid_gid("_maknae")?;
-                Ok((Some(uid), Some(gid)))
             }
         }
     }
@@ -82,13 +78,6 @@ fn group_gid(name: &str) -> Result<Gid, EnrollError> {
         .map_err(|e| EnrollError::Owner(format!("group {name}: {e}")))?
         .map(|g| g.gid)
         .ok_or_else(|| EnrollError::Owner(format!("no such group: {name}")))
-}
-
-fn user_uid_gid(name: &str) -> Result<(Uid, Gid), EnrollError> {
-    let u = maknae_io::user_by_name(name)
-        .map_err(|e| EnrollError::Owner(format!("user {name}: {e}")))?
-        .ok_or_else(|| EnrollError::Owner(format!("no such user: {name}")))?;
-    Ok((u.uid, u.gid))
 }
 
 fn io_err(path: &Path, e: std::io::Error) -> EnrollError {
@@ -211,7 +200,7 @@ fn sync_with_dir(file: &std::fs::File, path: &Path) -> Result<(), EnrollError> {
 /// unwritten config file is exactly the failure mode this refuses), so it
 /// fails closed rather than skipping the row. Rows whose content is produced
 /// by an external seal command or the macOS keychain write
-/// (`SealedDaemonSecret`, `SealedKey`) are the caller's
+/// (`SealedGraphKey`, `SealedKey`) are the caller's
 /// responsibility to exclude from `rows` — they are written by that step,
 /// then ownership-applied via [`apply_ownership_and_mode`] directly.
 pub fn write_artifacts(
@@ -473,7 +462,7 @@ mod tests {
     fn write_artifacts_applies_every_row_of_a_real_table() {
         let td = TempDir::new("full-cli");
         let cli_dir = td.0.join("cli");
-        let all = artifact_table(&cli_dir, false, false);
+        let all = artifact_table(&cli_dir, false);
         let cli_rows: Vec<_> = all
             .into_iter()
             .filter(|a| a.path.starts_with(&cli_dir))
@@ -509,7 +498,6 @@ mod tests {
         assert!(SelfOwnerResolver
             .resolve(Owner::RootMaknaeProxyGroup)
             .is_err());
-        assert!(SelfOwnerResolver.resolve(Owner::MaknaeMaknae).is_err());
     }
 
     #[test]

@@ -131,24 +131,22 @@ pub(crate) fn record_path(agent: &AgentId) -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostEnrollment {
     pub vault_addr: String,
-    pub approle_mount: String,
     pub principal_uid: u32,
     pub trust_domain: String,
-    pub pki_int_mount: String,
-    pub plane_key: String,
     pub agent_socket_path: PathBuf,
     pub prompt_max_bytes: usize,
 }
 
-pub(crate) fn parse_host_enrollment(text: &str) -> Result<HostEnrollment, EnrollError> {
+/// The host facts an agent's enrollment copies: `maknae.yaml`'s, and the Vault address from
+/// `egress-bounds.yaml`.
+pub(crate) fn parse_host_enrollment(
+    text: &str,
+    vault_addr: String,
+) -> Result<HostEnrollment, EnrollError> {
     let doc = maknae_config::load_str(text)
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e:?}")))?;
     let missing = |key: &str| EnrollError::HostNotEnrolled(format!("maknae.yaml has no {key}"));
-    let vault = field(&doc, "vault").ok_or_else(|| missing("vault"))?;
     let principal = field(&doc, "principal").ok_or_else(|| missing("principal"))?;
-    let vault_addr = str_field(vault, "addr").ok_or_else(|| missing("vault.addr"))?;
-    let approle_mount =
-        str_field(vault, "approle_mount").ok_or_else(|| missing("vault.approle_mount"))?;
     let principal_uid = match field(principal, "uid") {
         Some(Value::Int(n)) => u32::try_from(*n).ok(),
         _ => None,
@@ -156,30 +154,14 @@ pub(crate) fn parse_host_enrollment(text: &str) -> Result<HostEnrollment, Enroll
     .ok_or_else(|| missing("principal.uid"))?;
     let trust_domain = field(&doc, "core")
         .and_then(|c| str_field(c, "deployment_id"))
-        .or_else(|| str_field(vault, "deployment_id"))
         .ok_or_else(|| missing("core.deployment_id"))?;
     maknae_vault::validate_deployment_id(&trust_domain)?;
-    let pki_int_mount = str_field(vault, "pki_int_mount")
-        .unwrap_or_else(|| maknae_vault::DEFAULT_PKI_INT_MOUNT.to_string());
-    let plane_key = match str_field(vault, "plane_key") {
-        None => maknae_crypto::plane_key::PlaneKey::MlDsa87,
-        Some(k) => maknae_crypto::plane_key::PlaneKey::parse(&k).ok_or_else(|| {
-            EnrollError::State(format!(
-                "maknae.yaml: vault.plane_key {k:?} is not a plane key"
-            ))
-        })?,
-    }
-    .as_str()
-    .to_string();
     let transport = maknae_config::transport_from_section(field(&doc, "transport"))
         .map_err(|e| EnrollError::State(format!("maknae.yaml: {e}")))?;
     Ok(HostEnrollment {
         vault_addr,
-        approle_mount,
         principal_uid,
         trust_domain,
-        pki_int_mount,
-        plane_key,
         agent_socket_path: transport.agent_socket_path,
         prompt_max_bytes: transport.prompt_max_bytes,
     })
@@ -573,9 +555,6 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
             recorded: recorded.to_string(),
             given: given.to_string(),
         };
-    if plan.mount == host.approle_mount {
-        return Err(EnrollError::AgentMountIsDaemons(plan.mount.clone()));
-    }
     if let Some(r) = prior_record {
         if !plan.rotate {
             return Err(EnrollError::AgentAlreadyEnrolled(id.to_string()));
@@ -1793,6 +1772,7 @@ pub(crate) fn read_records(
 
 /// The AppRole mount of every enrolled agent; none when the agents directory
 /// does not exist yet.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn recorded_agent_mounts() -> Result<Vec<String>, EnrollError> {
     match maknae_io::open_anchor(
         Path::new(AGENTS_DIR),
@@ -1808,6 +1788,7 @@ pub(crate) fn recorded_agent_mounts() -> Result<Vec<String>, EnrollError> {
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn agent_mounts(agents: &maknae_io::Anchor) -> Result<Vec<String>, EnrollError> {
     Ok(records(agents)?
         .into_iter()
@@ -2071,7 +2052,9 @@ pub(crate) fn read_host() -> Result<HostEnrollment, EnrollError> {
             io_error(path, e)
         }
     })?;
-    parse_host_enrollment(&utf8(path, &out.value)?)
+    let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
+        .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
+    parse_host_enrollment(&utf8(path, &out.value)?, bounds.vault_addr)
 }
 
 pub(crate) fn check_mount(what: &str, mount: &str) -> Result<(), EnrollError> {
@@ -2296,8 +2279,6 @@ pub(crate) async fn run_enroll_agent(
     check_mount("--approle-mount", &args.approle_mount)?;
 
     let host = read_host()?;
-    check_mount("maknae.yaml vault.approle_mount", &host.approle_mount)?;
-    check_mount("maknae.yaml vault.pki_int_mount", &host.pki_int_mount)?;
     let bounds = maknae_config::load_egress_bounds(Path::new(EGRESS_BOUNDS))
         .map_err(|e| EnrollError::State(format!("{EGRESS_BOUNDS}: {e}")))?;
     let client = client_plan(&bounds, args)?;
@@ -2771,11 +2752,8 @@ pub(crate) mod tests {
     fn host() -> HostEnrollment {
         HostEnrollment {
             vault_addr: "https://vault.example:8200".into(),
-            approle_mount: "maknae-approle".into(),
             principal_uid: 1000,
             trust_domain: "dev-01".into(),
-            pki_int_mount: "maknae-pki-int".into(),
-            plane_key: "ml-dsa-87".into(),
             agent_socket_path: PathBuf::from("/run/maknae-agent/maknaed.sock"),
             prompt_max_bytes: 524_288,
         }
@@ -2944,21 +2922,6 @@ pub(crate) mod tests {
                 ..record()
             }
         );
-    }
-
-    #[tokio::test]
-    async fn mount_equal_to_maknaeds_is_refused_before_any_call() {
-        let fake = Fake::default();
-        let mut p = plan(false);
-        p.mount = "maknae-approle".into();
-        let e = enroll_agent(&fake, &p, &host(), None, AgentState::default())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&e, EnrollError::AgentMountIsDaemons(m) if m == "maknae-approle"),
-            "{e:?}"
-        );
-        assert!(fake.log().is_empty());
     }
 
     #[tokio::test]
@@ -3943,7 +3906,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn host_enrollment_parses_build_daemon_yaml_output() {
+    fn host_enrollment_parses_build_daemon_yaml_output_and_takes_vault_from_the_bounds() {
         let op = crate::enroll::Operator {
             uid: 1000,
             gid: 1000,
@@ -3952,28 +3915,19 @@ pub(crate) mod tests {
         };
         let text = crate::enroll::build_daemon_yaml(
             "dev-01",
-            "https://v.example:8200",
-            "maknae-approle",
-            "maknae-runner-approle",
-            "pki_int",
-            "userpass",
-            None,
             "/var/log/maknae/audit.jsonl",
             false,
             true,
             None,
             &op,
-            "ml-dsa-87",
         );
+        let vault = || "https://v.example:8200".to_string();
         assert_eq!(
-            parse_host_enrollment(&text).unwrap(),
+            parse_host_enrollment(&text, vault()).unwrap(),
             HostEnrollment {
                 vault_addr: "https://v.example:8200".into(),
-                approle_mount: "maknae-approle".into(),
                 principal_uid: 1000,
                 trust_domain: "dev-01".into(),
-                pki_int_mount: "pki_int".into(),
-                plane_key: "ml-dsa-87".into(),
                 agent_socket_path: PathBuf::from(if cfg!(target_os = "macos") {
                     "/usr/local/var/run/maknae-agent/maknaed.sock"
                 } else {
@@ -3985,39 +3939,31 @@ pub(crate) mod tests {
         let moved = format!(
             "{text}transport:\n  agent_socket_path: /run/agents/a.sock\n  prompt_max_bytes: 262144\n"
         );
-        let got = parse_host_enrollment(&moved).unwrap();
+        let got = parse_host_enrollment(&moved, vault()).unwrap();
         assert_eq!(
             (got.agent_socket_path, got.prompt_max_bytes),
             (PathBuf::from("/run/agents/a.sock"), 262_144)
         );
-        let defaults = text
-            .replace("  pki_int_mount: pki_int\n", "")
-            .replace("  plane_key: ml-dsa-87\n", "");
-        let got = parse_host_enrollment(&defaults).unwrap();
-        assert_eq!(
-            (got.pki_int_mount.as_str(), got.plane_key.as_str()),
-            ("maknae-pki-int", "ml-dsa-87")
-        );
         for bad in [
-            text.replace("plane_key: ml-dsa-87", "plane_key: ecdsa-p384-sha384"),
-            text.replace("plane_key: ml-dsa-87", "plane_key: p256"),
             text.replace("deployment_id: dev-01", "deployment_id: Dev 01"),
-            text.replace("deployment_id:", "deployment_idx:"),
             format!("{text}transport:\n  agent_socket_path: relative.sock\n"),
         ] {
-            assert!(parse_host_enrollment(&bad).is_err(), "{bad}");
+            assert!(parse_host_enrollment(&bad, vault()).is_err(), "{bad}");
         }
         let no_principal = text.split("principal:").next().unwrap().to_string();
         assert!(!no_principal.contains("uid"));
-        assert!(matches!(
-            parse_host_enrollment(&no_principal),
-            Err(EnrollError::HostNotEnrolled(_))
-        ));
-        let no_mount = text.replace("approle_mount:", "approle_mountx:");
-        assert!(matches!(
-            parse_host_enrollment(&no_mount),
-            Err(EnrollError::HostNotEnrolled(_))
-        ));
+        for missing in [
+            no_principal,
+            text.replace("deployment_id:", "deployment_idx:"),
+        ] {
+            assert!(
+                matches!(
+                    parse_host_enrollment(&missing, vault()),
+                    Err(EnrollError::HostNotEnrolled(_))
+                ),
+                "{missing}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

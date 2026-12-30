@@ -96,15 +96,13 @@ fn parse_id_dash_g(text: &str) -> Result<Vec<u32>, EnrollError> {
 }
 
 fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
-    let table = artifact_table::artifact_table(&job.cli_dir, job.macos, job.insecure_plaintext);
+    let table = artifact_table::artifact_table(&job.cli_dir, job.macos);
     let cli_yaml = super::build_cli_yaml(
         &job.deployment_id,
         &job.vault_addr,
-        &job.pki_int_mount,
         &job.userpass_mount,
         &job.kv_mount,
         &job.user_prefix,
-        &job.plane_key,
         job.macos,
     );
 
@@ -113,14 +111,6 @@ fn provision(job: ProvisionJob, verbose: bool) -> Result<(), EnrollError> {
     contents.insert(
         job.cli_dir.join("tls/vault-ca.crt"),
         job.vault_ca_pem.as_bytes().to_vec(),
-    );
-    contents.insert(
-        job.cli_dir.join("tls/maknae-root-ca.crt"),
-        job.root_ca_pem.as_bytes().to_vec(),
-    );
-    contents.insert(
-        job.cli_dir.join("tls/maknae-int-ca.crt"),
-        job.int_ca_pem.as_bytes().to_vec(),
     );
 
     let cli_rows: Vec<_> = table

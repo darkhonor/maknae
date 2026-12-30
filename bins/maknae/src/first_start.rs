@@ -1791,6 +1791,52 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn one_identity_missing_beside_held_ones_is_added_its_registry_file_first_and_the_others_kept(
+    ) {
+        let p = Prefix::new("one-identity");
+        let l = layout(&p, false);
+        let store = Recording::default();
+        first_start(&store, &l, NOW).await.unwrap();
+        let gone = Component::Egress;
+        store.forget(SealedKey::Identity(gone.clone()));
+        std::fs::remove_file(l.registry_file(&gone)).unwrap();
+        let mut before = snapshot(&p.0);
+        let keys = store.keys.borrow().clone();
+        store.clear_calls();
+        let file = l.registry_file(&gone);
+        let probe_file = file.clone();
+        *store.probe.borrow_mut() = Some(Box::new(move |_| probe_file.exists()));
+
+        first_start(&store, &l, NOW + 60).await.unwrap();
+        assert_eq!(
+            store.writes(),
+            [(SealedKey::Identity(gone.clone()), KeyWrite::Add)]
+        );
+        assert_eq!(
+            *store.probed.borrow(),
+            [(SealedKey::Identity(gone.clone()), true)]
+        );
+        let mut after = snapshot(&p.0);
+        assert!(after.remove(&file).is_some());
+        before.remove(&file);
+        assert_eq!(after, before);
+        for (k, v) in &keys {
+            assert_eq!(store.key(k.clone()).as_ref(), Some(v), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_run_exits_failing_and_a_finished_one_succeeds() {
+        assert_eq!(exit(Ok("made".into())), ExitCode::SUCCESS);
+        for refused in [
+            Error::Refused("refused".into()),
+            Error::from(EnrollError::State("failed".into())),
+        ] {
+            assert_eq!(exit(Err(refused)), ExitCode::FAILURE);
+        }
+    }
+
+    #[tokio::test]
     async fn a_posture_marker_naming_another_custody_or_mechanism_is_written_again() {
         let p = Prefix::new("posture");
         let l = layout(&p, false);

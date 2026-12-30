@@ -3580,18 +3580,13 @@ mod tests {
         match cli.command.unwrap() {
             Command::Enroll(args) => {
                 assert_eq!(args.vault_ca, Some(std::path::PathBuf::from("/tmp/ca.crt")));
-                assert_eq!(args.ca_dir, None);
                 assert_eq!(args.vault_addr.as_deref(), Some("https://v.example:8200"));
                 assert_eq!(args.deployment_id.as_deref(), Some("dev-01"));
-                assert_eq!(args.approle_mount, maknae_vault::DEFAULT_APPROLE_MOUNT);
-                assert_eq!(args.pki_int_mount, maknae_vault::DEFAULT_PKI_INT_MOUNT);
                 assert_eq!(args.userpass_mount, "maknae-userpass");
                 assert_eq!(args.kv_mount, "maknae-kv");
                 assert_eq!(args.user_prefix, "maknae/users");
-                assert_eq!(args.plane_key, "ml-dsa-87");
                 assert!(!args.rotate);
                 assert!(!args.rotate_seal_key);
-                assert!(!args.insecure_plaintext_secret);
                 assert!(!args.verbose);
             }
             other => panic!("expected Command::Enroll, got {other:?}"),
@@ -3828,49 +3823,32 @@ mod tests {
     }
 
     #[test]
-    fn enroll_accepts_ca_dir_instead_of_vault_ca() {
-        let cli = Cli::try_parse_from([
-            "maknae",
-            "enroll",
-            "--ca-dir",
-            "/tmp/cadir",
-            "--vault-addr",
-            "https://v.example:8200",
-            "--deployment-id",
-            "dev-01",
-        ])
-        .expect("parses");
-        match cli.command.unwrap() {
-            Command::Enroll(args) => {
-                assert_eq!(args.ca_dir, Some(std::path::PathBuf::from("/tmp/cadir")));
-                assert_eq!(args.vault_ca, None);
-            }
-            other => panic!("expected Command::Enroll, got {other:?}"),
+    fn a_removed_flag_is_refused_by_the_parser() {
+        for flag in [
+            &["--approle-mount", "m"][..],
+            &["--runner-approle-mount", "m"],
+            &["--proxy-approle-mount", "m"],
+            &["--pki-int-mount", "m"],
+            &["--plane-key", "ml-dsa-87"],
+            &["--ca-dir", "/tmp/cadir"],
+            &["--insecure-plaintext-secret"],
+        ] {
+            let mut argv: Vec<&str> = ENROLL_REQUIRED.to_vec();
+            argv.extend(flag);
+            let e = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag:?}"
+            );
         }
     }
 
     #[test]
-    fn enroll_missing_ca_source_is_refused() {
+    fn enroll_without_the_vault_ca_is_refused() {
         assert!(Cli::try_parse_from([
             "maknae",
             "enroll",
-            "--vault-addr",
-            "https://v.example:8200",
-            "--deployment-id",
-            "dev-01",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn enroll_both_ca_sources_is_refused() {
-        assert!(Cli::try_parse_from([
-            "maknae",
-            "enroll",
-            "--vault-ca",
-            "/tmp/ca.crt",
-            "--ca-dir",
-            "/tmp/cadir",
             "--vault-addr",
             "https://v.example:8200",
             "--deployment-id",
@@ -3909,10 +3887,6 @@ mod tests {
     fn enroll_overrides_mounts_rotate_and_flags() {
         let mut argv: Vec<&str> = ENROLL_REQUIRED.to_vec();
         argv.extend([
-            "--approle-mount",
-            "alt-approle",
-            "--pki-int-mount",
-            "alt-pki-int",
             "--userpass-mount",
             "corp-userpass",
             "--kv-mount",
@@ -3921,20 +3895,16 @@ mod tests {
             "corp/users",
             "--rotate",
             "--rotate-seal-key",
-            "--insecure-plaintext-secret",
             "--verbose",
         ]);
         let cli = Cli::try_parse_from(argv).expect("parses");
         match cli.command.unwrap() {
             Command::Enroll(args) => {
-                assert_eq!(args.approle_mount, "alt-approle");
-                assert_eq!(args.pki_int_mount, "alt-pki-int");
                 assert_eq!(args.userpass_mount, "corp-userpass");
                 assert_eq!(args.kv_mount, "corp-kv");
                 assert_eq!(args.user_prefix, "corp/users");
                 assert!(args.rotate);
                 assert!(args.rotate_seal_key);
-                assert!(args.insecure_plaintext_secret);
                 assert!(args.verbose);
             }
             other => panic!("expected Command::Enroll, got {other:?}"),
