@@ -815,6 +815,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_missing_private_directory_is_no_login_and_an_untrusted_one_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, _) = scratch_anchor("minting-private-trust");
+        let me = maknae_io::effective_uid();
+        let private = base.join("private");
+        assert!(!state_present(&private, me).unwrap());
+        assert!(!state_present(&private.join("below"), me).unwrap());
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(!state_present(&private, me).unwrap());
+        let state = private.join(leaf(&row(ContentKind::EnrollState)));
+        std::fs::write(&state, "live: []\n").unwrap();
+        assert!(state_present(&private, me).unwrap());
+        let refused = |owner: u32| match state_present(&private, owner) {
+            Err(e @ EnrollError::Io { .. }) => e,
+            other => panic!("{other:?}"),
+        };
+        refused(me + 1);
+        std::fs::remove_file(&state).unwrap();
+        refused(me + 1);
+        for mode in [0o770, 0o757] {
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).unwrap();
+            refused(me);
+        }
+    }
+
     async fn egress(h: &Host, fake: &Fake) -> Result<usize, EnrollError> {
         enroll_egress(fake, &h.files, fake, MOUNT).await
     }
