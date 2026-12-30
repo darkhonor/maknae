@@ -535,6 +535,7 @@ mod tests {
             " \u{1161}",
             "\u{3164}",
             "x\u{3164}",
+            "\u{ff76}\u{ff9e}\u{ff9e}\u{ff9e}\u{ff9e}\u{ff9e}\u{ff9e}\u{ff9e}\u{ff9e}\u{ff9e}",
         ];
         let mut spans = Vec::new();
         for cluster in clusters {

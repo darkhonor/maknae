@@ -180,6 +180,7 @@ mod tests {
 
     const ACUTE: &str = "\u{301}";
     const L: &str = "\u{1100}";
+    const VOICED: &str = "\u{ff9e}";
 
     fn units(text: &str) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
@@ -226,6 +227,7 @@ mod tests {
         texts.push("\u{1f1e6}".repeat(7));
         texts.push("\u{915}\u{94d}".repeat(65_536));
         texts.push(L.repeat(50));
+        texts.push(format!("\u{ff76}{}", VOICED.repeat(9)));
         texts
     }
 
@@ -249,6 +251,11 @@ mod tests {
         assert_eq!(unit.text, L.repeat(4));
         assert_eq!((unit.cols, unit.apart), (8, 8));
         assert!(units(&five).iter().all(|&(_, len)| len <= UNIT_BYTES));
+
+        let voiced = format!("\u{ff76}{}", VOICED.repeat(9));
+        let unit = first_unit(&voiced).unwrap();
+        assert_eq!(unit.text, format!("\u{ff76}{}", VOICED.repeat(3)));
+        assert_eq!((unit.cols, unit.apart), (7, 4));
     }
 
     #[test]
