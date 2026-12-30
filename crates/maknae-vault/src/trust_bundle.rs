@@ -4,8 +4,6 @@ use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::pki_types::CertificateDer;
 use maknae_crypto::rustls::RootCertStore;
 use std::sync::Arc;
-use x509_parser::certificate::X509Certificate;
-use x509_parser::prelude::FromDer;
 
 /// The one trust every listener, dial and signature check uses: the Maknae issuer alone, never
 /// the root above it.
@@ -16,8 +14,9 @@ pub struct ControlTrust {
 }
 
 fn control_roots(pin: &CaBundle) -> Result<RootCertStore, VaultError> {
-    let (_, int) = X509Certificate::from_der(&pin.int_der)
-        .map_err(|_| VaultError::Pem("the Maknae intermediate is not a valid X.509 certificate"))?;
+    let int = crate::verify::whole_certificate(&pin.int_der).ok_or(VaultError::Pem(
+        "the Maknae intermediate is not a valid X.509 certificate",
+    ))?;
     let spki = &int.tbs_certificate.subject_pki;
     if !crate::csr::spki_is(spki, PlaneKey::MlDsa87) {
         return Err(VaultError::ControlAnchor(crate::csr::spki_name(spki)));

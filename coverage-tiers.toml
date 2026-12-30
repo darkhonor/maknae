@@ -257,6 +257,9 @@ files = [
   "crates/maknae-vault/src/standing.rs",
   # #881: the CA's CRL and its parts; a wrong arm admits a listed leaf or drops a list unrefused.
   "crates/maknae-vault/src/crl.rs",
+  # The component's side of the issue socket: a wrong arm verifies a proof for another
+  # connection, name or key, or installs a leaf for a key or name it did not ask for.
+  "crates/maknae-vault/src/issue.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
   "crates/maknae-crypto/src/plane_key.rs",
   # The internal CA: a wrong arm signs a leaf past its issuer, a CA that may sign CAs, or the key
@@ -333,6 +336,8 @@ files = [
   # #874: the order and relay wire; a defect puts data-plane bytes on the control plane, admits an
   # oversized frame or lets a ticket compare in variable time or print.
   "crates/maknae-proto/src/run_order.rs",
+  # The issue socket's frames; their bounds are the refusal control.
+  "crates/maknae-proto/src/issue.rs",
   # #806: the launch helper's gate. Every check a signed launch passes, the seen ids and
   # every cut; a defect runs a launch the kernel never signed, a replay, or a launch a stop
   # must cut.
@@ -960,7 +965,7 @@ why = "#629: thin main: arg parse + runtime + signal listener + config, enrollme
 
 [[t3]]
 path = "bins/maknae-agentd/src/plane_impl.rs"
-why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, next_backoff, task_trust and agent_id are table-tested; mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the state poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
+why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, task_trust and agent_id are table-tested, and the mint retry's wait is maknae-vault's next_leaf_wait (T1 in issue.rs); mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the state poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
 
 [[t3]]
 path = "bins/maknae-proxy/src/main.rs"

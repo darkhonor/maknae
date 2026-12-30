@@ -11,7 +11,6 @@ use maknae_proto::{
 };
 use std::time::Duration;
 use x509_parser::certificate::X509Certificate;
-use x509_parser::prelude::FromDer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskSignatureError {
@@ -126,7 +125,7 @@ fn kernel_leaf<'a>(
             at,
         )
         .ok()?;
-    X509Certificate::from_der(&sig.leaf.0).ok().map(|(_, c)| c)
+    crate::verify::whole_certificate(&sig.leaf.0)
 }
 
 pub fn verify_task(

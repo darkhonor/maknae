@@ -42,7 +42,7 @@ impl AgentId {
         let bytes = raw.as_bytes();
         let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
         let inner = |b: u8| edge(b) || b == b'.' || b == b'-';
-        let ok = (1..=32).contains(&bytes.len())
+        let ok = (1..=maknae_proto::AGENT_ID_MAX_BYTES).contains(&bytes.len())
             && edge(bytes[0])
             && edge(bytes[bytes.len() - 1])
             && bytes.iter().all(|&b| inner(b))
@@ -67,7 +67,7 @@ impl AgentId {
     }
 }
 
-pub const AGENT_ENTITY_PREFIX: &str = "maknae-agent-";
+pub const AGENT_ENTITY_PREFIX: &str = maknae_proto::issue::AGENT_NAME_PREFIX;
 
 pub const TASKS_RIGHT_PATHS: [&str; 3] =
     ["Read(~/tasks/**)", "Write(~/tasks)", "Write(~/tasks/**)"];

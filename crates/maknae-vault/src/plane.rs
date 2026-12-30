@@ -76,7 +76,7 @@ pub fn agent_uri_san(trust_domain: &str, agent: &AgentId) -> String {
     format!("spiffe://{trust_domain}/plane/agent/{}", agent.as_str())
 }
 
-pub const HELPER_ROLE_PREFIX: &str = "maknae-helper-";
+pub const HELPER_ROLE_PREFIX: &str = maknae_proto::issue::HELPER_NAME_PREFIX;
 
 pub fn helper_uri_san(trust_domain: &str, agent: &AgentId) -> String {
     format!("spiffe://{trust_domain}/plane/helper/{}", agent.as_str())
@@ -291,6 +291,23 @@ mod tests {
             "hobi",
         ] {
             assert_eq!(PlaneSubject::from_identity_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn every_identity_name_fits_the_issue_requests_bound_and_the_longest_meets_it() {
+        let longest = AgentId::parse(&"a".repeat(maknae_proto::AGENT_ID_MAX_BYTES)).unwrap();
+        assert!(AgentId::parse(&"a".repeat(maknae_proto::AGENT_ID_MAX_BYTES + 1)).is_err());
+        let mut names: Vec<_> = FIXED_PLANES
+            .into_iter()
+            .map(|plane| PlaneSubject::Fixed(plane).identity_name())
+            .collect();
+        names.push(PlaneSubject::Agent(longest.clone()).identity_name());
+        let helper = PlaneSubject::Helper(longest).identity_name();
+        assert_eq!(helper.len(), maknae_proto::issue::ISSUE_NAME_MAX);
+        names.push(helper);
+        for name in &names {
+            assert!(name.len() <= maknae_proto::issue::ISSUE_NAME_MAX, "{name}");
         }
     }
 }

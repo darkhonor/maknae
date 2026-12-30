@@ -28,8 +28,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use vaultrs::client::{Client, VaultClient, VaultClientSettings, VaultClientSettingsBuilder};
-use x509_parser::certificate::X509Certificate;
-use x509_parser::prelude::FromDer;
 
 struct IdentityInner {
     plane_key: PlaneKey,
@@ -647,8 +645,8 @@ fn der_to_pem(der: &[u8]) -> String {
 }
 
 fn leaf_public_key(der: &[u8]) -> Result<Vec<u8>, VaultError> {
-    let (_, cert) = X509Certificate::from_der(der)
-        .map_err(|_| VaultError::Issue("the leaf is not a certificate".into()))?;
+    let cert = crate::verify::whole_certificate(der)
+        .ok_or_else(|| VaultError::Issue("the leaf is not a certificate".into()))?;
     Ok(cert
         .tbs_certificate
         .subject_pki
@@ -666,8 +664,9 @@ fn leaf_validity_unix(pem: &str) -> Result<(u64, u64), VaultError> {
 }
 
 fn leaf_validity_der(der: &[u8]) -> Result<(u64, u64), VaultError> {
-    let (_, cert) = X509Certificate::from_der(der)
-        .map_err(|_| VaultError::Pem("signed leaf: malformed certificate (validity)"))?;
+    let cert = crate::verify::whole_certificate(der).ok_or(VaultError::Pem(
+        "signed leaf: malformed certificate (validity)",
+    ))?;
     let validity = cert.validity();
     let not_before = validity.not_before.timestamp();
     let not_after = validity.not_after.timestamp();
@@ -3562,5 +3561,25 @@ mod tests {
             .expect("the gated revoke exists");
         let at = production.find(call).unwrap();
         assert!(at > gate && production[gate..at].contains("self.token.live()"));
+    }
+
+    #[test]
+    fn a_leaf_with_bytes_after_it_gives_no_key_and_no_validity() {
+        let ca = crate::test_pki::TestCa::new(PlaneKey::MlDsa87);
+        let key = crate::IdentityKey::generate().unwrap();
+        let public = crate::identity_public_from_hex(&key.public_hex()).unwrap();
+        let leaf = ca.leaf_for_key(&public, "spiffe://dev-01/plane/egress", Some((2000, 2030)));
+        assert_eq!(leaf_public_key(&leaf).unwrap(), public);
+        assert!(leaf_validity_der(&leaf).is_ok());
+        let mut trailing = leaf;
+        trailing.push(0);
+        assert!(matches!(
+            leaf_public_key(&trailing),
+            Err(VaultError::Issue(_))
+        ));
+        assert!(matches!(
+            leaf_validity_der(&trailing),
+            Err(VaultError::Pem(_))
+        ));
     }
 }

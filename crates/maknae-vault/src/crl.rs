@@ -160,8 +160,7 @@ pub fn vouch(
 /// webpki checks a list issuer's key usage only on a certificate in the path, never on the
 /// anchor, so it is checked here.
 fn may_sign_lists(issuer_der: &[u8]) -> bool {
-    use x509_parser::certificate::X509Certificate;
-    let Ok((_, cert)) = X509Certificate::from_der(issuer_der) else {
+    let Some(cert) = crate::verify::whole_certificate(issuer_der) else {
         return false;
     };
     cert.key_usage()

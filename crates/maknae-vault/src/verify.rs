@@ -37,8 +37,7 @@ pub(crate) enum VerifiedSan {
 }
 
 pub(crate) fn verify_san(peer_cert_der: &[u8], rule: &SanRule) -> Result<VerifiedSan, VerifyError> {
-    let (_, cert) =
-        X509Certificate::from_der(peer_cert_der).map_err(|_| VerifyError::ParseError)?;
+    let cert = whole_certificate(peer_cert_der).ok_or(VerifyError::ParseError)?;
     // Collect ALL SANs of ANY type — the plane URI must be the leaf's ONLY SAN, so a
     // rogue DNS/IP/email SAN alongside it is a rejectable second identity (defense in
     // depth: do NOT rely on Vault's role config for this).
@@ -79,13 +78,21 @@ fn agent_from_san(trust_domain: &str, san: &str) -> Option<AgentId> {
     (agent_uri_san(trust_domain, &agent) == san).then_some(agent)
 }
 
+/// `der` parsed as one certificate with nothing after it.
+pub(crate) fn whole_certificate(der: &[u8]) -> Option<X509Certificate<'_>> {
+    match X509Certificate::from_der(der) {
+        Ok(([], cert)) => Some(cert),
+        _ => None,
+    }
+}
+
 pub(crate) fn leaf_serial(der: &[u8]) -> Result<Vec<u8>, VerifyError> {
-    let (_, cert) = X509Certificate::from_der(der).map_err(|_| VerifyError::ParseError)?;
+    let cert = whole_certificate(der).ok_or(VerifyError::ParseError)?;
     Ok(cert.tbs_certificate.raw_serial().to_vec())
 }
 
 pub fn leaf_not_after(der: &[u8]) -> Result<SystemTime, VerifyError> {
-    let (_, cert) = X509Certificate::from_der(der).map_err(|_| VerifyError::ParseError)?;
+    let cert = whole_certificate(der).ok_or(VerifyError::ParseError)?;
     let secs = u64::try_from(cert.validity().not_after.timestamp())
         .map_err(|_| VerifyError::ParseError)?;
     Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
@@ -111,6 +118,30 @@ mod tests {
             .collect();
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         params.self_signed(&key).unwrap().der().as_ref().to_vec()
+    }
+
+    #[test]
+    fn a_certificate_with_bytes_after_it_is_refused() {
+        let der = leaf_with_uri_sans(&["spiffe://dev-01/plane/kernel"]);
+        assert!(whole_certificate(&der).is_some());
+        assert!(check(&der, Plane::Kernel, "dev-01").is_ok());
+        assert!(leaf_serial(&der).is_ok());
+        assert!(leaf_not_after(&der).is_ok());
+        let mut trailing = der.clone();
+        trailing.push(0);
+        assert!(whole_certificate(&trailing).is_none());
+        assert!(matches!(
+            check(&trailing, Plane::Kernel, "dev-01"),
+            Err(VerifyError::ParseError)
+        ));
+        assert!(matches!(
+            leaf_serial(&trailing),
+            Err(VerifyError::ParseError)
+        ));
+        assert!(matches!(
+            leaf_not_after(&trailing),
+            Err(VerifyError::ParseError)
+        ));
     }
 
     #[test]

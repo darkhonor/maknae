@@ -60,8 +60,17 @@ impl IdentityKey {
         encode_hex(self.0.public_key()).as_str().to_owned()
     }
 
-    pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, VaultError> {
-        Ok(self.0.sign(msg)?)
+    /// The proof for `name`'s request `csr_der` on the connection whose binding is `binding`.
+    pub fn prove(
+        &self,
+        binding: &[u8; BINDING_LEN],
+        name: &str,
+        csr_der: &[u8],
+    ) -> Result<Vec<u8>, VaultError> {
+        let msg = proof_bytes(binding, name, csr_der).ok_or_else(|| {
+            VaultError::Issue("the name is too long for its length prefix".into())
+        })?;
+        Ok(self.0.sign(&msg)?)
     }
 }
 
@@ -91,9 +100,10 @@ pub fn identity_key_from_hex(text: &str) -> Result<IdentityKey, VaultError> {
     IdentityKey::from_pkcs8(&der)
 }
 
-/// `"maknae-issue-v1" ‖ 0x00 ‖ binding ‖ len(name) as u16 BE ‖ name ‖ csr`.
-pub fn proof_bytes(binding: &[u8; BINDING_LEN], name: &str, csr_der: &[u8]) -> Vec<u8> {
-    let len = u16::try_from(name.len()).unwrap_or(u16::MAX);
+/// `"maknae-issue-v1" ‖ 0x00 ‖ binding ‖ len(name) as u16 BE ‖ name ‖ csr`; `None` for a name
+/// too long for its length prefix.
+pub fn proof_bytes(binding: &[u8; BINDING_LEN], name: &str, csr_der: &[u8]) -> Option<Vec<u8>> {
+    let len = u16::try_from(name.len()).ok()?;
     let mut out =
         Vec::with_capacity(PROOF_DOMAIN.len() + 3 + BINDING_LEN + name.len() + csr_der.len());
     out.extend_from_slice(PROOF_DOMAIN);
@@ -102,7 +112,7 @@ pub fn proof_bytes(binding: &[u8; BINDING_LEN], name: &str, csr_der: &[u8]) -> V
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(name.as_bytes());
     out.extend_from_slice(csr_der);
-    out
+    Some(out)
 }
 
 /// True when `proof` is `public_key`'s signature over [`proof_bytes`]; a name too long for its
@@ -114,15 +124,16 @@ pub fn verify_proof(
     csr_der: &[u8],
     proof: &[u8],
 ) -> bool {
-    u16::try_from(name.len()).is_ok()
-        && maknae_crypto::signature::verify(
+    proof_bytes(binding, name, csr_der).is_some_and(|msg| {
+        maknae_crypto::signature::verify(
             maknae_crypto::admitted(),
             KEY.into(),
             public_key,
-            &proof_bytes(binding, name, csr_der),
+            &msg,
             proof,
         )
         .is_ok()
+    })
 }
 
 /// Where a `PlaneClient` built by [`PlaneClient::with_source`] gets a leaf for its request.
@@ -163,7 +174,7 @@ impl SocketIssuer {
                 .await?;
         let binding = stream.channel_binding()?;
         let name = self.subject.identity_name();
-        let proof = self.key.sign(&proof_bytes(&binding, &name, csr_der))?;
+        let proof = self.key.prove(&binding, &name, csr_der)?;
         let up = IssueUp::Request {
             name: name.into_owned(),
             csr: maknae_proto::Bytes::new(Zeroizing::new(csr_der.to_vec())),
@@ -290,19 +301,24 @@ pub fn read_identity_key(
     #[cfg(target_os = "macos")]
     {
         let _ = credentials_dir;
-        let plane = match subject {
-            PlaneSubject::Fixed(Plane::Egress) => crate::KeychainPlane::EgressIdentity,
-            PlaneSubject::Fixed(Plane::Proxy) => crate::KeychainPlane::ProxyIdentity,
-            PlaneSubject::Agent(_) => {
-                return Err(VaultError::CredentialSource(
-                    "an agent's identity key is read with its enrolled uid".to_string(),
-                ))
-            }
-            PlaneSubject::Fixed(Plane::Kernel | Plane::Runner(_)) | PlaneSubject::Helper(_) => {
-                return Err(no_identity_key(subject))
-            }
-        };
-        identity_key_from_hex(&crate::keychain::read_plane_item(plane)?)
+        identity_key_from_hex(&crate::keychain::read_plane_item(identity_keychain_item(
+            subject,
+        )?)?)
+    }
+}
+
+/// The keychain item holding `subject`'s identity key on macOS.
+#[cfg(any(test, target_os = "macos"))]
+fn identity_keychain_item(subject: &PlaneSubject) -> Result<crate::KeychainPlane, VaultError> {
+    match subject {
+        PlaneSubject::Fixed(Plane::Egress) => Ok(crate::KeychainPlane::EgressIdentity),
+        PlaneSubject::Fixed(Plane::Proxy) => Ok(crate::KeychainPlane::ProxyIdentity),
+        PlaneSubject::Agent(_) => Err(VaultError::CredentialSource(
+            "an agent's identity key is read with its enrolled uid".to_string(),
+        )),
+        PlaneSubject::Fixed(Plane::Kernel | Plane::Runner(_)) | PlaneSubject::Helper(_) => {
+            Err(no_identity_key(subject))
+        }
     }
 }
 
@@ -359,6 +375,7 @@ mod tests {
     }
 
     fn client(ca: &TestCa, path: &Path) -> PlaneClient {
+        maknae_crypto::init().unwrap();
         let source = issuer(ca, path, IdentityKey::generate().unwrap());
         PlaneClient::with_source(subject(), TRUST_DOMAIN, Arc::new(source)).unwrap()
     }
@@ -591,9 +608,7 @@ mod tests {
         assert_eq!(hex.len(), 2 * 2_592);
         assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         let public = identity_public_from_hex(&hex).unwrap();
-        let proof = again
-            .sign(&proof_bytes(&[7; BINDING_LEN], "n", b"c"))
-            .unwrap();
+        let proof = again.prove(&[7; BINDING_LEN], "n", b"c").unwrap();
         assert!(verify_proof(&public, &[7; BINDING_LEN], "n", b"c", &proof));
         assert_ne!(IdentityKey::generate().unwrap().public_hex(), hex);
         assert!(format!("{key:?}").len() < 64, "{key:?}");
@@ -658,18 +673,124 @@ mod tests {
         want.extend_from_slice(&[0x00, 0x03]);
         want.extend_from_slice(b"abc");
         want.extend_from_slice(b"csr");
-        assert_eq!(proof_bytes(&binding, "abc", b"csr"), want);
+        assert_eq!(proof_bytes(&binding, "abc", b"csr"), Some(want));
         assert_ne!(
             proof_bytes(&binding, "ab", b"ccsr"),
             proof_bytes(&binding, "abc", b"csr")
         );
         let long = "n".repeat(300);
-        assert_eq!(&proof_bytes(&binding, &long, b"")[48..50], &[0x01, 0x2c]);
+        assert_eq!(
+            &proof_bytes(&binding, &long, b"").unwrap()[48..50],
+            &[0x01, 0x2c]
+        );
+        let widest = "n".repeat(usize::from(u16::MAX));
+        assert_eq!(
+            &proof_bytes(&binding, &widest, b"").unwrap()[48..50],
+            &[0xff, 0xff]
+        );
+        let over = "n".repeat(usize::from(u16::MAX) + 1);
+        assert_eq!(proof_bytes(&binding, &over, b""), None);
+
         let key = IdentityKey::generate().unwrap();
         let public = identity_public_from_hex(&key.public_hex()).unwrap();
-        let over = "n".repeat(usize::from(u16::MAX) + 1);
-        let proof = key.sign(&proof_bytes(&binding, &over, b"")).unwrap();
-        assert!(!verify_proof(&public, &binding, &over, b"", &proof));
+        let proof = key.prove(&binding, "abc", b"csr").unwrap();
+        assert!(verify_proof(&public, &binding, "abc", b"csr", &proof));
+        assert!(matches!(
+            key.prove(&binding, &over, b""),
+            Err(VaultError::Issue(_))
+        ));
+        let mut clamped = b"maknae-issue-v1\0".to_vec();
+        clamped.extend_from_slice(&binding);
+        clamped.extend_from_slice(&[0xff, 0xff]);
+        clamped.extend_from_slice(over.as_bytes());
+        let forged = key.0.sign(&clamped).unwrap();
+        assert!(!verify_proof(&public, &binding, &over, b"", &forged));
+    }
+
+    #[test]
+    fn each_components_identity_key_is_its_own_keychain_item() {
+        let hobi = crate::agent_enroll::AgentId::parse("hobi").unwrap();
+        assert_eq!(
+            identity_keychain_item(&PlaneSubject::Fixed(Plane::Egress)).unwrap(),
+            crate::KeychainPlane::EgressIdentity
+        );
+        assert_eq!(
+            identity_keychain_item(&PlaneSubject::Fixed(Plane::Proxy)).unwrap(),
+            crate::KeychainPlane::ProxyIdentity
+        );
+        assert!(matches!(
+            identity_keychain_item(&PlaneSubject::Agent(hobi.clone())),
+            Err(VaultError::CredentialSource(m)) if m.contains("enrolled uid")
+        ));
+        for subject in [
+            PlaneSubject::Fixed(Plane::Kernel),
+            PlaneSubject::Fixed(Plane::Runner(crate::Audience::People)),
+            PlaneSubject::Fixed(Plane::Runner(crate::Audience::Agents)),
+            PlaneSubject::Helper(hobi),
+        ] {
+            assert!(
+                matches!(
+                    identity_keychain_item(&subject),
+                    Err(VaultError::CredentialSource(ref m)) if m.contains("has no identity key")
+                ),
+                "{subject:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kernel_that_never_answers_is_given_up_on_and_asked_again() {
+        let ca = ca();
+        let dir = socket_dir();
+        let path = dir.path().join("issue.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let _silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = client(&ca, &path);
+        let started = tokio::time::Instant::now();
+        let minted = tokio::time::timeout(ISSUE_WITHIN * 2, client.mint())
+            .await
+            .expect("the request is given up on within its bound");
+        assert!(matches!(minted, Err(VaultError::Issue(_))));
+        assert_eq!(started.elapsed(), ISSUE_WITHIN);
+        assert!(client.current_identity().is_none());
+
+        let said = Mutex::new(Vec::<String>::new());
+        let asked = tokio::time::timeout(
+            ISSUE_WITHIN * 2 + LEAF_WAIT_FIRST * 2,
+            client.mint_until_held(&|line| said.lock().unwrap().push(line.to_string())),
+        )
+        .await;
+        assert!(asked.is_err(), "no leaf is ever issued");
+        let said = said.into_inner().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        for line in &said {
+            assert!(line.contains("did not answer within 30s"), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leaf_with_bytes_after_it_is_not_installed() {
+        let ca = ca();
+        let signer = ca.clone();
+        let dir = socket_dir();
+        let path = dir.path().join("issue.sock");
+        let _kernel = ca.serve_issue_with(&path, kernel(&ca), move |up, _| {
+            let IssueUp::Request { csr, .. } = up;
+            let asked = maknae_crypto::ca::csr_public_key(&csr.0).unwrap();
+            let mut leaf = signer.leaf_for_key(&asked, &subject().san(TRUST_DOMAIN), None);
+            leaf.push(0);
+            IssueReply::Issued {
+                leaf: maknae_proto::Bytes::new(leaf.into()),
+            }
+        });
+        let client = client(&ca, &path);
+        assert!(matches!(client.mint().await, Err(VaultError::Issue(_))));
+        assert!(client.current_identity().is_none());
     }
 
     fn credentials(name: &str, bytes: &[u8]) -> tempfile::TempDir {

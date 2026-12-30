@@ -16,8 +16,7 @@ async fn plane_to_plane_roundtrip() {
     maknae_crypto::init().unwrap();
     let kdir = std::env::var("MAKNAE_KERNEL_CONFIG_DIR").expect("set MAKNAE_KERNEL_CONFIG_DIR");
     let cdir = std::env::var("MAKNAE_CLI_CONFIG_DIR").expect("set MAKNAE_CLI_CONFIG_DIR");
-    // The socket's parent dir must be owner-only (PlaneListener::bind refuses a
-    // group/other-writable dir like /tmp, mode 1777) — create a private 0700 subdir.
+    // PlaneListener::bind refuses a group/other-writable parent like /tmp (mode 1777).
     let sockdir = std::env::temp_dir().join(format!("maknae-live-{}", std::process::id()));
     std::fs::create_dir_all(&sockdir).unwrap();
     std::fs::set_permissions(&sockdir, std::fs::Permissions::from_mode(0o700)).unwrap();

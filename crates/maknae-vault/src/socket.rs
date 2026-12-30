@@ -1,7 +1,8 @@
 //! Pathname Unix-domain-socket binding + connect (Layer 2, T3). The socket is the OUTER
 //! fence only (TLS + peer-creds are the real gate); provisioning is hardened against the
-//! Docker-adjacent path/perm race class: verify the parent dir is owner-only before bind,
-//! set 0660 atomically, and never blindly unlink an attacker-influenceable stale socket.
+//! Docker-adjacent path/perm race class: verify the parent dir is ours and writable by no one
+//! else before bind, set the socket's mode, and never blindly unlink an attacker-influenceable
+//! stale socket.
 use crate::VaultError;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -39,8 +40,8 @@ fn verify_parent_dir(path: &Path) -> Result<(), VaultError> {
 }
 
 /// Bind a listener open to `access`. Fail-closed if the parent dir is unsafe. A stale
-/// socket is removed ONLY if it is actually a socket AND the dir was verified owner-only
-/// above (so an attacker cannot have planted it); otherwise bind surfaces the error.
+/// socket is removed ONLY if it is actually a socket AND the dir was verified ours and writable
+/// by no one else (so an attacker cannot have planted it); otherwise bind surfaces the error.
 ///
 /// `Group(Some(gid))` group-owns the freshly bound socket's pathname entry (codex
 /// round-7 P1): under a service account whose PRIMARY group isn't `maknae` (the
@@ -66,12 +67,10 @@ pub fn bind_listener(
     reclaim_stale(path)?;
     let listener =
         tokio::net::UnixListener::bind(path).map_err(|e| VaultError::SocketBind(e.to_string()))?;
-    // Group-own immediately after bind, before the chmod below — minimizes the insecure
-    // window (the parent dir is already owner-only, so nothing outside us can race the
-    // path in between regardless). Path-based `chown`, not `fchown` on the bound fd: a
-    // bound `UnixListener`'s fd is a socket, not a regular-file fd, and `fchown` on it
-    // returns `EINVAL` on at least macOS/BSD — `chown` on the pathname is the portable
-    // way to set ownership on a UDS's filesystem entry.
+    // Group-own immediately after bind, before the chmod below. Path-based `chown`, not
+    // `fchown` on the bound fd: a bound `UnixListener`'s fd is a socket, not a regular-file
+    // fd, and `fchown` on it returns `EINVAL` on at least macOS/BSD — `chown` on the pathname
+    // is the portable way to set ownership on a UDS's filesystem entry.
     // On any post-bind setup failure below, unlink the pathname we just created before
     // erroring: dropping a `UnixListener` does NOT unlink its filesystem entry, and a
     // failed startup must not leave a stale socket behind (the next bind's liveness
@@ -100,8 +99,6 @@ pub fn bind_listener(
         }
         SocketAccess::AnyLocalPeer => 0o666,
     };
-    // Atomic-enough: set the mode immediately after bind (the parent dir is already owner-only,
-    // so there is no window a non-group process could connect through).
     #[expect(
         clippy::disallowed_methods,
         reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"

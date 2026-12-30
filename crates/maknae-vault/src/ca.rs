@@ -2,7 +2,6 @@
 //! the root above it.
 use crate::VaultError;
 use std::path::Path;
-use x509_parser::prelude::FromDer;
 
 pub const ROOT_CA_FILE: &str = "maknae-root-ca.crt";
 pub const INT_CA_FILE: &str = "maknae-int-ca.crt";
@@ -23,8 +22,9 @@ pub(crate) fn cert_der_from_pem(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
     // Validate the DER actually parses as an X.509 certificate NOW — a valid PEM
     // envelope around garbage/truncated bytes must fail at load, not later in the
     // transport (fail-closed, as the CA-pin loader advertises).
-    x509_parser::certificate::X509Certificate::from_der(&pem.contents)
-        .map_err(|_| VaultError::Pem("CA certificate DER is not a valid X.509 certificate"))?;
+    crate::verify::whole_certificate(&pem.contents).ok_or(VaultError::Pem(
+        "CA certificate DER is not a valid X.509 certificate",
+    ))?;
     Ok(pem.contents)
 }
 
