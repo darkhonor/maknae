@@ -577,10 +577,8 @@ mod tests {
     fn a_window_that_shrank_unnoticed_is_not_reported_shown() {
         let _one = one_session();
         let mut open = opened();
-        let filled = stopped(&open.pty);
         assert!(open.screen.draw(painter("one")).unwrap());
         open.pty.set_size(10, 20);
-        resumed(&open.pty, filled);
         assert!(!shown(&open.rt, &open.session, &mut open.screen));
         open.close();
     }
