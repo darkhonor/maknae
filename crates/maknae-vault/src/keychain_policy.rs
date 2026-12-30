@@ -27,10 +27,7 @@ pub enum KeychainDelete {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeychainPlane {
-    Daemon,
     Egress,
-    EgressSecretId,
-    ProxySecretId,
     Graph,
     EgressIdentity,
     ProxyIdentity,
@@ -42,10 +39,7 @@ pub enum KeychainPlane {
 impl KeychainPlane {
     pub const fn service(self) -> &'static str {
         match self {
-            KeychainPlane::Daemon => "io.maknae.maknaed",
             KeychainPlane::Egress => "io.maknae.maknae-egress",
-            KeychainPlane::EgressSecretId => "io.maknae.maknae-egress.secret-id",
-            KeychainPlane::ProxySecretId => "io.maknae.maknae-proxy.secret-id",
             KeychainPlane::Graph => "io.maknae.maknaed.graph",
             KeychainPlane::EgressIdentity => "io.maknae.maknae-egress.identity-key",
             KeychainPlane::ProxyIdentity => "io.maknae.maknae-proxy.identity-key",
@@ -57,21 +51,16 @@ impl KeychainPlane {
 
     pub const fn account_name(self) -> &'static str {
         match self {
-            KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => "_maknae",
-            KeychainPlane::Egress
-            | KeychainPlane::EgressSecretId
-            | KeychainPlane::EgressIdentity => "_maknae-egress",
-            KeychainPlane::ProxySecretId | KeychainPlane::ProxyIdentity => "_maknae-proxy",
+            KeychainPlane::Graph | KeychainPlane::Issuer => "_maknae",
+            KeychainPlane::Egress | KeychainPlane::EgressIdentity => "_maknae-egress",
+            KeychainPlane::ProxyIdentity => "_maknae-proxy",
             KeychainPlane::RootCa | KeychainPlane::ClientIssuer => "root",
         }
     }
 
     pub const fn pointer_file(self) -> &'static str {
         match self {
-            KeychainPlane::Daemon => "maknaed-secret-id.keychain",
             KeychainPlane::Egress => "maknae-egress-secret-id.keychain",
-            KeychainPlane::EgressSecretId => "maknae-egress-approle-secret-id.keychain",
-            KeychainPlane::ProxySecretId => "maknae-proxy-secret-id.keychain",
             KeychainPlane::Graph => "maknaed-graph-key.keychain",
             KeychainPlane::EgressIdentity => "maknae-egress-identity-key.keychain",
             KeychainPlane::ProxyIdentity => "maknae-proxy-identity-key.keychain",
@@ -248,9 +237,7 @@ mod tests {
 
     #[test]
     fn plane_constants() {
-        assert_eq!(KeychainPlane::Daemon.service(), "io.maknae.maknaed");
         assert_eq!(KeychainPlane::Egress.service(), "io.maknae.maknae-egress");
-        assert_eq!(KeychainPlane::Daemon.account_name(), "_maknae");
         assert_eq!(KeychainPlane::Egress.account_name(), "_maknae-egress");
         assert_eq!(KeychainPlane::Graph.service(), "io.maknae.maknaed.graph");
         assert_eq!(KeychainPlane::Graph.account_name(), "_maknae");
@@ -259,33 +246,8 @@ mod tests {
             "maknaed-graph-key.keychain"
         );
         assert_eq!(
-            KeychainPlane::Daemon.pointer_file(),
-            "maknaed-secret-id.keychain"
-        );
-        assert_eq!(
             KeychainPlane::Egress.pointer_file(),
             "maknae-egress-secret-id.keychain"
-        );
-        assert_eq!(
-            KeychainPlane::EgressSecretId.service(),
-            "io.maknae.maknae-egress.secret-id"
-        );
-        assert_eq!(
-            KeychainPlane::EgressSecretId.account_name(),
-            "_maknae-egress"
-        );
-        assert_eq!(
-            KeychainPlane::EgressSecretId.pointer_file(),
-            "maknae-egress-approle-secret-id.keychain"
-        );
-        assert_eq!(
-            KeychainPlane::ProxySecretId.service(),
-            "io.maknae.maknae-proxy.secret-id"
-        );
-        assert_eq!(KeychainPlane::ProxySecretId.account_name(), "_maknae-proxy");
-        assert_eq!(
-            KeychainPlane::ProxySecretId.pointer_file(),
-            "maknae-proxy-secret-id.keychain"
         );
         assert_eq!(CLI_TOKEN_KEYCHAIN_ITEM.service, "maknae-cli");
         assert_eq!(CLI_TOKEN_KEYCHAIN_ITEM.account, "maknae-vault-token");
@@ -299,11 +261,11 @@ mod tests {
     #[test]
     fn a_valid_pointer_names_its_own_plane_item() {
         for plane in [
-            KeychainPlane::Daemon,
             KeychainPlane::Egress,
-            KeychainPlane::EgressSecretId,
-            KeychainPlane::ProxySecretId,
             KeychainPlane::Graph,
+            KeychainPlane::EgressIdentity,
+            KeychainPlane::ProxyIdentity,
+            KeychainPlane::Issuer,
         ] {
             assert_eq!(
                 parse_pointer(&good(plane), plane).unwrap(),
@@ -318,32 +280,32 @@ mod tests {
     #[test]
     fn a_pointer_cannot_redirect_the_read() {
         let foreign_keychain = doc(
-            "keychain: /Users/x/evil.keychain\nservice: io.maknae.maknaed\naccount: secret-id\n",
+            "keychain: /Users/x/evil.keychain\nservice: io.maknae.maknaed.issuer\naccount: secret-id\n",
         );
         let other_plane = good(KeychainPlane::Egress);
         assert!(matches!(
             parse_pointer(
-                &good(KeychainPlane::EgressSecretId),
-                KeychainPlane::ProxySecretId
+                &good(KeychainPlane::EgressIdentity),
+                KeychainPlane::ProxyIdentity
             ),
             Err(VaultError::KeychainPointer(_))
         ));
         let other_account = doc(&format!(
-            "keychain: {SYSTEM_KEYCHAIN}\nservice: io.maknae.maknaed\naccount: root\n"
+            "keychain: {SYSTEM_KEYCHAIN}\nservice: io.maknae.maknaed.issuer\naccount: root\n"
         ));
         let missing = doc(&format!(
-            "keychain: {SYSTEM_KEYCHAIN}\nservice: io.maknae.maknaed\n"
+            "keychain: {SYSTEM_KEYCHAIN}\nservice: io.maknae.maknaed.issuer\n"
         ));
         let not_a_map = doc("- a\n- b\n");
         let not_a_string = doc(&format!(
             "keychain: {SYSTEM_KEYCHAIN}\nservice: 5\naccount: secret-id\n"
         ));
         assert!(matches!(
-            parse_pointer(&good(KeychainPlane::Graph), KeychainPlane::Daemon),
+            parse_pointer(&good(KeychainPlane::Graph), KeychainPlane::Issuer),
             Err(VaultError::KeychainPointer(_))
         ));
         assert!(matches!(
-            parse_pointer(&good(KeychainPlane::Daemon), KeychainPlane::Graph),
+            parse_pointer(&good(KeychainPlane::Issuer), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
         for d in [
@@ -355,7 +317,7 @@ mod tests {
             not_a_string,
         ] {
             assert!(matches!(
-                parse_pointer(&d, KeychainPlane::Daemon),
+                parse_pointer(&d, KeychainPlane::Issuer),
                 Err(VaultError::KeychainPointer(_))
             ));
         }
@@ -364,9 +326,9 @@ mod tests {
     #[test]
     fn the_written_pointer_is_the_one_the_reader_accepts() {
         for plane in [
-            KeychainPlane::Daemon,
+            KeychainPlane::Issuer,
             KeychainPlane::Egress,
-            KeychainPlane::ProxySecretId,
+            KeychainPlane::ProxyIdentity,
             KeychainPlane::Graph,
         ] {
             let doc = maknae_config::load_str(&pointer_document(plane)).unwrap();
@@ -382,16 +344,16 @@ mod tests {
 
     #[test]
     fn the_gate_admits_only_the_plane_account() {
-        assert!(gate(992, Some(992), KeychainPlane::Daemon).is_ok());
+        assert!(gate(992, Some(992), KeychainPlane::Graph).is_ok());
         assert!(matches!(
-            gate(501, Some(992), KeychainPlane::Daemon),
+            gate(501, Some(992), KeychainPlane::Graph),
             Err(VaultError::WrongAccount {
                 expected: "_maknae",
                 euid: 501
             })
         ));
         assert!(matches!(
-            gate(0, Some(992), KeychainPlane::Daemon),
+            gate(0, Some(992), KeychainPlane::Graph),
             Err(VaultError::WrongAccount { euid: 0, .. })
         ));
         assert!(matches!(
@@ -407,7 +369,7 @@ mod tests {
     fn a_wrong_account_reads_nothing() {
         assert!(matches!(
             read_gated(
-                KeychainPlane::Daemon,
+                KeychainPlane::Graph,
                 501,
                 Some(992),
                 never_pointer,
@@ -425,18 +387,12 @@ mod tests {
     fn a_bad_pointer_never_reaches_the_keychain() {
         let bad = || Ok(good(KeychainPlane::Egress));
         assert!(matches!(
-            read_gated(KeychainPlane::Daemon, 992, Some(992), bad, never_item),
+            read_gated(KeychainPlane::Graph, 992, Some(992), bad, never_item),
             Err(VaultError::KeychainPointer(_))
         ));
         let unreadable = || Err(VaultError::CredentialSource("pointer unreadable".into()));
         assert!(matches!(
-            read_gated(
-                KeychainPlane::Daemon,
-                992,
-                Some(992),
-                unreadable,
-                never_item
-            ),
+            read_gated(KeychainPlane::Graph, 992, Some(992), unreadable, never_item),
             Err(VaultError::CredentialSource(_))
         ));
     }

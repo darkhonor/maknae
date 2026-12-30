@@ -366,7 +366,7 @@ pub(crate) mod tests {
     }
 
     fn pointer_in(dir: &tempfile::TempDir) -> PathBuf {
-        dir.path().join(KeychainPlane::Daemon.pointer_file())
+        dir.path().join(KeychainPlane::Graph.pointer_file())
     }
 
     /// #76: a symlinked pointer is refused, not followed.
@@ -378,7 +378,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::os::unix::fs::symlink(&real, &p).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
     }
@@ -390,7 +390,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::os::unix::fs::symlink(dir.path().join("gone"), &p).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
     }
@@ -402,7 +402,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::fs::create_dir(&p).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
     }
@@ -417,7 +417,7 @@ pub(crate) mod tests {
         std::fs::write(&p, "").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Err(VaultError::KeychainPointer(_))
         ));
     }
@@ -427,7 +427,7 @@ pub(crate) mod tests {
     fn an_absent_pointer_is_none() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon),
+            observe_pointer(dir.path(), KeychainPlane::Graph),
             Ok(None)
         ));
     }
@@ -439,7 +439,7 @@ pub(crate) mod tests {
         let p = pointer_in(&dir);
         std::fs::write(&p, "").unwrap();
         assert_eq!(
-            observe_pointer(dir.path(), KeychainPlane::Daemon).unwrap(),
+            observe_pointer(dir.path(), KeychainPlane::Graph).unwrap(),
             Some(p)
         );
     }
@@ -458,9 +458,9 @@ pub(crate) mod tests {
     #[test]
     fn a_test_process_is_not_the_daemon_account() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join(KeychainPlane::Daemon.pointer_file());
+        let p = dir.path().join(KeychainPlane::Graph.pointer_file());
         assert!(matches!(
-            read_plane_secret(&p, KeychainPlane::Daemon),
+            read_plane_secret(&p, KeychainPlane::Graph),
             Err(VaultError::WrongAccount { .. })
         ));
     }
