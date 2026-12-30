@@ -11,8 +11,9 @@ use zeroize::{Zeroize, Zeroizing};
 pub(crate) const MOVE_BYTES: usize = 11;
 /// The longest style: every modifier and two RGB colours.
 pub(crate) const STYLE_BYTES: usize = 56;
-/// Synchronized output on and off, a clear, a style reset and the cursor.
-pub(crate) const FRAME_BYTES: usize = 41;
+/// Synchronized output on and off, a clear, a style reset before it and at the
+/// end, and the cursor.
+pub(crate) const FRAME_BYTES: usize = 45;
 
 const BEGIN: &[u8] = b"\x1b[?2026h";
 const END: &[u8] = b"\x1b[?2026l";
@@ -330,7 +331,7 @@ impl Encoder {
         frame[BEGIN.len()..].zeroize();
         frame.truncate(BEGIN.len());
         self.forget();
-        self.put(b"\x1b[2J")
+        self.put(b"\x1b[0m\x1b[2J")
     }
 
     fn trailer(&mut self) -> Result<(), EncodeError> {
@@ -752,7 +753,7 @@ mod tests {
             assert_eq!(style, Some(STYLE_BYTES));
             assert_eq!(moves(&bytes).last().unwrap(), b"\x1b[512;1024H");
             assert_eq!(MOVE_BYTES, b"\x1b[512;1024H".len());
-            let head = b"\x1b[?2026h\x1b[2J";
+            let head = b"\x1b[?2026h\x1b[0m\x1b[2J";
             let tail = b"\x1b[0m\x1b[512;1024H\x1b[?25h\x1b[?2026l";
             assert!(bytes.starts_with(head) && bytes.ends_with(tail));
             assert_eq!(head.len() + tail.len(), FRAME_BYTES);
@@ -948,7 +949,10 @@ mod tests {
             enc.flush().unwrap();
             let bytes = enc.take().unwrap();
             assert!(bytes.len() <= FRAME_BYTES, "{rows}x{cols}");
-            assert_eq!(&bytes[..], b"\x1b[?2026h\x1b[2J\x1b[0m\x1b[?25l\x1b[?2026l");
+            assert_eq!(
+                &bytes[..],
+                b"\x1b[?2026h\x1b[0m\x1b[2J\x1b[0m\x1b[?25l\x1b[?2026l"
+            );
         }
     }
 
@@ -987,10 +991,10 @@ mod tests {
 
     #[test]
     fn the_capacity_is_the_frame_controls_and_each_cell_at_its_worst() {
-        assert_eq!(frame_capacity(size(24, 80)), 159_401);
-        assert_eq!(frame_capacity(size(60, 200)), 996_041);
-        assert_eq!(frame_capacity(size(MAX_ROWS, MAX_COLS)), 43_515_945);
-        assert_eq!(frame_capacity(size(u16::MAX, u16::MAX)), 43_515_945);
+        assert_eq!(frame_capacity(size(24, 80)), 159_405);
+        assert_eq!(frame_capacity(size(60, 200)), 996_045);
+        assert_eq!(frame_capacity(size(MAX_ROWS, MAX_COLS)), 43_515_949);
+        assert_eq!(frame_capacity(size(u16::MAX, u16::MAX)), 43_515_949);
         assert_eq!(frame_capacity(size(0, 80)), FRAME_BYTES);
     }
 }

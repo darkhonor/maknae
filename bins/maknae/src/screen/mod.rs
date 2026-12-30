@@ -80,6 +80,7 @@ pub(crate) mod testing {
         erased: Vec<bool>,
         emoji_wide: bool,
         wider: &'static [(char, usize)],
+        composer: bool,
         in_frame: bool,
         style: String,
         last_cell: Option<(usize, usize)>,
@@ -102,6 +103,7 @@ pub(crate) mod testing {
                 erased: vec![false; rows],
                 emoji_wide: false,
                 wider: &[],
+                composer: false,
                 in_frame: false,
                 style: String::new(),
                 last_cell: None,
@@ -195,6 +197,12 @@ pub(crate) mod testing {
         fn sequence(&mut self, seq: &str) {
             let (rows, cols) = self.rows_cols();
             match seq {
+                "2J" | "?25h" | "?25l" | "?1049h" | "?1049l" | "?7l" | "?7h" | "?2004h"
+                | "?2004l" | "?1007h" | "?1007l"
+                    if self.composer =>
+                {
+                    panic!("foreign sequence ESC[{seq}")
+                }
                 "?2026h" => self.in_frame = true,
                 "?2026l" => self.in_frame = false,
                 "?25h" => self.cursor_shown = true,
@@ -274,7 +282,12 @@ pub(crate) mod testing {
             let own = self.wider.iter().find(|(wide, _)| *wide == c);
             let w = own.map_or_else(|| c.width().unwrap_or(0), |(_, w)| *w);
             if w == 0 {
-                let (lr, lc) = self.last_cell.expect("a mark with nothing to attach to");
+                let before = |(r, c): (usize, usize)| Some((r, c.checked_sub(1)?));
+                let joined = own.and_then(|_| before(self.cursor));
+                let (lr, lc) = self
+                    .last_cell
+                    .or(joined)
+                    .expect("a mark with nothing to attach to");
                 self.cells[lr][lc].push(c);
                 if c == '\u{fe0f}' && self.emoji_wide && self.spans[lr][lc] == HEAD {
                     assert!(lc + 2 <= cols, "wrote past the row: {c:?} at {lr},{lc}");
@@ -318,6 +331,7 @@ pub(crate) mod testing {
     /// every row erased and nothing after the frame.
     pub(crate) fn emulate(bytes: &[u8], rows: usize, cols: usize) -> Term {
         let mut t = Term::new(rows, cols);
+        t.composer = true;
         t.feed(bytes);
         assert!(t.pending.is_empty(), "cut sequence");
         assert!(t.erased.iter().all(|e| *e), "a row was never erased");

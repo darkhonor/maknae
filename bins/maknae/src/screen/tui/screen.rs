@@ -634,7 +634,7 @@ mod tests {
         ('\u{1f1f7}', 2),
     ];
     /// Columns GNU screen's older table gives, and `widest_char` leaves out.
-    const UNKNOWN: &[(char, usize)] = &[('\u{b82}', 1), ('\u{301}', 1)];
+    const UNKNOWN: &[(char, usize)] = &[('\u{b82}', 1), ('\u{301}', 1), ('\u{2d7f}', 0)];
 
     fn drawn(term: Term, frames: &[&str]) -> Vec<String> {
         let _one = one_session();
@@ -686,6 +686,15 @@ mod tests {
             assert!(rows[1].ends_with("1000"), "{rows:?}");
             assert_eq!(rows[2..], ["x1000", "x"]);
         }
+    }
+
+    #[test]
+    fn a_character_joined_to_the_one_before_leaves_nothing_of_the_last_frame() {
+        let rows = drawn(
+            Term::new(24, 80).drawing(UNKNOWN),
+            &["abcd", "ab\u{200b}\u{2d7f}e"],
+        );
+        assert_eq!(rows[1], "ab\u{fffd}\u{2d7f}e");
     }
 
     #[test]

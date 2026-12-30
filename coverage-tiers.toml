@@ -581,6 +581,8 @@ files = [
   # #886: the Ratatui backend and the row it places. A frame that grows leaves an unwiped copy of the screen; a symbol written raw moves the cursor; a row reported whole that is not all on screen hides text from the person who reads it.
   "bins/maknae/src/screen/tui/encode.rs",
   "bins/maknae/src/screen/tui/place.rs",
+  # #886: the screen's owner. A frame reported shown that the window cut, or text left under what a terminal drew wider, tells the kernel a person read what they did not see.
+  "bins/maknae/src/screen/tui/screen.rs",
   # #885: the client core. A buffer that grows leaves an unwiped copy of the conversation.
   "crates/maknae-client/src/fixed.rs",
   # #885: the type that carries hostile text. A second way to read it, or a Debug that prints it, writes an agent's escape sequences or a person's prompt unescaped.
@@ -1392,10 +1394,6 @@ why = "#630: the screen's module root: module declarations, two plain data types
 [[t3]]
 path = "bins/maknae/src/screen/tui/mod.rs"
 why = "#886: the Ratatui screen's module root: module declarations and the replacement symbol; no decision of its own. The encoder and the row placement are T1 in encode.rs and place.rs."
-
-[[t3]]
-path = "bins/maknae/src/screen/tui/screen.rs"
-why = "#886: the Ratatui screen's owner — Ratatui's terminal over the encoder, frames handed to the session's writer one at a time, the redraw owed after a resize, a return to the terminal, a failed draw or a failed write, and the full redraw of a frame holding text terminals may draw at different widths. Proven on a real pseudo-terminal through a model of the terminal: a frame arrives whole through the writer, a resize clears and draws every cell at the new size, a frame overtaken by a resize is not reported shown, a terminal taken again gets the modes then every cell, Ctrl-Z in a child stops it with the terminal restored and a continue redraws, a stalled terminal blocks no draw and leaving it restores termios at once, a panic while drawing restores the terminal, and blanking empties both cell buffers. The encoder and the row placement are T1 in encode.rs and place.rs."
 
 [[t3]]
 path = "bins/maknae/src/screen/term.rs"

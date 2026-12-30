@@ -41,6 +41,7 @@ pub(crate) fn place_row(
             whole: text.is_empty(),
         };
     }
+    let edge = area.right() - x;
     let mut row = Row {
         buf,
         x,
@@ -56,7 +57,8 @@ pub(crate) fn place_row(
             return row.cut(&text[..placed]);
         }
         let (symbol, w) = shown(cluster);
-        if w > row.cols - row.col || symbol.len() > row.bytes {
+        let fits = w <= row.cols - row.col && drawn_apart(symbol) <= usize::from(edge - row.col);
+        if !fits || symbol.len() > row.bytes {
             return row.cut(&text[..placed]);
         }
         row.put(symbol, w);
@@ -89,7 +91,13 @@ fn widest(symbol: &str) -> u16 {
     u16::try_from(sum).unwrap_or(u16::MAX)
 }
 
-/// Where glibc, tmux or Vim draws a character wider than `unicode-width`
+/// The columns `symbol` takes where each of its marks gets its own. Past the
+/// window's last column such a mark lands on the character it belongs to.
+fn drawn_apart(symbol: &str) -> usize {
+    symbol.chars().map(|c| widest_char(c).max(1)).sum()
+}
+
+/// Where glibc 2.39, tmux 3.5a or Vim 9.1 draws a character wider than `unicode-width`
 /// measures it, their width.
 fn widest_char(c: char) -> usize {
     match u32::from(c) {
@@ -146,6 +154,8 @@ fn widest_char(c: char) -> usize {
 pub(super) fn unsure(symbol: &str) -> bool {
     let mut chars = symbol.chars();
     match (chars.next(), chars.next()) {
+        // glibc and Vim join these two to the character before them.
+        (Some('\u{2d7f}' | '\u{1171e}'), None) => true,
         (Some(c), None) => widest_char(c) != c.width().unwrap_or(0),
         (first, _) => first.is_some(),
     }
@@ -313,7 +323,7 @@ mod tests {
         let budget = 10 * CELL_BYTES;
         let marked = |marks: usize| format!("a{}", "\u{301}".repeat(marks));
 
-        let mut buf = row(20);
+        let mut buf = row(100);
         let long = marked(400);
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &long, Style::default()),
@@ -326,7 +336,7 @@ mod tests {
 
         let fits = marked(78);
         assert_eq!(fits.len(), budget - 3);
-        let mut buf = row(20);
+        let mut buf = row(100);
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &fits, Style::default()),
             Placed {
@@ -338,7 +348,7 @@ mod tests {
 
         let full = format!("{}b", marked(79));
         assert_eq!(full.len(), budget);
-        let mut buf = row(20);
+        let mut buf = row(100);
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &full, Style::default()),
             Placed {
@@ -347,7 +357,7 @@ mod tests {
             }
         );
 
-        let mut buf = row(20);
+        let mut buf = row(100);
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &format!("{full}c"), Style::default()),
             Placed {
@@ -364,7 +374,7 @@ mod tests {
         let marked = |marks: usize| format!("a{}", "\u{301}".repeat(marks));
         let room = format!("{}bc", marked(77));
         assert_eq!(room.len(), 10 * CELL_BYTES - CUT.len());
-        let mut buf = row(20);
+        let mut buf = row(100);
         let text = format!("{room}e\u{301}\u{301}");
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &text, Style::default()),
@@ -375,7 +385,7 @@ mod tests {
         );
         assert_eq!(shown(&buf, 0), format!("{room}{CUT}"));
 
-        let mut buf = row(20);
+        let mut buf = row(100);
         let text = format!("{}\u{7}", marked(79));
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &text, Style::default()),
@@ -468,6 +478,31 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_whose_marks_could_pass_the_window_is_cut() {
+        for (cluster, w, apart) in [
+            ("a\u{1acf}", 1, 2),
+            ("e\u{301}\u{302}", 1, 3),
+            ("\u{1112}\u{1161}\u{11ab}", 2, 4),
+        ] {
+            for spare in w..=apart {
+                let text = format!("{}{cluster}", "x".repeat(usize::from(10 - spare)));
+                let mut buf = row(10);
+                let placed = place_row(&mut buf, 0, 0, 10, &text, Style::default());
+                assert_eq!(placed.whole, spare == apart, "{cluster:?} {spare}");
+            }
+            let mut buf = row(10);
+            assert!(place_row(&mut buf, 0, 0, w, cluster, Style::default()).whole);
+        }
+        for (x, whole) in [(8, true), (9, false)] {
+            let mut buf = row(10);
+            let placed = place_row(&mut buf, x, 0, 10, "e\u{301}", Style::default());
+            assert_eq!(placed.whole, whole, "{x}");
+        }
+        let mut buf = row(4);
+        assert!(place_row(&mut buf, 0, 0, 4, "ab가", Style::default()).whole);
+    }
+
+    #[test]
     fn only_a_lone_character_every_terminal_draws_alike_is_sure() {
         for sure in [
             "",
@@ -487,6 +522,8 @@ mod tests {
             "\u{2764}\u{fe0f}",
             "\u{270c}",
             "\u{3248}",
+            "\u{2d7f}",
+            "\u{1171e}",
         ] {
             assert!(unsure(symbol), "{symbol:?}");
         }
