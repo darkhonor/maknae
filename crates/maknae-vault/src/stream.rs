@@ -466,9 +466,7 @@ impl Drop for PlaneListener {
 
 impl PlaneListener {
     /// Bind a listener open to `access`, presenting `identity`'s live leaf and authenticating
-    /// the peer as `auth` requires, under `cnsa2` anchored on `trust`'s issuer. Each handshake
-    /// builds its acceptor from `trust` as it stands then, so a `ControlTrust::replace` applies
-    /// from the next handshake.
+    /// the peer as `auth` requires, under `cnsa2` anchored on `trust`'s issuer.
     ///
     /// `SocketAccess::Group(Some(gid))` group-owns the bound socket's pathname (codex round-7
     /// P1) so the 0660 mode actually gates on that group rather than the daemon process's

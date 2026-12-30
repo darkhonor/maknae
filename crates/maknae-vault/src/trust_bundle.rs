@@ -1,5 +1,4 @@
 use crate::{CaBundle, Crl, VaultError};
-use arc_swap::ArcSwap;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rustls::pki_types::CertificateDer;
 use maknae_crypto::rustls::RootCertStore;
@@ -9,7 +8,7 @@ use std::sync::Arc;
 /// the root above it.
 #[derive(Debug)]
 pub struct ControlTrust {
-    roots: ArcSwap<RootCertStore>,
+    roots: Arc<RootCertStore>,
     crl: Arc<Crl>,
 }
 
@@ -32,18 +31,13 @@ impl ControlTrust {
     /// Every handshake it checks is checked against `crl` too.
     pub fn from_pin(pin: &CaBundle, crl: Arc<Crl>) -> Result<Arc<Self>, VaultError> {
         Ok(Arc::new(Self {
-            roots: ArcSwap::from_pointee(control_roots(pin)?),
+            roots: Arc::new(control_roots(pin)?),
             crl,
         }))
     }
 
-    pub fn replace(&self, pin: &CaBundle) -> Result<(), VaultError> {
-        self.roots.store(Arc::new(control_roots(pin)?));
-        Ok(())
-    }
-
     pub(crate) fn roots(&self) -> Arc<RootCertStore> {
-        self.roots.load_full()
+        Arc::clone(&self.roots)
     }
 
     pub fn crl(&self) -> Arc<Crl> {
@@ -100,23 +94,13 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_control_replace_keeps_the_old_anchor() {
-        let root = TestCa::new(PlaneKey::MlDsa87);
-        let int = root.intermediate("int", &rcgen::PKCS_ML_DSA_87);
-        let next = root.intermediate("next", &rcgen::PKCS_ML_DSA_87);
-        let ecdsa = root.intermediate("ecdsa", &rcgen::PKCS_ECDSA_P384_SHA384);
+    fn control_trust_refuses_a_pin_that_is_not_a_certificate() {
         let garbage = CaBundle {
             int_der: vec![0x30, 0x03, 0x02, 0x01, 0x00],
         };
-        let t = ControlTrust::from_pin(&int.pin(), crate::Crl::none()).unwrap();
         assert!(matches!(
-            t.replace(&ecdsa.pin()),
-            Err(VaultError::ControlAnchor(_))
+            ControlTrust::from_pin(&garbage, crate::Crl::none()),
+            Err(VaultError::Pem(_))
         ));
-        assert!(t.replace(&garbage).is_err());
-        assert!(ControlTrust::from_pin(&garbage, crate::Crl::none()).is_err());
-        assert_eq!(control_spkis(&t), spki_of_der(int.der()));
-        t.replace(&next.pin()).unwrap();
-        assert_eq!(control_spkis(&t), spki_of_der(next.der()));
     }
 }

@@ -741,45 +741,6 @@ mod accept_reject {
         }
     }
 
-    #[tokio::test]
-    async fn replacing_the_trust_changes_which_peer_verifies() {
-        provider();
-        let ca_a = mk_ca();
-        let ca_b = mk_ca();
-        let server = Server::new("trust-swap", &ca_a);
-        let trust = trust(&cab(&ca_a));
-        let auth = plane_leaf(Plane::Egress);
-        let client_of = |ca: &Ca| {
-            let (chain, key) = mk_leaf(ca, "spiffe://d/plane/egress", false);
-            client_cfg(chain, key, &cab(&ca_a), Plane::Kernel, true)
-        };
-        let from_a = client_of(&ca_a);
-        let from_b = client_of(&ca_b);
-        let cli: Result<_, &RejectReason> = Ok(Some("spiffe://d/plane/egress"));
-
-        assert_eq!(
-            server
-                .attempt(&trust, &auth, Arc::clone(&from_a))
-                .await
-                .as_ref()
-                .map(certified),
-            cli
-        );
-        trust.replace(&cab(&ca_b)).unwrap();
-        assert_eq!(
-            server.attempt(&trust, &auth, from_a).await,
-            Err(RejectReason::ChainOrCa)
-        );
-        assert_eq!(
-            server
-                .attempt(&trust, &auth, from_b)
-                .await
-                .as_ref()
-                .map(certified),
-            cli
-        );
-    }
-
     const AGENT: &str = "spiffe://d/plane/agent/hobi";
 
     #[tokio::test]

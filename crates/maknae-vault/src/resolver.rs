@@ -1,8 +1,9 @@
 //! Hot-reload server-cert resolver (Layer 1, T3) — mirrors Microkosmos
 //! `vault_cert_resolver.rs`. Backed by `ArcSwapOption<CertifiedKey>` (one atomic load per
 //! handshake, no read-lock contention with the renewal writer). An EMPTY/cleared slot
-//! resolves to `None` → the handshake aborts cleanly: a daemon whose Vault-backed identity
-//! was cleared (renewal expired) cannot present a live plane cert (fail closed).
+//! resolves to `None` → the handshake aborts cleanly: a daemon whose identity was
+//! cleared (its leaf could not be rotated, or was retired) cannot present a live plane cert
+//! (fail closed).
 use arc_swap::ArcSwapOption;
 use maknae_crypto::rustls::server::{ClientHello, ResolvesServerCert};
 use maknae_crypto::rustls::sign::CertifiedKey;
