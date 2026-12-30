@@ -3471,3 +3471,81 @@ fn a_stop_unacknowledged_for_thirty_seconds_is_late_and_not_before() {
         "its acknowledgement is kept"
     );
 }
+
+fn serial(n: u8) -> Vec<u8> {
+    vec![n; 16]
+}
+
+fn now_secs() -> u64 {
+    wall_ms() / 1000
+}
+
+#[test]
+fn a_revocation_is_committed_by_its_initiator_and_read_back_by_the_next_kernel_run() {
+    let (mem, d) = fresh();
+    let until = now_secs() + 3600;
+    d.revoke(serial(0x0a), until, Initiator::Person);
+    d.save().unwrap();
+    d.revoke(serial(0x0b), until + 1, Initiator::Kernel);
+    d.save().unwrap();
+    assert_eq!(mem.commits(), [Initiator::Person, Initiator::Kernel]);
+    let next = open(&MemControl::with_layer(mem.layer()), EPOCH + 1);
+    assert_eq!(
+        next.revoked(),
+        [(serial(0x0a), until), (serial(0x0b), until + 1)]
+    );
+}
+
+#[test]
+fn a_serial_past_its_time_leaves_at_the_next_revocation() {
+    let (mem, d) = fresh();
+    d.revoke_at(serial(1), 100, Initiator::Kernel, 40);
+    d.revoke_at(serial(2), 101, Initiator::Kernel, 100);
+    assert_eq!(d.revoked(), [(serial(1), 100), (serial(2), 101)]);
+    d.revoke_at(serial(3), 500, Initiator::Kernel, 101);
+    assert_eq!(d.revoked(), [(serial(2), 101), (serial(3), 500)]);
+    d.save().unwrap();
+    assert_eq!(
+        mem.layer().revoked,
+        [(serial(2), 101), (serial(3), 500)].into()
+    );
+}
+
+#[test]
+fn a_revocation_judges_the_stored_serials_by_the_clock() {
+    let (_mem, d) = fresh();
+    let now = now_secs();
+    d.revoke(serial(1), now - 10, Initiator::Person);
+    d.revoke(serial(2), now + 3600, Initiator::Person);
+    assert_eq!(d.revoked(), [(serial(2), now + 3600)]);
+}
+
+#[test]
+fn a_serial_past_its_time_leaves_at_the_next_boot() {
+    let (past, later) = (now_secs() - 10, now_secs() + 3600);
+    let layer = maknae_graph::control::ControlLayer {
+        revoked: [(serial(1), past), (serial(2), later)].into(),
+        ..Default::default()
+    };
+    let mem = MemControl::with_layer(layer);
+    let d = open(&mem, EPOCH);
+    assert_eq!(d.revoked(), [(serial(2), later)]);
+    d.save().unwrap();
+    assert_eq!(mem.layer().revoked, [(serial(2), later)].into());
+    assert_eq!(mem.commits(), [Initiator::Kernel]);
+
+    let unchanged = MemControl::with_layer(mem.layer());
+    open(&unchanged, EPOCH + 1).save().unwrap();
+    assert_eq!(unchanged.commits(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revocation_wakes_the_save_loop() {
+    let (mem, d) = fresh();
+    let saver = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&d).save_loop());
+    let first = attempted(&mem, 1).await[0];
+    d.revoke(serial(1), now_secs() + 3600, Initiator::Kernel);
+    let woken = attempted(&mem, 2).await[1];
+    drop(saver);
+    assert!(woken - first < maknae_proto::CONTROL_POLL_EVERY);
+}

@@ -21436,6 +21436,46 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         assert!(desired.held().is_empty());
     }
 
+    #[test]
+    fn a_revoked_serial_is_read_back_from_the_graph_store() {
+        let _g = env_lock();
+        let d = fixture("revoked-stored");
+        let _ = boot(&d);
+        let until = crate::desired::wall_ms() / 1000 + 3600;
+        let writer = |m: MergedBoot| {
+            crate::graph_writer::GraphWriter::new(
+                m.booted.dir,
+                m.booted.key,
+                Arc::new(m.booted.graph),
+                Arc::clone(&m.booted.status.revision),
+                &m.inputs.vocabulary,
+                crate::graph_writer::Trail {
+                    sink: trail_sink(&d),
+                    append_bound: AUDIT_APPEND_TIMEOUT,
+                    host: "h".into(),
+                    socket: "s".into(),
+                    euid: nix::unistd::geteuid().as_raw(),
+                    session_ids: Arc::new(SessionIds::new()),
+                    au3_1: serde_json::Value::Null,
+                },
+            )
+        };
+        {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let first = writer(stored_at(&d));
+            let (control, committer) = first.control();
+            let committing = rt.spawn(committer);
+            let desired = open_control(Box::new(control)).unwrap();
+            desired.revoke(vec![0x3c; 16], until, crate::desired::Initiator::Person);
+            desired.save().unwrap();
+            committing.abort();
+        }
+        assert_eq!(stored_control(&d).revoked, [(vec![0x3c; 16], until)].into());
+        let next = writer(stored_at(&d));
+        let desired = open_control(Box::new(next.control().0)).unwrap();
+        assert_eq!(desired.revoked(), [(vec![0x3c; 16], until)]);
+    }
+
     static FOUND_AT_BOOT: std::sync::OnceLock<(crate::task_store::MemTaskBlobs, String)> =
         std::sync::OnceLock::new();
 

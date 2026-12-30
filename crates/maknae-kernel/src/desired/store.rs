@@ -80,6 +80,7 @@ pub(crate) struct Loaded {
     pub(crate) acked: BTreeMap<AgentId, Vec<StoredRun>>,
     pub(crate) notices: BTreeMap<u64, Notice>,
     pub(crate) incidents: BTreeMap<u64, Incident>,
+    pub(crate) revoked: BTreeMap<Vec<u8>, u64>,
     /// The store's revision at open; not part of the layer.
     pub(crate) revision: u64,
 }
@@ -367,6 +368,7 @@ pub(crate) fn layer_of(loaded: &Loaded) -> ControlLayer {
                 ((i.agent.as_str().to_owned(), i.contained.clone()), entry)
             })
             .collect(),
+        revoked: loaded.revoked.clone(),
     }
 }
 
@@ -404,6 +406,7 @@ fn refused(why: String) -> StoreError {
 pub(crate) fn loaded(layer: &ControlLayer) -> Result<Loaded, StoreError> {
     let mut loaded = Loaded {
         ordinal: layer.ordinal,
+        revoked: layer.revoked.clone(),
         ..Loaded::default()
     };
     for (name, s) in &layer.components {
@@ -815,6 +818,7 @@ mod tests {
             backlog: Backlog([(Component::Egress, hobi.clone())].into()),
             ordinal: 9,
             generations: 11,
+            revoked: [(vec![0x5a; 16], 1_767_000_000)].into(),
             work: [(
                 1000,
                 PersonEntry {
@@ -924,7 +928,8 @@ mod tests {
                 &a.work,
                 &a.acked,
                 &a.notices,
-                &a.incidents
+                &a.incidents,
+                &a.revoked
             ),
             (
                 &b.components,
@@ -936,7 +941,8 @@ mod tests {
                 &b.work,
                 &b.acked,
                 &b.notices,
-                &b.incidents
+                &b.incidents,
+                &b.revoked
             )
         );
     }

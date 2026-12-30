@@ -1,7 +1,8 @@
 use crate::graph::{Graph, GraphBuilder};
-use crate::identity::{hex, unhex_n, Alloc, IdentityError};
+use crate::identity::{hex, unhex_bytes, unhex_n, Alloc, IdentityError};
 use crate::kernel::{
-    ACKED, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, NOTICE, OWES, PERSON_STOP, PUBLISHES, STOP,
+    ACKED, BACKLOG, COMPONENT, CONTROL, CUT, INCIDENT, NOTICE, OWES, PERSON_STOP, PUBLISHES,
+    REVOKED, STOP,
 };
 use crate::record::{AttrValue, Attrs, EdgeKind, NodeId, NodeRecord};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,7 @@ const ATTR_SINCE: &str = "since";
 const ATTR_SESSION: &str = "session";
 const ATTR_SEQ: &str = "seq";
 const ATTR_RECORDED: &str = "recorded";
+const ATTR_UNTIL: &str = "until";
 const SESSION_DOWN: &str = "down";
 
 /// What ended a cut run, as the graph stores it.
@@ -203,6 +205,8 @@ pub struct ControlLayer {
     pub notices: BTreeMap<u64, NoticeEntry>,
     /// Keyed by `(acting agent, who is contained)`.
     pub incidents: BTreeMap<(String, String), IncidentEntry>,
+    /// Each revoked certificate serial, with when it leaves the list, in unix seconds.
+    pub revoked: BTreeMap<Vec<u8>, u64>,
 }
 
 fn attrs<const N: usize>(pairs: [(&str, AttrValue); N]) -> Attrs {
@@ -359,6 +363,10 @@ pub(crate) fn build(
         let fields = with(fields, ATTR_COMPONENT, text(&incident.component));
         b = b.node(a.node(INCIDENT, entry_key(agent, contained), fields));
     }
+    for (serial, until) in &c.revoked {
+        let fields = attrs([(ATTR_UNTIL, AttrValue::U64(*until))]);
+        b = b.node(a.node(REVOKED, hex(serial), fields));
+    }
     Ok(b)
 }
 
@@ -486,6 +494,7 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
                 NOTICE,
                 ACKED,
                 INCIDENT,
+                REVOKED,
             ]
             .contains(&n.kind)
         }) {
@@ -601,6 +610,11 @@ pub(crate) fn extract(g: &Graph) -> Result<ControlLayer, IdentityError> {
         layer
             .incidents
             .insert((agent.to_string(), contained.to_string()), incident);
+    }
+    for n in g.nodes().iter().filter(|n| n.kind == REVOKED) {
+        let serial =
+            unhex_bytes(&n.key).ok_or(ambiguous(n, "a revoked serial keyed by no serial"))?;
+        layer.revoked.insert(serial, u64_attr(n, ATTR_UNTIL)?);
     }
     Ok(layer)
 }
@@ -787,6 +801,7 @@ mod tests {
             ]
             .map(|((agent, contained), i)| ((agent.to_string(), contained.to_string()), i))
             .into(),
+            revoked: [(vec![0x0a, 0xff], 1_760_259_200), (vec![0x00], u64::MAX)].into(),
         }
     }
 
@@ -923,6 +938,79 @@ mod tests {
     }
 
     #[test]
+    fn revoked_serials_round_trip_through_the_graph() {
+        let serial: Vec<u8> = (0x70..0x80).collect();
+        let layer = ControlLayer {
+            revoked: [(serial, 1_760_259_200), (vec![0x00, 0x0f], u64::MAX)].into(),
+            ..ControlLayer::default()
+        };
+        let g = graph(&layer).unwrap();
+        let e = extract_graph(&g).unwrap();
+        assert_eq!(e.control, layer);
+        assert_eq!(graph(&e.control).unwrap(), g);
+        assert_eq!(
+            node(&g, REVOKED, "707172737475767778797a7b7c7d7e7f").attrs,
+            attrs([("until", AttrValue::U64(1_760_259_200))])
+        );
+        assert_eq!(
+            node(&g, REVOKED, "000f").attrs,
+            attrs([("until", AttrValue::U64(u64::MAX))])
+        );
+    }
+
+    #[test]
+    fn a_layer_with_no_revoked_serial_is_the_canonical_empty_layer() {
+        let bare = graph(&ControlLayer::default()).unwrap();
+        assert!(bare
+            .nodes()
+            .iter()
+            .all(|n| n.kind != CONTROL && n.kind != REVOKED));
+        assert!(extract_graph(&bare).unwrap().control.revoked.is_empty());
+
+        let one = ControlLayer {
+            revoked: [(vec![1], 2)].into(),
+            ..ControlLayer::default()
+        };
+        let g = graph(&one).unwrap();
+        assert!(g.lookup(CONTROL, CONTROL_KEY).is_some());
+        let mut emptied = extract_graph(&g).unwrap().control;
+        assert_eq!(emptied, one);
+        emptied.revoked.clear();
+        assert_eq!(graph(&emptied).unwrap(), bare);
+    }
+
+    #[test]
+    fn a_revoked_node_keyed_by_no_serial_or_holding_no_time_is_refused() {
+        let layer = ControlLayer {
+            revoked: [(vec![0xab, 0xcd], 7)].into(),
+            ..ControlLayer::default()
+        };
+        let g = graph(&layer).unwrap();
+        for key in ["ABCD", "abc", "abcg", "ab cd"] {
+            let bad = rekeyed(&g, REVOKED, "abcd", key);
+            assert_eq!(
+                extract_graph(&bad),
+                Err(IdentityError::ControlAmbiguous {
+                    node: node(&bad, REVOKED, key).id.0,
+                    what: "a revoked serial keyed by no serial"
+                }),
+                "{key}"
+            );
+        }
+        let id = node(&g, REVOKED, "abcd").id.0;
+        for v in [None, Some(AttrValue::Str("7".into()))] {
+            assert_eq!(
+                extract_graph(&with_attr(&g, REVOKED, "abcd", "until", v.clone())),
+                Err(IdentityError::ControlAttr {
+                    node: id,
+                    attr: "until"
+                }),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
     fn each_trigger_is_stored_by_name_and_no_other_name_is_read() {
         assert_eq!(
             Trigger::ALL.map(Trigger::name),
@@ -960,7 +1048,8 @@ mod tests {
             PERSON_STOP,
             NOTICE,
             ACKED,
-            INCIDENT
+            INCIDENT,
+            REVOKED
         ]
         .contains(&n.kind)));
         assert_eq!(extract_graph(&g).unwrap().control, ControlLayer::default());
@@ -1423,6 +1512,7 @@ mod tests {
             NOTICE,
             ACKED,
             INCIDENT,
+            REVOKED,
         ];
         for kind in kinds {
             let lone = g.nodes().iter().find(|n| n.kind == kind).unwrap().id;
