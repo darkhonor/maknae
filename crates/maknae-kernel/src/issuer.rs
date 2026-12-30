@@ -9,10 +9,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub(crate) const ISSUE_ACTION: &str = "cert.issue";
+pub(crate) const REVOKE_ACTION: &str = "cert.revoke";
 const AGENT_LEAF: Duration = Duration::from_secs(3_600);
 const MEMBER_LEAF: Duration = Duration::from_secs(259_200);
 /// How long a revocation list is good for: the longest a leaf lives.
 pub(crate) const LIST_LIFETIME: u64 = 259_200;
+/// How long a leaf is kept past its end, the margin a stored revocation is kept by.
+const HELD_PAST_END: u64 = crate::desired::REVOKED_KEPT_SECS;
 
 /// An unexpired leaf the kernel issued.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +82,7 @@ impl KernelIssuer {
         })?;
         let mut held = self.leaves();
         held.retain(|_, leaves| {
-            leaves.retain(|leaf| leaf.not_after >= now);
+            leaves.retain(|leaf| leaf.not_after.saturating_add(HELD_PAST_END) >= now);
             !leaves.is_empty()
         });
         held.entry(subject.identity_name().into_owned())
@@ -92,10 +95,6 @@ impl KernelIssuer {
     }
 
     /// The leaves held for `name` that have not ended by `now`, oldest first.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "an agent's held leaves bound its requests")
-    )]
     pub(crate) fn held(&self, name: &str, now: u64) -> Vec<Held> {
         self.leaves()
             .get(name)
@@ -106,14 +105,23 @@ impl KernelIssuer {
             .collect()
     }
 
+    /// Every name a leaf is held for.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.leaves().keys().cloned().collect()
+    }
+
+    /// The leaf `serial` of `name`, which was never sent, is held no longer.
+    pub(crate) fn discard(&self, name: &str, serial: &[u8]) {
+        let mut held = self.leaves();
+        if let Some(leaves) = held.get_mut(name) {
+            leaves.retain(|leaf| leaf.serial != serial);
+            if leaves.is_empty() {
+                held.remove(name);
+            }
+        }
+    }
+
     /// Every leaf held for `name`, which is held no longer.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "an unenrolled agent's leaves are revoked through it"
-        )
-    )]
     pub(crate) fn forget(&self, name: &str) -> Vec<Held> {
         self.leaves().remove(name).unwrap_or_default()
     }
@@ -159,34 +167,67 @@ pub(crate) struct IssueTrail<E> {
 }
 
 impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
-    /// The record of `subject`'s leaf `signed`, which ends at `not_after`.
-    pub(crate) fn issued(
+    fn cert_record(
         &self,
-        subject: &PlaneSubject,
-        uri: &str,
-        signed: &Signed,
-        not_after: u64,
+        uid: u32,
+        uri: Option<&str>,
+        object: Option<&str>,
+        (action, result, reason, posture): (&str, &str, &str, &str),
     ) -> AuditRecord {
         let seq = maknae_audit_append::Seq::new();
         crate::run::make_record(
             "cert",
             &self.host,
             &self.socket,
-            self.euid,
+            uid,
             None,
             None,
-            Some(uri),
+            uri,
             self.session_ids.next_session(),
             seq.next(),
-            ISSUE_ACTION,
-            Some(&subject.identity_name()),
-            "permit",
-            &format!(
-                "issued: serial {}, not after {not_after}",
-                crate::run::lower_hex(&signed.serial)
-            ),
-            "authorized",
+            action,
+            object,
+            result,
+            reason,
+            posture,
             &self.au3_1,
+        )
+    }
+
+    /// The record of `subject`'s leaf `signed`, issued to `uid`, which ends at `not_after`.
+    pub(crate) fn issued(
+        &self,
+        uid: u32,
+        subject: &PlaneSubject,
+        uri: &str,
+        signed: &Signed,
+        not_after: u64,
+    ) -> AuditRecord {
+        let reason = format!(
+            "issued: serial {}, not after {not_after}",
+            crate::run::lower_hex(&signed.serial)
+        );
+        self.cert_record(
+            uid,
+            Some(uri),
+            Some(&subject.identity_name()),
+            (ISSUE_ACTION, "permit", &reason, "authorized"),
+        )
+    }
+
+    /// The record of a request from `uid`, for `claimed`'s leaf when it named one, refused for
+    /// `why`.
+    pub(crate) fn refused(&self, uid: u32, claimed: Option<&str>, why: &str) -> AuditRecord {
+        self.cert_record(
+            uid,
+            None,
+            claimed,
+            (
+                ISSUE_ACTION,
+                "deny",
+                &format!("refused: {why}"),
+                "unauthorized",
+            ),
         )
     }
 
@@ -195,6 +236,37 @@ impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
             .emit_within(rec, self.append_bound)
             .await
             .map_err(|e| VaultError::Issue(format!("the cert.issue record was not appended: {e}")))
+    }
+
+    /// `subject`'s leaf for `public_key`, signed at `now` and recorded as issued to `uid`, or
+    /// `None` when `still` no longer holds once it is signed. A leaf not returned is not held.
+    pub(crate) async fn issue_unless(
+        &self,
+        issuer: &KernelIssuer,
+        subject: &PlaneSubject,
+        public_key: &[u8],
+        uid: u32,
+        now: u64,
+        still: impl FnOnce() -> bool,
+    ) -> Result<Option<Vec<u8>>, VaultError> {
+        let signed = issuer
+            .sign(subject, public_key, now)
+            .map_err(|e| VaultError::Issue(e.to_string()))?;
+        let name = subject.identity_name();
+        if !still() {
+            issuer.discard(&name, &signed.serial);
+            return Ok(None);
+        }
+        let not_after = Validity::from_now(now, leaf_lifetime(subject).as_secs()).not_after;
+        let uri = subject.san(&issuer.deployment_id);
+        if let Err(e) = self
+            .record(&self.issued(uid, subject, &uri, &signed, not_after))
+            .await
+        {
+            issuer.discard(&name, &signed.serial);
+            return Err(e);
+        }
+        Ok(Some(signed.certificate_der))
     }
 }
 
@@ -213,20 +285,19 @@ impl<E> KernelLeaves<E> {
 impl<E: AuditEmit + Send + Sync + 'static> LeafSource for KernelLeaves<E> {
     fn issue<'a>(&'a self, csr_der: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, VaultError>> {
         Box::pin(async move {
-            let subject = PlaneSubject::Fixed(Plane::Kernel);
             let key = maknae_crypto::ca::csr_public_key(csr_der)
                 .map_err(|e| VaultError::Issue(e.to_string()))?;
-            let now = crate::run::unix_now();
-            let signed = self
-                .issuer
-                .sign(&subject, &key, now)
-                .map_err(|e| VaultError::Issue(e.to_string()))?;
-            let not_after = Validity::from_now(now, leaf_lifetime(&subject).as_secs()).not_after;
-            let uri = subject.san(&self.issuer.deployment_id);
             self.trail
-                .record(&self.trail.issued(&subject, &uri, &signed, not_after))
-                .await?;
-            Ok(signed.certificate_der)
+                .issue_unless(
+                    &self.issuer,
+                    &PlaneSubject::Fixed(Plane::Kernel),
+                    &key,
+                    self.trail.euid,
+                    crate::run::unix_now(),
+                    || true,
+                )
+                .await?
+                .ok_or_else(|| VaultError::Issue("the kernel's own leaf was withdrawn".into()))
         })
     }
 }
@@ -428,7 +499,8 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_leaf_is_held_until_it_expires_and_a_forgotten_name_holds_none() {
+    fn a_signed_leaf_is_held_until_it_expires_and_kept_72_hours_past_and_a_forgotten_name_holds_none(
+    ) {
         maknae_crypto::init().unwrap();
         let issuer = issuer();
         let now = crate::run::unix_now();
@@ -456,7 +528,10 @@ mod tests {
             [(second.serial.clone(), now + 6_000)],
             "a leaf past its end is held no longer"
         );
-        assert_eq!(held("maknae-agent-jin", now), [(other.serial, now + 3_600)]);
+        assert_eq!(
+            held("maknae-agent-jin", now),
+            [(other.serial.clone(), now + 3_600)]
+        );
         assert!(held("maknae-agent-namjoon", now).is_empty());
 
         let forgotten: Vec<Vec<u8>> = issuer
@@ -473,12 +548,78 @@ mod tests {
             "another name is kept"
         );
 
-        issuer.sign(&hobi, &identity_key(), now + 7_201).unwrap();
+        issuer
+            .sign(&hobi, &identity_key(), now + 3_600 + 259_200)
+            .unwrap();
         assert!(
-            held("maknae-agent-jin", now + 3_600).is_empty(),
-            "a leaf past its end is dropped at the next signing"
+            held("maknae-agent-jin", now + 3_601).is_empty(),
+            "a leaf past its end is held no longer"
         );
-        assert_eq!(issuer.forget("maknae-agent-jin"), []);
+        assert_eq!(
+            issuer
+                .forget("maknae-agent-jin")
+                .into_iter()
+                .map(|h| h.serial)
+                .collect::<Vec<_>>(),
+            [other.serial],
+            "a leaf ended no more than 72 hours ago is still kept to be listed"
+        );
+        issuer.sign(&jin, &identity_key(), now).unwrap();
+        issuer
+            .sign(&hobi, &identity_key(), now + 3_601 + 259_200)
+            .unwrap();
+        assert_eq!(
+            issuer.forget("maknae-agent-jin"),
+            [],
+            "a leaf ended more than 72 hours ago is dropped at the next signing"
+        );
+    }
+
+    #[test]
+    fn a_leaf_discarded_unsent_is_held_no_longer_and_its_siblings_are_kept() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        let hobi = PlaneSubject::Agent(AgentId::parse("hobi").unwrap());
+        let first = issuer.sign(&hobi, &identity_key(), now).unwrap();
+        let unsent = issuer.sign(&hobi, &identity_key(), now).unwrap();
+        issuer.discard("maknae-agent-hobi", &unsent.serial);
+        issuer.discard("maknae-agent-jin", &first.serial);
+        assert_eq!(
+            issuer
+                .held("maknae-agent-hobi", now)
+                .into_iter()
+                .map(|h| h.serial)
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&first.serial)
+        );
+        issuer.discard("maknae-agent-hobi", &first.serial);
+        assert_eq!(issuer.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_name_a_leaf_is_held_for_is_named_once() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        for name in ["hobi", "jin", "hobi"] {
+            let id = AgentId::parse(name).unwrap();
+            issuer
+                .sign(&PlaneSubject::Agent(id.clone()), &identity_key(), now)
+                .unwrap();
+            issuer
+                .sign(&PlaneSubject::Helper(id), &identity_key(), now)
+                .unwrap();
+        }
+        assert_eq!(
+            issuer.names(),
+            [
+                "maknae-agent-hobi",
+                "maknae-agent-jin",
+                "maknae-helper-hobi",
+                "maknae-helper-jin"
+            ]
+        );
     }
 
     #[test]

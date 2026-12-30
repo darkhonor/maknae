@@ -61,7 +61,7 @@ pub const ACKED_RUNS_MAX: usize = 256;
 const READINGS: usize = 4;
 /// How long past its end a revoked serial is kept, so a clock that is ahead erases no live
 /// revocation: the longest a leaf lives, in seconds.
-const REVOKED_KEPT_SECS: u64 = 259_200;
+pub(crate) const REVOKED_KEPT_SECS: u64 = 259_200;
 const SAVE_RETRY_FIRST: Duration = maknae_proto::CONTROL_POLL_EVERY;
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(300);
 

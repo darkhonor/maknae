@@ -504,6 +504,10 @@ mod tests {
                     "core.deployment_id is missing".to_string(),
                 ),
                 (
+                    r#"{"deployment_id":7,"schema_version":"dev-01"}"#,
+                    "core.deployment_id is missing".to_string(),
+                ),
+                (
                     r#"{"deployment_id":"Dev 01"}"#,
                     maknae_vault::VaultError::InvalidDeploymentId("Dev 01".into()).to_string(),
                 ),

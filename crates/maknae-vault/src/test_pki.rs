@@ -301,6 +301,17 @@ pub fn serial(der: &[u8]) -> Vec<u8> {
     cert.tbs_certificate.raw_serial().to_vec()
 }
 
+/// The raw public key a certificate certifies.
+pub fn public_key(der: &[u8]) -> Vec<u8> {
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+    cert.tbs_certificate
+        .subject_pki
+        .subject_public_key
+        .data
+        .to_vec()
+}
+
 /// An identity's leaf, DER.
 pub fn identity_leaf_der(identity: &PlaneIdentity) -> Vec<u8> {
     CertificateDer::from_pem_slice(identity.leaf_pem().as_bytes())

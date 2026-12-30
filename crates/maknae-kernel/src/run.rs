@@ -548,7 +548,7 @@ const COMPONENT: &str = "kernel";
 /// audit storage can never serialize the accept / fast-close path (a held-permit DoS).
 /// Small and bounded: if it fills, the loop drops the record (the connection is STILL
 /// refused — the raw socket is already closed) rather than block, and counts the drop.
-const ATCAP_AUDIT_QUEUE_DEPTH: usize = 256;
+pub(crate) const ATCAP_AUDIT_QUEUE_DEPTH: usize = 256;
 
 /// Bound on awaiting the at-capacity audit drain task during shutdown (codex round-10
 /// P1). `ATCAP_AUDIT_QUEUE_DEPTH` bounds how many records can be QUEUED, but not how
@@ -841,7 +841,7 @@ pub(crate) fn make_record(
 
 /// A stable, non-leaky label for each surfaced peer-authentication rejection (Boundary A: the
 /// transport reports the reason; the daemon audits it).
-fn reject_reason_str(reason: &RejectReason) -> &'static str {
+pub(crate) fn reject_reason_str(reason: &RejectReason) -> &'static str {
     match reason {
         RejectReason::Handshake => "tls handshake failed",
         RejectReason::HandshakeTimeout => "handshake timeout",
@@ -8041,7 +8041,7 @@ async fn audit_cert_half_reject<E: AuditEmit>(emit: &E, rec: &AuditRecord, uid: 
 
 /// Hand a connection-refusal record to the bounded background drain; a full
 /// queue counts it for the drain's aggregate record (#265 A6).
-fn offload_refusal(
+pub(crate) fn offload_refusal(
     tx: &mpsc::Sender<AuditRecord>,
     rec: AuditRecord,
     dropped: &std::sync::atomic::AtomicU64,
@@ -8096,7 +8096,7 @@ fn committer_exit_reason(joined: Result<(), tokio::task::JoinError>) -> String {
     }
 }
 
-async fn drain_refusal_audit<E: AuditEmit + Send + Sync + 'static>(
+pub(crate) async fn drain_refusal_audit<E: AuditEmit + Send + Sync + 'static>(
     mut rx: mpsc::Receiver<AuditRecord>,
     emit: Arc<E>,
     dropped: Arc<std::sync::atomic::AtomicU64>,
@@ -9783,8 +9783,17 @@ pub(crate) struct Revocation {
     desired: Arc<crate::desired::Desired>,
     presented: Presented,
     publishing: std::sync::Mutex<()>,
+    /// Leaves revoked at an unenroll whose `cert.revoke` records are not yet written.
+    unrecorded: std::sync::Mutex<Vec<Unenrolled>>,
     #[cfg(test)]
     parked: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+/// A leaf revoked because the agent it names, or whose helper it names, is no longer enrolled.
+struct Unenrolled {
+    name: String,
+    agent: maknae_config::AgentId,
+    held: crate::issuer::Held,
 }
 
 /// The serial of the leaf the kernel presents, `None` while it holds none.
@@ -9803,9 +9812,57 @@ impl Revocation {
             desired,
             presented,
             publishing: std::sync::Mutex::new(()),
+            unrecorded: std::sync::Mutex::default(),
             #[cfg(test)]
             parked: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Revokes every held leaf of an agent or helper `view` does not enroll, and publishes the
+    /// list when any was. Run after the snapshot that unenrolls is installed: a leaf signed for
+    /// that agent after its leaves are forgotten is refused by the issue socket's re-check.
+    pub(crate) fn revoke_unenrolled(&self, view: &dyn crate::enrollment::EnrollmentView) {
+        let mut gone = Vec::new();
+        for name in self.issuer.names() {
+            let agent = match maknae_vault::PlaneSubject::from_identity_name(&name) {
+                Some(
+                    maknae_vault::PlaneSubject::Agent(id) | maknae_vault::PlaneSubject::Helper(id),
+                ) if view.agent_uid(&id).is_none() => id,
+                _ => continue,
+            };
+            for held in self.issuer.forget(&name) {
+                self.desired.revoke(
+                    held.serial.clone(),
+                    held.not_after,
+                    crate::desired::Initiator::Kernel,
+                );
+                gone.push(Unenrolled {
+                    name: name.clone(),
+                    agent: agent.clone(),
+                    held,
+                });
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        if let Err(e) = self.publish(unix_now()) {
+            journal(format!(
+                "maknaed: crl: an unenrolled agent's leaves are revoked but the list was not                  published: {e}"
+            ));
+        }
+        self.unrecorded().extend(gone);
+    }
+
+    fn take_unrecorded(&self) -> Vec<Unenrolled> {
+        std::mem::take(&mut *self.unrecorded())
+    }
+
+    // Changed only by whole extends and takes.
+    fn unrecorded(&self) -> std::sync::MutexGuard<'_, Vec<Unenrolled>> {
+        self.unrecorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The next publish signals `entered` once its list is signed, then waits for `release`.
@@ -10021,6 +10078,7 @@ where
                 .collect(),
         );
         self.links.follow();
+        self.revocation.revoke_unenrolled(&view);
     }
 
     /// Records and performs the closes `install_and_reconcile` marked, in a session of its
@@ -10049,6 +10107,29 @@ where
             false,
         )
         .await;
+        let cert = BootCtx {
+            event: "cert",
+            ..ctx
+        };
+        for gone in self.revocation.take_unrecorded() {
+            let reason = format!(
+                "revoked: serial {}, until {}; by unenroll of agent {}",
+                lower_hex(&gone.held.serial),
+                gone.held.not_after,
+                gone.agent.as_str()
+            );
+            let mut rec = cert.record(
+                crate::issuer::REVOKE_ACTION,
+                "permit",
+                &reason,
+                "authorized",
+                None,
+            );
+            rec.object = Some(gone.name);
+            if let Err(e) = self.sink.emit_within(&rec, self.append_bound).await {
+                eprintln!("maknaed: AUDIT WRITE FAILED on a cert.revoke record ({reason}): {e}");
+            }
+        }
     }
 
     /// A live edit; `released` is set to the uid a release acted on, resolved in the turn.
@@ -14370,6 +14451,14 @@ where
         .proxy_served
         .store(proxy.is_some(), std::sync::atomic::Ordering::SeqCst);
     reloader.links.follow();
+    let issuing = serve_issue_socket(
+        Path::new(maknae_config::ISSUE_SOCKET),
+        (&identity, trust),
+        &reloader,
+        (sink, &wctx, &session_ids),
+        &transport,
+        &members,
+    );
     let component = serve_component_socket(
         std::path::Path::new(maknae_proto::component::COMPONENT_SOCKET),
         gid,
@@ -14460,6 +14549,9 @@ where
     if let Some(component) = component {
         component.abort();
     }
+    if let Some(issuing) = issuing {
+        issuing.abort();
+    }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
         event: "task",
@@ -14476,6 +14568,71 @@ where
     );
     let drained = *drain.borrow();
     Ok(crate::handler::after_drain(outcome, drained))
+}
+
+/// The issue socket's serve task, or `None` with the reason journaled when it is not bound.
+fn serve_issue_socket<B: maknae_authz_basic::Baseline>(
+    path: &Path,
+    (identity, trust): (
+        &Arc<maknae_vault::ServerIdentity>,
+        &Arc<maknae_vault::ControlTrust>,
+    ),
+    reloader: &Reloader<B, maknae_audit_append::AuditSink>,
+    (sink, wctx, session_ids): (
+        &Arc<maknae_audit_append::AuditSink>,
+        &WhereCtx,
+        &Arc<SessionIds>,
+    ),
+    transport: &maknae_config::TransportConfig,
+    members: &crate::desired::link::Members,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let listener = match PlaneListener::bind(
+        path,
+        Arc::clone(identity),
+        Arc::clone(trust),
+        &maknae_vault::PeerAuth::Certless,
+        maknae_vault::SocketAccess::AnyLocalPeer,
+    ) {
+        Ok(listener) => listener,
+        Err(e) => {
+            journal(format!(
+                "maknaed: the issue socket {} is not bound: {e}; no component can be issued a                  leaf",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let issuing = crate::issue_socket::Issuing {
+        issuer: Arc::clone(&reloader.revocation.issuer),
+        trail: Arc::new(crate::issuer::IssueTrail {
+            emit: Arc::clone(sink),
+            host: wctx.host.clone(),
+            socket: path.display().to_string(),
+            euid: reloader.euid,
+            au3_1: wctx.au3_1.clone(),
+            session_ids: Arc::clone(session_ids),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+        }),
+        registry: Arc::new(crate::issue_socket::FileRegistry::host(
+            &reloader.config_dir,
+        )),
+        view: Arc::new(crate::enrollment::SnapshotEnrollment(Arc::clone(
+            &reloader.authorizer,
+        ))),
+        accounts: crate::issue_socket::Accounts {
+            runners: 0,
+            egress: members.egress,
+            proxy: members.proxy,
+        },
+        in_flight: Arc::default(),
+        os_peer: crate::issue_socket::os_peer_of,
+        handshake: Duration::from_millis(transport.handshake_timeout_ms),
+        io: Duration::from_millis(transport.read_timeout_ms),
+    };
+    Some(tokio::spawn(crate::issue_socket::serve_issue(
+        listener,
+        Arc::new(issuing),
+    )))
 }
 
 /// The component socket's serve task (#772), or `None` with the reason journaled when it is
@@ -34162,7 +34319,66 @@ mod revocation_tests {
     }
 
     #[test]
-    fn a_publish_begun_while_another_is_signing_installs_after_it() {
+    fn an_unenroll_revokes_the_held_leaves_of_each_agent_and_helper_no_longer_enrolled_and_no_other(
+    ) {
+        use maknae_vault::{Plane, PlaneSubject};
+        let desired = Desired::in_memory(1).unwrap();
+        let issuer = issuer();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(&issuer),
+            Arc::clone(&desired),
+            Arc::new(|| None),
+        );
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let now = unix_now();
+        let id = |name| maknae_config::AgentId::parse(name).unwrap();
+        let sign = |subject| issuer.sign(&subject, &key, now).unwrap().serial;
+        let hobi = [
+            sign(PlaneSubject::Agent(id("hobi"))),
+            sign(PlaneSubject::Helper(id("hobi"))),
+        ];
+        let jin = [
+            sign(PlaneSubject::Agent(id("jin"))),
+            sign(PlaneSubject::Agent(id("jin"))),
+            sign(PlaneSubject::Helper(id("jin"))),
+        ];
+        let egress = sign(PlaneSubject::Fixed(Plane::Egress));
+        let view = crate::enrollment::FixedEnrollment([(id("hobi"), 2001)].into());
+        r.revoke_unenrolled(&view);
+        for serial in &jin {
+            assert!(r.crl.lists(serial));
+        }
+        for serial in hobi.iter().chain([&egress]) {
+            assert!(!r.crl.lists(serial));
+        }
+        assert_eq!(
+            issuer.names(),
+            ["maknae-agent-hobi", "maknae-egress", "maknae-helper-hobi"]
+        );
+        let recorded: Vec<(String, String, Vec<u8>)> = r
+            .take_unrecorded()
+            .into_iter()
+            .map(|u| (u.name, u.agent.as_str().to_string(), u.held.serial))
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("maknae-agent-jin".into(), "jin".into(), jin[0].clone()),
+                ("maknae-agent-jin".into(), "jin".into(), jin[1].clone()),
+                ("maknae-helper-jin".into(), "jin".into(), jin[2].clone()),
+            ]
+        );
+        assert!(r.take_unrecorded().is_empty(), "each is recorded once");
+        r.revoke_unenrolled(&view);
+        assert!(r.take_unrecorded().is_empty(), "a leaf is revoked once");
+    }
+
+    #[test]
+    fn a_publish_holds_its_turn_from_reading_the_serials_until_it_installs() {
         let desired = Desired::in_memory(1).unwrap();
         let r = Revocation::new(
             maknae_vault::Crl::none(),
@@ -34179,27 +34395,20 @@ mod revocation_tests {
             std::thread::spawn(move || r.publish(now).unwrap())
         };
         entered.recv().unwrap();
+        assert!(
+            matches!(
+                r.publishing.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "a signed list is installed before another publish reads the serials"
+        );
         let serial = vec![0x5a; 16];
         desired.revoke(serial.clone(), now + 3_600, Initiator::Kernel);
-        let (done_tx, done) = std::sync::mpsc::channel();
-        let second = {
-            let r = Arc::clone(&r);
-            std::thread::spawn(move || {
-                r.publish(now).unwrap();
-                done_tx.send(()).unwrap();
-            })
-        };
-        assert!(
-            done.recv_timeout(Duration::from_millis(200)).is_err(),
-            "the second publish waits for the first to install"
-        );
         release.send(()).unwrap();
         first.join().unwrap();
-        second.join().unwrap();
-        assert!(
-            r.crl.lists(&serial),
-            "the list installed last is the newer one"
-        );
+        assert!(!r.crl.lists(&serial), "the first list was read before it");
+        r.publish(now).unwrap();
+        assert!(r.crl.lists(&serial));
     }
 
     #[test]
@@ -37367,6 +37576,73 @@ mod agent_listener_tests {
                 .unwrap()
                 .stopped
                 .contains(&maknae_proto::desired::AgentResource::Agent));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unenrolling_an_agent_publishes_its_stop_then_lists_its_leaf_and_its_helpers() {
+            use maknae_vault::{Plane, PlaneSubject};
+            let answers = three().map(|c| (c, Answer::Applies));
+            let (m, _task) = hobi_with("removal-listed", &answers).await;
+            let revocation = &m.fx.reloader.revocation;
+            let key = maknae_vault::identity_public_from_hex(
+                &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+            )
+            .unwrap();
+            let now = unix_now();
+            let sign = |subject| revocation.issuer.sign(&subject, &key, now).unwrap();
+            let agent = sign(PlaneSubject::Agent(hobi()));
+            let helper = sign(PlaneSubject::Helper(hobi()));
+            let member = sign(PlaneSubject::Fixed(Plane::Egress));
+            m.fx.remove_enrollment("hobi");
+            reload(&m.fx).await;
+            for c in three() {
+                assert_eq!(
+                    told(&m.told, &c).first(),
+                    Some(&Some(HOBI_UID)),
+                    "{c:?} was told to stop hobi while he was still enrolled, before any listing"
+                );
+            }
+            assert!(revocation.crl.lists(&agent.serial));
+            assert!(revocation.crl.lists(&helper.serial));
+            assert!(
+                !revocation.crl.lists(&member.serial),
+                "a member's leaf stays"
+            );
+            assert_eq!(revocation.issuer.names(), ["maknae-egress"]);
+            let revokes: Vec<_> =
+                m.fx.records()
+                    .into_iter()
+                    .filter(|r| r.action == crate::issuer::REVOKE_ACTION)
+                    .map(|r| {
+                        (
+                            r.event,
+                            r.outcome.result,
+                            r.object,
+                            r.source.uid,
+                            r.outcome.reason,
+                        )
+                    })
+                    .collect();
+            let revoked = |name: &str, leaf: &maknae_crypto::ca::Signed| {
+                (
+                    "cert".to_string(),
+                    "permit".to_string(),
+                    Some(name.to_string()),
+                    m.fx.reloader.euid,
+                    format!(
+                        "revoked: serial {}, until {}; by unenroll of agent hobi",
+                        lower_hex(&leaf.serial),
+                        maknae_vault::test_pki::validity(&leaf.certificate_der).1
+                    ),
+                )
+            };
+            assert_eq!(
+                revokes,
+                [
+                    revoked("maknae-agent-hobi", &agent),
+                    revoked("maknae-helper-hobi", &helper)
+                ]
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

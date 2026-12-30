@@ -80,6 +80,11 @@ files = [
   # #772: the component socket's admission; a wrong arm admits a peer outside the helpers'
   # domains, or seats one uid's helper as another's.
   "crates/maknae-kernel/src/component_socket.rs",
+  # The issue socket's decision; a wrong arm issues one component's leaf to another's peer.
+  "crates/maknae-kernel/src/issue_socket.rs",
+  # The kernel's issuer and the leaves it holds; a wrong arm leaves an unenrolled agent's leaf
+  # unlisted.
+  "crates/maknae-kernel/src/issuer.rs",
   # #772: the signed launches, by invocation; a wrong arm answers for another uid's launch.
   "crates/maknae-kernel/src/launch_ledger.rs",
   # #874: the ordered launch and its reattach; a wrong arm relays one uid's held output to another
