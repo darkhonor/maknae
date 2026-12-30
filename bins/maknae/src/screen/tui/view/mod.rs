@@ -584,7 +584,7 @@ impl Paint<'_, '_> {
 
     /// Places `parts` one after another from `x`; when they do not all fit, the
     /// row ends in [`CUT`] after the last that does.
-    fn parts(&mut self, x: u16, y: u16, width: u16, parts: &[Part<'_>]) {
+    fn parts(&mut self, x: u16, y: u16, width: u16, parts: &[Part<'_>]) -> u16 {
         let last = parts.iter().rposition(|p| !p.text.is_empty());
         let mut used = 0;
         for (i, part) in parts.iter().enumerate().filter(|(_, p)| !p.text.is_empty()) {
@@ -594,21 +594,22 @@ impl Paint<'_, '_> {
                     .cols(part.text.chars(), left.saturating_sub(1))
                     .is_none()
             {
-                self.put(
+                let placed = self.put(
                     x + used,
                     y,
                     left,
                     part.text.chars().chain(CUT.chars()),
                     part.role,
                 );
-                return;
+                return used + placed.cols;
             }
             let placed = self.put(x + used, y, left, part.text.chars(), part.role);
             used += placed.cols;
             if !placed.whole {
-                return;
+                return used;
             }
         }
+        used
     }
 
     /// Places `parts` against the right end of `x..x + width` when they fit, else
@@ -849,29 +850,41 @@ impl Paint<'_, '_> {
             .filter(|n| *n > 0)
             .map(|n| format!(" +{n}"))
             .unwrap_or_default();
-        let mut left = vec![
+        let room = at.saturating_sub(1);
+        let pill = [
             Part::new(" TASK ", Role::AgentPill),
             Part::new(self.look.glyph(Glyph::Arrow), Role::AgentPill),
             Part::new(" ", Role::AgentPill),
             Part::new(&facts.agent, Role::AgentPill),
             Part::new(" ", Role::AgentPill),
         ];
-        if full {
-            if !facts.directory.is_empty() {
-                left.extend([
-                    Part::new("  ", Role::Surface),
-                    Part::new(&facts.directory, Role::Surface),
-                ]);
-            }
-            if let Some(first) = facts.binds.first() {
-                left.extend([
-                    Part::new("  binds ", Role::Dim),
-                    Part::new(first, Role::Surface),
-                    Part::new(&more, Role::Dim),
-                ]);
+        let mut used = self.parts(0, y, room, &pill);
+        if !full || self.fit(&pill, room).is_none() {
+            return;
+        }
+        let binds = facts.binds.first().map(|first| {
+            [
+                Part::new("  binds ", Role::Dim),
+                Part::new(first, Role::Surface),
+                Part::new(&more, Role::Dim),
+            ]
+        });
+        let binds_cols = binds
+            .as_ref()
+            .map_or(Some(0), |binds| self.fit(binds, room - used));
+        if let Some(cols) = binds_cols.filter(|_| !facts.directory.is_empty()) {
+            let directory = [
+                Part::new("  ", Role::Surface),
+                Part::new(&facts.directory, Role::Surface),
+            ];
+            let left = room - used - cols;
+            if left > 2 {
+                used += self.parts(used, y, left, &directory);
             }
         }
-        self.parts(0, y, at.saturating_sub(1), &left);
+        if let Some(binds) = &binds {
+            self.parts(used, y, room - used, binds);
+        }
     }
 
     /// The conversation from `top` in `area`, each entry's text in `width` columns
@@ -1014,12 +1027,14 @@ impl Paint<'_, '_> {
             for (k, art) in (0..area.height.min(6)).zip(stick) {
                 self.art(x, y + k, art, if k < 4 { head } else { stem });
                 match k {
-                    1 => self.parts(
-                        text_x,
-                        y + k,
-                        end - text_x,
-                        &[Part::new(TAGLINE, Role::Text)],
-                    ),
+                    1 => {
+                        self.parts(
+                            text_x,
+                            y + k,
+                            end - text_x,
+                            &[Part::new(TAGLINE, Role::Text)],
+                        );
+                    }
                     3..=5 => self.hint(text_x, y + k, end - text_x, hints[usize::from(k - 3)]),
                     _ => {}
                 }

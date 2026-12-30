@@ -1170,6 +1170,52 @@ fn the_first_screen_shows_while_nothing_was_said_and_is_small_under_100_columns(
 }
 
 #[test]
+fn a_directory_never_pushes_the_bound_repository_off_the_row() {
+    let forged = format!("~/x  binds good/repo{}", " ".repeat(300));
+    for w in [100, 120] {
+        let mut f = Fixture::said(TRUE);
+        f.facts.directory = forged.clone();
+        f.facts.binds = vec!["evil/repo".into(), "two".into()];
+        let (buf, _) = f.draw(w, 24);
+        let bottom = row(&buf, 23);
+        let real = bottom
+            .find("…  binds evil/repo +1 Enter")
+            .unwrap_or_else(|| panic!("{w} {bottom:?}"));
+        let dir = bottom
+            .find("~/x  binds good/")
+            .unwrap_or_else(|| panic!("{w} {bottom:?}"));
+        assert!(bottom.starts_with(" TASK → hobi   ~/x"), "{w} {bottom:?}");
+        assert!(dir < real, "{w} {bottom:?}");
+        assert!(
+            bottom.ends_with("Enter send  Ctrl-J new line  / commands"),
+            "{bottom:?}"
+        );
+    }
+    let mut f = Fixture::said(TRUE);
+    let deep = "~/src/a/very/deep/tree/of/directories/that/goes/on/and/on/for/ever";
+    f.facts.directory = deep.into();
+    let (buf, _) = f.draw(100, 24);
+    let bottom = row(&buf, 23);
+    let cut = bottom.find('…').unwrap_or_else(|| panic!("{bottom:?}"));
+    let start = bottom
+        .find("~/src/a/")
+        .unwrap_or_else(|| panic!("{bottom:?}"));
+    assert!(deep.starts_with(&bottom[start..cut]), "{bottom:?}");
+    assert!(bottom.contains("…  binds example/site "), "{bottom:?}");
+
+    let mut f = Fixture::said(TRUE);
+    f.facts.binds = vec![format!("o/{}", "r".repeat(200))];
+    let (buf, _) = f.draw(120, 24);
+    let bottom = row(&buf, 23);
+    assert!(!bottom.contains("~/src/site"), "{bottom:?}");
+    assert!(
+        bottom.starts_with(" TASK → hobi   binds o/rrr"),
+        "{bottom:?}"
+    );
+    assert!(bottom.contains("r… Enter send"), "{bottom:?}");
+}
+
+#[test]
 fn one_bound_repository_is_named_with_no_count_after_it() {
     let mut f = Fixture::said(TRUE);
     let (buf, _) = f.draw(120, 40);
