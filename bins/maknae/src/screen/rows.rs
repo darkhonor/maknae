@@ -7,7 +7,7 @@ use std::ops::Range;
 use zeroize::Zeroizing;
 
 pub(crate) const EARLIER_OUTPUT_DROPPED: &str = "earlier output dropped";
-const CHECKPOINT_ROWS: u32 = 256;
+const CHECKPOINT_ROWS: u32 = 64;
 const TAB_STOP: usize = 8;
 const TAB_SPACES: &str = "        ";
 
@@ -557,8 +557,8 @@ mod tests {
 
     #[test]
     fn a_row_that_starts_inside_an_escape_or_a_tab_resumes_there() {
-        let escapes = "a\u{1b}".repeat(400);
-        let tabs = vec!["abc\tde\t"; 200].join("\n");
+        let escapes = "\u{1b}a".repeat(CHECKPOINT_ROWS as usize * 3 / 2);
+        let tabs = vec!["abc\tde\t"; CHECKPOINT_ROWS as usize].join("\n");
         for (text, width) in [(escapes, 5), (tabs, 6)] {
             let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
             let id = page.store.push_note(&text).unwrap();
@@ -581,6 +581,7 @@ mod tests {
                 );
             }
             let index = page.records[0].index.as_ref().unwrap();
+            assert_eq!(index.checkpoints.len(), 3);
             assert!(index.checkpoints[1..].iter().all(|m| m.skip > 0));
         }
     }
@@ -599,8 +600,15 @@ mod tests {
         assert!(want.len() > 600, "{}", want.len());
         assert_eq!(page.item_rows(id, width) as usize, want.len());
         let mut out = Vec::new();
-        for range in [250..270, 500..520] {
+        let last = (want.len() as u32 - 2) / CHECKPOINT_ROWS;
+        assert!(last >= 2, "{last}");
+        let edges = (1..=last).flat_map(|k| {
+            let at = k * CHECKPOINT_ROWS;
+            [at - 1..at + 1, at..at + 2, at + 1..at + 2]
+        });
+        for range in [250..270, 500..520].into_iter().chain(edges) {
             page.rows_of(id, width, range.clone(), &mut out);
+            assert_eq!(out.len(), range.len(), "{range:?}");
             let spans: Vec<RowSpan> = out.iter().map(|r| r.span).collect();
             assert_eq!(spans, want[range.start as usize..range.end as usize]);
             for row in &out {

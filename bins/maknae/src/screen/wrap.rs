@@ -1,4 +1,4 @@
-use super::tui::measure::{first_unit, Fill, UNIT_BYTES};
+use super::tui::measure::{joins, measured, Fill, Unit, UNIT_BYTES};
 use unicode_width::UnicodeWidthChar;
 use zeroize::Zeroizing;
 
@@ -9,8 +9,8 @@ pub struct RowSpan {
     pub end: usize,
 }
 
-/// The columns `c` takes on screen: the length of its visible escape for a
-/// character [`maknae_proto::is_display_unsafe`] refuses, else its display width.
+/// The columns `c` counts toward the next tab stop: the length of its visible escape
+/// for a character [`maknae_proto::is_display_unsafe`] refuses, else its display width.
 pub fn cell_width(c: char) -> usize {
     if maknae_proto::is_display_unsafe(c) {
         crate::screen::escape::display_piece(c, &mut [0; crate::screen::escape::DISPLAY_PIECE_MAX])
@@ -28,13 +28,16 @@ pub struct Closed<T> {
 }
 
 /// Streams rows out of text fed one character at a time, so text held in
-/// several blocks wraps as one. A row holds whole units, and is placed whole
-/// in a row of `width` columns.
+/// several blocks wraps as one. A row holds whole units; from
+/// [`UNIT_COLS`](super::tui::measure::UNIT_COLS) columns up, it is placed whole in a row
+/// of `width` columns.
 pub struct Wrapper<T> {
     width: u16,
     start: usize,
     /// The units before the open one; `None` once a unit too wide for an empty row is in it.
     row: Option<Fill>,
+    /// `row` with the open unit taken; `None` when it does not fit.
+    with_open: Option<Fill>,
     open: Zeroizing<[u8; UNIT_BYTES + 4]>,
     open_len: usize,
     open_at: usize,
@@ -47,6 +50,7 @@ impl<T: Copy> Wrapper<T> {
             width,
             start,
             row: Some(Fill::default()),
+            with_open: Some(Fill::default()),
             open: Zeroizing::new([0; UNIT_BYTES + 4]),
             open_len: 0,
             open_at: start,
@@ -62,24 +66,24 @@ impl<T: Copy> Wrapper<T> {
                 end: off,
             };
             self.start = off + 1;
-            self.row = Some(Fill::default());
+            self.with_open = Some(Fill::default());
             self.open_len = 0;
             return Some(Closed { span, next: None });
         }
         let len = self.open_len;
         let grown = len + c.encode_utf8(&mut self.open[len..]).len();
-        if len > 0 && first_unit(text(&self.open[..grown])).is_some_and(|u| u.text.len() == grown) {
+        if joins(text(&self.open[..grown]), len) {
             self.open_len = grown;
         } else {
-            self.row = taken(self.row, text(&self.open[..len]), self.width);
+            self.row = self.with_open;
             self.open.copy_within(len..grown, 0);
             self.open_len = grown - len;
             self.open_at = off;
             self.open_tag = Some(tag);
         }
-        if self.open_at == self.start
-            || taken(self.row, text(&self.open[..self.open_len]), self.width).is_some()
-        {
+        let open = measured(text(&self.open[..self.open_len]));
+        self.with_open = taken(self.row, &open, self.width);
+        if self.with_open.is_some() || self.open_at == self.start {
             return None;
         }
         let span = RowSpan {
@@ -88,13 +92,14 @@ impl<T: Copy> Wrapper<T> {
         };
         self.start = self.open_at;
         self.row = Some(Fill::default());
+        self.with_open = taken(self.row, &open, self.width);
         Some(Closed {
             span,
             next: self.open_tag,
         })
     }
 
-    pub fn finish(self, end: usize) -> RowSpan {
+    pub fn finish(&self, end: usize) -> RowSpan {
         RowSpan {
             start: self.start,
             end,
@@ -106,13 +111,10 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap_or_default()
 }
 
-/// `row` with the unit `open` taken, or `None` when it does not fit.
-fn taken(row: Option<Fill>, open: &str, width: u16) -> Option<Fill> {
-    let Some(unit) = first_unit(open) else {
-        return row;
-    };
+/// `row` with `unit` taken, or `None` when it does not fit.
+fn taken(row: Option<Fill>, unit: &Unit<'_>, width: u16) -> Option<Fill> {
     let mut fill = row?;
-    fill.take(&unit, width, width).then_some(fill)
+    fill.take(unit, width, width).then_some(fill)
 }
 
 pub fn rows_for(text: &str, width: u16, out: &mut Vec<RowSpan>) {

@@ -29,13 +29,28 @@ pub(crate) fn first_unit(text: &str) -> Option<Unit<'_>> {
     if text.is_empty() {
         return None;
     }
+    Some(measured(text))
+}
+
+/// Measures `text`, which is one unit.
+pub(crate) fn measured(text: &str) -> Unit<'_> {
     let (symbol, cols) = shown(text);
-    Some(Unit {
+    Unit {
         text,
         symbol,
         cols,
         apart: drawn_apart(symbol),
-    })
+    }
+}
+
+/// Whether the last character of `text`, at `at`, joins the unit `text[..at]`.
+pub(crate) fn joins(text: &str, at: usize) -> bool {
+    if let [.., b' '..=b'~', b' '..=b'~'] = text.as_bytes() {
+        return false;
+    }
+    drawn_apart(text) <= UNIT_COLS
+        && GraphemeCursor::new(at, text.len(), true).is_boundary(text, 0) == Ok(false)
+        && text.cell_width() <= UNIT_COLS
 }
 
 fn ascii_unit(text: &str) -> Option<Unit<'_>> {
@@ -55,13 +70,10 @@ fn unit_len(text: &str) -> usize {
     let Some((_, first)) = chars.next() else {
         return 0;
     };
-    let mut apart = widest_char(first).max(1);
     let mut end = first.len_utf8();
     for (at, c) in chars {
-        apart += widest_char(c).max(1);
         let next = at + c.len_utf8();
-        let boundary = GraphemeCursor::new(at, text.len(), true).is_boundary(text, 0) != Ok(false);
-        if boundary || apart > usize::from(UNIT_COLS) || text[..next].cell_width() > UNIT_COLS {
+        if !joins(&text[..next], at) {
             break;
         }
         end = next;
