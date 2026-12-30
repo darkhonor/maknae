@@ -2107,7 +2107,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cert_revocation_waits_out_its_save_and_both_its_records() {
+    fn a_cert_revocation_waits_out_its_save_its_records_and_the_kernels_new_leaf() {
         let transport = maknae_config::TransportConfig {
             read_timeout_ms: READ_TIMEOUT_MS,
             ..Default::default()
@@ -2118,7 +2118,7 @@ mod tests {
         };
         assert_eq!(
             reply_wait(&verb, &transport),
-            std::time::Duration::from_millis(READ_TIMEOUT_MS + SESSION_CHECKS_MS + 3 * stage)
+            std::time::Duration::from_millis(READ_TIMEOUT_MS + SESSION_CHECKS_MS + 4 * stage)
         );
     }
 

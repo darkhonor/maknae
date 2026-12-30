@@ -356,6 +356,8 @@ pub struct RevokeAnswer {
     pub unlisted: Option<String>,
     /// The serial was the kernel's own leaf, and no new one could be made.
     pub unrenewed: Option<String>,
+    /// Its `cert.revoke` record is not on the trail yet; it stays queued for the next settle.
+    pub unrecorded: Option<String>,
 }
 
 impl RevokeAnswer {
@@ -378,18 +380,26 @@ impl RevokeAnswer {
                 "it was the kernel's own leaf, and no new one could be made: {w}"
             ));
         }
+        if let Some(w) = &self.unrecorded {
+            why.push(format!("its record is not on the trail yet: {w}"));
+        }
         if why.is_empty() {
             return None;
         }
         let mut reply = match (&self.unsaved, &self.unlisted) {
             (Some(_), None) => "the serial is listed now, but its save is not confirmed",
-            (None, Some(_)) => "the revocation is saved, but no list naming it is installed",
-            (Some(_), Some(_)) => {
-                "the revocation's save is not confirmed, and no list naming it is installed"
+            (None, Some(_)) => {
+                "the revocation is saved, but this command could not install a list naming the serial"
             }
-            (None, None) => "the serial is listed",
+            (Some(_), Some(_)) => {
+                "the revocation's save is not confirmed, and this command could not install a list naming the serial"
+            }
+            (None, None) => "the revocation is in force",
         }
         .to_string();
+        if self.unrecorded.is_some() {
+            reply.push_str("; its record is not on the trail yet");
+        }
         if self.unrenewed.is_some() {
             reply.push_str(
                 "; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one",
@@ -10033,11 +10043,14 @@ impl Revocation {
         }
     }
 
-    /// Writes every `cert.revoke` record not yet written and not being written, each taken off
-    /// the queue only once its append was tried, so one cut short is written by the next call.
+    /// Tries once each `cert.revoke` record queued and not being written when it is called; one
+    /// cut short or not appended stays for the next call.
     async fn record_revocations<E: AuditEmit>(&self, sink: &E, ctx: &BootCtx<'_>, bound: Duration) {
-        while let Some(claim) = self.claim_next() {
-            self.write(claim, sink, ctx, bound).await;
+        let ids: Vec<u64> = self.unrecorded().iter().map(|u| u.id).collect();
+        for id in ids {
+            if let Some(claim) = self.claim(id) {
+                let _ = self.write(claim, sink, ctx, bound).await;
+            }
         }
     }
 
@@ -10120,12 +10133,13 @@ impl Revocation {
         } else {
             None
         };
-        self.write(claim, sink, ctx, bound).await;
+        let unrecorded = self.write(claim, sink, ctx, bound).await.err();
         RevokeAnswer {
             until,
             unsaved,
             unlisted,
             unrenewed: renewed.and_then(Result::err),
+            unrecorded,
         }
     }
 
@@ -10148,25 +10162,36 @@ impl Revocation {
         }
     }
 
-    fn claim_next(&self) -> Option<Claim<'_>> {
+    fn claim(&self, id: u64) -> Option<Claim<'_>> {
         let mut unrecorded = self.unrecorded();
-        let next = unrecorded.iter_mut().find(|u| !u.claimed)?;
-        next.claimed = true;
+        let entry = unrecorded.iter_mut().find(|u| u.id == id && !u.claimed)?;
+        entry.claimed = true;
         Some(Claim {
             revocation: self,
-            id: next.id,
+            id,
         })
     }
 
+    /// The records not yet written, and how many of them a request still holds.
+    fn unwritten(&self) -> (usize, usize) {
+        let unrecorded = self.unrecorded();
+        (
+            unrecorded.len(),
+            unrecorded.iter().filter(|u| u.claimed).count(),
+        )
+    }
+
+    /// Appends the claimed record and takes it off the queue; one whose append fails stays
+    /// queued, its claim released.
     async fn write<E: AuditEmit>(
         &self,
         claim: Claim<'_>,
         sink: &E,
         ctx: &BootCtx<'_>,
         bound: Duration,
-    ) {
+    ) -> Result<(), String> {
         let Some(u) = self.unrecorded().iter().find(|u| u.id == claim.id).cloned() else {
-            return;
+            return Ok(());
         };
         let mut rec = BootCtx {
             event: "cert",
@@ -10182,11 +10207,13 @@ impl Revocation {
         rec.object = u.name;
         if let Err(e) = sink.emit_within(&rec, bound).await {
             eprintln!(
-                "maknaed: AUDIT WRITE FAILED on a cert.revoke record ({}): {e}",
+                "maknaed: AUDIT WRITE FAILED on a cert.revoke record, kept for the next try ({}): {e}",
                 u.reason
             );
+            return Err(e.to_string());
         }
         self.unrecorded().retain(|queued| queued.id != claim.id);
+        Ok(())
     }
 
     // Changed only by whole pushes and retains, and the claim and wording of one entry.
@@ -10246,8 +10273,7 @@ impl Revocation {
         {
             journal(
                 "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
-                 and sent, and members and agents refuse the kernel until a restart or the leaf's \
-                 next rotation mints a new one"
+                 and sent, and members and agents refuse the kernel until it presents a new leaf"
                     .into(),
             );
         }
@@ -14898,24 +14924,29 @@ where
     Ok(crate::handler::after_drain(outcome, drained))
 }
 
-/// Writes the `cert.revoke` records a handler or a settle cut short at stop left queued, for at
-/// most `AUDIT_DRAIN_SHUTDOWN_TIMEOUT`.
+/// Tries the `cert.revoke` records still queued at stop, for at most
+/// `AUDIT_DRAIN_SHUTDOWN_TIMEOUT`, and says how many are left.
 async fn finish_revocation_records<E: AuditEmit>(
     revocation: &Revocation,
     sink: &E,
     ctx: &BootCtx<'_>,
 ) {
-    let written = tokio::time::timeout(
+    let _ = tokio::time::timeout(
         AUDIT_DRAIN_SHUTDOWN_TIMEOUT,
         revocation.record_revocations(sink, ctx, AUDIT_DRAIN_SHUTDOWN_TIMEOUT),
     )
     .await;
-    if written.is_err() {
-        eprintln!(
-            "maknaed: the cert.revoke records queued at stop were not all written within {}s",
-            AUDIT_DRAIN_SHUTDOWN_TIMEOUT.as_secs()
-        );
+    if let Some(line) = unwritten_line(revocation.unwritten()) {
+        eprintln!("{line}");
     }
+}
+
+fn unwritten_line((left, held): (usize, usize)) -> Option<String> {
+    (left > 0).then(|| {
+        format!(
+            "maknaed: {left} cert.revoke record(s) were not written at stop, {held} of them still held by a request"
+        )
+    })
 }
 
 /// The issue socket's serve task and its stop, or `None` with the reason journaled when it is not
@@ -15429,6 +15460,7 @@ pub(crate) mod baseline_stub {
                     unsaved: Some("no revocation service".into()),
                     unlisted: Some("no revocation service".into()),
                     unrenewed: None,
+                    unrecorded: None,
                 }
             })
         }
@@ -18238,9 +18270,9 @@ mod tests {
     /// the shutdown chain at the deadline CEILING, term by term and in the
     /// order `accept_loop` and `run_inner` execute them — the reload wait, the stop record's
     /// append (#265), the supervisor abort-reap, the handler drain (deadline + its own bound) and the reap
-    /// of what it aborts, the audit drain, the issue socket's queued refusals, the
-    /// `cert.revoke` records queued at stop, the runtime teardown and the diagnostics
-    /// flush. TWO-SIDED:
+    /// of what it aborts, the audit drain, the proxy's held tickets, the issue socket's queued
+    /// refusals, the `cert.revoke` records queued at stop, the runtime teardown and the
+    /// diagnostics flush. TWO-SIDED:
     /// four rounds each found a term the expression had skipped while the
     /// unit kept the old sum, so a unit more than `STOP_TIMEOUT_SLACK` above
     /// the chain is as red as one below it.
@@ -18264,6 +18296,7 @@ mod tests {
             )
             + DRAIN_ABORT_REAP_TIMEOUT
             + AUDIT_DRAIN_SHUTDOWN_TIMEOUT
+            + AUDIT_APPEND_TIMEOUT
             + AUDIT_DRAIN_SHUTDOWN_TIMEOUT
             + AUDIT_DRAIN_SHUTDOWN_TIMEOUT
             + RUNTIME_SHUTDOWN_TIMEOUT
@@ -34631,7 +34664,7 @@ mod revocation_tests {
             journaled(from, OWN_LEAF),
             [format!(
                 "{OWN_LEAF}; it is installed and sent, and members and agents refuse the kernel \
-                 until a restart or the leaf's next rotation mints a new one"
+                 until it presents a new leaf"
             )]
         );
         let none = Revocation::new(
@@ -34718,6 +34751,8 @@ mod revocation_tests {
     struct Kept {
         recs: std::sync::Mutex<Vec<AuditRecord>>,
         stalled: bool,
+        failing: bool,
+        tried: std::sync::atomic::AtomicUsize,
         entered: tokio::sync::Notify,
     }
 
@@ -34726,14 +34761,21 @@ mod revocation_tests {
             &self,
             rec: &AuditRecord,
         ) -> impl Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
-            let stalled = self.stalled;
-            if !stalled {
+            let (stalled, failing) = (self.stalled, self.failing);
+            self.tried
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !stalled && !failing {
                 self.recs.lock().unwrap().push(rec.clone());
             }
             self.entered.notify_one();
             async move {
                 if stalled {
                     std::future::pending::<()>().await;
+                }
+                if failing {
+                    return Err(maknae_audit_append::AuditError::WritePrimary(
+                        "the test refuses the append".into(),
+                    ));
                 }
                 Ok(())
             }
@@ -34862,6 +34904,72 @@ mod revocation_tests {
         assert!(again.recs.lock().unwrap().is_empty(), "written once");
     }
 
+    #[tokio::test]
+    async fn a_failed_append_is_kept_and_written_once_by_the_next_settle() {
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::in_memory(1).unwrap(),
+            Arc::new(|| None),
+        );
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "task",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        r.queue(Some("maknae-agent-jin".into()), "unenrolled".into(), false);
+        let failing = Kept {
+            failing: true,
+            ..Kept::default()
+        };
+        let answer = r
+            .revoke_by_admin(&[0x2f; 8], 0, &failing, &ctx, Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            answer.unrecorded.as_deref(),
+            Some(
+                maknae_audit_append::AuditError::WritePrimary("the test refuses the append".into())
+                    .to_string()
+                    .as_str()
+            )
+        );
+        r.record_revocations(&failing, &ctx, Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            failing.tried.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "the admin's own try, then each entry once in the pass"
+        );
+        let kept = Kept::default();
+        r.record_revocations(&kept, &ctx, Duration::from_secs(60))
+            .await;
+        let written: Vec<(String, Option<String>)> = kept
+            .recs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rec| (rec.outcome.reason.clone(), rec.object.clone()))
+            .collect();
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(
+            written[0],
+            (
+                "unenrolled".to_string(),
+                Some("maknae-agent-jin".to_string())
+            )
+        );
+        assert!(written[1].0.ends_with("; it is listed"), "{written:?}");
+        let again = Kept::default();
+        r.record_revocations(&again, &ctx, Duration::from_secs(60))
+            .await;
+        assert!(again.recs.lock().unwrap().is_empty(), "written once");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_records_queued_at_stop_are_written_within_the_drain_bound() {
         let r = Revocation::new(
@@ -34888,12 +34996,20 @@ mod revocation_tests {
         let began = tokio::time::Instant::now();
         finish_revocation_records(&r, &stalled, &ctx).await;
         assert_eq!(began.elapsed(), AUDIT_DRAIN_SHUTDOWN_TIMEOUT);
+        assert_eq!(r.unwritten(), (1, 0));
+        assert_eq!(
+            unwritten_line(r.unwritten()).as_deref(),
+            Some("maknaed: 1 cert.revoke record(s) were not written at stop, 0 of them still held by a request")
+        );
         r.unrecorded().clear();
+        assert_eq!(unwritten_line(r.unwritten()), None);
         r.queue(Some("maknae-egress".into()), "first".into(), false);
+        r.queue(None, "held".into(), true);
         r.queue(None, "second".into(), false);
         let kept = Kept::default();
         finish_revocation_records(&r, &kept, &ctx).await;
-        let written: Vec<(String, Option<String>, String)> = kept
+        assert_eq!(r.unwritten(), (1, 1));
+        let written: Vec<(String, Option<String>, String, String)> = kept
             .recs
             .lock()
             .unwrap()
@@ -34903,15 +35019,23 @@ mod revocation_tests {
                     rec.outcome.reason.clone(),
                     rec.object.clone(),
                     rec.event.clone(),
+                    rec.action.clone(),
                 )
             })
             .collect();
+        let revoke = || crate::issuer::REVOKE_ACTION.to_string();
         assert_eq!(
             written,
             [
-                ("first".into(), Some("maknae-egress".into()), "cert".into()),
-                ("second".into(), None, "cert".into())
-            ]
+                (
+                    "first".into(),
+                    Some("maknae-egress".into()),
+                    "cert".into(),
+                    revoke()
+                ),
+                ("second".into(), None, "cert".into(), revoke())
+            ],
+            "the event and the action, from a context whose event is task"
         );
     }
 
@@ -43582,11 +43706,56 @@ mod cert_tests {
         );
         assert_eq!(
             reply,
-            "the serial is listed; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one"
+            "the revocation is in force; it was the kernel's own leaf and no new one could be made, so components refuse the kernel until it has one"
         );
         assert!(cert_revokes(&fx)[0].0.ends_with(
             "; it was the kernel's own leaf, and no new one could be made: this presenter makes no leaf"
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revocation_whose_record_fails_is_in_force_and_told_so() {
+        let fx = revoking("cert-revoke-unrecorded").await;
+        fx.refuse(crate::issuer::REVOKE_ACTION);
+        let serial = [0x7b; 8];
+        let (answer, records) = ask(&fx, ROOT, &serial).await;
+        assert_eq!(
+            refusal(&answer),
+            (
+                maknae_proto::ProtoErrCode::Internal,
+                "the revocation is in force; its record is not on the trail yet".into()
+            )
+        );
+        assert!(
+            records[1]
+                .outcome
+                .reason
+                .contains("; its record is not on the trail yet: "),
+            "{:?}",
+            records[1].outcome.reason
+        );
+        assert!(fx.reloader.revocation.crl.lists(&serial));
+        assert_eq!(cert_revokes(&fx), []);
+        *fx.reloader.sink.refuse.lock().unwrap() = None;
+        let (seq, au3) = (Seq::new(), serde_json::json!({}));
+        let ctx = BootCtx {
+            event: "task",
+            host: "h",
+            socket: "s",
+            euid: 0,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au3,
+        };
+        for _ in 0..2 {
+            fx.reloader
+                .revocation
+                .record_revocations(fx.reloader.sink.as_ref(), &ctx, Duration::from_secs(30))
+                .await;
+        }
+        let written = cert_revokes(&fx);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(written[0].0.contains(&lower_hex(&serial)));
     }
 
     fn refusing_lists(fx: &Fx, on: bool) {
@@ -43606,7 +43775,7 @@ mod cert_tests {
             refusal(&answer),
             (
                 maknae_proto::ProtoErrCode::Internal,
-                "the revocation is saved, but no list naming it is installed".into()
+                "the revocation is saved, but this command could not install a list naming the serial".into()
             )
         );
         let until = stored(&fx, &serial).expect("the revocation is stored");
@@ -43692,7 +43861,7 @@ mod cert_tests {
         let (answer, _) = ask(&fx, ROOT, &third).await;
         assert_eq!(
             refusal(&answer).1,
-            "the revocation's save is not confirmed, and no list naming it is installed"
+            "the revocation's save is not confirmed, and this command could not install a list naming the serial"
         );
         let written = cert_revokes(&fx);
         assert!(

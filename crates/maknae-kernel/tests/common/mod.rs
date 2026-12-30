@@ -1570,6 +1570,7 @@ impl maknae_kernel::CertOps for NoBaseline {
                 unsaved: Some("no revocation service".into()),
                 unlisted: Some("no revocation service".into()),
                 unrenewed: None,
+                unrecorded: None,
             }
         })
     }
@@ -1723,6 +1724,7 @@ impl maknae_kernel::CertOps for ScriptedContainment {
                 unsaved: Some("no revocation service".into()),
                 unlisted: Some("no revocation service".into()),
                 unrenewed: None,
+                unrecorded: None,
             }
         })
     }

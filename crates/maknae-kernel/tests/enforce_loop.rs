@@ -3996,6 +3996,7 @@ impl maknae_kernel::CertOps for ScriptedBaseline {
                 unsaved: Some("no revocation service".into()),
                 unlisted: Some("no revocation service".into()),
                 unrenewed: None,
+                unrecorded: None,
             }
         })
     }
