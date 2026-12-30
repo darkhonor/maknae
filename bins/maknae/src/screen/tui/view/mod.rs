@@ -5,15 +5,16 @@ use super::{CELL_BYTES, MAX_COLS};
 use crate::screen::editor::Editor;
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
 use crate::screen::rows::{draw_text, text_rows, Page, Row};
-use crate::screen::viewport::Viewport;
+use crate::screen::viewport::{Pos, Viewport};
 use crate::screen::{HeaderState, MenuItem, Summary};
-use crate::tasking::text::{header_state, spin, task_words};
-use maknae_client::{FixedText, Flow};
+use crate::tasking::text::{header_state, spin, task_words, warns};
+use maknae_client::{Body, EntryId, FixedText, Flow};
 use maknae_proto::BannerSpec;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use std::iter::{once, repeat_n};
+use std::ops::Range;
 use zeroize::Zeroizing;
 
 pub(crate) use crate::screen::frame::TOO_SMALL;
@@ -21,6 +22,9 @@ pub(crate) use crate::screen::frame::TOO_SMALL;
 pub(crate) const MIN_COLS: u16 = 40;
 /// Logo 2, rule 1, conversation 3, input box 3, bottom row 1.
 pub(crate) const MIN_ROWS: u16 = 10;
+pub(crate) const TEXT_COLS_MAX: u16 = 110;
+/// The columns of an entry's mark, between the frame's edge and the text.
+const GUTTER: u16 = 2;
 const INPUT_ROWS_MAX: usize = 3;
 const MENU_ROWS_MAX: usize = 5;
 const MENU_COLS: u16 = 62;
@@ -93,9 +97,13 @@ pub(crate) struct Scene<'a> {
 pub(crate) struct View {
     look: Look,
     line: FixedText,
+    rows: Vec<Row>,
     input: Vec<Row>,
     /// The editor's revision and the width `input` was made for.
     input_of: Option<(u64, u16)>,
+    /// The rows of each entry the last frame placed whole, at text width `width`.
+    runs: Runs,
+    width: u16,
     #[cfg(test)]
     wraps: usize,
 }
@@ -105,10 +113,20 @@ impl View {
         View {
             look,
             line: FixedText::with_capacity(LINE_BYTES),
+            rows: Vec::new(),
             input: Vec::new(),
             input_of: None,
+            runs: Runs::default(),
+            width: 0,
             #[cfg(test)]
             wraps: 0,
+        }
+    }
+
+    /// Records in `page` the rows the last frame placed whole, once it is written.
+    pub(crate) fn mark(&self, page: &mut Page) {
+        for (id, rows) in &self.runs.0 {
+            page.mark_rows(*id, self.width, rows.clone());
         }
     }
 
@@ -122,6 +140,7 @@ impl View {
         if w == 0 || h == 0 {
             return None;
         }
+        self.runs.0.clear();
         buf.set_style(buf.area, self.look.style(Role::Text));
         let mut paint = Paint {
             look: self.look,
@@ -170,15 +189,6 @@ impl View {
         while shown < self.input.len().min(INPUT_ROWS_MAX) && take(&mut spare, true) {
             shown += 1;
         }
-        let items = if spare < 3 {
-            0
-        } else {
-            scene
-                .menu
-                .len()
-                .min(MENU_ROWS_MAX)
-                .min(usize::from(spare - 2))
-        };
 
         let top = b;
         for (y, row) in (top..).zip(LOGO) {
@@ -213,21 +223,57 @@ impl View {
 
         let bottom = h - 1 - b;
         let input_top = bottom - u16::try_from(shown).unwrap_or(0) - 2;
-        let menu_rows = if items > 0 {
-            u16::try_from(items).unwrap_or(0) + 2
-        } else {
-            0
+        let below = |tag: bool| {
+            let mut spare = spare;
+            let tag_row = take(&mut spare, tag);
+            let items = if spare < 3 {
+                0
+            } else {
+                scene
+                    .menu
+                    .len()
+                    .min(MENU_ROWS_MAX)
+                    .min(usize::from(spare - 2))
+            };
+            let menu_rows = if items > 0 {
+                u16::try_from(items).unwrap_or(0) + 2
+            } else {
+                0
+            };
+            let menu_top = input_top - menu_rows;
+            let region_end = menu_top - u16::from(task_row) - u16::from(tag_row);
+            (tag_row, items, menu_top, region_end)
         };
-        let menu_top = input_top - menu_rows;
-        let region_end = menu_top - u16::from(task_row);
+        let text_cols = (col - 4).min(TEXT_COLS_MAX);
+        let (page, viewport) = (scene.page, scene.viewport);
+        let (mut tag_row, mut items, mut menu_top, mut region_end) = below(false);
+        viewport.fit(text_cols, region_end - region);
+        let top = viewport.top(page);
+        if new_below(page, viewport, top, text_cols, region_end - region) > 0 {
+            (tag_row, items, menu_top, region_end) = below(true);
+            viewport.fit(text_cols, region_end - region);
+        }
         if task_row {
-            paint.task_line(cx + 1, region_end, col - 2, summary);
+            paint.task_line(cx + 1, menu_top - 1, col - 2, summary);
         }
         if items > 0 {
             paint.menu(cx, menu_top, MENU_COLS.min(col), &scene.menu[..items]);
         }
-        if scene.page.first_item().is_none() && scene.menu.is_empty() {
-            let area = Rect::new(cx, region, col, region_end - region);
+        let area = Rect::new(cx, region, col, region_end - region);
+        if let Some(top) = viewport.top(page) {
+            self.width = text_cols;
+            let ended =
+                paint.conversation(page, top, area, text_cols, &mut self.rows, &mut self.runs);
+            let new = new_below(page, viewport, Some(top), text_cols, area.height);
+            if tag_row && new > 0 {
+                paint.new_below(cx, region_end, col, new);
+            }
+            let start = page.first_item().map(|item| Pos { item, row: 0 });
+            let more = start.is_some_and(|first| page.next_item(first.item).is_some());
+            if more && !(ended && start == Some(top)) {
+                paint.scroll_column(page, viewport.following(), top, area);
+            }
+        } else if page.first_item().is_none() && scene.menu.is_empty() {
             paint.first_screen(area, &scene.facts.agent);
         }
         let cursor = paint.input(cx, input_top, col, scene.editor, &self.input, shown);
@@ -235,7 +281,7 @@ impl View {
         paint.bottom_row(
             bottom,
             scene.facts,
-            scene.viewport.following(),
+            viewport.following(),
             waiting.then(|| header.waiting_pill()),
         );
         if let (Some(spec), Some(Some(x))) = (scene.banner, banner_x) {
@@ -243,6 +289,51 @@ impl View {
             paint.banner(spec, x, h - 1);
         }
         Some(cursor)
+    }
+}
+
+/// The entries not yet seen after the last with a text row in `height` rows
+/// from `top`, while the viewport is held.
+fn new_below(
+    page: &mut Page,
+    viewport: &Viewport,
+    top: Option<Pos>,
+    width: u16,
+    height: u16,
+) -> u32 {
+    let Some(mut pos) = top.filter(|_| !viewport.following()) else {
+        return 0;
+    };
+    let (mut left, mut last) = (u32::from(height), None);
+    while left > 0 {
+        let lead = page.lead(pos.item).rows();
+        let rows = (lead + page.item_rows(pos.item, width)).saturating_sub(pos.row);
+        if pos.row + rows.min(left) > lead && pos.item != EntryId::DROPPED_NOTICE {
+            last = Some(pos.item);
+        }
+        left = left.saturating_sub(rows);
+        match page.next_item(pos.item) {
+            Some(item) => pos = Pos { item, row: 0 },
+            None => break,
+        }
+    }
+    last.map_or(0, |id| page.unseen_after(id))
+}
+
+/// The rows of each entry placed whole, as runs of rows one after another.
+#[derive(Default)]
+struct Runs(Vec<(EntryId, Range<u32>)>);
+
+impl Runs {
+    /// Row `row` of `id` was placed, `whole` or not; one not whole ends its run.
+    fn push(&mut self, id: EntryId, row: u32, whole: bool) {
+        if !whole {
+            return;
+        }
+        match self.0.last_mut() {
+            Some((at, rows)) if *at == id && rows.end == row => rows.end += 1,
+            _ => self.0.push((id, row..row + 1)),
+        }
     }
 }
 
@@ -785,6 +876,125 @@ impl Paint<'_, '_> {
             }
         }
         self.parts(0, y, at.saturating_sub(1), &left);
+    }
+
+    /// The conversation from `top` in `area`, each entry's text in `width` columns
+    /// after its mark; whether the page's last row is in it.
+    fn conversation(
+        &mut self,
+        page: &mut Page,
+        mut pos: Pos,
+        area: Rect,
+        width: u16,
+        rows: &mut Vec<Row>,
+        runs: &mut Runs,
+    ) -> bool {
+        let mark_x = area.x + 1;
+        let x = mark_x + GUTTER;
+        let end = area.y + area.height;
+        let mut y = area.y;
+        let mut piece = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
+        loop {
+            let item = pos.item;
+            let lead = page.lead(item);
+            let lead_rows = lead.rows();
+            for row in pos.row..lead_rows {
+                if y == end {
+                    return false;
+                }
+                if lead.head && row + 1 == lead_rows {
+                    self.put(mark_x, y, area.width - 1, " you ".chars(), Role::AccentPill);
+                }
+                y += 1;
+            }
+            let body = page.store.body(item);
+            let from = pos.row.saturating_sub(lead_rows);
+            let total = page.item_rows(item, width);
+            let take = total.saturating_sub(from).min(u32::from(end - y));
+            page.rows_of(item, width, from..from + take, rows);
+            for (k, row) in (from..).zip(rows.iter()) {
+                let (glyph, mark, role) = self.mark(body.as_ref(), k);
+                self.put(mark_x, y, GUTTER, glyph.chars(), mark);
+                page.draw(item, row, &mut |c| push(self.line, c, &mut piece, width));
+                let placed = place_row(
+                    self.buf,
+                    x,
+                    y,
+                    width,
+                    self.line.as_str(),
+                    self.look.style(role),
+                );
+                self.line.clear();
+                if item != EntryId::DROPPED_NOTICE {
+                    runs.push(item, k, placed.whole);
+                }
+                y += 1;
+            }
+            if from + take < total {
+                return false;
+            }
+            match page.next_item(item) {
+                Some(next) => pos = Pos { item: next, row: 0 },
+                None => return true,
+            }
+        }
+    }
+
+    /// The mark row `row` of an entry carries in the gutter, its role, and the role of its text.
+    fn mark(&self, body: Option<&Body>, row: u32) -> (&'static str, Role, Role) {
+        let glyph = |glyph| self.look.glyph(glyph);
+        match body {
+            Some(Body::Request { .. }) => (glyph(Glyph::Request), Role::Accent, Role::Text),
+            Some(Body::Report { .. } | Body::Closed { .. }) => {
+                let text = if row == 0 {
+                    Role::AgentStrong
+                } else {
+                    Role::Text
+                };
+                (glyph(Glyph::ReportBar), Role::Agent, text)
+            }
+            Some(Body::Notice(_) | Body::Note) | None if row > 0 => ("", Role::Text, Role::Text),
+            Some(Body::Notice(notice)) if warns(notice) => {
+                (glyph(Glyph::Warning), Role::Warn, Role::Text)
+            }
+            Some(Body::Notice(_) | Body::Note) | None => {
+                (glyph(Glyph::Note), Role::Dim, Role::Text)
+            }
+        }
+    }
+
+    /// The count of entries not yet seen below a held view, centred in `x..x + width`.
+    fn new_below(&mut self, x: u16, y: u16, width: u16, new: u32) {
+        let text = format!(" {}{new} new · End to jump ", self.look.glyph(Glyph::Down));
+        let at = self
+            .cols(text.chars(), width)
+            .map_or(x, |cols| x + (width - cols) / 2);
+        self.put(at, y, x + width - at, text.chars(), Role::WarnPill);
+    }
+
+    /// The track down the right of `area`, with a thumb where the top entry is in the page.
+    fn scroll_column(&mut self, page: &Page, following: bool, top: Pos, area: Rect) {
+        let x = area.x + area.width - 1;
+        let last_row = u64::from(area.height - 1);
+        let number = |id: EntryId| match page.store.first() {
+            Some(first) if id == EntryId::DROPPED_NOTICE => first.get().saturating_sub(1),
+            _ => id.get(),
+        };
+        let first = page.first_item().map_or(0, number);
+        let last = page.last_item().map_or(0, number);
+        let thumb = if following {
+            last_row
+        } else {
+            (number(top.item) - first) * last_row / (last - first).max(1)
+        };
+        for (k, y) in (0u64..).zip(area.y..area.y + area.height) {
+            let (glyph, role) = if k == thumb {
+                (Glyph::Thumb, Role::Dim)
+            } else {
+                (Glyph::Track, Role::Line)
+            };
+            self.put(x, y, 1, self.look.glyph(glyph).chars(), role);
+        }
     }
 
     /// The lightstick, the logo when there is room, the tagline and the hints.

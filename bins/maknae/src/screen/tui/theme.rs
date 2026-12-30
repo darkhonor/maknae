@@ -42,6 +42,8 @@ pub(crate) enum Role {
     Accent,
     AccentPill,
     Agent,
+    /// The agent's colour, bold.
+    AgentStrong,
     AgentPill,
     Good,
     Warn,
@@ -97,6 +99,8 @@ impl Look {
             Role::Accent => fg(ACCENT),
             Role::AccentPill => pill(ACCENT),
             Role::Agent => fg(AGENT),
+            Role::AgentStrong if self.console => fg(AGENT),
+            Role::AgentStrong => fg(AGENT).add_modifier(Modifier::BOLD),
             Role::AgentPill => pill(AGENT),
             Role::Good => fg(GOOD),
             Role::Warn => fg(WARN),
@@ -210,13 +214,14 @@ mod tests {
         console: true,
     };
 
-    const ROLES: [Role; 18] = [
+    const ROLES: [Role; 19] = [
         Role::Text,
         Role::Dim,
         Role::Line,
         Role::Accent,
         Role::AccentPill,
         Role::Agent,
+        Role::AgentStrong,
         Role::AgentPill,
         Role::Good,
         Role::Warn,
@@ -334,6 +339,11 @@ mod tests {
             assert_eq!((style.fg, style.bg), (rgb(0x13111c), rgb(colour)));
             assert_eq!(style.add_modifier, Modifier::BOLD, "{role:?}");
         }
+        let strong = TRUE.style(Role::AgentStrong);
+        assert_eq!((strong.fg, strong.bg), (rgb(0xf7cf5b), None));
+        assert_eq!(strong.add_modifier, Modifier::BOLD);
+        let console = CONSOLE.style(Role::AgentStrong);
+        assert_eq!(console, CONSOLE.style(Role::Agent));
     }
 
     #[test]

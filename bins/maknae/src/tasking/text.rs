@@ -97,6 +97,53 @@ pub(crate) fn task_words(task: &TaskLine) -> String {
     })
 }
 
+/// A notice that needs the person: one the screen marks as a warning.
+#[cfg_attr(not(test), expect(dead_code, reason = "#887: the view's gutter"))]
+pub(crate) fn warns(notice: &Notice) -> bool {
+    match notice {
+        Notice::Held(_)
+        | Notice::State {
+            state: TaskState::Held,
+            ..
+        }
+        | Notice::StopAllApplied(false)
+        | Notice::NotBound(_)
+        | Notice::Withdrawn
+        | Notice::AgentRemoved
+        | Notice::AgentContained
+        | Notice::ConversationFull
+        | Notice::SignedOutNotSent
+        | Notice::OutcomeUnknown(_)
+        | Notice::NotSent { .. }
+        | Notice::Refused
+        | Notice::ReadFailed(_)
+        | Notice::Unanswered(_)
+        | Notice::UnexpectedAnswer
+        | Notice::SignedOut => true,
+        Notice::Submitted(_)
+        | Notice::StartedBeside(_)
+        | Notice::Added(_)
+        | Notice::Stopped(_)
+        | Notice::Dropped(_)
+        | Notice::StoppedAll { .. }
+        | Notice::StopAllApplied(true)
+        | Notice::Bound { .. }
+        | Notice::Status { .. }
+        | Notice::Detail(..)
+        | Notice::Listed { .. }
+        | Notice::NoTasks
+        | Notice::NoOpenTasks
+        | Notice::State { .. }
+        | Notice::NoSuchTask(_)
+        | Notice::NoOpenTask(_)
+        | Notice::BoardUnseen(_)
+        | Notice::MoreNotShown
+        | Notice::Help
+        | Notice::UnknownCommand
+        | Notice::Usage(_) => false,
+    }
+}
+
 pub fn held_line() -> &'static str {
     HELD
 }
@@ -1639,6 +1686,107 @@ mod tests {
         let lines = echo_lines(&[], &[], &unbound);
         assert_eq!(lines[0], "not bound: o/r0#5: no forge list");
         assert_eq!(unbound_line(&unbound[0]), lines[0]);
+    }
+
+    #[test]
+    fn a_notice_that_needs_the_person_warns() {
+        use maknae_client::TaskDetail;
+        let repo = Repo {
+            server: untrusted("github.com"),
+            base: untrusted("o/r"),
+            change: None,
+        };
+        let line = TaskLine {
+            number: 1,
+            state: Some(TaskState::Working),
+            elapsed_secs: 0,
+            running: true,
+        };
+        let detail = TaskDetail {
+            state: TaskState::Working,
+            close: None,
+            elapsed_secs: 0,
+            actions: 0,
+            bound: vec![],
+        };
+        let state = |state| Notice::State { task: 1, state };
+        for (notice, want) in [
+            (Notice::Submitted(1), false),
+            (Notice::StartedBeside(1), false),
+            (Notice::Added(1), false),
+            (Notice::Stopped(1), false),
+            (Notice::Dropped(1), false),
+            (
+                Notice::StoppedAll {
+                    stopped: 1,
+                    dropped: 0,
+                    aborted: 0,
+                },
+                false,
+            ),
+            (Notice::StopAllApplied(true), false),
+            (Notice::StopAllApplied(false), true),
+            (Notice::Bound { repo, reach: None }, false),
+            (
+                Notice::NotBound(Unbound {
+                    subject: Subject::More(1),
+                    reason: Reason::NotListed,
+                }),
+                true,
+            ),
+            (
+                Notice::Status {
+                    task: line,
+                    at_ms: 0,
+                },
+                false,
+            ),
+            (Notice::Detail(1, None), false),
+            (Notice::Detail(1, Some(detail)), false),
+            (
+                Notice::Listed {
+                    task: 1,
+                    state: TaskState::Held,
+                    close: None,
+                },
+                false,
+            ),
+            (Notice::NoTasks, false),
+            (Notice::NoOpenTasks, false),
+            (state(TaskState::Queued), false),
+            (state(TaskState::Working), false),
+            (state(TaskState::Held), true),
+            (state(TaskState::Reported), false),
+            (state(TaskState::Closed), false),
+            (Notice::Held(1), true),
+            (Notice::NoSuchTask(1), false),
+            (Notice::NoOpenTask(Steer::Stop), false),
+            (Notice::Withdrawn, true),
+            (Notice::AgentRemoved, true),
+            (Notice::AgentContained, true),
+            (Notice::ConversationFull, true),
+            (Notice::SignedOutNotSent, true),
+            (Notice::OutcomeUnknown(Sent::Submit), true),
+            (
+                Notice::NotSent {
+                    sent: Sent::Submit,
+                    cause: Cause::Unreachable,
+                },
+                true,
+            ),
+            (Notice::Refused, true),
+            (Notice::ReadFailed(Failure::Unreadable), true),
+            (Notice::Unanswered(1), true),
+            (Notice::UnexpectedAnswer, true),
+            (Notice::BoardUnseen(BoardUnseen::Exact(1)), false),
+            (Notice::SignedOut, true),
+            (Notice::MoreNotShown, false),
+            (Notice::Help, false),
+            (Notice::UnknownCommand, false),
+            (Notice::Usage(Command::Help), false),
+        ] {
+            assert_eq!(warns(&notice), want, "{notice:?}");
+        }
     }
 
     #[test]

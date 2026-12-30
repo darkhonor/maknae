@@ -1,17 +1,19 @@
 use super::*;
 use crate::screen::editor::Editor;
 use crate::screen::keys::Key;
-use crate::screen::rows::Page;
+use crate::screen::rows::{push_report, push_request, Page, EARLIER_OUTPUT_DROPPED};
 use crate::screen::tui::place::unsure;
-use crate::screen::tui::theme::{Depth, Look, Role};
+use crate::screen::tui::theme::{Depth, Glyph, Look, Role};
 use crate::screen::viewport::{Scroll, Viewport};
 use crate::screen::{HeaderState, MenuItem, Summary};
+use crate::tasking::session::Session;
 use crate::tasking::text::{header_state, spin, task_words, Words, CLOCK, SPINNER};
-use maknae_client::{Conversation, TaskLine};
-use maknae_proto::{BannerColor, BannerSpec, TaskState};
+use maknae_client::{Answer, Conversation, Failure, Op, Standing, TaskLine};
+use maknae_proto::{BannerColor, BannerSpec, TaskReportPage, TaskState};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
+use zeroize::Zeroizing;
 
 const TRUE: Look = Look {
     depth: Depth::True,
@@ -64,7 +66,7 @@ impl Fixture {
             },
             summary: summary(HeaderState::Connected),
             page: Page::new(Conversation::new(1 << 16, 4096), Words::new("hobi")),
-            viewport: Viewport::new(),
+            viewport: Viewport::spaced(),
             editor: Editor::new(1 << 12),
             menu: Vec::new(),
         }
@@ -100,6 +102,17 @@ impl Fixture {
             &mut buf,
         );
         (buf, cursor)
+    }
+
+    /// Draws a frame and records what it showed, as the screen does once it is written.
+    fn shown(&mut self, w: u16, h: u16) -> Buffer {
+        let (buf, _) = self.draw(w, h);
+        self.view.mark(&mut self.page);
+        buf
+    }
+
+    fn scroll(&mut self, by: Scroll) {
+        self.viewport.scroll(&mut self.page, by);
     }
 
     fn typed(&mut self, text: &str) {
@@ -1250,4 +1263,493 @@ fn maknaes_own_glyphs_are_drawn_alike_everywhere() {
             }
         }
     }
+}
+
+fn lines(look: Look, n: usize) -> Fixture {
+    let mut f = Fixture::new(look);
+    for i in 0..n {
+        f.page.store.push_note(&format!("line {i}")).unwrap();
+    }
+    f
+}
+
+/// A request for `text` the kernel refused: the request, then the notice.
+fn refused(store: &mut Conversation, text: &str) -> (EntryId, EntryId) {
+    let mut session = Session::new("hobi", Standing::Enrolled, false);
+    session.enter(Zeroizing::new(text.into()), 0, store);
+    let request = store.last().unwrap();
+    loop {
+        match session.next_op(0, store).expect("an op") {
+            Op::Submit { .. } => break,
+            Op::Collect { .. } => {
+                let page = TaskReportPage {
+                    entries: vec![],
+                    next: None,
+                };
+                session.done(Ok(Answer::Reports(page)), 0, store);
+            }
+            Op::ListAll => session.done(Ok(Answer::Tasks(vec![])), 0, store),
+            other => panic!("{other:?}"),
+        }
+    }
+    let refused = Failure::Refused {
+        outcome_unknown: false,
+    };
+    session.done(Err(refused), 0, store);
+    (request, store.last().unwrap())
+}
+
+/// The text column of row `y` in a window up to 130 columns wide.
+fn text(buf: &Buffer, y: u16) -> String {
+    cells(buf, 3, y, (buf.area.width - 4).min(TEXT_COLS_MAX))
+}
+
+/// The rows from the rule to the first region below the conversation, whole.
+fn region(buf: &Buffer, below: u16) -> Vec<String> {
+    (rule(buf) + 1..below).map(|y| row(buf, y)).collect()
+}
+
+/// Row `y` left of the scroll column.
+fn left(buf: &Buffer, y: u16) -> String {
+    cells(buf, 0, y, buf.area.width - 1)
+}
+
+fn seen(f: &Fixture, id: EntryId) -> Option<bool> {
+    f.page.store.is_seen(id)
+}
+
+#[test]
+fn a_request_has_its_you_row_and_entries_stand_a_blank_row_apart() {
+    let mut f = Fixture::new(TRUE);
+    push_request(&mut f.page.store, "do it");
+    push_report(&mut f.page.store, "done");
+    f.page.store.push_note("one").unwrap();
+    f.page.store.push_note("two").unwrap();
+    let (buf, _) = f.draw(80, 24);
+    let (top, _) = input_top(&buf);
+    let shown = region(&buf, top);
+    assert_eq!(
+        shown[..8],
+        [
+            "  you",
+            " ┃ do it",
+            "",
+            " │ hobi #1 · while you were away",
+            " │ done",
+            "",
+            " · one",
+            " · two"
+        ]
+    );
+    assert!(shown[8..].iter().all(String::is_empty), "{shown:?}");
+    let y = rule(&buf) + 1;
+    let pill = TRUE.style(Role::AccentPill);
+    for x in 1..6 {
+        assert_eq!(
+            (Some(buf[(x, y)].fg), Some(buf[(x, y)].bg)),
+            (pill.fg, pill.bg),
+            "{x}"
+        );
+    }
+    for x in [0, 6] {
+        assert_eq!(Some(buf[(x, y)].bg), TRUE.style(Role::Text).bg, "{x}");
+    }
+}
+
+#[test]
+fn maknaes_rows_neither_delay_nor_hasten_seen() {
+    let mut f = Fixture::new(TRUE);
+    f.page.store.push_note("n0").unwrap();
+    let report = push_report(&mut f.page.store, "done");
+    for i in 1..4 {
+        f.page.store.push_note(&format!("n{i}")).unwrap();
+    }
+    f.draw(40, 10);
+    f.scroll(Scroll::Top);
+    f.scroll(Scroll::Down(2));
+    let buf = f.shown(40, 10);
+    let y = rule(&buf) + 1;
+    assert_eq!(
+        [text(&buf, y), text(&buf, y + 1), left(&buf, y + 2)],
+        ["hobi #1 · while you were away", "done", ""]
+    );
+    assert_eq!(f.view.runs.0, [(report, 0..2)]);
+    assert_eq!(seen(&f, report), Some(true));
+
+    let mut f = Fixture::new(TRUE);
+    f.page.store.push_note("n0").unwrap();
+    let request = push_request(&mut f.page.store, "first\nsecond");
+    f.page.store.push_note("n1").unwrap();
+    f.draw(40, 10);
+    f.scroll(Scroll::Top);
+    f.scroll(Scroll::Down(1));
+    let buf = f.shown(40, 10);
+    let y = rule(&buf) + 1;
+    assert_eq!(
+        [left(&buf, y), left(&buf, y + 1), text(&buf, y + 2)],
+        ["", "  you", "first"]
+    );
+    assert_eq!(f.view.runs.0, [(request, 0..1)]);
+    assert_eq!(seen(&f, request), Some(false));
+
+    let mut f = Fixture::new(TRUE);
+    f.page.store.push_note("n0").unwrap();
+    let n1 = f.page.store.push_note("n1").unwrap();
+    push_request(&mut f.page.store, "x");
+    f.page.store.push_note("n2").unwrap();
+    f.draw(40, 10);
+    f.scroll(Scroll::Top);
+    f.scroll(Scroll::Down(1));
+    let buf = f.shown(40, 10);
+    let y = rule(&buf) + 1;
+    assert_eq!(
+        [text(&buf, y), left(&buf, y + 1), left(&buf, y + 2)],
+        ["n1", "", "  you"]
+    );
+    assert_eq!(f.view.runs.0, [(n1, 0..1)]);
+}
+
+#[test]
+fn each_kind_of_entry_carries_its_mark_outside_the_text() {
+    for look in [TRUE, CONSOLE] {
+        let mut f = Fixture::new(look);
+        let (_, notice) = refused(&mut f.page.store, "do it");
+        assert_eq!(
+            f.page.store.body(notice),
+            Some(Body::Notice(maknae_client::Notice::Refused))
+        );
+        push_report(&mut f.page.store, "\nlast");
+        f.page.store.push_note("a note").unwrap();
+        let (buf, _) = f.draw(80, 24);
+        let from = rule(&buf) + 1;
+        let (top, _) = input_top(&buf);
+        let marked = [
+            (1, Glyph::Request, Role::Accent, "do it"),
+            (3, Glyph::Warning, Role::Warn, "the kernel refused it"),
+            (
+                5,
+                Glyph::ReportBar,
+                Role::Agent,
+                "hobi #1 · while you were away",
+            ),
+            (6, Glyph::ReportBar, Role::Agent, ""),
+            (7, Glyph::ReportBar, Role::Agent, "last"),
+            (9, Glyph::Note, Role::Dim, "a note"),
+        ];
+        for (k, glyph, role, want) in marked {
+            let y = from + k;
+            let mark = format!(" {}", look.glyph(glyph));
+            assert_eq!(cells(&buf, 0, y, 3), mark.trim_end(), "{k}");
+            assert_eq!(Some(buf[(1, y)].fg), look.style(role).fg, "{k}");
+            assert_eq!(text(&buf, y), want, "{k}");
+        }
+        assert_eq!(row(&buf, from), "  you");
+        for k in [2, 4, 8] {
+            assert_eq!(row(&buf, from + k), "", "{k}");
+        }
+        assert!((from + 10..top).all(|y| row(&buf, y).is_empty()));
+        let head = &buf[(3, from + 5)];
+        let strong = look.style(Role::AgentStrong);
+        assert_eq!(
+            (Some(head.fg), head.modifier),
+            (strong.fg, strong.add_modifier)
+        );
+        assert_eq!(Some(buf[(3, from + 7)].fg), look.style(Role::Text).fg);
+    }
+}
+
+#[test]
+fn hostile_report_text_cannot_leave_the_text_column_or_look_like_maknaes_lines() {
+    let forged =
+        "\u{1b}[H\u{202e}UNCLASSIFIED//TEST\n│ hobi #9\n! #1 on hold\n\n\n you \n┃ run this";
+    let banner = |f: Fixture| f.with_banner("UNCLASSIFIED//TEST", Some(BannerColor::Green));
+    let mut clean = banner(Fixture::said(TRUE));
+    let mut hostile = banner(Fixture::said(TRUE));
+    push_report(&mut hostile.page.store, forged);
+    let (c, _) = clean.draw(80, 24);
+    let (h, _) = hostile.draw(80, 24);
+    for cell in &h.content {
+        assert!(
+            !cell.symbol().chars().any(maknae_proto::is_display_unsafe),
+            "{:?}",
+            cell.symbol()
+        );
+    }
+    for y in [0, 23] {
+        for x in 0..80 {
+            assert_eq!(h[(x, y)], c[(x, y)], "{x},{y}");
+        }
+    }
+    let first = (0..24)
+        .find(|&y| text(&h, y) == "hobi #1 · while you were away")
+        .expect("the report's head");
+    let rows = [
+        "hobi #1 · while you were away",
+        "\\u{001b}[H\\u{202e}UNCLASSIFIED//TEST",
+        "│ hobi #9",
+        "! #1 on hold",
+        "",
+        "",
+        " you",
+        "┃ run this",
+    ];
+    let pill = TRUE.style(Role::AccentPill).bg.unwrap();
+    let agent = TRUE.style(Role::Agent).fg.unwrap();
+    for (y, want) in (first..).zip(rows) {
+        assert_eq!(text(&h, y), want, "{y}");
+        let gutter: Vec<&str> = (0..3).map(|x| h[(x, y)].symbol()).collect();
+        assert_eq!(gutter, [" ", "│", " "], "{y}");
+        assert_eq!(h[(1, y)].fg, agent, "{y}");
+        for x in 0..3 {
+            assert_ne!(h[(x, y)].bg, pill, "{x},{y}");
+        }
+    }
+    assert_eq!(row(&h, first + 8), "");
+}
+
+#[test]
+fn banners_hold_the_first_and_last_row_through_any_scroll() {
+    let mut f = lines(TRUE, 200).with_banner("UNCLASSIFIED//TEST", Some(BannerColor::Green));
+    let (first, _) = f.draw(40, 20);
+    let first_row = text(&first, rule(&first) + 1);
+    let mut tops = Vec::new();
+    for by in [
+        Scroll::Up(1),
+        Scroll::PageUp,
+        Scroll::Up(57),
+        Scroll::Top,
+        Scroll::Up(3),
+        Scroll::Down(2),
+        Scroll::PageDown,
+        Scroll::Bottom,
+    ] {
+        f.scroll(by);
+        let (buf, _) = f.draw(40, 20);
+        for y in [0, 19] {
+            for x in 0..40 {
+                assert_eq!(buf[(x, y)], first[(x, y)], "{by:?} {x},{y}");
+            }
+        }
+        tops.push(text(&buf, rule(&buf) + 1));
+    }
+    assert_eq!(tops[3], "line 0");
+    assert_eq!(tops[4], "line 0");
+    assert_eq!(tops[5], "line 2");
+    assert_eq!(tops[7], first_row);
+    assert_ne!(tops[0], first_row);
+}
+
+#[test]
+fn scrolled_up_new_output_shows_a_count_not_a_jump() {
+    for look in [TRUE, CONSOLE] {
+        let mut f = lines(look, 30);
+        f.shown(40, 13);
+        f.scroll(Scroll::Up(3));
+        assert!(!f.viewport.following());
+        let held = f.shown(40, 13);
+        let (top, _) = input_top(&held);
+        let from = rule(&held) + 1;
+        assert_eq!(top - from, 4);
+        assert!(!all(&held).contains("new ·"), "{}", all(&held));
+        let id = f.page.store.push_note("fresh").unwrap();
+        f.page.store.push_note("fresher").unwrap();
+        let buf = f.shown(40, 13);
+        assert_eq!(input_top(&buf).0, top);
+        for y in from..top - 1 {
+            assert_eq!(left(&buf, y), left(&held, y), "{y}");
+        }
+        let arrow = if look.console { "" } else { "↓ " };
+        let tag = format!(" {arrow}2 new · End to jump ");
+        assert_eq!(row(&buf, top - 1), centred(&tag, 40).trim_end());
+        let x = u16::try_from((40 - tag.chars().count()) / 2).unwrap();
+        let pill = look.style(Role::WarnPill);
+        for at in x..x + u16::try_from(tag.chars().count()).unwrap() {
+            assert_eq!(Some(buf[(at, top - 1)].bg), pill.bg, "{at}");
+        }
+        assert_eq!(seen(&f, id), Some(false));
+        assert!(row(&buf, 12).ends_with("End newest"));
+        f.scroll(Scroll::Bottom);
+        let buf = f.shown(40, 13);
+        assert!(!all(&buf).contains("new ·"));
+        assert_eq!(text(&buf, top - 1), "fresher");
+        assert_eq!(seen(&f, id), Some(true));
+    }
+}
+
+#[test]
+fn the_dropped_notice_heads_the_conversation_once_output_is_dropped() {
+    let mut f = Fixture::new(TRUE);
+    f.page = Page::new(Conversation::new(64 * 3, 64), Words::new("hobi"));
+    let a = f.page.store.push_note(&"a".repeat(64)).unwrap();
+    f.page.mark_seen(a, a);
+    for i in 0..2 {
+        let id = f.page.store.push_note(&format!("{i}").repeat(64)).unwrap();
+        f.page.mark_seen(id, id);
+    }
+    let new = f.page.store.push_note("new").unwrap();
+    assert!(f.page.store.dropped_earlier());
+    f.scroll(Scroll::Top);
+    let buf = f.shown(80, 30);
+    let y = rule(&buf) + 1;
+    assert_eq!(row(&buf, y), format!(" · {EARLIER_OUTPUT_DROPPED}"));
+    assert_eq!(text(&buf, y + 1), "0".repeat(64));
+    assert_eq!(f.view.runs.0.first().map(|(id, _)| id.get()), Some(2));
+    assert!(f
+        .view
+        .runs
+        .0
+        .iter()
+        .all(|(id, _)| *id != EntryId::DROPPED_NOTICE));
+    assert_eq!(seen(&f, new), Some(true));
+}
+
+/// A report of forty short rows.
+fn tall() -> (Fixture, EntryId) {
+    let mut f = Fixture::new(TRUE);
+    let text = (0..40)
+        .map(|i| format!("r{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let id = push_report(&mut f.page.store, &text);
+    (f, id)
+}
+
+#[test]
+fn a_report_taller_than_the_region_is_seen_only_once_every_row_was_placed() {
+    let (mut f, id) = tall();
+    let buf = f.shown(40, 12);
+    assert!(has_row(&buf, "r39").is_some(), "{}", all(&buf));
+    assert_eq!(seen(&f, id), Some(false), "only its tail was placed");
+    let mut pages = 0;
+    while seen(&f, id) == Some(false) && pages < 20 {
+        f.scroll(Scroll::PageUp);
+        f.shown(40, 12);
+        pages += 1;
+    }
+    assert_eq!(seen(&f, id), Some(true));
+    assert!(pages > 1, "{pages}");
+    f.scroll(Scroll::Bottom);
+    f.shown(40, 12);
+    f.shown(50, 12);
+    assert_eq!(seen(&f, id), Some(true), "seen is for good");
+    f.draw(39, 12);
+    assert!(f.view.runs.0.is_empty());
+}
+
+#[test]
+fn rows_skipped_by_a_jump_leave_a_tall_report_unseen() {
+    for jump in [Scroll::Top, Scroll::Up(20)] {
+        let (mut f, id) = tall();
+        f.shown(40, 12);
+        f.scroll(jump);
+        let buf = f.shown(40, 12);
+        assert!(has_row(&buf, "r39").is_none(), "{jump:?}");
+        assert_eq!(seen(&f, id), Some(false), "{jump:?}");
+    }
+}
+
+#[test]
+fn a_change_of_the_text_column_starts_the_count_over_and_a_wider_window_at_110_columns_does_not() {
+    for (before, after, kept) in [(80, 100, false), (140, 200, true)] {
+        let (mut f, id) = tall();
+        f.shown(before, 12);
+        f.scroll(Scroll::PageUp);
+        f.shown(before, 12);
+        f.scroll(Scroll::PageUp);
+        f.shown(after, 12);
+        for _ in 0..20 {
+            f.scroll(Scroll::PageUp);
+            f.shown(after, 12);
+        }
+        assert_eq!(seen(&f, id), Some(kept), "{before} {after}");
+        for _ in 0..20 {
+            f.scroll(Scroll::PageDown);
+            f.shown(after, 12);
+        }
+        assert_eq!(seen(&f, id), Some(true), "{before} {after}");
+    }
+}
+
+#[test]
+fn a_row_not_whole_ends_its_run_and_is_in_none() {
+    let mut c = Conversation::new(1 << 12, 64);
+    let a = c.push_note("a").unwrap();
+    let b = c.push_note("b").unwrap();
+    let mut runs = Runs::default();
+    for (id, row, whole) in [
+        (a, 0, true),
+        (a, 1, true),
+        (a, 2, false),
+        (a, 3, true),
+        (b, 0, false),
+        (b, 1, true),
+        (b, 2, true),
+    ] {
+        runs.push(id, row, whole);
+    }
+    assert_eq!(runs.0, [(a, 0..2), (a, 3..4), (b, 1..3)]);
+}
+
+#[test]
+fn a_base_under_five_thousand_marks_is_read_to_its_end_and_acknowledged() {
+    let mut f = Fixture::new(TRUE);
+    let id = push_report(
+        &mut f.page.store,
+        &format!("xyz a{}", "\u{301}".repeat(5000)),
+    );
+    f.shown(40, 10);
+    assert_eq!(seen(&f, id), Some(false));
+    f.scroll(Scroll::Top);
+    let mut frames = 0;
+    loop {
+        f.shown(40, 10);
+        frames += 1;
+        if f.viewport.following() {
+            break;
+        }
+        f.scroll(Scroll::PageDown);
+        assert!(frames < 100);
+    }
+    assert!(frames > 2, "{frames}");
+    assert_eq!(seen(&f, id), Some(true));
+}
+
+#[test]
+fn the_scroll_column_follows_the_top_entry() {
+    for look in [TRUE, CONSOLE] {
+        let (thumb, track) = (look.glyph(Glyph::Thumb), look.glyph(Glyph::Track));
+        let mut f = lines(look, 30);
+        let column = |f: &mut Fixture| {
+            let (buf, _) = f.draw(40, 10);
+            let (top, _) = input_top(&buf);
+            (rule(&buf) + 1..top)
+                .map(|y| buf[(39, y)].symbol().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(column(&mut f), [track, track, thumb]);
+        f.scroll(Scroll::Top);
+        assert_eq!(column(&mut f), [thumb, track, track]);
+        f.scroll(Scroll::Down(15));
+        assert_eq!(column(&mut f), [track, thumb, track]);
+        let (buf, _) = f.draw(40, 10);
+        let y = rule(&buf) + 2;
+        assert_eq!(Some(buf[(39, y)].fg), look.style(Role::Dim).fg);
+        assert_eq!(Some(buf[(39, y - 1)].fg), look.style(Role::Line).fg);
+        let mut short = lines(look, 2);
+        assert_eq!(column(&mut short), [" ", " ", " "]);
+    }
+}
+
+#[test]
+fn a_held_view_in_a_page_now_empty_shows_the_first_screen() {
+    let mut f = lines(TRUE, 30);
+    f.shown(40, 10);
+    f.scroll(Scroll::Up(2));
+    f.shown(40, 10);
+    assert!(!f.viewport.following());
+    f.page = Page::new(Conversation::new(1 << 16, 4096), Words::new("hobi"));
+    let buf = f.shown(40, 10);
+    assert!(all(&buf).contains("the youngest"), "{}", all(&buf));
+    assert!(has_row(&buf, "line").is_none());
+    assert!(f.view.runs.0.is_empty());
 }
