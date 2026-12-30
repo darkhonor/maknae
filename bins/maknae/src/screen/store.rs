@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn the_cap_holds_a_maximal_report_and_a_maximal_request_at_the_worst_expansion() {
-        let ceiling = maknae_config::PROMPT_MAX_CEILING;
+        let ceiling = 16_777_216;
         let cap = conversation_cap(ceiling);
         let blocks = cap / BLOCK_BYTES;
         assert_eq!(cap % BLOCK_BYTES, 0);
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn one_maximal_hostile_report_fits_the_cap() {
-        let ceiling = maknae_config::PROMPT_MAX_CEILING;
+        let ceiling = 16_777_216;
         let mut c = Conversation::for_prompt_ceiling(ceiling);
         assert_eq!(c.block_count(), 0);
         let req = c.push_request(None, "do the thing").unwrap();

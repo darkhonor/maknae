@@ -2466,7 +2466,11 @@ mod tests {
         print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
         assert_eq!(printed, None);
         conv.push_note("one").unwrap();
-        conv.push_request(None, "mine").unwrap();
+        session::Session::new("hobi", Standing::Enrolled, false).enter(
+            Zeroizing::new("mine".into()),
+            0,
+            &mut conv,
+        );
         conv.push_note("two").unwrap();
         print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
         let three = conv.push_note("three").unwrap();

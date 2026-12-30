@@ -892,10 +892,50 @@ mod tests {
         reach: &[ReachSummary],
         unbound: &[Unbound],
     ) -> Vec<String> {
-        super::super::book::echo(bindings, reach, unbound.to_vec())
-            .iter()
-            .map(notice_line)
-            .collect()
+        use super::super::book::{Answer, Op, Standing};
+        use super::super::session::Session;
+        use crate::screen::rows::shown;
+        use crate::screen::store::Conversation;
+        use maknae_client::Flow;
+        use maknae_proto::{TaskCursor, TaskId, TaskRef, TaskReportPage, TaskView};
+        let mut conv = Conversation::new(1 << 20, 4096);
+        let mut session = Session::new("hobi", Standing::Enrolled, false);
+        let _ = session.next_op(0, &conv);
+        let none = TaskReportPage {
+            entries: vec![],
+            next: None,
+        };
+        session.done(Ok(Answer::Reports(none)), 0, &mut conv);
+        let _ = session.next_op(0, &conv);
+        session.done(Ok(Answer::Tasks(vec![])), 0, &mut conv);
+        session.enter(zeroize::Zeroizing::new("go".into()), 0, &mut conv);
+        assert!(matches!(session.next_op(0, &conv), Some(Op::Submit { .. })));
+        let view = TaskView {
+            task: TaskRef::from_id(&TaskId([1; 16])),
+            agent: "hobi".into(),
+            state: TaskState::Queued,
+            close: None,
+            submitted_secs: 0,
+            elapsed_secs: 0,
+            actions: 0,
+            last_action_secs: None,
+            cursor: TaskCursor::from_seq(1),
+            bindings: bindings.to_vec(),
+            reach: reach.to_vec(),
+        };
+        session.done(Ok(Answer::Submitted(view, unbound.to_vec())), 0, &mut conv);
+        let mut lines: Vec<String> = std::iter::successors(conv.first(), |id| conv.next(*id))
+            .map(|id| {
+                let mut line = String::new();
+                shown(&conv, session.words(), id, &mut |piece| {
+                    line.push_str(piece);
+                    Flow::More
+                });
+                line
+            })
+            .collect();
+        assert_eq!(lines[..2], ["go", "#1 submitted"]);
+        lines.split_off(2)
     }
 
     #[test]

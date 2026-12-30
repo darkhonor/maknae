@@ -1257,11 +1257,7 @@ fn repo(binding: &Binding) -> Repo {
 
 /// One notice per binding the kernel sealed, with its effective reach when the
 /// view carries one per binding, then one per candidate not bound.
-pub(super) fn echo(
-    bindings: &[Binding],
-    reach: &[ReachSummary],
-    unbound: Vec<Unbound>,
-) -> Vec<Notice> {
+fn echo(bindings: &[Binding], reach: &[ReachSummary], unbound: Vec<Unbound>) -> Vec<Notice> {
     let aligned = reach.len() == bindings.len();
     bindings
         .iter()
@@ -1820,5 +1816,159 @@ mod tests {
         act(&mut run, Action::List);
         assert_eq!(run.book.leave(&mut run.conv), Entered::Stay);
         assert_eq!(run.book.leave(&mut run.conv), Entered::Leave);
+    }
+
+    #[test]
+    fn a_tick_is_true_once_a_shown_tasks_line_changes() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![view(1, 1, TaskState::Working)],
+        );
+        assert!(!run.book.tick(100, &mut run.conv));
+        assert!(run.book.tick(1000, &mut run.conv));
+        assert_eq!(run.book.tasks()[0].elapsed_secs, 1);
+    }
+
+    #[test]
+    fn a_waiting_report_that_finds_room_makes_a_tick_true() {
+        let mut run = Run {
+            book: Book::new(Standing::Enrolled, false),
+            conv: Conversation::new(2 * 64, 64),
+            now: 0,
+        };
+        let _ = run.op();
+        run.answer(reports(vec![
+            report(1, 1, &"a".repeat(100), None),
+            report(2, 2, &"b".repeat(40), None),
+        ]));
+        let _ = run.op();
+        run.answer(Ok(Answer::Tasks(vec![])));
+        assert_eq!(run.book.reports_waiting(), 1);
+        assert!(!run.book.tick(run.now, &mut run.conv));
+        run.draw_all();
+        assert!(run.book.tick(run.now, &mut run.conv));
+        assert_eq!(run.book.reports_waiting(), 0);
+        assert_eq!(run.book.notices_waiting(), 0);
+        assert!(run.book.tasks().is_empty());
+    }
+
+    #[test]
+    fn a_reach_list_not_as_long_as_the_bindings_attaches_no_reach() {
+        let binding = |base: &str| {
+            Binding::Git(maknae_proto::GitBinding {
+                server: "github.com".into(),
+                base: base.into(),
+                head: None,
+                change: None,
+            })
+        };
+        let reach = ReachSummary::try_from((0b00011, None)).unwrap();
+        let bindings = [binding("o/r"), binding("o/s"), binding("o/t")];
+        let notices = echo(&bindings, &[reach, reach], vec![]);
+        assert_eq!(notices.len(), 3);
+        for notice in &notices {
+            assert!(
+                matches!(notice, Notice::Bound { reach: None, .. }),
+                "{notice:?}"
+            );
+        }
+        let aligned = echo(&bindings[..2], &[reach, reach], vec![]);
+        assert!(matches!(
+            &aligned[..],
+            [
+                Notice::Bound { reach: Some(_), .. },
+                Notice::Bound { reach: Some(_), .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_steering_request_of_unknown_outcome_is_said_and_never_sent_again() {
+        let steering = [
+            ("tidy", Sent::Submit),
+            ("/add 1 more", Sent::Add(1)),
+            ("/stop 1", Sent::Stop(1)),
+            ("/drop 1", Sent::Drop(1)),
+            ("/stop all", Sent::StopAll),
+        ];
+        for (line, sent) in steering {
+            let mut run = Run::with(
+                Standing::Enrolled,
+                false,
+                vec![],
+                vec![view(1, 1, TaskState::Working)],
+            );
+            run.enter(line);
+            let first = run.op();
+            assert!(
+                matches!(
+                    first,
+                    Op::Submit { .. }
+                        | Op::Add { .. }
+                        | Op::Stop { .. }
+                        | Op::Drop { .. }
+                        | Op::StopAll
+                ),
+                "{line}: {first:?}"
+            );
+            run.answer(Err(REFUSED));
+            let last = run.conv.last().unwrap();
+            assert_eq!(
+                run.conv.body(last),
+                Some(Body::Notice(Notice::OutcomeUnknown(sent))),
+                "{line}"
+            );
+            for _ in 0..4 {
+                run.now += COLLECT_IDLE_MS;
+                while let Some(op) = run.book.next_op(run.now, &run.conv) {
+                    match op {
+                        Op::Poll { .. } => {
+                            run.answer(page(vec![view(1, 1, TaskState::Working)], None))
+                        }
+                        Op::Collect { .. } => run.answer(reports(vec![])),
+                        Op::ListAll => {
+                            run.answer(Ok(Answer::Tasks(vec![view(1, 1, TaskState::Working)])))
+                        }
+                        other => panic!("{line}: {other:?} was handed out again"),
+                    }
+                }
+            }
+            assert_eq!(run.book.not_taken(), 1, "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_submit_of_unknown_outcome_adopts_the_task_a_poll_finds() {
+        for (line, adopted) in [
+            ("tidy", true),
+            ("/add 1 more", false),
+            ("/stop 1", false),
+            ("/drop 1", false),
+            ("/stop all", false),
+        ] {
+            let mut run = Run::with(
+                Standing::Enrolled,
+                false,
+                vec![],
+                vec![view(1, 1, TaskState::Working)],
+            );
+            run.enter(line);
+            let _ = run.op();
+            run.answer(Err(REFUSED));
+            match run.op() {
+                Op::Poll { .. } => run.answer(page(
+                    vec![
+                        view(1, 1, TaskState::Working),
+                        view(2, 2, TaskState::Working),
+                    ],
+                    None,
+                )),
+                other => panic!("{line}: expected a re-read, got {other:?}"),
+            }
+            assert_eq!(run.book.tasks.len(), 2, "{line}");
+            assert_eq!(run.book.tasks[1].mine, adopted, "{line}");
+        }
     }
 }

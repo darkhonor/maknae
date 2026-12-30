@@ -193,3 +193,45 @@ impl Session {
         self.book.hurry();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_proto::{TaskCursor, TaskId, TaskRef, TaskReportPage, TaskState, TaskView};
+
+    fn session_with(state: TaskState) -> (Session, Conversation) {
+        let mut conv = Conversation::new(1 << 20, 4096);
+        let mut session = Session::new("hobi", Standing::Enrolled, false);
+        let _ = session.next_op(0, &conv);
+        let none = TaskReportPage {
+            entries: vec![],
+            next: None,
+        };
+        session.done(Ok(Answer::Reports(none)), 0, &mut conv);
+        let _ = session.next_op(0, &conv);
+        let view = TaskView {
+            task: TaskRef::from_id(&TaskId([1; 16])),
+            agent: "hobi".into(),
+            state,
+            close: None,
+            submitted_secs: 0,
+            elapsed_secs: 0,
+            actions: 0,
+            last_action_secs: None,
+            cursor: TaskCursor::from_seq(1),
+            bindings: vec![],
+            reach: vec![],
+        };
+        session.done(Ok(Answer::Tasks(vec![view])), 0, &mut conv);
+        (session, conv)
+    }
+
+    #[test]
+    fn a_tick_with_only_a_held_task_is_false_though_the_spinner_would_turn() {
+        let (mut session, mut conv) = session_with(TaskState::Held);
+        assert_eq!(session.status(), ["· #1 held 0:00"]);
+        assert!(!session.tick(SPIN_MS, &mut conv));
+        let (mut session, mut conv) = session_with(TaskState::Working);
+        assert!(session.tick(SPIN_MS, &mut conv));
+    }
+}
