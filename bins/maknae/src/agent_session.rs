@@ -3,15 +3,15 @@
 //! to the kernel's tasker verbs. What the session decides is
 //! `crate::tasking::book::Book`'s.
 use crate::screen::plain::{Line, Lines};
-use crate::screen::rows::shown;
+use crate::screen::rows::{shown, Page};
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
-use crate::screen::store::{Conversation, EntryId, EntryKind};
+use crate::screen::store::{Body, Conversation, EntryId};
 use crate::screen::term::{both_terminals, Session, TermError};
 use crate::screen::{Commands, HeaderLine, MenuItem};
 use crate::stderr::errln;
 use crate::tasking::book::{Answer, Entered, Failure, Op, Standing};
 use crate::tasking::session;
-use crate::tasking::text;
+use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
 use maknae_client::{alloc_of, Alloc, Flow, Untrusted};
@@ -801,7 +801,8 @@ async fn full_screen<T: Tasker, L: Leaf, S: TokenSupply>(
         ops: op_tx,
         start,
     };
-    let driver = match Driver::new(enter, screen, event_rx, banner, conversation, input_cap) {
+    let page = Page::new(conversation, screen.book.words().clone());
+    let driver = match Driver::new(enter, screen, event_rx, banner, page, input_cap) {
         Ok(driver) => driver,
         Err(e) => {
             errln!("maknae: {e}");
@@ -839,6 +840,7 @@ fn screen_end(result: Result<Exit, TermError>, stopped: bool) -> End {
 /// counts it seen.
 fn print_new(
     conv: &mut Conversation,
+    words: &Words,
     printed: &mut Option<EntryId>,
     lines: &mut Lines,
 ) -> Result<(), TermError> {
@@ -847,8 +849,8 @@ fn print_new(
         _ => conv.first(),
     };
     while let Some(id) = at {
-        if conv.kind(id) != Some(EntryKind::Request) {
-            let (entry, _) = entry_text(conv, id);
+        if !matches!(conv.body(id), Some(Body::Request { .. })) {
+            let (entry, _) = entry_text(conv, words, id);
             lines.write_line(&entry)?;
         }
         conv.seen(id, id);
@@ -860,15 +862,15 @@ fn print_new(
 
 /// The text entry `id` shows, in one zeroizing buffer allocated at its length,
 /// and where it was allocated.
-fn entry_text(conv: &Conversation, id: EntryId) -> (Zeroizing<String>, Alloc) {
+fn entry_text(conv: &Conversation, words: &Words, id: EntryId) -> (Zeroizing<String>, Alloc) {
     let mut len = 0;
-    shown(conv, id, &mut |piece| {
+    shown(conv, words, id, &mut |piece| {
         len += piece.len();
         Flow::More
     });
     let mut text = Zeroizing::new(String::with_capacity(len));
     let at = alloc_of(&text, text.capacity());
-    shown(conv, id, &mut |piece| {
+    shown(conv, words, id, &mut |piece| {
         text.push_str(piece);
         Flow::More
     });
@@ -950,7 +952,8 @@ async fn plain_lines<T: Tasker, L: Leaf, S: TokenSupply>(
     loop {
         let now = ms(start);
         pump(book, &op_tx, now, &mut conv);
-        let shown = print_new(&mut conv, &mut printed, lines).and_then(|()| said.say(book, lines));
+        let shown = print_new(&mut conv, book.words(), &mut printed, lines)
+            .and_then(|()| said.say(book, lines));
         if let Err(e) = shown {
             errln!("maknae: {e}");
             return End::Failed;
@@ -2460,24 +2463,24 @@ mod tests {
         let mut lines = io.lines();
         let mut conv = Conversation::new(64 * 2, 64);
         let mut printed = None;
-        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
         assert_eq!(printed, None);
-        conv.push(EntryKind::Notice, "one").unwrap();
-        conv.push(EntryKind::Request, "mine").unwrap();
-        conv.push(EntryKind::Notice, "two").unwrap();
-        print_new(&mut conv, &mut printed, &mut lines).unwrap();
-        let three = conv.push(EntryKind::Notice, "three").unwrap();
-        print_new(&mut conv, &mut printed, &mut lines).unwrap();
-        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        conv.push_note("one").unwrap();
+        conv.push_request(None, "mine").unwrap();
+        conv.push_note("two").unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
+        let three = conv.push_note("three").unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
         assert_eq!(printed, Some(three));
-        conv.push(EntryKind::Notice, &"a".repeat(60)).unwrap();
-        let b = conv.push(EntryKind::Notice, &"b".repeat(100)).unwrap();
+        conv.push_note(&"a".repeat(60)).unwrap();
+        let b = conv.push_note(&"b".repeat(100)).unwrap();
         assert_eq!(
             conv.first(),
             Some(b),
             "the printed entry and the next are gone"
         );
-        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
         drop(lines);
         assert_eq!(
             io.output(),
@@ -2490,10 +2493,8 @@ mod tests {
     #[test]
     fn a_printed_entry_never_grows() {
         let mut conv = Conversation::new(1 << 16, 64);
-        let id = conv
-            .push(EntryKind::Report, &"report text ✓ ".repeat(20))
-            .unwrap();
-        let (entry, at) = entry_text(&conv, id);
+        let id = conv.push_note(&"report text ✓ ".repeat(20)).unwrap();
+        let (entry, at) = entry_text(&conv, &Words::new("hobi"), id);
         assert_eq!(maknae_client::alloc_of(&entry, entry.capacity()), at);
         assert_eq!(entry.as_str(), "report text ✓ ".repeat(20));
     }

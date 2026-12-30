@@ -3,7 +3,7 @@ use crate::screen::editor::{EditOutcome, Editor};
 use crate::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
 use crate::screen::keys::{Decoder, Key};
 use crate::screen::rows::Page;
-use crate::screen::store::{Conversation, EntryKind};
+use crate::screen::store::Conversation;
 use crate::screen::Commands;
 use maknae_proto::BannerSpec;
 use nix::errno::Errno;
@@ -124,7 +124,7 @@ impl<C: Caller> Driver<C> {
         caller: C,
         events: mpsc::Receiver<C::Event>,
         banner: Option<BannerSpec>,
-        conversation: Conversation,
+        conversation: Page,
         input_cap: usize,
     ) -> Result<Self, TermError> {
         let signals = Signals::register()?;
@@ -139,7 +139,7 @@ impl<C: Caller> Driver<C> {
             caller,
             events: Some(events),
             banner,
-            conversation: Page::new(conversation),
+            conversation,
             viewport: Viewport::new(),
             editor: Editor::new(input_cap),
             size,
@@ -268,7 +268,7 @@ impl<C: Caller> Driver<C> {
         if self.session.suspend()? {
             self.enter_owed = true;
         } else {
-            let _ = self.conversation.store.push(EntryKind::Notice, NO_SUSPEND);
+            let _ = self.conversation.store.push_note(NO_SUSPEND);
         }
         self.resize(true)
     }
@@ -344,7 +344,7 @@ impl<C: Caller> Driver<C> {
                     "the request is at its limit of {} bytes",
                     self.editor.capacity()
                 );
-                let _ = self.conversation.store.push(EntryKind::Notice, &notice);
+                let _ = self.conversation.store.push_note(&notice);
                 self.dirty = true;
                 None
             }
@@ -571,6 +571,7 @@ mod tests {
     use crate::screen::term::{ENTER, LEAVE};
     use crate::screen::testing::{modes, one_session, pty, Mode, Pty, FRAME_END, WAIT};
     use crate::screen::{HeaderLine, MenuItem};
+    use crate::tasking::text::Words;
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
     use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
@@ -672,7 +673,7 @@ mod tests {
                 caller,
                 rx,
                 None,
-                Conversation::new(1 << 20, 64 * 1024),
+                Page::new(Conversation::new(1 << 20, 64 * 1024), Words::new("hobi")),
                 4096,
             )
             .map_err(|e| e.to_string())?;

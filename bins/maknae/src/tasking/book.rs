@@ -1,6 +1,6 @@
 use super::commands::{parse, Parsed};
 use super::text::{self, Unknown};
-use crate::screen::store::{Conversation, EntryId, EntryKind};
+use crate::screen::store::{Conversation, EntryId, NOTICE_BYTES};
 use crate::screen::HeaderLine;
 use maknae_client::{joined, Alloc, Unbound, Untrusted};
 use maknae_proto::{
@@ -307,11 +307,6 @@ impl Book {
         }
     }
 
-    /// The agent's name, made safe to display.
-    pub fn agent(&self) -> &str {
-        &self.agent
-    }
-
     pub fn status(&self) -> &[String] {
         &self.status
     }
@@ -462,7 +457,7 @@ impl Book {
             Parsed::Request => {
                 if let Some(refusal) = self.refuse_tasking() {
                     self.refuse(conv, &refusal);
-                } else if conv.push(EntryKind::Request, &line).is_err() {
+                } else if conv.push_request(None, &line).is_err() {
                     self.refuse(conv, text::CONVERSATION_FULL);
                 } else {
                     let text = SecretText::from(line);
@@ -569,7 +564,7 @@ impl Book {
         let Some((n, task)) = self.target(number, conv, "add to") else {
             return;
         };
-        if conv.push(EntryKind::Request, line).is_err() {
+        if conv.push_request(Some(n), line).is_err() {
             return self.refuse(conv, text::CONVERSATION_FULL);
         }
         let (copy, _) = add_copy(add);
@@ -901,20 +896,18 @@ impl Book {
                 return;
             };
             let report = &front.report;
-            let mut head = format!("{} #{n}", self.agent);
-            if away {
-                head.push_str(" · ");
-                head.push_str(text::AWAY);
-            }
-            let body: &str = match report.close {
-                Some(close) => text::close_line(close),
-                None => report.text.expose(),
+            let charge = match report.close {
+                Some(_) => NOTICE_BYTES,
+                None => report.text.expose().len(),
             };
-            if conv.would_drop_unseen(head.len() + 1 + body.len()) {
+            if conv.would_drop_unseen(charge) {
                 return;
             }
-            let (entry, _) = report_entry(&head, body);
-            let Ok(id) = conv.push(EntryKind::Report, &entry) else {
+            let pushed = match report.close {
+                Some(close) => conv.push_closed(n, away, close),
+                None => conv.push_report(n, away, report.text.expose()),
+            };
+            let Ok(id) = pushed else {
                 return;
             };
             let Some(Held { report, .. }) = self.held.pop_front() else {
@@ -1087,7 +1080,7 @@ impl Book {
         self.place(now, conv);
         let mut said = false;
         while let Some(line) = self.unsaid.front() {
-            if conv.push(EntryKind::Notice, line).is_err() {
+            if conv.push_note(line).is_err() {
                 break;
             }
             self.unsaid.pop_front();
@@ -1141,7 +1134,7 @@ impl Book {
 
     /// A notice the conversation has no room for now is kept and said later.
     fn say(&mut self, conv: &mut Conversation, line: &str) {
-        if !self.unsaid.is_empty() || conv.push(EntryKind::Notice, line).is_err() {
+        if !self.unsaid.is_empty() || conv.push_note(line).is_err() {
             self.defer(line);
         }
     }
@@ -1222,10 +1215,6 @@ fn add_copy(add: &str) -> (Zeroizing<String>, Alloc) {
     joined(add.len(), &[add])
 }
 
-fn report_entry(head: &str, body: &str) -> (Zeroizing<String>, Alloc) {
-    joined(head.len() + 1 + body.len(), &[head, "\n", body])
-}
-
 fn read_failure(e: &Failure) -> String {
     match e {
         Failure::Refused { .. } => "the kernel refused it".into(),
@@ -1250,6 +1239,7 @@ fn reason(why: &Untrusted) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::store::Body;
     use maknae_client::alloc_of;
     use maknae_proto::{TaskClose, TaskId};
 
@@ -1437,16 +1427,6 @@ mod tests {
     }
 
     #[test]
-    fn a_report_entry_never_grows() {
-        let (entry, at) = report_entry("hobi #1 · while you were away", "done ✓\nnext");
-        assert_eq!(alloc_of(&entry, entry.capacity()), at);
-        assert_eq!(
-            entry.as_str(),
-            "hobi #1 · while you were away\ndone ✓\nnext"
-        );
-    }
-
-    #[test]
     fn deferred_notices_past_the_bound_fold_into_one_line() {
         let mut run = full_run();
         let cap = run.book.unsaid.capacity();
@@ -1540,5 +1520,25 @@ mod tests {
         run.draw_all();
         run.book.tick(run.now, &mut run.conv);
         assert!(run.book.unsaid.is_empty());
+    }
+
+    #[test]
+    fn a_closing_report_stores_none_of_the_agents_text() {
+        let run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![report(1, 1, "sentinel-885-close", Some(TaskClose::Stopped))],
+            vec![],
+        );
+        let last = run.conv.last().unwrap();
+        assert_eq!(
+            run.conv.body(last),
+            Some(Body::Closed {
+                task: 1,
+                away: true,
+                close: TaskClose::Stopped
+            })
+        );
+        assert_eq!(run.conv.text_len(last), 0);
     }
 }

@@ -5,7 +5,7 @@ use super::book::{
 use super::session::Session;
 use super::text::{self, Unknown};
 use crate::screen::rows::{shown, Page};
-use crate::screen::store::{Conversation, EntryKind};
+use crate::screen::store::{Body, Conversation};
 use maknae_client::{Flow, Unbound};
 use maknae_proto::{
     AgentStanding, SecretText, TaskClose, TaskCursor, TaskId, TaskPage, TaskRef, TaskReportPage,
@@ -148,7 +148,7 @@ impl Run {
         std::iter::successors(self.conv.first(), |id| self.conv.next(*id))
             .map(|id| {
                 let mut text = String::new();
-                shown(&self.conv, id, &mut |piece| {
+                shown(&self.conv, self.book.words(), id, &mut |piece| {
                     text.push_str(piece);
                     Flow::More
                 });
@@ -569,8 +569,12 @@ fn a_close_is_rendered_from_the_field_never_the_text() {
     assert_eq!(texts[texts.len() - 2], "hobi #1\nstopped at your request");
     assert_eq!(texts[texts.len() - 1], "hobi #2\ndropped");
     assert_eq!(
-        run.conv.kind(run.conv.last().unwrap()),
-        Some(EntryKind::Report)
+        run.conv.body(run.conv.last().unwrap()),
+        Some(Body::Closed {
+            task: 2,
+            away: false,
+            close: TaskClose::Dropped
+        })
     );
     assert!(run.book.status().is_empty(), "both left the indicators");
 }
@@ -630,7 +634,10 @@ fn collect_stays_paused_while_a_tall_report_is_only_partly_drawn() {
     ]));
     let _ = run.op();
     run.answer(Ok(Answer::Tasks(vec![])));
-    let mut page = Page::new(std::mem::replace(&mut run.conv, Conversation::new(0, 0)));
+    let mut page = Page::new(
+        std::mem::replace(&mut run.conv, Conversation::new(0, 0)),
+        run.book.words().clone(),
+    );
     let first = page.store.first().unwrap();
     let rows = page.item_rows(first, 10);
     page.mark_rows(first, 10, 1..rows);
@@ -1528,7 +1535,7 @@ fn a_last_page_of_reports_asks_for_no_more_at_once() {
 
 #[test]
 fn a_report_waits_while_its_worst_case_size_would_push_out_an_unseen_one() {
-    for (body, shown) in [(114, 2), (115, 1)] {
+    for (body, shown) in [(130, 2), (131, 1)] {
         let mut run = Run::new(Standing::Enrolled);
         run.conv = Conversation::new(3 * 64, 64);
         run.now = COLLECT_IDLE_MS;

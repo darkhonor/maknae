@@ -1,7 +1,10 @@
 use maknae_client::{Escaper, FixedText, Flow, Full};
+use maknae_proto::TaskClose;
 use std::collections::VecDeque;
 
 pub const BLOCK_BYTES: usize = 64 * 1024;
+/// What a close or a notice is charged in the conversation, beside any text it carries.
+pub const NOTICE_BYTES: usize = 64;
 /// How many times a maximal prompt the cap holds for each of a report and a request.
 pub const CAP_FACTOR: usize = 8;
 const CHAR_BYTES_MAX: usize = char::MAX.len_utf8();
@@ -22,28 +25,48 @@ fn blocks_for(bytes: usize, block_bytes: usize) -> usize {
     bytes.div_ceil(block_bytes - (CHAR_BYTES_MAX - 1))
 }
 
-/// Calls `each` with the runs of `text` written into one block each, filling
-/// `room` first and then blocks of `block_bytes`, never splitting a character;
-/// `true` marks a run that starts a new block.
+const ZEROS: &str = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// What an entry puts in the blocks: its text, or bytes reserved for an entry with none.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    Text(&'a str),
+    Reserve(usize),
+}
+
+impl Content<'_> {
+    fn len(self) -> usize {
+        match self {
+            Content::Text(text) => text.len(),
+            Content::Reserve(bytes) => bytes,
+        }
+    }
+}
+
+/// Calls `each` with the runs of `content` written into one block each,
+/// filling `room` first and then blocks of `block_bytes`, never splitting a
+/// character; `true` marks a run that starts a new block.
 fn split(
-    text: &str,
+    content: Content<'_>,
     mut room: usize,
     block_bytes: usize,
     mut each: impl FnMut(bool, &str) -> Result<(), Full>,
 ) -> Result<(), Full> {
-    let mut rest = text;
-    let mut fresh = false;
-    while !rest.is_empty() {
-        let fit = rest.floor_char_boundary(room);
-        if fit == 0 {
+    let (mut at, mut fresh) = (0, false);
+    while at < content.len() {
+        let run = match content {
+            Content::Text(text) => &text[at..at + text[at..].floor_char_boundary(room)],
+            Content::Reserve(bytes) => &ZEROS[..room.min(bytes - at).min(ZEROS.len())],
+        };
+        if run.is_empty() {
             room = block_bytes;
             fresh = true;
             continue;
         }
-        each(fresh, &rest[..fit])?;
+        each(fresh, run)?;
         fresh = false;
-        room -= fit;
-        rest = &rest[fit..];
+        room -= run.len();
+        at += run.len();
     }
     Ok(())
 }
@@ -58,23 +81,38 @@ impl EntryId {
     pub fn get(self) -> u64 {
         self.0
     }
-
-    #[cfg(test)]
-    pub(crate) fn nth(n: u64) -> EntryId {
-        EntryId(n)
-    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EntryKind {
-    Request,
-    Report,
-    Notice,
+/// What an entry is. Only a request, a report and a note have text.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Body {
+    /// What the person entered; `add_to` names the task it adds to.
+    Request { add_to: Option<u32> },
+    /// The agent's report.
+    Report { task: u32, away: bool },
+    /// The kernel's close of a task; the agent's text is never kept.
+    Closed {
+        task: u32,
+        away: bool,
+        close: TaskClose,
+    },
+    /// A line the front end wrote.
+    Note,
+}
+
+impl Body {
+    /// An entry the conversation may not drop before it is seen.
+    fn kept_until_seen(&self) -> bool {
+        match self {
+            Body::Report { .. } | Body::Closed { .. } => true,
+            Body::Request { .. } | Body::Note => false,
+        }
+    }
 }
 
 struct Entry {
     id: EntryId,
-    kind: EntryKind,
+    body: Body,
     block: u64,
     offset: usize,
     len: usize,
@@ -123,19 +161,41 @@ impl Conversation {
         Self::new(conversation_cap(prompt_ceiling), BLOCK_BYTES)
     }
 
-    /// Stores `text`, dropping the oldest entries to make room. `Full`, with
-    /// nothing changed, when that would drop a report not yet seen or the text
-    /// does not fit the cap at all.
-    pub fn push(&mut self, kind: EntryKind, text: &str) -> Result<EntryId, Full> {
-        let with_tail = self.blocks_needed(text, self.tail_room());
-        let fresh = self.blocks_needed(text, 0);
+    pub fn push_request(&mut self, add_to: Option<u32>, text: &str) -> Result<EntryId, Full> {
+        self.push(Body::Request { add_to }, Content::Text(text))
+    }
+
+    pub fn push_report(&mut self, task: u32, away: bool, text: &str) -> Result<EntryId, Full> {
+        self.push(Body::Report { task, away }, Content::Text(text))
+    }
+
+    pub fn push_closed(
+        &mut self,
+        task: u32,
+        away: bool,
+        close: TaskClose,
+    ) -> Result<EntryId, Full> {
+        let body = Body::Closed { task, away, close };
+        self.push(body, Content::Reserve(NOTICE_BYTES))
+    }
+
+    pub fn push_note(&mut self, text: &str) -> Result<EntryId, Full> {
+        self.push(Body::Note, Content::Text(text))
+    }
+
+    /// Stores the entry, dropping the oldest entries to make room. `Full`, with
+    /// nothing changed, when that would drop a report or close not yet seen or
+    /// the entry does not fit the cap at all.
+    fn push(&mut self, body: Body, content: Content<'_>) -> Result<EntryId, Full> {
+        let with_tail = self.blocks_needed(content, self.tail_room());
+        let fresh = self.blocks_needed(content, 0);
         let drop = self.plan(|all_dropped| if all_dropped { fresh } else { with_tail })?;
         self.drop_oldest(drop);
 
         let id = EntryId(self.next_id);
         let mut start = None;
         let (room, block_bytes) = (self.tail_room(), self.block_bytes);
-        split(text, room, block_bytes, |fresh, run| {
+        split(content, room, block_bytes, |fresh, run| {
             if fresh {
                 self.blocks.push_back(FixedText::with_capacity(block_bytes));
             }
@@ -146,12 +206,16 @@ impl Conversation {
         })?;
         let (block, offset) = start.unwrap_or_else(|| self.end_position());
         self.next_id += 1;
+        let len = match content {
+            Content::Text(text) => text.len(),
+            Content::Reserve(_) => 0,
+        };
         self.entries.push_back(Entry {
             id,
-            kind,
+            body,
             block,
             offset,
-            len: text.len(),
+            len,
             seen: false,
         });
         Ok(id)
@@ -199,9 +263,9 @@ impl Conversation {
         }
     }
 
-    fn blocks_needed(&self, text: &str, room: usize) -> usize {
+    fn blocks_needed(&self, content: Content<'_>, room: usize) -> usize {
         let mut needed = 0;
-        let _ = split(text, room, self.block_bytes, |fresh, _| {
+        let _ = split(content, room, self.block_bytes, |fresh, _| {
             needed += usize::from(fresh);
             Ok(())
         });
@@ -214,7 +278,7 @@ impl Conversation {
         for drop in 0..=self.entries.len() {
             if drop > 0 {
                 let gone = &self.entries[drop - 1];
-                if gone.kind == EntryKind::Report && !gone.seen {
+                if gone.body.kept_until_seen() && !gone.seen {
                     return Err(Full);
                 }
             }
@@ -276,8 +340,8 @@ impl Conversation {
         self.entry(id).is_some()
     }
 
-    pub fn kind(&self, id: EntryId) -> Option<EntryKind> {
-        self.entry(id).map(|e| e.kind)
+    pub fn body(&self, id: EntryId) -> Option<Body> {
+        self.entry(id).map(|e| e.body.clone())
     }
 
     pub fn is_seen(&self, id: EntryId) -> Option<bool> {
@@ -401,10 +465,10 @@ mod tests {
         let ceiling = maknae_config::PROMPT_MAX_CEILING;
         let mut c = Conversation::for_prompt_ceiling(ceiling);
         assert_eq!(c.block_count(), 0);
-        let req = c.push(EntryKind::Request, "do the thing").unwrap();
+        let req = c.push_request(None, "do the thing").unwrap();
         let hostile = "\u{1b}".repeat(ceiling);
         assert!(!c.would_drop_unseen(hostile.len()));
-        let report = c.push(EntryKind::Report, &hostile).unwrap();
+        let report = c.push_report(1, false, &hostile).unwrap();
         drop(hostile);
         assert_eq!(c.first(), Some(req));
         assert_eq!(c.text_len(report), ceiling);
@@ -417,7 +481,7 @@ mod tests {
         let mut c = Conversation::new(64 * 8, 64);
         assert!(!c.has(EntryId::DROPPED_NOTICE));
         assert!(!c.has(EntryId(1)));
-        let a = c.push(EntryKind::Request, "hello").unwrap();
+        let a = c.push_request(None, "hello").unwrap();
         assert!(!c.is_empty());
         assert!(c.has(a));
         assert!(!c.has(EntryId(a.0 + 1)));
@@ -425,15 +489,21 @@ mod tests {
             format!("{c:?}"),
             "Conversation { entries: 1, blocks: 1, max_blocks: 8 }"
         );
-        let b = c.push(EntryKind::Notice, "#1 submitted").unwrap();
+        let b = c.push_note("#1 submitted").unwrap();
         assert_eq!(c.block_count(), 1);
         let long = "가나다\u{1b}".repeat(10);
-        let l = c.push(EntryKind::Report, &long).unwrap();
+        let l = c.push_report(1, false, &long).unwrap();
         assert_eq!(text(&c, a), "hello");
         assert_eq!(text(&c, b), "#1 submitted");
         assert!(pieces(&c, l, 0).len() > 1);
         assert_eq!(text(&c, l), long);
-        assert_eq!(c.kind(l), Some(EntryKind::Report));
+        assert_eq!(
+            c.body(l),
+            Some(Body::Report {
+                task: 1,
+                away: false
+            })
+        );
         assert_eq!(c.is_seen(l), Some(false));
         assert!(c.blocks.iter().all(|b| b.capacity() == 64));
     }
@@ -442,16 +512,13 @@ mod tests {
     fn the_oldest_seen_entry_is_wiped_and_dropped_first() {
         let mut c = Conversation::new(64 * 4, 64);
         let ids: Vec<EntryId> = (0..4)
-            .map(|i| {
-                c.push(EntryKind::Report, &format!("{i}").repeat(64))
-                    .unwrap()
-            })
+            .map(|i| c.push_report(1, false, &format!("{i}").repeat(64)).unwrap())
             .collect();
         assert_eq!(c.block_count(), 4);
         assert!(!c.dropped_earlier());
         c.seen(ids[0], ids[3]);
         let ptrs: Vec<*const u8> = c.blocks.iter().map(|b| b.as_str().as_ptr()).collect();
-        let next = c.push(EntryKind::Report, &"n".repeat(64)).unwrap();
+        let next = c.push_report(1, false, &"n".repeat(64)).unwrap();
         assert!(c.dropped_earlier());
         assert_eq!(c.first(), Some(ids[1]));
         assert_eq!(c.is_seen(ids[0]), None);
@@ -462,7 +529,7 @@ mod tests {
         assert_eq!(&kept[..3], &ptrs[1..]);
         assert_eq!(text(&c, ids[1]), "1".repeat(64));
         assert_eq!(text(&c, next), "n".repeat(64));
-        let two = c.push(EntryKind::Notice, &"t".repeat(120)).unwrap();
+        let two = c.push_note(&"t".repeat(120)).unwrap();
         assert_eq!(c.first(), Some(ids[3]));
         assert_eq!(text(&c, ids[3]), "3".repeat(64));
         assert_eq!(text(&c, two), "t".repeat(120));
@@ -473,14 +540,11 @@ mod tests {
     fn a_full_store_stops_collecting_rather_than_drop_an_unseen_report() {
         let mut c = Conversation::new(64 * 4, 64);
         let ids: Vec<EntryId> = (0..4)
-            .map(|i| {
-                c.push(EntryKind::Report, &format!("{i}").repeat(64))
-                    .unwrap()
-            })
+            .map(|i| c.push_report(1, false, &format!("{i}").repeat(64)).unwrap())
             .collect();
         assert!(c.would_drop_unseen(1));
-        assert_eq!(c.push(EntryKind::Report, "late"), Err(Full));
-        assert_eq!(c.push(EntryKind::Notice, "late"), Err(Full));
+        assert_eq!(c.push_report(1, false, "late"), Err(Full));
+        assert_eq!(c.push_note("late"), Err(Full));
         assert_eq!(c.first(), Some(ids[0]));
         assert_eq!(c.last(), Some(ids[3]));
         assert!(!c.dropped_earlier());
@@ -488,7 +552,7 @@ mod tests {
         c.seen(ids[0], ids[0]);
         assert!(!c.would_drop_unseen(50));
         assert!(c.would_drop_unseen(120));
-        let late = c.push(EntryKind::Report, "late").unwrap();
+        let late = c.push_report(1, false, "late").unwrap();
         assert_eq!(c.first(), Some(ids[1]));
         assert_eq!(text(&c, late), "late");
     }
@@ -496,10 +560,10 @@ mod tests {
     #[test]
     fn unseen_requests_and_notices_may_be_dropped() {
         let mut c = Conversation::new(64 * 2, 64);
-        c.push(EntryKind::Request, &"r".repeat(60)).unwrap();
-        c.push(EntryKind::Notice, &"n".repeat(60)).unwrap();
+        c.push_request(None, &"r".repeat(60)).unwrap();
+        c.push_note(&"n".repeat(60)).unwrap();
         assert!(!c.would_drop_unseen(60));
-        let x = c.push(EntryKind::Request, &"x".repeat(120)).unwrap();
+        let x = c.push_request(None, &"x".repeat(120)).unwrap();
         assert_eq!(c.first(), Some(x));
         assert_eq!(c.block_count(), 2);
     }
@@ -507,10 +571,10 @@ mod tests {
     #[test]
     fn a_kept_tail_block_takes_the_start_of_the_next_entry() {
         let mut c = Conversation::new(64 * 2, 64);
-        let a = c.push(EntryKind::Report, &"a".repeat(64)).unwrap();
+        let a = c.push_report(1, false, &"a".repeat(64)).unwrap();
         c.seen(a, a);
-        let b = c.push(EntryKind::Notice, &"b".repeat(10)).unwrap();
-        let next = c.push(EntryKind::Notice, &"c".repeat(100)).unwrap();
+        let b = c.push_note(&"b".repeat(10)).unwrap();
+        let next = c.push_note(&"c".repeat(100)).unwrap();
         assert_eq!(c.first(), Some(b));
         assert_eq!(text(&c, b), "b".repeat(10));
         assert_eq!(text(&c, next), "c".repeat(100));
@@ -520,10 +584,10 @@ mod tests {
     #[test]
     fn once_every_block_would_go_the_entry_is_counted_from_a_fresh_block() {
         let mut c = Conversation::new(64 * 2, 64);
-        let a = c.push(EntryKind::Report, &"a".repeat(64)).unwrap();
+        let a = c.push_report(1, false, &"a".repeat(64)).unwrap();
         c.seen(a, a);
-        c.push(EntryKind::Notice, &"b".repeat(10)).unwrap();
-        assert_eq!(c.push(EntryKind::Notice, &"c".repeat(130)), Err(Full));
+        c.push_note(&"b".repeat(10)).unwrap();
+        assert_eq!(c.push_note(&"c".repeat(130)), Err(Full));
         assert_eq!(c.first(), Some(a));
         assert_eq!(c.block_count(), 2);
     }
@@ -531,11 +595,11 @@ mod tests {
     #[test]
     fn an_empty_entry_sits_at_the_end_of_the_last_block() {
         let mut c = Conversation::new(64 * 3, 64);
-        let a = c.push(EntryKind::Report, &"a".repeat(64)).unwrap();
-        let b = c.push(EntryKind::Report, &"b".repeat(128)).unwrap();
+        let a = c.push_report(1, false, &"a".repeat(64)).unwrap();
+        let b = c.push_report(1, false, &"b".repeat(128)).unwrap();
         c.seen(a, b);
-        let empty = c.push(EntryKind::Notice, "").unwrap();
-        let f = c.push(EntryKind::Notice, &"f".repeat(128)).unwrap();
+        let empty = c.push_note("").unwrap();
+        let f = c.push_note(&"f".repeat(128)).unwrap();
         assert_eq!(c.first(), Some(empty));
         assert_eq!(text(&c, empty), "");
         assert_eq!(text(&c, f), "f".repeat(128));
@@ -545,7 +609,7 @@ mod tests {
     #[test]
     fn an_entry_larger_than_the_cap_is_refused_even_when_empty() {
         let mut c = Conversation::new(64 * 2, 64);
-        assert_eq!(c.push(EntryKind::Report, &"a".repeat(129)), Err(Full));
+        assert_eq!(c.push_report(1, false, &"a".repeat(129)), Err(Full));
         assert!(c.is_empty());
         assert_eq!(c.block_count(), 0);
         assert!(c.would_drop_unseen(129));
@@ -555,7 +619,7 @@ mod tests {
     fn mark_seen_marks_only_the_range() {
         let mut c = Conversation::new(64 * 4, 64);
         let ids: Vec<EntryId> = (0..4)
-            .map(|_| c.push(EntryKind::Report, "r").unwrap())
+            .map(|_| c.push_report(1, false, "r").unwrap())
             .collect();
         c.seen(ids[1], ids[2]);
         let seen: Vec<bool> = ids.iter().map(|&i| c.is_seen(i).unwrap()).collect();
@@ -566,7 +630,7 @@ mod tests {
     #[test]
     fn a_read_from_inside_a_character_or_past_the_end_gives_nothing() {
         let mut c = Conversation::new(64 * 4, 8);
-        let id = c.push(EntryKind::Report, "ab가나다").unwrap();
+        let id = c.push_report(1, false, "ab가나다").unwrap();
         assert_eq!(pieces(&c, id, 0), ["ab가나", "다"]);
         assert_eq!(pieces(&c, id, 2), ["가나", "다"]);
         assert_eq!(pieces(&c, id, 5), ["나", "다"]);
@@ -584,7 +648,7 @@ mod tests {
     #[test]
     fn a_read_stops_when_the_escaper_says_stop() {
         let mut c = Conversation::new(64 * 4, 64);
-        let id = c.push(EntryKind::Report, &"s".repeat(200)).unwrap();
+        let id = c.push_report(1, false, &"s".repeat(200)).unwrap();
         assert_eq!(pieces(&c, id, 0).len(), 4);
         let mut stop = Pieces {
             pieces: Vec::new(),
@@ -597,9 +661,9 @@ mod tests {
     #[test]
     fn seen_ignores_a_reversed_range_and_ids_no_entry_has() {
         let mut c = Conversation::new(64 * 2, 64);
-        let gone = c.push(EntryKind::Request, &"g".repeat(64)).unwrap();
+        let gone = c.push_request(None, &"g".repeat(64)).unwrap();
         let ids: Vec<EntryId> = (0..3)
-            .map(|_| c.push(EntryKind::Notice, &"n".repeat(30)).unwrap())
+            .map(|_| c.push_note(&"n".repeat(30)).unwrap())
             .collect();
         assert!(!c.has(gone));
         let unseen = |c: &Conversation| ids.iter().all(|&i| c.is_seen(i) == Some(false));
@@ -618,7 +682,7 @@ mod tests {
     fn a_block_too_small_for_a_character_is_raised_to_hold_one() {
         let mut c = Conversation::new(16, 1);
         assert!(!c.would_drop_unseen(1));
-        let id = c.push(EntryKind::Report, "가나").unwrap();
+        let id = c.push_report(1, false, "가나").unwrap();
         assert_eq!(pieces(&c, id, 0), ["가", "나"]);
         assert!(!c.would_drop_unseen(1));
         assert!(c.would_drop_unseen(1000));
@@ -628,10 +692,10 @@ mod tests {
     fn the_store_never_marks_an_entry_seen_itself() {
         let mut c = Conversation::new(64 * 2, 64);
         for n in 0..6 {
-            c.push(EntryKind::Request, &"r".repeat(50 + n)).unwrap();
-            c.push(EntryKind::Notice, &"n".repeat(30)).unwrap();
+            c.push_request(None, &"r".repeat(50 + n)).unwrap();
+            c.push_note(&"n".repeat(30)).unwrap();
         }
-        c.push(EntryKind::Report, "the report").unwrap();
+        c.push_report(1, false, "the report").unwrap();
         assert!(c.dropped_earlier());
         let mut at = c.first();
         let mut count = 0;
@@ -641,5 +705,20 @@ mod tests {
             at = c.next(id);
         }
         assert!(count >= 2, "{count}");
+    }
+
+    #[test]
+    fn a_close_not_yet_seen_is_never_dropped() {
+        let mut c = Conversation::new(64 * 2, 64);
+        let close = c.push_closed(1, false, TaskClose::Dropped).unwrap();
+        assert_eq!(c.text_len(close), 0);
+        assert!(pieces(&c, close, 0).is_empty());
+        assert!(!c.would_drop_unseen(61));
+        assert!(c.would_drop_unseen(62));
+        assert_eq!(c.push_note(&"n".repeat(100)), Err(Full));
+        assert_eq!(c.first(), Some(close));
+        c.seen(close, close);
+        let note = c.push_note(&"n".repeat(100)).unwrap();
+        assert_eq!(c.first(), Some(note));
     }
 }

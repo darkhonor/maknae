@@ -744,8 +744,9 @@ fn too_small(
 #[cfg(test)]
 mod tests {
     use super::super::editor::EditOutcome;
-    use super::super::store::{Conversation, EntryKind};
+    use super::super::store::Conversation;
     use super::*;
+    use crate::tasking::text::Words;
     use maknae_proto::BannerColor;
     use unicode_width::UnicodeWidthChar;
 
@@ -863,7 +864,7 @@ mod tests {
                     left: "hobi · connected".into(),
                     right: "2 reports waiting".into(),
                 },
-                conv: Page::new(Conversation::new(1 << 20, 4096)),
+                conv: Page::new(Conversation::new(1 << 20, 4096), Words::new("hobi")),
                 viewport: Viewport::new(),
                 status: Vec::new(),
                 editor: Editor::new(256),
@@ -915,10 +916,7 @@ mod tests {
     fn lines(n: usize) -> Fixture {
         let mut f = Fixture::new(Some(banner("UNCLASSIFIED//TEST", Some(BannerColor::Green))));
         for i in 0..n {
-            f.conv
-                .store
-                .push(EntryKind::Report, &format!("line {i}"))
-                .unwrap();
+            f.conv.store.push_note(&format!("line {i}")).unwrap();
         }
         f
     }
@@ -949,10 +947,12 @@ mod tests {
         assert_eq!(rows[11], rows[0]);
         assert_eq!(t.cursor, (10, 7));
         let first = f.conv.store.first().unwrap().get();
-        assert_eq!(
-            drawn.seen,
-            [EntryId::nth(first + 23)..=EntryId::nth(first + 29)]
-        );
+        let seen: Vec<_> = drawn
+            .seen
+            .iter()
+            .map(|r| (r.start().get(), r.end().get()))
+            .collect();
+        assert_eq!(seen, [(first + 23, first + 29)]);
         assert_eq!(drawn.new_below, 0);
         assert!(!drawn.too_small);
     }
@@ -1025,7 +1025,7 @@ mod tests {
             "\u{1b}[1;1H\u{1b}[2J\u{202e}{text}\u{1b}[0m\u{9b}31m\n{}\n\u{2028}x",
             centred(text, 40)
         );
-        hostile.conv.store.push(EntryKind::Report, &forged).unwrap();
+        hostile.conv.store.push_note(&forged).unwrap();
         let (bytes, _) = hostile.frame(12, 40);
         let (clean_bytes, _) = clean.frame(12, 40);
         let t = emulate(&bytes, 12, 40);
@@ -1107,8 +1107,8 @@ mod tests {
         f.scroll(Scroll::Up(5));
         assert!(!f.viewport.following());
         let (held, _) = f.term(12, 40);
-        let id = f.conv.store.push(EntryKind::Report, "fresh").unwrap();
-        f.conv.store.push(EntryKind::Report, "fresher").unwrap();
+        let id = f.conv.store.push_note("fresh").unwrap();
+        f.conv.store.push_note("fresher").unwrap();
         let (t, drawn) = f.term(12, 40);
         assert_eq!(t.rows()[2..9], held.rows()[2..9]);
         assert_eq!(drawn.new_below, 2);
@@ -1175,7 +1175,7 @@ mod tests {
     fn a_banner_wider_than_the_window_shows_too_small_not_a_cut_banner() {
         let text = "SECRET//NOFORN//THIS-IS-LONG-X";
         let mut f = Fixture::new(Some(banner(text, Some(BannerColor::Red))));
-        f.conv.store.push(EntryKind::Report, "report").unwrap();
+        f.conv.store.push_note("report").unwrap();
         let (t, drawn) = f.term(20, 31);
         assert!(drawn.too_small);
         let all = t.rows().join("\n");
@@ -1295,22 +1295,14 @@ mod tests {
     #[test]
     fn the_dropped_notice_heads_the_conversation_once_output_is_dropped() {
         let mut f = Fixture::new(None);
-        f.conv = Page::new(Conversation::new(64 * 3, 64));
-        let a = f
-            .conv
-            .store
-            .push(EntryKind::Report, &"a".repeat(64))
-            .unwrap();
+        f.conv = Page::new(Conversation::new(64 * 3, 64), Words::new("hobi"));
+        let a = f.conv.store.push_note(&"a".repeat(64)).unwrap();
         f.conv.mark_seen(a, a);
         for i in 0..2 {
-            let id = f
-                .conv
-                .store
-                .push(EntryKind::Report, &format!("{i}").repeat(64))
-                .unwrap();
+            let id = f.conv.store.push_note(&format!("{i}").repeat(64)).unwrap();
             f.conv.mark_seen(id, id);
         }
-        f.conv.store.push(EntryKind::Report, "new").unwrap();
+        f.conv.store.push_note("new").unwrap();
         assert!(f.conv.store.dropped_earlier());
         f.scroll(Scroll::Top);
         let (t, drawn) = f.term(30, 80);
@@ -1322,7 +1314,7 @@ mod tests {
     #[test]
     fn a_wide_character_that_does_not_fit_the_row_is_not_written() {
         let mut f = Fixture::new(None);
-        f.conv.store.push(EntryKind::Report, "가").unwrap();
+        f.conv.store.push_note("가").unwrap();
         f.header = HeaderLine::default();
         let (t, _) = f.term(6, 1);
         assert_eq!(t.row(1), "");
@@ -1334,10 +1326,10 @@ mod tests {
             &"𝐀".repeat(64),
             Some(BannerColor::Rgb(255, 255, 255)),
         )));
-        f.conv = Page::new(Conversation::new(1 << 24, 1 << 16));
+        f.conv = Page::new(Conversation::new(1 << 24, 1 << 16), Words::new("hobi"));
         let line = cell.repeat(usize::from(cols) + 3);
         for _ in 0..rows {
-            f.conv.store.push(EntryKind::Report, &line).unwrap();
+            f.conv.store.push_note(&line).unwrap();
         }
         f.header = HeaderLine {
             left: line.clone(),
@@ -1378,10 +1370,10 @@ mod tests {
         assert_eq!(hostile.len(), maknae_proto::BANNER_TEXT_MAX);
         f.banner = Some(banner(&hostile, Some(BannerColor::Rgb(1, 2, 3))));
         let big = "𝐀\u{1d167}\u{1d167}\u{1d167}".repeat(usize::from(MAX_COLS) * 520);
-        f.conv.store.push(EntryKind::Report, &big).unwrap();
+        f.conv.store.push_note(&big).unwrap();
         f.conv
             .store
-            .push(EntryKind::Report, &format!("a{}", "\u{301}".repeat(5000)))
+            .push_note(&format!("a{}", "\u{301}".repeat(5000)))
             .unwrap();
         let size = TerminalSize { rows, cols };
         let mut out = Zeroizing::new(Vec::with_capacity(frame_capacity(size)));
@@ -1527,11 +1519,11 @@ mod tests {
     fn a_row_of_stacked_combining_marks_is_cut_not_overflowed() {
         let mut f = lines(0);
         let zalgo = format!("xyz a{}", "\u{301}".repeat(5000));
-        f.conv.store.push(EntryKind::Report, &zalgo).unwrap();
-        f.conv.store.push(EntryKind::Report, "after").unwrap();
+        f.conv.store.push_note(&zalgo).unwrap();
+        f.conv.store.push_note("after").unwrap();
         f.conv
             .store
-            .push(EntryKind::Report, &format!("b{}c", "\u{302}".repeat(3)))
+            .push_note(&format!("b{}c", "\u{302}".repeat(3)))
             .unwrap();
         let (t, drawn) = f.term(12, 40);
         assert_eq!(t.row(2), "xyz …");
@@ -1540,7 +1532,7 @@ mod tests {
         assert_eq!(drawn.seen.len(), 1);
         let mut tight = lines(0);
         let heavy = format!("a{}", "\u{301}".repeat(30)).repeat(60);
-        tight.conv.store.push(EntryKind::Report, &heavy).unwrap();
+        tight.conv.store.push_note(&heavy).unwrap();
         let (t, _) = tight.term(8, 20);
         let row = t.row(2);
         assert!(row.ends_with('…'), "{row}");
@@ -1551,10 +1543,10 @@ mod tests {
     fn a_report_with_no_cell_on_screen_is_not_marked_seen() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
-        let a = f.conv.store.push(EntryKind::Report, "a").unwrap();
-        let wide = f.conv.store.push(EntryKind::Report, "가").unwrap();
-        let b = f.conv.store.push(EntryKind::Report, "b").unwrap();
-        let empty = f.conv.store.push(EntryKind::Report, "").unwrap();
+        let a = f.conv.store.push_note("a").unwrap();
+        let wide = f.conv.store.push_note("가").unwrap();
+        let b = f.conv.store.push_note("b").unwrap();
+        let empty = f.conv.store.push_note("").unwrap();
         let (t, drawn) = f.term(8, 1);
         assert_eq!(&t.rows()[1..5], ["a", "", "b", ""]);
         assert_eq!(drawn.seen, [a..=a, b..=empty]);
@@ -1568,7 +1560,7 @@ mod tests {
             .map(|i| format!("r{i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let id = f.conv.store.push(EntryKind::Report, &text).unwrap();
+        let id = f.conv.store.push_note(&text).unwrap();
         (f, id)
     }
 
@@ -1713,20 +1705,17 @@ mod tests {
     fn a_held_row_whose_entry_was_dropped_moves_to_the_oldest_row_left() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
-        f.conv = Page::new(Conversation::new(64 * 3, 64));
+        f.conv = Page::new(Conversation::new(64 * 3, 64), Words::new("hobi"));
         let ids: Vec<EntryId> = ["a", "b", "c"]
             .iter()
-            .map(|t| f.conv.store.push(EntryKind::Report, &t.repeat(64)).unwrap())
+            .map(|t| f.conv.store.push_note(&t.repeat(64)).unwrap())
             .collect();
         f.conv.mark_seen(ids[0], ids[2]);
         f.term(6, 40);
         f.scroll(Scroll::Top);
         let (t, _) = f.term(6, 40);
         assert_eq!(t.row(1), "a".repeat(40));
-        f.conv
-            .store
-            .push(EntryKind::Report, &"d".repeat(64))
-            .unwrap();
+        f.conv.store.push_note(&"d".repeat(64)).unwrap();
         assert!(!f.conv.has_item(ids[0]));
         let (t, _) = f.term(6, 40);
         assert!(!f.viewport.following());
@@ -1750,7 +1739,7 @@ mod tests {
         assert!(!f.viewport.following());
         f.term(14, 40);
         assert!(f.viewport.following());
-        f.conv.store.push(EntryKind::Report, "fresh").unwrap();
+        f.conv.store.push_note("fresh").unwrap();
         let (t, drawn) = f.term(14, 40);
         assert_eq!(t.row(11), "fresh");
         assert_eq!(drawn.new_below, 0);
@@ -1763,7 +1752,7 @@ mod tests {
         for i in 0..10 {
             f.conv
                 .store
-                .push(EntryKind::Report, &format!("a{i}\nb{i}\nc{i}"))
+                .push_note(&format!("a{i}\nb{i}\nc{i}"))
                 .unwrap();
         }
         f.term(12, 40);
@@ -1771,7 +1760,7 @@ mod tests {
         let (t, _) = f.term(12, 40);
         assert_eq!(t.row(1), "b3");
         for _ in 0..2 {
-            f.conv.store.push(EntryKind::Report, "x\ny\nz").unwrap();
+            f.conv.store.push_note("x\ny\nz").unwrap();
         }
         let (t, drawn) = f.term(12, 40);
         assert_eq!(t.row(1), "b3");
@@ -1785,8 +1774,8 @@ mod tests {
     fn a_row_with_no_cell_does_not_join_the_previous_entry_run() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
-        let a = f.conv.store.push(EntryKind::Report, "a").unwrap();
-        let wide = f.conv.store.push(EntryKind::Report, "가\nb").unwrap();
+        let a = f.conv.store.push_note("a").unwrap();
+        let wide = f.conv.store.push_note("가\nb").unwrap();
         let (t, drawn) = f.term(8, 1);
         assert_eq!(&t.rows()[1..4], ["a", "", "b"]);
         assert_eq!(drawn.seen, [a..=a]);
@@ -1909,13 +1898,10 @@ mod tests {
                 let key = if c == '\n' { Key::CtrlJ } else { Key::Char(c) };
                 f.editor.apply(&key);
             }
+            f.conv.store.push_note(&"x".repeat(200)).unwrap();
             f.conv
                 .store
-                .push(EntryKind::Report, &"x".repeat(200))
-                .unwrap();
-            f.conv
-                .store
-                .push(EntryKind::Report, &format!("a{}€", "\u{301}".repeat(157)))
+                .push_note(&format!("a{}€", "\u{301}".repeat(157)))
                 .unwrap();
             let (bytes, _) = f.frame(18, 20);
             assert!(rows_by_position(&bytes).values().any(|r| r.ends_with('…')));
@@ -1980,7 +1966,7 @@ mod tests {
         f.scroll(Scroll::Up(2));
         f.term(12, 40);
         assert!(!f.viewport.following());
-        f.conv = Page::new(Conversation::new(1 << 20, 4096));
+        f.conv = Page::new(Conversation::new(1 << 20, 4096), Words::new("hobi"));
         let (t, drawn) = f.term(12, 40);
         assert!(!drawn.too_small);
         assert!(drawn.seen.is_empty());

@@ -1,4 +1,5 @@
 use super::book::{Answer, Book, Entered, Failure, Op, Standing};
+use super::text::Words;
 use crate::screen::store::Conversation;
 use crate::screen::HeaderLine;
 use maknae_proto::BoardUnseen;
@@ -7,6 +8,7 @@ use zeroize::Zeroizing;
 /// The only way the terminal reaches the task book.
 pub(crate) struct Session {
     book: Book,
+    words: Words,
 }
 
 impl std::fmt::Debug for Session {
@@ -19,11 +21,16 @@ impl Session {
     pub(crate) fn new(agent: &str, standing: Standing, announce: bool) -> Session {
         Session {
             book: Book::new(agent, standing, announce),
+            words: Words::new(agent),
         }
     }
 
     pub(crate) fn agent(&self) -> &str {
-        self.book.agent()
+        self.words.agent()
+    }
+
+    pub(crate) fn words(&self) -> &Words {
+        &self.words
     }
 
     pub(crate) fn status(&self) -> &[String] {

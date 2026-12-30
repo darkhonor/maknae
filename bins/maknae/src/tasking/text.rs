@@ -1,6 +1,7 @@
 use crate::screen::escape::display_piece;
 use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
+use crate::screen::store::Body;
 use crate::screen::MenuItem;
 use maknae_client::{Escaper, Reason, Subject, Unbound, Untrusted};
 use maknae_proto::{
@@ -71,6 +72,52 @@ pub fn state_word(state: TaskState) -> &'static str {
         TaskState::Held => "held",
         TaskState::Reported => "reported",
         TaskState::Closed => "closed",
+    }
+}
+
+/// Hands a formatted line on in its pieces, so no buffer holds it.
+struct Out<'a>(&'a mut dyn FnMut(&str));
+
+impl std::fmt::Write for Out<'_> {
+    fn write_str(&mut self, piece: &str) -> std::fmt::Result {
+        (self.0)(piece);
+        Ok(())
+    }
+}
+
+/// What the terminal writes for each entry, beside the entry's own text.
+#[derive(Clone, Debug)]
+pub(crate) struct Words {
+    agent: String,
+}
+
+impl Words {
+    pub(crate) fn new(agent: &str) -> Words {
+        Words { agent: safe(agent) }
+    }
+
+    /// The agent's name, made safe to display.
+    pub(crate) fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    /// Hands `to` the line written for `body`, in order: a notice or a close
+    /// whole, the head of a report, nothing for a request or a note.
+    pub(crate) fn line(&self, body: &Body, to: &mut dyn FnMut(&str)) {
+        use std::fmt::Write;
+        let mut out = Out(to);
+        let (task, away) = match body {
+            Body::Request { .. } | Body::Note => return,
+            Body::Report { task, away } | Body::Closed { task, away, .. } => (*task, *away),
+        };
+        let _ = write!(out, "{} #{task}", self.agent);
+        if away {
+            let _ = write!(out, " · {AWAY}");
+        }
+        let _ = out.write_str("\n");
+        if let Body::Closed { close, .. } = body {
+            let _ = out.write_str(close_line(*close));
+        }
     }
 }
 
@@ -1278,5 +1325,47 @@ mod tests {
         }];
         let lines = echo_lines(&[], &[], &unbound);
         assert_eq!(lines[0], "not bound: o/r0#5: no forge list");
+    }
+
+    #[test]
+    fn a_report_is_headed_by_its_agent_and_number_and_a_close_by_the_kernels_field() {
+        let words = Words::new("ho\u{1b}bi");
+        let line = |body: Body| {
+            let mut line = String::new();
+            words.line(&body, &mut |piece| line.push_str(piece));
+            line
+        };
+        assert_eq!(
+            line(Body::Report {
+                task: 3,
+                away: false
+            }),
+            "ho\\u{001b}bi #3\n"
+        );
+        assert_eq!(
+            line(Body::Report {
+                task: 3,
+                away: true
+            }),
+            "ho\\u{001b}bi #3 · while you were away\n"
+        );
+        assert_eq!(
+            line(Body::Closed {
+                task: 4,
+                away: false,
+                close: TaskClose::Dropped
+            }),
+            "ho\\u{001b}bi #4\ndropped"
+        );
+        assert_eq!(
+            line(Body::Closed {
+                task: 4,
+                away: true,
+                close: TaskClose::Withdrawn
+            }),
+            "ho\\u{001b}bi #4 · while you were away\nyour authority to task this agent was withdrawn"
+        );
+        assert_eq!(line(Body::Request { add_to: Some(4) }), "");
+        assert_eq!(line(Body::Note), "");
     }
 }
