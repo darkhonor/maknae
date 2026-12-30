@@ -224,6 +224,7 @@ mod tests {
     #[test]
     fn a_line_break_starts_an_empty_row() {
         assert_eq!(rows("ab\ncd", 2), ["ab", "cd"]);
+        assert_eq!(rows("a\n한", 1), ["a", "한"]);
         let mut wrapper = Wrapper::new(2, 0);
         assert!(wrapper.feed('a', 0, 'a').is_none());
         let closed = wrapper.feed('b', 1, '\n').unwrap();
