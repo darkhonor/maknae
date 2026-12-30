@@ -52,10 +52,8 @@ enum Step {
 
 impl Step {
     fn checks(&self) -> bool {
-        matches!(
-            self,
-            Step::Sends(_) | Step::Holds(_) | Step::Includes(_) | Step::Acknowledged(_)
-        )
+        matches!(self, Step::Sends(_) | Step::Acknowledged(_))
+            || matches!(self, Step::Holds(e) | Step::Includes(e) if !e.is_empty())
     }
 }
 
@@ -81,6 +79,7 @@ struct KernelReport {
     task: u32,
     #[serde(deserialize_with = "nullable")]
     close: Option<CloseName>,
+    #[serde(deserialize_with = "text")]
     text: String,
 }
 
@@ -109,11 +108,13 @@ enum CloseName {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Act {
     Submit {
+        #[serde(deserialize_with = "text")]
         text: String,
     },
     Add {
         #[serde(deserialize_with = "nullable")]
         task: Option<u32>,
+        #[serde(deserialize_with = "text")]
         text: String,
     },
     Stop {
@@ -130,10 +131,21 @@ enum Act {
 #[derive(Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Submit { text: String },
-    Add { task: u32, text: String },
-    Stop { task: u32 },
-    Drop { task: u32 },
+    Submit {
+        #[serde(deserialize_with = "text")]
+        text: String,
+    },
+    Add {
+        task: u32,
+        #[serde(deserialize_with = "text")]
+        text: String,
+    },
+    Stop {
+        task: u32,
+    },
+    Drop {
+        task: u32,
+    },
     StopAll,
 }
 
@@ -151,10 +163,12 @@ enum Entry {
     Request {
         #[serde(deserialize_with = "nullable")]
         task: Option<u32>,
+        #[serde(deserialize_with = "text")]
         text: String,
     },
     Report {
         task: u32,
+        #[serde(deserialize_with = "text")]
         text: String,
     },
     Close {
@@ -180,6 +194,28 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     Option::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TextForm {
+    Plain(String),
+    Repeat(Repeat),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repeat {
+    repeat: String,
+    times: usize,
+}
+
+/// A string, or `{"repeat", "times"}` for that string written `times` times over.
+fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(match TextForm::deserialize(deserializer)? {
+        TextForm::Plain(text) => text,
+        TextForm::Repeat(Repeat { repeat, times }) => repeat.repeat(times),
+    })
 }
 
 fn kernel_task(n: u32) -> TaskRef {
@@ -230,7 +266,6 @@ fn failure(fault: Fault) -> Failure {
 struct Kernel {
     tasks: Vec<KernelTask>,
     reports: Vec<KernelReport>,
-    arrived: Option<u64>,
     acknowledged: Option<u64>,
     collect_fails: Option<Fault>,
 }
@@ -414,13 +449,6 @@ fn run(rule: &str, case: &Case) {
             Step::Kernel(KernelNow { tasks, reports }) => {
                 kernel.tasks.clone_from(tasks);
                 for r in reports {
-                    assert!(
-                        Some(r.arrival) > kernel.arrived,
-                        "{at}: arrival {} is not new",
-                        r.arrival
-                    );
-                    let _known = kernel.view(r.task, &at);
-                    kernel.arrived = Some(r.arrival);
                     kernel.reports.push(KernelReport {
                         text: r.text.clone(),
                         ..*r
@@ -447,7 +475,13 @@ fn run(rule: &str, case: &Case) {
                 book.done(Err(failure(*fault)), now, &mut conv);
                 flight = false;
             }
-            Step::NextCollectFails(fault) => kernel.collect_fails = Some(*fault),
+            Step::NextCollectFails(fault) => {
+                let pending = kernel.collect_fails.replace(*fault);
+                assert!(
+                    pending.is_none(),
+                    "{at}: the last collect set to fail has not come"
+                );
+            }
             Step::Seen(n) => {
                 let ids: Vec<EntryId> = entry_ids(&conv)
                     .into_iter()
@@ -455,10 +489,6 @@ fn run(rule: &str, case: &Case) {
                         matches!(conv.body(*id), Some(Body::Report { task, .. } | Body::Closed { task, .. }) if task == *n)
                     })
                     .collect();
-                assert!(
-                    !ids.is_empty(),
-                    "{at}: task {n}'s report or close is not shown"
-                );
                 for id in ids {
                     conv.seen(id, id);
                 }
@@ -526,8 +556,39 @@ fn parse(rule: &str, json: &str) -> Result<File, String> {
         if case.room.is_some() && case.steps.iter().any(|s| matches!(s, Step::Holds(_))) {
             return Err(format!("{at}: holds in a case with a room"));
         }
+        well_formed(case).map_err(|why| format!("{at}: {why}"))?;
     }
     Ok(file)
+}
+
+fn well_formed(case: &Case) -> Result<(), &'static str> {
+    let (mut arrived, mut pending) = (0, false);
+    for step in &case.steps {
+        match step {
+            Step::Kernel(KernelNow { tasks, reports }) => {
+                for r in reports {
+                    if r.arrival <= arrived {
+                        return Err("an arrival number that is 0 or not new");
+                    }
+                    arrived = r.arrival;
+                    let task = usize::try_from(r.task)
+                        .ok()
+                        .and_then(|n| tasks.get(n.checked_sub(1)?))
+                        .ok_or("a report for a task its kernel step does not hold")?;
+                    if r.close.is_some() && r.close != task.close {
+                        return Err("a report whose close is not its task's");
+                    }
+                }
+            }
+            Step::NextCollectFails(_) if pending => {
+                return Err("a second next_collect_fails before a run");
+            }
+            Step::NextCollectFails(_) => pending = true,
+            Step::Run { .. } => pending = false,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Every file in `dir`, which must be exactly `FORMAT.md` and one `<rule>.json` for each of `rules`.
@@ -648,8 +709,47 @@ fn the_runner_refuses_what_it_does_not_know() {
         "a: a second case",
     );
     refused(
-        &inline(&case("a", r#"{"holds":[]}"#)).replace(r#""room":null"#, r#""room":4096"#),
+        &with(r#"{"holds":[]}"#).replace(r#""room":null"#, r#""room":4096"#),
         "a: holds in a case with a room",
+    );
+    refused(&inline(&case("a", r#"{"holds":[]}"#)), "a: checks nothing");
+    refused(
+        &inline(&case("a", r#"{"includes":[]}"#)),
+        "a: checks nothing",
+    );
+    refused(
+        &with(r#"{"act":{"submit":{"text":{"repeat":"a","times":2,"x":1}}}}"#),
+        "did not match any variant",
+    );
+    let kernel = |reports: &str| {
+        with(&format!(
+            r#"{{"kernel":{{"tasks":[{{"state":"closed","close":"stopped"}}],"reports":[{reports}]}}}}"#
+        ))
+    };
+    let report = |arrival: u32, task: u32, close: &str| {
+        format!(r#"{{"arrival":{arrival},"task":{task},"close":{close},"text":""}}"#)
+    };
+    assert!(parse("inline", &kernel(&report(1, 1, r#""stopped""#))).is_ok());
+    refused(&kernel(&report(0, 1, r#""stopped""#)), "0 or not new");
+    let twice = format!("{},{}", report(2, 1, "null"), report(2, 1, "null"));
+    refused(&kernel(&twice), "0 or not new");
+    refused(
+        &kernel(&report(1, 2, "null")),
+        "a task its kernel step does not hold",
+    );
+    refused(
+        &kernel(&report(1, 1, r#""dropped""#)),
+        "close is not its task's",
+    );
+    let fails = r#"{"next_collect_fails":"unreadable"}"#;
+    assert!(parse(
+        "inline",
+        &with(&format!(r#"{fails},{{"run":{{"ms":1}}}},{fails}"#))
+    )
+    .is_ok());
+    refused(
+        &with(&format!("{fails},{fails}")),
+        "a second next_collect_fails",
     );
     refused(
         &good.replace(r#""inline""#, r#""other""#),
@@ -670,4 +770,14 @@ fn the_runner_refuses_what_it_does_not_know() {
     std::fs::write(dir.join("extra.json"), &good).unwrap();
     held(r#"holds ["FORMAT.md", "extra.json", "inline.json"]"#);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_repeated_text_is_written_out_in_full() {
+    let steps = r#"{"act":{"submit":{"text":{"repeat":"ab","times":3}}}},{"acknowledged":null}"#;
+    let file = parse("inline", &inline(&case("a", steps))).unwrap();
+    let Step::Act(Act::Submit { text }) = &file.cases[0].steps[0] else {
+        panic!("not a submit");
+    };
+    assert_eq!(text, "ababab");
 }

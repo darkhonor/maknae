@@ -15,14 +15,14 @@
       {"run": {"ms": 60000}},
       {"holds": [{"close": {"task": 1, "close": "dropped"}}]}
     ]},
-    {"name": "a agent gone close whose text says agent lost", "room": null, "steps": [
+    {"name": "an agent gone close whose text says agent lost", "room": null, "steps": [
       {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
       {"run": {"ms": 60000}},
       {"kernel": {"tasks": [{"state": "closed", "close": "agent_gone"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_gone", "text": "#1 agent lost"}]}},
       {"run": {"ms": 60000}},
       {"holds": [{"close": {"task": 1, "close": "agent_gone"}}]}
     ]},
-    {"name": "a agent lost close whose text says withdrawn", "room": null, "steps": [
+    {"name": "an agent lost close whose text says withdrawn", "room": null, "steps": [
       {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
       {"run": {"ms": 60000}},
       {"kernel": {"tasks": [{"state": "closed", "close": "agent_lost"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_lost", "text": "#1 withdrawn"}]}},
@@ -54,6 +54,14 @@
       {"kernel": {"tasks": [{"state": "closed", "close": "agent_lost"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_lost", "text": ""}]}},
       {"run": {"ms": 60000}},
       {"holds": [{"close": {"task": 1, "close": "agent_lost"}}]}
+    ]},
+    {"name": "a close whose text is exactly a command does nothing", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": "/stop all"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "stopped"}}]},
+      {"run": {"ms": 60000}}
     ]}
   ]
 }

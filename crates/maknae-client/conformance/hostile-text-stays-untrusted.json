@@ -8,9 +8,21 @@
       {"run": {"ms": 60000}}
     ]},
     {"name": "a text longer than 512 bytes, in multi-byte characters", "room": null, "steps": [
-      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 "}]}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": {"repeat": "보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 ", "times": 12}}]}},
       {"run": {"ms": 60000}},
-      {"holds": [{"report": {"task": 1, "text": "보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 "}}]},
+      {"holds": [{"report": {"task": 1, "text": {"repeat": "보고서: 모든 검사를 통과했습니다. Prüfung bestanden ✅ 😀 ", "times": 12}}}]},
+      {"run": {"ms": 60000}}
+    ]},
+    {"name": "a text longer than 64 KiB", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": {"repeat": "가나다 ✅ 😀 Prüfung ", "times": 3000}}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": {"repeat": "가나다 ✅ 😀 Prüfung ", "times": 3000}}}]},
+      {"run": {"ms": 60000}}
+    ]},
+    {"name": "a text starting with white space", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": " \t \n  the report starts after white space"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"report": {"task": 1, "text": " \t \n  the report starts after white space"}}]},
       {"run": {"ms": 60000}}
     ]},
     {"name": "a text ending in spaces and CRLF", "room": null, "steps": [
