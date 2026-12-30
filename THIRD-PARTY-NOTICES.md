@@ -19,7 +19,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | anstyle | 1.0.14 | MIT OR Apache-2.0 |
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 |
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 |
-| anyhow | 1.0.104 | MIT OR Apache-2.0 |
+| anyhow | 1.0.105 | MIT OR Apache-2.0 |
 | arc-swap | 1.9.5 | MIT OR Apache-2.0 |
 | arraydeque | 0.5.1 | MIT OR Apache-2.0 |
 | asn1-rs | 0.7.2 | MIT OR Apache-2.0 |
@@ -44,16 +44,16 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | ciborium-io | 0.2.2 | Apache-2.0 |
 | ciborium-ll | 0.2.2 | Apache-2.0 |
 | clang-sys | 1.9.1 | Apache-2.0 |
-| clap | 4.6.9 | MIT OR Apache-2.0 |
-| clap_builder | 4.6.7 | MIT OR Apache-2.0 |
+| clap | 4.6.10 | MIT OR Apache-2.0 |
+| clap_builder | 4.6.10 | MIT OR Apache-2.0 |
 | clap_derive | 4.6.9 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 |
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
-| crypto-profile | 0.10.2 | MIT OR Apache-2.0 |
-| crypto-profile-awslc4 | 0.10.2 | MIT OR Apache-2.0 |
+| crypto-profile | 0.10.3 | MIT OR Apache-2.0 |
+| crypto-profile-awslc4 | 0.10.3 | MIT OR Apache-2.0 |
 | darling | 0.20.11 | MIT |
 | darling_core | 0.20.11 | MIT |
 | darling_macro | 0.20.11 | MIT |
@@ -67,6 +67,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | encoding_rs | 0.8.35 | Apache-2.0 OR MIT OR BSD-3-Clause |
 | errno | 0.3.14 | MIT OR Apache-2.0 |
+| fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | find-msvc-tools | 0.1.10 | MIT OR Apache-2.0 |
 | fnv | 1.0.7 | Apache-2.0 OR MIT |
 | foldhash | 0.2.0 | Zlib |
@@ -76,15 +77,17 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | futures-core | 0.3.33 | MIT OR Apache-2.0 |
 | futures-task | 0.3.33 | MIT OR Apache-2.0 |
 | futures-util | 0.3.33 | MIT OR Apache-2.0 |
+| getrandom | 0.4.3 | MIT OR Apache-2.0 |
 | glob | 0.3.4 | MIT OR Apache-2.0 |
 | half | 2.7.1 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 |
 | hashlink | 0.12.2 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
-| http | 1.5.0 | MIT OR Apache-2.0 |
+| http | 1.6.0 | MIT OR Apache-2.0 |
 | http-body | 1.1.0 | MIT |
 | http-body-util | 0.1.4 | MIT |
 | httparse | 1.10.1 | MIT OR Apache-2.0 |
+| httpdate | 1.0.3 | MIT OR Apache-2.0 |
 | hyper | 1.11.0 | MIT |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT |
 | hyper-util | 0.1.20 | MIT |
@@ -105,7 +108,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | itoa | 1.0.18 | MIT OR Apache-2.0 |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.0 | MIT OR Apache-2.0 |
-| libc | 0.2.191 | MIT OR Apache-2.0 |
+| libc | 0.2.192 | MIT OR Apache-2.0 |
 | libloading | 0.8.9 | ISC |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | listenfd | 1.0.2 | Apache-2.0 |
@@ -118,7 +121,9 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | maknae-audit-append | 0.0.0 | Apache-2.0 |
 | maknae-authz-basic | 0.0.0 | Apache-2.0 |
 | maknae-classification-aus | 0.0.0 | Apache-2.0 |
+| maknae-client | 0.0.0 | Apache-2.0 |
 | maknae-config | 0.0.0 | Apache-2.0 |
+| maknae-confine | 0.0.0 | Apache-2.0 |
 | maknae-crypto | 0.0.0 | Apache-2.0 |
 | maknae-deputy | 0.0.0 | Apache-2.0 |
 | maknae-egress | 0.0.0 | Apache-2.0 |
@@ -126,12 +131,15 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | maknae-graph | 0.0.0 | Apache-2.0 |
 | maknae-io | 0.0.0 | Apache-2.0 |
 | maknae-kernel | 0.0.0 | Apache-2.0 |
+| maknae-launch | 0.0.0 | Apache-2.0 |
+| maknae-launch-gate | 0.0.0 | Apache-2.0 |
 | maknae-llm | 0.0.0 | Apache-2.0 |
 | maknae-loop | 0.0.0 | Apache-2.0 |
 | maknae-mcp | 0.0.0 | Apache-2.0 |
 | maknae-msgs | 0.0.0 | Apache-2.0 |
 | maknae-plane | 0.0.0 | Apache-2.0 |
 | maknae-proto | 0.0.0 | Apache-2.0 |
+| maknae-proxy | 0.0.0 | Apache-2.0 |
 | maknae-seal | 0.0.0 | Apache-2.0 |
 | maknae-security | 0.0.0 | Apache-2.0 |
 | maknae-spif | 0.0.0 | Apache-2.0 |
@@ -141,12 +149,14 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | maknae-subject-ctx | 0.0.0 | Apache-2.0 |
 | maknae-subject-ctx-mint | 0.0.0 | Apache-2.0 |
 | maknae-sys | 0.0.0 | Apache-2.0 |
+| maknae-tool-run | 0.0.0 | Apache-2.0 |
 | maknae-vault | 0.0.0 | Apache-2.0 |
 | maknaed | 0.0.0 | Apache-2.0 |
 | memchr | 2.8.3 | Unlicense OR MIT |
 | memoffset | 0.9.1 | MIT |
+| microkosmos-proxy-engine | 0.1.0 | Apache-2.0 |
 | minimal-lexical | 0.2.1 | MIT OR Apache-2.0 |
-| mio | 1.2.2 | MIT |
+| mio | 1.2.6 | MIT |
 | nix | 0.32.0 | MIT |
 | nom | 7.1.3 | MIT |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 |
@@ -158,7 +168,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | openssl-probe | 0.2.1 | MIT OR Apache-2.0 |
 | pem | 4.0.0 | MIT |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 |
 | potential_utf | 0.1.5 | Unicode-3.0 |
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 |
@@ -176,7 +186,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | rusticata-macros | 4.1.0 | MIT OR Apache-2.0 |
 | rustify | 0.7.0 | MIT |
 | rustify_derive | 0.5.5 | MIT |
-| rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| rustix | 1.1.7 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT |
 | rustls-native-certs | 0.8.4 | Apache-2.0 OR ISC OR MIT |
 | rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 |
@@ -186,10 +196,10 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 |
 | security-framework | 3.7.0 | MIT OR Apache-2.0 |
 | security-framework-sys | 2.17.0 | MIT OR Apache-2.0 |
-| serde | 1.0.229 | MIT OR Apache-2.0 |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 |
+| serde | 1.0.230 | MIT OR Apache-2.0 |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_urlencoded | 0.7.1 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 |
@@ -206,6 +216,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | synstructure | 0.12.6 | MIT |
 | synstructure | 0.13.2 | MIT |
 | synstructure | 0.14.0 | MIT |
+| tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 |
 | thiserror | 2.0.20 | MIT OR Apache-2.0 |
 | thiserror-impl | 1.0.69 | MIT OR Apache-2.0 |
@@ -214,7 +225,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | time-core | 0.1.9 | MIT OR Apache-2.0 |
 | time-macros | 0.2.32 | MIT OR Apache-2.0 |
 | tinystr | 0.8.5 | Unicode-3.0 |
-| tokio | 1.54.1 | MIT |
+| tokio | 1.55.0 | MIT |
 | tokio-macros | 2.7.2 | MIT |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 |
 | tower | 0.5.3 | MIT |
