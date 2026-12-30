@@ -72,7 +72,7 @@ pub(crate) fn cli_config_specs() -> [SectionSpec; 3] {
     [
         SectionSpec {
             name: VAULT_SECTION.to_string(),
-            required: true,
+            required: false,
         },
         SectionSpec {
             name: TRANSPORT_SECTION.to_string(),
@@ -945,11 +945,11 @@ fn trust_from(
     document: &Document,
     issuer: impl FnOnce() -> Result<CaBundle, VaultError>,
 ) -> Result<(Arc<ControlTrust>, SanRule), String> {
-    let vault = maknae_vault::vault_config_from_document(document).map_err(|e| e.to_string())?;
+    let deployment_id = maknae_vault::deployment_id_of(document).map_err(|e| e.to_string())?;
     let issuer = issuer().map_err(|e| e.to_string())?;
     let trust =
         ControlTrust::from_pin(&issuer, maknae_vault::Crl::none()).map_err(|e| e.to_string())?;
-    let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id);
+    let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
     Ok((trust, kernel))
 }
 
@@ -2979,6 +2979,29 @@ mod tests {
         assert_eq!(outcome, Ok(true));
         assert_eq!(peer, maknae_vault::ChannelPeer::Certless);
         assert_eq!(verb, maknae_proto::Verb::Ping);
+    }
+
+    #[tokio::test]
+    async fn a_command_reaches_the_kernel_with_no_vault_section_and_a_login_still_needs_one() {
+        let kernel = StandIn::new("no-vault-section");
+        std::fs::write(
+            kernel.dir.join("maknae.yaml"),
+            format!(
+                "core:\n  deployment_id: d\ntransport:\n  socket_path: {}\n",
+                kernel.dir.join("plane.sock").display()
+            ),
+        )
+        .unwrap();
+        let command = execute_in(Verb::Ping, || kernel.config(), |d| kernel.trust(d));
+        let (outcome, _, verb) = kernel.answering(Payload::Pong, command).await;
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(verb, maknae_proto::Verb::Ping);
+
+        let (_, document, _) = kernel.config().unwrap();
+        assert_eq!(
+            crate::login::user_session(&document, &kernel.dir).err(),
+            Some("required config key absent: vault".to_string())
+        );
     }
 
     #[tokio::test]

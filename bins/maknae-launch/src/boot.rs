@@ -672,10 +672,10 @@ pub fn trust_inputs(
             let unreadable = |e: String| BootError::PersonConfig(dir.clone(), e);
             let document = maknae_config::load_config(dir, &person_specs())
                 .map_err(|e| unreadable(e.to_string()))?;
-            let vault = maknae_vault::vault_config_from_document(&document)
-                .map_err(|e| unreadable(e.to_string()))?;
+            let trust_domain =
+                maknae_vault::deployment_id_of(&document).map_err(|e| unreadable(e.to_string()))?;
             Ok(TrustInputs {
-                trust_domain: vault.deployment_id,
+                trust_domain,
                 agent: None,
             })
         }
@@ -700,7 +700,7 @@ pub fn issuer_pin(
 /// The registry `maknae`'s `cli_config_specs` loads under, so a file the CLI accepts loads here.
 fn person_specs() -> [SectionSpec; 3] {
     [
-        (maknae_vault::VAULT_SECTION, true),
+        (maknae_vault::VAULT_SECTION, false),
         (maknae_config::TRANSPORT_SECTION, false),
         ("agent", false),
     ]
@@ -1311,11 +1311,22 @@ mod tests {
         );
 
         std::fs::write(&file, "core:\n  deployment_id: d\n").unwrap();
-        let no_vault = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!());
-        assert!(
-            matches!(no_vault, Err(BootError::PersonConfig(..))),
-            "{no_vault:?}"
-        );
+        let no_vault =
+            trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!()).unwrap();
+        assert_eq!(no_vault.trust_domain, "d");
+
+        for body in [
+            "core:\n  schema_version: 1\n",
+            "vault:\n  addr: https://v.example:8200\n  deployment_id: d\n",
+        ] {
+            std::fs::write(&file, body).unwrap();
+            let refused = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!());
+            assert!(
+                matches!(&refused, Err(BootError::PersonConfig(d, e))
+                    if *d == dir && e == "required config key absent: core.deployment_id"),
+                "{refused:?}"
+            );
+        }
     }
 
     fn issuer_file(tls: &Path, ca: &maknae_vault::test_pki::TestCa) {

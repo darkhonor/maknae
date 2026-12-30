@@ -298,6 +298,17 @@ pub fn validate_vault_addr(addr: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// `core.deployment_id`, the trust domain every plane name is issued under; no `vault` section
+/// is needed.
+pub fn deployment_id_of(doc: &Document) -> Result<String, VaultError> {
+    let id = doc
+        .section("core")
+        .and_then(|c| get_str(c, "deployment_id"))
+        .ok_or(VaultError::MissingKey("core.deployment_id"))?;
+    validate_deployment_id(id)?;
+    Ok(id.to_string())
+}
+
 /// Parse + validate the Vault settings out of an ALREADY-LOADED [`Document`]. This is
 /// the coherent-config seam (P1-A/P1-B): the CLI loads its config once with
 /// EVERY section it uses registered, then hands the parsed document here — so a
@@ -546,6 +557,43 @@ mod tests {
         let c = load(&d.0).unwrap();
         assert_eq!(c.addr, "https://v.example:8200");
         assert_eq!(c.deployment_id, "dev-01");
+    }
+
+    fn deployment_id_in(dir: &Path) -> Result<String, VaultError> {
+        let optional = |name: &str| SectionSpec {
+            name: name.to_string(),
+            required: false,
+        };
+        deployment_id_of(&load_config(dir, &[optional(VAULT_SECTION)])?)
+    }
+
+    #[test]
+    fn the_deployment_id_is_core_deployment_id_with_no_vault_section_needed() {
+        let d = TempDir::new("deployment-id-only");
+        d.write(
+            "maknae.yaml",
+            "core:\n  deployment_id: sentinel-vaultless\n",
+        );
+        assert_eq!(deployment_id_in(&d.0).unwrap(), "sentinel-vaultless");
+
+        d.write("maknae.yaml", "core:\n  schema_version: 1\n");
+        assert!(matches!(
+            deployment_id_in(&d.0),
+            Err(VaultError::MissingKey("core.deployment_id"))
+        ));
+        d.write(
+            "maknae.yaml",
+            "vault:\n  addr: https://v.example:8200\n  deployment_id: dev-02\n",
+        );
+        assert!(matches!(
+            deployment_id_in(&d.0),
+            Err(VaultError::MissingKey("core.deployment_id"))
+        ));
+        d.write("maknae.yaml", "core:\n  deployment_id: Sentinel/1\n");
+        assert!(matches!(
+            deployment_id_in(&d.0),
+            Err(VaultError::InvalidDeploymentId(id)) if id == "Sentinel/1"
+        ));
     }
 
     #[test]

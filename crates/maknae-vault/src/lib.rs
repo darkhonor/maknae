@@ -81,9 +81,9 @@ pub use ca::{
 };
 pub use client::{PlaneClient, PlaneIdentity};
 pub use config::{
-    error_chain, user_auth_from_value, validate_deployment_id, validate_vault_addr,
-    vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig, UserAuthMethod,
-    VaultConfig, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
+    deployment_id_of, error_chain, user_auth_from_value, validate_deployment_id,
+    validate_vault_addr, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
+    UserAuthMethod, VaultConfig, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
 pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;

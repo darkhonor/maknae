@@ -324,11 +324,10 @@ async fn mint() -> ProxyIdentityHex {
     let doc = load_config(&dir, &specs).unwrap();
     let transport: TransportConfig =
         transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
-    let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
+    let deployment_id = maknae_vault::deployment_id_of(&doc).unwrap();
     let ca = read_public_issuer().unwrap();
     let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
-    let kernel =
-        maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id);
+    let kernel = maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &deployment_id);
     let mut stream = PlaneConnector::connect_certless(&transport.socket_path, &trust, kernel)
         .await
         .unwrap();
