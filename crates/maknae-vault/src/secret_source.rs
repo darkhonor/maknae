@@ -33,6 +33,8 @@ pub const AGENT_IDENTITY_KEY_CRED_NAME: &str = "maknae-agent-identity-key";
 pub const HELPER_IDENTITY_KEY_CRED_NAME: &str = "maknae-helper-identity-key";
 pub const MAX_SEAL_KEY_BYTES: usize = 512;
 pub const GRAPH_KEY_CRED_NAME: &str = "maknaed-graph-key";
+pub const ISSUER_KEY_CRED_NAME: &str = "maknae-internal-issuer-key";
+pub const MAX_ISSUER_KEY_BYTES: usize = 512;
 pub const GRAPH_KEY_BYTES: usize = 32;
 pub(crate) const GRAPH_KEY_LENGTH: &str = "not exactly 32 bytes";
 const GRAPH_KEY_NOT_HEX: &str = "not 64 lower-case hexadecimal characters";
@@ -186,6 +188,53 @@ pub(crate) fn resolve_egress_secret_id_source(
         )),
     }
 }
+
+/// Where `maknaed` reads the internal issuer's private key: its unit's credential, or the macOS
+/// System-keychain item its pointer names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssuerKeySource {
+    CredentialsDirectory(PathBuf),
+    Keychain(PathBuf),
+}
+
+/// The sealed issuer key first start writes, which the posture marker names on Linux.
+pub fn issuer_sealed_credential(config_dir: &Path) -> PathBuf {
+    config_dir
+        .join("private")
+        .join(format!("{ISSUER_KEY_CRED_NAME}.cred"))
+}
+
+/// `$CREDENTIALS_DIRECTORY/maknae-internal-issuer-key` when the variable is set, else the
+/// keychain pointer under `config_dir`; an exported-empty variable is refused.
+pub fn resolve_issuer_key_source(
+    credentials_dir: Option<&Path>,
+    config_dir: &Path,
+) -> Result<IssuerKeySource, VaultError> {
+    match credentials_dir {
+        Some(dir) if dir.as_os_str().is_empty() => Err(VaultError::CredentialSource(
+            "$CREDENTIALS_DIRECTORY is exported but empty — refusing rather than falling through"
+                .to_string(),
+        )),
+        Some(dir) => Ok(IssuerKeySource::CredentialsDirectory(
+            dir.join(ISSUER_KEY_CRED_NAME),
+        )),
+        None => Ok(IssuerKeySource::Keychain(
+            crate::keychain_policy::issuer_keychain_pointer(config_dir),
+        )),
+    }
+}
+
+/// The issuer key's PKCS#8 as its keychain item holds it, in lowercase hex.
+pub fn issuer_key_from_hex(text: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let hex = text.as_bytes();
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() / 2 > MAX_ISSUER_KEY_BYTES {
+        return Err(VaultError::IssuerKey(ISSUER_KEY_SHAPE));
+    }
+    decode_hex(hex).map_err(|_| VaultError::IssuerKey(ISSUER_KEY_SHAPE))
+}
+
+pub(crate) const ISSUER_KEY_SHAPE: &str =
+    "not lower-case hexadecimal of at most 512 bytes, or empty";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphKeySource {

@@ -61,13 +61,6 @@ impl TestCa {
         self.issued(params, Arc::new(kp))
     }
 
-    /// This intermediate's subject and key, reissued by `parent` for signing certificates only.
-    pub fn reissued_without_crl_sign(&self, parent: &TestCa) -> Self {
-        let mut params = self.params.clone();
-        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        parent.issued(params, Arc::clone(&self.kp))
-    }
-
     fn issued(&self, params: rcgen::CertificateParams, kp: Arc<rcgen::KeyPair>) -> Self {
         let cert = params
             .signed_by(&*kp, &rcgen::Issuer::from_params(&self.params, &*self.kp))
@@ -296,11 +289,77 @@ pub fn crl_params(serials: &[&[u8]], (from, to): Years) -> rcgen::CertificateRev
     }
 }
 
+/// `der` as a `CERTIFICATE` PEM block, as the files under `tls/` hold it.
+pub fn certificate_pem(der: &[u8]) -> String {
+    crate::client::der_to_pem(der)
+}
+
 /// The serial number of a certificate, as its DER encodes it.
 pub fn serial(der: &[u8]) -> Vec<u8> {
     use x509_parser::prelude::FromDer;
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
     cert.tbs_certificate.raw_serial().to_vec()
+}
+
+/// An identity's leaf, DER.
+pub fn identity_leaf_der(identity: &PlaneIdentity) -> Vec<u8> {
+    CertificateDer::from_pem_slice(identity.leaf_pem().as_bytes())
+        .unwrap()
+        .to_vec()
+}
+
+/// A certificate's URI subject alternative names.
+pub fn uri_sans(der: &[u8]) -> Vec<String> {
+    use x509_parser::extensions::GeneralName;
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+    cert.subject_alternative_name()
+        .unwrap()
+        .map(|san| {
+            san.value
+                .general_names
+                .iter()
+                .filter_map(|name| match name {
+                    GeneralName::URI(uri) => Some(uri.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A certificate's validity, (not before, not after), in unix seconds.
+pub fn validity(der: &[u8]) -> (u64, u64) {
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+    let v = cert.validity();
+    (
+        v.not_before.timestamp() as u64,
+        v.not_after.timestamp() as u64,
+    )
+}
+
+/// A revocation list's contents.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub this_update: i64,
+    pub next_update: Option<i64>,
+    /// Each serial and its revocation time.
+    pub revoked: Vec<(Vec<u8>, i64)>,
+}
+
+pub fn listed(crl_der: &[u8]) -> Listed {
+    use x509_parser::prelude::FromDer;
+    let (_, crl) =
+        x509_parser::revocation_list::CertificateRevocationList::from_der(crl_der).unwrap();
+    Listed {
+        this_update: crl.last_update().timestamp(),
+        next_update: crl.next_update().map(|t| t.timestamp()),
+        revoked: crl
+            .iter_revoked_certificates()
+            .map(|r| (r.raw_serial().to_vec(), r.revocation_date.timestamp()))
+            .collect(),
+    }
 }
 
 /// The serial number of an identity's leaf.

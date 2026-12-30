@@ -1,0 +1,536 @@
+//! The kernel's own issuer: it signs every component's leaf and the revocation list.
+use maknae_audit_append::{AuditEmit, AuditRecord, SessionIds};
+use maknae_crypto::ca::{CaError, Issuer, Leaf, RevocationList, Signed, Validity};
+use maknae_vault::standing::BoxFuture;
+use maknae_vault::{IssuerKeySource, LeafSource, Plane, PlaneSubject, VaultError};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+pub(crate) const ISSUE_ACTION: &str = "cert.issue";
+const AGENT_LEAF: Duration = Duration::from_secs(3_600);
+const MEMBER_LEAF: Duration = Duration::from_secs(259_200);
+/// How long a revocation list is good for: the longest a leaf lives.
+pub(crate) const LIST_LIFETIME: u64 = 259_200;
+
+/// An unexpired leaf the kernel issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub serial: Vec<u8>,
+    pub not_after: u64,
+}
+
+pub(crate) struct KernelIssuer {
+    issuer: Issuer,
+    deployment_id: String,
+    held: Mutex<BTreeMap<String, Vec<Held>>>,
+}
+
+impl KernelIssuer {
+    /// The issuer whose certificate is `config_dir/tls/maknae-int-ca.crt`, with its key from
+    /// `source`.
+    pub(crate) fn open(
+        source: &IssuerKeySource,
+        config_dir: &Path,
+        deployment_id: &str,
+    ) -> Result<Arc<Self>, String> {
+        let pin = maknae_vault::load_ca_pin(config_dir)
+            .map_err(|e| format!("the internal issuer certificate: {e}"))?;
+        let key = maknae_vault::read_issuer_key(source)
+            .map_err(|e| format!("the internal issuer key: {e}"))?;
+        Self::from_parts(&pin.int_der, &key, deployment_id)
+    }
+
+    pub(crate) fn from_parts(
+        certificate_der: &[u8],
+        key_pkcs8: &[u8],
+        deployment_id: &str,
+    ) -> Result<Arc<Self>, String> {
+        let issuer = Issuer::load(certificate_der, key_pkcs8).map_err(|e| match e {
+            CaError::Key => {
+                "the internal issuer key cannot be read or is not the certificate's".to_string()
+            }
+            e => format!("the internal issuer certificate: {e}"),
+        })?;
+        Ok(Arc::new(Self {
+            issuer,
+            deployment_id: deployment_id.to_string(),
+            held: Mutex::default(),
+        }))
+    }
+
+    pub(crate) fn certificate_der(&self) -> &[u8] {
+        self.issuer.certificate_der()
+    }
+
+    /// `subject`'s leaf for `public_key`, signed at `now` for its lifetime, and held.
+    pub(crate) fn sign(
+        &self,
+        subject: &PlaneSubject,
+        public_key: &[u8],
+        now: u64,
+    ) -> Result<Signed, CaError> {
+        let validity = Validity::from_now(now, leaf_lifetime(subject).as_secs());
+        let signed = self.issuer.sign_leaf(&Leaf {
+            public_key,
+            uri: &subject.san(&self.deployment_id),
+            validity,
+        })?;
+        let mut held = self.leaves();
+        held.retain(|_, leaves| {
+            leaves.retain(|leaf| leaf.not_after >= now);
+            !leaves.is_empty()
+        });
+        held.entry(subject.identity_name().into_owned())
+            .or_default()
+            .push(Held {
+                serial: signed.serial.clone(),
+                not_after: validity.not_after,
+            });
+        Ok(signed)
+    }
+
+    /// The leaves held for `name` that have not ended by `now`, oldest first.
+    pub(crate) fn held(&self, name: &str, now: u64) -> Vec<Held> {
+        self.leaves()
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|leaf| leaf.not_after >= now)
+            .cloned()
+            .collect()
+    }
+
+    /// Every leaf held for `name`, which is held no longer.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "an unenrolled agent's leaves are revoked through it"
+        )
+    )]
+    pub(crate) fn forget(&self, name: &str) -> Vec<Held> {
+        self.leaves().remove(name).unwrap_or_default()
+    }
+
+    /// A list naming each serial in `revoked` at the time it was revoked, signed at `now`.
+    pub(crate) fn list(&self, revoked: &[(Vec<u8>, u64)], now: u64) -> Result<Vec<u8>, CaError> {
+        let entries: Vec<(&[u8], u64)> = revoked
+            .iter()
+            .map(|(serial, at)| (serial.as_slice(), *at))
+            .collect();
+        self.issuer.sign_crl(&RevocationList {
+            this_update: now,
+            next_update: now.saturating_add(LIST_LIFETIME),
+            revoked: &entries,
+        })
+    }
+
+    // The map is changed by whole-entry pushes, retains and removes, so a panic in between
+    // leaves no entry half made.
+    fn leaves(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<Held>>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn leaf_lifetime(subject: &PlaneSubject) -> Duration {
+    match subject {
+        PlaneSubject::Agent(_) | PlaneSubject::Helper(_) => AGENT_LEAF,
+        PlaneSubject::Fixed(Plane::Kernel | Plane::Runner(_) | Plane::Egress | Plane::Proxy) => {
+            MEMBER_LEAF
+        }
+    }
+}
+
+/// Where `cert.issue` records are appended.
+pub(crate) struct IssueTrail<E> {
+    pub(crate) emit: Arc<E>,
+    pub(crate) host: String,
+    pub(crate) socket: String,
+    pub(crate) euid: u32,
+    pub(crate) au3_1: serde_json::Value,
+    pub(crate) session_ids: Arc<SessionIds>,
+    pub(crate) append_bound: Duration,
+}
+
+impl<E: AuditEmit + Send + Sync> IssueTrail<E> {
+    /// The record of `subject`'s leaf `signed`, which ends at `not_after`.
+    pub(crate) fn issued(
+        &self,
+        subject: &PlaneSubject,
+        uri: &str,
+        signed: &Signed,
+        not_after: u64,
+    ) -> AuditRecord {
+        let seq = maknae_audit_append::Seq::new();
+        crate::run::make_record(
+            "cert",
+            &self.host,
+            &self.socket,
+            self.euid,
+            None,
+            None,
+            Some(uri),
+            self.session_ids.next_session(),
+            seq.next(),
+            ISSUE_ACTION,
+            Some(&subject.identity_name()),
+            "permit",
+            &format!(
+                "issued: serial {}, not after {not_after}",
+                crate::run::lower_hex(&signed.serial)
+            ),
+            "authorized",
+            &self.au3_1,
+        )
+    }
+
+    pub(crate) async fn record(&self, rec: &AuditRecord) -> Result<(), VaultError> {
+        self.emit
+            .emit_within(rec, self.append_bound)
+            .await
+            .map_err(|e| VaultError::Issue(format!("the cert.issue record was not appended: {e}")))
+    }
+}
+
+/// The kernel's own leaves, signed by its issuer and recorded.
+pub(crate) struct KernelLeaves<E> {
+    issuer: Arc<KernelIssuer>,
+    trail: IssueTrail<E>,
+}
+
+impl<E> KernelLeaves<E> {
+    pub(crate) fn new(issuer: Arc<KernelIssuer>, trail: IssueTrail<E>) -> Self {
+        Self { issuer, trail }
+    }
+}
+
+impl<E: AuditEmit + Send + Sync + 'static> LeafSource for KernelLeaves<E> {
+    fn issue<'a>(&'a self, csr_der: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, VaultError>> {
+        Box::pin(async move {
+            let subject = PlaneSubject::Fixed(Plane::Kernel);
+            let key = maknae_crypto::ca::csr_public_key(csr_der)
+                .map_err(|e| VaultError::Issue(e.to_string()))?;
+            let now = crate::run::unix_now();
+            let signed = self
+                .issuer
+                .sign(&subject, &key, now)
+                .map_err(|e| VaultError::Issue(e.to_string()))?;
+            let not_after = Validity::from_now(now, leaf_lifetime(&subject).as_secs()).not_after;
+            let uri = subject.san(&self.issuer.deployment_id);
+            self.trail
+                .record(&self.trail.issued(&subject, &uri, &signed, not_after))
+                .await?;
+            Ok(signed.certificate_der)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    use crate::test_fixtures::{issuer_material, other_issuer_material};
+    use maknae_audit_append::{AuditEmit, AuditError, AuditRecord};
+    use maknae_config::AgentId;
+    use maknae_crypto::rustls;
+    use maknae_crypto::rustls::client::danger::ServerCertVerifier;
+    use maknae_crypto::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use maknae_vault::test_pki::{listed, uri_sans, validity, Listed};
+    use maknae_vault::{Audience, Plane, PlaneSubject};
+
+    const TD: &str = "dev-01";
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<AuditRecord>>, bool);
+
+    impl Recorder {
+        fn failing() -> Self {
+            Self(Default::default(), true)
+        }
+
+        fn records(&self) -> Vec<AuditRecord> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl AuditEmit for Recorder {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), AuditError>> + Send {
+            let r = if self.1 {
+                Err(AuditError::WritePrimary("sentinel-issue-refused".into()))
+            } else {
+                self.0.lock().unwrap().push(rec.clone());
+                Ok(())
+            };
+            async move { r }
+        }
+    }
+
+    fn trail(recorder: &Arc<Recorder>) -> IssueTrail<Recorder> {
+        IssueTrail {
+            emit: Arc::clone(recorder),
+            host: "h".into(),
+            socket: "s".into(),
+            euid: 0,
+            au3_1: serde_json::Value::Null,
+            session_ids: Arc::new(maknae_audit_append::SessionIds::with_nonce(1)),
+            append_bound: Duration::from_secs(5),
+        }
+    }
+
+    fn issuer() -> Arc<KernelIssuer> {
+        let (cert, key) = issuer_material();
+        KernelIssuer::from_parts(cert, key, TD).unwrap()
+    }
+
+    fn identity_key() -> Vec<u8> {
+        let key = maknae_vault::IdentityKey::generate().unwrap();
+        maknae_vault::identity_public_from_hex(&key.public_hex()).unwrap()
+    }
+
+    #[derive(Debug)]
+    struct Kernel;
+
+    impl maknae_crypto::tls::PeerIdentity for Kernel {
+        fn check(&self, leaf: &maknae_crypto::tls::PeerLeaf<'_>) -> Result<(), rustls::Error> {
+            match leaf.uri_names()?.as_slice() {
+                [one] if *one == "spiffe://dev-01/plane/kernel" => Ok(()),
+                n => Err(rustls::Error::General(format!("names {n:?}"))),
+            }
+        }
+    }
+
+    fn verifies_on(anchor: &[u8], leaf: &[u8]) -> Result<(), rustls::Error> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(anchor.to_vec())).unwrap();
+        maknae_crypto::tls::server_cert_verifier_builder(
+            Arc::new(roots),
+            &maknae_crypto::control_policy().unwrap().tls,
+        )
+        .unwrap()
+        .with_peer_identity(Arc::new(Kernel))
+        .build()
+        .unwrap()
+        .verify_server_cert(
+            &CertificateDer::from(leaf.to_vec()),
+            &[],
+            &ServerName::try_from("maknae.invalid").unwrap(),
+            &[],
+            UnixTime::now(),
+        )
+        .map(drop)
+    }
+
+    #[tokio::test]
+    async fn the_kernel_signs_its_own_leaf_at_start_and_it_verifies_anchored_on_the_issuer() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let recorder = Arc::new(Recorder::default());
+        let leaves = KernelLeaves::new(Arc::clone(&issuer), trail(&recorder));
+        let client = maknae_vault::PlaneClient::with_source(
+            PlaneSubject::Fixed(Plane::Kernel),
+            TD,
+            Arc::new(leaves),
+        )
+        .unwrap();
+        let minted = client.mint().await.unwrap();
+        let leaf = maknae_vault::test_pki::identity_leaf_der(&minted);
+        verifies_on(issuer.certificate_der(), &leaf).unwrap();
+        let (other, _) = other_issuer_material();
+        assert!(verifies_on(other, &leaf).is_err());
+
+        let serial = maknae_vault::test_pki::serial(&leaf);
+        let held = issuer.held("maknae-kernel", crate::run::unix_now());
+        assert_eq!(
+            held.iter().map(|h| h.serial.clone()).collect::<Vec<_>>(),
+            std::slice::from_ref(&serial)
+        );
+        let recs = recorder.records();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        let rec = &recs[0];
+        assert_eq!(
+            (
+                rec.event.as_str(),
+                rec.action.as_str(),
+                rec.outcome.result.as_str(),
+                rec.outcome.posture.as_str(),
+            ),
+            ("cert", ISSUE_ACTION, "permit", "authorized")
+        );
+        assert_eq!(rec.object.as_deref(), Some("maknae-kernel"));
+        assert_eq!(
+            rec.subject.plane_uri_san.as_deref(),
+            Some("spiffe://dev-01/plane/kernel")
+        );
+        assert_eq!(
+            rec.outcome.reason,
+            format!(
+                "issued: serial {}, not after {}",
+                crate::run::lower_hex(&serial),
+                validity(&leaf).1
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaf_whose_record_cannot_be_appended_is_not_issued() {
+        maknae_crypto::init().unwrap();
+        let recorder = Arc::new(Recorder::failing());
+        let leaves = KernelLeaves::new(issuer(), trail(&recorder));
+        let client = maknae_vault::PlaneClient::with_source(
+            PlaneSubject::Fixed(Plane::Kernel),
+            TD,
+            Arc::new(leaves),
+        )
+        .unwrap();
+        assert!(client.mint().await.is_err());
+        assert!(client.current_identity().is_none());
+    }
+
+    #[test]
+    fn an_agents_leaf_ends_one_hour_after_it_is_signed_and_a_runners_seventy_two() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        let hobi = AgentId::parse("hobi").unwrap();
+        for (subject, lifetime) in [
+            (PlaneSubject::Agent(hobi.clone()), 3_600),
+            (PlaneSubject::Helper(hobi), 3_600),
+            (
+                PlaneSubject::Fixed(Plane::Runner(Audience::People)),
+                259_200,
+            ),
+            (
+                PlaneSubject::Fixed(Plane::Runner(Audience::Agents)),
+                259_200,
+            ),
+            (PlaneSubject::Fixed(Plane::Egress), 259_200),
+            (PlaneSubject::Fixed(Plane::Proxy), 259_200),
+            (PlaneSubject::Fixed(Plane::Kernel), 259_200),
+        ] {
+            assert_eq!(leaf_lifetime(&subject), Duration::from_secs(lifetime));
+            let signed = issuer.sign(&subject, &identity_key(), now).unwrap();
+            assert_eq!(
+                validity(&signed.certificate_der),
+                (now - 30, now + lifetime),
+                "{subject:?}"
+            );
+            assert_eq!(uri_sans(&signed.certificate_der), [subject.san(TD)]);
+        }
+    }
+
+    #[test]
+    fn a_signed_leaf_is_held_until_it_expires_and_a_forgotten_name_holds_none() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        let hobi = PlaneSubject::Agent(AgentId::parse("hobi").unwrap());
+        let jin = PlaneSubject::Agent(AgentId::parse("jin").unwrap());
+        let first = issuer.sign(&hobi, &identity_key(), now).unwrap();
+        let second = issuer.sign(&hobi, &identity_key(), now + 2_400).unwrap();
+        let other = issuer.sign(&jin, &identity_key(), now).unwrap();
+        let held = |name: &str, at: u64| {
+            issuer
+                .held(name, at)
+                .into_iter()
+                .map(|h| (h.serial, h.not_after))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            held("maknae-agent-hobi", now + 3_600),
+            [
+                (first.serial.clone(), now + 3_600),
+                (second.serial.clone(), now + 6_000)
+            ]
+        );
+        assert_eq!(
+            held("maknae-agent-hobi", now + 3_601),
+            [(second.serial.clone(), now + 6_000)],
+            "a leaf past its end is held no longer"
+        );
+        assert_eq!(held("maknae-agent-jin", now), [(other.serial, now + 3_600)]);
+        assert!(held("maknae-agent-namjoon", now).is_empty());
+
+        let forgotten: Vec<Vec<u8>> = issuer
+            .forget("maknae-agent-hobi")
+            .into_iter()
+            .map(|h| h.serial)
+            .collect();
+        assert_eq!(forgotten, [first.serial, second.serial]);
+        assert!(held("maknae-agent-hobi", now).is_empty());
+        assert!(issuer.forget("maknae-agent-hobi").is_empty());
+        assert_eq!(
+            held("maknae-agent-jin", now).len(),
+            1,
+            "another name is kept"
+        );
+
+        issuer.sign(&hobi, &identity_key(), now + 7_201).unwrap();
+        assert!(
+            held("maknae-agent-jin", now + 3_600).is_empty(),
+            "a leaf past its end is dropped at the next signing"
+        );
+        assert_eq!(issuer.forget("maknae-agent-jin"), []);
+    }
+
+    #[test]
+    fn the_kernel_refuses_to_start_on_an_issuer_key_that_is_not_the_certificates() {
+        maknae_crypto::init().unwrap();
+        let (cert, key) = issuer_material();
+        let (_, other_key) = other_issuer_material();
+        assert!(KernelIssuer::from_parts(cert, key, TD).is_ok());
+        let refused = KernelIssuer::from_parts(cert, other_key, TD).err().unwrap();
+        assert!(refused.contains("is not the certificate's"), "{refused}");
+        let refused = KernelIssuer::from_parts(cert, &[], TD).err().unwrap();
+        assert!(refused.contains("is not the certificate's"), "{refused}");
+    }
+
+    #[test]
+    fn the_kernel_opens_its_issuer_from_the_tls_directory_and_its_key_source() {
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = crate::test_fixtures::write_issuer(dir.path(), issuer_material());
+        let opened = KernelIssuer::open(&source, dir.path(), TD).unwrap();
+        assert_eq!(opened.certificate_der(), issuer_material().0);
+        crate::test_fixtures::write_issuer(dir.path(), other_issuer_material());
+        let (cert, _) = issuer_material();
+        std::fs::write(
+            dir.path().join("tls").join(maknae_vault::INT_CA_FILE),
+            maknae_vault::test_pki::certificate_pem(cert),
+        )
+        .unwrap();
+        let refused = KernelIssuer::open(&source, dir.path(), TD).err().unwrap();
+        assert!(refused.contains("is not the certificate's"), "{refused}");
+        let missing = maknae_vault::IssuerKeySource::CredentialsDirectory(
+            dir.path().join("no-such-credential"),
+        );
+        let refused = KernelIssuer::open(&missing, dir.path(), TD).err().unwrap();
+        assert!(refused.starts_with("the internal issuer key"), "{refused}");
+    }
+
+    #[test]
+    fn the_list_names_every_serial_given_with_its_time_and_is_due_in_seventy_two_hours() {
+        maknae_crypto::init().unwrap();
+        let issuer = issuer();
+        let now = crate::run::unix_now();
+        let der = issuer
+            .list(&[(vec![0x11; 16], 1_000), (vec![0x22; 16], now)], now)
+            .unwrap();
+        assert_eq!(
+            listed(&der),
+            Listed {
+                this_update: now as i64,
+                next_update: Some(now as i64 + 259_200),
+                revoked: vec![(vec![0x11; 16], 1_000), (vec![0x22; 16], now as i64)],
+            }
+        );
+        assert!(listed(&issuer.list(&[], now).unwrap()).revoked.is_empty());
+        let held = maknae_vault::Crl::none();
+        held.install(&der).unwrap();
+        assert!(held.lists(&[0x11; 16]) && held.lists(&[0x22; 16]));
+    }
+}

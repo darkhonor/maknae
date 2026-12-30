@@ -30,6 +30,7 @@ mod groupres;
 mod handler;
 mod host_env;
 pub mod identity_report;
+mod issuer;
 #[cfg(feature = "test-support")]
 mod launch_for_test;
 pub mod launch_ledger;

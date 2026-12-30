@@ -34,6 +34,7 @@ pub enum KeychainPlane {
     Graph,
     EgressIdentity,
     ProxyIdentity,
+    Issuer,
 }
 
 impl KeychainPlane {
@@ -46,12 +47,13 @@ impl KeychainPlane {
             KeychainPlane::Graph => "io.maknae.maknaed.graph",
             KeychainPlane::EgressIdentity => "io.maknae.maknae-egress.identity-key",
             KeychainPlane::ProxyIdentity => "io.maknae.maknae-proxy.identity-key",
+            KeychainPlane::Issuer => "io.maknae.maknaed.issuer",
         }
     }
 
     pub const fn account_name(self) -> &'static str {
         match self {
-            KeychainPlane::Daemon | KeychainPlane::Graph => "_maknae",
+            KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => "_maknae",
             KeychainPlane::Egress
             | KeychainPlane::EgressSecretId
             | KeychainPlane::EgressIdentity => "_maknae-egress",
@@ -68,6 +70,7 @@ impl KeychainPlane {
             KeychainPlane::Graph => "maknaed-graph-key.keychain",
             KeychainPlane::EgressIdentity => "maknae-egress-identity-key.keychain",
             KeychainPlane::ProxyIdentity => "maknae-proxy-identity-key.keychain",
+            KeychainPlane::Issuer => "maknaed-issuer-key.keychain",
         }
     }
 }
@@ -83,6 +86,10 @@ pub fn daemon_keychain_pointer(config_dir: &std::path::Path) -> std::path::PathB
 
 pub fn graph_keychain_pointer(config_dir: &std::path::Path) -> std::path::PathBuf {
     daemon_keychain_dir(config_dir).join(KeychainPlane::Graph.pointer_file())
+}
+
+pub fn issuer_keychain_pointer(config_dir: &std::path::Path) -> std::path::PathBuf {
+    daemon_keychain_dir(config_dir).join(KeychainPlane::Issuer.pointer_file())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +504,25 @@ mod tests {
                 status: -25300
             }))
         ));
+    }
+
+    #[test]
+    fn the_issuer_item_is_the_kernels_own_and_its_pointer_is_under_private() {
+        let plane = KeychainPlane::Issuer;
+        assert_eq!(
+            (plane.service(), plane.account_name(), plane.pointer_file()),
+            (
+                "io.maknae.maknaed.issuer",
+                "_maknae",
+                "maknaed-issuer-key.keychain"
+            )
+        );
+        assert_eq!(
+            issuer_keychain_pointer(std::path::Path::new("/etc/maknae")),
+            std::path::PathBuf::from("/etc/maknae/private/maknaed-issuer-key.keychain")
+        );
+        assert!(parse_pointer(&good(plane), plane).is_ok());
+        assert!(parse_pointer(&good(KeychainPlane::Graph), plane).is_err());
     }
 
     #[test]

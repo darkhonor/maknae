@@ -871,3 +871,53 @@ fn within_wait_on<F: std::future::Future<Output = ()> + 'static>(
         }
     }
 }
+
+type Material = (Vec<u8>, maknae_io::Zeroizing<Vec<u8>>);
+
+fn make_issuer() -> Material {
+    use maknae_crypto::ca::{create_root, Root, Validity};
+    let now = crate::run::unix_now();
+    let root = create_root("test root", Validity::from_now(now, 315_360_000)).unwrap();
+    let root = Root::load(&root.certificate_der, &root.key_pkcs8).unwrap();
+    let issuer = root
+        .create_issuer("test issuer", Validity::from_now(now, 157_680_000))
+        .unwrap();
+    (issuer.certificate_der, issuer.key_pkcs8)
+}
+
+/// An internal issuer's certificate and key, made once.
+pub(crate) fn issuer_material() -> (&'static [u8], &'static [u8]) {
+    static MADE: std::sync::OnceLock<Material> = std::sync::OnceLock::new();
+    let (cert, key) = MADE.get_or_init(make_issuer);
+    (cert, key)
+}
+
+/// Another issuer, under another root.
+pub(crate) fn other_issuer_material() -> (&'static [u8], &'static [u8]) {
+    static MADE: std::sync::OnceLock<Material> = std::sync::OnceLock::new();
+    let (cert, key) = MADE.get_or_init(make_issuer);
+    (cert, key)
+}
+
+/// `config_dir/tls/maknae-int-ca.crt` and the key's credential under `config_dir/credentials`,
+/// as first start leaves them; the key's source.
+pub(crate) fn write_issuer(
+    config_dir: &Path,
+    (cert, key): (&[u8], &[u8]),
+) -> maknae_vault::IssuerKeySource {
+    use std::os::unix::fs::PermissionsExt;
+    let tls = config_dir.join("tls");
+    let creds = config_dir.join("credentials");
+    for dir in [&tls, &creds] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        tls.join(maknae_vault::INT_CA_FILE),
+        maknae_vault::test_pki::certificate_pem(cert),
+    )
+    .unwrap();
+    let key_file = creds.join(maknae_vault::ISSUER_KEY_CRED_NAME);
+    std::fs::write(&key_file, key).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    maknae_vault::resolve_issuer_key_source(Some(&creds), config_dir).unwrap()
+}

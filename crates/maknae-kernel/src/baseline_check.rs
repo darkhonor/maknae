@@ -184,7 +184,10 @@ pub fn validate(
     let principal = principal.ok_or_else(|| {
         Invalid::Principal(crate::boot_gate::AuthzBootRefusal::MissingPrincipal.to_string())
     })?;
-    if let Err(e) = maknae_vault::vault_config_from_document(boot.document()) {
+    let vault = boot
+        .section(maknae_vault::VAULT_SECTION)
+        .map(|_| maknae_vault::vault_config_from_document(boot.document()));
+    if let Some(Err(e)) = vault {
         return Err(Invalid::Vault {
             cause: e.to_string(),
             principal,
@@ -1179,21 +1182,16 @@ mod tests {
     }
 
     #[test]
-    fn a_baseline_without_vault_is_refused_as_today_after_the_sink_opens() {
+    fn a_baseline_without_vault_is_accepted() {
         let mut no_vault = minimal();
         no_vault.retain(|(k, _)| *k != "vault");
-        let refused = validate(
+        let accepted = validate(
             doc(&no_vault),
             Mode::Accept,
             Path::new("/e"),
             &FakeEnv::default(),
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(refused, Invalid::Vault { ref cause, .. } if cause.contains("vault")),
-            "{refused:?}"
         );
+        assert!(accepted.is_ok(), "{:?}", accepted.err());
     }
 
     #[test]

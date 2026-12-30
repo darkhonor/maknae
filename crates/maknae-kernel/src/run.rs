@@ -8692,6 +8692,7 @@ pub fn run(config_dir: &Path) -> ExitCode {
     };
     let seams = BootSeams {
         graph_key: production_graph_key,
+        issuer_source: production_issuer_source,
         state_dir_open: StateDir::open,
         files: crate::boot::read_files,
         env: Arc::new(crate::host_env::HostEnv {
@@ -9778,137 +9779,57 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     liveness: Arc<crate::liveness::Liveness>,
 }
 
-/// Where the kernel reads the CA's revocation list, and the leaf it vouches for one with.
-pub(crate) trait CrlSource: Send + Sync {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>>;
-    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity>;
-}
-
-impl CrlSource for maknae_vault::PlaneClient {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
-        Box::pin(self.fetch_crl())
-    }
-
-    fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
-        self.current_identity()
-    }
-}
-
-/// The kernel's copy of the CA's revocation list, which every trust it builds checks leaves
-/// against: fetched at boot, at each reload and after each rotation of the kernel's leaf.
+/// The kernel's revocation list, which every trust it builds checks leaves against: signed by
+/// its issuer over the serials the control layer keeps, at boot and after each revocation.
 pub(crate) struct Revocation {
     pub(crate) crl: Arc<maknae_vault::Crl>,
-    source: Arc<dyn CrlSource>,
-    pin: maknae_vault::CaBundle,
-    trust_domain: String,
-    wanted: tokio::sync::Notify,
+    issuer: Arc<crate::issuer::KernelIssuer>,
+    desired: Arc<crate::desired::Desired>,
 }
 
 impl Revocation {
     pub(crate) fn new(
         crl: Arc<maknae_vault::Crl>,
-        source: Arc<dyn CrlSource>,
-        pin: &maknae_vault::CaBundle,
-        trust_domain: &str,
+        issuer: Arc<crate::issuer::KernelIssuer>,
+        desired: Arc<crate::desired::Desired>,
     ) -> Arc<Self> {
         Arc::new(Self {
             crl,
-            source,
-            pin: maknae_vault::CaBundle {
-                int_der: pin.int_der.clone(),
-            },
-            trust_domain: trust_domain.to_string(),
-            wanted: tokio::sync::Notify::new(),
+            issuer,
+            desired,
         })
     }
 
-    async fn fetch(&self) -> Result<(), maknae_vault::VaultError> {
-        let der = self.source.fetch().await?;
-        let kernel = self.source.kernel().ok_or_else(|| {
-            maknae_vault::VaultError::Handshake("no minted identity to vouch with".into())
-        })?;
-        let vouched = maknae_vault::vouch(&der, &self.pin, &kernel, &self.trust_domain)?;
-        let held = self.crl.der();
-        self.crl.install(&der)?;
-        if held.as_deref() != Some(&der[..]) {
-            journal(format!(
-                "maknaed: crl: a new revocation list is installed: {} entries",
-                self.crl.entries().unwrap_or(0)
-            ));
-        }
-        match vouched {
-            maknae_vault::Vouched::Clear => {}
-            maknae_vault::Vouched::KernelLeafListed => journal(
+    /// Signs and installs a list of every stored revocation, at `now`.
+    pub(crate) fn publish(&self, now: u64) -> Result<(), maknae_crypto::ca::CaError> {
+        let revoked: Vec<(Vec<u8>, u64)> = self
+            .desired
+            .revoked()
+            .into_iter()
+            .map(|(serial, revoked)| (serial, revoked.at))
+            .collect();
+        let der = self.issuer.list(&revoked, now)?;
+        self.crl
+            .install(&der)
+            .map_err(|e| maknae_crypto::ca::CaError::Encode(e.to_string()))?;
+        journal(format!(
+            "maknaed: crl: a new revocation list is installed: {} entries",
+            revoked.len()
+        ));
+        let own = self
+            .issuer
+            .held(maknae_vault::Plane::Kernel.identity_name(), now)
+            .pop();
+        if own.is_some_and(|leaf| self.crl.lists(&leaf.serial)) {
+            journal(
                 "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
                  and sent, and members and agents refuse the kernel until a restart or the leaf's \
                  next rotation mints a new one"
                     .into(),
-            ),
+            );
         }
         Ok(())
     }
-
-    /// A boot with no list to fetch starts without one, says so, and returns the wait before
-    /// the fetch is tried again.
-    async fn at_boot(&self) -> Option<Duration> {
-        let e = self.fetch().await.err()?;
-        journal(format!(
-            "maknaed: crl: no revocation list at boot ({e}); starting without one"
-        ));
-        Some(crate::desired::retry_after(None))
-    }
-
-    /// Asks for a fetch; asks made while one runs are answered by one more.
-    fn want(&self) {
-        self.wanted.notify_one();
-    }
-
-    /// One fetch, `asked` or after `waited` if it retries one that failed; the wait before
-    /// the next try. A fetch that fails, or a list that is not vouched for or does not install,
-    /// keeps the list held; an asked one says why and keeps the wait.
-    async fn refetch(&self, waited: Option<Duration>, asked: bool) -> Option<Duration> {
-        let held = self.crl.der().is_some();
-        match (self.fetch().await, waited) {
-            (Ok(()), None) => None,
-            (Ok(()), Some(_)) => {
-                if held {
-                    journal("maknaed: crl: the revocation list was fetched again".into());
-                }
-                None
-            }
-            (Err(e), waited) if asked => {
-                journal(format!(
-                    "maknaed: crl: the revocation list was not fetched ({e}); the list held \
-                     stays, and the fetch is retried"
-                ));
-                Some(waited.unwrap_or_else(|| crate::desired::retry_after(None)))
-            }
-            (Err(_), waited) => Some(crate::desired::retry_after(waited)),
-        }
-    }
-
-    /// Fetches once for each ask, and after `retry` while the last fetch failed.
-    async fn follow(self: Arc<Self>, mut retry: Option<Duration>) {
-        loop {
-            let asked = match retry {
-                None => {
-                    self.wanted.notified().await;
-                    true
-                }
-                Some(wait) => tokio::select! {
-                    () = self.wanted.notified() => true,
-                    () = tokio::time::sleep(wait) => false,
-                },
-            };
-            retry = self.refetch(retry, asked).await;
-        }
-    }
-}
-
-/// What the credential supervisor calls after it rotates the kernel's leaf.
-fn on_rotation(revocation: &Arc<Revocation>) -> impl Fn() + Send + 'static {
-    let revocation = Arc::clone(revocation);
-    move || revocation.want()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9949,7 +9870,6 @@ where
     E: AuditEmit + Send + Sync + 'static,
 {
     async fn run(self: &Arc<Self>) -> Result<crate::reload::Applied, crate::reload::Refusal> {
-        self.revocation.want();
         let reloaded = self.reload_in_turn().await;
         self.settle_tasks().await;
         reloaded
@@ -12248,6 +12168,7 @@ type PolicyLoader =
 /// tests pass their own.
 struct BootSeams {
     graph_key: GraphKeyReader,
+    issuer_source: fn(&Path) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError>,
     state_dir_open: fn(&Path, u32) -> Result<StateDir, StoreError>,
     files: FileReader,
     env: Arc<dyn crate::baseline_check::Env>,
@@ -13214,6 +13135,27 @@ fn production_graph_key(
     maknae_vault::read_graph_key(creds.as_deref(), config_dir)
 }
 
+fn production_issuer_source(
+    config_dir: &Path,
+) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError> {
+    let creds = maknae_vault::credentials_directory_env()?;
+    maknae_vault::resolve_issuer_key_source(creds.as_deref().map(Path::new), config_dir)
+}
+
+/// `core.deployment_id`: the trust domain every plane name is issued under.
+fn trust_domain_of(document: &maknae_config::Document) -> Result<String, RunError> {
+    let id = match document.section("core") {
+        Some(maknae_config::Value::Map(entries)) => entries.iter().find_map(|(k, v)| match v {
+            maknae_config::Value::Str(s) if k == "deployment_id" => Some(s.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    }
+    .ok_or_else(|| RunError::Other("core.deployment_id is missing".into()))?;
+    maknae_vault::validate_deployment_id(id).map_err(|e| RunError::Other(e.to_string()))?;
+    Ok(id.to_string())
+}
+
 async fn run_inner(
     config_dir: &Path,
     state_dir: &Path,
@@ -14038,56 +13980,18 @@ async fn boot_after_sink(
     let containment_status = Arc::clone(&booted.status.containment);
     let kernel_graph = Arc::new(Some(booted.status));
 
-    // Plane credential: resolve + read this plane's SecretID source (spec §5.1),
-    // authenticate, then mint a memory-only leaf below; the credential supervisor then
-    // runs concurrently (renewal + leaf rotation; rotation cadence is checked once per
-    // renewal cycle — Task-6 review note).
-    let client = Arc::new(
-        maknae_vault::PlaneClient::from_document(
-            boot.document(),
-            config_dir,
-            maknae_vault::Plane::Kernel,
-        )
-        .map_err(|e| RunError::Other(e.to_string()))?,
-    );
-    let trust_domain = maknae_vault::vault_config_from_document(boot.document())
-        .map_err(|e| RunError::Other(e.to_string()))?
-        .deployment_id;
-    let ca = maknae_vault::load_ca_pin(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
-    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl))
-        .map_err(|e| RunError::Other(e.to_string()))?;
-    let revocation = Revocation::new(
-        crl,
-        Arc::clone(&client) as Arc<dyn CrlSource>,
-        &ca,
-        &trust_domain,
-    );
+    let trust_domain = trust_domain_of(boot.document())?;
+    let issuer_source =
+        (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
 
-    // --- BOOT POSTURE RECORD (spec §5.2/§5.3): stated BEFORE mint, right after the
-    // plane client resolved which SecretID source it actually used. An append
-    // failure refuses boot (#265 C2).
-    //
-    // `expected_target` is `<config_dir>/private/maknaed-secret-id.{cred,keychain}`;
-    // `posture::determine` requires the marker's `target` to match it (spec §5.2).
-    let secret_source_kind = client
-        .secret_source()
-        .ok_or_else(|| RunError::Other("the kernel's plane client holds no Vault login".into()))?;
-    let expected_target = match secret_source_kind {
-        maknae_vault::CredentialSourceKind::CredentialsDirectory => {
-            maknae_vault::daemon_sealed_credential(config_dir)
-        }
-        maknae_vault::CredentialSourceKind::Keychain => {
-            maknae_vault::daemon_keychain_pointer(config_dir)
-        }
-        // Unused by `determine` for the plaintext branch (it ignores both the
-        // marker and the target unconditionally) — an empty path is fine.
-        maknae_vault::CredentialSourceKind::PlaintextPath => PathBuf::new(),
-    };
+    // The boot posture record states the issuer key's custody before the key is read; an
+    // append failure refuses boot (#265 C2).
+    let custody = crate::posture::CredentialSource::from(&issuer_source);
     let marker = read_posture_marker(config_dir);
     let posture = crate::posture::determine(
-        secret_source_kind.into(),
+        custody,
         marker.as_ref(),
-        &expected_target.to_string_lossy(),
+        &crate::posture::expected_target(&issuer_source, config_dir).to_string_lossy(),
     );
     let posture_rec = make_record(
         "boot",
@@ -14102,7 +14006,10 @@ async fn boot_after_sink(
         "posture",
         None,
         "permit",
-        &crate::posture::boot_reason(client.plane_key().as_str()),
+        &crate::posture::boot_reason(
+            maknae_crypto::plane_key::PlaneKey::MlDsa87.as_str(),
+            custody,
+        ),
         posture.as_str(),
         &audit_cfg.au3_1,
     );
@@ -14119,28 +14026,48 @@ async fn boot_after_sink(
         );
     }
 
+    let issuer = crate::issuer::KernelIssuer::open(&issuer_source, config_dir, &trust_domain)
+        .map_err(RunError::Other)?;
+    let ca = maknae_vault::CaBundle {
+        int_der: issuer.certificate_der().to_vec(),
+    };
+    let trust = maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl))
+        .map_err(|e| RunError::Other(e.to_string()))?;
+    let leaves = crate::issuer::KernelLeaves::new(
+        Arc::clone(&issuer),
+        crate::issuer::IssueTrail {
+            emit: Arc::clone(sink),
+            host: host.to_string(),
+            socket: socket.to_string(),
+            euid,
+            au3_1: audit_cfg.au3_1.clone(),
+            session_ids: Arc::clone(session_ids),
+            append_bound: AUDIT_APPEND_TIMEOUT,
+        },
+    );
+    let client = Arc::new(
+        maknae_vault::PlaneClient::with_source(
+            maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel),
+            &trust_domain,
+            Arc::new(leaves),
+        )
+        .map_err(|e| RunError::Other(e.to_string()))?,
+    );
     client
         .mint()
         .await
         .map_err(|e| RunError::Other(e.to_string()))?;
-    let crl_retry = revocation.at_boot().await;
+    let revocation = Revocation::new(crl, issuer, Arc::clone(&desired));
+    revocation
+        .publish(unix_now())
+        .map_err(|e| RunError::Other(format!("the revocation list: {e}")))?;
     // Retained (not `let _`, codex round-5 P1): the serve loop selects on this handle
-    // alongside the accept path and shutdown, so a supervisor exit (renewal/rotation
-    // retry window exhausted → `RenewalExpired`, or a panic/cancellation) stops the
-    // daemon instead of leaving the accept loop running as a zombie against a listener
-    // whose cert slot the supervisor already cleared.
-    let supervisor = client.spawn_supervisor_then(on_rotation(&revocation));
-    // #240 (review round 4): the abort that MUST precede `client.shutdown()`
-    // lives here, on the one path every exit takes — the accept loop's own
-    // abort-and-reap covers the graceful path and the ordering; this covers
-    // the post-mint `?` exits (gid, bind, signal install) that never reach it.
+    // alongside the accept path and shutdown, so a supervisor exit (rotation retry window
+    // exhausted, or a panic/cancellation) stops the daemon instead of leaving the accept
+    // loop running against a listener whose cert slot the supervisor already cleared.
+    let supervisor = client.spawn_supervisor();
     let supervisor_abort = supervisor.abort_handle();
 
-    // Once `mint()` succeeds the privileged kernel-plane Vault token is LIVE until
-    // lease expiry — so EVERY post-mint startup step (bind, and anything before the
-    // serve loop) must revoke it on failure, or the token leaks. Capture the whole
-    // post-mint outcome, revoke UNCONDITIONALLY, THEN propagate. (A pre-mint failure
-    // above skips revoke — there is nothing minted to revoke. Mirrors `cli.rs::execute`.)
     // Asked of the PDP ONCE, at boot -- not per request. The backend set is
     // fixed for the life of the process (static TCB, ADR-0002: no hot-swap),
     // so a per-request call could only ever return the same string, while
@@ -14213,8 +14140,6 @@ async fn boot_after_sink(
         revocation: Arc::clone(&revocation),
         liveness: Default::default(),
     };
-    let _fetching =
-        maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&revocation).follow(crl_retry));
     let outcome = serve_after_mint(
         &client,
         &trust,
@@ -14240,25 +14165,14 @@ async fn boot_after_sink(
     )
     .await;
 
-    // Retire the plane credential (revoke token, clear leaf) on the way out — on the
-    // graceful-shutdown path AND on any post-mint startup failure (e.g. bind).
-    // The supervisor is aborted first, on EVERY path (idempotent on the
-    // graceful one): detached, it could hold the client lock across a Vault
-    // call while `shutdown()` waits, or re-install a leaf after retirement.
     supervisor_abort.abort();
-    if let Err(e) = client.shutdown().await {
-        eprintln!("maknae-vault: {e}");
-    }
     outcome.map_err(RunError::Other)
 }
 
 /// The post-mint startup + serve: bind the group-gated plane listener, then run the
 /// accept loop until shutdown OR the credential supervisor exits. Split out so
-/// [`run_inner`] can revoke the minted Vault token on EVERY return path (a
-/// bind/startup failure here, a graceful shutdown, or a supervisor exit) before
-/// propagating — a `?` return from this function still runs the caller's
-/// unconditional `client.shutdown().await`. Returns the [`ServeOutcome`] the accept
-/// loop stopped on so [`run`] can map it to the process `ExitCode`.
+/// [`run_inner`] aborts the supervisor on EVERY return path. Returns the [`ServeOutcome`]
+/// the accept loop stopped on so [`run`] can map it to the process `ExitCode`.
 #[allow(clippy::too_many_arguments)]
 async fn serve_after_mint<B>(
     client: &Arc<maknae_vault::PlaneClient>,
@@ -18418,9 +18332,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     // (c) A valid default `authz.yaml` + an enrolled principal gets PAST the
-    // authz gate: the boot posture record is emitted (client construct + source
-    // resolve succeeded), and boot only fails later, at `mint()` (no live Vault
-    // in this unit test) — a `RunError::Other`, never `RunError::Authz`.
+    // authz gate: the boot posture record is emitted, and boot only fails later, at
+    // the issuer key (the credential holds no key) — a `RunError::Other`, never
+    // `RunError::Authz`.
     //
     // **Root-gated (best-effort):** `maknae_config::load_authz` asserts
     // `authz.yaml` is owned by uid 0 (spec §4.6/§7, `maknae-config/src/authz.rs`)
@@ -18460,7 +18374,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         ));
         let _ = std::fs::remove_dir_all(&creds_dir);
         std::fs::create_dir_all(&creds_dir).unwrap();
-        std::fs::write(creds_dir.join("maknaed-secret-id"), "secret-value").unwrap();
+        std::fs::write(
+            creds_dir.join(maknae_vault::ISSUER_KEY_CRED_NAME),
+            "not a key",
+        )
+        .unwrap();
         std::env::set_var("CREDENTIALS_DIRECTORY", &creds_dir);
 
         let result = block_on_run_inner(&d.0);
@@ -18493,7 +18411,10 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             assert_eq!(posture_rec.outcome.posture, "unverified");
             assert_eq!(
                 posture_rec.outcome.reason,
-                crate::posture::boot_reason("ml-dsa-87")
+                crate::posture::boot_reason(
+                    "ml-dsa-87",
+                    crate::posture::CredentialSource::CredentialsDirectory
+                )
             );
             assert_eq!(posture_rec.subject.user, None);
             assert_eq!(posture_rec.source.uid, nix::unistd::geteuid().as_raw());
@@ -20959,6 +20880,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn test_seams() -> BootSeams {
         BootSeams {
             graph_key: test_graph_key,
+            issuer_source: production_issuer_source,
             state_dir_open: StateDir::open,
             files: crate::boot::read_files_as_owner,
             env: Arc::new(TestEnv::default()),
@@ -21146,6 +21068,128 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn boot(d: &Dir) -> Result<ServeOutcome, RunError> {
         block_on_run_inner_with(&d.0, seams_with(TestEnv::default()))
+    }
+
+    fn issuer_in_credentials(
+        config_dir: &Path,
+    ) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError> {
+        maknae_vault::resolve_issuer_key_source(Some(&config_dir.join("credentials")), config_dir)
+    }
+
+    fn issuer_in_keychain(
+        config_dir: &Path,
+    ) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError> {
+        maknae_vault::resolve_issuer_key_source(None, config_dir)
+    }
+
+    /// The common fixture with no `vault` section and its issuer written as first start leaves
+    /// it; the socket's directory does not exist, so a start that reaches the bind ends there.
+    fn issuing_fixture(tag: &str) -> Dir {
+        let d = fixture(tag);
+        let yaml = format!(
+            "core:\n  deployment_id: dev-01\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}",
+            d.0.join("absent").join("maknaed.sock").display(),
+            d.0.join("audit.jsonl").display(),
+            crate::test_fixtures::DEPLOYMENT_YAML,
+            crate::test_fixtures::PROXY_YAML,
+        );
+        put(&d.0, "maknae.yaml", &yaml, 0o640);
+        for f in ["tls/vault-ca.crt", "maknaed-approle-id"] {
+            std::fs::remove_file(d.0.join(f)).unwrap();
+        }
+        crate::test_fixtures::write_issuer(&d.0, crate::test_fixtures::issuer_material());
+        d
+    }
+
+    fn posture_of(recs: &[AuditRecord]) -> (String, String) {
+        let r = recs
+            .iter()
+            .find(|r| r.event == "boot" && r.action == "posture")
+            .unwrap_or_else(|| panic!("no posture record in {recs:?}"));
+        (r.outcome.posture.clone(), r.outcome.reason.clone())
+    }
+
+    #[test]
+    fn the_kernel_starts_with_no_vault_section_and_no_vault_address() {
+        let _g = env_lock();
+        let d = issuing_fixture("starts-without-vault");
+        let from = journal_capture::since(0, "").1;
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_credentials,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if !m.to_lowercase().contains("vault")),
+            "the start ends serving, at the host's groups or the bind: {r:?}"
+        );
+        assert_eq!(
+            journal_capture::on_this_thread(
+                from,
+                "maknaed: crl: a new revocation list is installed: 0 entries"
+            )
+            .len(),
+            1
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        let issued: Vec<_> = recs
+            .iter()
+            .filter(|r| r.action == crate::issuer::ISSUE_ACTION)
+            .collect();
+        assert_eq!(issued.len(), 1, "{recs:?}");
+        assert_eq!(issued[0].outcome.result, "permit");
+        assert_eq!(issued[0].object.as_deref(), Some("maknae-kernel"));
+        assert_eq!(
+            issued[0].subject.plane_uri_san.as_deref(),
+            Some("spiffe://dev-01/plane/kernel")
+        );
+        let at = |action: &str| recs.iter().position(|r| r.action == action).unwrap();
+        assert!(at("posture") < at(crate::issuer::ISSUE_ACTION));
+    }
+
+    #[test]
+    fn the_boot_posture_record_names_the_issuer_keys_custody() {
+        let _g = env_lock();
+        let d = issuing_fixture("custody-credential");
+        let _ = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_credentials,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert_eq!(
+            posture_of(&trail_of(&d, "audit.jsonl")),
+            (
+                "unverified".to_string(),
+                "internal issuer key custody recorded: systemd credential; plane key: ml-dsa-87"
+                    .to_string()
+            )
+        );
+        let d = issuing_fixture("custody-keychain");
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: issuer_in_keychain,
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.starts_with("the internal issuer key")),
+            "no keychain item, so no key: {r:?}"
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        assert_eq!(
+            posture_of(&recs),
+            (
+                "unverified".to_string(),
+                "internal issuer key custody recorded: keychain item; plane key: ml-dsa-87"
+                    .to_string()
+            )
+        );
+        assert!(!recs.iter().any(|r| r.action == crate::issuer::ISSUE_ACTION));
     }
 
     fn refusing_conversations(
@@ -24465,64 +24509,9 @@ mod reload_fixture {
     pub(super) const ROOT_ADMIN: &str = "schema_version: 1\nbindings:\n  admin: [\"root\"]\n";
     const VAULT_ADDR_MARKER: &str = "vault_addr_marker: ";
 
-    /// The CA the fixture's kernel is issued by, and its kernel leaf.
-    pub(super) struct Pki {
-        pub(super) root: maknae_vault::test_pki::TestCa,
-        pub(super) int: maknae_vault::test_pki::TestCa,
-        pub(super) kernel: maknae_vault::PlaneIdentity,
-    }
-
-    pub(super) fn pki() -> &'static Pki {
-        static PKI: std::sync::OnceLock<Pki> = std::sync::OnceLock::new();
-        PKI.get_or_init(|| {
-            maknae_crypto::init().unwrap();
-            let key = maknae_crypto::plane_key::PlaneKey::MlDsa87;
-            let root = maknae_vault::test_pki::TestCa::new(key);
-            let int = root.intermediate("int", key.rcgen_algorithm());
-            let kernel = int.kernel(key, None);
-            Pki { root, int, kernel }
-        })
-    }
-
-    /// Vault's list as the fixture's kernel fetches it: each fetch takes the next answer, and
-    /// one with none queued is refused.
-    #[derive(Default)]
-    pub(super) struct Crls {
-        pub(super) answers: std::sync::Mutex<std::collections::VecDeque<Result<Vec<u8>, String>>>,
-        pub(super) fetched: std::sync::atomic::AtomicUsize,
-    }
-
-    impl CrlSource for Crls {
-        fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, maknae_vault::VaultError>> {
-            self.fetched
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let next = self.answers.lock().unwrap().pop_front();
-            let answer = next.unwrap_or_else(|| Err("sentinel-881-nothing-queued".into()));
-            Box::pin(std::future::ready(
-                answer.map_err(maknae_vault::VaultError::Handshake),
-            ))
-        }
-
-        fn kernel(&self) -> Option<maknae_vault::PlaneIdentity> {
-            Some(pki().kernel.clone())
-        }
-    }
-
-    pub(super) fn revocation(crls: &Arc<Crls>) -> Arc<Revocation> {
-        let pki = pki();
-        Revocation::new(
-            maknae_vault::Crl::none(),
-            Arc::clone(crls) as Arc<dyn CrlSource>,
-            &pki.int.pin(),
-            maknae_vault::test_pki::TRUST_DOMAIN,
-        )
-    }
-
     pub(super) struct Fx {
         pub(super) dir: PathBuf,
         pub(super) reloader: Arc<Reloader<HermeticAuthorizer, ReloadSink>>,
-        pub(super) crls: Arc<Crls>,
-        _fetching: maknae_launch_gate::AbortOnDrop,
         pub(super) status: KernelGraphStatus,
         pub(super) booted_released: usize,
         pub(super) _guard: Guard,
@@ -25711,8 +25700,12 @@ mod reload_fixture {
             crate::enrollment::SnapshotEnrollment(Arc::clone(&authorizer)),
         );
         let fixed = Arc::new(crate::desired::link::Fixed(opts.dials));
-        let crls = Arc::new(Crls::default());
-        let revocation = revocation(&crls);
+        let (cert, key) = crate::test_fixtures::issuer_material();
+        let revocation = Revocation::new(
+            maknae_vault::Crl::none(),
+            crate::issuer::KernelIssuer::from_parts(cert, key, "dev-01").unwrap(),
+            Arc::clone(&desired),
+        );
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
             Arc::clone(&tasks),
@@ -25795,8 +25788,6 @@ mod reload_fixture {
         Fx {
             _guard: Guard(owned),
             _committer: committer,
-            crls,
-            _fetching: maknae_launch_gate::AbortOnDrop::spawn(revocation.follow(None)),
             dir,
             reloader,
             status,
@@ -34011,17 +34002,14 @@ pub(crate) mod journal_capture {
 #[cfg(unix)]
 #[cfg(test)]
 mod revocation_tests {
-    use super::reload_fixture::*;
     use super::*;
+    use crate::desired::{Desired, Initiator, MemControl};
+    use maknae_vault::test_pki::listed;
 
-    async fn bounded<T>(f: impl Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(30), f)
-            .await
-            .expect("within 30 s")
-    }
-
-    fn the_issuers(serial: u8) -> Vec<u8> {
-        pki().int.crl(&[&[serial; 20]])
+    pub(super) fn issuer() -> Arc<crate::issuer::KernelIssuer> {
+        maknae_crypto::init().unwrap();
+        let (cert, key) = crate::test_fixtures::issuer_material();
+        crate::issuer::KernelIssuer::from_parts(cert, key, "dev-01").unwrap()
     }
 
     fn journaled(from: usize, needle: &str) -> Vec<String> {
@@ -34032,225 +34020,83 @@ mod revocation_tests {
         journal_capture::since(0, "").1
     }
 
-    #[tokio::test]
-    async fn a_boot_with_no_crl_to_fetch_starts_and_says_so() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
+    const OWN_LEAF: &str = "maknaed: crl: the revocation list names the kernel's own leaf";
+
+    #[test]
+    fn a_boot_installs_a_list_of_the_stored_revocations() {
+        let mem = MemControl::default();
+        let until = unix_now() + 3_600;
+        let earlier = Desired::over(&mem, 1).unwrap();
+        earlier.revoke(vec![0x0a; 16], until, Initiator::Person);
+        earlier.save().unwrap();
+        earlier.revoke(vec![0x0b; 16], until, Initiator::Kernel);
+        earlier.save().unwrap();
+        let stored = earlier.revoked();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Desired::over(&MemControl::with_layer(mem.layer()), 2).unwrap(),
+        );
         let from = mark();
-        r.at_boot().await;
-        assert_eq!(r.crl.der(), None);
-        let lines = journaled(from, "sentinel-881-nothing-queued");
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("no revocation list at boot"), "{lines:?}");
-        assert!(lines[0].contains("starting without one"), "{lines:?}");
-    }
-
-    #[tokio::test]
-    async fn a_failed_fetch_keeps_the_list_and_is_journaled() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let good = the_issuers(0x11);
-        crls.answers.lock().unwrap().extend([
-            Ok(good.clone()),
-            Err("sentinel-881-vault-down".into()),
-            Ok(pki().root.crl(&[&[0x22; 20]])),
-            Ok(b"sentinel-881-not-a-crl".to_vec()),
-        ]);
-        r.at_boot().await;
-        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
-        for needle in ["sentinel-881-vault-down", "does not verify", "not a CRL"] {
-            let from = mark();
-            r.refetch(None, true).await;
-            assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()), "{needle}");
-            let lines = journaled(from, needle);
-            assert_eq!(lines.len(), 1, "{needle}: {lines:?}");
-            assert!(lines[0].contains("the list held stays"), "{lines:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_list_the_kernels_leaf_does_not_verify_through_is_neither_installed_nor_sent() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let other =
-            maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
-        crls.answers.lock().unwrap().push_back(Ok(other.crl(&[])));
-        let changed = r.crl.changed();
-        r.refetch(None, true).await;
-        assert_eq!(r.crl.der(), None);
-        assert!(
-            !changed.has_changed().unwrap(),
-            "nothing for a session to send"
-        );
-    }
-
-    fn journaled_count(from: usize, needle: &str) -> usize {
-        journaled(from, needle).len()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_boot_fetch_is_installed_by_a_retry_with_no_new_ask() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let good = the_issuers(0x55);
-        crls.answers.lock().unwrap().extend([
-            Err("sentinel-881-boot-down".into()),
-            Err("sentinel-881-still-down".into()),
-            Ok(good.clone()),
-        ]);
-        let from = mark();
-        let started = tokio::time::Instant::now();
-        let retry = r.at_boot().await;
-        let mut changed = r.crl.changed();
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
-        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
-        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 3);
-        assert_eq!(journaled_count(from, "sentinel-881-boot-down"), 1);
+        let now = unix_now();
+        r.publish(now).unwrap();
+        let der = r.crl.der().expect("a list is installed");
+        let got = listed(&der);
+        assert_eq!(got.this_update, now as i64);
         assert_eq!(
-            journaled_count(from, "sentinel-881-still-down"),
-            0,
-            "not every retry"
+            got.revoked,
+            stored
+                .iter()
+                .map(|(serial, at)| (serial.clone(), at.at as i64))
+                .collect::<Vec<_>>()
         );
+        assert!(r.crl.lists(&[0x0a; 16]) && r.crl.lists(&[0x0b; 16]));
         assert_eq!(
-            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
-            0,
-            "no list was ever held"
-        );
-        assert_eq!(
-            journaled_count(
+            journaled(
                 from,
-                "maknaed: crl: a new revocation list is installed: 1 entries"
-            ),
+                "maknaed: crl: a new revocation list is installed: 2 entries"
+            )
+            .len(),
             1
         );
+        assert!(journaled(from, OWN_LEAF).is_empty());
     }
 
-    #[tokio::test]
-    async fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_what_mints_a_new_one() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let own = maknae_vault::test_pki::identity_serial(&pki().kernel);
-        let listed = pki().int.crl(&[&own]);
-        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
-        let from = mark();
-        let changed = r.crl.changed();
-        r.refetch(None, true).await;
-        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
-        assert!(changed.has_changed().unwrap(), "it is sent");
-        let lines = journaled(from, "the kernel's own leaf");
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("until a restart or the leaf's next rotation mints a new one"),
-            "{lines:?}"
+    #[test]
+    fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_so() {
+        let issuer = issuer();
+        let desired = Desired::in_memory(1).unwrap();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(&issuer),
+            Arc::clone(&desired),
         );
-    }
-
-    #[tokio::test]
-    async fn a_list_that_differs_from_the_one_held_is_journaled_with_its_entries() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let one = the_issuers(0x12);
-        let two = pki().int.crl(&[&[0x12; 20], &[0x13; 20]]);
-        crls.answers
-            .lock()
-            .unwrap()
-            .extend([Ok(one.clone()), Ok(one), Ok(two)]);
-        let installed = "maknaed: crl: a new revocation list is installed: ";
+        let key = maknae_vault::identity_public_from_hex(
+            &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
+        )
+        .unwrap();
+        let now = unix_now();
+        let own = issuer
+            .sign(
+                &maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel),
+                &key,
+                now,
+            )
+            .unwrap();
+        desired.revoke(vec![0x0c; 16], now + 3_600, Initiator::Person);
         let from = mark();
-        r.at_boot().await;
-        assert_eq!(
-            journaled(from, installed),
-            [format!("{installed}1 entries")]
-        );
+        r.publish(now).unwrap();
+        assert!(journaled(from, OWN_LEAF).is_empty(), "another serial");
+        desired.revoke(own.serial.clone(), now + 3_600, Initiator::Person);
         let from = mark();
-        r.refetch(None, true).await;
-        assert_eq!(journaled_count(from, installed), 0, "the same list");
-        r.refetch(None, true).await;
+        r.publish(now).unwrap();
+        assert!(r.crl.lists(&own.serial));
         assert_eq!(
-            journaled(from, installed),
-            [format!("{installed}2 entries")]
-        );
-        assert_eq!(journaled_count(from, "the kernel's own leaf"), 0);
-    }
-
-    #[tokio::test]
-    async fn each_failed_ask_is_journaled_and_keeps_the_wait_and_a_timer_retry_is_quiet_and_doubles_it(
-    ) {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        crls.answers.lock().unwrap().extend([
-            Err("sentinel-881-ask-1".into()),
-            Err("sentinel-881-ask-2".into()),
-            Err("sentinel-881-timer".into()),
-        ]);
-        let from = mark();
-        let five = Duration::from_secs(5);
-        assert_eq!(r.refetch(None, true).await, Some(five));
-        assert_eq!(r.refetch(Some(five), true).await, Some(five));
-        assert_eq!(
-            r.refetch(Some(five), false).await,
-            Some(Duration::from_secs(10))
-        );
-        for (needle, n) in [
-            ("sentinel-881-ask-1", 1),
-            ("sentinel-881-ask-2", 1),
-            ("sentinel-881-timer", 0),
-        ] {
-            assert_eq!(journaled_count(from, needle), n, "{needle}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_ask_during_the_retry_wait_fetches_at_once() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let good = the_issuers(0x66);
-        crls.answers
-            .lock()
-            .unwrap()
-            .extend([Err("sentinel-881-boot-down".into()), Ok(good.clone())]);
-        let retry = r.at_boot().await;
-        assert_eq!(retry, Some(Duration::from_secs(5)));
-        let mut changed = r.crl.changed();
-        let started = tokio::time::Instant::now();
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(retry));
-        r.want();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert_eq!(r.crl.der().as_deref(), Some(good.as_slice()));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failure_after_a_fetch_that_landed_is_journaled_and_retried_from_5_s() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let first = the_issuers(0x77);
-        let second = the_issuers(0x78);
-        crls.answers.lock().unwrap().extend([
-            Ok(first.clone()),
-            Err("sentinel-881-glitch".into()),
-            Err("sentinel-881-glitch".into()),
-            Ok(second.clone()),
-        ]);
-        assert_eq!(r.at_boot().await, None);
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
-        let from = mark();
-        let mut changed = r.crl.changed();
-        let started = tokio::time::Instant::now();
-        r.want();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::from_secs(15), "5 s, then 10 s");
-        assert_eq!(r.crl.der().as_deref(), Some(second.as_slice()));
-        assert_eq!(
-            journaled_count(from, "sentinel-881-glitch"),
-            1,
-            "the first failure only"
-        );
-        assert_eq!(
-            journaled_count(from, "maknaed: crl: the revocation list was fetched again"),
-            1
+            journaled(from, OWN_LEAF),
+            [format!(
+                "{OWN_LEAF}; it is installed and sent, and members and agents refuse the kernel \
+                 until a restart or the leaf's next rotation mints a new one"
+            )]
         );
     }
 
@@ -34263,42 +34109,6 @@ mod revocation_tests {
         .map(|w| w.as_secs())
         .collect();
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
-    }
-
-    #[tokio::test]
-    async fn a_reload_installs_the_new_list() {
-        let fx = Fx::with_baseline("crl-reload").await;
-        let crl = Arc::clone(&fx.reloader.revocation.crl);
-        let listed = the_issuers(0x33);
-        fx.crls
-            .answers
-            .lock()
-            .unwrap()
-            .push_back(Ok(listed.clone()));
-        let mut changed = crl.changed();
-        bounded(fx.reloader.run()).await.unwrap();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(crl.der().as_deref(), Some(listed.as_slice()));
-        assert!(crl.lists(&[0x33; 20]));
-        assert!(
-            Arc::ptr_eq(fx.reloader.links.crl(), &crl),
-            "the links send this list"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rotation_of_the_kernels_leaf_fetches_again() {
-        let crls = Arc::new(Crls::default());
-        let r = revocation(&crls);
-        let _following = maknae_launch_gate::AbortOnDrop::spawn(Arc::clone(&r).follow(None));
-        let rotated = on_rotation(&r);
-        let listed = the_issuers(0x44);
-        crls.answers.lock().unwrap().push_back(Ok(listed.clone()));
-        let mut changed = r.crl.changed();
-        rotated();
-        bounded(changed.changed()).await.unwrap();
-        assert_eq!(r.crl.der().as_deref(), Some(listed.as_slice()));
-        assert_eq!(crls.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 
@@ -41056,6 +40866,66 @@ mod task_sweep_tests {
             }
             other @ (StandingDown::Beat { .. } | StandingDown::CrlPart(_)) => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revocation_is_listed_and_sent_to_a_connected_member() {
+        use crate::desired::Component;
+        use maknae_proto::desired::StandingDown;
+        let (tx, mut members) = tokio::sync::mpsc::unbounded_channel();
+        let dial: Arc<dyn crate::desired::link::StandingDial> = Arc::new(Duplexes(tx));
+        let b = booting(
+            Arc::new(ManualClock::at(1_000)),
+            Arc::new(hobi_enrolled()),
+            vec![(Component::Egress, dial)],
+        );
+        let r = Revocation::new(
+            Arc::clone(b.links.crl()),
+            super::revocation_tests::issuer(),
+            Arc::clone(&b.desired),
+        );
+        b.boot(&Trail::new(0)).await;
+        let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())
+            .await
+            .expect("egress is dialled")
+            .unwrap();
+        async fn down<T: maknae_proto::launch_wire::Framed>(io: &mut tokio::io::DuplexStream) -> T {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                maknae_vault::framed::read_framed(io),
+            )
+            .await
+            .expect("a frame within 10 s")
+            .unwrap()
+        }
+        let opening: maknae_proto::EgressOrder = down(&mut egress).await;
+        assert_eq!(opening, maknae_proto::EgressOrder::Control);
+        assert!(matches!(
+            down::<StandingDown>(&mut egress).await,
+            StandingDown::State(_)
+        ));
+        let serial = vec![0x5e; 16];
+        b.desired.revoke(
+            serial.clone(),
+            unix_now() + 3_600,
+            crate::desired::Initiator::Person,
+        );
+        r.publish(unix_now()).unwrap();
+        let mut parts = maknae_vault::CrlParts::default();
+        let sent = loop {
+            match down::<StandingDown>(&mut egress).await {
+                StandingDown::CrlPart(p) => {
+                    if let Some(der) = parts.push(p.index, p.last, &p.bytes.0) {
+                        break der;
+                    }
+                }
+                StandingDown::State(_) | StandingDown::Beat { .. } => {}
+            }
+        };
+        assert_eq!(r.crl.der().as_deref(), Some(sent.as_slice()));
+        let held = maknae_vault::Crl::none();
+        held.install(&sent).unwrap();
+        assert!(held.lists(&serial));
     }
 
     #[tokio::test]

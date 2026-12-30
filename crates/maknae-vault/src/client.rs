@@ -629,7 +629,7 @@ fn pem_der(pem: &str, label: &str) -> Result<Vec<u8>, VaultError> {
     }
 }
 
-fn der_to_pem(der: &[u8]) -> String {
+pub(crate) fn der_to_pem(der: &[u8]) -> String {
     use base64::Engine;
     let body = base64::engine::general_purpose::STANDARD.encode(der);
     let mut pem = String::with_capacity(body.len() + body.len() / 64 + 64);

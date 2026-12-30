@@ -50,13 +50,18 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
                 .map(drop)
                 .map_err(EnrollError::Vault)
         }
+        KeychainPlane::Issuer => maknae_vault::issuer_key_from_hex(s)
+            .map(drop)
+            .map_err(EnrollError::Vault),
     }
 }
 
 /// The signing identifier `verify_release` pins for an item's trusted binary.
 pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
     match item {
-        KeychainPlane::Daemon | KeychainPlane::Graph => KeychainPlane::Daemon.service(),
+        KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => {
+            KeychainPlane::Daemon.service()
+        }
         KeychainPlane::Egress | KeychainPlane::EgressSecretId | KeychainPlane::EgressIdentity => {
             KeychainPlane::Egress.service()
         }
@@ -792,7 +797,8 @@ mod tests {
                 | KeychainPlane::ProxySecretId => true,
                 KeychainPlane::Graph
                 | KeychainPlane::EgressIdentity
-                | KeychainPlane::ProxyIdentity => false,
+                | KeychainPlane::ProxyIdentity
+                | KeychainPlane::Issuer => false,
             }
         }
         let planes = [

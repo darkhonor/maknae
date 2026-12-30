@@ -27,6 +27,7 @@ mod graph_key_io;
 mod http;
 #[cfg(unix)]
 mod issue;
+mod issuer_key_io;
 mod keychain;
 mod keychain_policy;
 pub mod launch_sig;
@@ -85,7 +86,7 @@ pub use config::{
     DEFAULT_PKI_INT_MOUNT, DEFAULT_RUNNER_APPROLE_MOUNT, DEFAULT_USERPASS_MOUNT,
     EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
-pub use crl::{vouch, Crl, CrlParts, Vouched, CRL_MAX_BYTES};
+pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;
@@ -97,11 +98,13 @@ pub use issue::{
     verify_proof, IdentityKey, LeafSource, SocketIssuer, BINDING_LEN, LEAF_WAIT_FIRST,
     LEAF_WAIT_MAX,
 };
+pub use issuer_key_io::read_issuer_key;
 pub use keychain_policy::{
     agent_identity_keychain_item, agent_keychain_item, daemon_keychain_pointer, gate,
-    graph_keychain_pointer, parse_pointer, pointer_document, read_agent_gated,
-    read_agent_identity_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
-    AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
+    graph_keychain_pointer, issuer_keychain_pointer, parse_pointer, pointer_document,
+    read_agent_gated, read_agent_identity_gated, read_gated, KeychainDelete, KeychainItem,
+    KeychainPlane, AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT,
+    SYSTEM_KEYCHAIN,
 };
 pub use maknae_io::peer_identity::{
     creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,
@@ -125,13 +128,15 @@ pub use seal_pub_store::{
 pub use secret_io::read_agent_secret;
 pub use secret_source::{
     credentials_directory_env, daemon_sealed_credential, generate_graph_key, graph_key_from_bytes,
-    graph_key_from_hex, resolve_agent_secret_source, resolve_daemon_secret_source,
-    resolve_egress_seal_key_source, resolve_graph_key_source, seal_key_from_hex, seal_key_to_hex,
-    CredentialSourceKind, DaemonSecretSource, EgressSealKeySource, GraphKeySource,
-    SecretSourceError, AGENT_IDENTITY_KEY_CRED_NAME, DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME,
+    graph_key_from_hex, issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
+    resolve_daemon_secret_source, resolve_egress_seal_key_source, resolve_graph_key_source,
+    resolve_issuer_key_source, seal_key_from_hex, seal_key_to_hex, CredentialSourceKind,
+    DaemonSecretSource, EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
+    AGENT_IDENTITY_KEY_CRED_NAME, DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME,
     EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
-    GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
-    MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME, PROXY_SECRET_ID_CRED_NAME,
+    GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME,
+    MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
+    PROXY_SECRET_ID_CRED_NAME,
 };
 #[cfg(unix)]
 pub use socket::bind_listener as bind_group_gated_uds;

@@ -68,16 +68,8 @@ impl PlaneClient {
     /// `current_identity()` returns `None` (fail closed) whether or not the caller
     /// observes the handle.
     pub fn spawn_supervisor(&self) -> tokio::task::JoinHandle<VaultError> {
-        self.spawn_supervisor_then(|| {})
-    }
-
-    /// [`Self::spawn_supervisor`], calling `rotated` after each rotation of the leaf succeeds.
-    pub fn spawn_supervisor_then(
-        &self,
-        rotated: impl Fn() + Send + 'static,
-    ) -> tokio::task::JoinHandle<VaultError> {
         let ctx = self.supervisor_ctx();
-        tokio::spawn(async move { supervisor_loop(ctx, rotated).await })
+        tokio::spawn(async move { supervisor_loop(ctx).await })
     }
 }
 
@@ -143,7 +135,7 @@ impl SupervisorDriver for SupervisorCtx {
 /// wake — it never loops inline, so the other operation's due attempt is never blocked.
 /// `next_wake` sleeps until the earliest of the two deadlines (each already folding in
 /// any pending retry-backoff deadline).
-async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> VaultError {
+async fn supervisor_loop<D: SupervisorDriver>(ctx: D) -> VaultError {
     // Fail closed if spawned before mint() — no token to renew, and we must never
     // guess an interval that could outlast a short lease. A client with no token is held
     // to its leaf instead.
@@ -220,7 +212,6 @@ async fn supervisor_loop<D: SupervisorDriver>(ctx: D, rotated: impl Fn()) -> Vau
                     // the future now) govern again.
                     leaf_backoff_until = None;
                     leaf_attempt = 0;
-                    rotated();
                 }
                 Err(_) => {
                     leaf_attempt += 1;
@@ -480,17 +471,14 @@ mod tests {
     }
 
     async fn run_loop_bounded(driver: FakeDriver) -> VaultError {
-        tokio::time::timeout(
-            Duration::from_secs(10_000_000),
-            supervisor_loop(driver, || {}),
-        )
-        .await
-        .expect("supervisor_loop must terminate (endless-sleep mutant?)")
+        tokio::time::timeout(Duration::from_secs(10_000_000), supervisor_loop(driver))
+            .await
+            .expect("supervisor_loop must terminate (endless-sleep mutant?)")
     }
 
     /// `None` when the loop is still serving after `secs` of virtual time.
     async fn run_for(driver: FakeDriver, secs: u64) -> Option<VaultError> {
-        tokio::time::timeout(Duration::from_secs(secs), supervisor_loop(driver, || {}))
+        tokio::time::timeout(Duration::from_secs(secs), supervisor_loop(driver))
             .await
             .ok()
     }
@@ -584,27 +572,6 @@ mod tests {
         assert!(matches!(ended, VaultError::RenewalExpired));
         assert_eq!(Shared::count(&source.issued), 0);
         assert!(client.current_identity().is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn each_rotation_that_succeeds_calls_the_hook_and_a_failed_one_does_not() {
-        let shared = Shared::new(1_000_000, 0, 30);
-        shared.rotate_fail_first.store(1, Ordering::Relaxed);
-        let probe = shared.clone();
-        let calls = Arc::new(AtomicU32::new(0));
-        let counted = Arc::clone(&calls);
-        let hook = move || {
-            counted.fetch_add(1, Ordering::Relaxed);
-        };
-        let ran = tokio::time::timeout(
-            Duration::from_secs(200),
-            supervisor_loop(FakeDriver(shared), hook),
-        )
-        .await;
-        assert!(ran.is_err(), "the loop still serves");
-        let rotations = Shared::count(&probe.rotate_calls);
-        assert!(rotations >= 3, "{rotations}");
-        assert_eq!(Shared::count(&calls), rotations - 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,5 +1,5 @@
 //! The CA's certificate revocation list, one per process, shared by every trust it is attached to.
-use crate::{CaBundle, PlaneIdentity, VaultError};
+use crate::VaultError;
 use arc_swap::ArcSwapOption;
 use maknae_crypto::rustls::pki_types::{CertificateRevocationListDer, Der, TrustAnchor};
 use maknae_crypto::rustls::RootCertStore;
@@ -109,62 +109,6 @@ impl Crl {
             .as_ref()
             .map(|listed| Arc::clone(&listed.der))
     }
-}
-
-/// How a list [`vouch`] accepted stands to the kernel's own leaf.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Vouched {
-    Clear,
-    /// The only refusal was that the list names the kernel's leaf.
-    KernelLeafListed,
-}
-
-/// Refuses `der` unless `pin`'s issuer may sign lists and the kernel's leaf `kernel` verifies
-/// through it anchored on that issuer, or is refused only as revoked.
-pub fn vouch(
-    der: &[u8],
-    pin: &CaBundle,
-    kernel: &PlaneIdentity,
-    trust_domain: &str,
-) -> Result<Vouched, VaultError> {
-    use maknae_crypto::rustls::client::danger::ServerCertVerifier;
-    use maknae_crypto::rustls::pki_types::{ServerName, UnixTime};
-    use maknae_crypto::rustls::{CertificateError, Error};
-    if !may_sign_lists(&pin.int_der) {
-        return Err(refused(
-            "the issuer's key usage does not admit list signing",
-        ));
-    }
-    let candidate = Crl::none();
-    candidate.install(der)?;
-    let rule = crate::SanRule::for_plane(crate::Plane::Kernel, trust_domain);
-    let trust = crate::ControlTrust::from_pin(pin, candidate)?;
-    let chain = crate::tls::pem_chain_to_der(kernel)?;
-    let (leaf, intermediates) = chain
-        .split_first()
-        .ok_or(VaultError::Pem("the kernel's identity has no leaf"))?;
-    let name = ServerName::try_from("maknae.invalid").map_err(|e| refused(&e.to_string()))?;
-    match crate::tls::control_server_verifier(&trust, rule)?.verify_server_cert(
-        leaf,
-        intermediates,
-        &name,
-        &[],
-        UnixTime::now(),
-    ) {
-        Ok(_) => Ok(Vouched::Clear),
-        Err(Error::InvalidCertificate(CertificateError::Revoked)) => Ok(Vouched::KernelLeafListed),
-        Err(e) => Err(refused(&format!("the kernel's leaf does not verify: {e}"))),
-    }
-}
-
-/// webpki checks a list issuer's key usage only on a certificate in the path, never on the
-/// anchor, so it is checked here.
-fn may_sign_lists(issuer_der: &[u8]) -> bool {
-    let Some(cert) = crate::verify::whole_certificate(issuer_der) else {
-        return false;
-    };
-    cert.key_usage()
-        .is_ok_and(|usage| usage.is_none_or(|usage| usage.value.crl_sign()))
 }
 
 #[derive(Debug)]
@@ -353,91 +297,5 @@ mod tests {
         assert_eq!(parts.push(1, false, &half), None);
         assert_eq!(parts.push(2, true, &[7]), None, "one byte over drops it");
         assert_eq!(parts.push(3, true, &[]), None);
-    }
-
-    const K: PlaneKey = PlaneKey::MlDsa87;
-
-    #[test]
-    fn a_list_is_vouched_for_only_when_the_kernels_leaf_verifies_through_it() {
-        maknae_crypto::init().unwrap();
-        let root = TestCa::new(K);
-        let int = root.intermediate("int", K.rcgen_algorithm());
-        let pin = int.pin();
-        let kernel = int.kernel(K, None);
-        let own = crate::test_pki::identity_serial(&kernel);
-        let check = |der: &[u8]| vouch(der, &pin, &kernel, crate::test_pki::TRUST_DOMAIN);
-        check(&int.crl(&[])).unwrap();
-        check(&int.crl(&[&[0x22; 20]])).unwrap();
-        check(&int.crl(&[&own])).expect("a list naming the kernel's own leaf is the issuer's");
-        let other = root.intermediate("other", K.rcgen_algorithm());
-        let twin = root.intermediate("int", K.rcgen_algorithm());
-        for (der, why) in [
-            (
-                other.crl(&[]),
-                "another issuer's list leaves the leaf's status unknown",
-            ),
-            (
-                twin.crl(&[]),
-                "the issuer's name over another key is a bad signature",
-            ),
-            (
-                twin.crl(&[&own]),
-                "a bad signature, even naming the kernel's leaf",
-            ),
-            (root.crl(&[]), "the root's list is not its intermediate's"),
-        ] {
-            assert!(check(&der).is_err(), "{why}");
-        }
-    }
-
-    #[test]
-    fn a_list_that_names_the_kernels_own_leaf_is_vouched_for_as_naming_it() {
-        maknae_crypto::init().unwrap();
-        let root = TestCa::new(K);
-        let int = root.intermediate("int", K.rcgen_algorithm());
-        let pin = int.pin();
-        let kernel = int.kernel(K, None);
-        let own = crate::test_pki::identity_serial(&kernel);
-        let check = |der: &[u8]| vouch(der, &pin, &kernel, crate::test_pki::TRUST_DOMAIN);
-        for (listed, vouched) in [
-            (vec![], Vouched::Clear),
-            (vec![&[0x22u8; 20][..]], Vouched::Clear),
-            (vec![&own[..]], Vouched::KernelLeafListed),
-            (vec![&[0x22u8; 20][..], &own[..]], Vouched::KernelLeafListed),
-        ] {
-            assert_eq!(check(&int.crl(&listed)).unwrap(), vouched, "{listed:?}");
-        }
-    }
-
-    #[test]
-    fn a_list_from_an_intermediate_the_control_plane_does_not_anchor_is_refused() {
-        maknae_crypto::init().unwrap();
-        let root = TestCa::new(K);
-        let pinned = root.intermediate("int", K.rcgen_algorithm());
-        let rotated = root.intermediate("int", K.rcgen_algorithm());
-        let kernel = rotated.kernel(K, None);
-        let list = rotated.crl(&[]);
-        let check = |pin: CaBundle| vouch(&list, &pin, &kernel, crate::test_pki::TRUST_DOMAIN);
-        check(rotated.pin()).unwrap();
-        assert!(check(pinned.pin()).is_err());
-    }
-
-    #[test]
-    fn a_list_from_an_intermediate_without_crl_sign_is_refused() {
-        maknae_crypto::init().unwrap();
-        let root = TestCa::new(K);
-        let int = root.intermediate("int", K.rcgen_algorithm());
-        let unsigning = int.reissued_without_crl_sign(&root);
-        let check = |issuer: &TestCa| {
-            let kernel = issuer.kernel(K, None);
-            vouch(
-                &int.crl(&[]),
-                &issuer.pin(),
-                &kernel,
-                crate::test_pki::TRUST_DOMAIN,
-            )
-        };
-        check(&int).unwrap();
-        assert!(check(&unsigning).is_err());
     }
 }

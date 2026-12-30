@@ -175,6 +175,8 @@ pub enum VaultError {
     Issue(String),
     /// An identity key, or the public half the registry holds, is malformed.
     IdentityKey(&'static str),
+    /// The internal issuer's key, as its credential or keychain item holds it, is malformed.
+    IssuerKey(&'static str),
 }
 
 impl From<maknae_crypto::CryptoError> for VaultError {
@@ -358,6 +360,7 @@ impl std::fmt::Display for VaultError {
             VaultError::Crypto(e) => write!(f, "a cryptographic operation failed: {e}"),
             VaultError::Issue(why) => write!(f, "the certificate request failed: {why}"),
             VaultError::IdentityKey(why) => write!(f, "the identity key is malformed ({why})"),
+            VaultError::IssuerKey(why) => write!(f, "the issuer key is malformed ({why})"),
             VaultError::GraphKeyAbsent(detail) => write!(
                 f,
                 "no kernel graph key ({detail}): run `sudo maknae enroll`"
@@ -553,6 +556,7 @@ mod tests {
             VaultError::Crypto("x".into()),
             VaultError::Issue("refused".into()),
             VaultError::IdentityKey("not hex"),
+            VaultError::IssuerKey("not hex"),
         ];
         for e in cases {
             assert!(!format!("{e}").is_empty());
