@@ -10,6 +10,11 @@ pub(crate) mod plain;
 pub(crate) mod rows;
 pub(crate) mod run;
 pub(crate) mod term;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "#887: the session moves onto this")
+)]
+pub(crate) mod tui;
 pub(crate) mod wrap;
 
 use nix::errno::Errno;
@@ -55,6 +60,243 @@ pub(crate) mod testing {
 
     pub(crate) const WAIT: Duration = Duration::from_secs(10);
     pub(crate) const FRAME_END: &[u8] = b"\x1b[?2026l";
+
+    /// A terminal with autowrap off that accepts only the sequences Maknae
+    /// writes, and panics on anything else.
+    #[derive(Debug, PartialEq, Eq, Clone)]
+    pub(crate) struct Term {
+        pub(crate) cells: Vec<Vec<String>>,
+        pub(crate) styles: Vec<Vec<String>>,
+        pub(crate) cursor: (usize, usize),
+        pub(crate) cursor_shown: bool,
+        spans: Vec<Vec<u8>>,
+        erased: Vec<bool>,
+        emoji_wide: bool,
+        in_frame: bool,
+        style: String,
+        last_cell: Option<(usize, usize)>,
+        at_end: bool,
+        pending: Vec<u8>,
+    }
+
+    const HEAD: u8 = 1;
+    const WIDE: u8 = 2;
+    const TAIL: u8 = 0;
+
+    impl Term {
+        pub(crate) fn new(rows: usize, cols: usize) -> Term {
+            Term {
+                cells: vec![vec![String::new(); cols]; rows],
+                styles: vec![vec![String::new(); cols]; rows],
+                cursor: (0, 0),
+                cursor_shown: true,
+                spans: vec![vec![HEAD; cols]; rows],
+                erased: vec![false; rows],
+                emoji_wide: false,
+                in_frame: false,
+                style: String::new(),
+                last_cell: None,
+                at_end: false,
+                pending: Vec::new(),
+            }
+        }
+
+        /// A terminal that draws a character followed by U+FE0F two columns
+        /// wide, as tmux does.
+        pub(crate) fn with_wide_emoji(mut self) -> Term {
+            self.emoji_wide = true;
+            self
+        }
+
+        pub(crate) fn row(&self, r: usize) -> String {
+            self.cells[r].concat().trim_end().to_string()
+        }
+
+        pub(crate) fn rows(&self) -> Vec<String> {
+            (0..self.cells.len()).map(|r| self.row(r)).collect()
+        }
+
+        /// Takes the next bytes the terminal receives; a sequence or a
+        /// character cut between two calls is completed by the next.
+        pub(crate) fn feed(&mut self, bytes: &[u8]) {
+            let mut buf = std::mem::take(&mut self.pending);
+            buf.extend_from_slice(bytes);
+            let mut at = 0;
+            while let Some(n) = self.unit(&buf[at..]) {
+                at += n;
+            }
+            buf.drain(..at);
+            self.pending = buf;
+        }
+
+        fn rows_cols(&self) -> (usize, usize) {
+            (self.cells.len(), self.cells.first().map_or(0, Vec::len))
+        }
+
+        fn unit(&mut self, bytes: &[u8]) -> Option<usize> {
+            let first = *bytes.first()?;
+            if first == 0x1b {
+                if bytes.len() < 2 {
+                    return None;
+                }
+                assert_eq!(bytes[1], b'[', "foreign escape");
+                let end = bytes[2..].iter().position(|b| (0x40..=0x7e).contains(b))? + 2;
+                let seq = std::str::from_utf8(&bytes[2..=end]).expect("utf-8 sequence");
+                self.sequence(seq);
+                return Some(end + 1);
+            }
+            let head = &bytes[..bytes.len().min(4)];
+            let text = match std::str::from_utf8(head) {
+                Ok(s) => s,
+                Err(e) if e.valid_up_to() > 0 => {
+                    std::str::from_utf8(&head[..e.valid_up_to()]).expect("valid prefix")
+                }
+                Err(e) if e.error_len().is_none() => return None,
+                Err(e) => panic!("not utf-8: {e}"),
+            };
+            let c = text.chars().next().expect("a character");
+            self.text(c);
+            Some(c.len_utf8())
+        }
+
+        fn sequence(&mut self, seq: &str) {
+            let (rows, cols) = self.rows_cols();
+            match seq {
+                "?2026h" => self.in_frame = true,
+                "?2026l" => self.in_frame = false,
+                "?25h" => self.cursor_shown = true,
+                "?25l" => self.cursor_shown = false,
+                "?1049h" | "2J" => self.clear(),
+                "?1049l" | "?7l" | "?7h" | "?2004h" | "?2004l" | "?1007h" | "?1007l" => {}
+                "K" => {
+                    let (r, c0) = self.cursor;
+                    for c in c0..cols {
+                        self.unlink(r, c);
+                        self.cells[r][c].clear();
+                        self.styles[r][c].clear();
+                    }
+                    self.erased[r] = true;
+                }
+                "0m" => self.style.clear(),
+                s if s.starts_with("0;") && s.ends_with('m') => {
+                    self.style.clear();
+                    self.style.push_str(&s[2..]);
+                    self.style.push('|');
+                }
+                s if s.ends_with('H') => {
+                    let (r, c) = s[..s.len() - 1].split_once(';').unwrap();
+                    let (r, c): (usize, usize) = (r.parse().unwrap(), c.parse().unwrap());
+                    assert!(r >= 1 && r <= rows && c >= 1 && c <= cols, "{s}");
+                    self.cursor = (r - 1, c - 1);
+                    self.last_cell = None;
+                    self.at_end = false;
+                }
+                s if s == "7m"
+                    || s == "30m"
+                    || s == "97m"
+                    || (s.len() == 3 && s.starts_with('4'))
+                    || s.starts_with("48;2;") =>
+                {
+                    self.style.push_str(s);
+                    self.style.push('|');
+                }
+                s => panic!("foreign sequence ESC[{s}"),
+            }
+        }
+
+        fn clear(&mut self) {
+            let (rows, cols) = self.rows_cols();
+            *self = Term {
+                cursor: self.cursor,
+                cursor_shown: self.cursor_shown,
+                emoji_wide: self.emoji_wide,
+                in_frame: self.in_frame,
+                style: std::mem::take(&mut self.style),
+                erased: std::mem::take(&mut self.erased),
+                pending: std::mem::take(&mut self.pending),
+                ..Term::new(rows, cols)
+            };
+        }
+
+        /// Overwriting either column of a wide character blanks the other.
+        fn unlink(&mut self, r: usize, c: usize) {
+            let other = match self.spans[r][c] {
+                TAIL => c - 1,
+                WIDE => c + 1,
+                _ => return,
+            };
+            self.cells[r][other].clear();
+            self.styles[r][other].clear();
+            self.spans[r][other] = HEAD;
+            self.spans[r][c] = HEAD;
+        }
+
+        fn text(&mut self, c: char) {
+            use unicode_width::UnicodeWidthChar;
+            let (_, cols) = self.rows_cols();
+            assert!(self.in_frame, "text outside a frame: {c:?}");
+            assert!(!c.is_control(), "raw control {c:?}");
+            assert!(!maknae_proto::is_display_unsafe(c), "raw unsafe {c:?}");
+            let w = c.width().unwrap_or(0);
+            if w == 0 {
+                let (lr, lc) = self.last_cell.expect("a mark with nothing to attach to");
+                self.cells[lr][lc].push(c);
+                if c == '\u{fe0f}' && self.emoji_wide && self.spans[lr][lc] == HEAD {
+                    assert!(lc + 2 <= cols, "wrote past the row: {c:?} at {lr},{lc}");
+                    self.unlink(lr, lc + 1);
+                    self.cells[lr][lc + 1].clear();
+                    self.styles[lr][lc + 1] = self.styles[lr][lc].clone();
+                    self.spans[lr][lc] = WIDE;
+                    self.spans[lr][lc + 1] = TAIL;
+                    self.advance(lr, lc, 2);
+                }
+                return;
+            }
+            let (r, col) = self.cursor;
+            assert!(
+                !self.at_end && col + w <= cols,
+                "wrote past the row: {c:?} at {r},{col}"
+            );
+            for k in col..col + w {
+                self.unlink(r, k);
+            }
+            self.cells[r][col] = c.to_string();
+            self.styles[r][col] = self.style.clone();
+            self.spans[r][col] = if w > 1 { WIDE } else { HEAD };
+            for k in 1..w {
+                self.cells[r][col + k] = String::new();
+                self.styles[r][col + k] = self.style.clone();
+                self.spans[r][col + k] = TAIL;
+            }
+            self.last_cell = Some((r, col));
+            self.advance(r, col, w);
+        }
+
+        fn advance(&mut self, r: usize, col: usize, w: usize) {
+            let (_, cols) = self.rows_cols();
+            self.at_end = col + w == cols;
+            self.cursor = (r, (col + w).min(cols - 1));
+        }
+    }
+
+    /// One whole frame of the composer's in a terminal of `rows` by `cols`:
+    /// every row erased and nothing after the frame.
+    pub(crate) fn emulate(bytes: &[u8], rows: usize, cols: usize) -> Term {
+        let mut t = Term::new(rows, cols);
+        t.feed(bytes);
+        assert!(t.pending.is_empty(), "cut sequence");
+        assert!(t.erased.iter().all(|e| *e), "a row was never erased");
+        assert!(bytes.ends_with(FRAME_END), "bytes after the frame");
+        assert_eq!(
+            bytes
+                .windows(FRAME_END.len())
+                .filter(|w| *w == FRAME_END)
+                .count(),
+            1,
+            "bytes after the frame"
+        );
+        t
+    }
 
     static ONE_SESSION: Mutex<()> = Mutex::new(());
 

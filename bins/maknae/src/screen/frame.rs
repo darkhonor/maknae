@@ -744,106 +744,10 @@ fn too_small(
 mod tests {
     use super::super::editor::EditOutcome;
     use super::*;
+    use crate::screen::testing::{emulate, Term};
     use crate::tasking::text::Words;
     use maknae_client::Conversation;
     use maknae_proto::BannerColor;
-    use unicode_width::UnicodeWidthChar;
-
-    #[derive(Debug, PartialEq, Eq, Clone)]
-    struct Term {
-        cells: Vec<Vec<String>>,
-        styles: Vec<Vec<String>>,
-        cursor: (usize, usize),
-    }
-
-    impl Term {
-        fn row(&self, r: usize) -> String {
-            self.cells[r].concat().trim_end().to_string()
-        }
-        fn rows(&self) -> Vec<String> {
-            (0..self.cells.len()).map(|r| self.row(r)).collect()
-        }
-    }
-
-    /// A terminal with autowrap off that accepts only the composer's sequences.
-    fn emulate(bytes: &[u8], rows: usize, cols: usize) -> Term {
-        let text = std::str::from_utf8(bytes).expect("utf-8 frame");
-        let mut t = Term {
-            cells: vec![vec![String::new(); cols]; rows],
-            styles: vec![vec![String::new(); cols]; rows],
-            cursor: (0, 0),
-        };
-        let mut style = String::new();
-        let mut erased = vec![false; rows];
-        let mut chars = text.chars().peekable();
-        let mut last_cell: Option<(usize, usize)> = None;
-        let mut began = false;
-        while let Some(c) = chars.next() {
-            if c == '\u{1b}' {
-                assert_eq!(chars.next(), Some('['), "foreign escape");
-                let mut seq = String::new();
-                loop {
-                    let n = chars.next().expect("cut sequence");
-                    seq.push(n);
-                    if ('\u{40}'..='\u{7e}').contains(&n) {
-                        break;
-                    }
-                }
-                match seq.as_str() {
-                    "?2026h" => began = true,
-                    "?2026l" => assert!(chars.peek().is_none(), "bytes after the frame"),
-                    "K" => {
-                        let (r, c0) = t.cursor;
-                        for c in c0..cols {
-                            t.cells[r][c].clear();
-                            t.styles[r][c].clear();
-                        }
-                        erased[r] = true;
-                    }
-                    "0m" => style.clear(),
-                    s if s.ends_with('H') => {
-                        let (r, c) = s[..s.len() - 1].split_once(';').unwrap();
-                        let (r, c): (usize, usize) = (r.parse().unwrap(), c.parse().unwrap());
-                        assert!(r >= 1 && r <= rows && c >= 1 && c <= cols, "{s}");
-                        t.cursor = (r - 1, c - 1);
-                        last_cell = None;
-                    }
-                    s if s == "7m"
-                        || s == "30m"
-                        || s == "97m"
-                        || (s.len() == 3 && s.starts_with('4'))
-                        || s.starts_with("48;2;") =>
-                    {
-                        style.push_str(s);
-                        style.push('|');
-                    }
-                    s => panic!("foreign sequence ESC[{s}"),
-                }
-                continue;
-            }
-            assert!(began, "text before synchronized output began");
-            assert!(!c.is_control(), "raw control {c:?}");
-            assert!(!maknae_proto::is_display_unsafe(c), "raw unsafe {c:?}");
-            let w = c.width().unwrap_or(0);
-            let (r, col) = t.cursor;
-            if w == 0 {
-                let (lr, lc) = last_cell.expect("a mark with nothing to attach to");
-                t.cells[lr][lc].push(c);
-                continue;
-            }
-            assert!(col + w <= cols, "wrote past the row: {c:?} at {r},{col}");
-            t.cells[r][col] = c.to_string();
-            t.styles[r][col] = style.clone();
-            for k in 1..w {
-                t.cells[r][col + k] = String::new();
-                t.styles[r][col + k] = style.clone();
-            }
-            last_cell = Some((r, col));
-            t.cursor = (r, (col + w).min(cols - 1));
-        }
-        assert!(erased.iter().all(|e| *e), "a row was never erased");
-        t
-    }
 
     struct Fixture {
         banner: Option<BannerSpec>,

@@ -578,6 +578,9 @@ files = [
   "bins/maknae/src/screen/wrap.rs",
   "bins/maknae/src/screen/frame.rs",
   "bins/maknae/src/screen/escape.rs",
+  # #886: the Ratatui backend and the row it places. A frame that grows leaves an unwiped copy of the screen; a symbol written raw moves the cursor; a row reported whole that is not all on screen hides text from the person who reads it.
+  "bins/maknae/src/screen/tui/encode.rs",
+  "bins/maknae/src/screen/tui/place.rs",
   # #885: the client core. A buffer that grows leaves an unwiped copy of the conversation.
   "crates/maknae-client/src/fixed.rs",
   # #885: the type that carries hostile text. A second way to read it, or a Debug that prints it, writes an agent's escape sequences or a person's prompt unescaped.
@@ -1385,6 +1388,10 @@ why = "#153: the termios glue for maknae login's hidden prompt — tcgetattr/tcs
 [[t3]]
 path = "bins/maknae/src/screen/mod.rs"
 why = "#630: the screen's module root: module declarations, two plain data types, the Commands trait, a descriptor dup and the pseudo-terminal test support; no decision of its own. The screen logic is in its other modules."
+
+[[t3]]
+path = "bins/maknae/src/screen/tui/mod.rs"
+why = "#886: the Ratatui screen's module root: module declarations and the replacement symbol; no decision of its own. The encoder and the row placement are T1 in encode.rs and place.rs."
 
 [[t3]]
 path = "bins/maknae/src/screen/term.rs"
