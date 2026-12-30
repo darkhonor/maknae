@@ -10,6 +10,9 @@ pub(crate) const EGRESS_BINARY: &str = "/usr/local/bin/maknae-egress";
 pub(crate) const PROXY_BINARY: &str = "/usr/local/bin/maknae-proxy";
 const PROXY_SIGNING_IDENTIFIER: &str = "io.maknae.maknae-proxy";
 pub(crate) const AGENT_BINARY: &str = "/usr/local/bin/maknae-agentd";
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) const MAKNAE_BINARY: &str = "/usr/local/bin/maknae";
+const MAKNAE_SIGNING_IDENTIFIER: &str = "io.maknae.maknae";
 const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 const DEVELOPER_ID_LEAF_OID: &str = "1.2.840.113635.100.6.1.13";
 
@@ -45,12 +48,11 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
         KeychainPlane::Graph => maknae_vault::graph_key_from_hex(s)
             .map(drop)
             .map_err(|e| item_shape_error(e, EnrollError::GraphKeyShape)),
-        KeychainPlane::EgressIdentity | KeychainPlane::ProxyIdentity => {
-            maknae_vault::identity_key_from_hex(s)
-                .map(drop)
-                .map_err(EnrollError::Vault)
-        }
-        KeychainPlane::Issuer => maknae_vault::issuer_key_from_hex(s)
+        KeychainPlane::EgressIdentity
+        | KeychainPlane::ProxyIdentity
+        | KeychainPlane::Issuer
+        | KeychainPlane::RootCa
+        | KeychainPlane::ClientIssuer => maknae_vault::identity_key_from_hex(s)
             .map(drop)
             .map_err(EnrollError::Vault),
     }
@@ -66,6 +68,21 @@ pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
             KeychainPlane::Egress.service()
         }
         KeychainPlane::ProxySecretId | KeychainPlane::ProxyIdentity => PROXY_SIGNING_IDENTIFIER,
+        KeychainPlane::RootCa | KeychainPlane::ClientIssuer => MAKNAE_SIGNING_IDENTIFIER,
+    }
+}
+
+/// The installed binary an item's access list trusts: the one whose signing identifier
+/// [`signing_identifier`] pins.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn trusted_binary(item: KeychainPlane) -> &'static str {
+    match item {
+        KeychainPlane::Daemon | KeychainPlane::Graph | KeychainPlane::Issuer => DAEMON_BINARY,
+        KeychainPlane::Egress | KeychainPlane::EgressSecretId | KeychainPlane::EgressIdentity => {
+            EGRESS_BINARY
+        }
+        KeychainPlane::ProxySecretId | KeychainPlane::ProxyIdentity => PROXY_BINARY,
+        KeychainPlane::RootCa | KeychainPlane::ClientIssuer => MAKNAE_BINARY,
     }
 }
 
@@ -346,17 +363,6 @@ async fn add_verified_item(
             })
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) async fn item_in_system_keychain(plane: KeychainPlane) -> Result<bool, EnrollError> {
-    let find = run(
-        Program::Security,
-        &find_args(plane.service(), KEYCHAIN_ACCOUNT),
-    )
-    .await?;
-    Ok(find.status.success()
-        && parse_keychain_line(&String::from_utf8_lossy(&find.stdout)) == Some(SYSTEM_KEYCHAIN))
 }
 
 #[cfg(target_os = "macos")]
@@ -794,11 +800,13 @@ mod tests {
                 KeychainPlane::Daemon
                 | KeychainPlane::Egress
                 | KeychainPlane::EgressSecretId
-                | KeychainPlane::ProxySecretId => true,
-                KeychainPlane::Graph
+                | KeychainPlane::ProxySecretId
                 | KeychainPlane::EgressIdentity
                 | KeychainPlane::ProxyIdentity
-                | KeychainPlane::Issuer => false,
+                | KeychainPlane::Issuer
+                | KeychainPlane::RootCa
+                | KeychainPlane::ClientIssuer => true,
+                KeychainPlane::Graph => false,
             }
         }
         let planes = [
@@ -807,6 +815,11 @@ mod tests {
             KeychainPlane::EgressSecretId,
             KeychainPlane::ProxySecretId,
             KeychainPlane::Graph,
+            KeychainPlane::EgressIdentity,
+            KeychainPlane::ProxyIdentity,
+            KeychainPlane::Issuer,
+            KeychainPlane::RootCa,
+            KeychainPlane::ClientIssuer,
         ];
         let want: Vec<&str> = planes
             .into_iter()
@@ -855,6 +868,59 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn each_ca_item_trusts_the_binary_that_reads_it() {
+        for (plane, binary, identifier) in [
+            (
+                KeychainPlane::RootCa,
+                "/usr/local/bin/maknae",
+                "io.maknae.maknae",
+            ),
+            (
+                KeychainPlane::ClientIssuer,
+                "/usr/local/bin/maknae",
+                "io.maknae.maknae",
+            ),
+            (
+                KeychainPlane::Issuer,
+                "/usr/local/bin/maknaed",
+                "io.maknae.maknaed",
+            ),
+            (
+                KeychainPlane::EgressIdentity,
+                "/usr/local/bin/maknae-egress",
+                "io.maknae.maknae-egress",
+            ),
+            (
+                KeychainPlane::ProxyIdentity,
+                "/usr/local/bin/maknae-proxy",
+                "io.maknae.maknae-proxy",
+            ),
+        ] {
+            assert_eq!(
+                (trusted_binary(plane), signing_identifier(plane)),
+                (binary, identifier),
+                "{plane:?}"
+            );
+        }
+        let bundle = include_str!("../../../../packaging/macos/Info.maknae.plist");
+        assert!(bundle.contains("<string>io.maknae.maknae</string>"));
+        let key = maknae_vault::IdentityKey::generate().unwrap();
+        let hex = maknae_vault::seal_key_to_hex(&key.to_pkcs8().unwrap()).unwrap();
+        for plane in [
+            KeychainPlane::RootCa,
+            KeychainPlane::ClientIssuer,
+            KeychainPlane::Issuer,
+        ] {
+            validate_item_content(plane, hex.expose()).unwrap();
+            assert!(validate_item_content(plane, "00ff").is_err(), "{plane:?}");
+            assert!(
+                validate_item_content(plane, &"0".repeat(64)).is_err(),
+                "{plane:?}"
+            );
+        }
+    }
+
     #[test]
     fn each_login_item_is_verified_as_its_own_members_binary() {
         assert_eq!(

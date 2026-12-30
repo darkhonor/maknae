@@ -51,8 +51,6 @@ pub enum MsgId {
     EnrollSealingDaemonCredential,
     /// A new Egress Daemon sealing key was placed and `seal.pub` published. Carries `{path}` and `{restart}`.
     EnrollSealKeyGenerated,
-    /// The existing Egress Daemon sealing key and `seal.pub` were kept.
-    EnrollSealKeyKept,
     /// The kernel graph key was absent and enroll created it. Carries `{path}`.
     EnrollGraphKeyCreated,
     /// The kernel graph key was present and kept (never rotated). Carries `{path}`.
@@ -157,7 +155,6 @@ pub const ALL: &[MsgId] = &[
     MsgId::EnrollWritingDaemonConfig,
     MsgId::EnrollSealingDaemonCredential,
     MsgId::EnrollSealKeyGenerated,
-    MsgId::EnrollSealKeyKept,
     MsgId::EnrollGraphKeyCreated,
     MsgId::EnrollGraphKeyKept,
     MsgId::EnrollGraphStoreExists,
@@ -351,7 +348,6 @@ mod tests {
                 | MsgId::EnrollWritingDaemonConfig
                 | MsgId::EnrollSealingDaemonCredential
                 | MsgId::EnrollSealKeyGenerated
-                | MsgId::EnrollSealKeyKept
                 | MsgId::EnrollGraphKeyCreated
                 | MsgId::EnrollGraphKeyKept
                 | MsgId::EnrollGraphStoreExists
@@ -391,7 +387,7 @@ mod tests {
                 | MsgId::CryptoPolicyDrift => {}
             }
         }
-        const VARIANT_COUNT: usize = 56;
+        const VARIANT_COUNT: usize = 55;
         assert_eq!(ALL.len(), VARIANT_COUNT);
         for &id in ALL {
             assert_covered(id);

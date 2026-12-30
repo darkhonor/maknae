@@ -74,7 +74,10 @@ pub use admit::{KernelOnly, MemberDialError, MemberEnd};
 pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
-pub use ca::{load_ca_pin, load_ca_pin_in, CaBundle, INT_CA_FILE, ROOT_CA_FILE};
+pub use ca::{
+    certificate_der_from_pem, certificate_pem, load_ca_pin, load_ca_pin_in, CaBundle,
+    CLIENT_CA_FILE, INT_CA_FILE, ROOT_CA_FILE,
+};
 pub use client::{
     runner_role_id_credential, runner_secret_id_credential, AgentLogin, EgressLogin, Member,
     PlaneClient, PlaneIdentity, RevokeFailure, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
@@ -93,12 +96,14 @@ pub use error::VaultError;
 pub use graph_key_io::read_graph_key;
 #[cfg(unix)]
 pub use issue::{
-    identity_key_credential, identity_key_from_hex, identity_public_from_hex, next_leaf_wait,
-    proof_bytes, read_agent_identity_key, read_identity_key, runner_identity_key_credential,
-    verify_proof, IdentityKey, LeafSource, SocketIssuer, BINDING_LEN, LEAF_WAIT_FIRST,
-    LEAF_WAIT_MAX,
+    identity_key_credential, identity_key_from_hex, identity_public_from_hex,
+    identity_registry_file, next_leaf_wait, proof_bytes, read_agent_identity_key,
+    read_identity_key, runner_identity_key_credential, verify_proof, IdentityKey, LeafSource,
+    SocketIssuer, BINDING_LEN, IDENTITY_REGISTRY_DIR, LEAF_WAIT_FIRST, LEAF_WAIT_MAX,
 };
 pub use issuer_key_io::read_issuer_key;
+#[cfg(target_os = "macos")]
+pub use keychain::read_plane_key;
 pub use keychain_policy::{
     agent_identity_keychain_item, agent_keychain_item, daemon_keychain_pointer, gate,
     graph_keychain_pointer, issuer_keychain_pointer, parse_pointer, pointer_document,
@@ -122,7 +127,7 @@ pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
 pub use seal_pub_io::{read_public_issuer, read_seal_pub_pem};
 #[cfg(unix)]
 pub use seal_pub_store::{
-    choose_present, linux_home_from_os_release, seal_pub_path, SealPubHome,
+    choose_present, linux_home_from_os_release, public_home_dir, seal_pub_path, SealPubHome,
     MAX_PUBLIC_ISSUER_BYTES, MAX_SEAL_PUB_BYTES,
 };
 pub use secret_io::read_agent_secret;
@@ -132,11 +137,12 @@ pub use secret_source::{
     resolve_daemon_secret_source, resolve_egress_seal_key_source, resolve_graph_key_source,
     resolve_issuer_key_source, seal_key_from_hex, seal_key_to_hex, CredentialSourceKind,
     DaemonSecretSource, EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
-    AGENT_IDENTITY_KEY_CRED_NAME, DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME,
-    EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
-    GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME,
-    MAX_AGENT_SECRET_BYTES, MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
-    PROXY_SECRET_ID_CRED_NAME,
+    AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
+    DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME, EGRESS_IDENTITY_KEY_CRED_NAME,
+    EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME, GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME,
+    HELPER_IDENTITY_KEY_CRED_NAME, ISSUER_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
+    MAX_ISSUER_KEY_BYTES, MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME,
+    PROXY_SECRET_ID_CRED_NAME, ROOT_CA_KEY_CRED_NAME,
 };
 #[cfg(unix)]
 pub use socket::bind_listener as bind_group_gated_uds;

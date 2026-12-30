@@ -157,19 +157,51 @@ pub fn ensure_dir(artifact: &Artifact, resolver: &dyn OwnerResolver) -> Result<(
     apply_ownership_and_mode(artifact, resolver)
 }
 
-/// Write `bytes` to `artifact.path` (create/truncate) + apply ownership/mode.
+/// Write `bytes` to `artifact.path` (create/truncate) + apply ownership/mode, then flush the
+/// file and its directory to the disk.
 pub fn write_file(
     artifact: &Artifact,
     bytes: &[u8],
     resolver: &dyn OwnerResolver,
 ) -> Result<(), EnrollError> {
+    use std::io::Write as _;
     #[expect(
         clippy::disallowed_methods,
         reason = "enrollment is one privileged create/chmod/chown transaction; maknae-io has no chown-capable transaction contract"
     )]
-    let written = std::fs::write(&artifact.path, bytes);
-    written.map_err(|e| io_err(&artifact.path, e))?;
-    apply_ownership_and_mode(artifact, resolver)
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&artifact.path);
+    let mut file = opened.map_err(|e| io_err(&artifact.path, e))?;
+    file.write_all(bytes)
+        .map_err(|e| io_err(&artifact.path, e))?;
+    apply_ownership_and_mode(artifact, resolver)?;
+    sync_with_dir(&file, &artifact.path)
+}
+
+/// Flushes the file at `path`, and the directory entry naming it, to the disk.
+pub fn sync_to_disk(path: &Path) -> Result<(), EnrollError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "flushes a file this transaction just wrote; maknae-io has no flush of a file by path"
+    )]
+    let opened = std::fs::File::open(path);
+    sync_with_dir(&opened.map_err(|e| io_err(path, e))?, path)
+}
+
+fn sync_with_dir(file: &std::fs::File, path: &Path) -> Result<(), EnrollError> {
+    file.sync_all().map_err(|e| io_err(path, e))?;
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "flushes the directory entry of a file this transaction just wrote; maknae-io has no flush of a directory by path"
+    )]
+    let opened = std::fs::File::open(dir);
+    opened
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io_err(dir, e))
 }
 
 /// Apply every row in `rows` (directories via [`ensure_dir`], files via
@@ -179,7 +211,7 @@ pub fn write_file(
 /// unwritten config file is exactly the failure mode this refuses), so it
 /// fails closed rather than skipping the row. Rows whose content is produced
 /// by an external seal command or the macOS keychain write
-/// (`SealedDaemonSecret`, `SealedEgressSealKey`) are the caller's
+/// (`SealedDaemonSecret`, `SealedKey`) are the caller's
 /// responsibility to exclude from `rows` — they are written by that step,
 /// then ownership-applied via [`apply_ownership_and_mode`] directly.
 pub fn write_artifacts(
@@ -235,6 +267,13 @@ mod tests {
     use super::*;
     use crate::enroll::artifact_table::{artifact_table, ContentKind};
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_file_that_is_not_there_cannot_be_flushed() {
+        let missing = std::env::temp_dir().join(format!("maknae-unflushed-{}", std::process::id()));
+        let e = sync_to_disk(&missing).unwrap_err().to_string();
+        assert!(e.starts_with(&missing.display().to_string()), "{e}");
+    }
 
     #[test]
     fn selinux_is_taken_as_on_unless_its_enforce_file_is_absent() {

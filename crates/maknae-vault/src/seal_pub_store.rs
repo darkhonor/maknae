@@ -21,6 +21,13 @@ pub fn seal_pub_path(home: SealPubHome) -> &'static str {
     }
 }
 
+/// The world-readable directory that holds `seal.pub` and the CA certificates' public copies.
+pub fn public_home_dir(home: SealPubHome) -> &'static Path {
+    Path::new(seal_pub_path(home))
+        .parent()
+        .expect("a seal.pub path has a parent")
+}
+
 pub(crate) fn public_issuer_path(home: SealPubHome) -> &'static str {
     match home {
         SealPubHome::RedHat => "/etc/pki/maknae/maknae-int-ca.crt",
@@ -204,6 +211,22 @@ mod tests {
     #[test]
     fn linux_reads_both_linux_locations() {
         assert_eq!(HOST_HOMES, [SealPubHome::RedHat, SealPubHome::Debian]);
+    }
+
+    #[test]
+    fn the_public_certificates_live_beside_seal_pub() {
+        for home in [SealPubHome::RedHat, SealPubHome::Debian, SealPubHome::MacOs] {
+            let dir = public_home_dir(home);
+            assert_eq!(Path::new(seal_pub_path(home)).parent(), Some(dir));
+            assert_eq!(
+                Path::new(public_issuer_path(home)),
+                dir.join(crate::INT_CA_FILE)
+            );
+        }
+        assert_eq!(
+            public_home_dir(SealPubHome::Debian),
+            Path::new("/etc/ssl/maknae")
+        );
     }
 
     #[test]

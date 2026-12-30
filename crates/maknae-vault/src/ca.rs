@@ -5,6 +5,7 @@ use std::path::Path;
 
 pub const ROOT_CA_FILE: &str = "maknae-root-ca.crt";
 pub const INT_CA_FILE: &str = "maknae-int-ca.crt";
+pub const CLIENT_CA_FILE: &str = "maknae-client-ca.crt";
 
 /// The pinned issuer certificate (DER), the one trust anchor.
 pub struct CaBundle {
@@ -26,6 +27,27 @@ pub(crate) fn cert_der_from_pem(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
         "CA certificate DER is not a valid X.509 certificate",
     ))?;
     Ok(pem.contents)
+}
+
+/// The DER of the first certificate in a PEM file, refusing anything else.
+pub fn certificate_der_from_pem(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
+    cert_der_from_pem(bytes)
+}
+
+/// A certificate as PEM: 64-character base64 lines, a final newline.
+pub fn certificate_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::with_capacity(body.len() + body.len() / 64 + 64);
+    pem.push_str("-----BEGIN CERTIFICATE-----");
+    for (i, c) in body.chars().enumerate() {
+        if i % 64 == 0 {
+            pem.push('\n');
+        }
+        pem.push(c);
+    }
+    pem.push_str("\n-----END CERTIFICATE-----\n");
+    pem
 }
 
 /// Load `<dir>/tls/maknae-int-ca.crt`.
@@ -79,6 +101,16 @@ mod tests {
         let b = load_ca_pin(&d.0).unwrap();
         let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
         assert_eq!(b.int_der, want.contents);
+    }
+
+    #[test]
+    fn a_certificate_written_as_pem_reads_back_as_the_same_der() {
+        let pem = self_signed_pem();
+        let der = cert_der_from_pem(pem.as_bytes()).unwrap();
+        let written = certificate_pem(&der);
+        assert_eq!(written, pem);
+        assert_eq!(certificate_der_from_pem(written.as_bytes()).unwrap(), der);
+        assert_eq!(CLIENT_CA_FILE, "maknae-client-ca.crt");
     }
 
     #[test]

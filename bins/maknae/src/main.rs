@@ -10,6 +10,7 @@ mod board;
 mod cli;
 mod conversation_scope;
 mod enroll;
+mod first_start;
 mod forge;
 mod login;
 mod policy_sync;

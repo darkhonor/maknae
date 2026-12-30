@@ -31,9 +31,6 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollSealKeyGenerated => {
             "Generated the Egress Daemon's sealing key and published its public key at {path}. An Egress Daemon that is already running still holds the previous key: restart it with `sudo {restart}`"
         }
-        MsgId::EnrollSealKeyKept => {
-            "Kept the Egress Daemon's sealing key and its published public key; pass --rotate-seal-key to replace them"
-        }
         MsgId::EnrollGraphKeyCreated => "Created the kernel graph key at {path}",
         MsgId::EnrollGraphKeyKept => {
             "Kept the kernel graph key at {path}; it is never rotated, because a new key cannot read the existing graph store"

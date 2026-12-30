@@ -31,7 +31,7 @@ pub mod artifact_write;
 mod egress_minting;
 mod helper;
 #[cfg(any(target_os = "macos", test))]
-mod keychain_write;
+pub(crate) mod keychain_write;
 mod remove_agent;
 mod secret_slot;
 pub mod vault_ops;
@@ -1717,7 +1717,7 @@ const OS_RELEASE: &str = "/etc/os-release";
 const VENDOR_OS_RELEASE: &str = "/usr/lib/os-release";
 const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
 
-fn read_os_release() -> Result<String, EnrollError> {
+pub(crate) fn read_os_release() -> Result<String, EnrollError> {
     read_os_release_from(Path::new(OS_RELEASE), Path::new(VENDOR_OS_RELEASE), 0)
 }
 
@@ -1753,7 +1753,7 @@ fn read_os_release_from(primary: &Path, vendor: &Path, owner: u32) -> Result<Str
         .map_err(|_| EnrollError::OsRelease("it is not UTF-8".to_string()))
 }
 
-fn seal_pub_home(
+pub(crate) fn seal_pub_home(
     macos: bool,
     os_release: impl FnOnce() -> Result<String, EnrollError>,
 ) -> Result<maknae_vault::SealPubHome, EnrollError> {
@@ -1764,21 +1764,9 @@ fn seal_pub_home(
         .ok_or(EnrollError::UnsupportedDistribution)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SealKeyAction {
-    Keep,
-    Generate,
-}
-
-fn seal_key_action(custody_present: bool, pub_present: bool, rotate: bool) -> SealKeyAction {
-    if custody_present && pub_present && !rotate {
-        SealKeyAction::Keep
-    } else {
-        SealKeyAction::Generate
-    }
-}
-
-fn seal_pub_present(path: &Path, owner: u32) -> bool {
+/// `Ok(false)` when nothing is at `path` or it holds no key; a file that fails its custody
+/// check is refused.
+pub(crate) fn seal_pub_present(path: &Path, owner: u32) -> Result<bool, EnrollError> {
     let target = maknae_io::TargetRequired {
         owner: Some(owner),
         mode_mask: Some(0o022),
@@ -1786,17 +1774,29 @@ fn seal_pub_present(path: &Path, owner: u32) -> bool {
         regular_file: true,
         max_bytes: Some(maknae_vault::MAX_SEAL_PUB_BYTES as u64),
     };
-    maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto)
-        .ok()
-        .and_then(|out| String::from_utf8(out.value.to_vec()).ok())
-        .is_some_and(|pem| maknae_seal::SealPublicKey::from_pem(&pem).is_ok())
+    let out = match maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto) {
+        Ok(out) => out,
+        Err(maknae_io::IoError::Io {
+            kind: maknae_io::IoKind::NotFound,
+            ..
+        }) => return Ok(false),
+        Err(e) => {
+            return Err(EnrollError::Io {
+                path: path.to_path_buf(),
+                source: format!(
+                    "{e}; the sealing key's public half fails its checks, and is not replaced"
+                ),
+            })
+        }
+    };
+    Ok(std::str::from_utf8(&out.value)
+        .is_ok_and(|pem| maknae_seal::SealPublicKey::from_pem(pem).is_ok()))
 }
 
-#[cfg(not(target_os = "macos"))]
 const MAX_SEALED_CRED_BYTES: u64 = 64 * 1024;
 
 #[cfg(not(target_os = "macos"))]
-fn sealed_custody_present(path: &Path, owner: u32) -> bool {
+pub(crate) fn sealed_custody_present(path: &Path, owner: u32) -> bool {
     let target = maknae_io::TargetRequired {
         owner: Some(owner),
         mode_mask: Some(0o077),
@@ -1846,6 +1846,8 @@ const GENERATE_STEPS: [GenerateStep; 3] = [
     GenerateStep::PublishPub,
 ];
 
+const ADD_STEPS: [GenerateStep; 2] = [GenerateStep::PublishPub, GenerateStep::StoreCustody];
+
 fn egress_restart_command(home: maknae_vault::SealPubHome) -> &'static str {
     match home {
         maknae_vault::SealPubHome::MacOs => "launchctl kickstart -k system/io.maknae.maknae-egress",
@@ -1861,110 +1863,66 @@ fn seal_key_generated_line(locale: Locale, home: maknae_vault::SealPubHome) -> S
         .replace("{restart}", egress_restart_command(home))
 }
 
-#[cfg(target_os = "macos")]
-async fn egress_custody_present(_custody: &Path) -> Result<bool, EnrollError> {
-    keychain_write::item_in_system_keychain(maknae_vault::KeychainPlane::Egress).await
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn egress_custody_present(custody: &Path) -> Result<bool, EnrollError> {
-    Ok(sealed_custody_present(custody, 0))
-}
-
-#[cfg(target_os = "macos")]
-async fn store_seal_key(
-    der: &[u8],
-    _custody: &artifact_table::Artifact,
-    _verbose: bool,
-    _resolver: &artifact_write::RealOwnerResolver,
-    release_team: &str,
-) -> Result<(), EnrollError> {
-    keychain_write::seal_secret_macos(
-        maknae_vault::seal_key_to_hex(der)?.expose(),
-        maknae_vault::KeychainPlane::Egress,
-        keychain_write::EGRESS_BINARY,
-        release_team,
-    )
-    .await
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn store_seal_key(
-    der: &[u8],
-    custody: &artifact_table::Artifact,
-    verbose: bool,
-    resolver: &artifact_write::RealOwnerResolver,
-) -> Result<(), EnrollError> {
-    seal_linux(
-        der,
-        &custody.path,
-        maknae_vault::EGRESS_SEAL_KEY_CRED_NAME,
-        verbose,
-    )
-    .await?;
-    artifact_write::apply_ownership_and_mode(custody, resolver)
-}
-
-async fn place_seal_key(
-    args: &EnrollArgs,
+/// Enroll replaces the sealing key only when `rotate` asks; first start makes a missing one.
+pub(crate) async fn seal_key_on_enroll(
+    store: &impl crate::first_start::KeyStore,
+    layout: &crate::first_start::Layout<'_>,
+    rotate: bool,
     locale: Locale,
-    table: &[artifact_table::Artifact],
-    home: maknae_vault::SealPubHome,
-    resolver: &artifact_write::RealOwnerResolver,
-    #[cfg(target_os = "macos")] release_team: &str,
-) -> Result<(), EnrollError> {
-    let custody = table
-        .iter()
-        .find(|a| a.content == artifact_table::ContentKind::SealedEgressSealKey)
-        .expect("artifact_table always emits exactly one SealedEgressSealKey row");
-    let pub_path = Path::new(maknae_vault::seal_pub_path(home));
-    let action = seal_key_action(
-        egress_custody_present(&custody.path).await?,
-        seal_pub_present(pub_path, 0),
-        args.rotate_seal_key,
-    );
-    if action == SealKeyAction::Generate {
-        let key = maknae_seal::SealPrivateKey::generate()?;
-        let der = key.to_pkcs8_der()?;
-        for step in GENERATE_STEPS {
-            match step {
-                GenerateStep::RetractPub => retract_seal_pub(pub_path, 0)?,
-                GenerateStep::StoreCustody => {
-                    store_seal_key(
-                        der.expose(),
-                        custody,
-                        args.verbose,
-                        resolver,
-                        #[cfg(target_os = "macos")]
-                        release_team,
-                    )
-                    .await?
-                }
-                GenerateStep::PublishPub => {
-                    let mut contents = BTreeMap::new();
-                    contents.insert(
-                        pub_path.to_path_buf(),
-                        key.public_key().to_pem().into_bytes(),
-                    );
-                    artifact_write::write_artifacts(
-                        &artifact_table::seal_pub_rows(home),
-                        &contents,
-                        resolver,
-                    )?;
-                }
-            }
-        }
-        println!("{}", seal_key_generated_line(locale, home));
-    } else {
-        println!("{}", msg(locale, MsgId::EnrollSealKeyKept));
+) -> Result<bool, EnrollError> {
+    if !rotate {
+        return Ok(false);
     }
-    #[cfg(target_os = "macos")]
-    artifact_write::write_file(
-        custody,
-        maknae_vault::pointer_document(maknae_vault::KeychainPlane::Egress).as_bytes(),
-        resolver,
-    )?;
+    place_seal_key(store, layout, crate::first_start::KeyWrite::Replace, locale).await?;
+    Ok(true)
+}
+
+/// Makes a new sealing key for the Egress Daemon, and publishes its public half. An added key
+/// is stored after its public half, as for every other pair; a replaced one is stored before,
+/// so a running host never seals to a key that is not in custody.
+pub(crate) async fn place_seal_key(
+    store: &impl crate::first_start::KeyStore,
+    layout: &crate::first_start::Layout<'_>,
+    write: crate::first_start::KeyWrite,
+    locale: Locale,
+) -> Result<(), EnrollError> {
+    let pub_path = layout.at(Path::new(maknae_vault::seal_pub_path(layout.home)));
+    let key = maknae_seal::SealPrivateKey::generate()?;
+    let der = key.to_pkcs8_der()?;
+    let steps: &[GenerateStep] = match write {
+        crate::first_start::KeyWrite::Add => &ADD_STEPS,
+        crate::first_start::KeyWrite::Replace => &GENERATE_STEPS,
+    };
+    for &step in steps {
+        match step {
+            GenerateStep::RetractPub => retract_seal_pub(&pub_path, layout.owner)?,
+            GenerateStep::StoreCustody => {
+                store
+                    .store(artifact_table::SealedKey::EgressSeal, der.expose(), write)
+                    .await?
+            }
+            GenerateStep::PublishPub => publish_seal_pub(layout, &key.public_key().to_pem())?,
+        }
+    }
+    println!("{}", seal_key_generated_line(locale, layout.home));
     Ok(())
+}
+
+/// Writes the sealing key's public half, and the directories it lives in.
+pub(crate) fn publish_seal_pub(
+    layout: &crate::first_start::Layout<'_>,
+    pem: &str,
+) -> Result<(), EnrollError> {
+    let rows: Vec<_> = artifact_table::seal_pub_rows(layout.home)
+        .iter()
+        .map(|r| layout.rooted(r))
+        .collect();
+    let mut contents = BTreeMap::new();
+    contents.insert(
+        layout.at(Path::new(maknae_vault::seal_pub_path(layout.home))),
+        pem.as_bytes().to_vec(),
+    );
+    artifact_write::write_artifacts(&rows, &contents, layout.resolver)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2024,24 +1982,33 @@ async fn graph_key_present(_custody: &Path) -> Result<bool, EnrollError> {
 
 #[cfg(not(target_os = "macos"))]
 async fn graph_key_present(custody: &Path) -> Result<bool, EnrollError> {
+    sealed_key_present(custody, 0, "the kernel graph key", "enroll")
+}
+
+/// Absent only when nothing is at `path`: a credential that fails its custody check is `what`
+/// present but unusable, which `who` refuses to replace.
+pub(crate) fn sealed_key_present(
+    path: &Path,
+    owner: u32,
+    what: &str,
+    who: &str,
+) -> Result<bool, EnrollError> {
     let target = maknae_io::TargetRequired {
-        owner: Some(0),
+        owner: Some(owner),
         mode_mask: Some(0o077),
         nlink_exactly_one: true,
         regular_file: true,
         max_bytes: Some(MAX_SEALED_CRED_BYTES),
     };
-    match maknae_io::read_absolute(custody, target, maknae_io::StrategyPref::Auto) {
+    match maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto) {
         Ok(_) => Ok(true),
         Err(maknae_io::IoError::Io {
             kind: maknae_io::IoKind::NotFound,
             ..
         }) => Ok(false),
         Err(e) => Err(EnrollError::Io {
-            path: custody.to_path_buf(),
-            source: format!(
-                "{e}; the kernel graph key is present but unusable, and enroll does not replace it"
-            ),
+            path: path.to_path_buf(),
+            source: format!("{e}; {what} is present but unusable, and {who} does not replace it"),
         }),
     }
 }
@@ -2217,13 +2184,12 @@ fn seal_argv(cred_name: &str, out_str: &str) -> (Program, Vec<String>) {
     )
 }
 
-async fn seal_linux(
+pub(crate) async fn seal_linux(
     plaintext: &[u8],
     out_path: &Path,
     cred_name: &str,
     verbose: bool,
 ) -> Result<(), EnrollError> {
-    use tokio::io::AsyncWriteExt;
     let out_str = out_path
         .to_str()
         .ok_or_else(|| EnrollError::Owner("non-UTF-8 seal output path".to_string()))?;
@@ -2231,16 +2197,30 @@ async fn seal_linux(
     if verbose {
         errln!("exec: {} {}", bin.path().display(), argv.join(" "));
     }
-    let mut child = tokio::process::Command::from(command(bin))
-        .args(&argv)
+    let mut encrypt = command(bin);
+    encrypt.args(&argv);
+    seal_with(encrypt, plaintext).await?;
+    artifact_write::RELABEL.restorecon(out_path);
+    artifact_write::sync_to_disk(out_path)
+}
+
+/// Runs `encrypt` with `plaintext` on its stdin, under umask 077 so the credential it creates
+/// is never readable by group or others.
+async fn seal_with(encrypt: std::process::Command, plaintext: &[u8]) -> Result<(), EnrollError> {
+    use nix::sys::stat::{umask, Mode};
+    use tokio::io::AsyncWriteExt;
+    let mut encrypt = tokio::process::Command::from(encrypt);
+    encrypt
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| EnrollError::Command {
-            program: Program::SystemdCreds.to_string(),
-            detail: e.to_string(),
-        })?;
+        .stderr(std::process::Stdio::piped());
+    let prior = umask(Mode::from_bits_truncate(0o077));
+    let spawned = encrypt.spawn();
+    umask(prior);
+    let mut child = spawned.map_err(|e| EnrollError::Command {
+        program: Program::SystemdCreds.to_string(),
+        detail: e.to_string(),
+    })?;
     {
         let mut stdin = child.stdin.take().expect("piped stdin");
         stdin
@@ -2264,7 +2244,6 @@ async fn seal_linux(
             detail: String::from_utf8_lossy(&output.stderr).to_string(),
         });
     }
-    artifact_write::RELABEL.restorecon(out_path);
     Ok(())
 }
 
@@ -3307,7 +3286,6 @@ async fn finish_enrollment(
         .iter()
         .filter(|a| {
             a.content != artifact_table::ContentKind::SealedDaemonSecret
-                && a.content != artifact_table::ContentKind::SealedEgressSealKey
                 && a.content != artifact_table::ContentKind::SealedGraphKey
                 && !a.path.starts_with(cli_dir)
         })
@@ -3347,16 +3325,13 @@ async fn finish_enrollment(
         artifact_write::apply_ownership_and_mode(sealed_row, &resolver)?;
     }
 
-    place_seal_key(
-        args,
-        locale,
-        &table,
-        seal_home,
-        &resolver,
+    let layout = crate::first_start::Layout::host(seal_home, &resolver);
+    let store = crate::first_start::HostStore::new(
+        &layout,
         #[cfg(target_os = "macos")]
-        release_team,
-    )
-    .await?;
+        release_team.to_string(),
+    );
+    seal_key_on_enroll(&store, &layout, args.rotate_seal_key, locale).await?;
 
     place_graph_key(
         args,
@@ -3864,7 +3839,12 @@ mod tests {
             vec![
                 (
                     maknae_vault::EGRESS_SEAL_KEY_CRED_NAME.to_string(),
-                    row(artifact_table::ContentKind::SealedEgressSealKey)
+                    path(
+                        artifact_table::first_start_rows(maknae_vault::SealPubHome::RedHat, false),
+                        artifact_table::ContentKind::SealedKey(
+                            artifact_table::SealedKey::EgressSeal
+                        )
+                    )
                 ),
                 (
                     maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
@@ -5401,27 +5381,6 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
     }
 
     #[test]
-    fn the_seal_key_is_generated_only_when_custody_or_seal_pub_is_missing_or_rotation_is_asked() {
-        use SealKeyAction::{Generate, Keep};
-        for (custody, published, rotate, want) in [
-            (true, true, false, Keep),
-            (true, true, true, Generate),
-            (true, false, false, Generate),
-            (true, false, true, Generate),
-            (false, true, false, Generate),
-            (false, true, true, Generate),
-            (false, false, false, Generate),
-            (false, false, true, Generate),
-        ] {
-            assert_eq!(
-                seal_key_action(custody, published, rotate),
-                want,
-                "custody={custody} published={published} rotate={rotate}"
-            );
-        }
-    }
-
-    #[test]
     fn the_seal_pub_home_is_macos_without_reading_os_release_and_otherwise_comes_from_it() {
         use maknae_vault::SealPubHome;
         let never = || -> Result<String, EnrollError> { panic!("macOS must not read os-release") };
@@ -5530,12 +5489,66 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         let garbage = seal_pub_present(&p, owner);
         let _ = std::fs::remove_dir_all(&d);
 
-        assert!(!absent, "absent");
-        assert!(good, "a canonical root-artifact seal.pub");
-        assert!(!foreign, "another owner");
-        assert!(!writable, "group-writable");
-        assert!(!linked, "hard-linked");
-        assert!(!garbage, "not a P-384 SPKI PEM");
+        assert!(matches!(absent, Ok(false)), "absent: {absent:?}");
+        assert!(
+            matches!(good, Ok(true)),
+            "a canonical root-artifact seal.pub: {good:?}"
+        );
+        assert!(
+            matches!(garbage, Ok(false)),
+            "not a P-384 SPKI PEM: {garbage:?}"
+        );
+        for (why, got) in [
+            ("another owner", foreign),
+            ("group-writable", writable),
+            ("hard-linked", linked),
+        ] {
+            let e = got.expect_err(why).to_string();
+            assert!(e.starts_with(&p.display().to_string()), "{why}: {e}");
+            assert!(
+                e.contains("fails its checks, and is not replaced"),
+                "{why}: {e}"
+            );
+        }
+    }
+
+    const SEAL_UMASK_CHILD_ENV: &str = "MAKNAE_TEST_SEAL_UMASK_CHILD";
+
+    #[tokio::test]
+    async fn a_credential_is_sealed_under_umask_077_and_the_callers_umask_is_kept() {
+        use nix::sys::stat::{umask, Mode};
+        if let Some(out) = std::env::var_os(SEAL_UMASK_CHILD_ENV) {
+            umask(Mode::from_bits_truncate(0o022));
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", "umask > \"$0\"; cat > /dev/null"]).arg(&out);
+            seal_with(sh, b"secret").await.unwrap();
+            assert_eq!(
+                umask(Mode::from_bits_truncate(0o022)),
+                Mode::from_bits_truncate(0o022),
+                "the caller's umask is restored"
+            );
+            assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "0077");
+            return;
+        }
+        let out = std::env::temp_dir().join(format!("maknae-seal-umask-{}", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let name = concat!(
+            module_path!(),
+            "::a_credential_is_sealed_under_umask_077_and_the_callers_umask_is_kept"
+        );
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(SEAL_UMASK_CHILD_ENV, &out)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&out);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "child failed: {stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test: {stdout}"
+        );
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -6167,7 +6180,7 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             for earlier in [
                 "write_artifacts(",
                 "seal_linux(",
-                "place_seal_key(",
+                "seal_key_on_enroll(",
                 "place_graph_key(",
                 "ensure_group_membership(",
                 "run_helper(",

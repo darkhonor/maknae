@@ -3,7 +3,7 @@
 use super::agent::{io_error, is_not_found, ETC_DIR, PRIVATE_DIR};
 use super::artifact_table::{self, Artifact, ContentKind};
 use super::artifact_write::{self, OwnerResolver};
-use super::{seal_key_action, EnrollError, GenerateStep, SealKeyAction, GENERATE_STEPS};
+use super::{EnrollError, GenerateStep, GENERATE_STEPS};
 use maknae_io::{
     AnchorRequired, DescendantRequired, FileOwner, Mode, StrategyPref, TargetRequired,
 };
@@ -208,6 +208,20 @@ impl Custody for SystemdCustody {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SealKeyAction {
+    Keep,
+    Generate,
+}
+
+fn seal_key_action(custody_present: bool, pub_present: bool, rotate: bool) -> SealKeyAction {
+    if custody_present && pub_present && !rotate {
+        SealKeyAction::Keep
+    } else {
+        SealKeyAction::Generate
+    }
+}
+
 /// Generates a pair when either half is missing or `rotate` is set; otherwise keeps both.
 pub(crate) async fn place(
     pair: &SealPair<'_>,
@@ -251,6 +265,27 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn the_seal_key_is_generated_only_when_custody_or_seal_pub_is_missing_or_rotation_is_asked() {
+        use SealKeyAction::{Generate, Keep};
+        for (custody, published, rotate, want) in [
+            (true, true, false, Keep),
+            (true, true, true, Generate),
+            (true, false, false, Generate),
+            (true, false, true, Generate),
+            (false, true, false, Generate),
+            (false, true, true, Generate),
+            (false, false, false, Generate),
+            (false, false, true, Generate),
+        ] {
+            assert_eq!(
+                seal_key_action(custody, published, rotate),
+                want,
+                "custody={custody} published={published} rotate={rotate}"
+            );
+        }
+    }
 
     struct Mine;
     impl OwnerResolver for Mine {

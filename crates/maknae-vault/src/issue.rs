@@ -235,6 +235,17 @@ impl PlaneClient {
     }
 }
 
+/// The directory under the configuration directory that holds the identity registry.
+pub const IDENTITY_REGISTRY_DIR: &str = "identity";
+
+/// `<config_dir>/identity/<identity name>.pub`: the component's identity public key in lowercase
+/// hex, as [`identity_public_from_hex`] reads it.
+pub fn identity_registry_file(config_dir: &Path, subject: &PlaneSubject) -> PathBuf {
+    config_dir
+        .join(IDENTITY_REGISTRY_DIR)
+        .join(format!("{}.pub", subject.identity_name()))
+}
+
 /// The credential a component's unit loads its identity key under; the kernel has none.
 pub fn identity_key_credential(subject: &PlaneSubject) -> Option<Cow<'static, str>> {
     use crate::secret_source::{
@@ -596,6 +607,21 @@ mod tests {
         assert!(
             (LEAF_WAIT_FIRST..LEAF_WAIT_FIRST * 2).contains(&waited),
             "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_components_registry_file_is_its_identity_name_under_the_identity_directory() {
+        assert_eq!(
+            identity_registry_file(Path::new("/etc/maknae"), &subject()),
+            PathBuf::from("/etc/maknae/identity/maknae-egress.pub")
+        );
+        assert_eq!(
+            identity_registry_file(
+                Path::new("/x"),
+                &PlaneSubject::Fixed(Plane::Runner(Audience::People))
+            ),
+            PathBuf::from("/x/identity/maknae-tool-run-people.pub")
         );
     }
 

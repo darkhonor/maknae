@@ -35,6 +35,8 @@ pub enum KeychainPlane {
     EgressIdentity,
     ProxyIdentity,
     Issuer,
+    RootCa,
+    ClientIssuer,
 }
 
 impl KeychainPlane {
@@ -48,6 +50,8 @@ impl KeychainPlane {
             KeychainPlane::EgressIdentity => "io.maknae.maknae-egress.identity-key",
             KeychainPlane::ProxyIdentity => "io.maknae.maknae-proxy.identity-key",
             KeychainPlane::Issuer => "io.maknae.maknaed.issuer",
+            KeychainPlane::RootCa => "io.maknae.maknae.root-ca-key",
+            KeychainPlane::ClientIssuer => "io.maknae.maknae.client-issuer-key",
         }
     }
 
@@ -58,6 +62,7 @@ impl KeychainPlane {
             | KeychainPlane::EgressSecretId
             | KeychainPlane::EgressIdentity => "_maknae-egress",
             KeychainPlane::ProxySecretId | KeychainPlane::ProxyIdentity => "_maknae-proxy",
+            KeychainPlane::RootCa | KeychainPlane::ClientIssuer => "root",
         }
     }
 
@@ -71,6 +76,8 @@ impl KeychainPlane {
             KeychainPlane::EgressIdentity => "maknae-egress-identity-key.keychain",
             KeychainPlane::ProxyIdentity => "maknae-proxy-identity-key.keychain",
             KeychainPlane::Issuer => "maknaed-issuer-key.keychain",
+            KeychainPlane::RootCa => "maknae-root-ca-key.keychain",
+            KeychainPlane::ClientIssuer => "maknae-client-issuer-key.keychain",
         }
     }
 }
@@ -523,6 +530,29 @@ mod tests {
         );
         assert!(parse_pointer(&good(plane), plane).is_ok());
         assert!(parse_pointer(&good(KeychainPlane::Graph), plane).is_err());
+    }
+
+    #[test]
+    fn the_root_and_client_issuer_items_are_roots_and_nobody_elses() {
+        for (plane, service, pointer) in [
+            (
+                KeychainPlane::RootCa,
+                "io.maknae.maknae.root-ca-key",
+                "maknae-root-ca-key.keychain",
+            ),
+            (
+                KeychainPlane::ClientIssuer,
+                "io.maknae.maknae.client-issuer-key",
+                "maknae-client-issuer-key.keychain",
+            ),
+        ] {
+            assert_eq!(
+                (plane.service(), plane.account_name(), plane.pointer_file()),
+                (service, "root", pointer)
+            );
+            assert!(gate(0, Some(0), plane).is_ok());
+            assert!(gate(501, Some(0), plane).is_err());
+        }
     }
 
     #[test]

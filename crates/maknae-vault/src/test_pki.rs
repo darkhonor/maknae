@@ -291,7 +291,7 @@ pub fn crl_params(serials: &[&[u8]], (from, to): Years) -> rcgen::CertificateRev
 
 /// `der` as a `CERTIFICATE` PEM block, as the files under `tls/` hold it.
 pub fn certificate_pem(der: &[u8]) -> String {
-    crate::client::der_to_pem(der)
+    crate::ca::certificate_pem(der)
 }
 
 /// The serial number of a certificate, as its DER encodes it.

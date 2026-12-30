@@ -40,6 +40,22 @@ pub(crate) fn read_plane_item(plane: KeychainPlane) -> Result<Zeroizing<String>,
     )
 }
 
+/// A private key a plane's item holds as lowercase hex, read as [`read_plane_item`] reads it.
+#[cfg(target_os = "macos")]
+pub fn read_plane_key(plane: KeychainPlane) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let not_hex = || {
+        VaultError::CredentialSource(format!(
+            "the {} item is not lower-case hexadecimal",
+            plane.service()
+        ))
+    };
+    let hex = read_plane_item(plane)?;
+    if !hex.len().is_multiple_of(2) {
+        return Err(not_hex());
+    }
+    crate::secret_source::decode_hex(hex.as_bytes()).map_err(|_| not_hex())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn read_agent_identity(
     id: &crate::agent_enroll::AgentId,

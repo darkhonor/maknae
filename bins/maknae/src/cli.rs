@@ -320,6 +320,14 @@ enum Command {
         #[command(subcommand)]
         action: PolicyCommand,
     },
+    /// Make this host's CA, its public certificates and the components' keys where they are
+    /// missing. Run as root by the first-start unit.
+    FirstStart,
+    /// The host's own certificate authority.
+    Ca {
+        #[command(subcommand)]
+        action: CaCommand,
+    },
     /// Hidden operator-context helper `enroll` re-execs via `sudo -u` — not a
     /// user-facing verb.
     #[command(hide = true, name = "enroll-helper")]
@@ -421,6 +429,12 @@ enum PolicyCommand {
         #[arg(long)]
         check: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum CaCommand {
+    /// Re-sign both issuers with the root for another five years. Requires `sudo`.
+    Renew,
 }
 
 #[derive(clap::Args, Debug)]
@@ -2231,6 +2245,10 @@ pub async fn run_cli() -> ExitCode {
         Command::Policy {
             action: PolicyCommand::Sync { check },
         } => crate::policy_sync::run(nix::unistd::geteuid().as_raw(), check),
+        Command::FirstStart => crate::first_start::run_first_start_command().await,
+        Command::Ca {
+            action: CaCommand::Renew,
+        } => crate::first_start::run_ca_renew_command().await,
         Command::EnrollHelper(args) => crate::enroll::run_enroll_helper(args).await,
     }
 }
@@ -3825,6 +3843,22 @@ mod tests {
             "1000",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn first_start_and_ca_renew_parse_and_take_no_arguments() {
+        let cli = Cli::try_parse_from(["maknae", "first-start"]).expect("parses");
+        assert!(matches!(cli.command.unwrap(), Command::FirstStart));
+        let cli = Cli::try_parse_from(["maknae", "ca", "renew"]).expect("parses");
+        assert!(matches!(
+            cli.command.unwrap(),
+            Command::Ca {
+                action: CaCommand::Renew
+            }
+        ));
+        assert!(Cli::try_parse_from(["maknae", "first-start", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["maknae", "ca", "renew", "now"]).is_err());
+        assert!(Cli::try_parse_from(["maknae", "ca"]).is_err());
     }
 
     #[test]

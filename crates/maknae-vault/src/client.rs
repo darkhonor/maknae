@@ -629,21 +629,6 @@ fn pem_der(pem: &str, label: &str) -> Result<Vec<u8>, VaultError> {
     }
 }
 
-pub(crate) fn der_to_pem(der: &[u8]) -> String {
-    use base64::Engine;
-    let body = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut pem = String::with_capacity(body.len() + body.len() / 64 + 64);
-    pem.push_str("-----BEGIN CERTIFICATE-----");
-    for (i, c) in body.chars().enumerate() {
-        if i % 64 == 0 {
-            pem.push('\n');
-        }
-        pem.push(c);
-    }
-    pem.push_str("\n-----END CERTIFICATE-----\n");
-    pem
-}
-
 fn leaf_public_key(der: &[u8]) -> Result<Vec<u8>, VaultError> {
     let cert = crate::verify::whole_certificate(der)
         .ok_or_else(|| VaultError::Issue("the leaf is not a certificate".into()))?;
@@ -1764,7 +1749,7 @@ impl SupervisorCtx {
         let (issued_at, ttl_secs) = leaf_validity_der(&leaf)?;
         let id = PlaneIdentity(Arc::new(IdentityInner {
             plane_key: self.plane_key,
-            leaf_pem: der_to_pem(&leaf),
+            leaf_pem: crate::ca::certificate_pem(&leaf),
             key_der,
             chain_pem: Vec::new(),
         }));

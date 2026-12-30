@@ -34,9 +34,6 @@ pub(crate) fn text(id: MsgId) -> &'static str {
         MsgId::EnrollSealKeyGenerated => {
             "Egress Daemon의 봉인 키를 만들고 공개 키를 {path}에 게시했어요. 이미 실행 중인 Egress Daemon은 이전 키를 그대로 쓰고 있으니 `sudo {restart}`로 다시 시작하세요"
         }
-        MsgId::EnrollSealKeyKept => {
-            "Egress Daemon의 기존 봉인 키와 게시된 공개 키를 유지했어요. 교체하려면 --rotate-seal-key를 사용하세요"
-        }
         MsgId::EnrollGraphKeyCreated => "커널 그래프 키를 {path}에 만들었어요",
         MsgId::EnrollGraphKeyKept => {
             "{path}의 커널 그래프 키를 유지했어요. 새 키로는 기존 그래프 저장소를 읽을 수 없어서 이 키는 교체하지 않아요"
