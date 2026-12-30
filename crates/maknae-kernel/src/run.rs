@@ -556,7 +556,7 @@ const ATCAP_AUDIT_QUEUE_DEPTH: usize = 256;
 /// mount) can block `emit`/`sync_data` inside the drain task indefinitely, so an
 /// unbounded `.await` on it would hang shutdown forever — preventing graceful
 /// termination and blocking the supervisor-failure restart path from ever reaching
-/// `client.shutdown()` (token revoke) and process exit. On elapse the drain task is
+/// process exit. On elapse the drain task is
 /// aborted so shutdown can proceed; the normal (fast) case still drains fully.
 const AUDIT_DRAIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -651,12 +651,9 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DIAG_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Bound on reaping the credential supervisor after it is aborted at the end of
-/// the accept loop (#240, review round 3). Detached, the supervisor could be
-/// holding the plane client's lock across a Vault call — `renew_token_once`,
-/// `rotate_leaf` — while `client.shutdown()` waits for that lock before its
-/// `revoke-self`: a further 30 s the walked stop chain did not carry, and a
-/// rotation finishing after retirement could re-install a leaf. Aborting drops
-/// any held guard; the reap is bounded like every other drain here.
+/// the accept loop (#240, review round 3). Detached, a rotation finishing after
+/// retirement could re-install a leaf. Aborting drops any held guard; the reap is
+/// bounded like every other drain here.
 const SUPERVISOR_ABORT_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Bound on reaping the handlers `drain_handlers_bounded` aborts on elapse. A
@@ -8066,7 +8063,7 @@ async fn stop_supervisor(supervisor: &mut tokio::task::JoinHandle<maknae_vault::
         }
         Err(_elapsed) => {
             eprintln!(
-                "maknaed: credential supervisor did not stop within {}s of abort; the plane token revoke may wait on its lock (bounded)",
+                "maknaed: credential supervisor did not stop within {}s of abort; continuing the stop",
                 SUPERVISOR_ABORT_REAP_TIMEOUT.as_secs()
             );
         }
@@ -8562,8 +8559,8 @@ where
         ),
     }
 
-    // #240: the credential supervisor is stopped HERE, before the drains and the
-    // caller's `client.shutdown()` (see `SUPERVISOR_ABORT_REAP_TIMEOUT`). Not on
+    // #240: the credential supervisor is stopped HERE, before the drains (see
+    // `SUPERVISOR_ABORT_REAP_TIMEOUT`). Not on
     // the path where it already exited — that handle has been polled to
     // completion and must not be polled again.
     if !matches!(outcome, ServeOutcome::SupervisorExited(_)) {
@@ -8592,8 +8589,7 @@ where
     // and the task aborted on elapse. This single drain point is reached by BOTH
     // outcomes that can end the loop above (`GracefulShutdown` and
     // `SupervisorExited` share it), so bounding it here bounds both shutdown paths:
-    // neither can hang here, and both still reach the caller's `client.shutdown()`
-    // (token revoke) and process exit.
+    // neither can hang here, and both still reach process exit.
     drop(atcap_audit_tx);
     if await_drain_with_timeout(&mut atcap_audit_task, AUDIT_DRAIN_SHUTDOWN_TIMEOUT).await
         == DrainOutcome::Aborted
@@ -9785,23 +9781,51 @@ pub(crate) struct Revocation {
     pub(crate) crl: Arc<maknae_vault::Crl>,
     issuer: Arc<crate::issuer::KernelIssuer>,
     desired: Arc<crate::desired::Desired>,
+    presented: Presented,
+    publishing: std::sync::Mutex<()>,
+    #[cfg(test)]
+    parked: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
+
+/// The serial of the leaf the kernel presents, `None` while it holds none.
+pub(crate) type Presented = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
 impl Revocation {
     pub(crate) fn new(
         crl: Arc<maknae_vault::Crl>,
         issuer: Arc<crate::issuer::KernelIssuer>,
         desired: Arc<crate::desired::Desired>,
+        presented: Presented,
     ) -> Arc<Self> {
         Arc::new(Self {
             crl,
             issuer,
             desired,
+            presented,
+            publishing: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            parked: std::sync::Mutex::new(None),
         })
     }
 
-    /// Signs and installs a list of every stored revocation, at `now`.
+    /// The next publish signals `entered` once its list is signed, then waits for `release`.
+    #[cfg(test)]
+    pub(crate) fn park_before_install(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.parked.lock().unwrap() = Some((entered, release));
+    }
+
+    /// Signs and installs a list of every stored revocation, at `now`; one publish at a time,
+    /// so a list read earlier is never installed over one read later.
     pub(crate) fn publish(&self, now: u64) -> Result<(), maknae_crypto::ca::CaError> {
+        // Guards no data: a panic mid-publish leaves the last installed list in place.
+        let _one = self
+            .publishing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let revoked: Vec<(Vec<u8>, u64)> = self
             .desired
             .revoked()
@@ -9809,6 +9833,11 @@ impl Revocation {
             .map(|(serial, revoked)| (serial, revoked.at))
             .collect();
         let der = self.issuer.list(&revoked, now)?;
+        #[cfg(test)]
+        if let Some((entered, release)) = self.parked.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         self.crl
             .install(&der)
             .map_err(|e| maknae_crypto::ca::CaError::Encode(e.to_string()))?;
@@ -9816,11 +9845,7 @@ impl Revocation {
             "maknaed: crl: a new revocation list is installed: {} entries",
             revoked.len()
         ));
-        let own = self
-            .issuer
-            .held(maknae_vault::Plane::Kernel.identity_name(), now)
-            .pop();
-        if own.is_some_and(|leaf| self.crl.lists(&leaf.serial)) {
+        if (self.presented)().is_some_and(|serial| self.crl.lists(&serial)) {
             journal(
                 "maknaed: crl: the revocation list names the kernel's own leaf; it is installed \
                  and sent, and members and agents refuse the kernel until a restart or the leaf's \
@@ -13142,20 +13167,6 @@ fn production_issuer_source(
     maknae_vault::resolve_issuer_key_source(creds.as_deref().map(Path::new), config_dir)
 }
 
-/// `core.deployment_id`: the trust domain every plane name is issued under.
-fn trust_domain_of(document: &maknae_config::Document) -> Result<String, RunError> {
-    let id = match document.section("core") {
-        Some(maknae_config::Value::Map(entries)) => entries.iter().find_map(|(k, v)| match v {
-            maknae_config::Value::Str(s) if k == "deployment_id" => Some(s.as_str()),
-            _ => None,
-        }),
-        _ => None,
-    }
-    .ok_or_else(|| RunError::Other("core.deployment_id is missing".into()))?;
-    maknae_vault::validate_deployment_id(id).map_err(|e| RunError::Other(e.to_string()))?;
-    Ok(id.to_string())
-}
-
 async fn run_inner(
     config_dir: &Path,
     state_dir: &Path,
@@ -13690,6 +13701,7 @@ async fn boot_after_sink(
         audit,
         principal,
         deployment,
+        trust_domain,
         ..
     } = validated;
     if let Some(line) = account_source_diag(&deployment, || {
@@ -13980,7 +13992,6 @@ async fn boot_after_sink(
     let containment_status = Arc::clone(&booted.status.containment);
     let kernel_graph = Arc::new(Some(booted.status));
 
-    let trust_domain = trust_domain_of(boot.document())?;
     let issuer_source =
         (seams.issuer_source)(config_dir).map_err(|e| RunError::Other(e.to_string()))?;
 
@@ -14057,7 +14068,13 @@ async fn boot_after_sink(
         .mint()
         .await
         .map_err(|e| RunError::Other(e.to_string()))?;
-    let revocation = Revocation::new(crl, issuer, Arc::clone(&desired));
+    let presenting = Arc::clone(&client);
+    let revocation = Revocation::new(
+        crl,
+        issuer,
+        Arc::clone(&desired),
+        Arc::new(move || presenting.leaf_serial()),
+    );
     revocation
         .publish(unix_now())
         .map_err(|e| RunError::Other(format!("the revocation list: {e}")))?;
@@ -14229,8 +14246,7 @@ where
     // (it's a supplementary member), so a bare bind would group-own the 0660 socket by the
     // wrong group and block authorized `maknae`-group peers at the socket layer, before
     // the TLS handshake or `uid_in_maknae_group` ever runs. This `?` propagates through the SAME post-mint
-    // failure path as a bind error (see this fn's doc comment): the caller's unconditional
-    // `client.shutdown().await` revokes the minted token before returning `ExitCode::FAILURE`.
+    // failure path as a bind error.
     let gid =
         maknae_gid().map_err(|e| format!("resolving `maknae` group for the socket: {e:?}"))?;
     let agents_gid = crate::deployment::agent_listener_wanted(deployment.mode)
@@ -21079,7 +21095,34 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn issuer_in_keychain(
         config_dir: &Path,
     ) -> Result<maknae_vault::IssuerKeySource, maknae_vault::VaultError> {
-        maknae_vault::resolve_issuer_key_source(None, config_dir)
+        Ok(maknae_vault::IssuerKeySource::Keychain(
+            maknae_vault::issuer_keychain_pointer(config_dir),
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_start_with_no_credentials_directory_off_macos_is_refused_before_its_posture_record() {
+        let _g = env_lock();
+        let d = issuing_fixture("custody-absent");
+        let r = block_on_run_inner_with(
+            &d.0,
+            BootSeams {
+                issuer_source: |dir| maknae_vault::resolve_issuer_key_source(None, dir),
+                ..seams_with(TestEnv::default())
+            },
+        );
+        assert!(
+            matches!(&r, Err(RunError::Other(m)) if m.contains("$CREDENTIALS_DIRECTORY is unset")),
+            "{r:?}"
+        );
+        let recs = trail_of(&d, "audit.jsonl");
+        assert!(
+            !recs
+                .iter()
+                .any(|r| r.event == "boot" && r.action == "posture"),
+            "{recs:?}"
+        );
     }
 
     /// The common fixture with no `vault` section and its issuer written as first start leaves
@@ -21110,9 +21153,10 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
-    fn the_kernel_starts_with_no_vault_section_and_no_vault_address() {
+    fn a_kernel_with_no_vault_section_records_its_custody_signs_its_own_leaf_and_lists_before_serving(
+    ) {
         let _g = env_lock();
-        let d = issuing_fixture("starts-without-vault");
+        let d = issuing_fixture("starts-unaided");
         let from = journal_capture::since(0, "").1;
         let r = block_on_run_inner_with(
             &d.0,
@@ -25705,6 +25749,7 @@ mod reload_fixture {
             maknae_vault::Crl::none(),
             crate::issuer::KernelIssuer::from_parts(cert, key, "dev-01").unwrap(),
             Arc::clone(&desired),
+            Arc::new(|| None),
         );
         let links = Arc::new(crate::desired::link::Links::new(
             Arc::clone(&desired),
@@ -34036,6 +34081,7 @@ mod revocation_tests {
             maknae_vault::Crl::none(),
             issuer(),
             Desired::over(&MemControl::with_layer(mem.layer()), 2).unwrap(),
+            Arc::new(|| None),
         );
         let from = mark();
         let now = unix_now();
@@ -34063,40 +34109,96 @@ mod revocation_tests {
     }
 
     #[test]
-    fn a_list_naming_the_kernels_own_leaf_is_installed_and_says_so() {
+    fn a_list_naming_the_leaf_the_kernel_presents_is_installed_and_says_so() {
         let issuer = issuer();
         let desired = Desired::in_memory(1).unwrap();
-        let r = Revocation::new(
-            maknae_vault::Crl::none(),
-            Arc::clone(&issuer),
-            Arc::clone(&desired),
-        );
         let key = maknae_vault::identity_public_from_hex(
             &maknae_vault::IdentityKey::generate().unwrap().public_hex(),
         )
         .unwrap();
         let now = unix_now();
-        let own = issuer
-            .sign(
-                &maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel),
-                &key,
-                now,
-            )
-            .unwrap();
+        let kernel = maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Kernel);
+        let presented = issuer.sign(&kernel, &key, now).unwrap();
+        let newer = issuer.sign(&kernel, &key, now + 1).unwrap();
+        let shown = presented.serial.clone();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            Arc::clone(&issuer),
+            Arc::clone(&desired),
+            Arc::new(move || Some(shown.clone())),
+        );
         desired.revoke(vec![0x0c; 16], now + 3_600, Initiator::Person);
         let from = mark();
         r.publish(now).unwrap();
         assert!(journaled(from, OWN_LEAF).is_empty(), "another serial");
-        desired.revoke(own.serial.clone(), now + 3_600, Initiator::Person);
+        desired.revoke(newer.serial.clone(), now + 3_600, Initiator::Person);
         let from = mark();
         r.publish(now).unwrap();
-        assert!(r.crl.lists(&own.serial));
+        assert!(r.crl.lists(&newer.serial));
+        assert!(
+            journaled(from, OWN_LEAF).is_empty(),
+            "a newer held leaf is not the one presented"
+        );
+        desired.revoke(presented.serial.clone(), now + 3_600, Initiator::Person);
+        let from = mark();
+        r.publish(now).unwrap();
+        assert!(r.crl.lists(&presented.serial));
         assert_eq!(
             journaled(from, OWN_LEAF),
             [format!(
                 "{OWN_LEAF}; it is installed and sent, and members and agents refuse the kernel \
                  until a restart or the leaf's next rotation mints a new one"
             )]
+        );
+        let none = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer,
+            desired,
+            Arc::new(|| None),
+        );
+        let from = mark();
+        none.publish(now).unwrap();
+        assert!(journaled(from, OWN_LEAF).is_empty(), "no leaf is presented");
+    }
+
+    #[test]
+    fn a_publish_begun_while_another_is_signing_installs_after_it() {
+        let desired = Desired::in_memory(1).unwrap();
+        let r = Revocation::new(
+            maknae_vault::Crl::none(),
+            issuer(),
+            Arc::clone(&desired),
+            Arc::new(|| None),
+        );
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        r.park_before_install(entered_tx, released);
+        let now = unix_now();
+        let first = {
+            let r = Arc::clone(&r);
+            std::thread::spawn(move || r.publish(now).unwrap())
+        };
+        entered.recv().unwrap();
+        let serial = vec![0x5a; 16];
+        desired.revoke(serial.clone(), now + 3_600, Initiator::Kernel);
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let second = {
+            let r = Arc::clone(&r);
+            std::thread::spawn(move || {
+                r.publish(now).unwrap();
+                done_tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            done.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the second publish waits for the first to install"
+        );
+        release.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert!(
+            r.crl.lists(&serial),
+            "the list installed last is the newer one"
         );
     }
 
@@ -40883,6 +40985,7 @@ mod task_sweep_tests {
             Arc::clone(b.links.crl()),
             super::revocation_tests::issuer(),
             Arc::clone(&b.desired),
+            Arc::new(|| None),
         );
         b.boot(&Trail::new(0)).await;
         let mut egress = tokio::time::timeout(Duration::from_secs(10), members.recv())

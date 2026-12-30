@@ -332,7 +332,8 @@ mod tests {
             CredentialSource::CredentialsDirectory
         );
         assert_eq!(expected_target(&sealed, etc), Path::new(EXPECTED_TARGET));
-        let keychain = maknae_vault::resolve_issuer_key_source(None, etc).unwrap();
+        let keychain =
+            maknae_vault::IssuerKeySource::Keychain(maknae_vault::issuer_keychain_pointer(etc));
         assert_eq!(
             CredentialSource::from(&keychain),
             CredentialSource::Keychain

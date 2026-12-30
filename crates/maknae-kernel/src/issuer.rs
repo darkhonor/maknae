@@ -92,6 +92,10 @@ impl KernelIssuer {
     }
 
     /// The leaves held for `name` that have not ended by `now`, oldest first.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "an agent's held leaves bound its requests")
+    )]
     pub(crate) fn held(&self, name: &str, now: u64) -> Vec<Held> {
         self.leaves()
             .get(name)

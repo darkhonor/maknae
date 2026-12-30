@@ -19,6 +19,8 @@ pub struct Validated {
     /// Resolved only in `Mode::Accept`; empty in `Mode::Boot`.
     pub readers: Vec<maknae_config::ReaderAccount>,
     pub deployment: maknae_config::Deployment,
+    /// `core.deployment_id`: the trust domain every plane name is issued under.
+    pub trust_domain: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +195,7 @@ pub fn validate(
             principal,
         });
     }
+    let trust_domain = trust_domain_of(boot.document())?;
     let readers = match mode {
         Mode::Boot => Vec::new(),
         Mode::Accept => maknae_config::resolve_readers(&audit.readers, env).map_err(document)?,
@@ -207,7 +210,21 @@ pub fn validate(
         egress_bounds,
         readers,
         deployment,
+        trust_domain,
     })
+}
+
+fn trust_domain_of(doc: &Document) -> Result<String, Invalid> {
+    let id = match doc.section("core") {
+        Some(maknae_config::Value::Map(entries)) => entries.iter().find_map(|(k, v)| match v {
+            maknae_config::Value::Str(s) if k == "deployment_id" => Some(s.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    }
+    .ok_or_else(|| Invalid::Document("core.deployment_id is missing".into()))?;
+    maknae_vault::validate_deployment_id(id).map_err(document)?;
+    Ok(id.to_string())
 }
 
 fn shadowed_principals(file: &Document) -> Result<(), Invalid> {
@@ -461,6 +478,43 @@ mod tests {
         assert_eq!(Invalid::Principal(String::new()).exit_code(), 3);
         assert_eq!(Invalid::Offload(String::new()).exit_code(), 4);
         assert_eq!(vault_invalid("v").exit_code(), 1);
+    }
+
+    #[test]
+    fn a_baseline_with_no_vault_section_is_refused_without_a_valid_deployment_id_in_either_mode() {
+        let vaultless = |core: &'static str| {
+            let mut file = minimal();
+            file.retain(|(k, _)| *k != "vault");
+            file[0] = ("core", core);
+            doc(&file)
+        };
+        for mode in [Mode::Boot, Mode::Accept] {
+            let validated = validate(
+                vaultless(r#"{"deployment_id":"dev-01"}"#),
+                mode,
+                Path::new("/e"),
+                &FakeEnv::default(),
+            )
+            .unwrap();
+            assert_eq!(validated.trust_domain, "dev-01");
+            for (core, cause) in [
+                ("{}", "core.deployment_id is missing".to_string()),
+                (
+                    r#"{"deployment_id":7}"#,
+                    "core.deployment_id is missing".to_string(),
+                ),
+                (
+                    r#"{"deployment_id":"Dev 01"}"#,
+                    maknae_vault::VaultError::InvalidDeploymentId("Dev 01".into()).to_string(),
+                ),
+            ] {
+                assert_eq!(
+                    validate(vaultless(core), mode, Path::new("/e"), &FakeEnv::default()).err(),
+                    Some(Invalid::Document(cause)),
+                    "{mode:?} {core}"
+                );
+            }
+        }
     }
 
     fn vault_invalid(cause: &str) -> Invalid {

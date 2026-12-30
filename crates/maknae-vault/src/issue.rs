@@ -446,6 +446,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_serial_a_client_presents_is_its_leafs_and_none_before_it_holds_one() {
+        let ca = ca();
+        let dir = socket_dir();
+        let path = dir.path().join("issue.sock");
+        let _kernel = ca.serve_issue(&path, kernel(&ca), vec![IssueAnswer::Issue]);
+        let client = client(&ca, &path);
+        assert_eq!(client.leaf_serial(), None);
+        let held = client.mint().await.unwrap();
+        assert_eq!(
+            client.leaf_serial(),
+            Some(crate::test_pki::serial(&der(held.leaf_pem())))
+        );
+    }
+
+    #[tokio::test]
     async fn a_proof_made_on_one_connection_does_not_verify_on_another() {
         let ca = ca();
         let dir = socket_dir();

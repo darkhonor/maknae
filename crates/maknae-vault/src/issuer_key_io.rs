@@ -31,7 +31,9 @@ pub fn read_issuer_key(source: &IssuerKeySource) -> Result<Zeroizing<Vec<u8>>, V
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
-    use crate::secret_source::{resolve_issuer_key_source, ISSUER_KEY_CRED_NAME};
+    use crate::secret_source::{
+        issuer_key_source_on, resolve_issuer_key_source, ISSUER_KEY_CRED_NAME,
+    };
     use std::path::{Path, PathBuf};
 
     fn creds_with(bytes: &[u8]) -> tempfile::TempDir {
@@ -75,9 +77,24 @@ mod tests {
             ))
         );
         assert_eq!(
-            resolve_issuer_key_source(None, etc).unwrap(),
+            issuer_key_source_on(None, etc, true).unwrap(),
             IssuerKeySource::Keychain(PathBuf::from(
                 "/etc/maknae/private/maknaed-issuer-key.keychain"
+            ))
+        );
+        assert!(matches!(
+            issuer_key_source_on(None, etc, false),
+            Err(VaultError::CredentialSource(m)) if m.contains("$CREDENTIALS_DIRECTORY is unset")
+        ));
+        assert_eq!(
+            resolve_issuer_key_source(None, etc).is_ok(),
+            cfg!(target_os = "macos"),
+            "only macOS keeps the issuer key in a keychain"
+        );
+        assert_eq!(
+            issuer_key_source_on(Some(Path::new("/run/c")), etc, false).unwrap(),
+            IssuerKeySource::CredentialsDirectory(PathBuf::from(
+                "/run/c/maknae-internal-issuer-key"
             ))
         );
         assert!(matches!(

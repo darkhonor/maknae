@@ -1381,6 +1381,12 @@ impl PlaneClient {
         *self.identity.write().expect("identity lock poisoned") = Some(identity);
     }
 
+    /// The serial of the leaf this client presents, `None` while it holds none.
+    pub fn leaf_serial(&self) -> Option<Vec<u8>> {
+        let identity = self.current_identity()?;
+        crate::verify::leaf_serial(&pem_to_der(identity.leaf_pem()).ok()?).ok()
+    }
+
     /// Non-blocking snapshot of the current identity (for the Stage-2 transport).
     pub fn current_identity(&self) -> Option<PlaneIdentity> {
         self.identity

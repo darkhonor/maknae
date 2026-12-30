@@ -204,11 +204,21 @@ pub fn issuer_sealed_credential(config_dir: &Path) -> PathBuf {
         .join(format!("{ISSUER_KEY_CRED_NAME}.cred"))
 }
 
-/// `$CREDENTIALS_DIRECTORY/maknae-internal-issuer-key` when the variable is set, else the
-/// keychain pointer under `config_dir`; an exported-empty variable is refused.
+/// `$CREDENTIALS_DIRECTORY/maknae-internal-issuer-key` when the variable is set, else on macOS
+/// the keychain pointer under `config_dir`; an unset variable off macOS, or an exported-empty
+/// one, is refused.
 pub fn resolve_issuer_key_source(
     credentials_dir: Option<&Path>,
     config_dir: &Path,
+) -> Result<IssuerKeySource, VaultError> {
+    issuer_key_source_on(credentials_dir, config_dir, cfg!(target_os = "macos"))
+}
+
+/// `keychain`: whether this platform keeps the issuer key in a keychain item.
+pub(crate) fn issuer_key_source_on(
+    credentials_dir: Option<&Path>,
+    config_dir: &Path,
+    keychain: bool,
 ) -> Result<IssuerKeySource, VaultError> {
     match credentials_dir {
         Some(dir) if dir.as_os_str().is_empty() => Err(VaultError::CredentialSource(
@@ -218,8 +228,12 @@ pub fn resolve_issuer_key_source(
         Some(dir) => Ok(IssuerKeySource::CredentialsDirectory(
             dir.join(ISSUER_KEY_CRED_NAME),
         )),
-        None => Ok(IssuerKeySource::Keychain(
+        None if keychain => Ok(IssuerKeySource::Keychain(
             crate::keychain_policy::issuer_keychain_pointer(config_dir),
+        )),
+        None => Err(VaultError::CredentialSource(
+            "$CREDENTIALS_DIRECTORY is unset; the issuer key comes only from its unit's credentials"
+                .to_string(),
         )),
     }
 }
