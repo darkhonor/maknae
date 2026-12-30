@@ -114,9 +114,7 @@ impl Row<'_> {
             let (symbol, w) = shown(last);
             self.col -= w;
             self.bytes += symbol.len();
-            for k in 0..w {
-                self.buf[(self.x + self.col + k, self.y)].reset();
-            }
+            self.buf[(self.x + self.col, self.y)].reset();
             placed = &placed[..placed.len() - last.len()];
         }
         self.put(CUT, 1);
@@ -224,6 +222,21 @@ mod tests {
             }
         );
         assert_eq!(shown(&buf, 0), format!("가{CUT}"));
+    }
+
+    #[test]
+    fn taking_back_a_wide_cluster_keeps_the_one_before_it() {
+        let mut buf = row(10);
+        let placed = place_row(&mut buf, 0, 0, 4, "ab가나", Style::default());
+        assert_eq!(
+            placed,
+            Placed {
+                cols: 3,
+                whole: false
+            }
+        );
+        let cells: Vec<&str> = (0..5).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(cells, ["a", "b", CUT, " ", " "]);
     }
 
     #[test]
