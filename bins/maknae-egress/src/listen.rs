@@ -82,7 +82,9 @@ pub fn bind_gated(
 ) -> Result<UnixListener, ListenError> {
     let bind = |e: String| ListenError::Bind(format!("{}: {e}", path.display()));
     let l = rt
-        .block_on(async { maknae_vault::bind_group_gated_uds(path, Some(group)) })
+        .block_on(async {
+            maknae_vault::bind_group_gated_uds(path, maknae_vault::SocketAccess::Group(Some(group)))
+        })
         .map_err(|e| bind(e.to_string()))?
         .into_std()
         .map_err(|e| bind(e.to_string()))?;

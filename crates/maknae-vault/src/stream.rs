@@ -278,6 +278,25 @@ impl AuthenticatedStream {
         self.sender_verdict.clone()
     }
 
+    /// This connection's RFC 8446 exporter value under the issue label: the same on both ends,
+    /// and on no other connection.
+    pub fn channel_binding(&self) -> Result<[u8; crate::BINDING_LEN], VaultError> {
+        let out = [0u8; crate::BINDING_LEN];
+        let exported = match &self.inner {
+            TlsStream::Server(s) => {
+                s.get_ref()
+                    .1
+                    .export_keying_material(out, crate::issue::BINDING_LABEL, None)
+            }
+            TlsStream::Client(s) => {
+                s.get_ref()
+                    .1
+                    .export_keying_material(out, crate::issue::BINDING_LABEL, None)
+            }
+        };
+        exported.map_err(|e| VaultError::Handshake(format!("channel binding: {e}")))
+    }
+
     #[cfg(test)]
     pub(crate) fn negotiated_for_test(
         &self,
@@ -446,15 +465,15 @@ impl Drop for PlaneListener {
 }
 
 impl PlaneListener {
-    /// Bind a group-gated listener presenting `identity`'s live leaf and authenticating
+    /// Bind a listener open to `access`, presenting `identity`'s live leaf and authenticating
     /// the peer as `auth` requires, under `cnsa2` anchored on `trust`'s issuer. Each handshake
     /// builds its acceptor from `trust` as it stands then, so a `ControlTrust::replace` applies
     /// from the next handshake.
     ///
-    /// `group`, when `Some`, group-owns the bound socket's pathname (codex round-7 P1) so
-    /// the 0660 mode actually gates on that group rather than the daemon process's PRIMARY
-    /// group — see `socket::bind_listener`. The caller is expected to resolve the `maknae`
-    /// gid and fail closed if it can't; `None` skips group-owning (tests / non-daemon binds).
+    /// `SocketAccess::Group(Some(gid))` group-owns the bound socket's pathname (codex round-7
+    /// P1) so the 0660 mode actually gates on that group rather than the daemon process's
+    /// PRIMARY group — see `socket::bind_listener`. The caller is expected to resolve the
+    /// `maknae` gid and fail closed if it can't; `Group(None)` skips group-owning.
     ///
     /// **Must be called from within a Tokio runtime** (it binds a `UnixListener`, which
     /// registers with the reactor and panics otherwise).
@@ -463,10 +482,10 @@ impl PlaneListener {
         identity: Arc<ServerIdentity>,
         trust: Arc<ControlTrust>,
         auth: &PeerAuth,
-        group: Option<nix::unistd::Gid>,
+        access: socket::SocketAccess,
     ) -> Result<Self, VaultError> {
         identity.acceptor(&trust, auth)?;
-        let listener = socket::bind_listener(path, group)?;
+        let listener = socket::bind_listener(path, access)?;
         Ok(Self {
             listener,
             trust,

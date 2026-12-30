@@ -27,6 +27,10 @@ pub fn daemon_sealed_credential(config_dir: &Path) -> PathBuf {
 pub const EGRESS_SEAL_KEY_CRED_NAME: &str = "maknae-egress-seal-key";
 pub const EGRESS_SECRET_ID_CRED_NAME: &str = "maknae-egress-secret-id";
 pub const PROXY_SECRET_ID_CRED_NAME: &str = "maknae-proxy-secret-id";
+pub const EGRESS_IDENTITY_KEY_CRED_NAME: &str = "maknae-egress-identity-key";
+pub const PROXY_IDENTITY_KEY_CRED_NAME: &str = "maknae-proxy-identity-key";
+pub const AGENT_IDENTITY_KEY_CRED_NAME: &str = "maknae-agent-identity-key";
+pub const HELPER_IDENTITY_KEY_CRED_NAME: &str = "maknae-helper-identity-key";
 pub const MAX_SEAL_KEY_BYTES: usize = 512;
 pub const GRAPH_KEY_CRED_NAME: &str = "maknaed-graph-key";
 pub const GRAPH_KEY_BYTES: usize = 32;
@@ -267,7 +271,7 @@ pub(crate) fn check_seal_key_len(n: usize) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
+pub(crate) fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut hex = Zeroizing::new(String::with_capacity(2 * bytes.len()));
     for b in bytes {
@@ -277,7 +281,7 @@ fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
     hex
 }
 
-fn decode_hex(hex: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+pub(crate) fn decode_hex(hex: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let mut der = Zeroizing::new(Vec::with_capacity(hex.len() / 2));
     for [hi, lo] in hex.as_chunks::<2>().0 {
         der.push(nibble(*hi)? * 16 + nibble(*lo)?);

@@ -25,6 +25,8 @@ mod error;
 pub mod framed;
 mod graph_key_io;
 mod http;
+#[cfg(unix)]
+mod issue;
 mod keychain;
 mod keychain_policy;
 pub mod launch_sig;
@@ -88,10 +90,18 @@ pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};
 pub use error::VaultError;
 pub use graph_key_io::read_graph_key;
+#[cfg(unix)]
+pub use issue::{
+    identity_key_credential, identity_key_from_hex, identity_public_from_hex, next_leaf_wait,
+    proof_bytes, read_agent_identity_key, read_identity_key, runner_identity_key_credential,
+    verify_proof, IdentityKey, LeafSource, SocketIssuer, BINDING_LEN, LEAF_WAIT_FIRST,
+    LEAF_WAIT_MAX,
+};
 pub use keychain_policy::{
-    agent_keychain_item, daemon_keychain_pointer, gate, graph_keychain_pointer, parse_pointer,
-    pointer_document, read_agent_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
-    CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
+    agent_identity_keychain_item, agent_keychain_item, daemon_keychain_pointer, gate,
+    graph_keychain_pointer, parse_pointer, pointer_document, read_agent_gated,
+    read_agent_identity_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
+    AGENT_IDENTITY_KEYCHAIN_SERVICE, CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
 };
 pub use maknae_io::peer_identity::{
     creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,
@@ -117,14 +127,17 @@ pub use secret_source::{
     graph_key_from_hex, resolve_agent_secret_source, resolve_daemon_secret_source,
     resolve_egress_seal_key_source, resolve_graph_key_source, seal_key_from_hex, seal_key_to_hex,
     CredentialSourceKind, DaemonSecretSource, EgressSealKeySource, GraphKeySource,
-    SecretSourceError, DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME,
-    EGRESS_SECRET_ID_CRED_NAME, GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
-    MAX_SEAL_KEY_BYTES, PROXY_SECRET_ID_CRED_NAME,
+    SecretSourceError, AGENT_IDENTITY_KEY_CRED_NAME, DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME,
+    EGRESS_IDENTITY_KEY_CRED_NAME, EGRESS_SEAL_KEY_CRED_NAME, EGRESS_SECRET_ID_CRED_NAME,
+    GRAPH_KEY_BYTES, GRAPH_KEY_CRED_NAME, HELPER_IDENTITY_KEY_CRED_NAME, MAX_AGENT_SECRET_BYTES,
+    MAX_SEAL_KEY_BYTES, PROXY_IDENTITY_KEY_CRED_NAME, PROXY_SECRET_ID_CRED_NAME,
 };
 #[cfg(unix)]
 pub use socket::bind_listener as bind_group_gated_uds;
 #[cfg(unix)]
 pub use socket::probe_bindable;
+#[cfg(unix)]
+pub use socket::SocketAccess;
 #[cfg(unix)]
 pub use stream::{
     AcceptRejection, AuthenticatedStream, PlaneConnector, PlaneListener, RawAcceptError,

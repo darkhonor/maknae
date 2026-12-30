@@ -38,17 +38,17 @@ fn verify_parent_dir(path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Bind a group-gated (0660) listener. Fail-closed if the parent dir is unsafe. A stale
+/// Bind a listener open to `access`. Fail-closed if the parent dir is unsafe. A stale
 /// socket is removed ONLY if it is actually a socket AND the dir was verified owner-only
 /// above (so an attacker cannot have planted it); otherwise bind surfaces the error.
 ///
-/// `group`, when `Some`, group-owns the freshly bound socket's pathname entry (codex
+/// `Group(Some(gid))` group-owns the freshly bound socket's pathname entry (codex
 /// round-7 P1): under a service account whose PRIMARY group isn't `maknae` (the
 /// normal production setup — `maknae` is a supplementary group), a bare bind leaves the
 /// 0660 socket group-owned by the wrong group, so authorized `maknae`-group peers get
 /// permission-denied at the socket layer before the TLS handshake or `uid_in_maknae_group` ever runs. The
 /// caller resolves the gid and fails closed if it can't (see
-/// `maknae-kernel::groupres::maknae_gid`); `None` is for callers that don't need the
+/// `maknae-kernel::groupres::maknae_gid`); `Group(None)` is for callers that don't need the
 /// group-gate to actually gate (tests, the CLI-side connector never binds).
 ///
 /// On Linux the listener sets `SO_PASSCRED`, which accepted sockets inherit, so every
@@ -60,7 +60,7 @@ fn verify_parent_dir(path: &Path) -> Result<(), VaultError> {
 /// registers with the reactor and panics ("there is no reactor running") otherwise.
 pub fn bind_listener(
     path: &Path,
-    group: Option<nix::unistd::Gid>,
+    access: SocketAccess,
 ) -> Result<tokio::net::UnixListener, VaultError> {
     verify_parent_dir(path)?;
     reclaim_stale(path)?;
@@ -87,22 +87,37 @@ pub fn bind_listener(
     #[cfg(target_os = "linux")]
     nix::sys::socket::setsockopt(&listener, nix::sys::socket::sockopt::PassCred, &true)
         .map_err(|e| cleanup(VaultError::SocketBind(format!("SO_PASSCRED: {e}"))))?;
-    if let Some(gid) = group {
-        nix::unistd::chown(path, None, Some(gid)).map_err(|e| {
-            cleanup(VaultError::SocketGroupOwn(format!(
-                "chown group {gid}: {e}"
-            )))
-        })?;
-    }
-    // Atomic-enough: set 0660 immediately after bind (the parent dir is already owner-only,
+    let mode = match access {
+        SocketAccess::Group(group) => {
+            if let Some(gid) = group {
+                nix::unistd::chown(path, None, Some(gid)).map_err(|e| {
+                    cleanup(VaultError::SocketGroupOwn(format!(
+                        "chown group {gid}: {e}"
+                    )))
+                })?;
+            }
+            0o660
+        }
+        SocketAccess::AnyLocalPeer => 0o666,
+    };
+    // Atomic-enough: set the mode immediately after bind (the parent dir is already owner-only,
     // so there is no window a non-group process could connect through).
     #[expect(
         clippy::disallowed_methods,
         reason = "Unix-domain socket lifecycle belongs to transport (#66), not storage I/O"
     )]
-    let set = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
-    set.map_err(|e| cleanup(VaultError::SocketBind(format!("chmod 0660: {e}"))))?;
+    let set = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    set.map_err(|e| cleanup(VaultError::SocketBind(format!("chmod {mode:o}: {e}"))))?;
     Ok(listener)
+}
+
+/// Who may connect to a bound socket's pathname.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketAccess {
+    /// 0660, group-owned by the gid when one is given.
+    Group(Option<nix::unistd::Gid>),
+    /// 0666: the TLS handshake and the peer's credentials are the only gate.
+    AnyLocalPeer,
 }
 
 /// The existing entry at `path`: absent is fine, a stale socket is removed, a live
@@ -364,9 +379,26 @@ mod tests {
         let dir = tmpdir("open", 0o777); // group/other-writable → unsafe
         let sock = dir.join("s.sock");
         assert!(matches!(
-            bind_listener(&sock, None),
+            bind_listener(&sock, SocketAccess::Group(None)),
             Err(VaultError::InsecureSocketDir { .. })
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_socket_for_any_local_peer_is_bound_0666_and_a_group_socket_0660() {
+        let dir = tmpdir("access", 0o700);
+        let gid = nix::unistd::getgid();
+        let any = dir.join("any.sock");
+        let _any = bind_listener(&any, SocketAccess::AnyLocalPeer).expect("bind in a 0700 dir");
+        let mode = std::fs::metadata(&any).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+        let group = dir.join("group.sock");
+        let _group =
+            bind_listener(&group, SocketAccess::Group(Some(gid))).expect("bind in a 0700 dir");
+        let meta = std::fs::metadata(&group).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        assert_eq!(meta.gid(), gid.as_raw());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -374,7 +406,7 @@ mod tests {
     async fn binds_and_sets_0660_in_safe_dir() {
         let dir = tmpdir("safe", 0o700);
         let sock = dir.join("s.sock");
-        let _l = bind_listener(&sock, None).expect("bind in a 0700 dir");
+        let _l = bind_listener(&sock, SocketAccess::Group(None)).expect("bind in a 0700 dir");
         let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o660, "socket must be group-gated 0660");
         let _ = std::fs::remove_dir_all(&dir);
@@ -390,7 +422,8 @@ mod tests {
         let dir = tmpdir("group-own", 0o700);
         let sock = dir.join("s.sock");
         let gid = nix::unistd::getgid();
-        let _l = bind_listener(&sock, Some(gid)).expect("bind + group-own in a 0700 dir");
+        let _l = bind_listener(&sock, SocketAccess::Group(Some(gid)))
+            .expect("bind + group-own in a 0700 dir");
         let meta = std::fs::metadata(&sock).unwrap();
         assert_eq!(
             meta.gid(),
@@ -408,7 +441,7 @@ mod tests {
         let sock = dir.join("s.sock");
         let _live = std::os::unix::net::UnixListener::bind(&sock).unwrap(); // live listener
         assert!(matches!(
-            bind_listener(&sock, None),
+            bind_listener(&sock, SocketAccess::Group(None)),
             Err(VaultError::SocketBind(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -423,8 +456,8 @@ mod tests {
             let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         }
         assert!(sock.exists(), "stale socket file remains after drop");
-        let _l =
-            bind_listener(&sock, None).expect("stale socket detected + removed, bind succeeds");
+        let _l = bind_listener(&sock, SocketAccess::Group(None))
+            .expect("stale socket detected + removed, bind succeeds");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

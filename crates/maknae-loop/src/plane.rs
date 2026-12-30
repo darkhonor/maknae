@@ -1530,7 +1530,7 @@ mod tests {
                         trust_domain: "dev-01".into(),
                     },
                 },
-                None,
+                maknae_vault::SocketAccess::Group(None),
             )
             .unwrap();
             let dial = PlaneDial::new(path, Arc::clone(&client), ca.trust());

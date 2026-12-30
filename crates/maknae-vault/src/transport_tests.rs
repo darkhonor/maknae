@@ -467,7 +467,8 @@ mod accept_reject {
         fn serving(tag: &str, (kchain, kkey): (Vec<CertificateDer<'static>>, Vec<u8>)) -> Self {
             let dir = tmp_sock_dir(tag);
             let sock = dir.join("s.sock");
-            let listener = crate::socket::bind_listener(&sock, None).expect("bind real UDS");
+            let listener = crate::socket::bind_listener(&sock, crate::SocketAccess::Group(None))
+                .expect("bind real UDS");
             Server {
                 listener,
                 sock,
@@ -2126,8 +2127,14 @@ mod revocation {
             let dir = socket_dir();
             let path = dir.path().join("c.sock");
             let identity = ServerIdentity::from_leaf_for_test(chain, key);
-            let listener =
-                PlaneListener::bind(&path, identity, Arc::clone(trust), auth, None).unwrap();
+            let listener = PlaneListener::bind(
+                &path,
+                identity,
+                Arc::clone(trust),
+                auth,
+                crate::SocketAccess::Group(None),
+            )
+            .unwrap();
             Self {
                 _dir: dir,
                 path,
@@ -2285,7 +2292,7 @@ mod revocation {
                 ServerIdentity::over_resolver_for_test(resolver),
                 Arc::clone(&p.trust),
                 &agent_leaf_auth(),
-                None,
+                crate::SocketAccess::Group(None),
             )
             .unwrap(),
             path,

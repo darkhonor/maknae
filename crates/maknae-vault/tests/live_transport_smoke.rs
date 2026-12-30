@@ -35,7 +35,7 @@ async fn plane_to_plane_roundtrip() {
         maknae_vault::ServerIdentity::attach(&kclient).unwrap(),
         maknae_vault::ControlTrust::from_pin(&kca, maknae_vault::Crl::none()).unwrap(),
         &maknae_vault::PeerAuth::Certless,
-        None,
+        maknae_vault::SocketAccess::Group(None),
     )
     .unwrap();
 

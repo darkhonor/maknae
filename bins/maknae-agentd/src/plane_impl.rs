@@ -154,13 +154,6 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
 /// The supervisor holds the client across at most one Vault request.
 pub const LEAF_STOP_WAIT: Duration = maknae_vault::PLANE_HTTP_TIMEOUT;
 
-pub const MINT_BACKOFF_FIRST: Duration = Duration::from_secs(1);
-pub const MINT_BACKOFF_MAX: Duration = Duration::from_secs(60);
-
-pub fn next_backoff(d: Duration) -> Duration {
-    (d * 2).min(MINT_BACKOFF_MAX)
-}
-
 /// The agent's Vault login, as the daemon's lifecycle uses it.
 pub trait Credential: Send + Sync + 'static {
     fn mint(&self) -> impl Future<Output = Result<(), String>> + Send;
@@ -186,7 +179,7 @@ impl Credential for PlaneClient {
 
 /// Mints until a leaf is held; `false` when the stop signal came first.
 pub async fn mint_until_held<C: Credential>(cred: &C, stop: &watch::Receiver<bool>) -> bool {
-    let mut wait = MINT_BACKOFF_FIRST;
+    let mut wait = maknae_vault::LEAF_WAIT_FIRST;
     loop {
         if *stop.borrow() {
             return false;
@@ -202,7 +195,7 @@ pub async fn mint_until_held<C: Credential>(cred: &C, stop: &watch::Receiver<boo
             () = tokio::time::sleep(wait) => {}
             () = crate::shutdown::stopped(stop.clone()) => return false,
         }
-        wait = next_backoff(wait);
+        wait = maknae_vault::next_leaf_wait(wait);
     }
 }
 
@@ -405,17 +398,6 @@ mod tests {
                 "task {id}: an addendum did not verify (task); its bindings were not taken"
             ))
         );
-    }
-
-    #[test]
-    fn the_mint_backoff_doubles_from_one_second_to_a_minute() {
-        let mut d = MINT_BACKOFF_FIRST;
-        let mut seen = vec![d.as_secs()];
-        for _ in 0..8 {
-            d = next_backoff(d);
-            seen.push(d.as_secs());
-        }
-        assert_eq!(seen, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
     }
 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -87,7 +87,7 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
             identity,
             trust,
             &maknae_vault::PeerAuth::PlaneLeaf { accept: kernel },
-            Some(group),
+            maknae_vault::SocketAccess::Group(Some(group)),
         ),
     }
     .map_err(|e| format!("the control socket: {e}"))

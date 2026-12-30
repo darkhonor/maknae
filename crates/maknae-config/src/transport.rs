@@ -39,6 +39,14 @@ pub const MACOS_DAEMON_SOCKET_PATH: &str = "/usr/local/var/run/maknae/maknaed.so
 /// The macOS daemon's agent socket path.
 pub const MACOS_AGENT_SOCKET_PATH: &str = "/usr/local/var/run/maknae-agent/maknaed.sock";
 
+/// Where components ask the kernel for their leaves. A constant: no setting moves it.
+pub const ISSUE_SOCKET_PATH: &str = "/run/maknae-issue/issue.sock";
+pub const MACOS_ISSUE_SOCKET_PATH: &str = "/usr/local/var/run/maknae-issue/issue.sock";
+pub const ISSUE_SOCKET: &str = match cfg!(target_os = "macos") {
+    true => MACOS_ISSUE_SOCKET_PATH,
+    false => ISSUE_SOCKET_PATH,
+};
+
 /// The control socket's file name, in the directory of `transport.agent_socket_path`.
 pub const CONTROL_SOCKET_NAME: &str = "control.sock";
 
@@ -417,6 +425,33 @@ pub fn content_write_bound(transport: &TransportConfig) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_issue_socket_is_a_fixed_path_outside_the_command_sockets_directory() {
+        let parent = |p: &str| {
+            std::path::Path::new(p)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        };
+        for (issue, command) in [
+            (ISSUE_SOCKET_PATH, DEFAULT_SOCKET_PATH),
+            (MACOS_ISSUE_SOCKET_PATH, MACOS_DAEMON_SOCKET_PATH),
+        ] {
+            assert!(std::path::Path::new(issue).is_absolute(), "{issue}");
+            assert_ne!(parent(issue), parent(command), "{issue} beside {command}");
+        }
+        assert_eq!(ISSUE_SOCKET_PATH, "/run/maknae-issue/issue.sock");
+        assert_eq!(
+            MACOS_ISSUE_SOCKET_PATH,
+            "/usr/local/var/run/maknae-issue/issue.sock"
+        );
+        let this_platform = if cfg!(target_os = "macos") {
+            MACOS_ISSUE_SOCKET_PATH
+        } else {
+            ISSUE_SOCKET_PATH
+        };
+        assert_eq!(ISSUE_SOCKET, this_platform);
+    }
 
     #[test]
     fn defaults_when_absent() {

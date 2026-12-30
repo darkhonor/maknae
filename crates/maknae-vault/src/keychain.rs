@@ -23,6 +23,46 @@ pub(crate) fn read_plane_secret(
     )
 }
 
+/// A plane's own item, read without a pointer, only when this process runs as its account.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_plane_item(plane: KeychainPlane) -> Result<Zeroizing<String>, VaultError> {
+    let expected_uid = maknae_io::user_by_name(plane.account_name())
+        .ok()
+        .flatten()
+        .map(|u| u.uid.as_raw());
+    crate::keychain_policy::gate(nix::unistd::geteuid().as_raw(), expected_uid, plane)?;
+    read_item_from(
+        Path::new(crate::SYSTEM_KEYCHAIN),
+        &KeychainItem {
+            service: plane.service(),
+            account: crate::KEYCHAIN_ACCOUNT,
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_agent_identity(
+    id: &crate::agent_enroll::AgentId,
+    enrolled_uid: u32,
+) -> Result<Zeroizing<String>, VaultError> {
+    crate::keychain_policy::read_agent_identity_gated(
+        nix::unistd::geteuid().as_raw(),
+        enrolled_uid,
+        id,
+        |service, account| {
+            read_generic_in(
+                || {
+                    security_framework::os::macos::keychain::SecKeychain::open(Path::new(
+                        crate::SYSTEM_KEYCHAIN,
+                    ))
+                },
+                service,
+                account,
+            )
+        },
+    )
+}
+
 // The only permitted toggler of user interaction: its guard re-enables it unconditionally.
 #[cfg(target_os = "macos")]
 static KEYCHAIN_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());

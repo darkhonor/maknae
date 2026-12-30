@@ -45,6 +45,11 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
         KeychainPlane::Graph => maknae_vault::graph_key_from_hex(s)
             .map(drop)
             .map_err(|e| item_shape_error(e, EnrollError::GraphKeyShape)),
+        KeychainPlane::EgressIdentity | KeychainPlane::ProxyIdentity => {
+            maknae_vault::identity_key_from_hex(s)
+                .map(drop)
+                .map_err(EnrollError::Vault)
+        }
     }
 }
 
@@ -52,8 +57,10 @@ pub(crate) fn validate_item_content(plane: KeychainPlane, s: &str) -> Result<(),
 pub(crate) fn signing_identifier(item: KeychainPlane) -> &'static str {
     match item {
         KeychainPlane::Daemon | KeychainPlane::Graph => KeychainPlane::Daemon.service(),
-        KeychainPlane::Egress | KeychainPlane::EgressSecretId => KeychainPlane::Egress.service(),
-        KeychainPlane::ProxySecretId => PROXY_SIGNING_IDENTIFIER,
+        KeychainPlane::Egress | KeychainPlane::EgressSecretId | KeychainPlane::EgressIdentity => {
+            KeychainPlane::Egress.service()
+        }
+        KeychainPlane::ProxySecretId | KeychainPlane::ProxyIdentity => PROXY_SIGNING_IDENTIFIER,
     }
 }
 
@@ -783,7 +790,9 @@ mod tests {
                 | KeychainPlane::Egress
                 | KeychainPlane::EgressSecretId
                 | KeychainPlane::ProxySecretId => true,
-                KeychainPlane::Graph => false,
+                KeychainPlane::Graph
+                | KeychainPlane::EgressIdentity
+                | KeychainPlane::ProxyIdentity => false,
             }
         }
         let planes = [

@@ -15,8 +15,8 @@ use crate::secret_source::{
 use crate::{
     generate_plane_csr, load_ca_pin, peer_auth::SanRule, sign_refusal_detail,
     validate_deployment_id, validate_vault_addr, vault_config_from_document, vault_error_text,
-    verify::verify_uri_san, Audience, Plane, PlaneSubject, VaultApi, VaultConfig, VaultError,
-    WrappedSecret, VAULT_SECTION,
+    verify::verify_uri_san, Audience, LeafSource, Plane, PlaneSubject, VaultApi, VaultConfig,
+    VaultError, WrappedSecret, VAULT_SECTION,
 };
 use arc_swap::ArcSwapOption;
 use maknae_config::{load_config, Document, SectionSpec};
@@ -261,11 +261,8 @@ pub fn runner_secret_id_credential(audience: Audience) -> String {
 pub struct PlaneClient {
     subject: PlaneSubject,
     deployment_id: String,
-    auth: PlaneAuth,
-    /// Intermediate PKI mount for `pki/sign` (from config; Terraform `int_mount_path`).
-    pki_int_mount: String,
     plane_key: PlaneKey,
-    client: Arc<Mutex<VaultClient>>,
+    leaves: Leaves,
     identity: Arc<RwLock<Option<PlaneIdentity>>>,
     /// The last mint's token lease (seconds); drives the renewal interval so it tracks
     /// the actual token TTL rather than a hardcoded assumption. 0 until first mint.
@@ -281,6 +278,19 @@ pub struct PlaneClient {
     leaf_issued_at: Arc<AtomicU64>,
     /// The current leaf's TTL in seconds (`NotAfter - NotBefore`), 0 until first mint.
     leaf_ttl_secs: Arc<AtomicU64>,
+}
+
+/// Where a client's leaves come from: its own Vault login and `pki/sign`, or a [`LeafSource`].
+enum Leaves {
+    Vault(VaultLeaves),
+    Source(Arc<dyn LeafSource>),
+}
+
+struct VaultLeaves {
+    auth: PlaneAuth,
+    /// Intermediate PKI mount for `pki/sign` (from config; Terraform `int_mount_path`).
+    pki_int_mount: String,
+    client: Arc<Mutex<VaultClient>>,
     /// The posture record for THIS client's SecretID credential source (Task 7's
     /// audit reads this via `secret_source()`). Set by `from_document`'s dispatch;
     /// `from_document_with_secret` alone (no resolution info available) defaults it
@@ -293,6 +303,22 @@ pub struct PlaneClient {
     vault_ca: PathBuf,
     token: TokenSlot,
     superseded: Superseded,
+}
+
+impl VaultLeaves {
+    async fn revoke_minted_token(
+        &self,
+        client: &VaultClient,
+    ) -> Option<Result<(), vaultrs::error::ClientError>> {
+        if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
+            return None;
+        }
+        let revoked = vaultrs::token::revoke_self(client).await;
+        if revoked.is_ok() {
+            self.token.revoked();
+        }
+        Some(revoked)
+    }
 }
 
 /// The tokens a fresh login replaced whose revoke-self has not yet succeeded, and the
@@ -612,13 +638,49 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>, VaultError> {
     Ok(parsed.contents)
 }
 
+fn pem_der(pem: &str, label: &str) -> Result<Vec<u8>, VaultError> {
+    match x509_parser::pem::parse_x509_pem(pem.as_bytes()) {
+        Ok((_, parsed)) if parsed.label == label => Ok(parsed.contents),
+        _ => Err(VaultError::Pem("not the PEM block expected")),
+    }
+}
+
+fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::with_capacity(body.len() + body.len() / 64 + 64);
+    pem.push_str("-----BEGIN CERTIFICATE-----");
+    for (i, c) in body.chars().enumerate() {
+        if i % 64 == 0 {
+            pem.push('\n');
+        }
+        pem.push(c);
+    }
+    pem.push_str("\n-----END CERTIFICATE-----\n");
+    pem
+}
+
+fn leaf_public_key(der: &[u8]) -> Result<Vec<u8>, VaultError> {
+    let (_, cert) = X509Certificate::from_der(der)
+        .map_err(|_| VaultError::Issue("the leaf is not a certificate".into()))?;
+    Ok(cert
+        .tbs_certificate
+        .subject_pki
+        .subject_public_key
+        .data
+        .to_vec())
+}
+
 /// Parse the leaf's actual issued validity window (unix seconds) — `(NotBefore,
 /// NotAfter - NotBefore)`. Drives the rotation loop's `leaf_age_secs`/`leaf_ttl_secs`
 /// off what Vault ACTUALLY issued rather than a hardcoded assumption (the Terraform
 /// `leaf_ttl_seconds` var could change without a client rebuild).
 fn leaf_validity_unix(pem: &str) -> Result<(u64, u64), VaultError> {
-    let der = pem_to_der(pem)?;
-    let (_, cert) = X509Certificate::from_der(&der)
+    leaf_validity_der(&pem_to_der(pem)?)
+}
+
+fn leaf_validity_der(der: &[u8]) -> Result<(u64, u64), VaultError> {
+    let (_, cert) = X509Certificate::from_der(der)
         .map_err(|_| VaultError::Pem("signed leaf: malformed certificate (validity)"))?;
     let validity = cert.validity();
     let not_before = validity.not_before.timestamp();
@@ -646,7 +708,7 @@ async fn sign_leaf_for(
     let resp = vaultrs::pki::cert::ca::sign(
         client,
         pki_int_mount,
-        &subject.pki_sign_role(),
+        &subject.identity_name(),
         &csr_pem,
         "", // empty CN — the role sets require_cn=false / use_csr_common_name=false
         None,
@@ -772,7 +834,7 @@ impl PlaneClient {
         )?;
         let secret_id = read_daemon_secret(&src)?;
         let mut client = Self::from_document_with_secret(doc, dir, plane, secret_id)?;
-        client.secret_source_kind = CredentialSourceKind::from(&src);
+        client.set_secret_source(CredentialSourceKind::from(&src));
         Ok(client)
     }
 
@@ -925,7 +987,7 @@ impl PlaneClient {
                         approle_mount: cfg.runner_approle_path.clone(),
                     })))
                 })?;
-                client.secret_source_kind = CredentialSourceKind::CredentialsDirectory;
+                client.set_secret_source(CredentialSourceKind::CredentialsDirectory);
                 Ok(client)
             }
             Member::Helper(login) => Self::helper_in(&login, credentials_dir_env),
@@ -1061,24 +1123,77 @@ impl PlaneClient {
             pki_int_mount,
             plane_key,
         } = signing;
-        Ok(Self {
+        Ok(Self::holding(
             subject,
             deployment_id,
-            auth,
-            pki_int_mount,
             plane_key,
-            client: Arc::new(Mutex::new(client)),
+            Leaves::Vault(VaultLeaves {
+                auth,
+                pki_int_mount,
+                client: Arc::new(Mutex::new(client)),
+                secret_source_kind,
+                vault_addr: addr.to_string(),
+                vault_ca,
+                token: TokenSlot::default(),
+                superseded: Superseded::default(),
+            }),
+        ))
+    }
+
+    fn holding(
+        subject: PlaneSubject,
+        deployment_id: String,
+        plane_key: PlaneKey,
+        leaves: Leaves,
+    ) -> Self {
+        Self {
+            subject,
+            deployment_id,
+            plane_key,
+            leaves,
             identity: Arc::new(RwLock::new(None)),
             lease_secs: Arc::new(AtomicU64::new(0)),
             cert_sink: Arc::new(RwLock::new(None)),
             leaf_issued_at: Arc::new(AtomicU64::new(0)),
             leaf_ttl_secs: Arc::new(AtomicU64::new(0)),
-            secret_source_kind,
-            vault_addr: addr.to_string(),
-            vault_ca,
-            token: TokenSlot::default(),
-            superseded: Superseded::default(),
-        })
+        }
+    }
+
+    /// A client that asks `source` for each leaf, with no Vault login: it holds an empty
+    /// chain, and its supervisor rotates the leaf and renews no token.
+    pub fn with_source(
+        subject: PlaneSubject,
+        deployment_id: &str,
+        source: Arc<dyn LeafSource>,
+    ) -> Result<Self, VaultError> {
+        assert_fips_provider()?;
+        validate_deployment_id(deployment_id)?;
+        Ok(Self::holding(
+            subject,
+            deployment_id.to_string(),
+            PlaneKey::MlDsa87,
+            Leaves::Source(source),
+        ))
+    }
+
+    fn vault(&self) -> Result<&VaultLeaves, VaultError> {
+        match &self.leaves {
+            Leaves::Vault(vault) => Ok(vault),
+            Leaves::Source(_) => Err(VaultError::CredentialSource(
+                "this plane client holds no Vault login".to_string(),
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn vault_side(&self) -> &VaultLeaves {
+        self.vault().expect("a client with a Vault login")
+    }
+
+    fn set_secret_source(&mut self, kind: CredentialSourceKind) {
+        if let Leaves::Vault(vault) = &mut self.leaves {
+            vault.secret_source_kind = kind;
+        }
     }
 
     /// This client's resolved SecretID credential-source posture (Task 7's audit
@@ -1086,8 +1201,9 @@ impl PlaneClient {
     /// used — `CredentialsDirectory` is the sealed posture, `Keychain` is code-bound,
     /// `PlaintextPath` the weakest (also the default for a client built directly via
     /// [`Self::from_document_with_secret`], which has no resolution info to report).
-    pub fn secret_source(&self) -> CredentialSourceKind {
-        self.secret_source_kind
+    /// `None` for a client with no Vault login.
+    pub fn secret_source(&self) -> Option<CredentialSourceKind> {
+        self.vault().ok().map(|vault| vault.secret_source_kind)
     }
 
     /// Attach the server resolver's cert slot AND seed it from the current identity, both
@@ -1128,14 +1244,18 @@ impl PlaneClient {
     /// The live mint: authenticate → CSR → `pki/sign` → hold memory-only. Stores a
     /// snapshot and returns a clone.
     pub async fn mint(&self) -> Result<PlaneIdentity, VaultError> {
-        let mut client = self.client.lock().await;
-        match &self.auth {
+        let vault = match &self.leaves {
+            Leaves::Vault(vault) => vault,
+            Leaves::Source(source) => return self.supervisor_ctx().issue(source.as_ref()).await,
+        };
+        let mut client = vault.client.lock().await;
+        match &vault.auth {
             PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => {
                 let token = log_in_recorded(
                     auth,
                     &mut client,
-                    &self.token,
-                    &self.superseded,
+                    &vault.token,
+                    &vault.superseded,
                     &self.lease_secs,
                 )
                 .await
@@ -1152,10 +1272,10 @@ impl PlaneClient {
 
         // AppRole path only: a failure after the token is installed revokes the just-issued
         // token, or the dropped client leaks it until its TTL; a user token is never revoked here.
-        let (key_der, leaf_pem, chain_pem) = match self.sign_leaf(&client).await {
+        let (key_der, leaf_pem, chain_pem) = match self.sign_leaf(vault, &client).await {
             Ok(v) => v,
             Err(e) => {
-                let _ = self.revoke_minted_token(&client).await;
+                let _ = vault.revoke_minted_token(&client).await;
                 return Err(e);
             }
         };
@@ -1164,7 +1284,7 @@ impl PlaneClient {
         let (leaf_issued_at, leaf_ttl_secs) = match leaf_validity_unix(&leaf_pem) {
             Ok(v) => v,
             Err(e) => {
-                let _ = self.revoke_minted_token(&client).await;
+                let _ = vault.revoke_minted_token(&client).await;
                 return Err(e);
             }
         };
@@ -1207,7 +1327,7 @@ impl PlaneClient {
             }
         };
         if let Err(e) = build_result {
-            let _ = self.revoke_minted_token(&client).await;
+            let _ = vault.revoke_minted_token(&client).await;
             return Err(e);
         }
         Ok(id)
@@ -1218,12 +1338,13 @@ impl PlaneClient {
     /// (shared with `SupervisorCtx::rotate_leaf`).
     async fn sign_leaf(
         &self,
+        vault: &VaultLeaves,
         client: &VaultClient,
     ) -> Result<(MaknaeSecretBytes, String, Vec<String>), VaultError> {
         sign_leaf_for(
             &self.subject,
             &self.deployment_id,
-            &self.pki_int_mount,
+            &vault.pki_int_mount,
             self.plane_key,
             client,
         )
@@ -1251,20 +1372,22 @@ impl PlaneClient {
         secret_path: &str,
         wrap_ttl: std::time::Duration,
     ) -> Result<WrappedSecret, VaultError> {
+        let vault = self.vault()?;
         let token = {
-            let client = self.client.lock().await;
+            let client = vault.client.lock().await;
             let held = client.settings.token.as_str();
             crate::user_token(crate::secret_source::exact_text(held))?
         };
-        VaultApi::new(&self.vault_addr, &self.vault_ca)?
+        VaultApi::new(&vault.vault_addr, &vault.vault_ca)?
             .read_wrapped(&token, kv_mount, secret_path, wrap_ttl)
             .await
     }
 
     /// The intermediate mount's complete CRL, DER, through the pinned Vault client.
     pub async fn fetch_crl(&self) -> Result<Vec<u8>, VaultError> {
-        VaultApi::new(&self.vault_addr, &self.vault_ca)?
-            .read_crl(&self.pki_int_mount)
+        let vault = self.vault()?;
+        VaultApi::new(&vault.vault_addr, &vault.vault_ca)?
+            .read_crl(&vault.pki_int_mount)
             .await
     }
 
@@ -1294,13 +1417,13 @@ impl PlaneClient {
     /// pattern, generalized so `rotate_leaf`'s lock-discipline-critical code has
     /// exactly ONE implementation, shared by `PlaneClient::rotate_leaf` and the
     /// supervisor loop in `supervisor_run.rs`).
-    pub(crate) fn token_source(&self) -> PlaneTokenSource {
-        self.auth.token_source()
+    /// `None` for a client with no Vault login.
+    pub(crate) fn token_source(&self) -> Option<PlaneTokenSource> {
+        self.vault().ok().map(|vault| vault.auth.token_source())
     }
 
     pub(crate) fn supervisor_ctx(&self) -> SupervisorCtx {
         SupervisorCtx {
-            client: Arc::clone(&self.client),
             identity: Arc::clone(&self.identity),
             cert_sink: Arc::clone(&self.cert_sink),
             lease_secs: Arc::clone(&self.lease_secs),
@@ -1308,15 +1431,23 @@ impl PlaneClient {
             leaf_ttl_secs: Arc::clone(&self.leaf_ttl_secs),
             subject: self.subject.clone(),
             deployment_id: self.deployment_id.clone(),
-            pki_int_mount: self.pki_int_mount.clone(),
             plane_key: self.plane_key,
-            token: self.token.clone(),
-            superseded: self.superseded.clone(),
-            vault_addr: self.vault_addr.clone(),
-            vault_ca: self.vault_ca.clone(),
-            login: match &self.auth {
-                PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => Some(Arc::clone(auth)),
-                PlaneAuth::UserToken(_) => None,
+            leaves: match &self.leaves {
+                Leaves::Vault(vault) => CtxLeaves::Vault(VaultCtx {
+                    client: Arc::clone(&vault.client),
+                    pki_int_mount: vault.pki_int_mount.clone(),
+                    token: vault.token.clone(),
+                    superseded: vault.superseded.clone(),
+                    vault_addr: vault.vault_addr.clone(),
+                    vault_ca: vault.vault_ca.clone(),
+                    login: match &vault.auth {
+                        PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => {
+                            Some(Arc::clone(auth))
+                        }
+                        PlaneAuth::UserToken(_) => None,
+                    },
+                }),
+                Leaves::Source(source) => CtxLeaves::Source(Arc::clone(source)),
             },
         }
     }
@@ -1353,10 +1484,13 @@ impl PlaneClient {
             }
             *guard = None;
         }
+        let Leaves::Vault(vault) = &self.leaves else {
+            return Ok(());
+        };
         let revokes = async {
             tokio::join!(
-                self.revoke_current(),
-                self.superseded.revoke(&self.vault_addr, &self.vault_ca)
+                Self::revoke_current(vault),
+                vault.superseded.revoke(&vault.vault_addr, &vault.vault_ca)
             )
         };
         let Ok((current, _)) = tokio::time::timeout(bound, revokes).await else {
@@ -1366,11 +1500,11 @@ impl PlaneClient {
             )));
         };
         current?;
-        self.superseded.unrevoked().map_or(Ok(()), Err)
+        vault.superseded.unrevoked().map_or(Ok(()), Err)
     }
 
-    async fn revoke_current(&self) -> Result<(), RevokeFailure> {
-        if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
+    async fn revoke_current(vault: &VaultLeaves) -> Result<(), RevokeFailure> {
+        if !vault.auth.token_source().revoked_by_the_client() || !vault.token.live() {
             return Ok(());
         }
         // BOUNDED (#240, review round 4): the kernel aborts the credential
@@ -1380,28 +1514,14 @@ impl PlaneClient {
         // itself, and a token whose revoke could not start may stay valid
         // until its TTL, logged; `PLANE_SHUTDOWN_BOUND` is the sum, and the unit files'
         // stop timeouts are derived from it.
-        let client = match tokio::time::timeout(PLANE_HTTP_TIMEOUT, self.client.lock()).await {
+        let client = match tokio::time::timeout(PLANE_HTTP_TIMEOUT, vault.client.lock()).await {
             Ok(c) => c,
             Err(_elapsed) => return Err(RevokeFailure::Busy),
         };
-        match self.revoke_minted_token(&client).await {
+        match vault.revoke_minted_token(&client).await {
             Some(Err(e)) => Err(RevokeFailure::Refused(crate::vault_error_text(&e))),
             Some(Ok(())) | None => Ok(()),
         }
-    }
-
-    async fn revoke_minted_token(
-        &self,
-        client: &VaultClient,
-    ) -> Option<Result<(), vaultrs::error::ClientError>> {
-        if !self.auth.token_source().revoked_by_the_client() || !self.token.live() {
-            return None;
-        }
-        let revoked = vaultrs::token::revoke_self(client).await;
-        if revoked.is_ok() {
-            self.token.revoked();
-        }
-        Some(revoked)
     }
 }
 
@@ -1434,7 +1554,6 @@ impl std::fmt::Display for RevokeFailure {
 /// `String`s (cloned once at construction); every method here mirrors the lock
 /// discipline reviewed in `PlaneClient::mint`/`expire`/`shutdown`.
 pub(crate) struct SupervisorCtx {
-    client: Arc<Mutex<VaultClient>>,
     identity: Arc<RwLock<Option<PlaneIdentity>>>,
     cert_sink: Arc<RwLock<Option<Arc<ArcSwapOption<CertifiedKey>>>>>,
     lease_secs: Arc<AtomicU64>,
@@ -1442,8 +1561,18 @@ pub(crate) struct SupervisorCtx {
     leaf_ttl_secs: Arc<AtomicU64>,
     subject: PlaneSubject,
     deployment_id: String,
-    pki_int_mount: String,
     plane_key: PlaneKey,
+    leaves: CtxLeaves,
+}
+
+enum CtxLeaves {
+    Vault(VaultCtx),
+    Source(Arc<dyn LeafSource>),
+}
+
+struct VaultCtx {
+    client: Arc<Mutex<VaultClient>>,
+    pki_int_mount: String,
     token: TokenSlot,
     superseded: Superseded,
     vault_addr: String,
@@ -1451,7 +1580,23 @@ pub(crate) struct SupervisorCtx {
     login: Option<Arc<AppRoleAuth>>,
 }
 
+fn no_token() -> VaultError {
+    VaultError::Renew("this plane client holds no Vault token".into())
+}
+
 impl SupervisorCtx {
+    /// Whether this client holds a Vault token for the supervisor to renew.
+    pub(crate) fn renews_a_token(&self) -> bool {
+        matches!(self.leaves, CtxLeaves::Vault(_))
+    }
+
+    fn vault(&self) -> Option<&VaultCtx> {
+        match &self.leaves {
+            CtxLeaves::Vault(vault) => Some(vault),
+            CtxLeaves::Source(_) => None,
+        }
+    }
+
     /// The last-known token lease (seconds); 0 before the first mint.
     pub(crate) fn current_lease_secs(&self) -> u64 {
         self.lease_secs.load(Ordering::Relaxed)
@@ -1471,17 +1616,18 @@ impl SupervisorCtx {
     /// success (Vault may shorten the lease near `token_max_ttl`) and returns the
     /// fresh lease so the caller can compute the next cadence / retry budget.
     pub(crate) async fn renew_token_once(&self) -> Result<u64, VaultError> {
-        let c = self.client.lock().await;
-        self.token.renewing();
+        let vault = self.vault().ok_or_else(no_token)?;
+        let c = vault.client.lock().await;
+        vault.token.renewing();
         let auth = vaultrs::token::renew_self(&*c, None).await.map_err(|e| {
             if matches!(e, vaultrs::error::ClientError::APIError { code, .. } if code < 500) {
-                self.token.renewal_refused();
+                vault.token.renewal_refused();
             }
             VaultError::Renew(crate::vault_error_text(&e))
         })?;
         self.lease_secs
             .store(auth.lease_duration, Ordering::Relaxed);
-        self.token.renewed(auth.lease_duration);
+        vault.token.renewed(auth.lease_duration);
         Ok(auth.lease_duration)
     }
 
@@ -1490,17 +1636,20 @@ impl SupervisorCtx {
     /// Between the login's answer and the new token's install there is no await, so an
     /// abort leaves every issued token either current or held for revocation.
     pub(crate) async fn log_in_again(&self) -> Result<u64, LoginRefusal> {
-        let Some(auth) = &self.login else {
+        let Some((vault, auth)) = self
+            .vault()
+            .and_then(|vault| vault.login.as_ref().map(|auth| (vault, auth)))
+        else {
             return Err(LoginRefusal::Refused(VaultError::Auth(
                 "no AppRole login to log in again with".into(),
             )));
         };
-        let mut c = self.client.lock().await;
+        let mut c = vault.client.lock().await;
         log_in_recorded(
             auth,
             &mut c,
-            &self.token,
-            &self.superseded,
+            &vault.token,
+            &vault.superseded,
             &self.lease_secs,
         )
         .await
@@ -1509,10 +1658,14 @@ impl SupervisorCtx {
 
     /// True once no token a login replaced is left unrevoked.
     pub(crate) async fn revoke_superseded(&self) -> bool {
-        self.superseded
-            .revoke(&self.vault_addr, &self.vault_ca)
-            .await
-            .is_ok()
+        match self.vault() {
+            Some(vault) => vault
+                .superseded
+                .revoke(&vault.vault_addr, &vault.vault_ca)
+                .await
+                .is_ok(),
+            None => true,
+        }
     }
 
     /// Fail-closed retirement: clear the resolver slot (if bound) THEN the identity,
@@ -1560,11 +1713,15 @@ impl SupervisorCtx {
     /// (`supervisor_run.rs`) retries rotation within the same retry-window discipline
     /// as token renewal and falls back to `expire_now()` only on SUSTAINED failure.
     pub(crate) async fn rotate_leaf(&self) -> Result<(), VaultError> {
-        let client = self.client.lock().await;
+        let vault = match &self.leaves {
+            CtxLeaves::Vault(vault) => vault,
+            CtxLeaves::Source(source) => return self.issue(source.as_ref()).await.map(drop),
+        };
+        let client = vault.client.lock().await;
         let (key_der, leaf_pem, chain_pem) = sign_leaf_for(
             &self.subject,
             &self.deployment_id,
-            &self.pki_int_mount,
+            &vault.pki_int_mount,
             self.plane_key,
             &client,
         )
@@ -1577,6 +1734,10 @@ impl SupervisorCtx {
             key_der,
             chain_pem,
         }));
+        self.install(id, issued_at, ttl_secs)
+    }
+
+    fn install(&self, id: PlaneIdentity, issued_at: u64, ttl_secs: u64) -> Result<(), VaultError> {
         // Commit under the identity WRITE lock — synchronous only, NO `.await`
         // inside. identity-then-slot order (mint's own order).
         {
@@ -1587,15 +1748,12 @@ impl SupervisorCtx {
                 .expect("cert_sink lock poisoned")
                 .clone();
             match sink {
-                Some(slot) => match crate::tls::certified_key_from_identity(&id) {
-                    Ok(ck) => {
-                        *guard = Some(id);
-                        slot.store(Some(ck));
-                    }
-                    // Do NOT commit identity on a build failure — the OLD leaf stays
-                    // live; nothing to revoke (the token is reused, not newly issued).
-                    Err(e) => return Err(e),
-                },
+                Some(slot) => {
+                    // A build failure commits nothing: the old leaf stays live.
+                    let ck = crate::tls::certified_key_from_identity(&id)?;
+                    *guard = Some(id);
+                    slot.store(Some(ck));
+                }
                 None => {
                     *guard = Some(id);
                 }
@@ -1604,6 +1762,36 @@ impl SupervisorCtx {
         self.leaf_issued_at.store(issued_at, Ordering::Relaxed);
         self.leaf_ttl_secs.store(ttl_secs, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// A new key and request, then a leaf from `source` checked against both.
+    async fn issue(&self, source: &dyn LeafSource) -> Result<PlaneIdentity, VaultError> {
+        let (key_der, csr_pem) =
+            generate_plane_csr(&self.subject, &self.deployment_id, self.plane_key)?;
+        let key_der = MaknaeSecretBytes::new(key_der).map_err(|e| secret_error("plane key", e))?;
+        let csr_der = pem_der(&csr_pem, "CERTIFICATE REQUEST")?;
+        let asked = maknae_crypto::ca::csr_public_key(&csr_der)
+            .map_err(|e| VaultError::CsrGen(e.to_string()))?;
+        let leaf = source.issue(&csr_der).await?;
+        verify_uri_san(
+            &leaf,
+            &SanRule::for_subject(&self.subject, &self.deployment_id),
+        )
+        .map_err(|e| VaultError::Issue(format!("the leaf does not name this component: {e:?}")))?;
+        if leaf_public_key(&leaf)? != asked {
+            return Err(VaultError::Issue(
+                "the leaf is not for the key this component made".into(),
+            ));
+        }
+        let (issued_at, ttl_secs) = leaf_validity_der(&leaf)?;
+        let id = PlaneIdentity(Arc::new(IdentityInner {
+            plane_key: self.plane_key,
+            leaf_pem: der_to_pem(&leaf),
+            key_der,
+            chain_pem: Vec::new(),
+        }));
+        self.install(id.clone(), issued_at, ttl_secs)?;
+        Ok(id)
     }
 }
 
@@ -1894,7 +2082,7 @@ mod tests {
         let client = result.expect("Kernel resolves via $CREDENTIALS_DIRECTORY");
         assert_eq!(
             client.secret_source(),
-            CredentialSourceKind::CredentialsDirectory
+            Some(CredentialSourceKind::CredentialsDirectory)
         );
     }
 
@@ -1919,7 +2107,10 @@ mod tests {
         let doc = fx.doc();
         let client = PlaneClient::from_document(&doc, &fx.0, Plane::Kernel)
             .expect("Kernel falls through to the configured plaintext path");
-        assert_eq!(client.secret_source(), CredentialSourceKind::PlaintextPath);
+        assert_eq!(
+            client.secret_source(),
+            Some(CredentialSourceKind::PlaintextPath)
+        );
         let _ = std::fs::remove_file(&plain);
     }
 
@@ -2063,7 +2254,7 @@ mod tests {
         let result = PlaneClient::from_document(&doc, &fx.0, Plane::Kernel);
         std::env::remove_var("CREDENTIALS_DIRECTORY");
         let _ = std::fs::remove_file(&plain);
-        result.map(|c| c.secret_source())
+        result.map(|c| c.secret_source().expect("a client with a Vault login"))
     }
 
     #[cfg(target_os = "macos")]
@@ -2200,7 +2391,7 @@ mod tests {
         let client = PlaneClient::for_user(&fx.doc(), &fx.0, user_token()).unwrap();
         assert_eq!(client.subject, PlaneSubject::Fixed(Plane::Cli));
         assert_eq!(
-            client.auth.token_source(),
+            client.vault_side().auth.token_source(),
             PlaneTokenSource::StoredUserLogin
         );
         let rt = current_thread(false);
@@ -2237,16 +2428,23 @@ mod tests {
             MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
         )
         .unwrap();
-        assert_eq!(approle.auth.token_source(), PlaneTokenSource::AppRoleLogin);
+        assert_eq!(
+            approle.vault_side().auth.token_source(),
+            PlaneTokenSource::AppRoleLogin
+        );
         let rt = current_thread(false);
         rt.block_on(async {
-            let held = user.client.lock().await;
-            assert!(user.revoke_minted_token(&held).await.is_none());
-            let held = approle.client.lock().await;
-            assert!(approle.revoke_minted_token(&held).await.is_none());
-            approle.token.leased(0);
+            let held = user.vault_side().client.lock().await;
+            assert!(user.vault_side().revoke_minted_token(&held).await.is_none());
+            let held = approle.vault_side().client.lock().await;
+            assert!(approle
+                .vault_side()
+                .revoke_minted_token(&held)
+                .await
+                .is_none());
+            approle.vault_side().token.leased(0);
             assert!(matches!(
-                approle.revoke_minted_token(&held).await,
+                approle.vault_side().revoke_minted_token(&held).await,
                 Some(Err(_))
             ));
         });
@@ -2269,11 +2467,11 @@ mod tests {
             MaknaeSecret::new(Zeroizing::new("secret-id-sentinel".into())).unwrap(),
         )
         .unwrap();
-        approle.token.leased(0);
+        approle.vault_side().token.leased(0);
         let rt = current_thread(true);
         rt.block_on(async {
             for (label, client, waits) in [("user", user, false), ("approle", approle, true)] {
-                let vault = Arc::clone(&client.client);
+                let vault = Arc::clone(&client.vault_side().client);
                 let _busy = vault.lock().await;
                 let done =
                     tokio::time::timeout(std::time::Duration::from_secs(1), client.shutdown())
@@ -2303,7 +2501,7 @@ mod tests {
         std::fs::remove_file(fx.0.join("maknaed-approle-id")).unwrap();
         let secret = MaknaeSecret::new(Zeroizing::new("agent-secret-sentinel".into())).unwrap();
         let client = PlaneClient::for_agent(&agent_login(&fx.0, DEAD_VAULT), secret).unwrap();
-        match &client.auth {
+        match &client.vault_side().auth {
             PlaneAuth::AgentAppRole(auth) => {
                 assert_eq!(auth.approle_mount, "agents-approle-sentinel");
                 assert_eq!(auth.role_id, "agent-role-id-sentinel");
@@ -2317,13 +2515,16 @@ mod tests {
             crate::PlaneSubject::Agent(crate::agent_enroll::AgentId::parse("hobi").unwrap())
         );
         assert_eq!(client.deployment_id(), "dev-01");
-        assert_eq!(client.auth.token_source(), PlaneTokenSource::AppRoleLogin);
+        assert_eq!(
+            client.vault_side().auth.token_source(),
+            PlaneTokenSource::AppRoleLogin
+        );
         let sealed = if cfg!(target_os = "macos") {
             CredentialSourceKind::Keychain
         } else {
             CredentialSourceKind::CredentialsDirectory
         };
-        assert_eq!(client.secret_source(), sealed);
+        assert_eq!(client.secret_source(), Some(sealed));
         let rt = current_thread(false);
         assert!(matches!(
             rt.block_on(client.mint()),
@@ -2360,7 +2561,14 @@ mod tests {
             ),
             "a read before any login must send nothing: {before:?}"
         );
-        rt.block_on(async { client.client.lock().await.set_token("hvs.sentinel-629") });
+        rt.block_on(async {
+            client
+                .vault_side()
+                .client
+                .lock()
+                .await
+                .set_token("hvs.sentinel-629")
+        });
         let after = read();
         assert!(
             matches!(
@@ -2386,7 +2594,12 @@ mod tests {
         let secret = MaknaeSecret::new(Zeroizing::new("s".into())).unwrap();
         let client = Arc::new(PlaneClient::for_agent(&agent_login(&fx.0, &addr), secret).unwrap());
         rt.block_on(async {
-            client.client.lock().await.set_token("hvs.sentinel-629");
+            client
+                .vault_side()
+                .client
+                .lock()
+                .await
+                .set_token("hvs.sentinel-629");
             let reader = Arc::clone(&client);
             let read = tokio::spawn(async move {
                 reader
@@ -2399,7 +2612,7 @@ mod tests {
             });
             let (_held_open, _) = listener.accept().await.unwrap();
             assert!(
-                client.client.try_lock().is_ok(),
+                client.vault_side().client.try_lock().is_ok(),
                 "the client lock is held across the Vault round trip"
             );
             read.abort();
@@ -2453,7 +2666,7 @@ mod tests {
     }
 
     fn approle(client: &PlaneClient) -> &AppRoleAuth {
-        match &client.auth {
+        match &client.vault_side().auth {
             PlaneAuth::AppRole(auth) | PlaneAuth::AgentAppRole(auth) => auth,
             PlaneAuth::UserToken(_) => panic!("a member logged in with a user token"),
         }
@@ -2496,10 +2709,13 @@ mod tests {
             assert_eq!(auth.approle_mount, crate::DEFAULT_RUNNER_APPROLE_MOUNT);
             assert_eq!(client.subject, PlaneSubject::Fixed(Plane::Runner(audience)));
             assert_eq!(client.deployment_id(), "dev-01");
-            assert_eq!(client.auth.token_source(), PlaneTokenSource::AppRoleLogin);
+            assert_eq!(
+                client.vault_side().auth.token_source(),
+                PlaneTokenSource::AppRoleLogin
+            );
             assert_eq!(
                 client.secret_source(),
-                CredentialSourceKind::CredentialsDirectory
+                Some(CredentialSourceKind::CredentialsDirectory)
             );
         }
 
@@ -2588,12 +2804,12 @@ mod tests {
         assert_eq!(auth.approle_mount, "egress-approle-sentinel");
         assert_eq!(client.subject, PlaneSubject::Fixed(Plane::Egress));
         assert_eq!(client.deployment_id(), "egress-td-sentinel");
-        assert_eq!(client.pki_int_mount, "egress-pki-sentinel");
-        assert_eq!(client.vault_addr, DEAD_VAULT);
-        assert_eq!(client.vault_ca, fx.0.join("tls/vault-ca.crt"));
+        assert_eq!(client.vault_side().pki_int_mount, "egress-pki-sentinel");
+        assert_eq!(client.vault_side().vault_addr, DEAD_VAULT);
+        assert_eq!(client.vault_side().vault_ca, fx.0.join("tls/vault-ca.crt"));
         assert_eq!(
             client.secret_source(),
-            CredentialSourceKind::CredentialsDirectory
+            Some(CredentialSourceKind::CredentialsDirectory)
         );
         let refused = |login: EgressLogin| PlaneClient::for_egress(&login, env).err();
         assert!(matches!(
@@ -2693,10 +2909,10 @@ mod tests {
         assert_eq!(auth.approle_mount, "proxy-approle-sentinel");
         assert_eq!(client.subject, PlaneSubject::Fixed(Plane::Proxy));
         assert_eq!(client.deployment_id(), "proxy-td-sentinel");
-        assert_eq!(client.pki_int_mount, "proxy-pki-sentinel");
+        assert_eq!(client.vault_side().pki_int_mount, "proxy-pki-sentinel");
         assert_eq!(
             client.secret_source(),
-            CredentialSourceKind::CredentialsDirectory
+            Some(CredentialSourceKind::CredentialsDirectory)
         );
         let refused = |login: EgressLogin| PlaneClient::for_proxy(&login, env).err();
         assert!(matches!(
@@ -2770,7 +2986,7 @@ mod tests {
             creds.path().to_str(),
         )
         .unwrap();
-        match &client.auth {
+        match &client.vault_side().auth {
             PlaneAuth::AgentAppRole(auth) => {
                 assert_eq!(auth.role_id, "agent-role-id-sentinel");
                 assert_eq!(auth.secret_id.expose(), "helper-secret");
@@ -2984,7 +3200,7 @@ mod tests {
         let ctx = client.supervisor_ctx();
         let rt = current_thread(false);
         assert_eq!(rt.block_on(ctx.log_in_again()).unwrap(), 777);
-        assert!(client.token.live());
+        assert!(client.vault_side().token.live());
         assert_eq!(client.lease_secs.load(Ordering::Relaxed), 777);
         assert_eq!(rt.block_on(ctx.log_in_again()).unwrap(), 777);
         assert!(rt.block_on(ctx.revoke_superseded()));
@@ -3045,9 +3261,9 @@ mod tests {
             rt.block_on(client.shutdown()),
             Err(RevokeFailure::Refused(_))
         ));
-        assert_eq!(client.superseded.tokens().len(), 1);
+        assert_eq!(client.vault_side().superseded.tokens().len(), 1);
         assert_eq!(
-            client.superseded.unrevoked(),
+            client.vault_side().superseded.unrevoked(),
             Some(RevokeFailure::Refused(
                 "a superseded token is still unrevoked".into()
             ))
@@ -3176,9 +3392,9 @@ mod tests {
             rt.block_on(client.shutdown()),
             Err(RevokeFailure::Refused(_))
         ));
-        assert!(client.token.live());
-        assert_eq!(client.superseded.tokens().len(), 1);
-        assert!(client.superseded.unrevoked().is_some());
+        assert!(client.vault_side().token.live());
+        assert_eq!(client.vault_side().superseded.tokens().len(), 1);
+        assert!(client.vault_side().superseded.unrevoked().is_some());
     }
 
     #[test]
@@ -3197,10 +3413,10 @@ mod tests {
         let rt = current_thread(false);
         rt.block_on(ctx.log_in_again()).unwrap();
         rt.block_on(ctx.log_in_again()).unwrap();
-        client.superseded.tokens()[0].until = Some(std::time::Instant::now());
-        assert!(client.superseded.unrevoked().is_none());
+        client.vault_side().superseded.tokens()[0].until = Some(std::time::Instant::now());
+        assert!(client.vault_side().superseded.unrevoked().is_none());
         assert!(rt.block_on(ctx.revoke_superseded()));
-        assert!(client.superseded.tokens().is_empty());
+        assert!(client.vault_side().superseded.tokens().is_empty());
         assert!(revoked_tokens(&vault).is_empty());
     }
 
@@ -3254,11 +3470,11 @@ mod tests {
         let (vault, _fx, client) = stub_rotating("874-shutdown-busy", 0, &[204], 0);
         let rt = current_thread(false);
         rt.block_on(client.supervisor_ctx().log_in_again()).unwrap();
-        let held = rt.block_on(client.client.lock());
+        let held = rt.block_on(client.vault_side().client.lock());
         let ended = rt.block_on(client.shutdown_within(std::time::Duration::from_millis(300)));
         drop(held);
         assert!(matches!(ended, Err(RevokeFailure::Refused(_))), "{ended:?}");
-        assert!(client.token.live());
+        assert!(client.vault_side().token.live());
         assert_eq!(revokes_sent(&vault), 0);
     }
 
@@ -3279,7 +3495,7 @@ mod tests {
         let rt = current_thread(false);
         for (status, denied) in [(400, true), (403, true), (404, false), (500, false)] {
             let (vault, _fx, client) = stub_member(&format!("874-relogin-{status}"), status, &[]);
-            client.token.leased(3600);
+            client.vault_side().token.leased(3600);
             let refusal = rt.block_on(client.supervisor_ctx().log_in_again());
             assert_eq!(
                 matches!(refusal, Err(LoginRefusal::Denied(VaultError::Auth(_)))),
@@ -3287,7 +3503,7 @@ mod tests {
                 "{status}: {refusal:?}"
             );
             assert!(refusal.is_err());
-            assert!(client.token.live());
+            assert!(client.vault_side().token.live());
             assert_eq!(revokes_sent(&vault), 0);
         }
     }
@@ -3351,7 +3567,7 @@ mod tests {
     }
 
     fn age_out(client: &PlaneClient) {
-        client.token.get().as_mut().unwrap().until =
+        client.vault_side().token.get().as_mut().unwrap().until =
             std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1));
     }
 
@@ -3421,11 +3637,11 @@ mod tests {
         rt.block_on(ctx.log_in_again()).unwrap();
         age_out(&client);
         assert!(rt.block_on(ctx.renew_token_once()).is_err());
-        assert!(client.token.live());
+        assert!(client.vault_side().token.live());
         rt.block_on(ctx.log_in_again()).unwrap();
         assert!(!rt.block_on(ctx.revoke_superseded()));
-        assert_eq!(client.superseded.tokens().len(), 1);
-        assert!(client.superseded.unrevoked().is_some());
+        assert_eq!(client.vault_side().superseded.tokens().len(), 1);
+        assert!(client.vault_side().superseded.unrevoked().is_some());
         assert!(rt.block_on(client.shutdown()).is_err());
     }
 

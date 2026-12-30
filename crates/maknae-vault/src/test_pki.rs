@@ -1,10 +1,15 @@
 //! A test CA and the plane identities it issues (#609).
 use crate::agent_enroll::AgentId;
-use crate::{agent_uri_san, CaBundle, ControlTrust, Plane, PlaneIdentity};
+use crate::framed::{read_framed, write_framed};
+use crate::{
+    agent_uri_san, CaBundle, ControlTrust, Plane, PlaneIdentity, PlaneSubject, BINDING_LEN,
+};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::pem::PemObject;
 use maknae_crypto::rustls::pki_types::CertificateDer;
+use maknae_proto::issue::{IssueReply, IssueUp};
+use std::path::Path;
 use std::sync::Arc;
 
 pub const TRUST_DOMAIN: &str = "d";
@@ -169,6 +174,109 @@ impl TestCa {
 
     pub fn agent(&self, agent: &AgentId, alg: PlaneKey) -> PlaneIdentity {
         self.leaf(&agent_uri_san(TRUST_DOMAIN, agent), alg, None)
+    }
+
+    /// A leaf for `uri` over the raw ML-DSA-87 public key `public_key`, as DER.
+    pub fn leaf_for_key(&self, public_key: &[u8], uri: &str, years: Option<Years>) -> Vec<u8> {
+        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
+        if let Some((from, to)) = years {
+            p.not_before = rcgen::date_time_ymd(from, 1, 1);
+            p.not_after = rcgen::date_time_ymd(to, 1, 1);
+        }
+        let issuer = rcgen::Issuer::from_params(&self.params, &*self.kp);
+        p.signed_by(&RawKey(public_key), &issuer)
+            .unwrap()
+            .der()
+            .to_vec()
+    }
+
+    /// The kernel's issue socket at `socket`, presenting `kernel` to dials anchored on this CA.
+    /// It gives `answers` in order and then repeats the last; an issued leaf names the request's
+    /// subject and key.
+    pub fn serve_issue(
+        &self,
+        socket: &Path,
+        kernel: PlaneIdentity,
+        answers: Vec<IssueAnswer>,
+    ) -> tokio::task::JoinHandle<()> {
+        assert!(!answers.is_empty(), "serve_issue needs an answer to give");
+        let ca = self.clone();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        self.serve_issue_with(socket, kernel, move |up, _| {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let IssueUp::Request { name, csr, .. } = up;
+            let subject = PlaneSubject::from_identity_name(name);
+            let key = maknae_crypto::ca::csr_public_key(&csr.0).ok();
+            match (&answers[at.min(answers.len() - 1)], subject, key) {
+                (IssueAnswer::Issue, Some(subject), Some(key)) => IssueReply::Issued {
+                    leaf: maknae_proto::Bytes::new(
+                        ca.leaf_for_key(&key, &subject.san(TRUST_DOMAIN), None)
+                            .into(),
+                    ),
+                },
+                (IssueAnswer::Issue | IssueAnswer::Refuse, _, _) => IssueReply::Refused,
+            }
+        })
+    }
+
+    /// An issue socket whose every request is answered by `answer`, given the request and the
+    /// connection's channel binding. One connection at a time.
+    pub fn serve_issue_with(
+        &self,
+        socket: &Path,
+        kernel: PlaneIdentity,
+        answer: impl Fn(&IssueUp, &[u8; BINDING_LEN]) -> IssueReply + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        maknae_crypto::init().unwrap();
+        let chain = crate::tls::pem_chain_to_der(&kernel).unwrap();
+        let identity = crate::ServerIdentity::from_leaf_for_test(chain, kernel.key_der().to_vec());
+        let listener = crate::PlaneListener::bind(
+            socket,
+            identity,
+            self.trust(),
+            &crate::PeerAuth::Certless,
+            crate::SocketAccess::AnyLocalPeer,
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((raw, creds)) = listener.accept_raw().await else {
+                    continue;
+                };
+                let Ok(mut stream) = listener
+                    .finish_handshake(raw, creds, std::time::Duration::from_secs(60))
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(up) = read_framed::<IssueUp, _>(&mut stream).await else {
+                    continue;
+                };
+                let binding = stream.channel_binding().unwrap();
+                let _ = write_framed(&mut stream, &answer(&up, &binding)).await;
+            }
+        })
+    }
+}
+
+/// What [`TestCa::serve_issue`] answers a request with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueAnswer {
+    Issue,
+    Refuse,
+}
+
+struct RawKey<'a>(&'a [u8]);
+
+impl rcgen::PublicKeyData for RawKey<'_> {
+    fn der_bytes(&self) -> &[u8] {
+        self.0
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ML_DSA_87
     }
 }
 

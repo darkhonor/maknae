@@ -35,8 +35,8 @@ impl Audience {
 }
 
 impl Plane {
-    /// PKI role used to `pki/sign`.
-    pub fn pki_sign_role(&self) -> &'static str {
+    /// The name the component's identity key and leaf are registered and asked for under.
+    pub fn identity_name(&self) -> &'static str {
         match self {
             Plane::Kernel => "maknae-kernel",
             Plane::Cli => "maknae-cli",
@@ -68,6 +68,15 @@ impl Plane {
     }
 }
 
+const FIXED_PLANES: [Plane; 6] = [
+    Plane::Kernel,
+    Plane::Cli,
+    Plane::Runner(Audience::People),
+    Plane::Runner(Audience::Agents),
+    Plane::Egress,
+    Plane::Proxy,
+];
+
 pub fn agent_uri_san(trust_domain: &str, agent: &AgentId) -> String {
     format!("spiffe://{trust_domain}/plane/agent/{}", agent.as_str())
 }
@@ -86,12 +95,30 @@ pub enum PlaneSubject {
 }
 
 impl PlaneSubject {
-    pub fn pki_sign_role(&self) -> Cow<'static, str> {
+    pub fn identity_name(&self) -> Cow<'static, str> {
         match self {
-            PlaneSubject::Fixed(plane) => Cow::Borrowed(plane.pki_sign_role()),
+            PlaneSubject::Fixed(plane) => Cow::Borrowed(plane.identity_name()),
             PlaneSubject::Agent(id) => Cow::Owned(format!("{AGENT_ROLE_PREFIX}{}", id.as_str())),
             PlaneSubject::Helper(id) => Cow::Owned(format!("{HELPER_ROLE_PREFIX}{}", id.as_str())),
         }
+    }
+
+    /// The subject whose `identity_name` is `name`, if any.
+    pub fn from_identity_name(name: &str) -> Option<Self> {
+        let agent = |prefix: &str| {
+            name.strip_prefix(prefix)
+                .and_then(|id| AgentId::parse(id).ok())
+        };
+        if let Some(id) = agent(AGENT_ROLE_PREFIX) {
+            return Some(PlaneSubject::Agent(id));
+        }
+        if let Some(id) = agent(HELPER_ROLE_PREFIX) {
+            return Some(PlaneSubject::Helper(id));
+        }
+        FIXED_PLANES
+            .into_iter()
+            .find(|plane| plane.identity_name() == name)
+            .map(PlaneSubject::Fixed)
     }
 
     pub fn san(&self, trust_domain: &str) -> String {
@@ -124,7 +151,7 @@ mod tests {
 
     #[test]
     fn kernel_names() {
-        assert_eq!(Plane::Kernel.pki_sign_role(), "maknae-kernel");
+        assert_eq!(Plane::Kernel.identity_name(), "maknae-kernel");
         assert_eq!(Plane::Kernel.config_prefix(), Some("maknaed"));
         assert_eq!(
             Plane::Kernel.uri_san("dev-01"),
@@ -134,7 +161,7 @@ mod tests {
 
     #[test]
     fn cli_names() {
-        assert_eq!(Plane::Cli.pki_sign_role(), "maknae-cli");
+        assert_eq!(Plane::Cli.identity_name(), "maknae-cli");
         assert_eq!(Plane::Cli.config_prefix(), None);
         assert_eq!(Plane::Cli.uri_san("dev-01"), "spiffe://dev-01/plane/cli");
     }
@@ -146,7 +173,7 @@ mod tests {
     #[test]
     fn agent_identity_signs_with_its_own_role_and_one_san() {
         let subject = PlaneSubject::Agent(hobi());
-        assert_eq!(subject.pki_sign_role(), "maknae-agent-hobi");
+        assert_eq!(subject.identity_name(), "maknae-agent-hobi");
         assert_eq!(subject.san("dev-01"), "spiffe://dev-01/plane/agent/hobi");
         assert_eq!(subject.san("dev-01"), agent_uri_san("dev-01", &hobi()));
         assert_eq!(
@@ -179,7 +206,7 @@ mod tests {
             (Plane::Cli, "maknae-cli", "spiffe://dev-01/plane/cli"),
         ] {
             let subject = PlaneSubject::Fixed(plane);
-            assert!(matches!(subject.pki_sign_role(), Cow::Borrowed(r) if r == role));
+            assert!(matches!(subject.identity_name(), Cow::Borrowed(r) if r == role));
             assert_eq!(subject.san("dev-01"), san);
             assert_eq!(
                 crate::SanRule::for_subject(&subject, "dev-01"),
@@ -215,7 +242,7 @@ mod tests {
                 "spiffe://dev-01/plane/helper/hobi",
             ),
         ] {
-            assert_eq!(subject.pki_sign_role(), role);
+            assert_eq!(subject.identity_name(), role);
             assert_eq!(subject.san("dev-01"), san);
             assert_eq!(
                 crate::SanRule::for_subject(&subject, "dev-01"),
@@ -235,7 +262,7 @@ mod tests {
     #[test]
     fn the_proxy_role_has_its_pki_role_and_san() {
         let subject = PlaneSubject::Fixed(Plane::Proxy);
-        assert_eq!(subject.pki_sign_role(), "maknae-proxy");
+        assert_eq!(subject.identity_name(), "maknae-proxy");
         assert_eq!(subject.san("dev-01"), "spiffe://dev-01/plane/proxy");
         assert_eq!(Plane::Proxy.config_prefix(), None);
         assert_eq!(
@@ -254,6 +281,49 @@ mod tests {
                 "spiffe://dev-01/plane/egress",
                 k
             ));
+        }
+    }
+
+    #[test]
+    fn every_identity_name_parses_back_to_its_subject_and_nothing_else_parses() {
+        let subjects = [
+            PlaneSubject::Fixed(Plane::Kernel),
+            PlaneSubject::Fixed(Plane::Cli),
+            PlaneSubject::Fixed(Plane::Runner(Audience::People)),
+            PlaneSubject::Fixed(Plane::Runner(Audience::Agents)),
+            PlaneSubject::Fixed(Plane::Egress),
+            PlaneSubject::Fixed(Plane::Proxy),
+            PlaneSubject::Agent(hobi()),
+            PlaneSubject::Helper(hobi()),
+            PlaneSubject::Agent(AgentId::parse("a.b_c-9").unwrap()),
+        ];
+        for subject in &subjects {
+            let name = subject.identity_name();
+            assert_eq!(
+                PlaneSubject::from_identity_name(&name).as_ref(),
+                Some(subject),
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            "maknae-",
+            "maknae-agent-",
+            "maknae-helper-",
+            "maknae-agent-Hobi",
+            "maknae-agent-hobi/x",
+            "maknae-agent-data",
+            "maknae-tool-run-",
+            "maknae-tool-run-everyone",
+            "maknae-egress ",
+            " maknae-egress",
+            "maknae-egress-hobi",
+            "MAKNAE-EGRESS",
+            "maknae-runner-people",
+            "egress",
+            "hobi",
+        ] {
+            assert_eq!(PlaneSubject::from_identity_name(name), None, "{name:?}");
         }
     }
 

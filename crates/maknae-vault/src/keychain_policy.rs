@@ -32,6 +32,8 @@ pub enum KeychainPlane {
     EgressSecretId,
     ProxySecretId,
     Graph,
+    EgressIdentity,
+    ProxyIdentity,
 }
 
 impl KeychainPlane {
@@ -42,14 +44,18 @@ impl KeychainPlane {
             KeychainPlane::EgressSecretId => "io.maknae.maknae-egress.secret-id",
             KeychainPlane::ProxySecretId => "io.maknae.maknae-proxy.secret-id",
             KeychainPlane::Graph => "io.maknae.maknaed.graph",
+            KeychainPlane::EgressIdentity => "io.maknae.maknae-egress.identity-key",
+            KeychainPlane::ProxyIdentity => "io.maknae.maknae-proxy.identity-key",
         }
     }
 
     pub const fn account_name(self) -> &'static str {
         match self {
             KeychainPlane::Daemon | KeychainPlane::Graph => "_maknae",
-            KeychainPlane::Egress | KeychainPlane::EgressSecretId => "_maknae-egress",
-            KeychainPlane::ProxySecretId => "_maknae-proxy",
+            KeychainPlane::Egress
+            | KeychainPlane::EgressSecretId
+            | KeychainPlane::EgressIdentity => "_maknae-egress",
+            KeychainPlane::ProxySecretId | KeychainPlane::ProxyIdentity => "_maknae-proxy",
         }
     }
 
@@ -60,6 +66,8 @@ impl KeychainPlane {
             KeychainPlane::EgressSecretId => "maknae-egress-approle-secret-id.keychain",
             KeychainPlane::ProxySecretId => "maknae-proxy-secret-id.keychain",
             KeychainPlane::Graph => "maknaed-graph-key.keychain",
+            KeychainPlane::EgressIdentity => "maknae-egress-identity-key.keychain",
+            KeychainPlane::ProxyIdentity => "maknae-proxy-identity-key.keychain",
         }
     }
 }
@@ -150,6 +158,22 @@ pub fn agent_keychain_item(id: &AgentId) -> (&'static str, String) {
     (AGENT_SIGNING_IDENTIFIER, id.as_str().to_string())
 }
 
+pub const AGENT_IDENTITY_KEYCHAIN_SERVICE: &str = "io.maknae.maknae-agentd.identity-key";
+
+pub fn agent_identity_keychain_item(id: &AgentId) -> (&'static str, String) {
+    (AGENT_IDENTITY_KEYCHAIN_SERVICE, id.as_str().to_string())
+}
+
+fn enrolled_uid_gate(euid: u32, enrolled_uid: u32) -> Result<(), SecretSourceError> {
+    if euid != enrolled_uid {
+        return Err(SecretSourceError::WrongUser {
+            euid,
+            enrolled: enrolled_uid,
+        });
+    }
+    Ok(())
+}
+
 pub fn read_agent_gated<K>(
     euid: u32,
     enrolled_uid: u32,
@@ -159,15 +183,26 @@ pub fn read_agent_gated<K>(
 where
     K: FnOnce(&str, &str) -> Result<Zeroizing<String>, VaultError>,
 {
-    if euid != enrolled_uid {
-        return Err(SecretSourceError::WrongUser {
-            euid,
-            enrolled: enrolled_uid,
-        });
-    }
+    enrolled_uid_gate(euid, enrolled_uid)?;
     let (service, account) = agent_keychain_item(id);
     let secret = read_item(service, &account).map_err(SecretSourceError::Read)?;
     agent_secret_from_trimmed(&secret)
+}
+
+/// The agent's identity key item, as hex, read only when this process runs as `enrolled_uid`.
+pub fn read_agent_identity_gated<K>(
+    euid: u32,
+    enrolled_uid: u32,
+    id: &AgentId,
+    read_item: K,
+) -> Result<Zeroizing<String>, VaultError>
+where
+    K: FnOnce(&str, &str) -> Result<Zeroizing<String>, VaultError>,
+{
+    enrolled_uid_gate(euid, enrolled_uid)
+        .map_err(|e| VaultError::CredentialSource(e.to_string()))?;
+    let (service, account) = agent_identity_keychain_item(id);
+    read_item(service, &account)
 }
 
 #[cfg(test)]
@@ -462,6 +497,55 @@ mod tests {
                 status: -25300
             }))
         ));
+    }
+
+    #[test]
+    fn the_identity_items_are_their_components_own() {
+        for (plane, service, account, pointer) in [
+            (
+                KeychainPlane::EgressIdentity,
+                "io.maknae.maknae-egress.identity-key",
+                "_maknae-egress",
+                "maknae-egress-identity-key.keychain",
+            ),
+            (
+                KeychainPlane::ProxyIdentity,
+                "io.maknae.maknae-proxy.identity-key",
+                "_maknae-proxy",
+                "maknae-proxy-identity-key.keychain",
+            ),
+        ] {
+            assert_eq!(plane.service(), service);
+            assert_eq!(plane.account_name(), account);
+            assert_eq!(plane.pointer_file(), pointer);
+        }
+        let id = AgentId::parse("hobi").unwrap();
+        assert_eq!(
+            agent_identity_keychain_item(&id),
+            ("io.maknae.maknae-agentd.identity-key", "hobi".to_string())
+        );
+        assert_ne!(
+            agent_identity_keychain_item(&id).0,
+            agent_keychain_item(&id).0
+        );
+    }
+
+    #[test]
+    fn an_agents_identity_key_is_read_from_its_own_item_by_its_enrolled_uid_alone() {
+        let id = AgentId::parse("hobi").unwrap();
+        for euid in [0, 501, 991] {
+            assert!(matches!(
+                read_agent_identity_gated(euid, 990, &id, never_agent_item),
+                Err(VaultError::CredentialSource(m)) if m.contains("enrolled uid 990")
+            ));
+        }
+        let got = read_agent_identity_gated(990, 990, &id, |service, account| {
+            assert_eq!(service, "io.maknae.maknae-agentd.identity-key");
+            assert_eq!(account, "hobi");
+            Ok(Zeroizing::new("00ff".to_string()))
+        })
+        .unwrap();
+        assert_eq!(got.as_str(), "00ff");
     }
 
     #[test]

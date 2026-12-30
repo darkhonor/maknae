@@ -14069,7 +14069,9 @@ async fn boot_after_sink(
     //
     // `expected_target` is `<config_dir>/private/maknaed-secret-id.{cred,keychain}`;
     // `posture::determine` requires the marker's `target` to match it (spec §5.2).
-    let secret_source_kind = client.secret_source();
+    let secret_source_kind = client
+        .secret_source()
+        .ok_or_else(|| RunError::Other("the kernel's plane client holds no Vault login".into()))?;
     let expected_target = match secret_source_kind {
         maknae_vault::CredentialSourceKind::CredentialsDirectory => {
             maknae_vault::daemon_sealed_credential(config_dir)
@@ -14330,7 +14332,7 @@ where
         Arc::clone(&identity),
         Arc::clone(trust),
         &class.peer_auth,
-        Some(gid),
+        maknae_vault::SocketAccess::Group(Some(gid)),
     )
     .map_err(|e| e.to_string())?;
     let agent_listener = match agents_gid {
@@ -14343,7 +14345,7 @@ where
                 Arc::clone(&identity),
                 Arc::clone(trust),
                 &agent_class.peer_auth,
-                Some(agents_gid),
+                maknae_vault::SocketAccess::Group(Some(agents_gid)),
             )
             .map_err(|e| e.to_string())?;
             let control_class = crate::handler::control_class(socket, trust_domain);
@@ -14352,7 +14354,7 @@ where
                 Arc::clone(&identity),
                 Arc::clone(trust),
                 &control_class.peer_auth,
-                Some(agents_gid),
+                maknae_vault::SocketAccess::Group(Some(agents_gid)),
             )
             .map_err(|e| e.to_string())?;
             Some(((agent, agent_class), (control, control_class)))
@@ -14557,7 +14559,10 @@ fn serve_component_socket(
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let listener = match maknae_vault::bind_group_gated_uds(path, Some(gid)) {
+    let listener = match maknae_vault::bind_group_gated_uds(
+        path,
+        maknae_vault::SocketAccess::Group(Some(gid)),
+    ) {
         Ok(listener) => listener,
         Err(e) => {
             journal(crate::component_socket::not_bound(path, &e.to_string()));
@@ -14604,7 +14609,10 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
         }
     };
     let gid = nix::unistd::Gid::from_raw(account.gid);
-    let listener = match maknae_vault::bind_group_gated_uds(&cfg.socket_path, Some(gid)) {
+    let listener = match maknae_vault::bind_group_gated_uds(
+        &cfg.socket_path,
+        maknae_vault::SocketAccess::Group(Some(gid)),
+    ) {
         Ok(listener) => listener,
         Err(e) => {
             journal(crate::proxy_socket::not_bound(
