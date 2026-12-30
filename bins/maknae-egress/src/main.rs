@@ -1,9 +1,10 @@
 //! `maknae-egress` — the egress deputy (#240a).
 //!
 //! The only process with a route out, running as `_maknae-egress`. It holds
-//! its seal key, its sockets and the `maknae-egress` AppRole, with which it
-//! logs in at every start for its `plane/egress` leaf, and, when `minting.yaml`
-//! is configured, signs with Transit (ADR-0038, ADR-0041). It holds
+//! its seal key, its identity key, with which it asks `maknaed` for its
+//! `plane/egress` leaf at every start, its sockets and, when `minting.yaml` is
+//! configured, the `maknae-egress` AppRole it signs with Transit through
+//! (ADR-0038, ADR-0041). It holds
 //! no policy, no provider registry, no identity map, no audit sink. It makes
 //! no identity decision: the kernel decided who the subject is before the
 //! frame existed, and the `key_vault_path` it is handed carries the
@@ -70,8 +71,9 @@ fn main() {
             // (#76); the shipped Linux unit socket-activates and passes no
             // bind path, a packaging test asserts that.
             "--bind" => bind = args.next().map(PathBuf::from),
-            // Development only: the Vault CA and the macOS seal-key pointer
-            // are read from `egress/` beside the bounds file, not from a fixed path.
+            // Development only: the Vault CA, the issuer pin and the macOS
+            // seal-key pointer are read from `egress/` beside the bounds file,
+            // not from a fixed path.
             "--bounds" => bounds_path = args.next().map(PathBuf::from).unwrap_or(bounds_path),
             other => fail(format!("unknown argument '{other}'")),
         }
@@ -137,11 +139,6 @@ fn main() {
         &api,
         &minting::FileReads,
     );
-    let login =
-        match minting::plane_login(&egress_dir, &bounds.vault_addr, &plane, &minting::FileReads) {
-            Ok(l) => l,
-            Err(e) => fail(format!("the plane login: {e}")),
-        };
     let kernel = match maknae_vault::KernelOnly::for_host(expected_uid) {
         Ok(k) => k,
         Err(e) => fail(format!("the kernel's admission: {e}")),
@@ -154,7 +151,7 @@ fn main() {
             own_key: key,
             opener: Arc::clone(&opener),
             bounds: Arc::clone(&bounds),
-            egress_dir,
+            egress_dir: egress_dir.clone(),
             rt: rt.handle().clone(),
             turns,
         },
@@ -191,12 +188,12 @@ fn main() {
             Err(e) => fail(format!("cannot take SIGTERM or SIGINT: {e}")),
         }
     };
-    let plane = match control::plane(&login, credentials_dir.as_deref()) {
+    let plane = match control::plane(&plane.trust_domain, &egress_dir, credentials_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => fail(e),
     };
     let say: control::Say = Arc::new(|l: &str| eprintln!("maknae-egress: {l}"));
-    let started = control::listening(&plane, control_socket);
+    let started = control::listening(&plane, control_socket, &say);
     let (control_listener, stop) =
         match rt.block_on(control::start(&plane.client, started, stop, &say)) {
             Ok(started) => started,
@@ -363,10 +360,12 @@ mod tests {
         ));
         let client = at(concat!("maknae_vault::VaultApi::new", "("));
         let mint_state = at(concat!("minting::minting_state", "("));
-        let login = at(concat!("minting::plane_login", "("));
         let listener = at(concat!("listen::from_init_system", "()"));
         let signals = at(concat!("control::", "stopped()"));
-        let plane = at(concat!("control::plane", "(&login, "));
+        let plane = at(concat!(
+            "control::plane",
+            "(&plane.trust_domain, &egress_dir, "
+        ));
         let leaf = at(concat!("rt.block_on(control::start", "(&plane.client, "));
         let leaf_refused = at(concat!("Err(code) => std::process::", "exit(code),"));
         let control = at(concat!("control::", "serve("));
@@ -401,8 +400,8 @@ mod tests {
             "the sockets are adopted and the signals taken before the plane client exists"
         );
         assert!(
-            login < plane && plane < leaf && leaf < leaf_refused,
-            "the leaf is minted from that login, and a refusal after it goes through its retirement"
+            plane < leaf && leaf < leaf_refused,
+            "the leaf is issued to that plane client, and a refusal after it goes through its retirement"
         );
         assert!(
             leaf_refused < control,
@@ -419,10 +418,10 @@ mod tests {
     }
 
     /// The signer's login is minting.rs's own, through `maknae-vault`'s own `VaultApi` login, not
-    /// the third-party client's, and the only other Vault login is the plane client's
-    /// `for_egress` in control.rs (ADR-0038 decision 5, #874).
+    /// the third-party client's; the plane client in control.rs asks the kernel for its leaf and
+    /// holds no Vault login (ADR-0038 decision 5, #874).
     #[test]
-    fn the_signer_logs_in_alone_and_the_plane_login_is_the_plane_clients() {
+    fn the_signer_logs_in_alone_and_the_plane_client_holds_no_login() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -442,9 +441,10 @@ mod tests {
         for f in &files {
             let text = std::fs::read_to_string(f).unwrap();
             let name = f.strip_prefix(&root).unwrap().display().to_string();
-            let plane_client = concat!("Plane", "Client::for_egress");
+            let plane_client = concat!("Plane", "Client::with_source");
             if name == "control.rs" {
                 assert!(text.contains(plane_client), "{name}");
+                assert!(!text.contains(concat!("Plane", "Client::for_")), "{name}");
             } else {
                 assert!(!text.contains(concat!("Plane", "Client")), "{name}");
             }

@@ -39,8 +39,6 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("/etc/maknae/proxy"));
     let plane = maknae_config::load_proxy_plane(&dir.join(maknae_config::PROXY_PLANE_FILE))
         .unwrap_or_else(|e| fail(e));
-    let login = control::login(&dir, &plane, maknae_config::load_mint_role_id)
-        .unwrap_or_else(|e| fail(format!("the plane login: {e}")));
     let kernel_uid = match maknae_io::user_by_name(boot::KERNEL_USER) {
         Ok(Some(u)) => u.uid.as_raw(),
         Ok(None) => fail(format!(
@@ -63,7 +61,7 @@ fn main() {
     let kernel = maknae_vault::KernelOnly::for_host(kernel_uid)
         .unwrap_or_else(|e| fail(format!("the kernel's admission: {e}")));
     let credentials_dir = maknae_vault::credentials_directory_env()
-        .unwrap_or_else(|e| fail(format!("the plane SecretID: {e}")));
+        .unwrap_or_else(|e| fail(format!("the identity key: {e}")));
     let mut fds = listenfd::ListenFd::from_env();
     let names = std::env::var("LISTEN_FDNAMES").ok();
     let bind = cfg!(target_os = "macos").then(|| {
@@ -97,8 +95,9 @@ fn main() {
                 .unwrap_or_else(|e| fail(format!("cannot listen on {addr}: {e}")));
             listeners.push(listener);
         }
-        let plane = control::plane(&login, credentials_dir.as_deref()).unwrap_or_else(|e| fail(e));
-        let started = control::listening(&plane, socket);
+        let plane = control::plane(&plane.trust_domain, &dir, credentials_dir.as_deref())
+            .unwrap_or_else(|e| fail(e));
+        let started = control::listening(&plane, socket, &journal);
         let (endpoint, stop) =
             match control::start(&plane.client, started, Box::pin(stop), &journal).await {
                 Ok(started) => started,
@@ -135,7 +134,6 @@ mod tests {
         let crypto = at(concat!("maknae_crypto::init", "()"));
         let file = at(concat!("maknae_config::load_proxy_file", "(&path)"));
         let plane_file = at(concat!("maknae_config::load_proxy_plane", "(&dir.join("));
-        let login = at(concat!("control::login", "(&dir, &plane, "));
         let kernel = at(concat!(
             "maknae_vault::KernelOnly::for_host",
             "(kernel_uid)"
@@ -144,7 +142,7 @@ mod tests {
         let engine = at(concat!("boot::proxy", "(&file, "));
         let signals = at(concat!("control::", "stopped()"));
         let bound = at(concat!("TcpListener::bind", "(addr)"));
-        let client = at(concat!("control::plane", "(&login, "));
+        let client = at(concat!("control::plane", "(&plane.trust_domain, &dir, "));
         let leaf = at(concat!("control::start", "(&plane.client, "));
         let refused = at(concat!("Err(code) => std::process::", "exit(code),"));
         let endpoint = at(concat!("control::", "serve(endpoint, ctl)"));
@@ -156,11 +154,11 @@ mod tests {
         assert!(scrub < crypto, "the scrub precedes the crypto install");
         assert!(crypto < plane_file, "the crypto install precedes the plane");
         assert!(
-            file < plane_file && plane_file < login,
-            "the plane login is read from the files"
+            file < plane_file,
+            "the plane file is read beside the proxy's"
         );
         assert!(
-            login < kernel && kernel < socket && socket < engine,
+            plane_file < kernel && kernel < socket && socket < engine,
             "the kernel's admission and the control socket are settled before the runtime"
         );
         assert!(
@@ -169,7 +167,7 @@ mod tests {
         );
         assert!(
             client < leaf && leaf < refused && refused < endpoint,
-            "the leaf is minted, and a refusal retires it, before the endpoint serves"
+            "the leaf is issued, and a refusal retires it, before the endpoint serves"
         );
         assert!(endpoint < run, "the engine serves beside the endpoint");
         assert!(run < ended, "the leaf's supervisor ends the run");

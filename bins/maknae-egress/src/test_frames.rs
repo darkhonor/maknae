@@ -303,7 +303,6 @@ pub(crate) const DOMAIN: &str = "sentinel-874-egress";
 pub(crate) type Dialer = (Vec<CertificateDer<'static>>, Vec<u8>);
 
 pub(crate) struct Rig {
-    pub(crate) root: TestCa,
     pub(crate) int: TestCa,
     pub(crate) kernel_uid: u32,
     pub(crate) selinux: bool,
@@ -313,10 +312,8 @@ pub(crate) struct Rig {
 impl Rig {
     pub(crate) fn new() -> Self {
         maknae_crypto::init().unwrap();
-        let root = TestCa::new(PlaneKey::MlDsa87);
-        let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+        let int = TestCa::new(PlaneKey::MlDsa87).intermediate("maknae-int", &PKCS_ML_DSA_87);
         Self {
-            root,
             int,
             kernel_uid: maknae_io::effective_uid(),
             selinux: false,

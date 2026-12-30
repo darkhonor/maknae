@@ -183,32 +183,6 @@ fn minter_state(
     MintingState::Ready(Arc::new(ServiceSigner::new(login)), config)
 }
 
-/// The plane client's login (#874): the egress AppRole's role id, and the plane facts enroll
-/// writes into the bounds file. Nothing here reads `minting.yaml`.
-pub fn plane_login(
-    egress_dir: &Path,
-    vault_addr: &str,
-    plane: &maknae_config::EgressPlane,
-    read: &dyn MintingReads,
-) -> Result<maknae_vault::EgressLogin, String> {
-    let plane_key = maknae_crypto::plane_key::PlaneKey::parse(&plane.plane_key)
-        .ok_or_else(|| format!("unknown plane key {:?}", plane.plane_key))?;
-    let role_id = read
-        .role_id(&egress_dir.join(MINT_ROLE_ID_FILE))
-        .map_err(|e| format!("the role id could not be read: {e}"))?;
-    Ok(maknae_vault::EgressLogin {
-        addr: vault_addr.to_string(),
-        trust_domain: plane.trust_domain.clone(),
-        pki_int_mount: plane.pki_int_mount.clone(),
-        plane_key,
-        approle_mount: plane.approle_mount.clone(),
-        role_id,
-        credential: maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
-        ca_dir: egress_dir.to_path_buf(),
-        keychain_dir: egress_dir.to_path_buf(),
-    })
-}
-
 fn unavailable(why: &'static str, e: impl Display) -> MintingState {
     journal(format_args!("minting is unavailable: {why}: {e}"));
     MintingState::Unavailable(why)
@@ -793,54 +767,6 @@ mod tests {
             RevokeReply::Refused(MintRefusal::Request),
             "a blob not sealed to this key does not open"
         );
-    }
-
-    #[test]
-    fn the_plane_login_is_the_bounds_plane_facts_and_the_role_id_alone() {
-        let plane = maknae_config::EgressPlane {
-            trust_domain: "td-sentinel".into(),
-            pki_int_mount: "pki-sentinel".into(),
-            plane_key: "ml-dsa-87".into(),
-            approle_mount: "approle-sentinel".into(),
-        };
-        let reads = Reads::new(Err(()), Ok("role-sentinel"), Err(()));
-        let egress = Path::new(EGRESS);
-        let got = plane_login(egress, "https://vault.example:8200", &plane, &reads).unwrap();
-        assert_eq!(
-            (
-                got.addr.as_str(),
-                got.trust_domain.as_str(),
-                got.pki_int_mount.as_str(),
-                got.plane_key,
-                got.approle_mount.as_str(),
-                got.role_id.as_str(),
-                got.credential.as_str(),
-                got.ca_dir.as_path(),
-                got.keychain_dir.as_path(),
-            ),
-            (
-                "https://vault.example:8200",
-                "td-sentinel",
-                "pki-sentinel",
-                maknae_crypto::plane_key::PlaneKey::MlDsa87,
-                "approle-sentinel",
-                "role-sentinel",
-                maknae_vault::EGRESS_SECRET_ID_CRED_NAME,
-                egress,
-                egress,
-            )
-        );
-        assert_eq!(reads.calls(), [("role-id", role_id_file())]);
-
-        let bad = maknae_config::EgressPlane {
-            plane_key: "rsa-sentinel".into(),
-            ..plane.clone()
-        };
-        let err = plane_login(egress, "https://v", &bad, &reads).unwrap_err();
-        assert!(err.contains("rsa-sentinel"), "{err}");
-        let no_role = Reads::new(Ok(None), Err(()), Ok("secret"));
-        let err = plane_login(egress, "https://v", &plane, &no_role).unwrap_err();
-        assert!(err.contains("the role id could not be read"), "{err}");
     }
 
     #[test]

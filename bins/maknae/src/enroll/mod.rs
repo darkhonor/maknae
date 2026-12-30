@@ -4434,9 +4434,6 @@ mod tests {
             maknae_config::plane_from_document(&maknae_config::load_str(&text).unwrap()).unwrap(),
             maknae_config::EgressPlane {
                 trust_domain: "td-sentinel".into(),
-                pki_int_mount: "pki-sentinel".into(),
-                plane_key: "ml-dsa-87".into(),
-                approle_mount: "approle-sentinel".into(),
             }
         );
         let bounds = maknae_config::bounds_from_document(&maknae_config::load_str(&text).unwrap())
@@ -4469,13 +4466,7 @@ mod tests {
         assert_eq!(
             maknae_config::proxy_plane_from_document(&doc).unwrap(),
             maknae_config::ProxyPlane {
-                vault_addr: "https://v.example:8200".into(),
-                plane: maknae_config::EgressPlane {
-                    trust_domain: "td-sentinel".into(),
-                    pki_int_mount: "pki-sentinel".into(),
-                    plane_key: "ml-dsa-87".into(),
-                    approle_mount: "proxy-approle-sentinel".into(),
-                },
+                trust_domain: "td-sentinel".into(),
             }
         );
     }

@@ -10,10 +10,12 @@ use maknae_proto::{EgressOrder, EgressOrderReply, MintRefusal, RevokeReply, Revo
 use maknae_vault::framed::{read_framed, write_framed};
 use maknae_vault::standing::{serve_standing, Apply, Seat};
 use maknae_vault::{
-    AuthenticatedStream, ControlTrust, EgressLogin, KernelOnly, PeerCreds, PlaneClient,
-    PlaneListener, RawAcceptError, RawPlaneConn, RejectReason, SanRule, ServerIdentity,
+    AuthenticatedStream, CaBundle, ControlTrust, IdentityKey, KernelOnly, PeerCreds, PlaneClient,
+    PlaneListener, PlaneSubject, RawAcceptError, RawPlaneConn, RejectReason, SanRule,
+    ServerIdentity, SocketIssuer,
 };
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -29,28 +31,52 @@ pub(crate) const CONNECTIONS: usize = 8;
 
 pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// The daemon's plane client before its leaf is minted, and the kernel's trust.
+const SUBJECT: PlaneSubject = PlaneSubject::Fixed(maknae_vault::Plane::Egress);
+
+/// The daemon's plane client before its leaf is issued, and the kernel's trust.
 pub struct Plane {
     pub client: Arc<PlaneClient>,
     pub trust: Arc<ControlTrust>,
     pub kernel: SanRule,
-    /// The CA's list `trust` checks against, which the kernel's standing session fills.
+    /// The issuer's list `trust` checks against, which the kernel's standing session fills.
     pub crl: Arc<maknae_vault::Crl>,
 }
 
-/// The CA pins and the plane client; nothing is minted.
-pub fn plane(login: &EgressLogin, credentials_dir: Option<&str>) -> Result<Plane, String> {
-    let ca = maknae_vault::load_ca_pin_in(&login.ca_dir)
-        .map_err(|e| format!("the plane CA pins: {e}"))?;
+/// The issuer pin in `ca_dir`, the identity key and the plane client that asks the kernel's issue
+/// socket for its leaf; nothing is issued.
+pub fn plane(
+    trust_domain: &str,
+    ca_dir: &Path,
+    credentials_dir: Option<&str>,
+) -> Result<Plane, String> {
+    let pin =
+        maknae_vault::load_ca_pin_in(ca_dir).map_err(|e| format!("the plane issuer pin: {e}"))?;
+    let key = maknae_vault::read_identity_key(&SUBJECT, credentials_dir.map(Path::new))
+        .map_err(|e| format!("the identity key: {e}"))?;
+    plane_over(
+        PathBuf::from(maknae_config::ISSUE_SOCKET),
+        trust_domain,
+        &pin,
+        key,
+    )
+}
+
+fn plane_over(
+    issue_socket: PathBuf,
+    trust_domain: &str,
+    pin: &CaBundle,
+    key: IdentityKey,
+) -> Result<Plane, String> {
     let crl = maknae_vault::Crl::none();
-    let trust = ControlTrust::from_pin(&ca, Arc::clone(&crl))
-        .map_err(|e| format!("the plane CA pins: {e}"))?;
-    let client = PlaneClient::for_egress(login, credentials_dir)
+    let trust = ControlTrust::from_pin(pin, Arc::clone(&crl))
+        .map_err(|e| format!("the plane issuer pin: {e}"))?;
+    let issuer = SocketIssuer::new(issue_socket, SUBJECT, key, Arc::clone(&trust), trust_domain);
+    let client = PlaneClient::with_source(SUBJECT, trust_domain, Arc::new(issuer))
         .map_err(|e| format!("the plane client: {e}"))?;
     Ok(Plane {
         client: Arc::new(client),
         trust,
-        kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, &login.trust_domain),
+        kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain),
         crl,
     })
 }
@@ -64,13 +90,14 @@ pub enum ControlSocket {
     },
 }
 
-/// Mints the leaf and listens with it on `socket`; called on the runtime.
-pub async fn listening(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String> {
-    plane
-        .client
-        .mint()
-        .await
-        .map_err(|e| format!("the plane leaf: {e}"))?;
+/// Asks for the leaf until it is issued, saying each refusal, and listens with it on `socket`;
+/// called on the runtime.
+pub async fn listening(
+    plane: &Plane,
+    socket: ControlSocket,
+    say: &Say,
+) -> Result<PlaneListener, String> {
+    plane.client.mint_until_held(&**say).await;
     listen(plane, socket)
 }
 
@@ -93,8 +120,8 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
     .map_err(|e| format!("the control socket: {e}"))
 }
 
-/// Waits for `started` to mint the leaf and listen with it. A stop first, or a failure of
-/// `started`, retires the leaf, revokes its token and is the exit code returned as the error.
+/// Waits for `started` to be issued the leaf and listen with it. A stop first, or a failure of
+/// `started`, retires the leaf and is the exit code returned as the error.
 pub async fn start<S: std::future::Future<Output = ()> + Unpin>(
     client: &PlaneClient,
     started: impl std::future::Future<Output = Result<PlaneListener, String>>,
@@ -203,8 +230,7 @@ pub fn stopped() -> io::Result<impl std::future::Future<Output = ()>> {
 }
 
 /// Runs the leaf's supervisor until a stop, the endpoint's failure or the leaf's lapse, then
-/// retires the leaf and revokes its token; a failure ready with a stop wins. The exit code is 0
-/// for a stop alone.
+/// retires the leaf; a failure ready with a stop wins. The exit code is 0 for a stop alone.
 pub async fn until_ended(
     client: Arc<PlaneClient>,
     serving: impl std::future::Future<Output = io::Error>,
@@ -223,24 +249,12 @@ pub async fn until_ended(
     retired(&client, failed, say).await
 }
 
-/// Retires the leaf, revokes its token and journals why the daemon ended.
+/// Retires the leaf and journals why the daemon ended.
 async fn retired(client: &PlaneClient, failed: Option<String>, say: &Say) -> i32 {
-    let unrevoked = client.shutdown().await.err();
-    match (&failed, unrevoked) {
-        (None, None) => {
-            say("stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked")
-        }
-        (None, Some(f)) => say(&format!(
-            "stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ({f}) and may stay valid until its TTL"
-        )),
-        (Some(why), unrevoked) => {
-            say(why);
-            if let Some(f) = unrevoked {
-                say(&format!(
-                    "its Vault token was not revoked ({f}) and may stay valid until its TTL"
-                ));
-            }
-        }
+    let _ = client.shutdown().await;
+    match &failed {
+        None => say("stopped by SIGTERM or SIGINT; the leaf is retired"),
+        Some(why) => say(why),
     }
     i32::from(failed.is_some())
 }
@@ -354,6 +368,7 @@ mod tests {
         Ack, Applied, ApplyFailure, Resource, ResourceKind, StandingDown, StandingUp, State,
         WorkScope,
     };
+    use maknae_vault::test_pki::{IssueAnswer, TestCa, TRUST_DOMAIN};
     use maknae_vault::Audience;
 
     fn person(uid: u32) -> WorkScope {
@@ -694,72 +709,166 @@ mod tests {
         assert_eq!(turns.begin(person(1000)).err(), Some(ResourceKind::User));
     }
 
+    fn said() -> (Say, Arc<std::sync::Mutex<Vec<String>>>) {
+        let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let journal = Arc::clone(&said);
+        let say: Say = Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string()));
+        (say, said)
+    }
+
     #[test]
-    fn egress_refuses_to_start_without_its_leaf() {
+    fn egress_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
         let rig = Rig::new();
         let dir = tempfile::tempdir().unwrap();
         let creds = tempfile::tempdir().unwrap();
+        let refused = |trust_domain: &str| {
+            plane(trust_domain, dir.path(), creds.path().to_str())
+                .err()
+                .expect("no start")
+        };
+        let why = refused(DOMAIN);
+        assert!(why.starts_with("the plane issuer pin: "), "{why}");
+        std::fs::write(dir.path().join(maknae_vault::INT_CA_FILE), rig.int.pem()).unwrap();
+        let why = refused(DOMAIN);
+        assert!(why.starts_with("the identity key: "), "{why}");
+        let key = IdentityKey::generate().unwrap();
         std::fs::write(
-            creds.path().join(maknae_vault::EGRESS_SECRET_ID_CRED_NAME),
-            "secret-sentinel\n",
+            creds
+                .path()
+                .join(maknae_vault::EGRESS_IDENTITY_KEY_CRED_NAME),
+            &*key.to_pkcs8().unwrap(),
         )
         .unwrap();
-        let login = EgressLogin {
-            addr: "https://127.0.0.1:1".into(),
-            trust_domain: DOMAIN.into(),
-            pki_int_mount: "pki-int".into(),
-            plane_key: PlaneKey::MlDsa87,
-            approle_mount: "maknae-egress-approle".into(),
-            role_id: "role-sentinel".into(),
-            credential: maknae_vault::EGRESS_SECRET_ID_CRED_NAME.into(),
-            ca_dir: dir.path().to_path_buf(),
-            keychain_dir: dir.path().to_path_buf(),
-        };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let socket = tempfile::tempdir_in("/tmp").unwrap();
-        let started = |login: &EgressLogin| match plane(login, creds.path().to_str()) {
-            Err(why) => why,
-            Ok(plane) => {
-                let at = ControlSocket::Bound {
-                    path: socket.path().join("control.sock"),
-                    group: nix::unistd::getegid(),
-                };
-                rt.block_on(listening(&plane, at))
-                    .err()
-                    .expect("no leaf, no start")
-            }
-        };
-        assert!(started(&login).starts_with("the plane CA pins: "));
-        for (name, pem) in [
-            (maknae_vault::ROOT_CA_FILE, rig.root.pem()),
-            (maknae_vault::INT_CA_FILE, rig.int.pem()),
-            (
-                maknae_vault::EGRESS_VAULT_CA_FILE,
-                crate::opener::tests::TEST_CA_PEM,
-            ),
-        ] {
-            std::fs::write(dir.path().join(name), pem).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let why = refused(DOMAIN);
+            assert!(why.starts_with("the identity key: "), "{why}");
         }
-        let blank = EgressLogin {
-            role_id: " ".into(),
-            ..login.clone()
-        };
-        assert!(started(&blank).starts_with("the plane client: "));
-        let why = started(&login);
-        assert!(why.starts_with("the plane leaf: "), "{why}");
-        assert!(!socket.path().join("control.sock").exists());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let why = refused("not a trust domain");
+            assert!(why.starts_with("the plane client: "), "{why}");
+            let plane = plane(DOMAIN, dir.path(), creds.path().to_str()).unwrap();
+            assert_eq!(
+                plane.kernel,
+                SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
+            );
+            assert!(
+                plane.client.current_identity().is_none(),
+                "nothing is minted"
+            );
+            std::fs::remove_file(dir.path().join(maknae_vault::INT_CA_FILE)).unwrap();
+            let why = refused(DOMAIN);
+            assert!(why.starts_with("the plane issuer pin: "), "{why}");
+        }
+    }
 
-        let plane = plane(&login, creds.path().to_str()).unwrap();
-        assert_eq!(
-            plane.kernel,
-            SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
+    #[tokio::test(start_paused = true)]
+    async fn egress_refused_its_leaf_asks_again_and_listens_once_it_holds_one() {
+        maknae_crypto::init().unwrap();
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let issue = dir.path().join("issue.sock");
+        let _kernel = ca.serve_issue(
+            &issue,
+            ca.kernel(PlaneKey::MlDsa87, None),
+            vec![IssueAnswer::Refuse, IssueAnswer::Issue],
         );
+        let plane = plane_over(
+            issue,
+            TRUST_DOMAIN,
+            &ca.pin(),
+            IdentityKey::generate().unwrap(),
+        )
+        .unwrap();
+        let (say, said) = said();
+        let path = dir.path().join("control.sock");
+        let socket = ControlSocket::Bound {
+            path: path.clone(),
+            group: nix::unistd::getegid(),
+        };
+        let listener = listening(&plane, socket, &say).await.unwrap();
+        tokio::time::resume();
+        let said = said.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
         assert!(
-            plane.client.current_identity().is_none(),
-            "nothing is minted"
+            said[0].starts_with("asking for the plane leaf failed (")
+                && said[0].ends_with("; asking again in 1s"),
+            "{said:?}"
+        );
+        assert!(plane.client.current_identity().is_some());
+
+        let me = maknae_io::effective_uid();
+        let control = Arc::new(Control::new(
+            (KernelOnly::new(me, false), Arc::clone(&plane.crl)),
+            None,
+            Turns::default(),
+            say,
+            Duration::from_secs(10),
+        ));
+        let _serving = tokio::spawn(serve(listener, control));
+        let (chain, key) = ca.leaf_der(
+            &maknae_vault::Plane::Kernel.uri_san(TRUST_DOMAIN),
+            &maknae_crypto::rcgen::PKCS_ML_DSA_87,
+        );
+        let mut stream = maknae_vault::PlaneConnector::connect_control_as_for_test(
+            &path,
+            chain,
+            key,
+            &ca.trust(),
+            SanRule::for_plane(maknae_vault::Plane::Egress, TRUST_DOMAIN),
+        )
+        .await
+        .expect("the kernel verifies the issued leaf against the issuer alone");
+        write_framed(&mut stream, &order()).await.unwrap();
+        assert_eq!(
+            read_framed::<EgressOrderReply, _>(&mut stream)
+                .await
+                .unwrap(),
+            EgressOrderReply::Revoke(RevokeReply::Refused(MintRefusal::Request))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_egress_waits_for_its_leaf_exits_zero_having_served_nothing() {
+        maknae_crypto::init().unwrap();
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let issue = dir.path().join("issue.sock");
+        let (asked, mut refused) = tokio::sync::mpsc::unbounded_channel();
+        let _kernel =
+            ca.serve_issue_with(&issue, ca.kernel(PlaneKey::MlDsa87, None), move |_, _| {
+                let _ = asked.send(());
+                maknae_proto::issue::IssueReply::Refused
+            });
+        let plane = plane_over(
+            issue,
+            TRUST_DOMAIN,
+            &ca.pin(),
+            IdentityKey::generate().unwrap(),
+        )
+        .unwrap();
+        let (say, said) = said();
+        let path = dir.path().join("control.sock");
+        let socket = ControlSocket::Bound {
+            path: path.clone(),
+            group: nix::unistd::getegid(),
+        };
+        let stop = Box::pin(async move {
+            refused.recv().await;
+        });
+        let code = start(&plane.client, listening(&plane, socket, &say), stop, &say)
+            .await
+            .err()
+            .expect("nothing listens");
+        assert_eq!(code, 0);
+        assert!(!path.exists(), "no control socket was bound");
+        assert!(plane.client.current_identity().is_none());
+        let said = said.lock().unwrap().clone();
+        assert_eq!(
+            said.last().map(String::as_str),
+            Some("stopped by SIGTERM or SIGINT; the leaf is retired"),
+            "{said:?}"
         );
     }
 
@@ -773,22 +882,21 @@ mod tests {
         let sockets = tempfile::tempdir_in("/tmp").unwrap();
         let say: Say = Arc::new(|_: &str| {});
         let minted = || {
-            let (dir, creds, client) = offline_client(&rig);
+            let client = unminted(&rig, maknae_vault::Plane::Egress);
             client.install_identity_for_test(rig.int.leaf(
                 &maknae_vault::Plane::Egress.uri_san(DOMAIN),
                 PlaneKey::MlDsa87,
                 None,
             ));
-            let plane = Plane {
+            Plane {
                 client,
                 trust: ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap(),
                 kernel: SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN),
                 crl: maknae_vault::Crl::none(),
-            };
-            (dir, creds, plane)
+            }
         };
         rt.block_on(async {
-            let (_dir, _creds, plane) = minted();
+            let plane = minted();
             let path = sockets.path().join("bound.sock");
             let bound = listen(
                 &plane,
@@ -810,7 +918,7 @@ mod tests {
                 .err()
                 .is_some_and(|e| e.starts_with("the plane leaf: ")));
 
-            let (_dir, _creds, plane) = minted();
+            let plane = minted();
             let path = sockets.path().join("passed.sock");
             let fd =
                 std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
@@ -835,7 +943,7 @@ mod tests {
             .build()
             .unwrap();
         let ends = |refused: bool| {
-            let (_dir, _creds, client) = offline_client(&rig);
+            let client = unminted(&rig, maknae_vault::Plane::Egress);
             client.install_identity_for_test(rig.int.leaf(
                 &maknae_vault::Plane::Egress.uri_san(DOMAIN),
                 PlaneKey::MlDsa87,
@@ -874,10 +982,7 @@ mod tests {
             ends(false),
             (
                 0,
-                vec![
-                    "stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked"
-                        .to_string()
-                ]
+                vec!["stopped by SIGTERM or SIGINT; the leaf is retired".to_string()]
             )
         );
     }
@@ -998,37 +1103,17 @@ mod tests {
             "{said:?}"
         );
     }
-    fn offline_client(rig: &Rig) -> (tempfile::TempDir, tempfile::TempDir, Arc<PlaneClient>) {
-        let dir = tempfile::tempdir().unwrap();
-        let creds = tempfile::tempdir().unwrap();
-        std::fs::write(
-            creds.path().join(maknae_vault::EGRESS_SECRET_ID_CRED_NAME),
-            "secret-sentinel\n",
-        )
-        .unwrap();
-        for (name, pem) in [
-            (maknae_vault::ROOT_CA_FILE, rig.root.pem()),
-            (maknae_vault::INT_CA_FILE, rig.int.pem()),
-            (
-                maknae_vault::EGRESS_VAULT_CA_FILE,
-                crate::opener::tests::TEST_CA_PEM,
-            ),
-        ] {
-            std::fs::write(dir.path().join(name), pem).unwrap();
-        }
-        let login = EgressLogin {
-            addr: "https://127.0.0.1:1".into(),
-            trust_domain: DOMAIN.into(),
-            pki_int_mount: "pki-int".into(),
-            plane_key: PlaneKey::MlDsa87,
-            approle_mount: "maknae-egress-approle".into(),
-            role_id: "role-sentinel".into(),
-            credential: maknae_vault::EGRESS_SECRET_ID_CRED_NAME.into(),
-            ca_dir: dir.path().to_path_buf(),
-            keychain_dir: dir.path().to_path_buf(),
-        };
-        let client = PlaneClient::for_egress(&login, creds.path().to_str()).unwrap();
-        (dir, creds, Arc::new(client))
+    /// A client for `plane` whose issue socket no one answers.
+    fn unminted(rig: &Rig, plane: maknae_vault::Plane) -> Arc<PlaneClient> {
+        let subject = PlaneSubject::Fixed(plane);
+        let issuer = SocketIssuer::new(
+            std::path::PathBuf::from("/nonexistent/issue.sock"),
+            subject.clone(),
+            IdentityKey::generate().unwrap(),
+            ControlTrust::from_pin(&rig.int.pin(), maknae_vault::Crl::none()).unwrap(),
+            DOMAIN,
+        );
+        Arc::new(PlaneClient::with_source(subject, DOMAIN, Arc::new(issuer)).unwrap())
     }
 
     #[test]
@@ -1069,14 +1154,16 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let ended = |serving_fails: bool, stops: bool, unanswered_login: bool| {
-            let (_dir, _creds, client) = offline_client(&rig);
-            if unanswered_login {
-                assert!(rt.block_on(client.mint()).is_err());
+        let ended = |serving_fails: bool, stops: bool, holds_a_leaf: bool| {
+            let client = unminted(&rig, maknae_vault::Plane::Egress);
+            if holds_a_leaf {
+                client.install_identity_for_test(rig.int.leaf(
+                    &maknae_vault::Plane::Egress.uri_san(DOMAIN),
+                    PlaneKey::MlDsa87,
+                    None,
+                ));
             }
-            let said = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let journal = Arc::clone(&said);
-            let say: Say = Arc::new(move |l: &str| journal.lock().unwrap().push(l.to_string()));
+            let (say, said) = said();
             let serving = async move {
                 match serving_fails {
                     true => io::Error::other("sentinel-874-accept"),
@@ -1093,46 +1180,26 @@ mod tests {
             let said = said.lock().unwrap().clone();
             (code, said)
         };
-        let (code, said) = ended(true, true, true);
-        assert_eq!(code, 1, "a failure ready with a stop wins");
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert_eq!(said[0], "the control endpoint failed: sentinel-874-accept");
-        assert!(
-            said[1].starts_with("its Vault token was not revoked ("),
-            "{said:?}"
-        );
-        let (code, said) = ended(false, true, true);
-        assert_eq!(code, 0);
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(
-            said[0].starts_with("stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ("),
-            "{said:?}"
-        );
-        let (code, said) = ended(true, false, true);
-        assert_eq!(code, 1);
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert_eq!(said[0], "the control endpoint failed: sentinel-874-accept");
-        assert!(
-            said[1].starts_with("its Vault token was not revoked ("),
-            "{said:?}"
-        );
-        assert_eq!(
-            ended(false, true, false),
-            (
-                0,
-                vec![
-                    "stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked"
-                        .to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            ended(true, false, false),
+        let failed = || {
             (
                 1,
-                vec!["the control endpoint failed: sentinel-874-accept".to_string()]
+                vec!["the control endpoint failed: sentinel-874-accept".to_string()],
             )
+        };
+        assert_eq!(
+            ended(true, true, true),
+            failed(),
+            "a failure ready with a stop wins"
         );
+        assert_eq!(ended(true, false, false), failed());
+        let stopped = || {
+            (
+                0,
+                vec!["stopped by SIGTERM or SIGINT; the leaf is retired".to_string()],
+            )
+        };
+        assert_eq!(ended(false, true, true), stopped());
+        assert_eq!(ended(false, true, false), stopped());
         let (code, said) = ended(false, false, false);
         assert_eq!(code, 1);
         assert_eq!(said.len(), 1, "{said:?}");
@@ -1288,7 +1355,7 @@ mod tests {
     #[test]
     fn the_kernels_revoke_is_answered_by_this_endpoint() {
         let rig = Rig::new();
-        let (_dir, _creds, kernel) = offline_client(&rig);
+        let kernel = unminted(&rig, maknae_vault::Plane::Kernel);
         kernel.install_identity_for_test(rig.int.leaf(
             &maknae_vault::Plane::Kernel.uri_san(DOMAIN),
             PlaneKey::MlDsa87,
@@ -1344,7 +1411,7 @@ mod tests {
         use maknae_proto::desired::{CrlPart, StandingDown, StandingUp, State};
         use tokio::io::AsyncReadExt;
         let rig = Rig::new();
-        let (_dir, _creds, kernel) = offline_client(&rig);
+        let kernel = unminted(&rig, maknae_vault::Plane::Kernel);
         let leaf = rig.int.leaf(
             &maknae_vault::Plane::Kernel.uri_san(DOMAIN),
             PlaneKey::MlDsa87,
