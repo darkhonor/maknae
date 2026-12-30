@@ -775,7 +775,7 @@ impl Book {
     fn ack_upto(&self, conv: &Conversation) -> Option<u64> {
         let mut upto = self.acked;
         for (cursor, id) in &self.placed {
-            if conv.is_seen(*id) == Some(false) {
+            if !conv.was_seen(*id) {
                 break;
             }
             upto = Some(*cursor);
@@ -1395,6 +1395,17 @@ mod tests {
         let _ = run.op();
         run.answer(Ok(Answer::Tasks(vec![])));
         run
+    }
+
+    #[test]
+    fn a_report_is_not_acknowledged_against_a_store_that_never_held_it() {
+        let mut conv = Conversation::new(1 << 16, 64);
+        let mut book = Book::new(Standing::Enrolled, false);
+        book.next_op(0, &conv).unwrap();
+        book.done(reports(vec![report(1, 7, "done", None)]), 0, &mut conv);
+        let other = Conversation::new(1 << 16, 64);
+        assert!(!conv.is_empty() && other.is_empty());
+        assert_eq!(book.ack_upto(&other), None);
     }
 
     #[test]

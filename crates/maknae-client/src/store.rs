@@ -365,6 +365,12 @@ impl Conversation {
         self.entry(id).map(|e| e.seen)
     }
 
+    /// Whether the entry was seen. One no longer held was, because an unseen
+    /// report or close is never dropped; one this store never gave out was not.
+    pub(crate) fn was_seen(&self, id: EntryId) -> bool {
+        self.is_seen(id).unwrap_or(id.0 < self.next_id)
+    }
+
     /// The bytes of the entry's text; none for an id no entry has.
     pub fn text_len(&self, id: EntryId) -> usize {
         self.entry(id).map_or(0, |e| e.len)

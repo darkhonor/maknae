@@ -471,6 +471,39 @@
       {"run": {"ms": 60000}},
       {"run": {"ms": 3600000}},
       {"holds": [{"request": {"task": null, "text": "tidy the logs"}}, {"outcome_unknown": "submit"}]}
+    ]},
+    {"name": "a submit refused with its outcome unknown that the kernel did take is not sent again, and its report is shown", "room": null, "steps": [
+      {"act": {"submit": {"text": "tidy the logs"}}},
+      {"sends": {"submit": {"text": "tidy the logs"}}},
+      {"fails": "refused_outcome_unknown"},
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are tidy"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"request": {"task": null, "text": "tidy the logs"}}, {"outcome_unknown": "submit"}, {"report": {"task": 1, "text": "the logs are tidy"}}]}
+    ]},
+    {"name": "a submit unreachable and maybe sent that the kernel did take is not sent again, and its report is shown", "room": null, "steps": [
+      {"act": {"submit": {"text": "tidy the logs"}}},
+      {"sends": {"submit": {"text": "tidy the logs"}}},
+      {"fails": "unreachable_maybe_sent"},
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are tidy"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"request": {"task": null, "text": "tidy the logs"}}, {"outcome_unknown": "submit"}, {"report": {"task": 1, "text": "the logs are tidy"}}]}
+    ]},
+    {"name": "a submit answered unreadably that the kernel did take is not sent again, and its report is shown", "room": null, "steps": [
+      {"act": {"submit": {"text": "tidy the logs"}}},
+      {"sends": {"submit": {"text": "tidy the logs"}}},
+      {"fails": "unreadable"},
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are tidy"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"request": {"task": null, "text": "tidy the logs"}}, {"outcome_unknown": "submit"}, {"report": {"task": 1, "text": "the logs are tidy"}}]}
     ]}
   ]
 }

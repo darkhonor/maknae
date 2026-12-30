@@ -13,7 +13,7 @@ The runner plays the kernel and the person. It drives the client and checks what
 
 ## A file
 
-`{"rule": "<the file name without .json>", "cases": [{"name", "room", "steps"}]}`. Every case begins a new session: the person is enrolled with the agent, the clock is at 0, the kernel holds nothing and nothing is acknowledged. `room` is the number of UTF-8 bytes of text the conversation may hold, or `null` for plenty. A runner scales it to how its client counts: by 2 for UTF-16 code units, for example. Measured against a model client, a client may charge up to 380 bytes for each entry beyond its text and still pass. A runner chooses the client's own storage settings itself. The Rust runner stores text in 64-byte blocks, so ordinary texts span blocks.
+`{"rule": "<the file name without .json>", "cases": [{"name", "room", "steps"}]}`. Every case begins a new session: the person is enrolled with the agent, the clock is at 0, the kernel holds nothing and nothing is acknowledged. `room` is the number of UTF-8 bytes of text the conversation may hold, or `null` for plenty. A runner scales it to how its client counts: by 2 for UTF-16 code units, for example. A client may charge up to 380 bytes for each entry beyond its text and still pass if it counts exact bytes, or up to 250 if it stores text in 64-byte blocks (both measured). A runner chooses the client's own storage settings itself. The Rust runner stores text in 64-byte blocks, so ordinary texts span blocks.
 
 A `text` is a string, or `{"repeat": "...", "times": N}` for that string written N times over. Each `text` key may hold either form.
 
