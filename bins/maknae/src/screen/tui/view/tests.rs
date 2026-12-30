@@ -449,7 +449,7 @@ fn parts_that_do_not_fit_end_in_the_cut_mark_inside_their_columns() {
         (&["abcd", "e", "f"], 5, "  abcd…"),
         (&["abc", "defg", ""], 6, "  abcde…"),
         (&["abcdef"], 4, "  abc…"),
-        (&["abcd", "ef"], 4, "  ab…"),
+        (&["abcd", "ef"], 4, "  abc…"),
     ] {
         assert_eq!(placed(parts, width, false).0, want, "{parts:?} {width}");
     }
@@ -944,6 +944,7 @@ fn the_input_is_wrapped_again_only_when_its_text_or_width_changes() {
     f.editor.apply(&Key::Ctrl('c'));
     wraps(&mut f, 80, 1, "What are we working on?");
     f.editor.apply(&Key::Char('q'));
+    wraps(&mut f, 80, 1, "q");
     f.editor.apply(&Key::Ctrl('p'));
     wraps(&mut f, 80, 1, "first");
     f.editor.apply(&Key::Ctrl('n'));
@@ -1145,6 +1146,7 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
     ]);
     for (w, h) in sizes {
         let mut f = Fixture::new(TRUE);
+        f.facts.agent = "a".repeat(200);
         let (buf, _) = f.draw(w, h);
         let region = rule(&buf) + 1;
         let (top, _) = input_top(&buf);
@@ -1173,6 +1175,12 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
                 "{w}x{h}"
             );
             assert_eq!(cells(&buf, x + 14, y + 3, 7), "type", "{w}x{h}");
+            assert_eq!(row(&buf, y + 3).chars().last(), Some('…'), "{w}x{h}");
+            assert_eq!(
+                row(&buf, y + 3).chars().count(),
+                usize::from(cx + col),
+                "{w}x{h}"
+            );
         } else {
             let x = cx + (col - 65) / 2;
             let y = region + (height - 12) / 2;
@@ -1189,6 +1197,12 @@ fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
             let text_x = cx + (col - 48) / 2;
             assert_eq!(cells(&buf, text_x, y + 7, 48), TAGLINE, "{w}x{h}");
             assert_eq!(cells(&buf, text_x, y + 9, 7), "type", "{w}x{h}");
+            assert_eq!(row(&buf, y + 9).chars().last(), Some('…'), "{w}x{h}");
+            assert_eq!(
+                row(&buf, y + 9).chars().count(),
+                usize::from(cx + col),
+                "{w}x{h}"
+            );
             assert_eq!(cells(&buf, text_x, y + 11, 7), "/bye", "{w}x{h}");
         }
     }

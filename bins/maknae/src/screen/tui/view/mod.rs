@@ -497,21 +497,25 @@ impl Paint<'_, '_> {
     /// Places `parts` one after another from `x`; when they do not all fit, the
     /// row ends in [`CUT`] after the last that does.
     fn parts(&mut self, x: u16, y: u16, width: u16, parts: &[Part<'_>]) {
-        let fits = self.fit(parts, width).is_some();
         let last = parts.iter().rposition(|p| !p.text.is_empty());
         let mut used = 0;
         for (i, part) in parts.iter().enumerate().filter(|(_, p)| !p.text.is_empty()) {
             let left = width - used;
-            let room = if fits || Some(i) == last {
-                left
-            } else {
-                left.saturating_sub(1)
-            };
-            if room == 0 {
-                self.put(x + used, y, left, CUT.chars(), part.role);
+            if Some(i) != last
+                && self
+                    .cols(part.text.chars(), left.saturating_sub(1))
+                    .is_none()
+            {
+                self.put(
+                    x + used,
+                    y,
+                    left,
+                    part.text.chars().chain(CUT.chars()),
+                    part.role,
+                );
                 return;
             }
-            let placed = self.put(x + used, y, room, part.text.chars(), part.role);
+            let placed = self.put(x + used, y, left, part.text.chars(), part.role);
             used += placed.cols;
             if !placed.whole {
                 return;
