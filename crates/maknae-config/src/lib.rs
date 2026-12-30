@@ -247,9 +247,8 @@ pub use value::{canonical_json, Value};
 use builder::Builder;
 
 /// The sections `maknaed` reads from `maknae.yaml` and `config.d`.
-pub const DAEMON_SECTIONS: [&str; 12] = [
+pub const DAEMON_SECTIONS: [&str; 11] = [
     "lake",
-    "vault",
     "transport",
     "audit",
     "principal",
@@ -416,7 +415,7 @@ mod tests {
     fn daemon_sections_name_web() {
         assert!(DAEMON_SECTIONS.contains(&"web"));
         assert_eq!(WEB_SECTION, "web");
-        assert_eq!(DAEMON_SECTIONS.len(), 12);
+        assert_eq!(DAEMON_SECTIONS.len(), 11);
     }
 
     #[cfg(unix)]

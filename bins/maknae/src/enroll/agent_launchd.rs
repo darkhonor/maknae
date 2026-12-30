@@ -21,7 +21,7 @@ pub(crate) const TEMPLATE: &str =
 const NO_SUCH_SERVICE: i32 = 113;
 pub(crate) const UNLOAD_POLL: Duration = Duration::from_millis(500);
 /// The template's `ExitTimeOut` plus margin, held by a test.
-pub(crate) const UNLOAD_WAIT: Duration = Duration::from_secs(191);
+pub(crate) const UNLOAD_WAIT: Duration = Duration::from_secs(171);
 
 pub(crate) fn label(agent: &AgentId) -> String {
     format!("io.maknae.maknae-agentd.{}", agent.as_str())
@@ -468,7 +468,7 @@ mod tests {
             "/l/a&b<c/agentd.err"
         );
         let exit = run(&["-extract", "ExitTimeOut", "raw", "-o", "-"]);
-        assert_eq!(String::from_utf8(exit.stdout).unwrap().trim_end(), "181");
+        assert_eq!(String::from_utf8(exit.stdout).unwrap().trim_end(), "161");
         assert!(
             !run(&["-extract", "EnvironmentVariables", "raw", "-o", "-"])
                 .status

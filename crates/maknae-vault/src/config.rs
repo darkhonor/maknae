@@ -3,17 +3,12 @@
 //! charset-guarded to match the PKI role's own guard (a glob/slash would corrupt
 //! the plane URI-SAN or be rejected by Vault). All pure/fixture-testable (T1).
 use crate::VaultError;
-use maknae_config::{
-    load_config, Disclose, Document, Field, SectionSpec, Value, USER_AUTH_FIELDS, VAULT_FIELDS,
-};
-use maknae_crypto::plane_key::PlaneKey;
-use std::path::{Path, PathBuf};
+use maknae_config::{Disclose, Document, Field, Value, USER_AUTH_FIELDS, VAULT_FIELDS};
 
 /// The config section this client reads (the Terraform `vault` block: addr + mounts).
 /// Exposed so each process registers it in the SAME `load_config` call as every OTHER
-/// section it uses — the daemon (`core`+`lake`+`vault`+`transport`+`audit`) and the CLI
-/// (`core`+`vault`+`transport`) — instead of re-loading under a per-call registry that
-/// would reject the other sections with `UnknownSection` (the P1-A/P1-B fix).
+/// section it uses (the CLI: `core`+`vault`+`transport`) instead of re-loading under a
+/// per-call registry that would reject the other sections with `UnknownSection`.
 pub const VAULT_SECTION: &str = "vault";
 
 pub const DEFAULT_APPROLE_MOUNT: &str = "maknae-approle";
@@ -124,17 +119,12 @@ pub fn user_auth_from_value(user_auth: Option<&Value>) -> Result<UserAuth, Vault
 
 /// #210: the keys this section's parser reads — the closed vocabulary, held
 /// EQUAL to `VaultConfig`'s fields by a test below.
-pub(crate) const VAULT_KEYS: [&str; 10] = [
+pub(crate) const VAULT_KEYS: [&str; 5] = [
     "addr",
-    "approle_mount",
-    "pki_int_mount",
-    "runner_approle_path",
     "deployment_id",
-    "insecure_plaintext_secret_path",
     "user_auth",
     "kv_mount",
     "user_prefix",
-    "plane_key",
 ];
 
 /// Vault's own messages for a refused request. vaultrs's `Display` for `APIError` carries
@@ -188,22 +178,9 @@ fn chain_part(e: &(dyn std::error::Error + 'static)) -> String {
 pub struct VaultConfig {
     pub addr: String,
     pub deployment_id: String,
-    /// AppRole auth mount (Terraform `approle_path`); defaults to `maknae-approle`.
-    pub approle_mount: String,
-    /// Intermediate PKI mount (Terraform `int_mount_path`); defaults to `maknae-pki-int`.
-    pub pki_int_mount: String,
-    /// The tool runners' AppRole auth mount (`vault.runner_approle_path`).
-    pub runner_approle_path: String,
-    /// Operator-opted-in plaintext SecretID path (spec §5.1's last-resort daemon
-    /// source, `resolve_daemon_secret_source`'s third arm) — `None` unless the
-    /// deployment explicitly sets `vault.insecure_plaintext_secret_path`. Absent by
-    /// design: there is no default plaintext path, so a deployment that never opts
-    /// in has no plaintext fallback at all (fail closed).
-    pub insecure_plaintext_secret_path: Option<PathBuf>,
     pub user_auth: UserAuthConfig,
     pub kv_mount: Option<String>,
     pub user_prefix: Option<String>,
-    pub plane_key: PlaneKey,
 }
 
 impl Disclose for VaultConfig {
@@ -212,26 +189,16 @@ impl Disclose for VaultConfig {
         if let Some(Self {
             addr,
             deployment_id,
-            approle_mount,
-            pki_int_mount,
-            runner_approle_path,
-            insecure_plaintext_secret_path,
             user_auth,
             kv_mount,
             user_prefix,
-            plane_key,
         }) = None::<&Self>
         {
             let _: &&String = &addr;
             let _: &&String = &deployment_id;
-            let _: &&String = &approle_mount;
-            let _: &&String = &pki_int_mount;
-            let _: &&String = &runner_approle_path;
-            let _: &&Option<PathBuf> = &insecure_plaintext_secret_path;
             let _: &&UserAuthConfig = &user_auth;
             let _: &&Option<String> = &kv_mount;
             let _: &&Option<String> = &user_prefix;
-            let _: &&PlaneKey = &plane_key;
         }
         VAULT_FIELDS
     };
@@ -368,25 +335,10 @@ pub fn validate_vault_addr(addr: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Load `vault.addr` + `deployment_id` (from `core` first, else `vault`) from the
-/// config dir; validate both. Fail-closed on any absent/invalid field. Processes that
-/// also read other sections load the config ONCE and call
-/// [`vault_config_from_document`] on the shared document instead.
-pub fn load_vault_config(dir: &Path) -> Result<VaultConfig, VaultError> {
-    let doc = load_config(
-        dir,
-        &[SectionSpec {
-            name: VAULT_SECTION.to_string(),
-            required: true,
-        }],
-    )?;
-    vault_config_from_document(&doc)
-}
-
 /// Parse + validate the Vault settings out of an ALREADY-LOADED [`Document`]. This is
-/// the coherent-config seam (P1-A/P1-B): the daemon and CLI load their config once with
-/// EVERY section they use registered, then hand the parsed document here — so a
-/// realistic combined config (`core`+`vault`+`transport`+`audit`) is never re-loaded
+/// the coherent-config seam (P1-A/P1-B): the CLI loads its config once with
+/// EVERY section it uses registered, then hands the parsed document here — so a
+/// realistic combined config (`core`+`vault`+`transport`) is never re-loaded
 /// under a `vault`-only registry that would reject `transport`/`audit` as
 /// `UnknownSection`. A `vault` section absent from the document is `MissingKey("vault")`
 /// (fail-closed) — the registry's required/optional flag is the caller's concern.
@@ -411,29 +363,6 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
         .ok_or(VaultError::MissingKey("deployment_id"))?
         .to_string();
     validate_deployment_id(&deployment_id)?;
-    // Mount paths are OPTIONAL — absent keys fall back to the Terraform-default mounts.
-    // Shape-checked like the deputy's (#240b self-review): `auth/maknae-approle`
-    // — the spelling `vault write` needs — composes to /auth/auth/… and would
-    // otherwise fail the daemon's login as an opaque 404 rather than here.
-    let approle_mount = get_str(vault, "approle_mount")
-        .unwrap_or(DEFAULT_APPROLE_MOUNT)
-        .to_string();
-    maknae_config::mount_path_is_acceptable(&approle_mount)
-        .map_err(|why| VaultError::InvalidMount(format!("vault.approle_mount {why}")))?;
-    let pki_int_mount = get_str(vault, "pki_int_mount")
-        .unwrap_or(DEFAULT_PKI_INT_MOUNT)
-        .to_string();
-    maknae_config::mount_path_is_acceptable(&pki_int_mount)
-        .map_err(|why| VaultError::InvalidMount(format!("vault.pki_int_mount {why}")))?;
-    let runner_approle_path = get_str(vault, "runner_approle_path")
-        .unwrap_or(DEFAULT_RUNNER_APPROLE_MOUNT)
-        .to_string();
-    maknae_config::mount_path_is_acceptable(&runner_approle_path)
-        .map_err(|why| VaultError::InvalidMount(format!("vault.runner_approle_path {why}")))?;
-    // Optional — absent (or non-string, since get_str only matches Value::Str) means
-    // None, i.e. no plaintext fallback source at all (fail-closed default).
-    let insecure_plaintext_secret_path =
-        get_str(vault, "insecure_plaintext_secret_path").map(PathBuf::from);
     let user_auth = UserAuthConfig::from(&user_auth_from_value(get_value(vault, "user_auth"))?);
     let kv_mount = kv_location(
         vault,
@@ -447,29 +376,12 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
         "vault.user_prefix",
         VaultError::InvalidKeyVaultPath,
     )?;
-    let plane_key = match get_value(vault, "plane_key") {
-        None => PlaneKey::MlDsa87,
-        Some(Value::Str(s)) => {
-            PlaneKey::parse(s).ok_or_else(|| VaultError::InvalidPlaneKey(s.clone()))?
-        }
-        Some(_) => {
-            return Err(VaultError::ConfigShape {
-                key: "vault.plane_key",
-                want: "a string",
-            })
-        }
-    };
     Ok(VaultConfig {
         addr,
         deployment_id,
-        approle_mount,
-        pki_int_mount,
-        runner_approle_path,
-        insecure_plaintext_secret_path,
         user_auth,
         kv_mount,
         user_prefix,
-        plane_key,
     })
 }
 
@@ -477,25 +389,8 @@ pub fn vault_config_from_document(doc: &Document) -> Result<VaultConfig, VaultEr
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
-
-    fn plane_key_of(extra: &str) -> Result<VaultConfig, VaultError> {
-        let tag: String = extra.chars().filter(char::is_ascii_alphanumeric).collect();
-        let d = TempDir::new(&format!("pk-{tag}"));
-        d.write(
-            "maknae.yaml",
-            &format!("core:\n  deployment_id: d\nvault:\n  addr: https://v.example:8200\n{extra}"),
-        );
-        load_vault_config(&d.0)
-    }
-
-    #[test]
-    fn plane_key_parses_each_value_and_defaults_to_ml_dsa_87() {
-        assert_eq!(plane_key_of("").unwrap().plane_key, PlaneKey::MlDsa87);
-        for k in PlaneKey::ALL {
-            let cfg = plane_key_of(&format!("  plane_key: {}\n", k.as_str())).unwrap();
-            assert_eq!(cfg.plane_key, k);
-        }
-    }
+    use maknae_config::{load_config, SectionSpec};
+    use std::path::Path;
 
     #[test]
     fn vault_error_text_reads_the_messages_vaultrs_display_drops() {
@@ -559,47 +454,6 @@ mod tests {
             text,
             "An error occurred with the request: Error parsing HTTP response"
         );
-    }
-
-    #[test]
-    fn the_ecdsa_and_short_names_are_refused_naming_only_ml_dsa_87() {
-        for old in ["p384", "p521", "ecdsa-p384-sha384", "ecdsa-p521-sha512"] {
-            match plane_key_of(&format!("  plane_key: {old}\n")) {
-                Err(e @ VaultError::InvalidPlaneKey(_)) => {
-                    let m = e.to_string();
-                    assert!(
-                        m.ends_with("is not one of ml-dsa-87")
-                            && !m.contains("is not one of ecdsa"),
-                        "{m}"
-                    );
-                }
-                other => panic!(
-                    "{old} must be refused, got {:?}",
-                    other.map(|c| c.plane_key)
-                ),
-            }
-        }
-    }
-
-    #[test]
-    fn plane_key_refuses_an_unknown_or_non_string_value() {
-        match plane_key_of("  plane_key: p256\n") {
-            Err(e @ VaultError::InvalidPlaneKey(_)) => {
-                let m = e.to_string();
-                assert!(
-                    m.contains("p256") && m.ends_with("is not one of ml-dsa-87"),
-                    "{m}"
-                );
-            }
-            other => panic!("expected InvalidPlaneKey, got {:?}", other.err()),
-        }
-        assert!(matches!(
-            plane_key_of("  plane_key: 7\n"),
-            Err(VaultError::ConfigShape {
-                key: "vault.plane_key",
-                ..
-            })
-        ));
     }
 
     #[test]
@@ -677,7 +531,7 @@ mod tests {
         }
     }
 
-    // ---- load_vault_config fixture tests (tempdir) --------------------------
+    // ---- loaded-config fixture tests (tempdir) --------------------------
 
     use std::os::unix::fs::PermissionsExt;
 
@@ -708,6 +562,17 @@ mod tests {
         }
     }
 
+    fn load(dir: &Path) -> Result<VaultConfig, VaultError> {
+        let doc = load_config(
+            dir,
+            &[SectionSpec {
+                name: VAULT_SECTION.to_string(),
+                required: true,
+            }],
+        )?;
+        vault_config_from_document(&doc)
+    }
+
     #[test]
     fn loads_addr_and_deployment_id_from_core() {
         let d = TempDir::new("core");
@@ -715,129 +580,9 @@ mod tests {
             "maknae.yaml",
             "vault:\n  addr: https://v.example:8200\ncore:\n  deployment_id: dev-01\n",
         );
-        let c = load_vault_config(&d.0).unwrap();
+        let c = load(&d.0).unwrap();
         assert_eq!(c.addr, "https://v.example:8200");
         assert_eq!(c.deployment_id, "dev-01");
-        // Absent mount keys → Terraform-default mounts.
-        assert_eq!(c.approle_mount, DEFAULT_APPROLE_MOUNT);
-        assert_eq!(c.pki_int_mount, DEFAULT_PKI_INT_MOUNT);
-    }
-
-    /// #240b: the daemon's mounts get the same shape check as the deputy's,
-    /// and the refusal names the KEY — round 6 of self-review found the
-    /// first version rendering as "invalid vault.addr: …" for a mount.
-    #[test]
-    fn a_malformed_or_auth_prefixed_mount_is_refused_naming_its_own_key() {
-        let d = TempDir::new("badmounts");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  approle_mount: auth/maknae-approle\ncore:\n  deployment_id: dev-01\n",
-        );
-        let e = match load_vault_config(&d.0) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("this mount must be refused"),
-        };
-        assert!(
-            e.starts_with("invalid Vault mount: vault.approle_mount starts with 'auth'"),
-            "{e}"
-        );
-        assert!(!e.contains("vault.addr"), "{e}");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  pki_int_mount: /x\ncore:\n  deployment_id: dev-01\n",
-        );
-        let e = match load_vault_config(&d.0) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("this mount must be refused"),
-        };
-        assert!(
-            e.starts_with("invalid Vault mount: vault.pki_int_mount must not start with '/'"),
-            "{e}"
-        );
-    }
-
-    #[test]
-    fn the_runner_approle_mount_defaults_overrides_and_is_shape_checked() {
-        let d = TempDir::new("runner-mount");
-        let yaml = |extra: &str| {
-            format!(
-                "vault:\n  addr: https://v.example:8200\n{extra}core:\n  deployment_id: dev-01\n"
-            )
-        };
-        d.write("maknae.yaml", &yaml(""));
-        let c = load_vault_config(&d.0).unwrap();
-        assert_eq!(c.runner_approle_path, DEFAULT_RUNNER_APPROLE_MOUNT);
-        assert_eq!(DEFAULT_RUNNER_APPROLE_MOUNT, "maknae-runner-approle");
-        d.write("maknae.yaml", &yaml("  runner_approle_path: alt-runner\n"));
-        assert_eq!(
-            load_vault_config(&d.0).unwrap().runner_approle_path,
-            "alt-runner"
-        );
-        d.write(
-            "maknae.yaml",
-            &yaml("  runner_approle_path: auth/alt-runner\n"),
-        );
-        let e = match load_vault_config(&d.0) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("this mount must be refused"),
-        };
-        assert!(e.contains("vault.runner_approle_path"), "{e}");
-    }
-
-    #[test]
-    fn mount_paths_honor_overrides() {
-        let d = TempDir::new("mounts");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  approle_mount: alt-approle\n  \
-             pki_int_mount: alt-pki-int\ncore:\n  deployment_id: dev-01\n",
-        );
-        let c = load_vault_config(&d.0).unwrap();
-        assert_eq!(c.approle_mount, "alt-approle");
-        assert_eq!(c.pki_int_mount, "alt-pki-int");
-    }
-
-    #[test]
-    fn insecure_plaintext_secret_path_absent_by_default() {
-        let d = TempDir::new("noplain");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\ncore:\n  deployment_id: dev-01\n",
-        );
-        let c = load_vault_config(&d.0).unwrap();
-        assert_eq!(c.insecure_plaintext_secret_path, None);
-    }
-
-    #[test]
-    fn insecure_plaintext_secret_path_parses_when_present() {
-        let d = TempDir::new("plainpresent");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  \
-             insecure_plaintext_secret_path: /etc/maknaed/secret-id\n\
-             core:\n  deployment_id: dev-01\n",
-        );
-        let c = load_vault_config(&d.0).unwrap();
-        assert_eq!(
-            c.insecure_plaintext_secret_path,
-            Some(PathBuf::from("/etc/maknaed/secret-id"))
-        );
-    }
-
-    #[test]
-    fn insecure_plaintext_secret_path_wrong_type_is_none() {
-        // get_str only matches Value::Str — a non-string value (e.g. a nested map)
-        // is treated as absent rather than a parse error (mirrors get_str's other
-        // callers: an int mount-path value falls back to the default, not an Err).
-        let d = TempDir::new("plainwrongtype");
-        d.write(
-            "maknae.yaml",
-            "vault:\n  addr: https://v.example:8200\n  \
-             insecure_plaintext_secret_path:\n    nested: true\n\
-             core:\n  deployment_id: dev-01\n",
-        );
-        let c = load_vault_config(&d.0).unwrap();
-        assert_eq!(c.insecure_plaintext_secret_path, None);
     }
 
     #[test]
@@ -847,7 +592,7 @@ mod tests {
             "maknae.yaml",
             "vault:\n  addr: https://v.example:8200\n  deployment_id: dev-02\n",
         );
-        assert_eq!(load_vault_config(&d.0).unwrap().deployment_id, "dev-02");
+        assert_eq!(load(&d.0).unwrap().deployment_id, "dev-02");
     }
 
     #[test]
@@ -855,7 +600,7 @@ mod tests {
         let d = TempDir::new("noaddr");
         d.write("maknae.yaml", "vault:\n  deployment_id: dev-01\n");
         assert!(matches!(
-            load_vault_config(&d.0),
+            load(&d.0),
             Err(VaultError::MissingKey("vault.addr"))
         ));
     }
@@ -865,7 +610,7 @@ mod tests {
         let d = TempDir::new("noid");
         d.write("maknae.yaml", "vault:\n  addr: https://v.example:8200\n");
         assert!(matches!(
-            load_vault_config(&d.0),
+            load(&d.0),
             Err(VaultError::MissingKey("deployment_id"))
         ));
     }
@@ -878,7 +623,7 @@ mod tests {
             "vault:\n  addr: https://v.example:8200\n  deployment_id: \"*\"\n",
         );
         assert!(matches!(
-            load_vault_config(&d.0),
+            load(&d.0),
             Err(VaultError::InvalidDeploymentId(_))
         ));
     }
@@ -988,6 +733,36 @@ mod tests {
             }
             Err(e) => panic!("expected Err(Config(UnknownKey)), got Err({e:?})"),
             Ok(_) => panic!("expected Err(Config(UnknownKey)), got Ok — the typo was IGNORED"),
+        }
+    }
+
+    #[test]
+    fn a_vault_section_naming_a_pki_mount_or_a_plane_key_is_refused_as_unknown() {
+        for (key, value) in [
+            ("pki_int_mount", "maknae-pki-int"),
+            ("plane_key", "ml-dsa-87"),
+            ("approle_mount", "maknae-approle"),
+            ("runner_approle_path", "maknae-runner-approle"),
+            ("insecure_plaintext_secret_path", "/etc/maknae/secret-id"),
+        ] {
+            let d = TempDir::new(&format!("removed-{key}"));
+            d.write(
+                "maknae.yaml",
+                &format!(
+                    "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  {key}: {value}\n"
+                ),
+            );
+            match load(&d.0) {
+                Err(VaultError::Config(maknae_config::ConfigError::UnknownKey {
+                    section,
+                    key: refused,
+                })) => {
+                    assert_eq!(section, VAULT_SECTION);
+                    assert_eq!(refused, key);
+                }
+                Err(e) => panic!("{key}: expected Err(Config(UnknownKey)), got Err({e:?})"),
+                Ok(_) => panic!("{key}: expected Err(Config(UnknownKey)), got Ok"),
+            }
         }
     }
 
@@ -1164,7 +939,7 @@ mod tests {
             "maknae.yaml",
             "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n",
         );
-        let c = load_vault_config(&d.0).unwrap();
+        let c = load(&d.0).unwrap();
         assert_eq!(
             c.user_auth,
             UserAuthConfig {
@@ -1182,7 +957,7 @@ mod tests {
             "maknae.yaml",
             "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: corp-userpass\n",
         );
-        let c = load_vault_config(&d.0).unwrap();
+        let c = load(&d.0).unwrap();
         assert_eq!(c.user_auth.mount, "corp-userpass");
         assert_eq!(c.user_auth.resolve().unwrap().mount(), "corp-userpass");
     }
@@ -1204,7 +979,7 @@ mod tests {
                 "maknae.yaml",
                 &format!("core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n{block}"),
             );
-            got.push(match load_vault_config(&d.0) {
+            got.push(match load(&d.0) {
                 Err(VaultError::UnknownUserAuth(t)) => format!("unknown {t}"),
                 Err(VaultError::InvalidMount(m)) => m,
                 Err(VaultError::ConfigShape { key, want }) => format!("{key} {want}"),
@@ -1255,7 +1030,7 @@ mod tests {
             "maknae.yaml",
             "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n",
         );
-        let c = load_vault_config(&d.0).unwrap();
+        let c = load(&d.0).unwrap();
         assert_eq!(c.kv_mount, None);
         assert_eq!(c.user_prefix, None);
         let d = TempDir::new("kvloc-present");
@@ -1263,7 +1038,7 @@ mod tests {
             "maknae.yaml",
             "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n  kv_mount: maknae-kv\n  user_prefix: maknae/users\n",
         );
-        let c = load_vault_config(&d.0).unwrap();
+        let c = load(&d.0).unwrap();
         assert_eq!(c.kv_mount.as_deref(), Some("maknae-kv"));
         assert_eq!(c.user_prefix.as_deref(), Some("maknae/users"));
     }
@@ -1319,7 +1094,7 @@ mod tests {
                     "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\n{block}"
                 ),
             );
-            match load_vault_config(&d.0) {
+            match load(&d.0) {
                 Err(e) => assert!(e.to_string().starts_with(&want), "{tag}: {e}"),
                 Ok(_) => panic!("{tag}: accepted"),
             }
@@ -1332,7 +1107,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            load_vault_config(&d.0).unwrap().user_prefix.as_deref(),
+            load(&d.0).unwrap().user_prefix.as_deref(),
             Some(at.as_str())
         );
     }

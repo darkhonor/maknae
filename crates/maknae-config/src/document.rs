@@ -185,11 +185,8 @@ impl Document {
             //
             // An earlier version checked absence first and claimed parity with
             // `render`. It did not have it: folding a suppressed path with
-            // `None` -- say `vault.insecure_plaintext_secret_path`, an
-            // `Option<PathBuf>` sitting one line from the two mounts that ARE
-            // folded -- would have emitted the SUPPRESSED KEY as `<not set>` on
-            // every correctly-enrolled host, and omitted it on a
-            // plaintext-enrolled one. That is round 2's leak with the polarity
+            // `None` would have emitted the SUPPRESSED KEY as `<not set>` on
+            // every host that does not set it, and omitted it on one that does. That is round 2's leak with the polarity
             // inverted: the posture disclosed by absence instead of presence.
             if classify(section, path, &DISCLOSABLE) == Disclosure::Omit {
                 continue;
@@ -228,8 +225,7 @@ impl Document {
 /// > **Corrected in place 2026-09-01.** This doc previously read "Says THAT the
 /// > setting is configured, never what it is" as an unqualified statement, and
 /// > that is **true of a value and false of a key**. Where a field's mere
-/// > EXISTENCE is the disclosure -- `vault.insecure_plaintext_secret_path`,
-/// > `core.handling.*` -- masking is not enough and the path belongs on
+/// > EXISTENCE is the disclosure -- `core.handling.*`, `audit.au3_1` -- masking is not enough and the path belongs on
 /// > [`SUPPRESSED`], which omits it entirely. The correction was first written
 /// > on `SUPPRESSED` instead of here, which left the wrong claim on the item a
 /// > reader actually hovers when deciding MASK-vs-SUPPRESSED for a new field --
@@ -256,7 +252,6 @@ pub const NOT_SET: &str = "<not set>";
 /// omission covers every path beneath it.
 const SURFACE: &[Field] = &[
     Field::Nested("core", Decision::Mask, CORE_FIELDS),
-    Field::Nested("vault", Decision::Mask, VAULT_FIELDS),
     Field::Nested("audit", Decision::Mask, crate::AuditConfig::FIELDS),
     Field::Nested("principal", Decision::Mask, crate::Principal::FIELDS),
     Field::Nested(
@@ -305,12 +300,6 @@ pub const VAULT_FIELDS: &[Field] = &[
     Field::Leaf("addr", Decision::Disclose),
     // The supported fallback spelling of core.deployment_id.
     Field::Leaf("deployment_id", Decision::Disclose),
-    // Mount names, never a credential.
-    Field::Leaf("approle_mount", Decision::Disclose),
-    Field::Leaf("pki_int_mount", Decision::Disclose),
-    Field::Leaf("runner_approle_path", Decision::Disclose),
-    // Presence says this host keeps an AppRole SecretID in plaintext on disk.
-    Field::Leaf("insecure_plaintext_secret_path", Decision::Omit),
     // The user authentication block: a method type and a mount name, never a credential.
     Field::Nested("user_auth", Decision::Disclose, USER_AUTH_FIELDS),
     // The KV mount user keys live in; a mount name, never a credential, and already
@@ -319,8 +308,6 @@ pub const VAULT_FIELDS: &[Field] = &[
     // Where each user's keys sit below the mount; a layout prefix, never a credential, and
     // already world-readable in egress-bounds.yaml.
     Field::Leaf("user_prefix", Decision::Disclose),
-    // The plane identity key algorithm name, never a credential.
-    Field::Leaf("plane_key", Decision::Disclose),
 ];
 
 /// The `vault.user_auth` block's table, for `maknae-vault`'s `UserAuthConfig`.
@@ -653,18 +640,6 @@ fn render(disclosable: &[&str], section: &str, path: &str, v: &Value) -> String 
 pub struct ResolvedSettings<'a> {
     pub transport: &'a crate::TransportConfig,
     pub audit: &'a crate::AuditConfig,
-    /// `None` means "resolved to nothing" and renders [`NOT_SET`]. It does NOT
-    /// mean "the vault config failed to resolve" — `vault_config_from_document`
-    /// defaults both mounts, and the caller has already `?`'d it before this
-    /// point, so an unresolvable config never reaches here. Passing `None` for
-    /// a field the daemon is actually defaulting would report `<not set>` for a
-    /// mount in active use, which is the MASK/NOT_SET conflation inverted.
-    pub vault_approle_mount: Option<String>,
-    pub vault_pki_int_mount: Option<String>,
-    pub vault_runner_approle_path: Option<String>,
-    pub vault_user_auth_type: Option<String>,
-    pub vault_user_auth_mount: Option<String>,
-    pub vault_plane_key: Option<String>,
     /// The `egress` section as resolved (#240): both keys default, so both are
     /// always present here.
     pub egress: &'a crate::EgressConfig,
@@ -695,18 +670,6 @@ pub fn effective_view(
             // so a masked rendering here would claim an external offload
             // endpoint exists on every deployment that has none.
             ("siem", r.audit.siem.clone()),
-        ],
-    );
-    Document::merge_resolved(
-        &mut v,
-        "vault",
-        &[
-            ("approle_mount", r.vault_approle_mount.clone()),
-            ("pki_int_mount", r.vault_pki_int_mount.clone()),
-            ("runner_approle_path", r.vault_runner_approle_path.clone()),
-            ("user_auth.type", r.vault_user_auth_type.clone()),
-            ("user_auth.mount", r.vault_user_auth_mount.clone()),
-            ("plane_key", r.vault_plane_key.clone()),
         ],
     );
     Document::merge_resolved(
@@ -990,51 +953,42 @@ mod tests {
     }
 
     /// A key whose EXISTENCE is the disclosure is omitted, not masked.
-    ///
-    /// `vault.insecure_plaintext_secret_path` appears only on a host enrolled
-    /// with `--insecure-plaintext-secret`. Masking its value while showing its
-    /// key would still tell a reader this host keeps an AppRole SecretID in
-    /// plaintext on disk -- a secret LOCATION, which the allowlist's own bar
-    /// forbids disclosing.
     #[test]
     fn a_suppressed_key_is_omitted_entirely_not_masked() {
         let d = doc(vec![(
-            "vault",
+            "audit",
             map(vec![
-                ("addr", Value::Str("https://v:8200".into())),
                 (
-                    "insecure_plaintext_secret_path",
-                    Value::Str("/etc/maknaed/secret-id".into()),
+                    "jsonl_path",
+                    Value::Str("/var/log/maknae/audit.jsonl".into()),
                 ),
+                ("au3_1", Value::Str("SENTINEL-scif".into())),
             ]),
         )]);
         let v = d.disclosable_view();
         assert!(
-            !v["vault"].contains_key("insecure_plaintext_secret_path"),
+            !v["audit"].contains_key("au3_1"),
             "the KEY must not appear at all, masked or otherwise: {v:?}"
         );
         assert!(
-            !format!("{v:?}").contains("secret-id"),
+            !format!("{v:?}").contains("SENTINEL-scif"),
             "and certainly not its value: {v:?}"
         );
         // The rest of the section is unaffected -- suppression is per-path.
-        assert!(v["vault"].contains_key("addr"), "{v:?}");
+        assert!(v["audit"].contains_key("jsonl_path"), "{v:?}");
     }
 
     /// Suppression beats disclosure, so a later edit that lists a suppressed
     /// path on the allowlist cannot re-open it by accident.
     #[test]
     fn suppression_wins_over_an_allowlist_entry_for_the_same_path() {
-        let allow: &[&str] = &["vault.insecure_plaintext_secret_path"];
+        let allow: &[&str] = &["audit.au3_1"];
         let mut out = BTreeMap::new();
         flatten(
             allow,
-            "vault",
+            "audit",
             "",
-            &map(vec![(
-                "insecure_plaintext_secret_path",
-                Value::Str("/etc/maknaed/secret-id".into()),
-            )]),
+            &map(vec![("au3_1", Value::Str("SENTINEL-scif".into()))]),
             &mut out,
         );
         assert!(
@@ -1120,12 +1074,6 @@ mod tests {
             &ResolvedSettings {
                 transport: &transport,
                 audit: &audit,
-                vault_approle_mount: None,
-                vault_pki_int_mount: None,
-                vault_runner_approle_path: None,
-                vault_user_auth_type: None,
-                vault_user_auth_mount: None,
-                vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
                 proxy: &proxy_cfg(),
             },
@@ -1146,12 +1094,6 @@ mod tests {
             &ResolvedSettings {
                 transport: &transport,
                 audit: &audit_set,
-                vault_approle_mount: None,
-                vault_pki_int_mount: None,
-                vault_runner_approle_path: None,
-                vault_user_auth_type: None,
-                vault_user_auth_mount: None,
-                vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
                 proxy: &proxy_cfg(),
             },
@@ -1177,24 +1119,12 @@ mod tests {
             &ResolvedSettings {
                 transport: &transport,
                 audit: &audit,
-                vault_approle_mount: Some("maknae-approle".into()),
-                vault_pki_int_mount: Some("maknae-pki-int".into()),
-                vault_runner_approle_path: Some("maknae-runner-approle".into()),
-                vault_user_auth_type: Some("userpass".into()),
-                vault_user_auth_mount: Some("maknae-userpass".into()),
-                vault_plane_key: Some("ml-dsa-87".into()),
                 egress: &crate::EgressConfig::default(),
                 proxy: &proxy_cfg(),
             },
         );
         assert_eq!(v["transport"]["prompt_max_bytes"], "1048576");
         assert_eq!(v["audit"]["jsonl_path"], "/var/log/maknae/audit.jsonl");
-        assert_eq!(v["vault"]["approle_mount"], "maknae-approle");
-        assert_eq!(v["vault"]["pki_int_mount"], "maknae-pki-int");
-        assert_eq!(v["vault"]["runner_approle_path"], "maknae-runner-approle");
-        assert_eq!(v["vault"]["plane_key"], "ml-dsa-87");
-        assert_eq!(v["vault"]["user_auth.type"], "userpass");
-        assert_eq!(v["vault"]["user_auth.mount"], "maknae-userpass");
         // #240: the egress fold is asserted, not just passed — deleting the
         // merge passed every other test.
         assert_eq!(v["egress"]["socket_path"], "/run/maknae-egress/egress.sock");
@@ -1244,12 +1174,6 @@ mod tests {
             &ResolvedSettings {
                 transport: &crate::TransportConfig::default(),
                 audit: &audit,
-                vault_approle_mount: None,
-                vault_pki_int_mount: None,
-                vault_runner_approle_path: None,
-                vault_user_auth_type: None,
-                vault_user_auth_mount: None,
-                vault_plane_key: None,
                 egress: &egress,
                 proxy: &proxy_cfg(),
             },
@@ -1272,12 +1196,6 @@ mod tests {
             &ResolvedSettings {
                 transport: &transport,
                 audit: &audit,
-                vault_approle_mount: None,
-                vault_pki_int_mount: None,
-                vault_runner_approle_path: None,
-                vault_user_auth_type: None,
-                vault_user_auth_mount: None,
-                vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
                 proxy: &proxy_cfg(),
             },
@@ -1288,23 +1206,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_user_auth_block_is_shown_in_the_clear() {
-        let d = doc(vec![(
-            "vault",
-            map(vec![(
-                "user_auth",
-                map(vec![
-                    ("type", Value::Str("userpass".into())),
-                    ("mount", Value::Str("corp-userpass".into())),
-                ]),
-            )]),
-        )]);
-        let v = d.disclosable_view();
-        assert_eq!(v["vault"]["user_auth.type"], "userpass");
-        assert_eq!(v["vault"]["user_auth.mount"], "corp-userpass");
-    }
-
     /// A suppressed path stays suppressed on the RESOLVED lane too. Without
     /// this, `merge_resolved`'s `Omit` arm is the one insertion site of three
     /// that suppression reaches only in theory.
@@ -1313,18 +1214,15 @@ mod tests {
         let mut v: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         Document::merge_resolved(
             &mut v,
-            "vault",
+            "audit",
             &[
-                ("addr", Some("https://v:8200".into())),
-                (
-                    "insecure_plaintext_secret_path",
-                    Some("/etc/maknaed/secret-id".into()),
-                ),
+                ("jsonl_path", Some("/var/log/maknae/audit.jsonl".into())),
+                ("au3_1", Some("SENTINEL-scif".into())),
             ],
         );
-        assert!(v["vault"].contains_key("addr"));
+        assert!(v["audit"].contains_key("jsonl_path"));
         assert!(
-            !v["vault"].contains_key("insecure_plaintext_secret_path"),
+            !v["audit"].contains_key("au3_1"),
             "suppression must hold on the resolved lane too: {v:?}"
         );
     }
@@ -1332,26 +1230,26 @@ mod tests {
     /// Folding a SUPPRESSED path with `None` must still omit it. The absence
     /// path is a second insertion site inside `merge_resolved`, and an earlier
     /// ordering checked absence first -- which would have emitted the
-    /// suppressed KEY as `<not set>` on every host that does NOT have the
-    /// plaintext secret, and omitted it on every host that does. Round 2's leak
+    /// suppressed KEY as `<not set>` on every host that does NOT set it, and
+    /// omitted it on every host that does. Round 2's leak
     /// with the polarity inverted: the posture disclosed by absence.
     #[test]
     fn merge_resolved_omits_a_suppressed_path_even_when_it_resolves_to_nothing() {
         let mut v: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         Document::merge_resolved(
             &mut v,
-            "vault",
+            "audit",
             &[
-                ("addr", Some("https://v:8200".into())),
-                ("insecure_plaintext_secret_path", None),
+                ("jsonl_path", Some("/var/log/maknae/audit.jsonl".into())),
+                ("au3_1", None),
             ],
         );
         assert!(
-            !v["vault"].contains_key("insecure_plaintext_secret_path"),
+            !v["audit"].contains_key("au3_1"),
             "a suppressed path must be omitted whether it resolves to a value or \
              to nothing -- otherwise its ABSENCE becomes the disclosure: {v:?}"
         );
-        assert!(v["vault"].contains_key("addr"), "{v:?}");
+        assert!(v["audit"].contains_key("jsonl_path"), "{v:?}");
     }
 
     /// A fold whose every field is suppressed leaves NO section behind. The
@@ -1361,16 +1259,9 @@ mod tests {
     #[test]
     fn merge_resolved_leaves_no_empty_section_when_every_field_is_suppressed() {
         let mut v: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        Document::merge_resolved(
-            &mut v,
-            "vault",
-            &[(
-                "insecure_plaintext_secret_path",
-                Some("/etc/maknaed/secret-id".into()),
-            )],
-        );
+        Document::merge_resolved(&mut v, "audit", &[("au3_1", Some("SENTINEL-scif".into()))]);
         assert!(
-            !v.contains_key("vault"),
+            !v.contains_key("audit"),
             "an all-suppressed fold must leave nothing -- an empty section is \
              itself the presence bit: {v:?}"
         );
@@ -1703,20 +1594,6 @@ mod tests {
     }
 
     #[test]
-    fn the_user_key_location_is_shown_in_the_clear() {
-        let d = doc(vec![(
-            "vault",
-            map(vec![
-                ("kv_mount", Value::Str("maknae-kv".into())),
-                ("user_prefix", Value::Str("maknae/users".into())),
-            ]),
-        )]);
-        let v = d.disclosable_view();
-        assert_eq!(v["vault"]["kv_mount"], "maknae-kv");
-        assert_eq!(v["vault"]["user_prefix"], "maknae/users");
-    }
-
-    #[test]
     fn the_providers_section_discloses_each_entry_and_each_model() {
         let entry = |name: &str, models: &[&str]| {
             map(vec![
@@ -1822,8 +1699,8 @@ mod tests {
     fn baseline_change_lines_render_through_the_config_show_classifier() {
         let old = bdoc(&[
             (
-                "vault",
-                r#"{"addr":"https://a:8200","approle_mount":"approle"}"#,
+                "audit",
+                r#"{"jsonl_path":"/var/log/a.jsonl","readers":["vector"]}"#,
             ),
             (
                 "core",
@@ -1832,8 +1709,8 @@ mod tests {
         ]);
         let new = bdoc(&[
             (
-                "vault",
-                r#"{"addr":"https://b:8200","approle_mount":"approle","insecure_plaintext_secret_path":"/x","token_ttl":"1h"}"#,
+                "audit",
+                r#"{"au3_1":{"enclave":"SCIF"},"jsonl_path":"/var/log/b.jsonl","readers":["vector"],"token_ttl":"1h"}"#,
             ),
             (
                 "core",
@@ -1843,11 +1720,11 @@ mod tests {
         ]);
         let lines = baseline_change_lines(&old, &new);
         assert!(
-            lines.contains(&"vault.addr: https://a:8200 -> https://b:8200".to_string()),
+            lines.contains(&"audit.jsonl_path: /var/log/a.jsonl -> /var/log/b.jsonl".to_string()),
             "{lines:?}"
         );
         assert!(
-            lines.contains(&format!("vault.token_ttl: {ABSENT} -> {MASK}")),
+            lines.contains(&format!("audit.token_ttl: {ABSENT} -> {MASK}")),
             "{lines:?}"
         );
         assert_eq!(
@@ -1857,7 +1734,8 @@ mod tests {
         );
         assert!(
             !lines.iter().any(|l| l.contains("handling")
-                || l.contains("insecure_plaintext")
+                || l.contains("au3_1")
+                || l.contains("SCIF")
                 || l.contains("SECRET")
                 || l.contains("UNCLASSIFIED")),
             "{lines:?}"
@@ -1867,16 +1745,16 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            !lines.iter().any(|l| l.contains("approle_mount")),
+            !lines.iter().any(|l| l.contains("readers")),
             "an unchanged leaf is not listed: {lines:?}"
         );
         assert_eq!(
             lines,
             vec![
+                "audit.jsonl_path: /var/log/a.jsonl -> /var/log/b.jsonl".to_string(),
+                format!("audit.token_ttl: {ABSENT} -> {MASK}"),
                 format!("principal.name: {ABSENT} -> op"),
                 format!("principal.uid: {ABSENT} -> 1000"),
-                "vault.addr: https://a:8200 -> https://b:8200".to_string(),
-                format!("vault.token_ttl: {ABSENT} -> {MASK}"),
                 SUPPRESSED_CHANGED.to_string(),
             ]
         );
@@ -1978,11 +1856,11 @@ mod tests {
     fn a_container_whose_only_change_is_suppressed_yields_only_the_anonymous_line() {
         for (section, empty, filled) in [
             ("audit", "{}", r#"{"au3_1":{"enclave":"SCIF"}}"#),
-            ("vault", "{}", r#"{"insecure_plaintext_secret_path":"/x"}"#),
+            ("audit", "{}", r#"{"au3_1":"/x"}"#),
             (
-                "vault",
-                r#"{"a":1}"#,
-                r#"{"a":1,"insecure_plaintext_secret_path":"/x"}"#,
+                "audit",
+                r#"{"jsonl_path":"/a"}"#,
+                r#"{"au3_1":"/x","jsonl_path":"/a"}"#,
             ),
             ("audit", r#"{"au3_1":1}"#, r#"{"au3_1":{"enclave":"SCIF"}}"#),
             ("lake", "1", r#"{"corpus":{}}"#),
@@ -2003,32 +1881,29 @@ mod tests {
 
     #[test]
     fn a_shape_change_with_a_disclosed_descendant_is_shown_by_its_descendants() {
-        let empty = bdoc(&[("vault", "{}")]);
-        let filled = bdoc(&[(
-            "vault",
-            r#"{"addr":"https://v","insecure_plaintext_secret_path":"/x"}"#,
-        )]);
+        let empty = bdoc(&[("audit", "{}")]);
+        let filled = bdoc(&[("audit", r#"{"au3_1":"/x","jsonl_path":"/v"}"#)]);
         assert_eq!(
             baseline_change_lines(&empty, &filled),
             vec![
-                format!("vault.addr: {ABSENT} -> https://v"),
+                format!("audit.jsonl_path: {ABSENT} -> /v"),
                 SUPPRESSED_CHANGED.to_string()
             ]
         );
-        let scalar = bdoc(&[("vault", r#"{"user_auth":"x"}"#)]);
-        let tree = bdoc(&[("vault", r#"{"user_auth":{"type":"oidc"}}"#)]);
+        let scalar = bdoc(&[("core", r#"{"identity":"x"}"#)]);
+        let tree = bdoc(&[("core", r#"{"identity":{"name":"t"}}"#)]);
         assert_eq!(
             baseline_change_lines(&scalar, &tree),
             vec![
-                format!("vault.user_auth.type: {ABSENT} -> oidc"),
-                format!("vault.user_auth: x -> {MASK}"),
+                format!("core.identity.name: {ABSENT} -> t"),
+                format!("core.identity: {MASK} -> {MASK}"),
             ]
         );
         assert_eq!(
             baseline_change_lines(&tree, &scalar),
             vec![
-                format!("vault.user_auth.type: oidc -> {ABSENT}"),
-                format!("vault.user_auth: {MASK} -> x"),
+                format!("core.identity.name: t -> {ABSENT}"),
+                format!("core.identity: {MASK} -> {MASK}"),
             ]
         );
     }
@@ -2037,11 +1912,11 @@ mod tests {
     fn an_unchanged_suppressed_leaf_yields_no_anonymous_line() {
         let handling = r#""handling":{"ceiling":{"classification":"SECRET"}}"#;
         let core = format!("{{\"deployment_id\":\"d\",{handling}}}");
-        let old = bdoc(&[("core", &core), ("vault", r#"{"addr":"https://a"}"#)]);
-        let new = bdoc(&[("core", &core), ("vault", r#"{"addr":"https://b"}"#)]);
+        let old = bdoc(&[("core", &core), ("audit", r#"{"jsonl_path":"/a"}"#)]);
+        let new = bdoc(&[("core", &core), ("audit", r#"{"jsonl_path":"/b"}"#)]);
         assert_eq!(
             baseline_change_lines(&old, &new),
-            vec!["vault.addr: https://a -> https://b".to_string()]
+            vec!["audit.jsonl_path: /a -> /b".to_string()]
         );
     }
 

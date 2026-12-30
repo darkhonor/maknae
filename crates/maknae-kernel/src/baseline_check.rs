@@ -33,12 +33,6 @@ pub enum Invalid {
     Offload(String),
     /// Exit 3, audited (#77).
     Principal(String),
-    /// Exit 1, audited, refused after the policy loads; `principal` is the one
-    /// the policy load needs.
-    Vault {
-        cause: String,
-        principal: maknae_config::Principal,
-    },
 }
 
 impl Invalid {
@@ -47,14 +41,13 @@ impl Invalid {
             Invalid::Document(m)
             | Invalid::Environment(m)
             | Invalid::Offload(m)
-            | Invalid::Principal(m)
-            | Invalid::Vault { cause: m, .. } => m,
+            | Invalid::Principal(m) => m,
         }
     }
 
     pub fn exit_code(&self) -> u8 {
         match self {
-            Invalid::Document(_) | Invalid::Environment(_) | Invalid::Vault { .. } => 1,
+            Invalid::Document(_) | Invalid::Environment(_) => 1,
             Invalid::Principal(_) => 3,
             Invalid::Offload(_) => 4,
         }
@@ -113,8 +106,8 @@ pub fn validate_file(
 
 /// Today's boot order and exit codes: sections (1, pre-sink); offload (4); a present
 /// principal, shadowed ones included (3); the deployment mode against the host, egress
-/// bounds, egress account, root vault keys (1); an absent principal (3); the vault
-/// block (1); at accept, the readers.
+/// bounds, egress account (1); an absent principal (3); `core.deployment_id` (1); at
+/// accept, the readers.
 pub fn validate(
     doc: Document,
     mode: Mode,
@@ -180,21 +173,9 @@ pub fn validate(
     } else {
         None
     };
-    crate::boot_gate::root_vault_boot_gate(boot.section(maknae_vault::VAULT_SECTION))
-        .map_err(environment)?;
-    shadowed_vaults(boot.document())?;
     let principal = principal.ok_or_else(|| {
         Invalid::Principal(crate::boot_gate::AuthzBootRefusal::MissingPrincipal.to_string())
     })?;
-    let vault = boot
-        .section(maknae_vault::VAULT_SECTION)
-        .map(|_| maknae_vault::vault_config_from_document(boot.document()));
-    if let Some(Err(e)) = vault {
-        return Err(Invalid::Vault {
-            cause: e.to_string(),
-            principal,
-        });
-    }
     let trust_domain = trust_domain_of(boot.document())?;
     let readers = match mode {
         Mode::Boot => Vec::new(),
@@ -236,20 +217,13 @@ fn shadowed_principals(file: &Document) -> Result<(), Invalid> {
     Ok(())
 }
 
-fn shadowed_vaults(file: &Document) -> Result<(), Invalid> {
-    for shadowed in file.shadowed_sections(maknae_vault::VAULT_SECTION) {
-        crate::boot_gate::root_vault_boot_gate(Some(shadowed)).map_err(environment)?;
-    }
-    Ok(())
-}
-
 /// The checks only a file can fail: what `config.d` shadowed.
 pub fn check_sources(file: &Document) -> Result<(), Invalid> {
     shadowed_principals(file)?;
     for shadowed in file.shadowed_sections(maknae_config::PROVIDERS_SECTION) {
         maknae_config::refuse_plaintext_keys(shadowed).map_err(document)?;
     }
-    shadowed_vaults(file)
+    Ok(())
 }
 
 /// The move rules: a sibling, prepared by root.
@@ -478,14 +452,12 @@ mod tests {
         assert_eq!(Invalid::Environment(String::new()).exit_code(), 1);
         assert_eq!(Invalid::Principal(String::new()).exit_code(), 3);
         assert_eq!(Invalid::Offload(String::new()).exit_code(), 4);
-        assert_eq!(vault_invalid("v").exit_code(), 1);
     }
 
     #[test]
     fn a_baseline_with_no_vault_section_is_refused_without_a_valid_deployment_id_in_either_mode() {
         let vaultless = |core: &'static str| {
             let mut file = minimal();
-            file.retain(|(k, _)| *k != "vault");
             file[0] = ("core", core);
             doc(&file)
         };
@@ -519,16 +491,6 @@ mod tests {
                     "{mode:?} {core}"
                 );
             }
-        }
-    }
-
-    fn vault_invalid(cause: &str) -> Invalid {
-        Invalid::Vault {
-            cause: cause.into(),
-            principal: maknae_config::Principal {
-                name: "op".into(),
-                uid: 1000,
-            },
         }
     }
 
@@ -586,7 +548,6 @@ mod tests {
             (Invalid::Environment("e".into()), "e"),
             (Invalid::Offload("o".into()), "o"),
             (Invalid::Principal("p".into()), "p"),
-            (vault_invalid("v"), "v"),
         ] {
             assert_eq!(invalid.cause(), text);
         }
@@ -784,41 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn bounds_are_checked_before_root_vault_keys_as_boot_does_today() {
-        let mut p = minimal();
-        p.push(("providers", PROVIDERS));
-        p.push(("vault", r#"{"addr":"https://v:8200","kv_mount":"kv"}"#));
-        let env = FakeEnv {
-            bounds: None,
-            ..FakeEnv::default()
-        };
-        assert!(
-            matches!(validate(doc(&p), Mode::Boot, Path::new("/e"), &env), Err(Invalid::Environment(ref m)) if m.contains("egress-bounds"))
-        );
-    }
-
-    #[test]
-    fn a_root_vault_key_is_refused() {
-        let mut v = minimal();
-        v.push(("vault", r#"{"addr":"https://v:8200","kv_mount":"kv"}"#));
-        assert!(
-            matches!(validate(doc(&v), Mode::Boot, Path::new("/e"), &FakeEnv::default()), Err(Invalid::Environment(ref m)) if m.contains("kv_mount"))
-        );
-    }
-
-    #[test]
-    fn a_vault_block_that_does_not_parse_is_refused_and_one_that_does_validates() {
-        let mut v = minimal();
-        v.push(("vault", r#"{"addr":"https://v:8200","colour":"red"}"#));
-        assert!(
-            matches!(validate(doc(&v), Mode::Boot, Path::new("/e"), &FakeEnv::default()), Err(Invalid::Vault { ref cause, ref principal }) if cause.contains("colour") && principal.uid == 1000)
-        );
-        let mut v = minimal();
-        v.push(("vault", r#"{"addr":"https://v:8200"}"#));
-        assert!(validate(doc(&v), Mode::Boot, Path::new("/e"), &FakeEnv::default()).is_ok());
-    }
-
-    #[test]
     fn audit_of_agrees_with_the_validator() {
         let d = doc(&minimal());
         let alone = audit_of(&d, Path::new("/etc/maknae")).unwrap();
@@ -978,13 +904,6 @@ mod tests {
         );
         assert!(
             matches!(check_sources(&key), Err(Invalid::Document(ref m)) if m.contains("api_key"))
-        );
-        let vault = file_with(
-            "core: {}\nvault:\n  addr: https://v:8200\n  kv_mount: kv\n",
-            &[("10-vault.yaml", "vault:\n  addr: https://v:8200\n")],
-        );
-        assert!(
-            matches!(check_sources(&vault), Err(Invalid::Environment(ref m)) if m.contains("kv_mount"))
         );
     }
 
@@ -1241,46 +1160,16 @@ mod tests {
     }
 
     #[test]
-    fn a_baseline_without_vault_is_accepted() {
-        let mut no_vault = minimal();
-        no_vault.retain(|(k, _)| *k != "vault");
-        let accepted = validate(
-            doc(&no_vault),
-            Mode::Accept,
-            Path::new("/e"),
-            &FakeEnv::default(),
-        );
-        assert!(accepted.is_ok(), "{:?}", accepted.err());
-    }
-
-    #[test]
     fn an_absent_principal_is_refused_after_the_environment_checks_as_today() {
         let mut p = minimal();
         p.retain(|(k, _)| *k != "principal");
-        p.push(("vault", r#"{"addr":"https://v:8200","kv_mount":"kv"}"#));
+        p.push(("providers", PROVIDERS));
         let refused = validate(doc(&p), Mode::Boot, Path::new("/e"), &FakeEnv::default()).err();
         assert!(
-            matches!(refused, Some(Invalid::Environment(ref m)) if m.contains("kv_mount")),
+            matches!(refused, Some(Invalid::Environment(_))),
             "{refused:?}"
         );
         assert_eq!(refused.unwrap().exit_code(), 1);
-        let mut p = minimal();
-        p.retain(|(k, _)| *k != "principal");
-        p.push(("providers", PROVIDERS));
-        assert!(matches!(
-            validate(doc(&p), Mode::Boot, Path::new("/e"), &FakeEnv::default()),
-            Err(Invalid::Environment(_))
-        ));
-        let mut p = minimal();
-        p.retain(|(k, _)| *k != "principal");
-        p.push(("vault", r#"{"addr":"https://v:8200","colour":"red"}"#));
-        assert!(
-            matches!(
-                validate(doc(&p), Mode::Boot, Path::new("/e"), &FakeEnv::default()),
-                Err(Invalid::Principal(_))
-            ),
-            "the vault block is parsed after the principal, as today"
-        );
     }
 
     #[test]
@@ -1296,23 +1185,9 @@ mod tests {
 
     #[test]
     fn validate_file_refuses_what_config_d_shadowed_in_todays_order() {
-        let vault = file_with(
-            &format!(
-                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\nprincipal:\n  name: op\n  uid: 1000\nvault:\n  addr: https://v:8200\n  kv_mount: kv\n{}",
-                crate::test_fixtures::DEPLOYMENT_YAML,
-                crate::test_fixtures::PROXY_YAML
-            ),
-            &[("10-vault.yaml", "vault:\n  addr: https://v:8200\n")],
-        );
-        let refused =
-            validate_file(vault, Mode::Accept, Path::new("/e"), &FakeEnv::default()).err();
-        assert!(
-            matches!(refused, Some(Invalid::Environment(ref m)) if m.contains("kv_mount")),
-            "{refused:?}"
-        );
         let both = file_with(
             &format!(
-                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\n  siem: https://s\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\nvault:\n  addr: https://v:8200\n{}",
+                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\n  siem: https://s\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\n{}",
                 crate::test_fixtures::DEPLOYMENT_YAML,
                 crate::test_fixtures::PROXY_YAML
             ),
@@ -1324,13 +1199,12 @@ mod tests {
         ));
         let principal_first = file_with(
             &format!(
-                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\nvault:\n  addr: https://v:8200\n  kv_mount: kv\n{}",
+                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\n{}",
                 crate::test_fixtures::DEPLOYMENT_YAML,
                 crate::test_fixtures::PROXY_YAML
             ),
             &[
                 ("10-principal.yaml", "principal:\n  name: op\n  uid: 1000\n"),
-                ("20-vault.yaml", "vault:\n  addr: https://v:8200\n"),
             ],
         );
         assert!(matches!(

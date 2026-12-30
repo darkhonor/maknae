@@ -36,8 +36,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    const HOST: &str =
-        "core:\n  deployment_id: sentinel-845-runner\nvault:\n  addr: https://v.example:8200\n";
+    const HOST: &str = "core:\n  deployment_id: sentinel-845-runner\n";
 
     fn as_owner(dir: &Path) -> Result<Document, ConfigError> {
         maknae_config::load_config_root_owned_with_requirement(

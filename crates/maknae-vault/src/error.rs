@@ -2,15 +2,12 @@
 //! `maknae-config`'s `ConfigError` pattern (no extra dep). Every fallible path in
 //! the crate returns one of these; there is no partial-identity / non-FIPS / file
 //! fallback anywhere.
-use maknae_crypto::plane_key::PlaneKey;
 use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum VaultError {
     /// The process is not running the aws-lc-rs FIPS provider.
     FipsUnavailable,
-    /// `vault.plane_key` is not one of the closed values (#573).
-    InvalidPlaneKey(String),
     /// The process default is not exactly the crypto policy's provider (#589).
     PolicyDrift,
     /// A config-load failure from `maknae-config`.
@@ -197,11 +194,6 @@ impl std::fmt::Display for VaultError {
             VaultError::FipsUnavailable => write!(
                 f,
                 "FIPS provider not active: the process default is not the aws-lc-rs FIPS provider"
-            ),
-            VaultError::InvalidPlaneKey(v) => write!(
-                f,
-                "vault.plane_key `{v}` is not one of {}",
-                PlaneKey::ALL.map(PlaneKey::as_str).join(", ")
             ),
             VaultError::PolicyDrift => write!(
                 f,

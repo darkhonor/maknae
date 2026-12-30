@@ -4415,8 +4415,6 @@ mod tests {
         assert_eq!(vc.user_auth.resolve().unwrap().mount(), "corp-userpass");
         assert_eq!(vc.kv_mount.as_deref(), Some("corp-kv"));
         assert_eq!(vc.user_prefix.as_deref(), Some("corp/users"));
-        assert_eq!(vc.pki_int_mount, "pm");
-        assert_eq!(vc.plane_key, maknae_crypto::plane_key::PlaneKey::MlDsa87);
         assert!(!text.contains("approle_mount"), "{text}");
     }
 

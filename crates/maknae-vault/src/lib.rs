@@ -81,10 +81,10 @@ pub use ca::{
 };
 pub use client::{PlaneClient, PlaneIdentity};
 pub use config::{
-    error_chain, load_vault_config, user_auth_from_value, validate_deployment_id,
-    validate_vault_addr, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
-    UserAuthMethod, VaultConfig, DEFAULT_APPROLE_MOUNT, DEFAULT_PKI_INT_MOUNT,
-    DEFAULT_RUNNER_APPROLE_MOUNT, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
+    error_chain, user_auth_from_value, validate_deployment_id, validate_vault_addr,
+    vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig, UserAuthMethod,
+    VaultConfig, DEFAULT_APPROLE_MOUNT, DEFAULT_PKI_INT_MOUNT, DEFAULT_RUNNER_APPROLE_MOUNT,
+    DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
 pub use crl::{Crl, CrlParts, CRL_MAX_BYTES};
 pub use csr_gen::generate_plane_csr;
@@ -131,9 +131,8 @@ pub use secret_io::read_agent_secret;
 pub use secret_source::{
     credentials_directory_env, daemon_sealed_credential, generate_graph_key, graph_key_from_bytes,
     graph_key_from_hex, issuer_key_from_hex, issuer_sealed_credential, resolve_agent_secret_source,
-    resolve_daemon_secret_source, resolve_egress_seal_key_source, resolve_graph_key_source,
-    resolve_issuer_key_source, runner_role_id_credential, runner_secret_id_credential,
-    seal_key_from_hex, seal_key_to_hex, CredentialSourceKind, DaemonSecretSource,
+    resolve_egress_seal_key_source, resolve_graph_key_source, resolve_issuer_key_source,
+    runner_role_id_credential, runner_secret_id_credential, seal_key_from_hex, seal_key_to_hex,
     EgressSealKeySource, GraphKeySource, IssuerKeySource, SecretSourceError,
     AGENT_IDENTITY_KEY_CRED_NAME, CLIENT_ISSUER_KEY_CRED_NAME,
     DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME, EGRESS_IDENTITY_KEY_CRED_NAME,

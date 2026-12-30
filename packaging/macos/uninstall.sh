@@ -48,7 +48,7 @@ for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.mak
     esac
     launchctl bootout "system/${LABEL}" || :
     polls=10
-    case "$LABEL" in io.maknae.maknae-agentd.*) polls=382 ;; esac
+    case "$LABEL" in io.maknae.maknae-agentd.*) polls=342 ;; esac
     for _ in $(seq "$polls"); do
         sleep 0.5
         rc="$(print_rc "$LABEL")"

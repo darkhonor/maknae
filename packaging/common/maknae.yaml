@@ -13,16 +13,6 @@ core:
   # (spiffe://<deployment_id>/plane/*). Set by enroll (--deployment-id).
   deployment_id: REPLACE_ME
 
-vault:
-  # Your HashiCorp Vault address (set by enroll).
-  addr: "https://vault.example.invalid:8200"
-  # AppRole auth mount + PKI intermediate mount.
-  approle_mount: maknae-approle
-  pki_int_mount: maknae-pki-int
-  # Plane identity key: ml-dsa-87 only; needs a Vault 2.2.0+ PKI.
-  # Must match the key type of the Vault PKI roles.
-  plane_key: ml-dsa-87
-
 audit:
   # MUST be under /var/log/maknae — the daemon's default sink would otherwise land
   # in /etc/maknae, which §4.6 makes unwritable by _maknae (first boot would fail

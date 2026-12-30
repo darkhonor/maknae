@@ -1,7 +1,6 @@
-//! Per-plane SecretID credential-SOURCE resolution (spec §5.1) — PURE decision logic,
-//! no I/O. The daemon (`Plane::Kernel`) and the egress deputy each have their own
-//! ordered list of places a SecretID may come from; this module decides WHICH source
-//! wins, `secret_io.rs` then reads it. Keeping resolution pure (no filesystem/env
+//! Per-component credential-SOURCE resolution (spec §5.1) — PURE decision logic,
+//! no I/O. Each component has its own ordered list of places a credential may come
+//! from; this module decides WHICH source wins, `secret_io.rs` then reads it. Keeping resolution pure (no filesystem/env
 //! reads inside these functions — the caller supplies already-observed inputs) is what
 //! makes the fail-closed precedence provably testable and mutation-hardened (T1).
 use crate::agent_enroll::AGENT_CREDENTIAL_NAME;
@@ -50,87 +49,6 @@ pub(crate) const GRAPH_KEY_LENGTH: &str = "not exactly 32 bytes";
 const GRAPH_KEY_NOT_HEX: &str = "not 64 lower-case hexadecimal characters";
 const SEAL_KEY_LENGTH: &str = "empty or over 512 bytes";
 const SEAL_KEY_NOT_HEX: &str = "not lower-case hexadecimal of even length";
-
-/// Where the daemon's (`maknaed`) standing SecretID comes from — resolved by
-/// [`resolve_daemon_secret_source`], read by `secret_io::read_daemon_secret`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DaemonSecretSource {
-    /// systemd `$CREDENTIALS_DIRECTORY/maknaed-secret-id` — the HRoT-sealed boot path
-    /// (`LoadCredential`/`SetCredentialEncrypted`), preferred whenever present.
-    CredentialsDirectory(PathBuf),
-    /// A macOS System-keychain pointer (opt-in, no systemd on darwin).
-    Keychain(PathBuf),
-    /// An operator-opted-in plaintext file (`vault.insecure_plaintext_secret_path`) —
-    /// the weakest posture, last resort, never a silent default.
-    PlaintextPath(PathBuf),
-}
-
-/// A small `Copy` classifier mirroring the three DAEMON source kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CredentialSourceKind {
-    CredentialsDirectory,
-    Keychain,
-    PlaintextPath,
-}
-
-impl From<&DaemonSecretSource> for CredentialSourceKind {
-    fn from(src: &DaemonSecretSource) -> Self {
-        match src {
-            DaemonSecretSource::CredentialsDirectory(_) => {
-                CredentialSourceKind::CredentialsDirectory
-            }
-            DaemonSecretSource::Keychain(_) => CredentialSourceKind::Keychain,
-            DaemonSecretSource::PlaintextPath(_) => CredentialSourceKind::PlaintextPath,
-        }
-    }
-}
-
-/// Resolve the DAEMON's SecretID source (spec §5.1). Resolution order — first match
-/// wins, no fallthrough once a source is chosen:
-///
-/// 1. `$CREDENTIALS_DIRECTORY/maknaed-secret-id` (if `credentials_dir_env` is `Some`
-///    and non-empty — the systemd HRoT-sealed boot path; ALWAYS preferred when
-///    present, regardless of what else is configured. `Some("")`, an exported
-///    but empty variable, is a REFUSAL, never a fallthrough to 2 or 3).
-/// 2. The System-keychain pointer (macOS, if keychain_pointer is Some).
-/// 3. The configured plaintext path (if `insecure_plaintext_secret_path` is `Some`).
-/// 4. Else `Err` — fail closed. There is no silent plaintext default.
-pub fn resolve_daemon_secret_source(
-    credentials_dir_env: Option<&str>,
-    keychain_pointer: Option<&Path>,
-    insecure_plaintext_secret_path: Option<&Path>,
-) -> Result<DaemonSecretSource, VaultError> {
-    // An exported-but-empty $CREDENTIALS_DIRECTORY is a REFUSAL, not a
-    // fallthrough: it must resolve neither to `/maknaed-secret-id` nor —
-    // silently to a weaker arm (self-review round 4 caught this as a
-    // demotion). The egress resolver refuses the same input.
-    match credentials_dir_env {
-        Some("") => {
-            return Err(VaultError::CredentialSource(
-                "$CREDENTIALS_DIRECTORY is exported but empty — refusing rather than \
-                 falling through to a weaker source"
-                    .to_string(),
-            ))
-        }
-        Some(dir) => {
-            return Ok(DaemonSecretSource::CredentialsDirectory(
-                Path::new(dir).join(DAEMON_CREDENTIALS_DIRECTORY_CRED_NAME),
-            ))
-        }
-        None => {}
-    }
-    if let Some(p) = keychain_pointer {
-        return Ok(DaemonSecretSource::Keychain(p.to_path_buf()));
-    }
-    if let Some(path) = insecure_plaintext_secret_path {
-        return Ok(DaemonSecretSource::PlaintextPath(path.to_path_buf()));
-    }
-    Err(VaultError::CredentialSource(
-        "no daemon SecretID source configured: set $CREDENTIALS_DIRECTORY, enroll the \
-         keychain item (macOS), or configure vault.insecure_plaintext_secret_path"
-            .to_string(),
-    ))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgressSealKeySource {
@@ -525,106 +443,6 @@ mod tests {
             classify(Err(VarError::NotUnicode(bytes))),
             Err(VaultError::CredentialSource(_))
         ));
-    }
-
-    // ---- daemon resolution ---------------------------------------------------
-
-    #[test]
-    fn daemon_prefers_credentials_directory() {
-        let s = resolve_daemon_secret_source(
-            Some("/run/credentials/maknaed.service"),
-            None,
-            Some(Path::new("/x")),
-        )
-        .unwrap();
-        assert!(matches!(
-            s,
-            DaemonSecretSource::CredentialsDirectory(p) if p.ends_with("maknaed-secret-id")
-        ));
-    }
-
-    #[test]
-    fn daemon_no_source_fails_closed() {
-        assert!(resolve_daemon_secret_source(None, None, None).is_err());
-        // An exported-but-empty $CREDENTIALS_DIRECTORY is a refusal — and NOT
-        // a demotion to the keychain or plaintext arm when those are available
-        // (#240b, self-review round 4).
-        assert!(resolve_daemon_secret_source(Some(""), None, None).is_err());
-        assert!(matches!(
-            resolve_daemon_secret_source(Some(""), Some(Path::new("/k")), Some(Path::new("/x"))),
-            Err(VaultError::CredentialSource(_))
-        ));
-    }
-
-    #[test]
-    fn daemon_precedence_credentials_over_keychain() {
-        let s = resolve_daemon_secret_source(
-            Some("/run/credentials/maknaed.service"),
-            Some(Path::new("/k/ptr")),
-            None,
-        )
-        .unwrap();
-        assert!(matches!(s, DaemonSecretSource::CredentialsDirectory(_)));
-    }
-
-    #[test]
-    fn daemon_keychain_used_when_no_credentials_directory() {
-        let s = resolve_daemon_secret_source(None, Some(Path::new("/k/ptr")), None).unwrap();
-        assert_eq!(s, DaemonSecretSource::Keychain(PathBuf::from("/k/ptr")));
-    }
-
-    #[test]
-    fn daemon_plaintext_only_when_configured() {
-        let s =
-            resolve_daemon_secret_source(None, None, Some(Path::new("/etc/maknaed/x"))).unwrap();
-        assert_eq!(
-            s,
-            DaemonSecretSource::PlaintextPath(PathBuf::from("/etc/maknaed/x"))
-        );
-    }
-
-    /// Mutation probe: swapping the keychain/plaintext order arms would make this
-    /// pass with the WRONG variant. Explicitly assert the variant, not just "is Ok".
-    #[test]
-    fn daemon_order_is_credentials_then_keychain_then_plaintext() {
-        assert!(matches!(
-            resolve_daemon_secret_source(
-                Some("/run/creds"),
-                Some(Path::new("/k")),
-                Some(Path::new("/plain"))
-            )
-            .unwrap(),
-            DaemonSecretSource::CredentialsDirectory(_)
-        ));
-        assert!(matches!(
-            resolve_daemon_secret_source(None, Some(Path::new("/k")), Some(Path::new("/plain")))
-                .unwrap(),
-            DaemonSecretSource::Keychain(_)
-        ));
-        assert!(matches!(
-            resolve_daemon_secret_source(None, None, Some(Path::new("/plain"))).unwrap(),
-            DaemonSecretSource::PlaintextPath(_)
-        ));
-    }
-
-    // ---- CredentialSourceKind mapping -----------------------------------------
-
-    #[test]
-    fn daemon_source_kind_mapping() {
-        assert_eq!(
-            CredentialSourceKind::from(&DaemonSecretSource::CredentialsDirectory(PathBuf::from(
-                "/x"
-            ))),
-            CredentialSourceKind::CredentialsDirectory
-        );
-        assert_eq!(
-            CredentialSourceKind::from(&DaemonSecretSource::Keychain(PathBuf::from("/x"))),
-            CredentialSourceKind::Keychain
-        );
-        assert_eq!(
-            CredentialSourceKind::from(&DaemonSecretSource::PlaintextPath(PathBuf::from("/x"))),
-            CredentialSourceKind::PlaintextPath
-        );
     }
 
     #[test]

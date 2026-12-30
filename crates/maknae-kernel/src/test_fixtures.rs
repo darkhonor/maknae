@@ -136,7 +136,6 @@ const AUDIT: &str = r#"{"jsonl_path":"/var/log/maknae/audit.jsonl"}"#;
 const PRINCIPAL: &str = r#"{"name":"op","uid":1000}"#;
 pub(crate) const PROVIDERS: &str =
     r#"[{"endpoint":"https://api.example.test/v1","models":["m"],"name":"openai"}]"#;
-const VAULT: &str = r#"{"addr":"https://v:8200"}"#;
 const PROXY: &str = r#"{"max_identities":64,"max_identities_per_subject":64}"#;
 /// The `deployment` section this build's own host mode passes with.
 pub(crate) const DEPLOYMENT: &str = if cfg!(target_os = "macos") {
@@ -219,7 +218,6 @@ pub(crate) fn minimal() -> Vec<(&'static str, &'static str)> {
         ("core", r#"{"deployment_id":"d"}"#),
         ("audit", AUDIT),
         ("principal", PRINCIPAL),
-        ("vault", VAULT),
         ("deployment", DEPLOYMENT),
         ("proxy", PROXY),
     ]

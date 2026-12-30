@@ -315,35 +315,6 @@ pub fn audit_offload_boot_gate(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RootVaultKeyRefused(pub &'static str);
-
-impl std::fmt::Display for RootVaultKeyRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "vault.{0} in the root maknae.yaml is not read by maknaed: set {0} in {1}",
-            self.0,
-            maknae_config::EGRESS_BOUNDS_FILE
-        )
-    }
-}
-
-pub fn root_vault_boot_gate(
-    vault: Option<&maknae_config::Value>,
-) -> Result<(), RootVaultKeyRefused> {
-    let Some(maknae_config::Value::Map(entries)) = vault else {
-        return Ok(());
-    };
-    match ["kv_mount", "user_prefix"]
-        .into_iter()
-        .find(|key| entries.iter().any(|(k, _)| k.as_str() == *key))
-    {
-        Some(key) => Err(RootVaultKeyRefused(key)),
-        None => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
@@ -1091,64 +1062,6 @@ mod tests {
             "the egress-bounds gate must run BEFORE mint(): a post-mint refusal \
              leaves the privileged kernel-plane token live until lease expiry \
              unless it routes through the unconditional revoke"
-        );
-    }
-
-    #[test]
-    fn a_root_vault_block_naming_the_user_key_layout_refuses_boot_and_points_at_the_bounds_file() {
-        use maknae_config::Value;
-        let block = |extra: &[(&str, &str)]| {
-            let mut m = vec![(
-                "addr".to_string(),
-                Value::Str("https://vault.example:8200".into()),
-            )];
-            m.extend(
-                extra
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), Value::Str((*v).into()))),
-            );
-            Value::Map(m)
-        };
-        assert_eq!(super::root_vault_boot_gate(None), Ok(()));
-        assert_eq!(super::root_vault_boot_gate(Some(&block(&[]))), Ok(()));
-        assert_eq!(
-            super::root_vault_boot_gate(Some(&block(&[("kv_mount", "maknae-kv")]))),
-            Err(super::RootVaultKeyRefused("kv_mount"))
-        );
-        assert_eq!(
-            super::root_vault_boot_gate(Some(&block(&[("user_prefix", "maknae/users")]))),
-            Err(super::RootVaultKeyRefused("user_prefix"))
-        );
-        assert_eq!(
-            super::RootVaultKeyRefused("user_prefix").to_string(),
-            "vault.user_prefix in the root maknae.yaml is not read by maknaed: set user_prefix in egress-bounds.yaml"
-        );
-    }
-
-    #[test]
-    fn the_root_vault_gate_runs_before_the_vault_mint() {
-        let validator = include_str!("baseline_check.rs");
-        const GATE: &str = "root_vault_boot_gate(boot.section(maknae_vault::VAULT_SECTION))";
-        const SHADOWED: &str = "for shadowed in file.shadowed_sections(maknae_vault::VAULT_SECTION) {\n        crate::boot_gate::root_vault_boot_gate(Some(shadowed))";
-        assert_eq!(
-            validator.matches(GATE).count(),
-            1,
-            "the root vault gate call"
-        );
-        assert_eq!(
-            validator.matches(SHADOWED).count(),
-            1,
-            "the shadowed vault gate loop"
-        );
-        let run_rs = include_str!("run.rs");
-        const MINT: &str = "    client\n        .mint()\n        .await\n";
-        assert_eq!(run_rs.matches(MINT).count(), 1, "the vault mint call");
-        let validated = run_rs
-            .find(RUN_VALIDATES)
-            .expect("boot no longer validates the baseline it runs");
-        assert!(
-            validated < run_rs.find(MINT).unwrap(),
-            "the root vault gates must run before mint()"
         );
     }
 

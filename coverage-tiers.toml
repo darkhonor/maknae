@@ -1206,7 +1206,7 @@ why = "#240b: builds the hardened reqwest client every Vault client sends throug
 
 [[t3]]
 path = "crates/maknae-vault/src/secret_io.rs"
-why = "PR-J1 Task 4: reads an already-resolved DaemonSecretSource — file I/O and the System-keychain read; the fail-closed precedence decisions it consumes live in secret_source.rs (T1). Unit-tested (permission-gate + no-fallthrough coverage), mutation-excluded (mutants.toml, matching the other I/O files in this crate)."
+why = "PR-J1 Task 4: reads the agent's standing SecretID from the source secret_source.rs resolves — the credentials-directory file on Linux, the System-keychain item on macOS; the fail-closed resolution and shape checks it consumes live in secret_source.rs (T1). Unit-tested (permission-gate + no-fallthrough coverage), mutation-excluded (mutants.toml, matching the other I/O files in this crate)."
 
 [[t3]]
 path = "crates/maknae-vault/src/keychain.rs"
@@ -1549,10 +1549,6 @@ why = "#674: renders the packaged gh template into one tools.d drop-in per entry
 [[t3]]
 path = "bins/maknae/src/audit_readers.rs"
 why = "#500: sudo maknae audit-readers — bin code, T3 per the tiering constraint. It loads maknae.yaml and config.d through maknae-config's root-owned loader and validates audit.readers through resolve_readers (both T1 in maknae-config) over maknae-vault's NssAccounts. The pieces carry unit tests: the root preflight, the validation over a fake account database, the one-name-per-line output contract, a refused non-root-owned file, and the --stopped check against a real held directory lock"
-
-[[t3]]
-path = "bins/maknae/src/vault_port.rs"
-why = "#839: sudo maknae vault-port — bin code, T3 per the tiering constraint. It loads maknae.yaml through maknae-config's root-owned loader (T1) and reads vault.addr's port through maknae-vault's vault_host_port (T1). Unit tests cover the root preflight, an explicit port, the 443 default, an http address refused, a missing vault.addr, and the shipped skeleton's REPLACE_ME deployment_id still naming its port; the RPM's use of the output is the vault-port-label gate"
 
 [[t3]]
 path = "bins/maknae/src/enroll/keychain_write.rs"

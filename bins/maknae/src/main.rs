@@ -21,7 +21,6 @@ mod tasking;
 mod tools;
 mod tools_admin;
 mod tty;
-mod vault_port;
 
 use crate::stderr::errln;
 use std::process::ExitCode;

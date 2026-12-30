@@ -13680,7 +13680,7 @@ async fn run_inner(
             let sections = file_sections.as_ref();
             let trail = prior_trail.as_deref();
             return Err(refuse_start(
-                refused, cause, None, sections, trail, create, config_dir, seams, &ids,
+                refused, cause, None, sections, trail, create, config_dir, &ids,
             )
             .await);
         }
@@ -13706,7 +13706,6 @@ async fn run_inner(
                 trail,
                 create,
                 config_dir,
-                seams,
                 &ids,
             )
             .await);
@@ -13727,7 +13726,6 @@ async fn run_inner(
                 prior_trail.as_deref(),
                 create,
                 config_dir,
-                seams,
                 &ids,
             )
             .await);
@@ -13900,7 +13898,6 @@ async fn refuse_start(
     trail: Option<&Path>,
     create: bool,
     config_dir: &Path,
-    seams: &BootSeams,
     ids: &BootIds<'_>,
 ) -> RunError {
     let document = matches!(refused, Invalid::Document(_));
@@ -13954,27 +13951,6 @@ async fn refuse_start(
             )
             .await
         }
-        Invalid::Vault { principal, .. } => match crate::boot_gate::authz_policy_source_with(
-            config_dir,
-            Some(principal),
-            seams.policy_load,
-        ) {
-            Err(e) => {
-                return refuse_authz_boot(
-                    &sink,
-                    host,
-                    &socket,
-                    euid,
-                    session,
-                    seq,
-                    au3_1,
-                    e.to_string(),
-                    None,
-                )
-                .await
-            }
-            Ok(_) => cause,
-        },
         Invalid::Environment(_) | Invalid::Document(_) => cause,
     };
     let refused = Err(RunError::Other(
@@ -18454,7 +18430,6 @@ mod boot_gate_tests {
                     trail.as_deref(),
                     true,
                     &d.0,
-                    &test_seams(),
                     ids,
                 )
                 .await
@@ -18546,12 +18521,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     /// Everything `run_inner` needs on disk EXCEPT `authz.yaml` (each test writes
-    /// its own, or omits it): `maknae.yaml` (core+vault+transport+audit[+principal]),
-    /// the CA trio, and the daemon's AppRole id.
+    /// its own, or omits it): `maknae.yaml` (core+transport+audit[+principal]) and the
+    /// CA pair.
     fn write_common_fixture(d: &Dir, principal_block: &str) {
         let yaml = format!(
             "core:\n  deployment_id: dev-01\n\
-             vault:\n  addr: https://v.example:8200\n  plane_key: ml-dsa-87\n\
              transport:\n  socket_path: {}\n\
              audit:\n  jsonl_path: {}\n\
              {}{}{}",
@@ -18562,14 +18536,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             crate::test_fixtures::PROXY_YAML,
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
-        for f in [
-            "tls/vault-ca.crt",
-            "tls/maknae-root-ca.crt",
-            "tls/maknae-int-ca.crt",
-        ] {
+        for f in ["tls/maknae-root-ca.crt", "tls/maknae-int-ca.crt"] {
             put(&d.0, f, SELF_SIGNED_PEM, 0o640);
         }
-        put(&d.0, "maknaed-approle-id", "maknaed-role-id\n", 0o640);
         crate::test_fixtures::write_empty_sensitive(&d.0);
     }
 
@@ -21599,9 +21568,9 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     const PROVIDERS_BLOCK: &str = "providers:\n  - name: openai\n    endpoint: https://api.example.test/v1\n    models: [m]\n";
 
     /// The common fixture's maknae.yaml with `core_extra` under `core:`, the trail at `audit`, and `tail` appended.
-    fn write_yaml(d: &Dir, core_extra: &str, vault_addr: &str, audit: &Path, tail: &str) {
+    fn write_yaml(d: &Dir, core_extra: &str, audit: &Path, tail: &str) {
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}{tail}",
+            "core:\n  deployment_id: dev-01\n{core_extra}transport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}{tail}",
             d.0.join("maknaed.sock").display(),
             audit.display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
@@ -21665,7 +21634,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         );
     }
 
-    /// The common fixture with no `vault` section and its issuer written as first start leaves
+    /// The common fixture with its issuer written as first start leaves
     /// it; the socket's directory does not exist, so a start that reaches the bind ends there.
     fn issuing_fixture(tag: &str) -> Dir {
         let d = fixture(tag);
@@ -21677,9 +21646,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             crate::test_fixtures::PROXY_YAML,
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
-        for f in ["tls/vault-ca.crt", "maknaed-approle-id"] {
-            std::fs::remove_file(d.0.join(f)).unwrap();
-        }
         crate::test_fixtures::write_issuer(&d.0, crate::test_fixtures::issuer_material());
         d
     }
@@ -22694,22 +22660,10 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn a_ceiling_edit_survives_a_restart_unapplied_and_pending_restart() {
         let _g = env_lock();
         let d = fixture("pending");
-        write_yaml(
-            &d,
-            UNCLASSIFIED_CEILING,
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, UNCLASSIFIED_CEILING, &d.0.join("audit.jsonl"), "");
         let _ = boot(&d);
         let seeded = accepted(&d);
-        write_yaml(
-            &d,
-            SECRET_CEILING,
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, SECRET_CEILING, &d.0.join("audit.jsonl"), "");
         let mut hashes = Vec::new();
         for _ in 0..2 {
             let before = trail_of(&d, "audit.jsonl").len();
@@ -22747,15 +22701,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn the_start_after_a_ceiling_accept_runs_the_accepted_ceiling() {
         let _g = env_lock();
         let high = fixture("ceiling-accepted-src");
-        let at = |d: &Dir, core: &str| {
-            write_yaml(
-                d,
-                core,
-                "https://v.example:8200",
-                &d.0.join("audit.jsonl"),
-                "",
-            )
-        };
+        let at = |d: &Dir, core: &str| write_yaml(d, core, &d.0.join("audit.jsonl"), "");
         at(&high, SECRET_CEILING);
         let _ = boot(&high);
         let d = fixture("ceiling-accepted");
@@ -22806,13 +22752,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("invalid-later");
         let _ = boot(&d);
         let seeded = accepted(&d);
-        write_yaml(
-            &d,
-            "  unknown_key: 1\n",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, "  unknown_key: 1\n", &d.0.join("audit.jsonl"), "");
         let before = trail_of(&d, "audit.jsonl").len();
         let (_, from) = journal_capture::since(usize::MAX, "");
         let _ = boot(&d);
@@ -22873,13 +22813,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("deployment-pre-115");
         let _ = boot(&d);
         without_deployment(&d);
-        write_yaml(
-            &d,
-            "  unknown_key: 1\n",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, "  unknown_key: 1\n", &d.0.join("audit.jsonl"), "");
         let r = boot(&d);
         let Err(e @ RunError::Other(m)) = &r else {
             panic!("expected the start refusal, got {r:?}");
@@ -22945,48 +22879,12 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
-    fn vault_follows_the_file_at_start_and_is_recorded() {
-        let _g = env_lock();
-        let d = fixture("vault-follows");
-        let _ = boot(&d);
-        write_yaml(
-            &d,
-            "",
-            "https://w.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
-        let before = trail_of(&d, "audit.jsonl").len();
-        let _ = boot(&d);
-        let recs = trail_of(&d, "audit.jsonl")[before..].to_vec();
-        let follow = recs
-            .iter()
-            .position(|r| {
-                r.action == GRAPH_BASELINE_ACTION
-                    && r.outcome.reason == "vault follows maknae.yaml at start"
-            })
-            .expect("follow record");
-        let transition = recs
-            .iter()
-            .position(|r| r.action == GRAPH_TRANSITION_ACTION)
-            .expect("transition");
-        assert!(follow < transition);
-        assert!(accepted(&d).sections["vault"].contains("w.example"));
-        assert!(
-            baseline_records(&recs)
-                .iter()
-                .all(|(result, _)| result == "permit"),
-            "no pending record"
-        );
-    }
-
-    #[test]
     fn a_move_records_in_the_old_trail_first_and_links_back() {
         let _g = env_lock();
         let d = fixture("move");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let old_before = trail_of(&d, "audit.jsonl").len();
         let _ = boot(&d);
         let old = trail_of(&d, "audit.jsonl");
@@ -23032,7 +22930,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             let d = fixture(&format!("move-{tag}"));
             let _ = boot(&d);
             let new = prepare_trail(&d, "audit-2.jsonl");
-            write_yaml(&d, "", "https://v.example:8200", &new, "");
+            write_yaml(&d, "", &new, "");
             let old = d.0.join("audit.jsonl");
             match tag {
                 "missing" => std::fs::remove_file(&old).unwrap(),
@@ -23085,7 +22983,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 d.0.join("audit.jsonl")
             };
             let with_readers = PathBuf::from(format!("{}\n  readers: [root]", trail.display()));
-            write_yaml(&d, "", "https://v.example:8200", &with_readers, "");
+            write_yaml(&d, "", &with_readers, "");
             let before = trail_of(&d, "audit.jsonl").len();
             let _ = boot(&d);
             let audit = audit_section(&accepted(&d));
@@ -23112,7 +23010,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("unprepared");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let (_, from) = journal_capture::since(usize::MAX, "");
         let _ = block_on_run_inner_with(
@@ -23145,7 +23043,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let _ = boot(&d);
         let elsewhere = other.0.join("audit.jsonl");
         put(&other.0, "audit.jsonl", "", 0o640);
-        write_yaml(&d, "", "https://v.example:8200", &elsewhere, "");
+        write_yaml(&d, "", &elsewhere, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let (_, from) = journal_capture::since(usize::MAX, "");
         let _ = boot(&d);
@@ -23171,7 +23069,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("prepared-race");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let r = block_on_run_inner_with(
             &d.0,
@@ -23214,7 +23112,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             let d = fixture(&format!("scan-fails-{which}"));
             let _ = boot(&d);
             let new = prepare_trail(&d, "audit-2.jsonl");
-            write_yaml(&d, "", "https://v.example:8200", &new, "");
+            write_yaml(&d, "", &new, "");
             let before = trail_of(&d, "audit.jsonl").len();
             SCANS.store(0, SeqCst);
             FAIL_SCAN.store(nth, SeqCst);
@@ -23241,7 +23139,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn yaml_with_offload(d: &Dir, trail: &Path) {
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n  siem: https://siem.example:6514\n{PRINCIPAL_BLOCK}{}{}",
+            "core:\n  deployment_id: dev-01\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n  siem: https://siem.example:6514\n{PRINCIPAL_BLOCK}{}{}",
             d.0.join("maknaed.sock").display(),
             trail.display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
@@ -23282,7 +23180,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let _ = boot(&d);
         forge_digest(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let before = trail_of(&d, "audit.jsonl").len();
         let r = boot(&d);
         assert!(matches!(r, Err(RunError::Graph { .. })), "{r:?}");
@@ -23371,7 +23269,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let earlier = revision_of_store(&d);
         let s2 = store_bytes(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         let _ = boot(&d);
         assert!(revision_of_store(&d) > earlier);
         std::fs::write(state_dir(&d.0).join(STORE_FILE), &s2).unwrap();
@@ -23413,7 +23311,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("accepted-move");
         let _ = boot(&d);
         let (old, new) = (d.0.join("audit.jsonl"), prepare_trail(&d, "audit-2.jsonl"));
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         accept_shown(&d);
         assert_eq!(accepted(&d).moved_from.as_deref(), old.to_str());
 
@@ -23455,7 +23353,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("accepted-restart");
         let _ = boot(&d);
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\n  max_connections: 7\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}",
+            "core:\n  deployment_id: dev-01\ntransport:\n  socket_path: {}\n  max_connections: 7\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}",
             d.0.join("maknaed.sock").display(),
             d.0.join("audit.jsonl").display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
@@ -23504,13 +23402,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("reseed");
         let _ = boot(&d);
         let accepted_before = accepted(&d);
-        write_yaml(
-            &d,
-            SECRET_CEILING,
-            "https://w.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, SECRET_CEILING, &d.0.join("audit.jsonl"), "");
         put(&state_dir(&d.0), MARKER_FILE, "", 0o644);
         let before = trail_of(&d, "audit.jsonl").len();
         let _ = block_on_run_inner_with(&d.0, seams_with_own_marker(TestEnv::default()));
@@ -23529,7 +23421,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
                 crate::baseline::reseeded_event(&accepted_before.sha256)
             )]
         );
-        assert!(accepted(&d).sections["vault"].contains("w.example"));
         assert_eq!(
             accepted(&d).ceiling,
             "SECRET",
@@ -23543,7 +23434,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("reseed-move");
         let _ = boot(&d);
         let new = prepare_trail(&d, "audit-2.jsonl");
-        write_yaml(&d, "", "https://v.example:8200", &new, "");
+        write_yaml(&d, "", &new, "");
         put(&state_dir(&d.0), MARKER_FILE, "", 0o644);
         let old_before = trail_of(&d, "audit.jsonl").len();
         let _ = block_on_run_inner_with(&d.0, seams_with_own_marker(TestEnv::default()));
@@ -23561,7 +23452,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let e = fixture("reseed-unprepared");
         let _ = boot(&e);
         let sibling = e.0.join("audit-3.jsonl");
-        write_yaml(&e, "", "https://v.example:8200", &sibling, "");
+        write_yaml(&e, "", &sibling, "");
         put(&state_dir(&e.0), MARKER_FILE, "", 0o644);
         let before = trail_of(&e, "audit.jsonl").len();
         let r = block_on_run_inner_with(
@@ -23753,13 +23644,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn an_accepted_baseline_that_no_longer_validates_refuses_to_start() {
         let _g = env_lock();
         let d = fixture("drift");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            PROVIDERS_BLOCK,
-        );
+        write_yaml(&d, "", &d.0.join("audit.jsonl"), PROVIDERS_BLOCK);
         let bounds = TestEnv {
             bounds: Some(maknae_config::EgressBounds {
                 call_timeout_ms: maknae_config::DEFAULT_CALL_TIMEOUT_MS,
@@ -23796,13 +23681,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn an_environment_refusal_at_a_first_start_is_audited() {
         let _g = env_lock();
         let d = fixture("first-env");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            PROVIDERS_BLOCK,
-        );
+        write_yaml(&d, "", &d.0.join("audit.jsonl"), PROVIDERS_BLOCK);
         let r = boot(&d);
         let Err(e @ RunError::Other(m)) = &r else {
             panic!("expected the start refusal, got {r:?}");
@@ -23815,30 +23694,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             ("start", m.as_str())
         );
         assert!(!state_dir(&d.0).join(STORE_FILE).exists());
-    }
-
-    #[test]
-    fn a_vault_block_that_does_not_parse_refuses_after_the_policy_loads() {
-        let _g = env_lock();
-        let d = fixture("vault-after-policy");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200\n  colour: red",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
-        let r = boot(&d);
-        let Err(e @ RunError::Other(m)) = &r else {
-            panic!("expected the start refusal, got {r:?}");
-        };
-        assert!(m.contains("colour"), "{m}");
-        assert_eq!(refusal_exit_code(e), 1);
-        assert_eq!(trail_of(&d, "audit.jsonl").last().unwrap().action, "start");
-        put(&d.0, "authz.yaml", "schema_version: [\n", 0o640);
-        let r = boot(&d);
-        assert!(matches!(r, Err(RunError::Authz(_))), "{r:?}");
-        assert_eq!(trail_of(&d, "audit.jsonl").last().unwrap().action, "authz");
     }
 
     fn refused_naming_sensitive_yaml(d: &Dir) -> String {
@@ -23889,13 +23744,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn a_first_start_offload_or_principal_refusal_is_audited_as_today() {
         let _g = env_lock();
         let d = fixture("first-offload");
-        write_yaml(
-            &d,
-            "",
-            "https://v.example:8200",
-            &d.0.join("audit.jsonl"),
-            "",
-        );
+        write_yaml(&d, "", &d.0.join("audit.jsonl"), "");
         let yaml = std::fs::read_to_string(d.0.join("maknae.yaml"))
             .unwrap()
             .replace("audit:\n", "audit:\n  siem: https://siem.example\n");
@@ -25141,7 +24990,6 @@ mod reload_fixture {
 
     pub(super) const AUTHZ: &str = "schema_version: 1\n";
     pub(super) const ROOT_ADMIN: &str = "schema_version: 1\nbindings:\n  admin: [\"root\"]\n";
-    const VAULT_ADDR_MARKER: &str = "vault_addr_marker: ";
 
     pub(super) struct Fx {
         pub(super) dir: PathBuf,
@@ -25340,7 +25188,7 @@ mod reload_fixture {
     }
 
     /// The fixture's `maknae.yaml`: `core_extra` under `core:`, then `tail`, whose lines
-    /// named by a marker (`vault_addr_marker: `, `socket_path_marker: `, ...) set that
+    /// named by a marker (`socket_path_marker: `, `audit_path_marker: `, ...) set that
     /// value instead of being appended.
     fn yaml(dir: &Path, core_extra: &str, tail: &str) -> String {
         yaml_for(dir, core_extra, tail, &principal())
@@ -25352,14 +25200,11 @@ mod reload_fixture {
         tail: &str,
         principal: &maknae_config::Principal,
     ) -> String {
-        let mut vault_addr = "https://v.example:8200".to_string();
         let mut socket = dir.join("maknaed.sock").display().to_string();
         let mut trail = dir.join("audit.jsonl").display().to_string();
         let (mut transport, mut audit, mut rest) = (String::new(), String::new(), String::new());
         for line in tail.lines() {
-            if let Some(v) = line.strip_prefix(VAULT_ADDR_MARKER) {
-                vault_addr = v.to_string();
-            } else if let Some(v) = line.strip_prefix("transport_tail_max_connections: ") {
+            if let Some(v) = line.strip_prefix("transport_tail_max_connections: ") {
                 transport.push_str(&format!("  max_connections: {v}\n"));
             } else if let Some(v) = line.strip_prefix("socket_path_marker: ") {
                 socket = v.to_string();
@@ -25373,7 +25218,7 @@ mod reload_fixture {
             }
         }
         format!(
-            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {socket}\n{transport}audit:\n  jsonl_path: {trail}\n{audit}principal:\n  name: {name}\n  uid: {uid}\n{deployment}{proxy}{rest}",
+            "core:\n  deployment_id: dev-01\n{core_extra}transport:\n  socket_path: {socket}\n{transport}audit:\n  jsonl_path: {trail}\n{audit}principal:\n  name: {name}\n  uid: {uid}\n{deployment}{proxy}{rest}",
             name = principal.name,
             uid = principal.uid,
             deployment = crate::test_fixtures::DEPLOYMENT_YAML,
@@ -28449,11 +28294,11 @@ mod reload_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_never_applies_a_baseline_change_and_records_the_set_once() {
-        let fx = Fx::with_baseline("vault-at-reload").await;
+        let fx = Fx::with_baseline("restart-at-reload").await;
         let before = fx.stored();
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         bounded(fx.reloader.run()).await.unwrap();
-        assert_eq!(fx.stored(), before, "a reload does not move vault");
+        assert_eq!(fx.stored(), before, "a reload does not move transport");
         let pending: Vec<_> = fx
             .seen()
             .into_iter()
@@ -28466,7 +28311,7 @@ mod reload_tests {
         assert!(
             pending[0]
                 .reason
-                .ends_with("(apply: restart; sections: vault)"),
+                .ends_with("(apply: restart; sections: transport)"),
             "{}",
             pending[0].reason
         );
@@ -28489,7 +28334,7 @@ mod reload_tests {
     async fn a_pending_set_whose_record_failed_is_recorded_by_the_next_reload() {
         use std::sync::atomic::Ordering::SeqCst;
         let fx = Fx::with_baseline("pending-retry").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         fx.reloader.sink.fail_baseline.store(true, SeqCst);
         bounded(fx.reloader.run()).await.unwrap();
         let recorded = |fx: &Fx| {
@@ -28517,7 +28362,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_pending_record_follows_the_reload_outcome() {
         let fx = Fx::with_baseline("pending-order").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         bounded(fx.reloader.run()).await.unwrap();
         let actions: Vec<String> = fx.seen().into_iter().map(|s| s.action).collect();
         assert_eq!(
@@ -28683,7 +28528,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_file_reverted_to_the_baseline_clears_the_pending_set() {
         let fx = Fx::with_baseline("revert").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(fx.status_lines().len(), 1);
         fx.write_yaml("", "");
@@ -28698,7 +28543,7 @@ mod reload_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_reload_publishes_no_pending_set() {
         let fx = Fx::with_baseline("refused-publishes-nothing").await;
-        fx.write_yaml("", "vault_addr_marker: https://w.example:8200\n");
+        fx.write_yaml("", "transport_tail_max_connections: 7\n");
         fx.write_bindings("schema_version: [\n");
         assert!(bounded(fx.reloader.run()).await.is_err());
         assert!(fx.status_lines().is_empty());
