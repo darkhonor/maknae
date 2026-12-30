@@ -587,6 +587,18 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_section_with_no_github_app_is_off_and_reads_no_role_id() {
+        let (_d, api) = dead_vault();
+        let yaml = format!("vault:\n  approle_mount: approle-mint\n{APIS_ONLY_YAML}");
+        let reads = Reads::new(Ok(Some(file(&yaml))), Ok("role"), Ok("secret"));
+        let st = loaded(&reads, &api);
+        assert!(matches!(st.state, MintingState::Off), "{st:?}");
+        assert_eq!(reads.calls(), [("minting", minting_yaml())]);
+        let rt = runtime();
+        assert!(wired(st, &rt).0.mint.is_none());
+    }
+
+    #[test]
     fn a_reach_frame_without_minting_is_refused_and_prompts_still_serve() {
         let (_d, api) = dead_vault();
         let rt = runtime();

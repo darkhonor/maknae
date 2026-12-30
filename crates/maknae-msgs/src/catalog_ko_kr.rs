@@ -92,7 +92,7 @@ pub(crate) fn text(id: MsgId) -> &'static str {
             "{member}의 SecretID를 AppRole 마운트 {mount}에 대해 봉인했어요. 이전 SecretID {count}개를 폐기했어요"
         }
         MsgId::EnrollMintingWithdrawn => {
-            "minting.yaml에 GitHub App이 없어요. Egress Daemon의 발급 로그인을 지우고 SecretID {count}개를 폐기했어요"
+            "minting.yaml에 GitHub App이 없어요. Egress Daemon의 발급 로그인을 지웠고, SecretID {count}개 중 Vault에 남은 것은 없어요"
         }
         MsgId::EnrollAgentRetired => "이 에이전트의 이전 SecretID {count}개를 폐기했어요",
         MsgId::EnrollAgentReload => {

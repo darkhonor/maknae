@@ -1795,7 +1795,6 @@ pub(crate) fn read_records(
 
 /// The AppRole mount of every enrolled agent; none when the agents directory
 /// does not exist yet.
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn recorded_agent_mounts() -> Result<Vec<String>, EnrollError> {
     match maknae_io::open_anchor(
         Path::new(AGENTS_DIR),
@@ -1811,7 +1810,6 @@ pub(crate) fn recorded_agent_mounts() -> Result<Vec<String>, EnrollError> {
     }
 }
 
-#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn agent_mounts(agents: &maknae_io::Anchor) -> Result<Vec<String>, EnrollError> {
     Ok(records(agents)?
         .into_iter()

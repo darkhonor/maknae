@@ -87,7 +87,7 @@ pub(crate) fn text(id: MsgId) -> &'static str {
             "Sealed the SecretID of {member} for AppRole mount {mount} and destroyed {count} earlier one(s)"
         }
         MsgId::EnrollMintingWithdrawn => {
-            "minting.yaml configures no GitHub App: removed the Egress Daemon's minting login and destroyed its {count} SecretID(s)"
+            "minting.yaml configures no GitHub App: removed the Egress Daemon's minting login, and none of its {count} SecretID(s) remains in Vault"
         }
         MsgId::EnrollAgentRetired => "Destroyed {count} earlier SecretID(s) of this agent",
         MsgId::EnrollAgentReload => {

@@ -750,7 +750,8 @@ pub struct EnrollArgs {
     #[arg(long, default_value = "maknae/users")]
     pub user_prefix: String,
     /// Read the Vault token from this file instead of an interactive prompt; it is read only
-    /// when `minting.yaml` configures a GitHub App.
+    /// when the Egress Daemon's minting login is to be placed (`minting.yaml` configures a
+    /// GitHub App) or taken back (it no longer does).
     #[arg(long)]
     pub token_file: Option<PathBuf>,
     /// Override the CLI config directory (default: `<passwd-home>/.maknae`).
@@ -775,6 +776,7 @@ impl EnrollArgs {
         match (&self.vault_addr, &self.deployment_id, &self.vault_ca) {
             (Some(addr), Some(id), Some(ca)) => {
                 maknae_vault::validate_deployment_id(id).map_err(EnrollError::Vault)?;
+                maknae_vault::validate_vault_addr(addr).map_err(EnrollError::Vault)?;
                 Ok((addr, id, ca))
             }
             _ => Err(EnrollError::State(
@@ -1122,8 +1124,8 @@ fn vault_port_label_command(port: u16) -> std::process::Command {
     cmd
 }
 
-/// maknaed_t may connect only to `maknae_vault_port_t`, so the port is labeled before any Vault
-/// call.
+/// Maknae's domains reach Vault only on `maknae_vault_port_t`, so the port is labeled before any
+/// Vault call.
 fn label_vault_port(
     addr: &str,
     selinux: bool,
@@ -1141,10 +1143,21 @@ fn label_vault_port(
     let mut detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if out.status.code() == Some(3) && port == 443 {
         detail.push_str(
-            " Vault must listen on a port other than 443 (http_port_t), since maknaed may connect only to maknae_vault_port_t",
+            " Vault must listen on a port other than 443 (http_port_t), since Maknae's services may connect to Vault only on maknae_vault_port_t",
         );
     }
     Err(refused(detail))
+}
+
+/// Labels the port first, so the probe runs on the port every later Vault call uses.
+fn reach_vault(
+    addr: &str,
+    selinux: bool,
+    label: impl FnOnce(u16) -> std::io::Result<std::process::Output>,
+    reach: impl FnOnce(&str) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    label_vault_port(addr, selinux, label)?;
+    reach(addr)
 }
 
 fn check_vault_reachable(addr: &str) -> Result<(), EnrollError> {
@@ -2513,6 +2526,16 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     let operator = preflight_check(euid, sudo_uid, sudo_user.as_deref(), &RealPasswd)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
     let (vault_addr, _, vault_ca_path) = args.host_required()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
+    )]
+    let read = std::fs::read(vault_ca_path);
+    let vault_ca_bytes = read.map_err(|e| EnrollError::Io {
+        path: vault_ca_path.to_path_buf(),
+        source: e.to_string(),
+    })?;
+    check_vault_ca(vault_ca_path, &vault_ca_bytes)?;
     check_vault_layout(args)?;
     let seal_home = seal_pub_home(cfg!(target_os = "macos"), read_os_release)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
@@ -2534,15 +2557,15 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         .unwrap_or_else(|| operator.home.join(".maknae"));
     let macos = cfg!(target_os = "macos");
 
-    label_vault_port(
+    reach_vault(
         vault_addr,
         maknae_policy_enforced(
             maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
             maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
         ),
         |port| vault_port_label_command(port).output(),
+        check_vault_reachable,
     )?;
-    check_vault_reachable(vault_addr)?;
     let minting = minting_plan(&operator, vault_addr)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
@@ -2590,17 +2613,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         });
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "enrollment input reads keep their caller-selected symlink and permission semantics; maknae-io has no follow-final-symlink read contract"
-    )]
-    let read = std::fs::read(vault_ca_path);
-    let vault_ca_bytes = read.map_err(|e| EnrollError::Io {
-        path: vault_ca_path.to_path_buf(),
-        source: e.to_string(),
-    })?;
-
-    // ---- Step 2: token intake, only for a mint -------------------------------
+    // ---- Step 2: token intake, only to place or take back a minting login ---
     let minting = token_for(minting, || intake_token(args, locale))?
         .map(|(plan, t)| {
             maknae_vault::OperatorClient::new(vault_addr, vault_ca_path, t).map(|c| (plan, c))
@@ -2630,20 +2643,26 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         verbose: args.verbose,
     };
     match step {
-        MintingStep::Mint(files, mount) => {
+        egress_minting::MintingStep::Mint(files, mount) => {
             place_minting(locale, &files, &agent_access::Host, &ops, &mount, summary).await
         }
-        MintingStep::Withdraw(files) => {
+        egress_minting::MintingStep::Withdraw(files) => {
             withdraw_minting(locale, &files, &agent_access::Host, &ops, summary).await
         }
     }
 }
 
-/// What enroll does with the Egress Daemon's minting login.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-enum MintingStep {
-    Mint(egress_minting::MintingFiles, String),
-    Withdraw(egress_minting::MintingFiles),
+/// `--vault-ca` is copied where every Vault client reads it, so a file with no certificate is
+/// refused before any copy is made.
+fn check_vault_ca(path: &Path, pem: &[u8]) -> Result<(), EnrollError> {
+    maknae_vault::certificate_der_from_pem(pem)
+        .map(drop)
+        .map_err(|e| {
+            EnrollError::State(format!(
+                "--vault-ca {}: {e}; nothing was written",
+                path.display()
+            ))
+        })
 }
 
 /// The public issuer file first start writes beside `seal.pub`.
@@ -2666,7 +2685,8 @@ fn check_first_start(issuer: &Path) -> Result<(), EnrollError> {
     }
 }
 
-/// The operator's Vault token, read only when the Egress Daemon is to mint.
+/// The operator's Vault token, read only when the Egress Daemon's minting login is to be placed
+/// or taken back.
 fn token_for<P>(
     plan: Option<P>,
     intake: impl FnOnce() -> Result<MaknaeSecret, EnrollError>,
@@ -2679,46 +2699,31 @@ pub(crate) fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMod
     crate::login::runtime_mode_at(path).map_err(EnrollError::State)
 }
 
-/// A mint when `minting.yaml` configures a GitHub App, its files and mount checked before
-/// anything is written; otherwise the withdrawal of a login an earlier enroll placed.
-fn minting_plan(operator: &Operator, vault_addr: &str) -> Result<Option<MintingStep>, EnrollError> {
-    let yaml = egress_minting::load(&egress_minting::minting_path())?;
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (operator, vault_addr);
-        match yaml.mint() {
-            Some(_) => Err(EnrollError::MintingOnMacos),
-            None => Ok(None),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let files = || {
-            egress_minting::MintingFiles::host(&artifact_write::RealOwnerResolver {
-                operator_uid: operator.uid,
-                operator_gid: operator.gid,
-            })
-        };
-        let login = egress_minting::host_has_login()?;
-        if login {
-            let bounds = Path::new(agent::EGRESS_BOUNDS);
-            let recorded = maknae_config::load_egress_bounds(bounds)
-                .map(|b| b.vault_addr)
-                .map_err(|e| e.to_string());
-            egress_minting::check_login_vault(bounds, recorded, vault_addr)?;
-        }
-        let Some(config) = yaml.mint() else {
-            if !login {
-                return Ok(None);
-            }
-            return Ok(Some(MintingStep::Withdraw(files()?)));
-        };
-        let mount = config.vault.approle_mount.clone();
-        egress_minting::check_mount(&mount, &agent::recorded_agent_mounts()?)?;
-        let files = files()?;
-        egress_minting::check_recorded_mount(&files, &mount)?;
-        Ok(Some(MintingStep::Mint(files, mount)))
-    }
+fn minting_plan(
+    operator: &Operator,
+    vault_addr: &str,
+) -> Result<Option<egress_minting::MintingStep>, EnrollError> {
+    let config = egress_minting::load(&egress_minting::minting_path())?;
+    let macos = cfg!(target_os = "macos");
+    let resolver = artifact_write::RealOwnerResolver {
+        operator_uid: operator.uid,
+        operator_gid: operator.gid,
+    };
+    egress_minting::plan(
+        config.as_ref(),
+        &egress_minting::PlanInputs {
+            macos,
+            login: !macos && egress_minting::host_has_login()?,
+            vault_addr,
+            recorded_vault: &|| {
+                maknae_config::load_egress_bounds(Path::new(agent::EGRESS_BOUNDS))
+                    .map(|b| b.vault_addr)
+                    .map_err(|e| e.to_string())
+            },
+            agent_mounts: &agent::recorded_agent_mounts,
+            files: &|| egress_minting::MintingFiles::host(&resolver),
+        },
+    )
 }
 
 /// Runs once the host's enrollment is complete, so a failure here leaves it in place.
@@ -3644,6 +3649,48 @@ mod tests {
                 maknae_vault::VaultError::InvalidDeploymentId(_)
             ))
         ));
+        for addr in [
+            "http://v.example:8200",
+            "https://user:pw@v.example:8200",
+            "v.example:8200",
+        ] {
+            let mut a = default_args();
+            a.vault_addr = Some(addr.to_string());
+            assert!(
+                matches!(
+                    a.host_required(),
+                    Err(EnrollError::Vault(maknae_vault::VaultError::InvalidAddr(_)))
+                ),
+                "{addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vault_ca_with_no_certificate_in_it_is_refused_naming_the_file() {
+        let path = Path::new("/tmp/SENTINEL-ca.crt");
+        check_vault_ca(path, FIXTURE_CA_PEM.as_bytes()).unwrap();
+        let body = FIXTURE_CA_PEM
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect::<String>();
+        for bad in [
+            String::new(),
+            "not a certificate\n".to_string(),
+            FIXTURE_CA_PEM.replace("CERTIFICATE", "PRIVATE KEY"),
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                &body[..40]
+            ),
+        ] {
+            let e = check_vault_ca(path, bad.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("--vault-ca /tmp/SENTINEL-ca.crt") && e.contains("nothing was written"),
+                "{bad:?}: {e}"
+            );
+        }
     }
 
     // ---- YAML content builders ---------------------------------------------
@@ -4205,43 +4252,6 @@ mod tests {
     }
 
     #[test]
-    fn the_minting_login_is_planned_and_checked_before_any_write_or_token() {
-        let src = include_str!("mod.rs");
-        let plan = &src[src.find("fn minting_plan(").unwrap()..];
-        let plan = &plan[..plan.find("\n}\n").unwrap()];
-        let at = |what: &str| plan.find(what).unwrap_or_else(|| panic!("{what}"));
-        assert!(at("yaml.mint()") < at("Err(EnrollError::MintingOnMacos)"));
-        let linux = &plan[at("#[cfg(not(target_os = \"macos\"))]")..];
-        let at = |what: &str| linux.find(what).unwrap_or_else(|| panic!("{what}"));
-        assert!(at("egress_minting::host_has_login()?") < at("MintingStep::Withdraw(files()?)"));
-        let checked = at("egress_minting::check_login_vault(bounds, recorded, vault_addr)?;");
-        assert!(at("if login {") < checked);
-        assert!(checked < at("let Some(config) = yaml.mint() else {"));
-        assert!(checked < at("MintingStep::Withdraw(files()?)"));
-        assert!(checked < at("let files = files()?;"));
-        assert!(linux.contains("maknae_config::load_egress_bounds(bounds)"));
-        assert!(at("return Ok(None);") < at("MintingStep::Withdraw(files()?)"));
-        assert!(at("egress_minting::check_mount(") < at("let files = files()?;"));
-        assert!(at("let files = files()?;") < at("egress_minting::check_recorded_mount("));
-        assert_eq!(linux.matches("files()?").count(), 2);
-        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
-        let plan_at = at("minting_plan(&operator, vault_addr)");
-        for later in [
-            "token_for(",
-            "OperatorClient::new(",
-            "finish_enrollment(",
-            "place_minting(",
-        ] {
-            assert!(plan_at < at(later), "{later}");
-        }
-        assert_eq!(body.matches("intake_token(").count(), 1);
-        assert!(body.contains("token_for(minting, || intake_token(args, locale))?"));
-        assert_eq!(body.matches("MintingFiles::host(").count(), 0);
-    }
-
-    #[test]
     fn the_macos_preflight_release_checks_each_binary_a_keychain_item_will_trust_before_any_write()
     {
         let src = include_str!("mod.rs");
@@ -4253,41 +4263,6 @@ mod tests {
         assert!(at("items.push(maknae_vault::KeychainPlane::Egress);") < check);
         assert!(check < at("finish_enrollment("));
         assert_eq!(body.matches("verify_release(").count(), 1);
-    }
-
-    #[test]
-    fn a_host_with_no_minting_is_enrolled_without_a_vault_token() {
-        let config = |apps: &str| {
-            let text = format!("vault:\n  approle_mount: m\n{apps}");
-            let doc = maknae_config::load_str(&text).unwrap();
-            egress_minting::MintingYaml::Vault(
-                maknae_config::minting_from_document(&doc)
-                    .unwrap()
-                    .into_minting()
-                    .unwrap(),
-            )
-        };
-        let apps = "github_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
-        for (yaml, asked) in [
-            (egress_minting::MintingYaml::Absent, false),
-            (egress_minting::MintingYaml::NoVault, false),
-            (config(""), false),
-            (config(apps), true),
-        ] {
-            let calls = std::cell::Cell::new(0);
-            let token = token_for(yaml.mint(), || {
-                calls.set(calls.get() + 1);
-                Ok(MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap())
-            })
-            .unwrap();
-            assert_eq!(
-                (token.is_some(), calls.get()),
-                (asked, u32::from(asked)),
-                "{yaml:?}"
-            );
-        }
-        let refused = token_for(Some(()), || Err(EnrollError::MissingToken));
-        assert!(matches!(refused, Err(EnrollError::MissingToken)));
     }
 
     #[test]
@@ -4329,9 +4304,13 @@ mod tests {
         let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
         let check = at("check_first_start(&public_issuer_path(seal_home))?;");
         assert!(at("args.host_required()?") < check);
+        let ca = at("check_vault_ca(vault_ca_path, &vault_ca_bytes)?;");
+        assert!(ca < check);
+        assert!(at("minting_plan(&operator, vault_addr)") < at("token_for("));
+        assert!(at("token_for(") < at("finish_enrollment("));
         for later in [
             "plan_bindings(",
-            "label_vault_port(",
+            "reach_vault(",
             "minting_plan(",
             "token_for(",
             "finish_enrollment(",
@@ -4343,11 +4322,39 @@ mod tests {
 
     #[test]
     fn the_vault_port_is_labeled_before_the_reach_probe() {
-        let src = include_str!("mod.rs");
-        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
-        let label = body.find("label_vault_port(").unwrap();
-        assert!(label < body.find("check_vault_reachable(").unwrap());
-        assert!(body[..label].find("vault_addr").is_some());
+        let addr = "https://vault.example:8201";
+        let log = std::cell::RefCell::new(Vec::new());
+        reach_vault(
+            addr,
+            true,
+            |p| {
+                log.borrow_mut().push(format!("label {p}"));
+                exited(0, "")
+            },
+            |a| {
+                log.borrow_mut().push(format!("reach {a}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *log.borrow(),
+            ["label 8201".to_string(), format!("reach {addr}")]
+        );
+
+        let reached = std::cell::Cell::new(false);
+        let e = reach_vault(
+            addr,
+            true,
+            |_| exited(1, "refused"),
+            |_| {
+                reached.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::VaultPortLabel { .. }), "{e:?}");
+        assert!(!reached.get());
     }
 
     // A fixed, valid, throwaway self-signed CA (P-384, generated once via

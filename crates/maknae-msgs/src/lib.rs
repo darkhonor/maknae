@@ -96,7 +96,8 @@ pub enum MsgId {
     EnrollAgentReload,
     /// The Egress Daemon's minting SecretID is sealed. Carries `{member}`, `{mount}` and `{count}`.
     EnrollMintingEnrolled,
-    /// The Egress Daemon's minting login, no longer configured, was taken back. Carries `{count}`.
+    /// The Egress Daemon's minting login, no longer configured, was taken back, and none of its
+    /// SecretIDs remains in Vault. Carries `{count}`.
     EnrollMintingWithdrawn,
     /// An enrolled agent's read access was granted again. Carries `{agent}` and `{account}`.
     EnrollAgentAccessRefreshed,

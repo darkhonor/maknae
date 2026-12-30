@@ -50,41 +50,63 @@ pub(crate) fn minting_path() -> PathBuf {
     parent(ContentKind::MintRoleId).join(maknae_config::MINTING_FILE)
 }
 
-/// What `egress/minting.yaml` holds.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum MintingYaml {
-    Absent,
-    NoVault,
-    Vault(MintingConfig),
-}
-
-impl MintingYaml {
-    /// The configuration, when it names a GitHub App to mint for.
-    pub(crate) fn mint(&self) -> Option<&MintingConfig> {
-        match self {
-            MintingYaml::Vault(c) if !c.github_apps.is_empty() => Some(c),
-            MintingYaml::Vault(_) | MintingYaml::Absent | MintingYaml::NoVault => None,
-        }
-    }
-}
-
-pub(crate) fn load(path: &Path) -> Result<MintingYaml, EnrollError> {
+/// The minting `minting.yaml` asks for, by the rule the Egress Daemon reads it with.
+pub(crate) fn load(path: &Path) -> Result<Option<MintingConfig>, EnrollError> {
     maknae_config::load_minting(path)
-        .map(classify)
+        .map(|f| f.and_then(maknae_config::MintingFile::into_minting))
         .map_err(|e| EnrollError::MintingConfig {
             path: path.to_path_buf(),
             detail: e.to_string(),
         })
 }
 
-fn classify(file: Option<maknae_config::MintingFile>) -> MintingYaml {
-    match file {
-        None => MintingYaml::Absent,
-        Some(f) => match f.into_minting() {
-            Some(config) => MintingYaml::Vault(config),
-            None => MintingYaml::NoVault,
-        },
+/// What enroll does with the Egress Daemon's minting login.
+#[derive(Debug)]
+pub(crate) enum MintingStep {
+    Mint(MintingFiles, String),
+    Withdraw(MintingFiles),
+}
+
+/// What [`plan`] reads from the host, each read only when the plan needs it.
+pub(crate) struct PlanInputs<'a> {
+    pub macos: bool,
+    pub login: bool,
+    pub vault_addr: &'a str,
+    pub recorded_vault: &'a dyn Fn() -> Result<String, String>,
+    pub agent_mounts: &'a dyn Fn() -> Result<Vec<String>, EnrollError>,
+    pub files: &'a dyn Fn() -> Result<MintingFiles, EnrollError>,
+}
+
+/// A mint when `minting.yaml` asks for one, the withdrawal of a login an earlier enroll placed
+/// when it does not, otherwise nothing; every refusal comes before anything is written.
+pub(crate) fn plan(
+    config: Option<&MintingConfig>,
+    host: &PlanInputs<'_>,
+) -> Result<Option<MintingStep>, EnrollError> {
+    if host.macos {
+        return match config {
+            Some(_) => Err(EnrollError::MintingOnMacos),
+            None => Ok(None),
+        };
     }
+    if host.login {
+        check_login_vault(
+            Path::new(super::agent::EGRESS_BOUNDS),
+            (host.recorded_vault)(),
+            host.vault_addr,
+        )?;
+    }
+    let Some(config) = config else {
+        if !host.login {
+            return Ok(None);
+        }
+        return Ok(Some(MintingStep::Withdraw((host.files)()?)));
+    };
+    let mount = config.vault.approle_mount.clone();
+    check_mount(&mount, &(host.agent_mounts)()?)?;
+    let files = (host.files)()?;
+    check_recorded_mount(&files, &mount)?;
+    Ok(Some(MintingStep::Mint(files, mount)))
 }
 
 /// The Egress Daemon logs in on a mount of its own, not an agent's.
@@ -101,6 +123,7 @@ pub(crate) fn check_mount(mount: &str, agent_mounts: &[String]) -> Result<(), En
 
 /// Where this host keeps the Egress Daemon's login; `root` owns every file, and the role id is
 /// readable by `egress_group`.
+#[derive(Debug)]
 pub(crate) struct MintingFiles {
     pub egress: PathBuf,
     pub private: PathBuf,
@@ -489,9 +512,10 @@ pub(crate) async fn enroll_egress<O: MintingOps>(
 }
 
 /// Takes back a login `minting.yaml` no longer asks for: the drop-in and the login files go and
-/// the unit restarts before Vault is reached, then every recorded SecretID is destroyed, and the state
-/// file goes last so a failure is retried by the next enroll. A destroy that fails stays
-/// recorded under `retiring`, unless Vault no longer has the role or mount.
+/// the unit restarts before Vault is reached, then every SecretID recorded or listed for the role
+/// is destroyed, and the state file goes last so a failure is retried by the next enroll. A
+/// destroy that fails stays recorded under `retiring`, unless Vault no longer has the role or
+/// mount.
 pub(crate) async fn withdraw_egress<O: MintingOps>(
     ops: &O,
     files: &MintingFiles,
@@ -501,12 +525,18 @@ pub(crate) async fn withdraw_egress<O: MintingOps>(
     let prior = files.read_state()?;
     files.deactivate(run)?;
     let mount = prior.approle_mount.clone();
+    let listed = if mount.is_empty() {
+        Vec::new()
+    } else {
+        listed_at_vault(ops, &mount).await?
+    };
     let all = super::agent::dedup(
         prior
             .live
             .iter()
             .chain(&prior.pending)
-            .chain(&prior.retiring),
+            .chain(&prior.retiring)
+            .chain(&listed),
     );
     let retiring = AgentState {
         live: Vec::new(),
@@ -538,6 +568,17 @@ pub(crate) async fn withdraw_egress<O: MintingOps>(
     }
     files.remove_state()?;
     Ok(all.len())
+}
+
+/// The role's SecretIDs at Vault, none when Vault no longer has the role or mount.
+async fn listed_at_vault<O: MintingOps>(ops: &O, mount: &str) -> Result<Vec<String>, EnrollError> {
+    match ops.list_accessors(mount).await {
+        Ok(listed) => Ok(listed),
+        Err(e) => match ops.role_exists(mount).await {
+            Ok(false) => Ok(Vec::new()),
+            Ok(true) | Err(_) => Err(e),
+        },
+    }
 }
 
 pub(crate) struct RealMintingOps<'a> {
@@ -790,6 +831,15 @@ mod tests {
         }
         fn has_state(&self) -> bool {
             state_present(&self.files.private, self.files.root.uid).unwrap()
+        }
+        fn files_again(&self) -> MintingFiles {
+            MintingFiles {
+                egress: self.files.egress.clone(),
+                private: self.files.private.clone(),
+                units: self.files.units.clone(),
+                root: self.files.root,
+                egress_group: self.files.egress_group,
+            }
         }
         fn probing(&self) -> Fake {
             Fake {
@@ -1072,10 +1122,16 @@ mod tests {
         assert!(!h.role_id().exists());
     }
 
-    fn parsed(h: &Host) -> MintingYaml {
+    fn parsed(h: &Host) -> Option<MintingConfig> {
         let text = std::fs::read_to_string(h.yaml()).unwrap();
-        let doc = maknae_config::load_str(&text).unwrap();
-        classify(Some(maknae_config::minting_from_document(&doc).unwrap()))
+        config(&text)
+    }
+
+    fn config(text: &str) -> Option<MintingConfig> {
+        let doc = maknae_config::load_str(text).unwrap();
+        maknae_config::minting_from_document(&doc)
+            .unwrap()
+            .into_minting()
     }
 
     fn yaml_perms(h: &Host, text: &str) {
@@ -1085,26 +1141,240 @@ mod tests {
 
     const MINTS: &str = "vault:\n  approle_mount: m\ngithub_apps:\n  acme:\n    app_id: 1\n    installation_id: 2\n    host: github.com\n    api: https://api.github.com\n    transit_mount: t\n    transit_key: k\napis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
 
+    const VAULT_AT: &str = "https://vault.example:8200";
+
+    #[derive(Default)]
+    struct Asked {
+        recorded_vault: Cell<u32>,
+        agent_mounts: Cell<u32>,
+        files: Cell<u32>,
+    }
+
+    impl Asked {
+        fn counts(&self) -> (u32, u32, u32) {
+            (
+                self.recorded_vault.get(),
+                self.agent_mounts.get(),
+                self.files.get(),
+            )
+        }
+    }
+
+    fn planned(
+        h: &Host,
+        config: Option<&MintingConfig>,
+        macos: bool,
+        login: bool,
+        recorded: &str,
+        mounts: &[&str],
+        asked: &Asked,
+    ) -> Result<Option<MintingStep>, EnrollError> {
+        let recorded = recorded.to_string();
+        let mounts = strings(mounts);
+        plan(
+            config,
+            &PlanInputs {
+                macos,
+                login,
+                vault_addr: VAULT_AT,
+                recorded_vault: &|| {
+                    asked.recorded_vault.set(asked.recorded_vault.get() + 1);
+                    Ok(recorded.clone())
+                },
+                agent_mounts: &|| {
+                    asked.agent_mounts.set(asked.agent_mounts.get() + 1);
+                    Ok(mounts.clone())
+                },
+                files: &|| {
+                    asked.files.set(asked.files.get() + 1);
+                    Ok(h.files_again())
+                },
+            },
+        )
+    }
+
+    fn token_asked(step: Option<MintingStep>) -> u32 {
+        let calls = Cell::new(0);
+        let token = super::super::token_for(step, || {
+            calls.set(calls.get() + 1);
+            Ok(MaknaeSecret::new(Zeroizing::new("t".to_string())).unwrap())
+        })
+        .unwrap();
+        assert_eq!(token.is_some(), calls.get() == 1);
+        calls.get()
+    }
+
+    #[test]
+    fn a_host_with_no_minting_is_enrolled_without_a_vault_token() {
+        let h = host("plan-nothing");
+        let apis_only =
+            "apis:\n  github.com:\n    provider: github\n    api: https://api.github.com\n";
+        for text in [None, Some(apis_only), Some("vault:\n  approle_mount: m\n")] {
+            let c = text.and_then(config);
+            assert!(c.is_none(), "{text:?}");
+            for macos in [false, true] {
+                let asked = Asked::default();
+                let step = planned(&h, c.as_ref(), macos, false, VAULT_AT, &[], &asked).unwrap();
+                assert!(step.is_none());
+                assert_eq!(asked.counts(), (0, 0, 0), "{text:?} macos {macos}");
+                assert_eq!(token_asked(step), 0);
+            }
+        }
+        assert!(std::fs::read_dir(&h.files.private)
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(matches!(
+            super::super::token_for(Some(()), || Err(EnrollError::MissingToken)),
+            Err(EnrollError::MissingToken)
+        ));
+    }
+
+    #[test]
+    fn the_plan_mints_when_asked_and_takes_back_a_login_no_longer_asked_for() {
+        let h = host("plan");
+        let mints = config(MINTS);
+        let asked = Asked::default();
+        let step = planned(
+            &h,
+            mints.as_ref(),
+            false,
+            false,
+            VAULT_AT,
+            &["other"],
+            &asked,
+        );
+        assert!(matches!(step, Ok(Some(MintingStep::Mint(_, ref m))) if m == "m"));
+        assert_eq!(asked.counts(), (0, 1, 1));
+        assert_eq!(token_asked(step.unwrap()), 1);
+
+        let asked = Asked::default();
+        let step = planned(&h, mints.as_ref(), false, true, VAULT_AT, &[], &asked);
+        assert!(matches!(step, Ok(Some(MintingStep::Mint(..)))));
+        assert_eq!(asked.counts(), (1, 1, 1));
+
+        let asked = Asked::default();
+        let step = planned(&h, None, false, true, &format!("{VAULT_AT}/"), &[], &asked);
+        assert!(matches!(step, Ok(Some(MintingStep::Withdraw(_)))));
+        assert_eq!(asked.counts(), (1, 0, 1));
+        assert_eq!(token_asked(step.unwrap()), 1);
+
+        let asked = Asked::default();
+        let e = planned(&h, mints.as_ref(), true, false, VAULT_AT, &[], &asked).unwrap_err();
+        assert!(matches!(e, EnrollError::MintingOnMacos), "{e:?}");
+        assert_eq!(asked.counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_mount_and_address_refusals_come_before_any_file_is_touched() {
+        let h = host("plan-refused");
+        let mints = config(MINTS);
+        let asked = Asked::default();
+        let e = planned(&h, mints.as_ref(), false, false, VAULT_AT, &["m/"], &asked).unwrap_err();
+        assert!(matches!(e, EnrollError::InvalidVaultMount(_)), "{e:?}");
+        assert_eq!(asked.counts(), (0, 1, 0));
+
+        for config in [mints.as_ref(), None] {
+            let asked = Asked::default();
+            let e = planned(
+                &h,
+                config,
+                false,
+                true,
+                "https://vault.old:8200",
+                &[],
+                &asked,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains("https://vault.old:8200") && e.contains(VAULT_AT),
+                "{e}"
+            );
+            assert_eq!(asked.counts(), (1, 0, 0));
+        }
+
+        h.write_state(&["old"]);
+        let before = h.read_state();
+        let asked = Asked::default();
+        let e = planned(&h, mints.as_ref(), false, true, VAULT_AT, &[], &asked)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(MOUNT) && e.contains("minting.yaml vault.approle_mount is m"),
+            "{e}"
+        );
+        assert_eq!(asked.counts(), (1, 1, 1));
+        assert_eq!(h.read_state(), before);
+        assert!(!h.role_id().exists() && !h.files.custody_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_also_destroys_the_secret_ids_vault_lists_for_the_role() {
+        let h = host("withdraw-listed");
+        egress(&h, &Fake::default()).await.unwrap();
+        let fake = Fake {
+            listed: strings(&["stray", "acc-new"]),
+            state_at_destroy: Some(h.files.state_path()),
+            ..Fake::default()
+        };
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 2);
+        let log = fake.log();
+        assert_eq!(
+            log,
+            strings(&[
+                RELOAD,
+                RESTART,
+                &format!("list {MOUNT}"),
+                &format!("destroy {MOUNT} acc-new"),
+                &format!("destroy {MOUNT} stray"),
+            ])
+        );
+        for at_destroy in fake.seen.borrow().iter() {
+            assert_eq!(at_destroy.retiring, strings(&["acc-new", "stray"]));
+        }
+        assert!(!h.files.state_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_list_that_fails_is_tolerated_only_when_vault_no_longer_has_the_role() {
+        let h = host("withdraw-list-fails");
+        egress(&h, &Fake::default()).await.unwrap();
+        let fake = Fake {
+            fail: [format!("list {MOUNT}")].into(),
+            ..Fake::default()
+        };
+        assert!(withdraw_egress(&fake, &h.files, &fake).await.is_err());
+        assert!(!fake.log().iter().any(|l| l.starts_with("destroy")));
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+
+        let fake = Fake {
+            fail: [format!("list {MOUNT}")].into(),
+            role_gone: true,
+            ..Fake::default()
+        };
+        assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 1);
+        assert!(fake.log().contains(&format!("destroy {MOUNT} acc-new")));
+        assert!(!h.files.state_path().exists());
+    }
+
     #[test]
     fn only_github_apps_make_the_daemon_mint() {
         let h = host("mints");
         yaml_perms(&h, MINTS);
         assert_eq!(
-            parsed(&h).mint().map(|c| c.vault.approle_mount.as_str()),
-            Some("m")
+            parsed(&h).map(|c| c.vault.approle_mount),
+            Some("m".to_string())
         );
         yaml_perms(&h, "vault:\n  approle_mount: m\n");
-        assert!(matches!(parsed(&h), MintingYaml::Vault(_)));
-        assert!(parsed(&h).mint().is_none());
-        assert!(MintingYaml::Absent.mint().is_none());
-        assert!(MintingYaml::NoVault.mint().is_none());
+        assert!(parsed(&h).is_none());
     }
 
     #[test]
     fn a_minting_yaml_that_cannot_be_used_names_its_path_and_requirement() {
         let (d, _) = scratch_anchor("minting-load");
         let path = d.join("minting.yaml");
-        assert_eq!(load(&path).unwrap(), MintingYaml::Absent);
+        assert_eq!(load(&path).unwrap(), None);
         for (mode, text) in [
             (0o644, "vault:\n  approle_mount: m\n"),
             (0o640, "vault: [\n"),
@@ -1292,7 +1562,12 @@ mod tests {
         assert!(!h.has_state());
         assert_eq!(
             fake.log(),
-            strings(&[RELOAD, RESTART, &format!("destroy {MOUNT} acc-new")])
+            strings(&[
+                RELOAD,
+                RESTART,
+                &format!("list {MOUNT}"),
+                &format!("destroy {MOUNT} acc-new")
+            ])
         );
         assert_eq!(
             *fake.at.borrow(),
