@@ -1,13 +1,16 @@
-/// One entered line, read. Text is borrowed from the line, never copied.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Parsed<'a> {
+use super::notice::Command;
+use std::ops::Range;
+
+/// One entered line, read. An add's text is where it sits in the line, never a copy.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Parsed {
     /// Nothing but white space.
     Empty,
     /// Plain text: the whole line is the request.
     Request,
     Add {
         number: Option<u32>,
-        text: &'a str,
+        text: Range<usize>,
     },
     Stop(Option<u32>),
     StopAll,
@@ -18,66 +21,63 @@ pub enum Parsed<'a> {
     Help,
     /// A `/word` the session does not know.
     Unknown,
-    /// A known command written wrongly: the line that says how to write it.
-    Usage(&'static str),
+    /// A known command written wrongly.
+    Usage(Command),
 }
 
-pub const ADD_USAGE: &str = "usage: /add [n] <text>";
-pub const STOP_USAGE: &str = "usage: /stop [n | all]";
-pub const DROP_USAGE: &str = "usage: /drop [n]";
-pub const STATUS_USAGE: &str = "usage: /status [n]";
-pub const LIST_USAGE: &str = "usage: /list";
-pub const BYE_USAGE: &str = "usage: /bye";
-pub const HELP_USAGE: &str = "usage: /help";
-
-pub fn parse(line: &str) -> Parsed<'_> {
+pub fn parse(line: &str) -> Parsed {
     if line.trim().is_empty() {
         return Parsed::Empty;
     }
     let Some(rest) = line.strip_prefix('/') else {
         return Parsed::Request;
     };
-    let (word, args) = match rest.find(char::is_whitespace) {
-        Some(at) => (&rest[..at], rest[at..].trim()),
-        None => (rest, ""),
+    let (word, args, from) = match rest.find(char::is_whitespace) {
+        Some(at) => {
+            let after = &rest[at..];
+            let from = 1 + at + after.len() - after.trim_start().len();
+            (&rest[..at], after.trim(), from)
+        }
+        None => (rest, "", line.len()),
     };
     match word {
-        "add" => add(args),
+        "add" => add(args, from),
         "stop" if args == "all" => Parsed::StopAll,
-        "stop" => number_only(args, Parsed::Stop, STOP_USAGE),
-        "drop" => number_only(args, Parsed::Drop, DROP_USAGE),
-        "status" => number_only(args, Parsed::Status, STATUS_USAGE),
-        "list" => bare(args, Parsed::List, LIST_USAGE),
-        "bye" => bare(args, Parsed::Bye, BYE_USAGE),
-        "help" => bare(args, Parsed::Help, HELP_USAGE),
+        "stop" => number_only(args, Parsed::Stop, Command::Stop),
+        "drop" => number_only(args, Parsed::Drop, Command::Drop),
+        "status" => number_only(args, Parsed::Status, Command::Status),
+        "list" => bare(args, Parsed::List, Command::List),
+        "bye" => bare(args, Parsed::Bye, Command::Bye),
+        "help" => bare(args, Parsed::Help, Command::Help),
         _ => Parsed::Unknown,
     }
 }
 
-fn add(args: &str) -> Parsed<'_> {
-    let (first, rest) = match args.find(char::is_whitespace) {
-        Some(at) => (&args[..at], args[at..].trim_start()),
-        None => (args, ""),
+/// `args` starts at byte `from` of the line.
+fn add(args: &str, from: usize) -> Parsed {
+    let (first, rest, rest_from) = match args.find(char::is_whitespace) {
+        Some(at) => {
+            let after = &args[at..];
+            let rest = after.trim_start();
+            (&args[..at], rest, from + args.len() - rest.len())
+        }
+        None => (args, "", from + args.len()),
     };
     match number(first) {
         Some(n) if !rest.is_empty() => Parsed::Add {
             number: Some(n),
-            text: rest,
+            text: rest_from..rest_from + rest.len(),
         },
-        Some(_) => Parsed::Usage(ADD_USAGE),
-        None if args.is_empty() => Parsed::Usage(ADD_USAGE),
+        Some(_) => Parsed::Usage(Command::Add),
+        None if args.is_empty() => Parsed::Usage(Command::Add),
         None => Parsed::Add {
             number: None,
-            text: args,
+            text: from..from + args.len(),
         },
     }
 }
 
-fn number_only<'a>(
-    args: &str,
-    make: fn(Option<u32>) -> Parsed<'a>,
-    usage: &'static str,
-) -> Parsed<'a> {
+fn number_only(args: &str, make: fn(Option<u32>) -> Parsed, usage: Command) -> Parsed {
     if args.is_empty() {
         return make(None);
     }
@@ -87,7 +87,7 @@ fn number_only<'a>(
     }
 }
 
-fn bare<'a>(args: &str, parsed: Parsed<'a>, usage: &'static str) -> Parsed<'a> {
+fn bare(args: &str, parsed: Parsed, usage: Command) -> Parsed {
     if args.is_empty() {
         parsed
     } else {
@@ -107,6 +107,14 @@ fn number(word: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The add's number and its text, read back out of the line.
+    fn add_of(line: &str) -> Option<(Option<u32>, &str)> {
+        match parse(line) {
+            Parsed::Add { number, text } => Some((number, &line[text])),
+            _ => None,
+        }
+    }
 
     #[test]
     fn an_unknown_slash_word_is_never_sent_as_a_task() {
@@ -132,45 +140,30 @@ mod tests {
         assert_eq!(parse("/bye"), Parsed::Bye);
         assert_eq!(parse("/help"), Parsed::Help);
         assert_eq!(
-            parse("/add 1 also the logs"),
-            Parsed::Add {
-                number: Some(1),
-                text: "also the logs"
-            }
+            add_of("/add 1 also the logs"),
+            Some((Some(1), "also the logs"))
         );
-        assert_eq!(
-            parse("/add also the logs"),
-            Parsed::Add {
-                number: None,
-                text: "also the logs"
-            }
-        );
-        assert_eq!(
-            parse("/add\tx"),
-            Parsed::Add {
-                number: None,
-                text: "x"
-            }
-        );
+        assert_eq!(add_of("/add also the logs"), Some((None, "also the logs")));
+        assert_eq!(add_of("/add\tx"), Some((None, "x")));
     }
 
     #[test]
     fn a_malformed_command_says_how_to_write_it_and_sends_nothing() {
-        assert_eq!(parse("/stop two"), Parsed::Usage(STOP_USAGE));
-        assert_eq!(parse("/stop 0"), Parsed::Usage(STOP_USAGE));
-        assert_eq!(parse("/stop 2 3"), Parsed::Usage(STOP_USAGE));
-        assert_eq!(parse("/stop 99999999999"), Parsed::Usage(STOP_USAGE));
-        assert_eq!(parse("/stop +2"), Parsed::Usage(STOP_USAGE));
-        assert_eq!(parse("/stop all now"), Parsed::Usage(STOP_USAGE));
-        assert_eq!(parse("/stop ALL"), Parsed::Usage(STOP_USAGE));
-        assert_eq!(parse("/drop -1"), Parsed::Usage(DROP_USAGE));
-        assert_eq!(parse("/status x"), Parsed::Usage(STATUS_USAGE));
-        assert_eq!(parse("/add"), Parsed::Usage(ADD_USAGE));
-        assert_eq!(parse("/add   "), Parsed::Usage(ADD_USAGE));
-        assert_eq!(parse("/add 2"), Parsed::Usage(ADD_USAGE));
-        assert_eq!(parse("/list all"), Parsed::Usage(LIST_USAGE));
-        assert_eq!(parse("/bye now"), Parsed::Usage(BYE_USAGE));
-        assert_eq!(parse("/help me"), Parsed::Usage(HELP_USAGE));
+        assert_eq!(parse("/stop two"), Parsed::Usage(Command::Stop));
+        assert_eq!(parse("/stop 0"), Parsed::Usage(Command::Stop));
+        assert_eq!(parse("/stop 2 3"), Parsed::Usage(Command::Stop));
+        assert_eq!(parse("/stop 99999999999"), Parsed::Usage(Command::Stop));
+        assert_eq!(parse("/stop +2"), Parsed::Usage(Command::Stop));
+        assert_eq!(parse("/stop all now"), Parsed::Usage(Command::Stop));
+        assert_eq!(parse("/stop ALL"), Parsed::Usage(Command::Stop));
+        assert_eq!(parse("/drop -1"), Parsed::Usage(Command::Drop));
+        assert_eq!(parse("/status x"), Parsed::Usage(Command::Status));
+        assert_eq!(parse("/add"), Parsed::Usage(Command::Add));
+        assert_eq!(parse("/add   "), Parsed::Usage(Command::Add));
+        assert_eq!(parse("/add 2"), Parsed::Usage(Command::Add));
+        assert_eq!(parse("/list all"), Parsed::Usage(Command::List));
+        assert_eq!(parse("/bye now"), Parsed::Usage(Command::Bye));
+        assert_eq!(parse("/help me"), Parsed::Usage(Command::Help));
     }
 
     #[test]
@@ -178,5 +171,14 @@ mod tests {
         assert_eq!(parse(""), Parsed::Empty);
         assert_eq!(parse("  \t"), Parsed::Empty);
         assert_eq!(parse("tidy my downloads"), Parsed::Request);
+    }
+
+    #[test]
+    fn an_adds_text_is_found_where_it_sits_in_the_line() {
+        assert_eq!(add_of("/add  2   more  "), Some((Some(2), "more")));
+        assert_eq!(add_of("/add #12\tx y "), Some((Some(12), "x y")));
+        assert_eq!(add_of("/add \t 가 나 "), Some((None, "가 나")));
+        assert_eq!(add_of("/add 2x"), Some((None, "2x")));
+        assert_eq!(add_of("/stop 2"), None);
     }
 }

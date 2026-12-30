@@ -5,5 +5,6 @@ pub mod book;
 #[cfg(test)]
 mod book_tests;
 pub mod commands;
+pub mod notice;
 pub mod session;
 pub mod text;

@@ -1,3 +1,4 @@
+use crate::tasking::notice::Notice;
 use maknae_client::{Escaper, FixedText, Flow, Full};
 use maknae_proto::TaskClose;
 use std::collections::VecDeque;
@@ -87,15 +88,21 @@ impl EntryId {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Body {
     /// What the person entered; `add_to` names the task it adds to.
-    Request { add_to: Option<u32> },
+    Request {
+        add_to: Option<u32>,
+    },
     /// The agent's report.
-    Report { task: u32, away: bool },
+    Report {
+        task: u32,
+        away: bool,
+    },
     /// The kernel's close of a task; the agent's text is never kept.
     Closed {
         task: u32,
         away: bool,
         close: TaskClose,
     },
+    Notice(Notice),
     /// A line the front end wrote.
     Note,
 }
@@ -105,7 +112,7 @@ impl Body {
     fn kept_until_seen(&self) -> bool {
         match self {
             Body::Report { .. } | Body::Closed { .. } => true,
-            Body::Request { .. } | Body::Note => false,
+            Body::Request { .. } | Body::Notice(_) | Body::Note => false,
         }
     }
 }
@@ -177,6 +184,11 @@ impl Conversation {
     ) -> Result<EntryId, Full> {
         let body = Body::Closed { task, away, close };
         self.push(body, Content::Reserve(NOTICE_BYTES))
+    }
+
+    pub fn push_notice(&mut self, notice: &Notice) -> Result<EntryId, Full> {
+        let charge = NOTICE_BYTES.saturating_add(notice.untrusted_len());
+        self.push(Body::Notice(notice.clone()), Content::Reserve(charge))
     }
 
     pub fn push_note(&mut self, text: &str) -> Result<EntryId, Full> {
@@ -720,5 +732,22 @@ mod tests {
         c.seen(close, close);
         let note = c.push_note(&"n".repeat(100)).unwrap();
         assert_eq!(c.first(), Some(note));
+    }
+
+    #[test]
+    fn a_notice_is_charged_for_the_text_it_carries() {
+        use maknae_client::{Reason, Subject, Unbound, Untrusted};
+        let host = |n: usize| {
+            Notice::NotBound(Unbound {
+                subject: Subject::Host(Untrusted::from("h".repeat(n).as_str())),
+                reason: Reason::UnknownServer,
+            })
+        };
+        let mut c = Conversation::new(3 * 64, 64);
+        let report = c.push_report(1, false, &"r".repeat(64)).unwrap();
+        assert_eq!(c.push_notice(&host(65)), Err(Full));
+        let notice = c.push_notice(&host(64)).unwrap();
+        assert_eq!(c.text_len(notice), 0);
+        assert_eq!(c.first(), Some(report));
     }
 }

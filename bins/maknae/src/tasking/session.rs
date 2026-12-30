@@ -1,14 +1,19 @@
-use super::book::{Answer, Book, Entered, Failure, Op, Standing};
-use super::text::Words;
+use super::book::{Answer, Book, Entered, Failure, Link, Op, Standing};
+use super::text::{self, Words};
 use crate::screen::store::Conversation;
 use crate::screen::HeaderLine;
 use maknae_proto::BoardUnseen;
 use zeroize::Zeroizing;
 
-/// The only way the terminal reaches the task book.
+pub(crate) const SPIN_MS: u64 = 100;
+
+/// The only way the terminal reaches the task book, and the words the
+/// terminal shows for what the book holds.
 pub(crate) struct Session {
     book: Book,
     words: Words,
+    status: Vec<String>,
+    now: u64,
 }
 
 impl std::fmt::Debug for Session {
@@ -20,8 +25,10 @@ impl std::fmt::Debug for Session {
 impl Session {
     pub(crate) fn new(agent: &str, standing: Standing, announce: bool) -> Session {
         Session {
-            book: Book::new(agent, standing, announce),
+            book: Book::new(standing, announce),
             words: Words::new(agent),
+            status: Vec::new(),
+            now: 0,
         }
     }
 
@@ -33,16 +40,48 @@ impl Session {
         &self.words
     }
 
+    /// One row per shown task, its indicator as at the last clock reading.
     pub(crate) fn status(&self) -> &[String] {
-        self.book.status()
+        &self.status
     }
 
     pub(crate) fn header(&self) -> HeaderLine {
-        self.book.header()
+        let state = match (self.book.stopped(), self.book.link(), self.book.standing()) {
+            (true, _, _) => text::LOGIN_ENDED,
+            (_, Link::Unreachable, _) => text::UNREACHABLE,
+            (_, Link::Unreadable, _) => text::UNREADABLE,
+            (_, Link::Unauthenticated, _) => text::NO_IDENTITY,
+            (_, Link::Clock, _) => text::CLOCK,
+            (_, _, Standing::Removed) => "removed",
+            (_, _, Standing::Contained) => "on hold (contained)",
+            (_, _, Standing::Withdrawn) => "you can no longer task this agent",
+            (_, Link::Connecting, Standing::Enrolled) => text::CONNECTING,
+            (_, Link::Connected, Standing::Enrolled) => text::CONNECTED,
+        };
+        let right = match self.book.reports_waiting() {
+            0 if self.book.notices_waiting() > 0 => {
+                "a notice is waiting: scroll down to read on".into()
+            }
+            0 => String::new(),
+            1 => "1 report waiting: scroll down to read on".into(),
+            n => format!("{n} reports waiting: scroll down to read on"),
+        };
+        HeaderLine {
+            left: format!("{} · {state}", self.words.agent()),
+            right,
+        }
     }
 
+    /// The connection as the header names it.
     pub(crate) fn link(&self) -> &'static str {
-        self.book.link()
+        match self.book.link() {
+            Link::Connecting => text::CONNECTING,
+            Link::Connected => text::CONNECTED,
+            Link::Unreachable => text::UNREACHABLE,
+            Link::Unreadable => text::UNREADABLE,
+            Link::Unauthenticated => text::NO_IDENTITY,
+            Link::Clock => text::CLOCK,
+        }
     }
 
     pub(crate) fn enter(
@@ -51,7 +90,9 @@ impl Session {
         now: u64,
         conv: &mut Conversation,
     ) -> Entered {
-        self.book.enter(line, now, conv)
+        let entered = self.book.enter(line, now, conv);
+        self.render(now);
+        entered
     }
 
     pub(crate) fn leave(&mut self, conv: &mut Conversation) -> Entered {
@@ -69,18 +110,36 @@ impl Session {
         conv: &mut Conversation,
     ) {
         self.book.done(answer, now, conv);
+        self.render(now);
     }
 
     pub(crate) fn unseen(&mut self, unseen: BoardUnseen, conv: &mut Conversation) {
         self.book.unseen(unseen, conv);
     }
 
+    /// True when the screen changed: what the book's tick says, or a running
+    /// task's indicator turned.
     pub(crate) fn tick(&mut self, now: u64, conv: &mut Conversation) -> bool {
-        self.book.tick(now, conv)
+        let changed = self.book.tick(now, conv);
+        let turned = now / SPIN_MS != self.now / SPIN_MS;
+        self.render(now);
+        changed || turned && self.book.tasks().iter().any(|t| t.running)
     }
 
-    pub(crate) fn stop(&mut self, line: &str, conv: &mut Conversation) {
-        self.book.stop(line, conv);
+    /// The login ended. No tick follows, so the status rows are cleared here.
+    pub(crate) fn stop(&mut self, conv: &mut Conversation) {
+        self.book.signed_out(conv);
+        self.render(self.now);
+    }
+
+    fn render(&mut self, now: u64) {
+        self.now = now;
+        self.status = self
+            .book
+            .tasks()
+            .iter()
+            .map(|task| self.words.status(task, now))
+            .collect();
     }
 
     pub(crate) fn animating(&self) -> bool {

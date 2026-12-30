@@ -1,9 +1,10 @@
 use super::book::{
     Answer, Entered, Failure, Op, Standing, COLLECT_IDLE_MS, COLLECT_OPEN_MS, POLL_EVERY_MS,
-    SPIN_MS, SWEEP_PAGES, UNSAID_CAP,
+    SWEEP_PAGES, UNSAID_CAP,
 };
-use super::session::Session;
-use super::text::{self, Unknown};
+use super::notice::Sent;
+use super::session::{Session, SPIN_MS};
+use super::text;
 use crate::screen::rows::{shown, Page};
 use crate::screen::store::{Body, Conversation};
 use maknae_client::{Flow, Unbound};
@@ -468,10 +469,7 @@ fn a_refused_acknowledgement_shows_the_reports_again() {
     run.now = COLLECT_IDLE_MS;
     assert!(matches!(run.op(), Op::Collect { after: Some(a) } if a.seq() == 4));
     run.answer(Err(REFUSED));
-    assert_eq!(
-        run.last_text(),
-        text::outcome_unknown_line(Unknown::Collect)
-    );
+    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Collect));
     run.now += COLLECT_IDLE_MS;
     assert!(matches!(run.op(), Op::Collect { after: None }));
     run.answer(reports(vec![report(7, 4, "done", None)]));
@@ -494,7 +492,7 @@ fn a_refused_submit_says_refused_or_unknown_rereads_and_never_resubmits() {
     run.enter("tidy my downloads");
     assert!(matches!(run.op(), Op::Submit { .. }));
     run.answer(Err(REFUSED));
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Unknown::Submit));
+    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Submit));
     assert!(run.book.status().is_empty(), "no task is invented");
     match run.op() {
         Op::Poll { after: None } => {}
@@ -525,7 +523,7 @@ fn a_lost_connection_after_submit_rereads_and_never_resubmits() {
     run.enter("second");
     assert!(matches!(run.op(), Op::Submit { .. }));
     run.answer(Err(Failure::Unreachable { maybe_sent: true }));
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Unknown::Submit));
+    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Submit));
     match run.op() {
         Op::Poll { after: Some(a) } => assert_eq!(a.seq(), 0),
         other => panic!("expected a re-read, got {other:?}"),
@@ -1003,10 +1001,7 @@ fn a_request_the_book_refuses_itself_is_counted_not_taken() {
         5,
         "a read or a command is not counted"
     );
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     for line in ["do it", "/add more", "/stop", "/drop", "/list", "/status 1"] {
         run.enter(line);
     }
@@ -1024,10 +1019,7 @@ fn a_request_the_book_refuses_itself_is_counted_not_taken() {
 #[test]
 fn a_stopped_book_refuses_what_is_typed() {
     let mut run = Run::new(Standing::Enrolled);
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     for line in ["do it", "/add more", "/stop", "/list", "/status 1"] {
         run.enter(line);
         run.nothing_queued();
@@ -1136,7 +1128,7 @@ fn a_notice_that_does_not_fit_waits_and_is_said_later() {
         now: 0,
     };
     let _ = run.op();
-    run.answer(reports(vec![report(1, 1, &"a".repeat(60), None)]));
+    run.answer(reports(vec![report(1, 1, &"a".repeat(100), None)]));
     let _ = run.op();
     run.answer(Ok(Answer::Tasks(vec![])));
     refused(&mut run, "/stop 1");
@@ -1147,10 +1139,7 @@ fn a_notice_that_does_not_fit_waits_and_is_said_later() {
     );
     run.draw_all();
     run.wait(100);
-    assert_eq!(
-        run.last_text(),
-        text::outcome_unknown_line(Unknown::Stop(1))
-    );
+    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Stop(1)));
     assert_eq!(run.book.header().right, "");
 }
 
@@ -1167,7 +1156,7 @@ fn full_run() -> Run {
         now: 0,
     };
     let _ = run.op();
-    run.answer(reports(vec![report(1, 1, &"a".repeat(700), None)]));
+    run.answer(reports(vec![report(1, 1, &"a".repeat(720), None)]));
     let _ = run.op();
     run.answer(Ok(Answer::Tasks(vec![])));
     run
@@ -1221,10 +1210,7 @@ fn deferred_notices_past_the_bound_fold_into_one_line() {
 fn a_stopped_book_sends_nothing_more() {
     let mut run = Run::new(Standing::Enrolled);
     run.enter("x");
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     run.none_due();
     assert_eq!(run.book.header().left, "hobi · login expired");
     assert!(run.book.settled(true));
@@ -1296,10 +1282,7 @@ fn a_login_that_ends_with_requests_queued_counts_them_unsent() {
     let mut run = behind_a_collect();
     run.enter("two");
     run.enter("/stop 1");
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     assert_eq!(run.book.unsent(), 2);
     assert_eq!(run.book.unanswered(), 0, "nothing more will be sent");
     assert!(!run.book.busy());
@@ -1310,10 +1293,7 @@ fn a_stop_all_queued_when_the_login_ends_is_counted_unsent() {
     let mut run = behind_a_collect();
     run.enter("/stop all");
     assert_eq!(run.book.unsent(), 1);
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     assert_eq!(run.book.unsent(), 1);
 }
 
@@ -1322,10 +1302,7 @@ fn a_login_that_ends_before_the_verb_in_flight_was_sent_counts_it_unsent() {
     let mut run = Run::new(Standing::Enrolled);
     run.enter("one");
     let _ = run.op();
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     assert_eq!(run.book.unsent(), 1);
     assert!(!run.book.steering_in_flight());
 }
@@ -1356,10 +1333,7 @@ fn a_read_is_never_counted_unsent() {
     run.enter("/list");
     assert_eq!((run.book.unsent(), run.book.unanswered()), (0, 2));
     assert!(run.book.busy(), "a read still holds the next line");
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     assert_eq!(run.book.unsent(), 0);
 }
 
@@ -1459,10 +1433,7 @@ fn the_spinner_turns_only_while_a_task_is_shown_and_the_login_lives() {
     run.submit("one", 1, 1);
     assert!(run.book.animating());
     assert!(run.book.held().is_empty(), "a queued task is not held");
-    run.book.stop(
-        "your Vault login expired: run `maknae login`",
-        &mut run.conv,
-    );
+    run.book.stop(&mut run.conv);
     assert!(run.book.stopped());
     assert!(!run.book.animating());
 }
@@ -1706,7 +1677,7 @@ fn an_unreadable_answer_to_a_submit_is_of_unknown_outcome() {
     run.enter("one");
     assert!(matches!(run.op(), Op::Submit { .. }));
     run.answer(Err(Failure::Unreadable));
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Unknown::Submit));
+    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Submit));
     assert_eq!(run.book.not_taken(), 1);
     assert!(matches!(run.op(), Op::Poll { after: None }));
 }
@@ -1716,7 +1687,7 @@ fn a_refused_add_says_its_outcome_is_unknown() {
     let mut run = Run::new(Standing::Enrolled);
     run.submit("one", 1, 1);
     refused(&mut run, "/add 1 the logs too");
-    assert_eq!(run.last_text(), text::outcome_unknown_line(Unknown::Add(1)));
+    assert_eq!(run.last_text(), text::outcome_unknown_line(Sent::Add(1)));
     assert_eq!(run.book.not_taken(), 1);
 }
 
@@ -1744,7 +1715,7 @@ fn a_collect_refused_twice_says_so_once() {
         assert!(matches!(run.op(), Op::Collect { .. }));
         run.answer(Err(REFUSED));
     }
-    assert_eq!(run.texts(), [text::outcome_unknown_line(Unknown::Collect)]);
+    assert_eq!(run.texts(), [text::outcome_unknown_line(Sent::Collect)]);
 }
 
 #[test]
@@ -1769,7 +1740,7 @@ fn a_command_written_wrongly_says_how_to_write_it() {
     let mut run = Run::new(Standing::Enrolled);
     run.enter("/stop two");
     run.nothing_queued();
-    assert_eq!(run.last_text(), super::commands::STOP_USAGE);
+    assert_eq!(run.last_text(), text::STOP_USAGE);
     assert_eq!(run.book.not_taken(), 0);
 }
 
@@ -1886,9 +1857,9 @@ fn status_of_a_task_known_only_by_its_report_is_its_number() {
 #[test]
 fn a_second_stop_says_nothing_more() {
     let mut run = Run::new(Standing::Enrolled);
-    run.book.stop("ended", &mut run.conv);
-    run.book.stop("again", &mut run.conv);
-    assert_eq!(run.texts(), ["ended"]);
+    run.book.stop(&mut run.conv);
+    run.book.stop(&mut run.conv);
+    assert_eq!(run.texts(), [crate::agent::LOGIN_EXPIRED]);
     assert!(run.book.stopped());
 }
 
@@ -1968,4 +1939,16 @@ fn a_submission_answered_with_a_bare_view_is_unreadable() {
         run.last_text(),
         "the kernel answered with something other than what was asked"
     );
+}
+
+#[test]
+fn stopping_clears_the_status_rows_before_any_tick() {
+    let mut run = Run::new(Standing::Enrolled);
+    run.submit("one", 1, 1);
+    run.now = POLL_EVERY_MS;
+    assert!(matches!(run.op(), Op::Poll { .. }));
+    run.answer(page(vec![view(1, 1, TaskState::Working)], None));
+    assert_eq!(run.book.status(), ["⠋ #1 working 0:00"]);
+    run.book.stop(&mut run.conv);
+    assert!(run.book.status().is_empty(), "{:?}", run.book.status());
 }

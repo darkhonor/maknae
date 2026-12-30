@@ -710,7 +710,7 @@ fn apply(book: &mut session::Session, event: Event, now: u64, conv: &mut Convers
                 book.unseen(unseen, conv);
             }
         }
-        Event::LoginExpired => book.stop(crate::agent::LOGIN_EXPIRED, conv),
+        Event::LoginExpired => book.stop(conv),
     }
 }
 

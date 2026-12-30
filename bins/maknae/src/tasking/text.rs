@@ -1,13 +1,16 @@
+use super::book::Failure;
+use super::notice::{Cause, Command, Notice, Sent, Steer, TaskLine};
+use super::session::SPIN_MS;
 use crate::screen::escape::display_piece;
 use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
 use crate::screen::store::Body;
 use crate::screen::MenuItem;
-use maknae_client::{Escaper, Reason, Subject, Unbound, Untrusted};
+use maknae_client::{Escaper, Reason, Repo, Subject, Unbound, Untrusted};
 use maknae_proto::{
-    Addressee, AgentEntry, AgentStanding, Attachment, Author, Binding, BoardDefect, BoardEntry,
-    BoardHold, BoardReport, BoardSettings, BoardUnseen, EmptyReason, ForgeOp, ForgeOps, Media,
-    PostKind, ReachSummary, TaskClose, TaskState,
+    Addressee, AgentEntry, AgentStanding, Attachment, Author, BoardDefect, BoardEntry, BoardHold,
+    BoardReport, BoardSettings, BoardUnseen, EmptyReason, ForgeOp, ForgeOps, Media, PostKind,
+    ReachSummary, TaskClose, TaskState,
 };
 
 pub const NO_AGENTS: &str = "no agents can be tasked by you";
@@ -75,7 +78,20 @@ pub fn state_word(state: TaskState) -> &'static str {
     }
 }
 
-/// Hands a formatted line on in its pieces, so no buffer holds it.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+pub const ADD_USAGE: &str = "usage: /add [n] <text>";
+pub const STOP_USAGE: &str = "usage: /stop [n | all]";
+pub const DROP_USAGE: &str = "usage: /drop [n]";
+pub const STATUS_USAGE: &str = "usage: /status [n]";
+pub const LIST_USAGE: &str = "usage: /list";
+pub const BYE_USAGE: &str = "usage: /bye";
+pub const HELP_USAGE: &str = "usage: /help";
+
+pub const STOP_ALL_UNKNOWN: &str =
+    "stopping all of your work was refused or its outcome is unknown";
+
+/// Hands a line on in its pieces, so no buffer holds it.
 struct Out<'a>(&'a mut dyn FnMut(&str));
 
 impl std::fmt::Write for Out<'_> {
@@ -83,6 +99,264 @@ impl std::fmt::Write for Out<'_> {
         (self.0)(piece);
         Ok(())
     }
+}
+
+impl Out<'_> {
+    fn put(&mut self, piece: &str) {
+        (self.0)(piece);
+    }
+
+    fn untrusted(&mut self, text: &Untrusted) {
+        text.read(&mut Safe(&mut *self.0));
+    }
+
+    fn number(&mut self, n: impl std::fmt::Display) {
+        use std::fmt::Write;
+        let _ = write!(self, "{n}");
+    }
+
+    fn count(&mut self, n: u32, one: &str, many: &str) {
+        self.number(n);
+        self.put(" ");
+        self.put(if n == 1 { one } else { many });
+    }
+
+    fn task(&mut self, n: u32) {
+        self.put("#");
+        self.number(n);
+    }
+
+    fn elapsed(&mut self, secs: u64) {
+        use std::fmt::Write;
+        let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+        let _ = if h > 0 {
+            write!(self, "{h}:{m:02}:{s:02}")
+        } else {
+            write!(self, "{m}:{s:02}")
+        };
+    }
+
+    fn repo(&mut self, repo: &Repo) {
+        self.untrusted(&repo.server);
+        self.put("/");
+        self.untrusted(&repo.base);
+        if let Some(n) = repo.change {
+            self.put(" change ");
+            self.number(n);
+        }
+    }
+
+    fn ops(&mut self, ops: ForgeOps) {
+        let mut first = true;
+        for op in ForgeOp::ALL.into_iter().filter(|op| ops.contains(*op)) {
+            if !first {
+                self.put(", ");
+            }
+            first = false;
+            self.put(op_word(op));
+        }
+        if first {
+            self.put("none");
+        }
+    }
+
+    fn reach(&mut self, reach: ReachSummary) {
+        self.put("reach: ");
+        self.ops(reach.base());
+        if !reach.head().is_empty() {
+            self.put("; head: ");
+            self.ops(reach.head());
+        }
+        if let Some(why) = reach.why() {
+            self.put(" (");
+            self.put(empty_reason(why));
+            self.put(")");
+        }
+    }
+
+    fn unbound(&mut self, u: &Unbound) {
+        self.put("not bound: ");
+        match &u.subject {
+            Subject::Host(s) | Subject::Written(s) => self.untrusted(s),
+            Subject::Ref(repo) => self.repo(repo),
+            Subject::More(k) => {
+                self.number(k);
+                self.put(" more candidates");
+            }
+        }
+        self.put(": ");
+        match u.reason {
+            Reason::UnknownServer => self.put("unknown server"),
+            Reason::NotHttps => self.put("not https"),
+            Reason::AmbiguousShorthand => {
+                self.put("ambiguous shorthand: more than one forge is known");
+            }
+            Reason::AmbiguousForge => {
+                self.put("ambiguous forge: the host matches more than one forge");
+            }
+            Reason::OverTheBound => {
+                self.put("over the bound of ");
+                self.number(maknae_proto::TASK_BINDINGS_MAX);
+                self.put(" bindings or ");
+                self.number(maknae_proto::TASK_BINDING_REQUESTS_MAX_BYTES);
+                self.put(" bytes");
+            }
+            Reason::NotInParent => self.put("not in the parent task"),
+            Reason::NoForgeList => self.put("no forge list"),
+            Reason::AmbiguousGitlabPath => self.put("ambiguous GitLab path"),
+            Reason::NotListed => {
+                self.put("notes past the first ");
+                self.number(maknae_agent::hints::NOTES_MAX);
+                self.put(" are not listed");
+            }
+        }
+    }
+
+    fn outcome_unknown(&mut self, sent: Sent) {
+        match sent {
+            Sent::Submit => self.put("your request was refused or its outcome is unknown; it was not sent again, and the kernel is asked what it holds"),
+            Sent::Add(n) => {
+                self.put("adding to ");
+                self.task(n);
+                self.put(" was refused or its outcome is unknown; it was not sent again, and your tasks are read again");
+            }
+            Sent::Stop(n) => {
+                self.put("stopping ");
+                self.task(n);
+                self.put(" was refused or its outcome is unknown; your tasks are read again");
+            }
+            Sent::Drop(n) => {
+                self.put("dropping ");
+                self.task(n);
+                self.put(" was refused or its outcome is unknown; your tasks are read again");
+            }
+            Sent::StopAll => {
+                self.put(STOP_ALL_UNKNOWN);
+                self.put("; your tasks are read again");
+            }
+            Sent::Collect => self.put("collecting reports was refused or its outcome is unknown; reports already shown may be shown again"),
+        }
+    }
+
+    fn stopped_all(&mut self, stopped: u32, dropped: u32, aborted: u32) {
+        self.put("stopped all of your work: ");
+        self.count(stopped, "working task", "working tasks");
+        self.put(" stopped, ");
+        self.count(dropped, "queued task", "queued tasks");
+        self.put(" dropped, ");
+        self.count(aborted, "submission", "submissions");
+        self.put(" withdrawn");
+    }
+
+    fn stop_all_applied(&mut self, applied: bool) {
+        self.put(match applied {
+            true => "every connected component confirmed the stop",
+            false => "some connected components have not yet confirmed the stop; the kernel keeps sending it until they do",
+        });
+    }
+
+    fn board_unseen(&mut self, unseen: BoardUnseen) {
+        self.put("board: ");
+        match unseen {
+            BoardUnseen::Exact(1) => self.put("1 unseen post"),
+            BoardUnseen::Exact(n) => {
+                self.number(n);
+                self.put(" unseen posts");
+            }
+            BoardUnseen::Over => {
+                self.number(maknae_proto::BOARD_UNSEEN_MAX);
+                self.put("+ unseen posts");
+            }
+        }
+        self.put("; run maknae board --new");
+    }
+
+    fn status(&mut self, task: &TaskLine, at_ms: u64) {
+        let glyph = if task.running {
+            SPINNER[usize::try_from(at_ms / SPIN_MS).unwrap_or(0) % SPINNER.len()]
+        } else {
+            '·'
+        };
+        self.put(glyph.encode_utf8(&mut [0; 4]));
+        self.put(" ");
+        self.task(task.number);
+        self.put(" ");
+        self.put(task.state.map_or("", state_word));
+        self.put(" ");
+        self.elapsed(task.elapsed_secs);
+    }
+
+    fn state(&mut self, task: u32, state: TaskState, close: Option<TaskClose>) {
+        self.task(task);
+        self.put(" ");
+        self.put(state_word(state));
+        if let Some(close) = close {
+            self.put(": ");
+            self.put(close_line(close));
+        }
+    }
+
+    fn not_sent(&mut self, sent: Sent, cause: &Cause) {
+        match cause {
+            Cause::Unreachable => self.put("the kernel could not be reached"),
+            Cause::Unauthenticated => self.put("no plane identity could be had"),
+            Cause::Clock => self.put("the system clock reads before 1970"),
+            Cause::Other(why) => self.untrusted(why),
+        }
+        self.put(match sent {
+            Sent::Submit => "; your request was not sent",
+            Sent::Add(_) | Sent::Stop(_) | Sent::Drop(_) | Sent::StopAll | Sent::Collect => {
+                "; nothing was sent"
+            }
+        });
+    }
+
+    fn read_failed(&mut self, failure: &Failure) {
+        match failure {
+            Failure::Refused { .. } => self.put("the kernel refused it"),
+            Failure::Unreachable { .. } => self.put("the kernel could not be reached; try again"),
+            Failure::Unreadable => self.put("the kernel's answer could not be read; try again"),
+            Failure::Unauthenticated => self.put("no plane identity could be had; try again"),
+            Failure::Clock => {
+                self.put("the system clock reads before 1970; set the clock, then try again");
+            }
+            Failure::NotSent(why) => self.untrusted(why),
+        }
+    }
+
+    fn unanswered(&mut self, n: u32) {
+        match n {
+            1 => self.put(
+                "1 request is not yet sent or answered: /bye or Ctrl-D again leaves without it",
+            ),
+            n => {
+                self.number(n);
+                self.put(" requests are not yet sent or answered: /bye or Ctrl-D again leaves without them");
+            }
+        }
+    }
+
+    fn help(&mut self) {
+        for (i, (name, help)) in COMMANDS.iter().enumerate() {
+            if i > 0 {
+                self.put("\n");
+            }
+            self.put(name);
+            self.put(" ");
+            self.put(help);
+        }
+        for key in KEYS {
+            self.put("\n");
+            self.put(key);
+        }
+    }
+}
+
+/// The pieces `write` hands on, as one line.
+fn collect(write: impl FnOnce(&mut Out<'_>)) -> String {
+    let mut line = String::new();
+    write(&mut Out(&mut |piece| line.push_str(piece)));
+    line
 }
 
 /// What the terminal writes for each entry, beside the entry's own text.
@@ -102,89 +376,163 @@ impl Words {
     }
 
     /// Hands `to` the line written for `body`, in order: a notice or a close
-    /// whole, the head of a report, nothing for a request or a note.
+    /// whole, the head of a report, nothing for a request or a note. Text
+    /// Maknae did not write goes through [`Safe`].
     pub(crate) fn line(&self, body: &Body, to: &mut dyn FnMut(&str)) {
-        use std::fmt::Write;
         let mut out = Out(to);
-        let (task, away) = match body {
-            Body::Request { .. } | Body::Note => return,
-            Body::Report { task, away } | Body::Closed { task, away, .. } => (*task, *away),
-        };
-        let _ = write!(out, "{} #{task}", self.agent);
+        match body {
+            Body::Request { .. } | Body::Note => {}
+            Body::Report { task, away } => self.head(&mut out, *task, *away),
+            Body::Closed { task, away, close } => {
+                self.head(&mut out, *task, *away);
+                out.put(close_line(*close));
+            }
+            Body::Notice(notice) => self.notice(&mut out, notice),
+        }
+    }
+
+    /// A shown task's status row, its indicator as at `at_ms`.
+    pub(crate) fn status(&self, task: &TaskLine, at_ms: u64) -> String {
+        collect(|out| out.status(task, at_ms))
+    }
+
+    fn head(&self, out: &mut Out<'_>, task: u32, away: bool) {
+        out.put(&self.agent);
+        out.put(" ");
+        out.task(task);
         if away {
-            let _ = write!(out, " · {AWAY}");
+            out.put(" · ");
+            out.put(AWAY);
         }
-        let _ = out.write_str("\n");
-        if let Body::Closed { close, .. } = body {
-            let _ = out.write_str(close_line(*close));
+        out.put("\n");
+    }
+
+    fn notice(&self, out: &mut Out<'_>, notice: &Notice) {
+        match notice {
+            Notice::Submitted(n) => {
+                out.task(*n);
+                out.put(" submitted");
+            }
+            Notice::StartedBeside(n) => {
+                out.put("started a new task ");
+                out.task(*n);
+                out.put(" (use /add <n> to add to a running one)");
+            }
+            Notice::Added(n) => {
+                out.put("added to ");
+                out.task(*n);
+            }
+            Notice::Stopped(n) => {
+                out.put("stopped ");
+                out.task(*n);
+            }
+            Notice::Dropped(n) => {
+                out.put("dropped ");
+                out.task(*n);
+            }
+            Notice::StoppedAll {
+                stopped,
+                dropped,
+                aborted,
+            } => out.stopped_all(*stopped, *dropped, *aborted),
+            Notice::StopAllApplied(applied) => out.stop_all_applied(*applied),
+            Notice::Bound { repo, reach } => {
+                out.put("bound: ");
+                out.repo(repo);
+                if let Some(reach) = reach {
+                    out.put("; ");
+                    out.reach(*reach);
+                }
+            }
+            Notice::NotBound(unbound) => out.unbound(unbound),
+            Notice::Status { task, at_ms } => out.status(task, *at_ms),
+            Notice::Detail(n, None) => out.task(*n),
+            Notice::Detail(n, Some(detail)) => {
+                out.state(*n, detail.state, detail.close);
+                out.put(" · ");
+                out.elapsed(detail.elapsed_secs);
+                out.put(" elapsed · ");
+                out.count(detail.actions, "action", "actions");
+                for (i, repo) in detail.bound.iter().enumerate() {
+                    out.put(if i == 0 { " · bound: " } else { ", " });
+                    out.repo(repo);
+                }
+            }
+            Notice::Listed { task, state, close } => out.state(*task, *state, *close),
+            Notice::NoTasks => {
+                out.put("you have no tasks with ");
+                out.put(&self.agent);
+            }
+            Notice::NoOpenTasks => out.put("no open tasks"),
+            Notice::State { task, state } => out.state(*task, *state, None),
+            Notice::Held(n) => {
+                out.task(*n);
+                out.put(" ");
+                out.put(HELD);
+            }
+            Notice::NoSuchTask(n) => {
+                out.put("there is no task ");
+                out.task(*n);
+            }
+            Notice::NoOpenTask(steer) => {
+                out.put("there is no open task to ");
+                out.put(match steer {
+                    Steer::Add => "add to",
+                    Steer::Stop => "stop",
+                    Steer::Drop => "drop",
+                });
+            }
+            Notice::Withdrawn => {
+                out.put("you can no longer task ");
+                out.put(&self.agent);
+            }
+            Notice::AgentRemoved => {
+                out.put(&self.agent);
+                out.put(" was removed");
+            }
+            Notice::AgentContained => {
+                out.put(&self.agent);
+                out.put(" is on hold because it was contained");
+            }
+            Notice::ConversationFull => out.put(CONVERSATION_FULL),
+            Notice::SignedOutNotSent => out.put(LOGIN_STOPPED),
+            Notice::OutcomeUnknown(sent) => out.outcome_unknown(*sent),
+            Notice::NotSent { sent, cause } => out.not_sent(*sent, cause),
+            Notice::Refused => out.put("the kernel refused it"),
+            Notice::ReadFailed(failure) => out.read_failed(failure),
+            Notice::Unanswered(n) => out.unanswered(*n),
+            Notice::UnexpectedAnswer => {
+                out.put("the kernel answered with something other than what was asked");
+            }
+            Notice::BoardUnseen(unseen) => out.board_unseen(*unseen),
+            Notice::SignedOut => out.put(crate::agent::LOGIN_EXPIRED),
+            Notice::MoreNotShown => out.put(MORE_NOTICES),
+            Notice::Help => out.help(),
+            Notice::UnknownCommand => out.put(UNKNOWN_COMMAND),
+            Notice::Usage(command) => out.put(match command {
+                Command::Add => ADD_USAGE,
+                Command::Stop => STOP_USAGE,
+                Command::Drop => DROP_USAGE,
+                Command::Status => STATUS_USAGE,
+                Command::List => LIST_USAGE,
+                Command::Bye => BYE_USAGE,
+                Command::Help => HELP_USAGE,
+            }),
         }
     }
 }
 
-/// A request whose answer was a refusal or never came back once it was sent.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Unknown {
-    Submit,
-    Add(u32),
-    Stop(u32),
-    Drop(u32),
-    StopAll,
-    Collect,
-}
-
-pub const STOP_ALL_UNKNOWN: &str =
-    "stopping all of your work was refused or its outcome is unknown";
-
-pub fn outcome_unknown_line(op: Unknown) -> String {
-    match op {
-        Unknown::Submit => {
-            "your request was refused or its outcome is unknown; it was not sent again, and the kernel is asked what it holds".into()
-        }
-        Unknown::Add(n) => format!(
-            "adding to #{n} was refused or its outcome is unknown; it was not sent again, and your tasks are read again"
-        ),
-        Unknown::Stop(n) => format!(
-            "stopping #{n} was refused or its outcome is unknown; your tasks are read again"
-        ),
-        Unknown::Drop(n) => format!(
-            "dropping #{n} was refused or its outcome is unknown; your tasks are read again"
-        ),
-        Unknown::StopAll => format!("{STOP_ALL_UNKNOWN}; your tasks are read again"),
-        Unknown::Collect => {
-            "collecting reports was refused or its outcome is unknown; reports already shown may be shown again".into()
-        }
-    }
+#[cfg(test)]
+pub(crate) fn outcome_unknown_line(sent: Sent) -> String {
+    collect(|out| out.outcome_unknown(sent))
 }
 
 /// What a stop of all the person's own work did.
 pub fn stopped_all_lines(all: &maknae_proto::StoppedAllView) -> [String; 2] {
-    let count = |n: u32, one: &str, many: &str| match n {
-        1 => format!("1 {one}"),
-        n => format!("{n} {many}"),
-    };
     [
-        format!(
-            "stopped all of your work: {} stopped, {} dropped, {} withdrawn",
-            count(all.stopped, "working task", "working tasks"),
-            count(all.dropped, "queued task", "queued tasks"),
-            count(all.aborted, "submission", "submissions"),
-        ),
-        match all.applied {
-            true => "every connected component confirmed the stop".into(),
-            false => {
-                "some connected components have not yet confirmed the stop; the kernel keeps sending it until they do".into()
-            }
-        },
+        collect(|out| out.stopped_all(all.stopped, all.dropped, all.aborted)),
+        collect(|out| out.stop_all_applied(all.applied)),
     ]
-}
-
-pub fn not_answered_yet(n: usize) -> String {
-    match n {
-        1 => "1 request is not yet sent or answered: /bye or Ctrl-D again leaves without it".into(),
-        n => format!(
-            "{n} requests are not yet sent or answered: /bye or Ctrl-D again leaves without them"
-        ),
-    }
 }
 
 pub fn not_sent(n: usize, agent: &str) -> String {
@@ -202,13 +550,9 @@ pub fn not_taken(n: usize) -> String {
 }
 
 /// `m:ss`, or `h:mm:ss` from an hour.
+#[cfg(test)]
 pub fn elapsed(secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    collect(|out| out.elapsed(secs))
 }
 
 /// `s` with every character a terminal would act on made visible.
@@ -216,10 +560,6 @@ pub fn safe(s: &str) -> String {
     let mut out = String::new();
     Safe(&mut |piece| out.push_str(piece)).raw(s);
     out
-}
-
-fn push_safe(line: &mut String, text: &Untrusted) {
-    text.read(&mut Safe(&mut |piece| line.push_str(piece)));
 }
 
 #[cfg(test)]
@@ -419,13 +759,10 @@ fn kind_rank(kind: PostKind) -> usize {
 pub const BOARD_WATCH_BACKLOG: &str = "too many posts are unseen to watch from here; run maknae board --new to read them or maknae board seen to skip them";
 
 pub fn board_unseen_line(u: BoardUnseen) -> Option<String> {
-    let posts = match u {
-        BoardUnseen::Exact(0) => return None,
-        BoardUnseen::Exact(1) => "1 unseen post".to_owned(),
-        BoardUnseen::Exact(n) => format!("{n} unseen posts"),
-        BoardUnseen::Over => format!("{}+ unseen posts", maknae_proto::BOARD_UNSEEN_MAX),
-    };
-    Some(format!("board: {posts}; run maknae board --new"))
+    match u {
+        BoardUnseen::Exact(0) => None,
+        BoardUnseen::Exact(_) | BoardUnseen::Over => Some(collect(|out| out.board_unseen(u))),
+    }
 }
 
 /// Counts by author and by kind; every author id through [`one_line`], and no body is read.
@@ -503,55 +840,8 @@ pub fn undecided_agent(name: &str) -> String {
 pub const LIST_INCOMPLETE_REFUSAL: &str =
     "maknae: could not check every agent right now; try again";
 
-pub fn binding_name(binding: &Binding) -> String {
-    let Binding::Git(g) = binding;
-    let mut name = safe(&format!("{}/{}", g.server, g.base));
-    push_change(&mut name, g.change);
-    name
-}
-
-fn push_change(name: &mut String, change: Option<u64>) {
-    if let Some(n) = change {
-        name.push_str(&format!(" change {n}"));
-    }
-}
-
-fn unbound_reason(reason: Reason) -> String {
-    match reason {
-        Reason::UnknownServer => "unknown server".into(),
-        Reason::NotHttps => "not https".into(),
-        Reason::AmbiguousShorthand => "ambiguous shorthand: more than one forge is known".into(),
-        Reason::AmbiguousForge => "ambiguous forge: the host matches more than one forge".into(),
-        Reason::OverTheBound => format!(
-            "over the bound of {} bindings or {} bytes",
-            maknae_proto::TASK_BINDINGS_MAX,
-            maknae_proto::TASK_BINDING_REQUESTS_MAX_BYTES
-        ),
-        Reason::NotInParent => "not in the parent task".into(),
-        Reason::NoForgeList => "no forge list".into(),
-        Reason::AmbiguousGitlabPath => "ambiguous GitLab path".into(),
-        Reason::NotListed => format!(
-            "notes past the first {} are not listed",
-            maknae_agent::hints::NOTES_MAX
-        ),
-    }
-}
-
 pub fn unbound_line(u: &Unbound) -> String {
-    let mut line = String::from("not bound: ");
-    match &u.subject {
-        Subject::Host(s) | Subject::Written(s) => push_safe(&mut line, s),
-        Subject::Ref(g) => {
-            push_safe(&mut line, &g.server);
-            line.push('/');
-            push_safe(&mut line, &g.base);
-            push_change(&mut line, g.change);
-        }
-        Subject::More(k) => line.push_str(&format!("{k} more candidates")),
-    }
-    line.push_str(": ");
-    line.push_str(&unbound_reason(u.reason));
-    line
+    collect(|out| out.unbound(u))
 }
 
 fn op_word(op: ForgeOp) -> &'static str {
@@ -564,19 +854,6 @@ fn op_word(op: ForgeOp) -> &'static str {
     }
 }
 
-fn ops_words(ops: ForgeOps) -> String {
-    let words: Vec<&str> = ForgeOp::ALL
-        .into_iter()
-        .filter(|op| ops.contains(*op))
-        .map(op_word)
-        .collect();
-    if words.is_empty() {
-        "none".into()
-    } else {
-        words.join(", ")
-    }
-}
-
 fn empty_reason(why: EmptyReason) -> &'static str {
     match why {
         EmptyReason::HeadGone => "the change's head repository is gone",
@@ -584,36 +861,6 @@ fn empty_reason(why: EmptyReason) -> &'static str {
         EmptyReason::NoForgeCredential => "no forge credential observed it",
         EmptyReason::NoReachCheck => "this forge has no reach check",
     }
-}
-
-fn reach_text(reach: ReachSummary) -> String {
-    let mut text = format!("reach: {}", ops_words(reach.base()));
-    if !reach.head().is_empty() {
-        text.push_str(&format!("; head: {}", ops_words(reach.head())));
-    }
-    if let Some(why) = reach.why() {
-        text.push_str(&format!(" ({})", empty_reason(why)));
-    }
-    text
-}
-
-/// One line per binding the kernel sealed, with its effective reach when the view carries one
-/// per binding, then one per candidate not bound and why.
-pub fn echo_lines(
-    bindings: &[Binding],
-    reach: &[ReachSummary],
-    unbound: &[Unbound],
-) -> Vec<String> {
-    let aligned = reach.len() == bindings.len();
-    bindings
-        .iter()
-        .enumerate()
-        .map(|(i, b)| match reach.get(i).filter(|_| aligned) {
-            Some(r) => format!("bound: {}; {}", binding_name(b), reach_text(*r)),
-            None => format!("bound: {}", binding_name(b)),
-        })
-        .chain(unbound.iter().map(unbound_line))
-        .collect()
 }
 
 pub fn menu(prefix: &str) -> Vec<MenuItem> {
@@ -627,17 +874,29 @@ pub fn menu(prefix: &str) -> Vec<MenuItem> {
         .collect()
 }
 
-pub fn help_lines() -> Vec<String> {
-    COMMANDS
-        .iter()
-        .map(|(name, help)| format!("{name} {help}"))
-        .chain(KEYS.iter().map(|k| (*k).to_string()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_proto::Binding;
+
+    fn notice_line(notice: &Notice) -> String {
+        let mut line = String::new();
+        Words::new("hobi").line(&Body::Notice(notice.clone()), &mut |piece| {
+            line.push_str(piece)
+        });
+        line
+    }
+
+    fn echo_lines(
+        bindings: &[Binding],
+        reach: &[ReachSummary],
+        unbound: &[Unbound],
+    ) -> Vec<String> {
+        super::super::book::echo(bindings, reach, unbound.to_vec())
+            .iter()
+            .map(notice_line)
+            .collect()
+    }
 
     #[test]
     fn the_unseen_line_says_exact_singular_plural_and_over() {
@@ -1160,19 +1419,19 @@ mod tests {
     #[test]
     fn every_outcome_unknown_line_says_refused_or_unknown_and_never_resent() {
         for op in [
-            Unknown::Submit,
-            Unknown::Add(2),
-            Unknown::Stop(2),
-            Unknown::Drop(2),
-            Unknown::Collect,
+            Sent::Submit,
+            Sent::Add(2),
+            Sent::Stop(2),
+            Sent::Drop(2),
+            Sent::Collect,
         ] {
             let line = outcome_unknown_line(op);
             assert!(line.contains("refused or its outcome is unknown"), "{line}");
         }
-        assert!(outcome_unknown_line(Unknown::Stop(7)).starts_with("stopping #7 "));
-        assert!(outcome_unknown_line(Unknown::Drop(7)).starts_with("dropping #7 "));
-        assert!(outcome_unknown_line(Unknown::Add(7)).starts_with("adding to #7 "));
-        assert!(outcome_unknown_line(Unknown::Submit).contains("not sent again"));
+        assert!(outcome_unknown_line(Sent::Stop(7)).starts_with("stopping #7 "));
+        assert!(outcome_unknown_line(Sent::Drop(7)).starts_with("dropping #7 "));
+        assert!(outcome_unknown_line(Sent::Add(7)).starts_with("adding to #7 "));
+        assert!(outcome_unknown_line(Sent::Submit).contains("not sent again"));
     }
 
     #[test]
@@ -1205,8 +1464,9 @@ mod tests {
         let names: Vec<_> = menu("/s").into_iter().map(|m| m.name).collect();
         assert_eq!(names, ["/stop", "/status"]);
         assert!(menu("/x").is_empty());
-        assert_eq!(help_lines().len(), 13);
-        assert!(help_lines()[0].starts_with("/add "));
+        let help = notice_line(&Notice::Help);
+        assert_eq!(help.split('\n').count(), 13);
+        assert!(help.starts_with("/add "));
     }
 
     fn sealed(server: &str, base: &str, change: Option<u64>) -> Binding {
@@ -1312,8 +1572,8 @@ mod tests {
         );
         assert!(echo_lines(&[], &[], &[]).is_empty());
         assert_eq!(
-            binding_name(&sealed("x\u{202e}", "o/r", None)),
-            "x\\u{202e}/o/r"
+            echo_lines(&[sealed("x\u{202e}", "o/r", None)], &[], &[]),
+            ["bound: x\\u{202e}/o/r"]
         );
     }
 
@@ -1325,6 +1585,395 @@ mod tests {
         }];
         let lines = echo_lines(&[], &[], &unbound);
         assert_eq!(lines[0], "not bound: o/r0#5: no forge list");
+    }
+
+    #[test]
+    fn every_notice_has_the_sentence_it_had() {
+        use super::super::notice::TaskDetail;
+        let words = Words::new("h\u{1b}obi");
+        let said = |notice: Notice| {
+            let mut line = String::new();
+            words.line(&Body::Notice(notice), &mut |piece| line.push_str(piece));
+            line
+        };
+        let repo = |server: &str, base: &str, change| Repo {
+            server: untrusted(server),
+            base: untrusted(base),
+            change,
+        };
+        let summary = |ops: u16, why: Option<u8>| ReachSummary::try_from((ops, why)).unwrap();
+        let line = |number, state, elapsed_secs, running| TaskLine {
+            number,
+            state,
+            elapsed_secs,
+            running,
+        };
+        let detail = |state, close, elapsed_secs, actions, bound| {
+            Some(TaskDetail {
+                state,
+                close,
+                elapsed_secs,
+                actions,
+                bound,
+            })
+        };
+        let unbound = |subject, reason| Notice::NotBound(Unbound { subject, reason });
+        let listed = |state, close| Notice::Listed {
+            task: 1,
+            state,
+            close,
+        };
+        let refused_or = "was refused or its outcome is unknown";
+        let rows: Vec<(Notice, String)> = vec![
+            (Notice::Submitted(1), "#1 submitted".into()),
+            (
+                Notice::StartedBeside(2),
+                "started a new task #2 (use /add <n> to add to a running one)".into(),
+            ),
+            (Notice::Added(1), "added to #1".into()),
+            (Notice::Stopped(1), "stopped #1".into()),
+            (Notice::Dropped(2), "dropped #2".into()),
+            (
+                Notice::StoppedAll { stopped: 0, dropped: 0, aborted: 0 },
+                "stopped all of your work: 0 working tasks stopped, 0 queued tasks dropped, 0 submissions withdrawn".into(),
+            ),
+            (
+                Notice::StoppedAll { stopped: 1, dropped: 1, aborted: 1 },
+                "stopped all of your work: 1 working task stopped, 1 queued task dropped, 1 submission withdrawn".into(),
+            ),
+            (
+                Notice::StoppedAll { stopped: 2, dropped: 3, aborted: 4 },
+                "stopped all of your work: 2 working tasks stopped, 3 queued tasks dropped, 4 submissions withdrawn".into(),
+            ),
+            (
+                Notice::StopAllApplied(true),
+                "every connected component confirmed the stop".into(),
+            ),
+            (
+                Notice::StopAllApplied(false),
+                "some connected components have not yet confirmed the stop; the kernel keeps sending it until they do".into(),
+            ),
+            (
+                Notice::Bound {
+                    repo: repo("github.com", "o/r", Some(12)),
+                    reach: Some(summary(0b00011 | 0b01000 << 5, None)),
+                },
+                "bound: github.com/o/r change 12; reach: read, review; head: push".into(),
+            ),
+            (
+                Notice::Bound {
+                    repo: repo("x\u{202e}\t", "o/\u{1b}s", None),
+                    reach: Some(summary(0, Some(1))),
+                },
+                "bound: x\\u{202e}\\u{0009}/o/\\u{001b}s; reach: none (the agent's credential does not cover it)".into(),
+            ),
+            (
+                Notice::Bound {
+                    repo: repo("gitlab.lab.local:8443", "g/s/p", None),
+                    reach: Some(summary(0, Some(3))),
+                },
+                "bound: gitlab.lab.local:8443/g/s/p; reach: none (this forge has no reach check)".into(),
+            ),
+            (
+                Notice::Bound {
+                    repo: repo("github.com", "o/t", Some(3)),
+                    reach: Some(summary(0b10101, Some(0))),
+                },
+                "bound: github.com/o/t change 3; reach: read, write issues, merge (the change's head repository is gone)".into(),
+            ),
+            (
+                Notice::Bound {
+                    repo: repo("github.com", "o/u", None),
+                    reach: Some(summary(0, Some(2))),
+                },
+                "bound: github.com/o/u; reach: none (no forge credential observed it)".into(),
+            ),
+            (
+                Notice::Bound {
+                    repo: repo("github.com", "o/u", None),
+                    reach: None,
+                },
+                "bound: github.com/o/u".into(),
+            ),
+            (
+                unbound(Subject::Host(untrusted("evil.example")), Reason::UnknownServer),
+                "not bound: evil.example: unknown server".into(),
+            ),
+            (
+                unbound(Subject::Host(untrusted("github.com")), Reason::NotHttps),
+                "not bound: github.com: not https".into(),
+            ),
+            (
+                unbound(Subject::Written(untrusted("o/r#5\t\n")), Reason::AmbiguousShorthand),
+                "not bound: o/r#5\\u{0009}\n: ambiguous shorthand: more than one forge is known".into(),
+            ),
+            (
+                unbound(Subject::Host(untrusted("ghe.example")), Reason::AmbiguousForge),
+                "not bound: ghe.example: ambiguous forge: the host matches more than one forge".into(),
+            ),
+            (
+                unbound(Subject::Ref(repo("github.com", "o/r", Some(9))), Reason::OverTheBound),
+                "not bound: github.com/o/r change 9: over the bound of 8 bindings or 976 bytes".into(),
+            ),
+            (
+                unbound(Subject::Ref(repo("github.com", "o/s", None)), Reason::NotInParent),
+                "not bound: github.com/o/s: not in the parent task".into(),
+            ),
+            (
+                unbound(Subject::Host(untrusted("github.com")), Reason::NoForgeList),
+                "not bound: github.com: no forge list".into(),
+            ),
+            (
+                unbound(Subject::Host(untrusted("gitlab:8443")), Reason::AmbiguousGitlabPath),
+                "not bound: gitlab:8443: ambiguous GitLab path".into(),
+            ),
+            (
+                unbound(Subject::More(9960), Reason::NotListed),
+                "not bound: 9960 more candidates: notes past the first 32 are not listed".into(),
+            ),
+            (
+                unbound(Subject::More(1), Reason::NotListed),
+                "not bound: 1 more candidates: notes past the first 32 are not listed".into(),
+            ),
+            (
+                Notice::Status {
+                    task: line(1, Some(TaskState::Queued), 65, true),
+                    at_ms: 0,
+                },
+                "⠋ #1 queued 1:05".into(),
+            ),
+            (
+                Notice::Status {
+                    task: line(1, Some(TaskState::Working), 3725, true),
+                    at_ms: 2 * SPIN_MS,
+                },
+                "⠹ #1 working 1:02:05".into(),
+            ),
+            (
+                Notice::Status {
+                    task: line(3, None, 0, false),
+                    at_ms: 2 * SPIN_MS,
+                },
+                "· #3  0:00".into(),
+            ),
+            (Notice::Detail(1, None), "#1".into()),
+            (
+                Notice::Detail(1, detail(TaskState::Working, None, 65, 1, vec![])),
+                "#1 working · 1:05 elapsed · 1 action".into(),
+            ),
+            (
+                Notice::Detail(
+                    1,
+                    detail(
+                        TaskState::Closed,
+                        Some(TaskClose::Stopped),
+                        3725,
+                        3,
+                        vec![
+                            repo("github.com", "o/r", Some(12)),
+                            repo("x\u{202e}\t", "o/\u{1b}s", None),
+                        ],
+                    ),
+                ),
+                "#1 closed: stopped at your request · 1:02:05 elapsed · 3 actions · bound: github.com/o/r change 12, x\\u{202e}\\u{0009}/o/\\u{001b}s".into(),
+            ),
+            (
+                Notice::Detail(
+                    2,
+                    detail(
+                        TaskState::Reported,
+                        None,
+                        0,
+                        0,
+                        vec![repo("github.com", "o/r", Some(12))],
+                    ),
+                ),
+                "#2 reported · 0:00 elapsed · 0 actions · bound: github.com/o/r change 12".into(),
+            ),
+            (listed(TaskState::Queued, None), "#1 queued".into()),
+            (listed(TaskState::Working, None), "#1 working".into()),
+            (listed(TaskState::Held, None), "#1 held".into()),
+            (listed(TaskState::Reported, None), "#1 reported".into()),
+            (listed(TaskState::Closed, None), "#1 closed".into()),
+            (
+                listed(TaskState::Closed, Some(TaskClose::Stopped)),
+                "#1 closed: stopped at your request".into(),
+            ),
+            (
+                listed(TaskState::Closed, Some(TaskClose::Dropped)),
+                "#1 closed: dropped".into(),
+            ),
+            (
+                listed(TaskState::Closed, Some(TaskClose::AgentGone)),
+                "#1 closed: the agent was removed".into(),
+            ),
+            (
+                listed(TaskState::Closed, Some(TaskClose::AgentLost)),
+                "#1 closed: the agent stopped responding".into(),
+            ),
+            (
+                listed(TaskState::Closed, Some(TaskClose::Withdrawn)),
+                "#1 closed: your authority to task this agent was withdrawn".into(),
+            ),
+            (
+                listed(TaskState::Closed, Some(TaskClose::ParentEnded)),
+                "#1 closed: the task that asked for it ended".into(),
+            ),
+            (Notice::NoTasks, "you have no tasks with h\\u{001b}obi".into()),
+            (Notice::NoOpenTasks, "no open tasks".into()),
+            (
+                Notice::State { task: 2, state: TaskState::Working },
+                "#2 working".into(),
+            ),
+            (
+                Notice::Held(1),
+                "#1 on hold: its tasker or the agent was contained; an administrator can release it with maknae held release".into(),
+            ),
+            (Notice::NoSuchTask(9), "there is no task #9".into()),
+            (Notice::NoOpenTask(Steer::Add), "there is no open task to add to".into()),
+            (Notice::NoOpenTask(Steer::Stop), "there is no open task to stop".into()),
+            (Notice::NoOpenTask(Steer::Drop), "there is no open task to drop".into()),
+            (Notice::Withdrawn, "you can no longer task h\\u{001b}obi".into()),
+            (Notice::AgentRemoved, "h\\u{001b}obi was removed".into()),
+            (
+                Notice::AgentContained,
+                "h\\u{001b}obi is on hold because it was contained".into(),
+            ),
+            (
+                Notice::ConversationFull,
+                "unread reports fill the conversation: scroll down to read them, then send this again".into(),
+            ),
+            (Notice::SignedOutNotSent, "not sent: your Vault login expired".into()),
+            (
+                Notice::OutcomeUnknown(Sent::Submit),
+                format!("your request {refused_or}; it was not sent again, and the kernel is asked what it holds"),
+            ),
+            (
+                Notice::OutcomeUnknown(Sent::Add(2)),
+                format!("adding to #2 {refused_or}; it was not sent again, and your tasks are read again"),
+            ),
+            (
+                Notice::OutcomeUnknown(Sent::Stop(2)),
+                format!("stopping #2 {refused_or}; your tasks are read again"),
+            ),
+            (
+                Notice::OutcomeUnknown(Sent::Drop(2)),
+                format!("dropping #2 {refused_or}; your tasks are read again"),
+            ),
+            (
+                Notice::OutcomeUnknown(Sent::StopAll),
+                format!("stopping all of your work {refused_or}; your tasks are read again"),
+            ),
+            (
+                Notice::OutcomeUnknown(Sent::Collect),
+                format!("collecting reports {refused_or}; reports already shown may be shown again"),
+            ),
+            (
+                Notice::NotSent { sent: Sent::Submit, cause: Cause::Unreachable },
+                "the kernel could not be reached; your request was not sent".into(),
+            ),
+            (
+                Notice::NotSent { sent: Sent::Add(1), cause: Cause::Unreachable },
+                "the kernel could not be reached; nothing was sent".into(),
+            ),
+            (
+                Notice::NotSent { sent: Sent::Stop(1), cause: Cause::Unauthenticated },
+                "no plane identity could be had; nothing was sent".into(),
+            ),
+            (
+                Notice::NotSent { sent: Sent::Drop(1), cause: Cause::Clock },
+                "the system clock reads before 1970; nothing was sent".into(),
+            ),
+            (
+                Notice::NotSent { sent: Sent::StopAll, cause: Cause::Other(untrusted("why\tnot")) },
+                "why\\u{0009}not; nothing was sent".into(),
+            ),
+            (
+                Notice::NotSent { sent: Sent::Collect, cause: Cause::Unreachable },
+                "the kernel could not be reached; nothing was sent".into(),
+            ),
+            (Notice::Refused, "the kernel refused it".into()),
+            (
+                Notice::ReadFailed(Failure::Refused { outcome_unknown: false }),
+                "the kernel refused it".into(),
+            ),
+            (
+                Notice::ReadFailed(Failure::Unreachable { maybe_sent: false }),
+                "the kernel could not be reached; try again".into(),
+            ),
+            (
+                Notice::ReadFailed(Failure::Unreadable),
+                "the kernel's answer could not be read; try again".into(),
+            ),
+            (
+                Notice::ReadFailed(Failure::Unauthenticated),
+                "no plane identity could be had; try again".into(),
+            ),
+            (
+                Notice::ReadFailed(Failure::Clock),
+                "the system clock reads before 1970; set the clock, then try again".into(),
+            ),
+            (
+                Notice::ReadFailed(Failure::NotSent(untrusted("why\tnot"))),
+                "why\\u{0009}not".into(),
+            ),
+            (
+                Notice::Unanswered(1),
+                "1 request is not yet sent or answered: /bye or Ctrl-D again leaves without it".into(),
+            ),
+            (
+                Notice::Unanswered(7),
+                "7 requests are not yet sent or answered: /bye or Ctrl-D again leaves without them".into(),
+            ),
+            (
+                Notice::UnexpectedAnswer,
+                "the kernel answered with something other than what was asked".into(),
+            ),
+            (
+                Notice::BoardUnseen(BoardUnseen::Exact(1)),
+                "board: 1 unseen post; run maknae board --new".into(),
+            ),
+            (
+                Notice::BoardUnseen(BoardUnseen::Exact(3)),
+                "board: 3 unseen posts; run maknae board --new".into(),
+            ),
+            (
+                Notice::BoardUnseen(BoardUnseen::Over),
+                "board: 32+ unseen posts; run maknae board --new".into(),
+            ),
+            (Notice::SignedOut, "your Vault login expired: run `maknae login`".into()),
+            (Notice::MoreNotShown, "more notices were not shown".into()),
+            (
+                Notice::Help,
+                [
+                    "/add [n] <text>: add to task n, or the newest open task",
+                    "/stop [n | all]: stop task n, or the newest open task; all: all of your work",
+                    "/drop [n]: drop task n, or the newest open task",
+                    "/status [n]: one task in full, or every open task",
+                    "/list every task you have with this agent",
+                    "/bye leave; tasks keep running and their reports wait",
+                    "/help the commands and keys",
+                    "Enter sends; Ctrl-J starts a new line; plain text starts a new task",
+                    "Up/Down and the wheel scroll a line, PgUp/PgDn a page, Home/End the top and bottom",
+                    "Ctrl-A/E start and end, Ctrl-B/F and Alt-B/F move, Ctrl-U/K/W kill",
+                    "Ctrl-P/Ctrl-N recall this session's earlier requests",
+                    "Ctrl-C clears the line; twice on an empty line leaves",
+                    "Ctrl-D on an empty line leaves; Ctrl-Z suspends",
+                ]
+                .join("\n"),
+            ),
+            (Notice::UnknownCommand, "unknown command; /help lists them".into()),
+            (Notice::Usage(Command::Add), "usage: /add [n] <text>".into()),
+            (Notice::Usage(Command::Stop), "usage: /stop [n | all]".into()),
+            (Notice::Usage(Command::Drop), "usage: /drop [n]".into()),
+            (Notice::Usage(Command::Status), "usage: /status [n]".into()),
+            (Notice::Usage(Command::List), "usage: /list".into()),
+            (Notice::Usage(Command::Bye), "usage: /bye".into()),
+            (Notice::Usage(Command::Help), "usage: /help".into()),
+        ];
+        for (notice, expected) in rows {
+            assert_eq!(said(notice.clone()), expected, "{notice:?}");
+        }
     }
 
     #[test]

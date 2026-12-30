@@ -1,11 +1,10 @@
 use super::commands::{parse, Parsed};
-use super::text::{self, Unknown};
+use super::notice::{Cause, Notice, Sent, Steer, TaskDetail, TaskLine};
 use crate::screen::store::{Conversation, EntryId, NOTICE_BYTES};
-use crate::screen::HeaderLine;
-use maknae_client::{joined, Alloc, Unbound, Untrusted};
+use maknae_client::{joined, Alloc, Repo, Unbound, Untrusted};
 use maknae_proto::{
-    AgentStanding, Binding, SecretText, TaskCursor, TaskPage, TaskRef, TaskReportPage,
-    TaskReportView, TaskState, TaskView,
+    AgentStanding, Binding, BoardUnseen, ReachSummary, SecretText, TaskCursor, TaskPage, TaskRef,
+    TaskReportPage, TaskReportView, TaskState, TaskView,
 };
 use std::collections::{BTreeSet, VecDeque};
 use zeroize::Zeroizing;
@@ -15,8 +14,6 @@ pub const COLLECT_OPEN_MS: u64 = 2_000;
 pub const COLLECT_IDLE_MS: u64 = 5_000;
 /// The most `TaskList` pages one poll follows before the next poll starts over.
 pub const SWEEP_PAGES: u32 = 16;
-const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-pub(crate) const SPIN_MS: u64 = 100;
 /// Notices kept while the conversation has no room for them.
 pub const UNSAID_CAP: usize = 8;
 
@@ -209,6 +206,39 @@ impl Task {
     fn cursor(&self) -> Option<u64> {
         self.view.as_ref().map(|v| v.cursor.seq())
     }
+
+    fn running(&self) -> bool {
+        matches!(self.state(), Some(TaskState::Queued | TaskState::Working))
+    }
+
+    fn elapsed(&self, now: u64) -> u64 {
+        let base = self.view.as_ref().map_or(0, |v| v.elapsed_secs);
+        if self.running() {
+            base.saturating_add(now.saturating_sub(self.polled_at) / 1000)
+        } else {
+            base
+        }
+    }
+
+    fn line(&self, now: u64) -> TaskLine {
+        TaskLine {
+            number: self.number,
+            state: self.state(),
+            elapsed_secs: self.elapsed(now),
+            running: self.running(),
+        }
+    }
+
+    fn detail(&self, now: u64) -> Option<TaskDetail> {
+        let view = self.view.as_ref()?;
+        Some(TaskDetail {
+            state: view.state,
+            close: view.close,
+            elapsed_secs: self.elapsed(now),
+            actions: view.actions,
+            bound: view.bindings.iter().map(repo).collect(),
+        })
+    }
 }
 
 /// A collected report not yet in the conversation.
@@ -222,7 +252,6 @@ struct Held {
 /// told. Sends nothing itself: the caller takes each [`Op`] from
 /// [`Book::next_op`] and hands its answer to [`Book::done`].
 pub struct Book {
-    agent: String,
     standing: Standing,
     announce: bool,
     tasks: Vec<Task>,
@@ -241,10 +270,10 @@ pub struct Book {
     held: VecDeque<Held>,
     collect_refusal_said: bool,
     stopped: bool,
-    status: Vec<String>,
+    lines: Vec<TaskLine>,
     away: bool,
     adopt: bool,
-    unsaid: VecDeque<String>,
+    unsaid: VecDeque<Notice>,
     folded: bool,
     warned: bool,
     lost: usize,
@@ -263,9 +292,9 @@ impl std::fmt::Debug for Book {
 }
 
 impl Book {
-    /// `announce` prints each task's state changes as lines, for a session
-    /// without a screen.
-    pub fn new(agent: &str, standing: Standing, announce: bool) -> Book {
+    /// `announce` says each task's state changes as notices, for a front end
+    /// without a standing task list.
+    pub fn new(standing: Standing, announce: bool) -> Book {
         let mut queue = VecDeque::new();
         queue.push_back((
             Op::Collect { after: None },
@@ -276,7 +305,6 @@ impl Book {
         ));
         queue.push_back((Op::ListAll, Asked::ListAll { opening: true }));
         Book {
-            agent: text::safe(agent),
             standing,
             announce,
             tasks: Vec::new(),
@@ -295,7 +323,7 @@ impl Book {
             held: VecDeque::new(),
             collect_refusal_said: false,
             stopped: false,
-            status: Vec::new(),
+            lines: Vec::new(),
             away: true,
             adopt: false,
             unsaid: VecDeque::with_capacity(UNSAID_CAP + 1),
@@ -307,33 +335,27 @@ impl Book {
         }
     }
 
-    pub fn status(&self) -> &[String] {
-        &self.status
+    /// The shown tasks as of the last call that read the clock; none once signed out.
+    pub fn tasks(&self) -> Vec<TaskLine> {
+        self.lines.clone()
     }
 
-    pub fn header(&self) -> HeaderLine {
-        let state = match (self.stopped, self.connection, self.standing) {
-            (true, _, _) => text::LOGIN_ENDED,
-            (_, Link::Unreachable, _) => text::UNREACHABLE,
-            (_, Link::Unreadable, _) => text::UNREADABLE,
-            (_, Link::Unauthenticated, _) => text::NO_IDENTITY,
-            (_, Link::Clock, _) => text::CLOCK,
-            (_, _, Standing::Removed) => "removed",
-            (_, _, Standing::Contained) => "on hold (contained)",
-            (_, _, Standing::Withdrawn) => "you can no longer task this agent",
-            (_, Link::Connecting, Standing::Enrolled) => text::CONNECTING,
-            (_, Link::Connected, Standing::Enrolled) => text::CONNECTED,
-        };
-        let right = match self.held.len() {
-            0 if !self.unsaid.is_empty() => "a notice is waiting: scroll down to read on".into(),
-            0 => String::new(),
-            1 => "1 report waiting: scroll down to read on".into(),
-            n => format!("{n} reports waiting: scroll down to read on"),
-        };
-        HeaderLine {
-            left: format!("{} · {state}", self.agent),
-            right,
-        }
+    pub fn standing(&self) -> Standing {
+        self.standing
+    }
+
+    pub fn link(&self) -> Link {
+        self.connection
+    }
+
+    /// Collected reports waiting for room in the conversation.
+    pub fn reports_waiting(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Notices waiting for room in the conversation.
+    pub fn notices_waiting(&self) -> usize {
+        self.unsaid.len()
     }
 
     /// Whether an indicator is on screen, so the spinner turns.
@@ -399,20 +421,11 @@ impl Book {
             return Entered::Leave;
         }
         self.warned = true;
-        self.say(conv, &text::not_answered_yet(n));
+        self.say(
+            conv,
+            Notice::Unanswered(u32::try_from(n).unwrap_or(u32::MAX)),
+        );
         Entered::Stay
-    }
-
-    /// The connection as the header names it.
-    pub fn link(&self) -> &'static str {
-        match self.connection {
-            Link::Connecting => text::CONNECTING,
-            Link::Connected => text::CONNECTED,
-            Link::Unreachable => text::UNREACHABLE,
-            Link::Unreadable => text::UNREADABLE,
-            Link::Unauthenticated => text::NO_IDENTITY,
-            Link::Clock => text::CLOCK,
-        }
     }
 
     /// The numbers of the shown tasks that are on hold.
@@ -449,63 +462,33 @@ impl Book {
             ) {
                 self.not_taken += 1;
             }
-            self.say(conv, text::LOGIN_STOPPED);
+            self.say(conv, Notice::SignedOutNotSent);
             return Entered::Stay;
         }
         let entered = match parsed {
             Parsed::Empty => Entered::Stay,
             Parsed::Request => {
-                if let Some(refusal) = self.refuse_tasking() {
-                    self.refuse(conv, &refusal);
-                } else if conv.push_request(None, &line).is_err() {
-                    self.refuse(conv, text::CONVERSATION_FULL);
-                } else {
-                    let text = SecretText::from(line);
-                    self.queue.push_back((Op::Submit { text }, Asked::Submit));
-                    return self.after_entry(now);
-                }
+                self.submit(line, conv);
                 Entered::Stay
             }
             Parsed::Add { number, text } => {
-                self.add(number, text, &line, conv);
+                self.add(number, &line[text], &line, conv);
                 Entered::Stay
             }
             Parsed::Stop(number) => {
-                self.steer(number, conv, true);
+                self.steer(number, conv, Steer::Stop, stop_op);
                 Entered::Stay
             }
             Parsed::Drop(number) => {
-                self.steer(number, conv, false);
+                self.steer(number, conv, Steer::Drop, drop_op);
                 Entered::Stay
             }
             Parsed::StopAll => {
                 self.queue.push_back((Op::StopAll, Asked::StopAll));
                 Entered::Stay
             }
-            Parsed::Status(Some(n)) => {
-                match self.task_index(n) {
-                    Some(at) => {
-                        let task = self.tasks[at].task.clone();
-                        self.queue
-                            .push_back((Op::Status { task }, Asked::Status(n)));
-                    }
-                    None => self.say(conv, &format!("there is no task #{n}")),
-                }
-                Entered::Stay
-            }
-            Parsed::Status(None) => {
-                let lines: Vec<String> = self
-                    .tasks
-                    .iter()
-                    .filter(|t| t.shown())
-                    .map(|t| self.status_of(t, now))
-                    .collect();
-                if lines.is_empty() {
-                    self.say(conv, "no open tasks");
-                }
-                for line in lines {
-                    self.say(conv, &line);
-                }
+            Parsed::Status(number) => {
+                self.status(number, now, conv);
                 Entered::Stay
             }
             Parsed::List => {
@@ -515,17 +498,15 @@ impl Book {
             }
             Parsed::Bye => self.leave(conv),
             Parsed::Help => {
-                for line in text::help_lines() {
-                    self.say(conv, &line);
-                }
+                self.say(conv, Notice::Help);
                 Entered::Stay
             }
             Parsed::Unknown => {
-                self.say(conv, text::UNKNOWN_COMMAND);
+                self.say(conv, Notice::UnknownCommand);
                 Entered::Stay
             }
-            Parsed::Usage(usage) => {
-                self.say(conv, usage);
+            Parsed::Usage(command) => {
+                self.say(conv, Notice::Usage(command));
                 Entered::Stay
             }
         };
@@ -533,39 +514,70 @@ impl Book {
         entered
     }
 
-    fn after_entry(&mut self, now: u64) -> Entered {
-        self.refresh(now);
-        Entered::Stay
+    /// A request: `shown` is what its entry shows.
+    fn submit(&mut self, shown: Zeroizing<String>, conv: &mut Conversation) {
+        if let Some(refusal) = self.refuse_tasking() {
+            self.refuse(conv, refusal);
+        } else if conv.push_request(None, &shown).is_err() {
+            self.refuse(conv, Notice::ConversationFull);
+        } else {
+            let text = SecretText::from(shown);
+            self.queue.push_back((Op::Submit { text }, Asked::Submit));
+        }
     }
 
-    fn refuse_tasking(&self) -> Option<String> {
+    fn status(&mut self, number: Option<u32>, now: u64, conv: &mut Conversation) {
+        let Some(n) = number else {
+            let lines: Vec<TaskLine> = self
+                .tasks
+                .iter()
+                .filter(|t| t.shown())
+                .map(|t| t.line(now))
+                .collect();
+            if lines.is_empty() {
+                self.say(conv, Notice::NoOpenTasks);
+            }
+            for task in lines {
+                self.say(conv, Notice::Status { task, at_ms: now });
+            }
+            return;
+        };
+        match self.task_index(n) {
+            Some(at) => {
+                let task = self.tasks[at].task.clone();
+                self.queue
+                    .push_back((Op::Status { task }, Asked::Status(n)));
+            }
+            None => self.say(conv, Notice::NoSuchTask(n)),
+        }
+    }
+
+    fn refuse_tasking(&self) -> Option<Notice> {
         match self.standing {
             Standing::Enrolled => None,
-            Standing::Withdrawn => Some(format!("you can no longer task {}", self.agent)),
+            Standing::Withdrawn => Some(Notice::Withdrawn),
             Standing::Removed | Standing::Contained => self.refuse_steering(),
         }
     }
 
-    fn refuse_steering(&self) -> Option<String> {
+    fn refuse_steering(&self) -> Option<Notice> {
         match self.standing {
             Standing::Enrolled | Standing::Withdrawn => None,
-            Standing::Removed => Some(format!("{} was removed", self.agent)),
-            Standing::Contained => Some(format!(
-                "{} is on hold because it was contained",
-                self.agent
-            )),
+            Standing::Removed => Some(Notice::AgentRemoved),
+            Standing::Contained => Some(Notice::AgentContained),
         }
     }
 
-    fn add(&mut self, number: Option<u32>, add: &str, line: &str, conv: &mut Conversation) {
+    /// An add of `add` to task `number`: `shown` is what its entry shows.
+    fn add(&mut self, number: Option<u32>, add: &str, shown: &str, conv: &mut Conversation) {
         if let Some(refusal) = self.refuse_tasking() {
-            return self.refuse(conv, &refusal);
+            return self.refuse(conv, refusal);
         }
-        let Some((n, task)) = self.target(number, conv, "add to") else {
+        let Some((n, task)) = self.target(number, conv, Steer::Add) else {
             return;
         };
-        if conv.push_request(Some(n), line).is_err() {
-            return self.refuse(conv, text::CONVERSATION_FULL);
+        if conv.push_request(Some(n), shown).is_err() {
+            return self.refuse(conv, Notice::ConversationFull);
         }
         let (copy, _) = add_copy(add);
         let bound = self
@@ -583,20 +595,20 @@ impl Book {
         ));
     }
 
-    fn steer(&mut self, number: Option<u32>, conv: &mut Conversation, stop: bool) {
+    fn steer(
+        &mut self,
+        number: Option<u32>,
+        conv: &mut Conversation,
+        steer: Steer,
+        op: fn(TaskRef, u32) -> (Op, Asked),
+    ) {
         if let Some(refusal) = self.refuse_steering() {
-            return self.refuse(conv, &refusal);
+            return self.refuse(conv, refusal);
         }
-        let verb = if stop { "stop" } else { "drop" };
-        let Some((n, task)) = self.target(number, conv, verb) else {
+        let Some((n, task)) = self.target(number, conv, steer) else {
             return;
         };
-        let op = if stop {
-            (Op::Stop { task }, Asked::Stop(n))
-        } else {
-            (Op::Drop { task }, Asked::Drop(n))
-        };
-        self.queue.push_back(op);
+        self.queue.push_back(op(task, n));
     }
 
     /// Task `number`, or with none the newest open task.
@@ -604,7 +616,7 @@ impl Book {
         &mut self,
         number: Option<u32>,
         conv: &mut Conversation,
-        verb: &str,
+        steer: Steer,
     ) -> Option<(u32, TaskRef)> {
         let found = match number {
             Some(n) => self.task_index(n).map(|at| &self.tasks[at]),
@@ -618,17 +630,17 @@ impl Book {
         match (found, number) {
             (Some(found), _) => Some(found),
             (None, Some(n)) => {
-                self.refuse(conv, &format!("there is no task #{n}"));
+                self.refuse(conv, Notice::NoSuchTask(n));
                 None
             }
             (None, None) => {
-                self.refuse(conv, &format!("there is no open task to {verb}"));
+                self.refuse(conv, Notice::NoOpenTask(steer));
                 None
             }
         }
     }
 
-    fn refuse(&mut self, conv: &mut Conversation, why: &str) {
+    fn refuse(&mut self, conv: &mut Conversation, why: Notice) {
         self.not_taken += 1;
         self.say(conv, why);
     }
@@ -742,27 +754,27 @@ impl Book {
                 self.listed(opening, all, now, conv)
             }
             (Asked::ListAll { opening: false } | Asked::Status(_), Err(e)) => {
-                self.say(conv, &read_failure(&e))
+                self.say(conv, Notice::ReadFailed(e))
             }
             (Asked::ListAll { opening: true }, Err(_)) => self.reread = true,
             (Asked::Submit, Ok(Answer::Submitted(view, unbound))) => {
-                self.submitted(view, &unbound, now, conv)
+                self.submitted(view, unbound, now, conv)
             }
             (Asked::Add(n), Ok(Answer::View(view))) => {
                 self.update(view, now, conv);
-                self.say(conv, &format!("added to #{n}"));
+                self.say(conv, Notice::Added(n));
             }
             (Asked::Add(n), Ok(Answer::Added(view, unbound))) => {
-                let echo = text::echo_lines(&view.bindings, &view.reach, &unbound);
+                let echo = echo(&view.bindings, &view.reach, unbound);
                 self.update(view, now, conv);
-                self.say(conv, &format!("added to #{n}"));
-                for line in &echo {
-                    self.say(conv, line);
+                self.say(conv, Notice::Added(n));
+                for notice in echo {
+                    self.say(conv, notice);
                 }
             }
             (Asked::Stop(n), Ok(Answer::View(view))) => {
                 self.update(view, now, conv);
-                self.say(conv, &format!("stopped #{n}"));
+                self.say(conv, Notice::Stopped(n));
             }
             (Asked::Drop(n), Ok(Answer::View(view))) => {
                 let task = view.task.clone();
@@ -770,78 +782,66 @@ impl Book {
                 if let Some(at) = self.index_of(&task) {
                     self.tasks[at].gone = true;
                 }
-                self.say(conv, &format!("dropped #{n}"));
+                self.say(conv, Notice::Dropped(n));
             }
             (Asked::StopAll, Ok(Answer::StoppedAll(all))) => {
-                for line in text::stopped_all_lines(&all) {
-                    self.say(conv, &line);
-                }
+                self.say(
+                    conv,
+                    Notice::StoppedAll {
+                        stopped: all.stopped,
+                        dropped: all.dropped,
+                        aborted: all.aborted,
+                    },
+                );
+                self.say(conv, Notice::StopAllApplied(all.applied));
                 self.reread = true;
             }
             (Asked::Status(n), Ok(Answer::View(view))) => {
                 self.update(view, now, conv);
                 if let Some(at) = self.task_index(n) {
-                    let line = self.full_status(&self.tasks[at], now);
-                    self.say(conv, &line);
+                    let detail = self.tasks[at].detail(now);
+                    self.say(conv, Notice::Detail(n, detail));
                 }
             }
-            (Asked::Submit, Err(e)) => self.steer_failed(Unknown::Submit, &e, conv),
-            (Asked::Add(n), Err(e)) => self.steer_failed(Unknown::Add(n), &e, conv),
-            (Asked::Stop(n), Err(e)) => self.steer_failed(Unknown::Stop(n), &e, conv),
-            (Asked::Drop(n), Err(e)) => self.steer_failed(Unknown::Drop(n), &e, conv),
-            (Asked::StopAll, Err(e)) => self.steer_failed(Unknown::StopAll, &e, conv),
+            (Asked::Submit, Err(e)) => self.steer_failed(Sent::Submit, &e, conv),
+            (Asked::Add(n), Err(e)) => self.steer_failed(Sent::Add(n), &e, conv),
+            (Asked::Stop(n), Err(e)) => self.steer_failed(Sent::Stop(n), &e, conv),
+            (Asked::Drop(n), Err(e)) => self.steer_failed(Sent::Drop(n), &e, conv),
+            (Asked::StopAll, Err(e)) => self.steer_failed(Sent::StopAll, &e, conv),
             (_, Ok(_)) => {
                 self.connection = Link::Unreadable;
-                self.say(
-                    conv,
-                    "the kernel answered with something other than what was asked",
-                );
+                self.say(conv, Notice::UnexpectedAnswer);
                 self.reread = true;
             }
         }
         self.refresh(now);
     }
 
-    pub fn unseen(&mut self, unseen: maknae_proto::BoardUnseen, conv: &mut Conversation) {
-        if let Some(line) = text::board_unseen_line(unseen) {
-            self.say(conv, &line);
+    /// The person's board has `unseen` posts not yet seen; none is not said.
+    pub fn unseen(&mut self, unseen: BoardUnseen, conv: &mut Conversation) {
+        if unseen != BoardUnseen::Exact(0) {
+            self.say(conv, Notice::BoardUnseen(unseen));
         }
     }
 
-    fn steer_failed(&mut self, op: Unknown, e: &Failure, conv: &mut Conversation) {
+    fn steer_failed(&mut self, sent: Sent, e: &Failure, conv: &mut Conversation) {
         self.not_taken += 1;
         if e.unknown() {
-            self.say(conv, &text::outcome_unknown_line(op));
+            self.say(conv, Notice::OutcomeUnknown(sent));
             self.reread = true;
-            self.adopt |= op == Unknown::Submit;
+            self.adopt |= sent == Sent::Submit;
             return;
         }
-        let line = match (op, e) {
-            (Unknown::Submit, Failure::Clock) => {
-                "the system clock reads before 1970; your request was not sent".to_string()
+        let cause = match e {
+            Failure::Unreachable { .. } => Cause::Unreachable,
+            Failure::Unauthenticated => Cause::Unauthenticated,
+            Failure::Clock => Cause::Clock,
+            Failure::NotSent(why) => Cause::Other(why.clone()),
+            Failure::Refused { .. } | Failure::Unreadable => {
+                return self.say(conv, Notice::Refused);
             }
-            (_, Failure::Clock) => {
-                "the system clock reads before 1970; nothing was sent".to_string()
-            }
-            (Unknown::Submit, Failure::Unauthenticated) => {
-                "no plane identity could be had; your request was not sent".to_string()
-            }
-            (_, Failure::Unauthenticated) => {
-                "no plane identity could be had; nothing was sent".to_string()
-            }
-            (Unknown::Submit, Failure::Unreachable { .. }) => {
-                "the kernel could not be reached; your request was not sent".to_string()
-            }
-            (_, Failure::Unreachable { .. }) => {
-                "the kernel could not be reached; nothing was sent".to_string()
-            }
-            (Unknown::Submit, Failure::NotSent(why)) => {
-                format!("{}; your request was not sent", reason(why))
-            }
-            (_, Failure::NotSent(why)) => format!("{}; nothing was sent", reason(why)),
-            _ => "the kernel refused it".to_string(),
         };
-        self.say(conv, &line);
+        self.say(conv, Notice::NotSent { sent, cause });
     }
 
     fn collected(
@@ -880,7 +880,7 @@ impl Book {
             return;
         }
         if !self.collect_refusal_said {
-            self.say(conv, &text::outcome_unknown_line(Unknown::Collect));
+            self.say(conv, Notice::OutcomeUnknown(Sent::Collect));
             self.collect_refusal_said = true;
         }
         self.high = self.acked;
@@ -1008,10 +1008,10 @@ impl Book {
         let n = task.number;
         if state == TaskState::Held {
             if !self.plain {
-                self.say(conv, &format!("#{n} {}", text::held_line()));
+                self.say(conv, Notice::Held(n));
             }
         } else if self.announce {
-            self.say(conv, &format!("#{n} {}", text::state_word(state)));
+            self.say(conv, Notice::State { task: n, state });
         }
     }
 
@@ -1023,31 +1023,31 @@ impl Book {
             return;
         }
         if all.is_empty() {
-            self.say(conv, &format!("you have no tasks with {}", self.agent));
+            self.say(conv, Notice::NoTasks);
         }
         for view in all {
             let n = match self.index_of(&view.task) {
                 Some(at) => self.tasks[at].number,
                 None => self.number(view.task.clone(), None, now, false),
             };
-            let mut line = format!("#{n} {}", text::state_word(view.state));
-            if let Some(close) = view.close {
-                line.push_str(": ");
-                line.push_str(text::close_line(close));
-            }
+            let listed = Notice::Listed {
+                task: n,
+                state: view.state,
+                close: view.close,
+            };
             self.update(view, now, conv);
-            self.say(conv, &line);
+            self.say(conv, listed);
         }
     }
 
     fn submitted(
         &mut self,
         view: TaskView,
-        unbound: &[Unbound],
+        unbound: Vec<Unbound>,
         now: u64,
         conv: &mut Conversation,
     ) {
-        let echo = text::echo_lines(&view.bindings, &view.reach, unbound);
+        let echo = echo(&view.bindings, &view.reach, unbound);
         let others = self.tasks.iter().any(Task::open);
         let n = match self.index_of(&view.task) {
             Some(at) => {
@@ -1061,26 +1061,24 @@ impl Book {
         self.update(view, now, conv);
         self.announce = quiet;
         if others {
-            self.say(
-                conv,
-                &format!("started a new task #{n} (use /add <n> to add to a running one)"),
-            );
+            self.say(conv, Notice::StartedBeside(n));
         } else {
-            self.say(conv, &format!("#{n} submitted"));
+            self.say(conv, Notice::Submitted(n));
         }
-        for line in &echo {
-            self.say(conv, line);
+        for notice in echo {
+            self.say(conv, notice);
         }
     }
 
-    /// Advances the clock: the spinner, the elapsed times, and any report
-    /// waiting for room. True when the screen changed.
+    /// Advances the clock: the elapsed times, and any report or notice waiting
+    /// for room. True when a notice was said, [`Book::tasks`] changed or a
+    /// waiting report was placed.
     pub fn tick(&mut self, now: u64, conv: &mut Conversation) -> bool {
         let waiting = self.held.len();
         self.place(now, conv);
         let mut said = false;
-        while let Some(line) = self.unsaid.front() {
-            if conv.push_note(line).is_err() {
+        while let Some(notice) = self.unsaid.front() {
+            if conv.push_notice(notice).is_err() {
                 break;
             }
             self.unsaid.pop_front();
@@ -1089,22 +1087,22 @@ impl Book {
         if self.unsaid.is_empty() {
             self.folded = false;
         }
-        let before = std::mem::take(&mut self.status);
+        let before = std::mem::take(&mut self.lines);
         self.refresh(now);
-        said || before != self.status || waiting != self.held.len()
+        said || before != self.lines || waiting != self.held.len()
     }
 
-    /// The login ended: say so once and poll no more.
-    pub fn stop(&mut self, line: &str, conv: &mut Conversation) {
+    /// The login ended: say so once, poll no more, and show no task.
+    pub fn signed_out(&mut self, conv: &mut Conversation) {
         if !self.stopped {
-            self.say(conv, line);
+            self.say(conv, Notice::SignedOut);
             self.lost = self.count_queued(Asked::steering)
                 + usize::from(self.flight.as_ref().is_some_and(Asked::steering));
         }
         self.stopped = true;
         self.flight = None;
         self.queue.clear();
-        self.status.clear();
+        self.lines.clear();
     }
 
     /// Whether a session without a screen may end: nothing sent is unanswered,
@@ -1133,107 +1131,70 @@ impl Book {
     }
 
     /// A notice the conversation has no room for now is kept and said later.
-    fn say(&mut self, conv: &mut Conversation, line: &str) {
-        if !self.unsaid.is_empty() || conv.push_note(line).is_err() {
-            self.defer(line);
+    fn say(&mut self, conv: &mut Conversation, notice: Notice) {
+        if !self.unsaid.is_empty() || conv.push_notice(&notice).is_err() {
+            self.defer(notice);
         }
     }
 
-    /// Keeps a notice for later, in order; past [`UNSAID_CAP`] the rest are one line.
-    fn defer(&mut self, line: &str) {
+    /// Keeps a notice for later, in order; past [`UNSAID_CAP`] the rest are one notice.
+    fn defer(&mut self, notice: Notice) {
         if self.unsaid.len() < UNSAID_CAP {
-            self.unsaid.push_back(line.to_owned());
+            self.unsaid.push_back(notice);
         } else if !self.folded {
-            self.unsaid.push_back(text::MORE_NOTICES.to_owned());
+            self.unsaid.push_back(Notice::MoreNotShown);
             self.folded = true;
         }
     }
 
     fn refresh(&mut self, now: u64) {
-        let lines: Vec<String> = self
-            .tasks
-            .iter()
-            .filter(|t| t.shown())
-            .map(|t| self.status_of(t, now))
-            .collect();
-        self.status = lines;
-    }
-
-    fn running(task: &Task) -> bool {
-        matches!(task.state(), Some(TaskState::Queued | TaskState::Working))
-    }
-
-    fn elapsed_of(task: &Task, now: u64) -> u64 {
-        let base = task.view.as_ref().map_or(0, |v| v.elapsed_secs);
-        if Self::running(task) {
-            base.saturating_add(now.saturating_sub(task.polled_at) / 1000)
-        } else {
-            base
+        self.lines.clear();
+        if self.stopped {
+            return;
         }
+        let lines = self.tasks.iter().filter(|t| t.shown()).map(|t| t.line(now));
+        self.lines.extend(lines);
     }
+}
 
-    fn status_of(&self, task: &Task, now: u64) -> String {
-        let glyph = if Self::running(task) {
-            let at = usize::try_from(now / SPIN_MS).unwrap_or(0) % SPINNER.len();
-            SPINNER[at]
-        } else {
-            '·'
-        };
-        let state = task.state().map_or("", text::state_word);
-        format!(
-            "{glyph} #{} {state} {}",
-            task.number,
-            text::elapsed(Self::elapsed_of(task, now))
-        )
-    }
+fn stop_op(task: TaskRef, n: u32) -> (Op, Asked) {
+    (Op::Stop { task }, Asked::Stop(n))
+}
 
-    fn full_status(&self, task: &Task, now: u64) -> String {
-        let Some(view) = task.view.as_ref() else {
-            return format!("#{}", task.number);
-        };
-        let mut line = format!("#{} {}", task.number, text::state_word(view.state));
-        if let Some(close) = view.close {
-            line.push_str(": ");
-            line.push_str(text::close_line(close));
-        }
-        line.push_str(&format!(
-            " · {} elapsed · {} action{}",
-            text::elapsed(Self::elapsed_of(task, now)),
-            view.actions,
-            if view.actions == 1 { "" } else { "s" }
-        ));
-        if !view.bindings.is_empty() {
-            let names: Vec<String> = view.bindings.iter().map(text::binding_name).collect();
-            line.push_str(" · bound: ");
-            line.push_str(&names.join(", "));
-        }
-        line
-    }
+fn drop_op(task: TaskRef, n: u32) -> (Op, Asked) {
+    (Op::Drop { task }, Asked::Drop(n))
 }
 
 fn add_copy(add: &str) -> (Zeroizing<String>, Alloc) {
     joined(add.len(), &[add])
 }
 
-fn read_failure(e: &Failure) -> String {
-    match e {
-        Failure::Refused { .. } => "the kernel refused it".into(),
-        Failure::Unreachable { .. } => "the kernel could not be reached; try again".into(),
-        Failure::Unreadable => "the kernel's answer could not be read; try again".into(),
-        Failure::Unauthenticated => "no plane identity could be had; try again".into(),
-        Failure::Clock => {
-            "the system clock reads before 1970; set the clock, then try again".into()
-        }
-        Failure::NotSent(why) => reason(why),
+fn repo(binding: &Binding) -> Repo {
+    let Binding::Git(g) = binding;
+    Repo {
+        server: Untrusted::from(g.server.as_str()),
+        base: Untrusted::from(g.base.as_str()),
+        change: g.change,
     }
 }
 
-fn reason(why: &Untrusted) -> String {
-    let mut line = String::new();
-    why.read(&mut crate::screen::escape::Safe(&mut |piece| {
-        line.push_str(piece)
-    }));
-    line
+/// One notice per binding the kernel sealed, with its effective reach when the
+/// view carries one per binding, then one per candidate not bound.
+pub(super) fn echo(
+    bindings: &[Binding],
+    reach: &[ReachSummary],
+    unbound: Vec<Unbound>,
+) -> Vec<Notice> {
+    let aligned = reach.len() == bindings.len();
+    bindings
+        .iter()
+        .enumerate()
+        .map(|(i, b)| Notice::Bound {
+            repo: repo(b),
+            reach: reach.get(i).filter(|_| aligned).copied(),
+        })
+        .chain(unbound.into_iter().map(Notice::NotBound))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1306,7 +1267,7 @@ mod tests {
             open: Vec<TaskView>,
         ) -> Run {
             let mut run = Run {
-                book: Book::new("hobi", standing, announce),
+                book: Book::new(standing, announce),
                 conv: Conversation::new(1 << 20, 4096),
                 now: 0,
             };
@@ -1366,12 +1327,12 @@ mod tests {
 
     fn full_run() -> Run {
         let mut run = Run {
-            book: Book::new("hobi", Standing::Enrolled, false),
+            book: Book::new(Standing::Enrolled, false),
             conv: Conversation::new(3 * 256, 256),
             now: 0,
         };
         let _ = run.op();
-        run.answer(reports(vec![report(1, 1, &"a".repeat(700), None)]));
+        run.answer(reports(vec![report(1, 1, &"a".repeat(720), None)]));
         let _ = run.op();
         run.answer(Ok(Answer::Tasks(vec![])));
         run
@@ -1514,9 +1475,9 @@ mod tests {
     fn an_add_with_no_room_in_the_conversation_is_refused_and_said_once_there_is() {
         let mut run = full_run();
         run.enter(&format!("/add 1 {}", "m".repeat(100)));
-        assert_eq!(run.book.unsaid, [text::CONVERSATION_FULL]);
+        assert_eq!(run.book.unsaid, [Notice::ConversationFull]);
         run.book.tick(run.now, &mut run.conv);
-        assert_eq!(run.book.unsaid, [text::CONVERSATION_FULL]);
+        assert_eq!(run.book.unsaid, [Notice::ConversationFull]);
         run.draw_all();
         run.book.tick(run.now, &mut run.conv);
         assert!(run.book.unsaid.is_empty());
@@ -1540,5 +1501,63 @@ mod tests {
             })
         );
         assert_eq!(run.conv.text_len(last), 0);
+    }
+
+    #[test]
+    fn a_signed_out_session_shows_no_tasks_and_help_does_not_bring_them_back() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![view(1, 1, TaskState::Working), view(2, 2, TaskState::Held)],
+        );
+        assert_eq!(run.book.tasks().len(), 2);
+        assert!(run.book.animating());
+        run.book.signed_out(&mut run.conv);
+        assert!(run.book.tasks().is_empty());
+        run.enter("/help");
+        assert!(run.book.tasks().is_empty(), "{:?}", run.book.tasks());
+        run.now += COLLECT_IDLE_MS;
+        assert!(!run.book.tick(run.now, &mut run.conv));
+        assert!(run.book.tasks().is_empty());
+        assert_eq!(run.book.held(), [2]);
+        assert!(!run.book.animating());
+    }
+
+    #[test]
+    fn the_book_says_seen_to_nothing() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![
+                report(1, 1, "done", None),
+                report(2, 2, "gone", Some(TaskClose::Dropped)),
+            ],
+            vec![view(3, 3, TaskState::Working)],
+        );
+        for _ in 0..3 {
+            run.now += COLLECT_IDLE_MS;
+            run.book.tick(run.now, &mut run.conv);
+            while let Some(op) = run.book.next_op(run.now, &run.conv) {
+                match op {
+                    Op::Collect { after } => {
+                        assert!(after.is_none(), "{after:?}");
+                        run.answer(reports(vec![]));
+                    }
+                    Op::Poll { .. } => run.answer(page(vec![view(3, 3, TaskState::Working)], None)),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        let mut entry = run.conv.first();
+        let mut entries = 0;
+        while let Some(id) = entry {
+            assert_eq!(run.conv.is_seen(id), Some(false), "{id:?}");
+            entries += 1;
+            entry = run.conv.next(id);
+        }
+        assert!(entries >= 2);
+        run.now += COLLECT_IDLE_MS;
+        assert!(matches!(run.op(), Op::Collect { after: None }));
     }
 }

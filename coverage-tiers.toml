@@ -586,6 +586,8 @@ files = [
   # #630: the agent session's task book. A bare /stop that reaches a reported task stops the wrong one; an acknowledgement sent before its report is drawn removes a report nobody saw; a close read from report text lets an agent forge "stopped".
   "bins/maknae/src/tasking/book.rs",
   "bins/maknae/src/tasking/commands.rs",
+  # #885: what the session tells the person, as typed facts. An untrusted part left out of the count lets a notice store past the conversation's cap.
+  "bins/maknae/src/tasking/notice.rs",
   # #885: the terminal's only way to the task book. A forwarder that drops a call loses what was typed or answered.
   "bins/maknae/src/tasking/session.rs",
   "bins/maknae/src/tasking/text.rs",
@@ -1020,7 +1022,7 @@ why = "#170: module declarations only; the chain logic is chain.rs (T1)"
 
 [[t3]]
 path = "bins/maknae/src/tasking/mod.rs"
-why = "#630: module declarations only; the task book, parser, text and session are its submodules (T1)"
+why = "#630: module declarations only; the task book, parser, notices, text and session are its submodules (T1)"
 
 [[t3]]
 path = "bins/maknae/src/tasking/book_tests.rs"
