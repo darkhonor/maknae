@@ -231,7 +231,7 @@ pub fn identity_key_credential(subject: &PlaneSubject) -> Option<Cow<'static, st
         PROXY_IDENTITY_KEY_CRED_NAME,
     };
     match subject {
-        PlaneSubject::Fixed(Plane::Kernel | Plane::Cli) => None,
+        PlaneSubject::Fixed(Plane::Kernel) => None,
         PlaneSubject::Fixed(Plane::Runner(audience)) => {
             Some(Cow::Owned(runner_identity_key_credential(*audience)))
         }
@@ -298,8 +298,9 @@ pub fn read_identity_key(
                     "an agent's identity key is read with its enrolled uid".to_string(),
                 ))
             }
-            PlaneSubject::Fixed(Plane::Kernel | Plane::Cli | Plane::Runner(_))
-            | PlaneSubject::Helper(_) => return Err(no_identity_key(subject)),
+            PlaneSubject::Fixed(Plane::Kernel | Plane::Runner(_)) | PlaneSubject::Helper(_) => {
+                return Err(no_identity_key(subject))
+            }
         };
         identity_key_from_hex(&crate::keychain::read_plane_item(plane)?)
     }
@@ -738,11 +739,10 @@ mod tests {
             Err(VaultError::Io { .. })
         ));
         let dir = credentials("maknae-kernel-identity-key", &key.to_pkcs8().unwrap());
-        for none in [Plane::Kernel, Plane::Cli] {
-            assert!(matches!(
-                identity_key_from_credentials(&PlaneSubject::Fixed(none), Some(dir.path())),
-                Err(VaultError::CredentialSource(_))
-            ));
-        }
+        let kernel = PlaneSubject::Fixed(Plane::Kernel);
+        assert!(matches!(
+            identity_key_from_credentials(&kernel, Some(dir.path())),
+            Err(VaultError::CredentialSource(_))
+        ));
     }
 }

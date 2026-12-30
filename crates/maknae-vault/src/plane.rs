@@ -8,8 +8,6 @@ use std::borrow::Cow;
 pub enum Plane {
     /// The privileged trust-plane daemon (`maknaed`).
     Kernel,
-    /// The untrusted operator CLI (`maknae`).
-    Cli,
     /// The tool runner serving one audience (#874).
     Runner(Audience),
     /// The Egress Daemon's control endpoint (#874).
@@ -39,7 +37,6 @@ impl Plane {
     pub fn identity_name(&self) -> &'static str {
         match self {
             Plane::Kernel => "maknae-kernel",
-            Plane::Cli => "maknae-cli",
             Plane::Runner(Audience::People) => "maknae-tool-run-people",
             Plane::Runner(Audience::Agents) => "maknae-tool-run-agents",
             Plane::Egress => "maknae-egress",
@@ -50,7 +47,7 @@ impl Plane {
     pub fn config_prefix(&self) -> Option<&'static str> {
         match self {
             Plane::Kernel => Some("maknaed"),
-            Plane::Cli | Plane::Runner(_) | Plane::Egress | Plane::Proxy => None,
+            Plane::Runner(_) | Plane::Egress | Plane::Proxy => None,
         }
     }
 
@@ -58,7 +55,6 @@ impl Plane {
     pub fn uri_san(&self, trust_domain: &str) -> String {
         let plane = match self {
             Plane::Kernel => "kernel",
-            Plane::Cli => "cli",
             Plane::Runner(Audience::People) => "runner/people",
             Plane::Runner(Audience::Agents) => "runner/agents",
             Plane::Egress => "egress",
@@ -68,9 +64,8 @@ impl Plane {
     }
 }
 
-const FIXED_PLANES: [Plane; 6] = [
+const FIXED_PLANES: [Plane; 5] = [
     Plane::Kernel,
-    Plane::Cli,
     Plane::Runner(Audience::People),
     Plane::Runner(Audience::Agents),
     Plane::Egress,
@@ -130,21 +125,6 @@ impl PlaneSubject {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlaneTokenSource {
-    AppRoleLogin,
-    StoredUserLogin,
-}
-
-impl PlaneTokenSource {
-    pub(crate) fn revoked_by_the_client(self) -> bool {
-        match self {
-            PlaneTokenSource::AppRoleLogin => true,
-            PlaneTokenSource::StoredUserLogin => false,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,13 +137,6 @@ mod tests {
             Plane::Kernel.uri_san("dev-01"),
             "spiffe://dev-01/plane/kernel"
         );
-    }
-
-    #[test]
-    fn cli_names() {
-        assert_eq!(Plane::Cli.identity_name(), "maknae-cli");
-        assert_eq!(Plane::Cli.config_prefix(), None);
-        assert_eq!(Plane::Cli.uri_san("dev-01"), "spiffe://dev-01/plane/cli");
     }
 
     fn hobi() -> AgentId {
@@ -189,7 +162,7 @@ mod tests {
             ));
             assert!(!crate::csr::csr_matches_plane_shape(
                 &csr,
-                "spiffe://dev-01/plane/cli",
+                "spiffe://dev-01/plane/kernel",
                 k
             ));
         }
@@ -197,25 +170,20 @@ mod tests {
 
     #[test]
     fn fixed_planes_sign_exactly_as_before() {
-        for (plane, role, san) in [
-            (
-                Plane::Kernel,
-                "maknae-kernel",
-                "spiffe://dev-01/plane/kernel",
-            ),
-            (Plane::Cli, "maknae-cli", "spiffe://dev-01/plane/cli"),
-        ] {
-            let subject = PlaneSubject::Fixed(plane);
-            assert!(matches!(subject.identity_name(), Cow::Borrowed(r) if r == role));
-            assert_eq!(subject.san("dev-01"), san);
-            assert_eq!(
-                crate::SanRule::for_subject(&subject, "dev-01"),
-                crate::SanRule::for_plane(plane, "dev-01")
-            );
-            let k = maknae_crypto::plane_key::PlaneKey::ALL[0];
-            let (_, csr) = crate::generate_plane_csr(&subject, "dev-01", k).unwrap();
-            assert!(crate::csr::csr_matches_plane_shape(&csr, san, k));
-        }
+        let subject = PlaneSubject::Fixed(Plane::Kernel);
+        assert!(matches!(subject.identity_name(), Cow::Borrowed(r) if r == "maknae-kernel"));
+        assert_eq!(subject.san("dev-01"), "spiffe://dev-01/plane/kernel");
+        assert_eq!(
+            crate::SanRule::for_subject(&subject, "dev-01"),
+            crate::SanRule::for_plane(Plane::Kernel, "dev-01")
+        );
+        let k = maknae_crypto::plane_key::PlaneKey::ALL[0];
+        let (_, csr) = crate::generate_plane_csr(&subject, "dev-01", k).unwrap();
+        assert!(crate::csr::csr_matches_plane_shape(
+            &csr,
+            "spiffe://dev-01/plane/kernel",
+            k
+        ));
     }
 
     #[test]
@@ -288,7 +256,6 @@ mod tests {
     fn every_identity_name_parses_back_to_its_subject_and_nothing_else_parses() {
         let subjects = [
             PlaneSubject::Fixed(Plane::Kernel),
-            PlaneSubject::Fixed(Plane::Cli),
             PlaneSubject::Fixed(Plane::Runner(Audience::People)),
             PlaneSubject::Fixed(Plane::Runner(Audience::Agents)),
             PlaneSubject::Fixed(Plane::Egress),
@@ -325,11 +292,5 @@ mod tests {
         ] {
             assert_eq!(PlaneSubject::from_identity_name(name), None, "{name:?}");
         }
-    }
-
-    #[test]
-    fn only_a_token_the_client_minted_by_approle_is_revoked_by_it() {
-        assert!(PlaneTokenSource::AppRoleLogin.revoked_by_the_client());
-        assert!(!PlaneTokenSource::StoredUserLogin.revoked_by_the_client());
     }
 }

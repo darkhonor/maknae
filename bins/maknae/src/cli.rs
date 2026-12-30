@@ -1,7 +1,6 @@
 //! `maknae` CLI — the untrusted interaction plane (spec §3). Resolves its own
-//! config dir, mints a short-lived plane leaf (required before it connects until #116
-//! retires it, though the daemon requests no client certificate), connects to `maknaed` over the
-//! server-authenticated TLS/UDS transport, and issues one verb per invocation
+//! config dir, connects to `maknaed` over the server-authenticated TLS/UDS
+//! transport with no certificate of its own, and issues one verb per invocation
 //! (`ping`/`whoami`) — OR, one-time and elevated, provisions the deployment via
 //! `enroll`/`enroll-helper` (`enroll/`, spec §4.1-§4.6, PR-J1 Task 8).
 //!
@@ -29,16 +28,17 @@ use maknae_config::{
 use maknae_loop::outcome::SentOutcome;
 use maknae_loop::send::send_verb;
 use maknae_proto::Payload;
-use maknae_vault::{load_ca_pin, PlaneClient, VAULT_SECTION};
-use std::path::{Path, PathBuf};
+use maknae_vault::{CaBundle, ControlTrust, SanRule, VaultError, VAULT_SECTION};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// The `MAKNAE_CONFIG_DIR` env var name (overrides the `$HOME/.maknae` default).
 const CONFIG_DIR_ENV: &str = "MAKNAE_CONFIG_DIR";
 
 /// Resolve the CLI's own config directory: `MAKNAE_CONFIG_DIR` if set, else
 /// `$HOME/.maknae`. This is the CLI's OWN Stage-1 config dir (the user's
-/// Vault token custody + CA pin for `Plane::Cli`) — distinct from the daemon's
+/// Vault token custody and Vault CA) — distinct from the daemon's
 /// `/etc/maknae` (spec §3).
 pub fn resolve_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var(CONFIG_DIR_ENV) {
@@ -55,9 +55,9 @@ pub(crate) fn user_runtime_dir() -> Option<std::ffi::OsString> {
     std::env::var_os("XDG_RUNTIME_DIR")
 }
 
-/// The section registry the CLI loads its config under: `vault` (required — the CLI
-/// mints a plane leaf) + `transport` (optional — the daemon's socket path / frame cap;
-/// absent → documented defaults) + `agent` (optional — the loop's own advisory bounds,
+/// The section registry the CLI loads its config under: `vault` (required) +
+/// `transport` (optional — the daemon's socket path / frame cap; absent →
+/// documented defaults) + `agent` (optional — the loop's own advisory bounds,
 /// #241). `core` is auto-registered. Loading ONCE with this combined set is what lets a
 /// realistic `vault`+`transport` config load without each section's own loader rejecting
 /// the other as `UnknownSection` (the P1-B fix).
@@ -898,115 +898,76 @@ fn absolute_path(path: PathBuf) -> Result<String, String> {
 
 /// The FIPS provider installed, then the CLI's document and its transport section.
 pub(crate) fn cli_config() -> Result<(PathBuf, Document, TransportConfig), String> {
-    // Install the aws-lc-rs FIPS provider as the process default BEFORE any operation
-    // that asserts FIPS (`PlaneClient::for_user` → `mint()` assert `.fips()`). The
-    // daemon does the identical install-then-assert in `run_inner`; the CLI is a separate
-    // process with its own empty default provider, so it must install too — without this,
-    // `mint()` fails closed with "FIPS provider not active" and the CLI never connects.
-    // (Live-smoke-caught: the CLI tests only cover arg-parsing/config-discovery, never the
-    // live mint path, so no unit test exercised this.)
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
 
     let dir = resolve_config_dir();
 
-    // Load the CLI's config ONCE, registering EVERY section it uses (vault + transport
-    // + agent)
-    // so a realistic combined config is accepted; a genuinely-unknown section still
-    // fails closed with UnknownSection. The single document is then parsed by-section —
-    // transport here, vault inside `PlaneClient::for_user` — never re-loaded under a
-    // registry that would reject the other section (the P1-B fix).
+    // Loaded once with every section registered, never again under a narrower registry.
     let document = load_config(&dir, &cli_config_specs()).map_err(|e| e.to_string())?;
     let transport =
         transport_from_section(document.section(TRANSPORT_SECTION)).map_err(|e| e.to_string())?;
     Ok((dir, document, transport))
 }
 
-/// The user's plane client, minted, and the trust its connections pin.
-pub(crate) async fn minted_plane(
-    document: &Document,
-    dir: &Path,
-    token: &maknae_io::MaknaeSecret,
-) -> Result<(PlaneClient, std::sync::Arc<maknae_vault::ControlTrust>), String> {
-    let client = PlaneClient::for_user(document, dir, crate::agent::token_copy(token)?)
-        .map_err(|e| e.to_string())?;
-    let ca = load_ca_pin(dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::ControlTrust::from_pin(&ca, maknae_vault::Crl::none())
-        .map_err(|e| e.to_string())?;
-    client.mint().await.map_err(|e| e.to_string())?;
-    Ok((client, trust))
+/// The host's public issuer as trust, and the kernel's name in the CLI's trust domain.
+pub(crate) fn kernel_trust(document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
+    trust_from(document, maknae_vault::read_public_issuer)
 }
 
-/// The full round trip: resolve config → mint a plane leaf → connect →
-/// request/response → print → shut down. Returns `Ok(true)` on a successful
-/// verb response, `Ok(false)` when the daemon returned a `ProtoError` (already
-/// printed to stderr — the caller maps this to a non-zero exit), `Err` for any
-/// earlier (config/mint/connect/frame) failure.
+fn trust_from(
+    document: &Document,
+    issuer: impl FnOnce() -> Result<CaBundle, VaultError>,
+) -> Result<(Arc<ControlTrust>, SanRule), String> {
+    let vault = maknae_vault::vault_config_from_document(document).map_err(|e| e.to_string())?;
+    let issuer = issuer().map_err(|e| e.to_string())?;
+    let trust =
+        ControlTrust::from_pin(&issuer, maknae_vault::Crl::none()).map_err(|e| e.to_string())?;
+    let kernel = SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id);
+    Ok((trust, kernel))
+}
+
+/// The full round trip: resolve config → connect → request/response → print.
+/// Returns `Ok(true)` on a successful verb response, `Ok(false)` when the daemon
+/// returned a `ProtoError` (already printed to stderr — the caller maps this to a
+/// non-zero exit), `Err` for any earlier (config/connect/frame) failure.
 async fn execute(verb: Verb) -> Result<bool, String> {
+    execute_in(verb, cli_config, kernel_trust).await
+}
+
+async fn execute_in(
+    verb: Verb,
+    config: impl FnOnce() -> Result<(PathBuf, Document, TransportConfig), String>,
+    trust: impl FnOnce(&Document) -> Result<(Arc<ControlTrust>, SanRule), String>,
+) -> Result<bool, String> {
     let mut ending = match verb {
         Verb::BoardWatch { .. } => {
             Some(crate::screen::run::Ending::register().map_err(|e| e.to_string())?)
         }
         _ => None,
     };
-    let (dir, document, transport) = cli_config()?;
+    let (_, document, transport) = config()?;
 
-    let session = crate::login::user_session(&document, &dir)?;
     let (request, content) = request_from_input(
         verb.clone(),
         transport.prompt_max_bytes,
         &mut std::io::stdin().lock(),
     )?;
 
-    let (client, trust) = minted_plane(&document, &dir, &session.token).await?;
-    let trip = round_trip(
-        verb,
-        request,
-        content,
-        &transport,
-        &client,
-        &trust,
-        session.expires_at,
-    );
-    let outcome = match ending.as_mut() {
+    let (trust, kernel) = trust(&document)?;
+    let trip = round_trip(verb, request, content, &transport, &trust, &kernel);
+    match ending.as_mut() {
         Some(ending) => tokio::select! {
             biased;
             _ = ending.next() => Ok(true),
             outcome = trip => outcome,
         },
         None => trip.await,
-    };
-    if let Err(e) = client.shutdown().await {
-        crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
-    }
-    outcome
-}
-
-/// The kernel's leaf as the person's dials expect it, in their client's trust domain.
-pub(crate) fn kernel_rule(client: &PlaneClient) -> maknae_vault::SanRule {
-    maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, client.deployment_id())
-}
-
-/// Readies the leaf before a request; `Err` is what the person is told.
-async fn leaf_ready(
-    leaf: &impl crate::agent_session::Leaf,
-    login_expires_at: u64,
-    now: u64,
-) -> Result<(), String> {
-    let login_expired = crate::agent::login_expired(login_expires_at, now);
-    match maknae_agent::plane::watch_leaf_step(leaf.not_after(), now, login_expired) {
-        maknae_agent::plane::LeafStep::Fresh => Ok(()),
-        maknae_agent::plane::LeafStep::LoginExpired => Err(crate::agent::LOGIN_EXPIRED.into()),
-        maknae_agent::plane::LeafStep::Remint { valid } => match leaf.remint().await {
-            Err(_) if valid => Ok(()),
-            minted => minted,
-        },
     }
 }
 
-/// The post-mint round trip: connect → request → (bounded) response → print. Split out so
-/// [`execute`] shuts the plane client down on every return path before propagating this
-/// result. Returns `Ok(true)` on a served verb, `Ok(false)` on a daemon
-/// `ProtoError` (already printed), `Err` on any transport/codec/timeout failure.
+/// Connect → request → (bounded) response → print. Returns `Ok(true)` on a served
+/// verb, `Ok(false)` on a daemon `ProtoError` (already printed), `Err` on any
+/// transport/codec/timeout failure.
 ///
 /// On this file's wire path, result printing lives here and in [`print_payload_for_verb`];
 /// `maknae -p` prints its own (`agent::print_end`). The sendable core is
@@ -1018,11 +979,9 @@ async fn round_trip(
     request_verb: maknae_proto::Verb,
     content: Option<maknae_proto::Bytes>,
     transport: &maknae_config::TransportConfig,
-    client: &PlaneClient,
-    trust: &std::sync::Arc<maknae_vault::ControlTrust>,
-    login_expires_at: u64,
+    trust: &Arc<ControlTrust>,
+    kernel: &SanRule,
 ) -> Result<bool, String> {
-    let kernel = &kernel_rule(client);
     if let Verb::SessionList { cwd } = &verb {
         let entries = maknae_agent::conversations::list_all(|v| async move {
             send_verb(
@@ -1081,16 +1040,12 @@ async fn round_trip(
         ));
     }
     if let Verb::BoardWatch { interval } = &verb {
-        let send = |v| async move {
-            leaf_ready(client, login_expires_at, maknae_io::now_unix()?).await?;
-            board_send(v).await
-        };
         let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
         let said = crate::board::watch(
             std::time::Duration::from_secs(u64::from(*interval)),
             &mut out,
             &mut err,
-            send,
+            board_send,
             tokio::time::sleep,
             std::time::Instant::now,
         )
@@ -2781,142 +2736,154 @@ mod tests {
         }
     }
 
-    struct TestLeaf {
-        not_after: Option<u64>,
-        mint_fails: bool,
-        mints: std::sync::atomic::AtomicU32,
+    /// A kernel on a certless socket, beside a config dir that holds no Vault login.
+    struct StandIn {
+        dir: PathBuf,
+        ca: maknae_vault::test_pki::TestCa,
+        listener: maknae_vault::PlaneListener,
     }
 
-    impl crate::agent_session::Leaf for TestLeaf {
-        fn not_after(&self) -> Option<u64> {
-            self.not_after
+    impl StandIn {
+        fn new(name: &str) -> StandIn {
+            use maknae_crypto::plane_key::PlaneKey;
+            use maknae_vault::{PeerAuth, Plane, PlaneListener, ServerIdentity};
+            use std::os::unix::fs::PermissionsExt;
+            maknae_crypto::init().unwrap();
+            let dir = PathBuf::from(format!("/tmp/maknae-cli-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = dir.join("plane.sock");
+            let yaml = dir.join("maknae.yaml");
+            std::fs::write(
+                &yaml,
+                format!(
+                    "core:\n  deployment_id: d\nvault:\n  addr: https://127.0.0.1:1\ntransport:\n  socket_path: {}\n",
+                    socket.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+            std::fs::create_dir(dir.join("tls")).unwrap();
+            std::fs::write(dir.join("tls/vault-ca.crt"), ca.pem()).unwrap();
+            let (chain, key) = ca.leaf_der(
+                &Plane::Kernel.uri_san("d"),
+                PlaneKey::MlDsa87.rcgen_algorithm(),
+            );
+            let listener = PlaneListener::bind(
+                &socket,
+                ServerIdentity::from_leaf_for_test(chain, key),
+                ca.trust(),
+                &PeerAuth::Certless,
+                maknae_vault::SocketAccess::Group(None),
+            )
+            .unwrap();
+            StandIn { dir, ca, listener }
         }
-        async fn remint(&self) -> Result<(), String> {
-            self.mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.mint_fails {
-                Err("vault: permission denied".into())
-            } else {
-                Ok(())
-            }
+
+        /// Answers `command`'s one request with `reply`, and returns how it ended with
+        /// the peer and request seen. A command that ends without dialing fails here.
+        async fn answering<T: std::fmt::Debug>(
+            &self,
+            reply: Payload,
+            command: impl std::future::Future<Output = T>,
+        ) -> (T, maknae_vault::ChannelPeer, maknae_proto::Verb) {
+            tokio::pin!(command);
+            let (raw, creds) = tokio::select! {
+                biased;
+                accepted = self.listener.accept_raw() => accepted.unwrap(),
+                ended = &mut command => panic!("the command ended without dialing: {ended:?}"),
+            };
+            let kernel = async {
+                let mut stream = self
+                    .listener
+                    .finish_handshake(raw, creds, std::time::Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                let request = maknae_proto::read_frame_of_class(
+                    &mut stream,
+                    maknae_proto::FrameClass::Control,
+                    &maknae_proto::FrameCaps::responses(maknae_proto::CONTROL_REQUEST_MAX),
+                )
+                .await
+                .unwrap();
+                let reply = maknae_proto::encode_response(&maknae_proto::Response::new(
+                    maknae_proto::PROTOCOL_VERSION,
+                    maknae_proto::RespResult::Ok(reply),
+                    None,
+                ))
+                .unwrap();
+                maknae_proto::write_frame(&mut stream, maknae_proto::FrameClass::Control, &reply)
+                    .await
+                    .unwrap();
+                let verb = maknae_proto::decode_request(&request).unwrap().verb;
+                (stream.peer().clone(), verb)
+            };
+            let ((peer, verb), ended) = tokio::join!(kernel, command);
+            (ended, peer, verb)
+        }
+
+        fn config(&self) -> Result<(PathBuf, Document, TransportConfig), String> {
+            let document =
+                load_config(&self.dir, &cli_config_specs()).map_err(|e| e.to_string())?;
+            let transport = transport_from_section(document.section(TRANSPORT_SECTION))
+                .map_err(|e| e.to_string())?;
+            Ok((self.dir.clone(), document, transport))
+        }
+
+        fn trust(&self, document: &Document) -> Result<(Arc<ControlTrust>, SanRule), String> {
+            trust_from(document, || Ok(self.ca.pin()))
         }
     }
 
-    fn test_leaf(not_after: Option<u64>, mint_fails: bool) -> TestLeaf {
-        TestLeaf {
-            not_after,
-            mint_fails,
-            mints: std::sync::atomic::AtomicU32::new(0),
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-
-    fn mints(leaf: &TestLeaf) -> u32 {
-        leaf.mints.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    const NOW: u64 = 1_000_000;
-    const LOGIN_VALID: u64 = NOW + 3600;
-    const LOGIN_GONE: u64 = NOW;
 
     #[tokio::test]
-    async fn the_watch_readies_its_leaf() {
-        let fresh = test_leaf(Some(NOW + 3600), false);
-        assert_eq!(leaf_ready(&fresh, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&fresh), 0);
-        assert_eq!(
-            leaf_ready(&fresh, LOGIN_GONE, NOW).await,
-            Err(crate::agent::LOGIN_EXPIRED.into())
-        );
-        assert_eq!(mints(&fresh), 0);
-
-        let near = test_leaf(Some(NOW + 10), false);
-        assert_eq!(leaf_ready(&near, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&near), 1);
-
-        let near_failing = test_leaf(Some(NOW + 10), true);
-        assert_eq!(leaf_ready(&near_failing, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&near_failing), 1);
-
-        let gone_failing = test_leaf(Some(NOW), true);
-        assert_eq!(
-            leaf_ready(&gone_failing, LOGIN_VALID, NOW).await,
-            Err("vault: permission denied".into())
-        );
-
-        let none = test_leaf(None, false);
-        assert_eq!(leaf_ready(&none, LOGIN_VALID, NOW).await, Ok(()));
-        assert_eq!(mints(&none), 1);
-
-        let expired = test_leaf(Some(NOW + 10), false);
-        assert_eq!(
-            leaf_ready(&expired, LOGIN_GONE, NOW).await,
-            Err(crate::agent::LOGIN_EXPIRED.into())
-        );
-        assert_eq!(mints(&expired), 0);
+    async fn a_command_reaches_the_kernel_with_no_vault_login_stored() {
+        let kernel = StandIn::new("ping");
+        let command = execute_in(Verb::Ping, || kernel.config(), |d| kernel.trust(d));
+        let (outcome, peer, verb) = kernel.answering(Payload::Pong, command).await;
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(peer, maknae_vault::ChannelPeer::Certless);
+        assert_eq!(verb, maknae_proto::Verb::Ping);
     }
 
     #[tokio::test]
-    async fn an_expired_login_ends_the_watch_though_its_leaf_is_fresh() {
-        let leaf = test_leaf(Some(NOW + 3600), false);
-        let sent = std::cell::Cell::new(0);
-        let said = crate::board::watch(
-            std::time::Duration::from_secs(30),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            |_| {
-                let ready = leaf_ready(&leaf, LOGIN_GONE, NOW);
-                let sent = &sent;
-                async move {
-                    ready.await?;
-                    sent.set(sent.get() + 1);
-                    Ok(maknae_agent::wire::WireOutcome::Payload(
-                        maknae_proto::Payload::BoardSettings(maknae_proto::BoardSettings {
-                            enabled: true,
-                            report: maknae_proto::BoardReport::Off,
-                        }),
-                    ))
-                }
-            },
-            |_| -> std::future::Ready<()> { panic!("the watch slept") },
-            std::time::Instant::now,
-        )
-        .await;
-        let (mut out, mut err) = (vec![], vec![]);
-        assert!(!print_said(&said, &mut out, &mut err));
-        assert_eq!(
-            String::from_utf8(err).unwrap(),
-            format!("maknae: {}\n", crate::agent::LOGIN_EXPIRED)
-        );
-        assert_eq!((sent.get(), mints(&leaf)), (0, 0));
+    async fn the_agent_list_reaches_the_kernel_with_no_vault_login_stored() {
+        let page = maknae_proto::AgentPage {
+            entries: vec![],
+            next: None,
+            undecided: 0,
+            banner: None,
+        };
+        let kernel = StandIn::new("agents");
+        let command = crate::agent_session::run_list_in(|| kernel.config(), |d| kernel.trust(d));
+        let (code, _, verb) = kernel.answering(Payload::Agents(page), command).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(verb, maknae_proto::Verb::AgentList { after: None });
     }
 
     #[tokio::test]
-    async fn an_expired_login_ends_the_watch_with_the_login_line() {
-        let leaf = test_leaf(Some(NOW + 10), false);
-        let mut sent = 0;
-        let said = crate::board::watch(
-            std::time::Duration::from_secs(10),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            |_| {
-                let ready = leaf_ready(&leaf, LOGIN_GONE, NOW);
-                sent += 1;
-                async move {
-                    ready.await?;
-                    Err("sent".to_owned())
-                }
-            },
-            |_| -> std::future::Ready<()> { panic!("the watch slept") },
-            std::time::Instant::now,
-        )
-        .await;
-        let (mut out, mut err) = (vec![], vec![]);
-        assert!(!print_said(&said, &mut out, &mut err));
-        assert_eq!(out, b"");
-        assert_eq!(
-            String::from_utf8(err).unwrap(),
-            format!("maknae: {}\n", crate::agent::LOGIN_EXPIRED)
-        );
-        assert_eq!((sent, mints(&leaf)), (1, 0));
+    async fn stop_all_reaches_the_kernel_with_no_vault_login_stored() {
+        let stopped = maknae_proto::StoppedAllView {
+            stopped: 1,
+            dropped: 0,
+            aborted: 0,
+            applied: true,
+        };
+        let kernel = StandIn::new("stop-all");
+        let command =
+            crate::agent_session::run_stop_all_in(|| kernel.config(), |d| kernel.trust(d));
+        let (code, _, verb) = kernel
+            .answering(Payload::StoppedAll(stopped), command)
+            .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(verb, maknae_proto::Verb::StopAll);
     }
 
     #[test]

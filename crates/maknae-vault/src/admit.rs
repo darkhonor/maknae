@@ -141,7 +141,7 @@ pub struct MemberEnd {
 }
 
 impl MemberEnd {
-    /// `None` for a role that is not a member: the kernel, the CLI and an agent serve no endpoint.
+    /// `None` for a role that is not a member: the kernel and an agent serve no endpoint.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(role: Role, uid: u32) -> Option<Self> {
         let member = match role {
@@ -149,7 +149,7 @@ impl MemberEnd {
             Role::Egress => Member::Egress,
             Role::Proxy => Member::Proxy,
             Role::Helper(agent) => Member::Helper(agent),
-            Role::Kernel | Role::Cli | Role::Agent(_) => return None,
+            Role::Kernel | Role::Agent(_) => return None,
         };
         Some(Self::of(member, uid))
     }
@@ -414,7 +414,12 @@ mod tests {
         for (role, uid, context, selinux) in [
             (None, 7, at, true),
             (None, 7, at, false),
-            (Some(Role::Cli), 7, at, true),
+            (
+                Some(Role::Agent(AgentId::parse("hobi").unwrap())),
+                7,
+                at,
+                true,
+            ),
             (Some(Role::Egress), 7, at, false),
             (Some(Role::Proxy), 7, at, false),
             (Some(Role::Runner(Audience::People)), 7, at, true),

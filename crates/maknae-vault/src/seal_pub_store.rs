@@ -3,6 +3,7 @@ use maknae_io::{AnchorRequired, IoError, IoKind, TargetRequired};
 use std::path::Path;
 
 pub const MAX_SEAL_PUB_BYTES: usize = 215;
+pub const MAX_PUBLIC_ISSUER_BYTES: usize = 16_384;
 const NO_GROUP_OTHER_WRITE: u32 = 0o022;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,14 @@ pub fn seal_pub_path(home: SealPubHome) -> &'static str {
         SealPubHome::RedHat => "/etc/pki/maknae/seal.pub",
         SealPubHome::Debian => "/etc/ssl/maknae/seal.pub",
         SealPubHome::MacOs => "/Library/Application Support/Maknae/pki/seal.pub",
+    }
+}
+
+pub(crate) fn public_issuer_path(home: SealPubHome) -> &'static str {
+    match home {
+        SealPubHome::RedHat => "/etc/pki/maknae/maknae-int-ca.crt",
+        SealPubHome::Debian => "/etc/ssl/maknae/maknae-int-ca.crt",
+        SealPubHome::MacOs => "/Library/Application Support/Maknae/pki/maknae-int-ca.crt",
     }
 }
 
@@ -55,19 +64,43 @@ fn linux_family(token: &str) -> Option<SealPubHome> {
     }
 }
 
-pub fn choose_present(found: &[(SealPubHome, bool)]) -> Result<SealPubHome, VaultError> {
+/// `Err` holds two locations that both have the file, or nothing where neither does.
+pub(crate) fn one_present(
+    found: &[(SealPubHome, bool)],
+) -> Result<SealPubHome, Option<[SealPubHome; 2]>> {
     let mut present = found
         .iter()
         .filter(|(_, here)| *here)
         .map(|(home, _)| *home);
     match (present.next(), present.next()) {
-        (None, _) => Err(VaultError::SealPubAbsent),
+        (None, _) => Err(None),
         (Some(home), None) => Ok(home),
-        (Some(first), Some(second)) => Err(VaultError::SealPubAmbiguous {
+        (Some(first), Some(second)) => Err(Some([first, second])),
+    }
+}
+
+pub(crate) fn not_one_seal_pub(both: Option<[SealPubHome; 2]>) -> VaultError {
+    match both {
+        None => VaultError::SealPubAbsent,
+        Some([first, second]) => VaultError::SealPubAmbiguous {
             first: seal_pub_path(first),
             second: seal_pub_path(second),
-        }),
+        },
     }
+}
+
+pub(crate) fn not_one_public_issuer(both: Option<[SealPubHome; 2]>) -> VaultError {
+    match both {
+        None => VaultError::PublicIssuerAbsent,
+        Some([first, second]) => VaultError::PublicIssuerAmbiguous {
+            first: public_issuer_path(first),
+            second: public_issuer_path(second),
+        },
+    }
+}
+
+pub fn choose_present(found: &[(SealPubHome, bool)]) -> Result<SealPubHome, VaultError> {
+    one_present(found).map_err(not_one_seal_pub)
 }
 
 pub(crate) fn seal_pub_dir_required(owner: u32) -> AnchorRequired {
@@ -87,25 +120,50 @@ pub(crate) fn seal_pub_file_required(owner: u32) -> TargetRequired {
     }
 }
 
-pub(crate) fn seal_pub_refusal(e: IoError, path: &Path) -> Option<VaultError> {
+pub(crate) fn public_issuer_file_required(owner: u32) -> TargetRequired {
+    TargetRequired {
+        max_bytes: Some(MAX_PUBLIC_ISSUER_BYTES as u64),
+        ..seal_pub_file_required(owner)
+    }
+}
+
+enum Unread {
+    Absent,
+    Custody(String),
+    Unusable(String),
+}
+
+fn unread(e: IoError) -> Unread {
     match e {
         IoError::Io {
             kind: IoKind::NotFound,
             ..
-        } => None,
+        } => Unread::Absent,
         custody @ (IoError::Symlink { .. }
         | IoError::NotRegularFile { .. }
         | IoError::InsecurePermissions { .. }
         | IoError::NotOwned { .. }
         | IoError::MultiplyLinked { .. }
-        | IoError::TargetTooLarge { .. }) => Some(VaultError::SealPubRefused {
-            path: path.to_path_buf(),
-            detail: custody.to_string(),
-        }),
-        other => Some(VaultError::SealPubMalformed {
-            path: path.to_path_buf(),
-            detail: other.to_string(),
-        }),
+        | IoError::TargetTooLarge { .. }) => Unread::Custody(custody.to_string()),
+        other => Unread::Unusable(other.to_string()),
+    }
+}
+
+pub(crate) fn seal_pub_refusal(e: IoError, path: &Path) -> Option<VaultError> {
+    let path = path.to_path_buf();
+    match unread(e) {
+        Unread::Absent => None,
+        Unread::Custody(detail) => Some(VaultError::SealPubRefused { path, detail }),
+        Unread::Unusable(detail) => Some(VaultError::SealPubMalformed { path, detail }),
+    }
+}
+
+pub(crate) fn public_issuer_refusal(e: IoError, path: &Path) -> Option<VaultError> {
+    let path = path.to_path_buf();
+    match unread(e) {
+        Unread::Absent => None,
+        Unread::Custody(detail) => Some(VaultError::PublicIssuerRefused { path, detail }),
+        Unread::Unusable(detail) => Some(VaultError::PublicIssuerMalformed { path, detail }),
     }
 }
 
@@ -249,6 +307,23 @@ mod tests {
         );
         assert_eq!(seal_pub_dir_required(501).owner, Some(501));
         assert_eq!(seal_pub_file_required(501).owner, Some(501));
+    }
+
+    #[test]
+    fn the_public_issuer_sits_beside_the_seal_pub_and_keeps_its_custody() {
+        for home in [SealPubHome::RedHat, SealPubHome::Debian, SealPubHome::MacOs] {
+            assert_eq!(
+                Path::new(public_issuer_path(home)),
+                Path::new(seal_pub_path(home)).with_file_name(crate::INT_CA_FILE)
+            );
+        }
+        assert_eq!(
+            public_issuer_file_required(501),
+            TargetRequired {
+                max_bytes: Some(16_384),
+                ..seal_pub_file_required(501)
+            }
+        );
     }
 
     #[test]

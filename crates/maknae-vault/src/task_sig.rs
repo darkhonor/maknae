@@ -480,7 +480,8 @@ mod tests {
     fn a_task_signed_by_a_non_kernel_leaf_fails() {
         for k in PlaneKey::ALL {
             let ca = TestCa::new(k);
-            for leaf in [ca.cli(k), ca.agent(&agent("suga"), k)] {
+            let egress = ca.leaf(&Plane::Egress.uri_san(TRUST_DOMAIN), k, None);
+            for leaf in [egress, ca.agent(&agent("suga"), k)] {
                 let signed = sign_task(&leaf, task("suga")).unwrap();
                 assert_eq!(
                     verify(&ca, "suga", &signed),

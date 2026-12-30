@@ -744,10 +744,16 @@ pub(crate) fn offline_client(
         }],
     )
     .unwrap();
-    let token =
-        maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new("hvs.sentinel-874".into()))
-            .unwrap();
-    let client = maknae_vault::PlaneClient::for_user(&doc, p, token).unwrap();
+    std::fs::write(p.join("maknaed-approle-id"), "role-sentinel-874").unwrap();
+    let secret =
+        maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("hvs.sentinel-874".into())).unwrap();
+    let client = maknae_vault::PlaneClient::from_document_with_secret(
+        &doc,
+        p,
+        maknae_vault::Plane::Kernel,
+        secret,
+    )
+    .unwrap();
     (dir, std::sync::Arc::new(client))
 }
 

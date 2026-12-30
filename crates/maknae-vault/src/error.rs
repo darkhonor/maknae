@@ -153,6 +153,19 @@ pub enum VaultError {
         path: PathBuf,
         detail: String,
     },
+    PublicIssuerAbsent,
+    PublicIssuerAmbiguous {
+        first: &'static str,
+        second: &'static str,
+    },
+    PublicIssuerRefused {
+        path: PathBuf,
+        detail: String,
+    },
+    PublicIssuerMalformed {
+        path: PathBuf,
+        detail: String,
+    },
     SealKey(&'static str),
     GraphKey(&'static str),
     GraphKeyAbsent(String),
@@ -316,6 +329,24 @@ impl std::fmt::Display for VaultError {
             VaultError::SealPubMalformed { path, detail } => write!(
                 f,
                 "the Egress Daemon public key at {} could not be used ({detail}): ask your administrator",
+                path.display()
+            ),
+            VaultError::PublicIssuerAbsent => write!(
+                f,
+                "no Maknae issuer certificate is published on this host: ask your administrator to run `sudo maknae first-start`"
+            ),
+            VaultError::PublicIssuerAmbiguous { first, second } => write!(
+                f,
+                "Maknae issuer certificates are published at both {first} and {second}, and exactly one is expected: ask your administrator to remove the stale one"
+            ),
+            VaultError::PublicIssuerRefused { path, detail } => write!(
+                f,
+                "the Maknae issuer certificate at {} was refused ({detail}): it must be a regular file with one link, owned by root, not writable by group or others, in a directory only root can write; ask your administrator",
+                path.display()
+            ),
+            VaultError::PublicIssuerMalformed { path, detail } => write!(
+                f,
+                "the Maknae issuer certificate at {} could not be used ({detail}): ask your administrator",
                 path.display()
             ),
             VaultError::SealKey(why) => write!(
@@ -502,6 +533,19 @@ mod tests {
                 path: PathBuf::from("/etc/pki/maknae/seal.pub"),
                 detail: "not UTF-8".into(),
             },
+            VaultError::PublicIssuerAbsent,
+            VaultError::PublicIssuerAmbiguous {
+                first: "/etc/pki/maknae/maknae-int-ca.crt",
+                second: "/etc/ssl/maknae/maknae-int-ca.crt",
+            },
+            VaultError::PublicIssuerRefused {
+                path: PathBuf::from("/etc/pki/maknae/maknae-int-ca.crt"),
+                detail: "mode 664".into(),
+            },
+            VaultError::PublicIssuerMalformed {
+                path: PathBuf::from("/etc/pki/maknae/maknae-int-ca.crt"),
+                detail: "not a CERTIFICATE PEM".into(),
+            },
             VaultError::SealKey("empty or over 512 bytes"),
             VaultError::GraphKey("not exactly 32 bytes"),
             VaultError::GraphKeyAbsent("no credential".into()),
@@ -549,6 +593,47 @@ mod tests {
         assert!(!VaultError::TokenStore("x".into())
             .to_string()
             .contains("maknae login"));
+    }
+
+    #[test]
+    fn each_issuer_refusal_names_the_file_and_who_can_fix_it() {
+        let path = PathBuf::from("/etc/ssl/maknae/maknae-int-ca.crt");
+        assert_eq!(
+            VaultError::PublicIssuerAbsent.to_string(),
+            "no Maknae issuer certificate is published on this host: ask your administrator to run `sudo maknae first-start`"
+        );
+        for (refusal, says) in [
+            (
+                VaultError::PublicIssuerAmbiguous {
+                    first: "/etc/pki/maknae/maknae-int-ca.crt",
+                    second: "/etc/ssl/maknae/maknae-int-ca.crt",
+                },
+                [
+                    "/etc/pki/maknae/maknae-int-ca.crt",
+                    "/etc/ssl/maknae/maknae-int-ca.crt",
+                ],
+            ),
+            (
+                VaultError::PublicIssuerRefused {
+                    path: path.clone(),
+                    detail: "mode 664".into(),
+                },
+                ["/etc/ssl/maknae/maknae-int-ca.crt", "mode 664"],
+            ),
+            (
+                VaultError::PublicIssuerMalformed {
+                    path,
+                    detail: "not a CERTIFICATE PEM".into(),
+                },
+                ["/etc/ssl/maknae/maknae-int-ca.crt", "not a CERTIFICATE PEM"],
+            ),
+        ] {
+            let m = refusal.to_string();
+            assert!(
+                m.contains(says[0]) && m.contains(says[1]) && m.contains("administrator"),
+                "{m}"
+            );
+        }
     }
 
     #[test]

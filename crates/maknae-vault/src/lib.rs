@@ -116,10 +116,11 @@ pub use plane::{agent_uri_san, helper_uri_san, Audience, Plane, PlaneSubject, HE
 pub use refusal::crypto_refusal_message;
 pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};
 #[cfg(unix)]
-pub use seal_pub_io::read_seal_pub_pem;
+pub use seal_pub_io::{read_public_issuer, read_seal_pub_pem};
 #[cfg(unix)]
 pub use seal_pub_store::{
-    choose_present, linux_home_from_os_release, seal_pub_path, SealPubHome, MAX_SEAL_PUB_BYTES,
+    choose_present, linux_home_from_os_release, seal_pub_path, SealPubHome,
+    MAX_PUBLIC_ISSUER_BYTES, MAX_SEAL_PUB_BYTES,
 };
 pub use secret_io::read_agent_secret;
 pub use secret_source::{

@@ -168,10 +168,6 @@ impl TestCa {
         self.leaf(&Plane::Kernel.uri_san(TRUST_DOMAIN), alg, years)
     }
 
-    pub fn cli(&self, alg: PlaneKey) -> PlaneIdentity {
-        self.leaf(&Plane::Cli.uri_san(TRUST_DOMAIN), alg, None)
-    }
-
     pub fn agent(&self, agent: &AgentId, alg: PlaneKey) -> PlaneIdentity {
         self.leaf(&agent_uri_san(TRUST_DOMAIN, agent), alg, None)
     }

@@ -249,7 +249,7 @@ async fn act(action: Action, server: &str) -> Result<String, String> {
     let (kv_mount, user_prefix) =
         crate::agent::key_location(vault.kv_mount.as_deref(), vault.user_prefix.as_deref())?;
     let username = crate::login::local_username()?;
-    let forges = catalog(&document, &dir, transport, &session.token).await?;
+    let forges = catalog(&document, transport).await?;
     let place = Place {
         kv_mount,
         user_prefix,
@@ -267,17 +267,10 @@ async fn act(action: Action, server: &str) -> Result<String, String> {
 
 async fn catalog(
     document: &maknae_config::Document,
-    dir: &std::path::Path,
     transport: maknae_config::TransportConfig,
-    token: &MaknaeSecret,
 ) -> Result<Vec<Forge>, String> {
-    let (client, trust) = crate::cli::minted_plane(document, dir, token).await?;
-    let forges = TaskerClient::new(transport, trust, crate::cli::kernel_rule(&client))
-        .forges()
-        .await;
-    if let Err(e) = client.shutdown().await {
-        errln!("maknae-vault: {e}");
-    }
+    let (trust, kernel) = crate::cli::kernel_trust(document)?;
+    let forges = TaskerClient::new(transport, trust, kernel).forges().await;
     forges.map_err(|e| match e {
         TaskerError::Refused { .. } => "the kernel refused the tool catalog".into(),
         TaskerError::Unreachable { why, .. } => format!("the kernel could not be reached: {why}"),

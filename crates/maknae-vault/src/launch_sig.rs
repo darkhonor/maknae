@@ -59,6 +59,7 @@ mod tests {
     use super::*;
     use crate::agent_enroll::AgentId;
     use crate::test_pki::{TestCa, TRUST_DOMAIN};
+    use crate::Plane;
     use maknae_crypto::plane_key::PlaneKey;
     use maknae_proto::WireAttr;
     use std::collections::BTreeMap;
@@ -238,7 +239,8 @@ mod tests {
     fn a_launch_signed_by_a_non_kernel_leaf_is_not_kernel() {
         let ca = TestCa::new(KEY);
         let agent = AgentId::parse("suga").unwrap();
-        for leaf in [ca.agent(&agent, KEY), ca.cli(KEY)] {
+        let egress = ca.leaf(&Plane::Egress.uri_san(TRUST_DOMAIN), KEY, None);
+        for leaf in [ca.agent(&agent, KEY), egress] {
             let signed = sign_launch(&leaf, launch()).unwrap();
             assert_eq!(verify(&ca, &signed), Err(LaunchSignatureError::NotKernel));
         }

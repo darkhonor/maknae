@@ -22,7 +22,6 @@
 use crate::auth::LoginRefusal;
 use crate::client::{PlaneClient, SupervisorCtx};
 use crate::error::VaultError;
-use crate::plane::PlaneTokenSource;
 use crate::supervisor::{
     leaf_rotate_deadline, next_wake, retry_action, retry_deadline, rotate_now,
 };
@@ -77,13 +76,6 @@ impl PlaneClient {
         &self,
         rotated: impl Fn() + Send + 'static,
     ) -> tokio::task::JoinHandle<VaultError> {
-        if self.token_source() == Some(PlaneTokenSource::StoredUserLogin) {
-            return tokio::spawn(async {
-                VaultError::Renew(
-                    "a stored user login is never renewed by the credential supervisor".into(),
-                )
-            });
-        }
         let ctx = self.supervisor_ctx();
         tokio::spawn(async move { supervisor_loop(ctx, rotated).await })
     }

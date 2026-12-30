@@ -12,11 +12,10 @@ pub struct CaBundle {
     pub int_der: Vec<u8>,
 }
 
-/// Parse the FIRST certificate from a PEM file into DER. Fail-closed on
-/// missing/malformed/empty (via `x509-parser`; rustls-pemfile is unmaintained).
-fn first_cert_der(path: &Path) -> Result<Vec<u8>, VaultError> {
-    let bytes = crate::read_storage(path)?;
-    let (_, pem) = x509_parser::pem::parse_x509_pem(&bytes)
+/// Parse the FIRST certificate of a PEM file into DER. Fail-closed on
+/// malformed/empty (via `x509-parser`; rustls-pemfile is unmaintained).
+pub(crate) fn cert_der_from_pem(bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(bytes)
         .map_err(|_| VaultError::Pem("malformed certificate PEM"))?;
     if pem.label != "CERTIFICATE" {
         return Err(VaultError::Pem("not a CERTIFICATE PEM"));
@@ -37,7 +36,7 @@ pub fn load_ca_pin(dir: &Path) -> Result<CaBundle, VaultError> {
 /// Load `<tls>/maknae-int-ca.crt`.
 pub fn load_ca_pin_in(tls: &Path) -> Result<CaBundle, VaultError> {
     Ok(CaBundle {
-        int_der: first_cert_der(&tls.join(INT_CA_FILE))?,
+        int_der: cert_der_from_pem(&crate::read_storage(&tls.join(INT_CA_FILE))?)?,
     })
 }
 

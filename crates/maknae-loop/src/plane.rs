@@ -1497,7 +1497,7 @@ mod tests {
         );
         let hobi = AgentId::parse("hobi").unwrap();
         assert!(agent_subject(&PlaneSubject::Agent(hobi.clone()), &hobi).is_ok());
-        for plane in [maknae_vault::Plane::Cli, maknae_vault::Plane::Kernel] {
+        for plane in [maknae_vault::Plane::Egress, maknae_vault::Plane::Kernel] {
             let got = agent_subject(&PlaneSubject::Fixed(plane), &hobi).unwrap_err();
             assert!(got.contains("not agent hobi's"), "{got}");
         }

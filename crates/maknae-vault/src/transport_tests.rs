@@ -209,7 +209,7 @@ async fn a_delegated_descriptor_survives_the_assembled_tls_path() {
     provider();
     let ca = mk_ca();
     let (kchain, kkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
-    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
+    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
     let server = server_cfg(kchain, kkey, &cab(&ca), &PeerAuth::Certless);
     let client = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false);
 
@@ -270,9 +270,9 @@ async fn happy_path_mutual_auth() {
     provider();
     let ca = mk_ca();
     let (kchain, kkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
-    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
-    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Cli)); // daemon=kernel expects cli
-    let c = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, true); // cli expects kernel
+    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
+    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Egress)); // daemon=kernel expects egress
+    let c = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, true); // egress expects kernel
     handshake(s, c).await.expect("mutual auth succeeds");
 }
 
@@ -281,9 +281,9 @@ async fn rejects_wrong_plane_client() {
     provider();
     let ca = mk_ca();
     let (kchain, kkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
-    // CLI presents a KERNEL leaf (wrong plane) — server expects cli → reject.
+    // The client presents a KERNEL leaf (wrong plane) where egress is expected.
     let (wrong, wkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
-    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Cli));
+    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Egress));
     let c = client_cfg(wrong, wkey, &cab(&ca), Plane::Kernel, true);
     let e = handshake(s, c).await.unwrap_err();
     assert!(e.contains(crate::peer_auth::PLANE_URI_SAN_PREFIX), "{e}");
@@ -293,9 +293,9 @@ async fn rejects_wrong_plane_client() {
 async fn rejects_wrong_plane_server() {
     provider();
     let ca = mk_ca();
-    let (wrong, wkey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
-    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
-    let s = server_cfg(wrong, wkey, &cab(&ca), &plane_leaf(Plane::Cli));
+    let (wrong, wkey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
+    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
+    let s = server_cfg(wrong, wkey, &cab(&ca), &plane_leaf(Plane::Egress));
     let c = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, true);
     let e = handshake(s, c).await.unwrap_err();
     assert!(e.contains(crate::peer_auth::PLANE_URI_SAN_PREFIX), "{e}");
@@ -306,8 +306,8 @@ async fn rejects_absent_client_cert() {
     provider();
     let ca = mk_ca();
     let (kchain, kkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
-    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
-    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Cli));
+    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
+    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Egress));
     let c = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false); // no client cert
     assert_eq!(handshake(s, c).await, Err(NO_CLIENT_CERT.to_string()));
 }
@@ -317,8 +317,8 @@ async fn rejects_expired_server_leaf() {
     provider();
     let ca = mk_ca();
     let (kchain, kkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", true); // expired
-    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
-    for auth in [PeerAuth::Certless, plane_leaf(Plane::Cli)] {
+    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
+    for auth in [PeerAuth::Certless, plane_leaf(Plane::Egress)] {
         let s = server_cfg(kchain.clone(), kkey.clone(), &cab(&ca), &auth);
         let c = client_cfg(cchain.clone(), ckey.clone(), &cab(&ca), Plane::Kernel, true);
         assert!(handshake(s, c).await.is_err(), "{auth:?}");
@@ -331,8 +331,8 @@ async fn rejects_foreign_ca() {
     let ca = mk_ca();
     let foreign = mk_ca();
     let (kchain, kkey) = mk_leaf(&foreign, "spiffe://d/plane/kernel", false); // foreign-signed
-    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
-    for auth in [PeerAuth::Certless, plane_leaf(Plane::Cli)] {
+    let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
+    for auth in [PeerAuth::Certless, plane_leaf(Plane::Egress)] {
         let s = server_cfg(kchain.clone(), kkey.clone(), &cab(&ca), &auth);
         let c = client_cfg(cchain.clone(), ckey.clone(), &cab(&ca), Plane::Kernel, true);
         assert!(handshake(s, c).await.is_err(), "{auth:?}");
@@ -344,9 +344,9 @@ async fn rejects_extra_san_client() {
     provider();
     let ca = mk_ca();
     let (kchain, kkey) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
-    // CLI leaf carries the correct plane URI PLUS a rogue DNS SAN → rejected (URI-SAN-only).
-    let (cchain, ckey) = mk_leaf_extra_san(&ca, "spiffe://d/plane/cli");
-    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Cli));
+    // An egress leaf carries the correct plane URI PLUS a rogue DNS SAN → rejected (URI-SAN-only).
+    let (cchain, ckey) = mk_leaf_extra_san(&ca, "spiffe://d/plane/egress");
+    let s = server_cfg(kchain, kkey, &cab(&ca), &plane_leaf(Plane::Egress));
     let c = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, true);
     let e = handshake(s, c).await.unwrap_err();
     assert!(e.contains(crate::peer_auth::PLANE_URI_SAN_PREFIX), "{e}");
@@ -414,11 +414,11 @@ mod accept_reject {
         provider();
         let ca = mk_ca();
         let server = Server::new("wrong-plane", &ca);
-        // Client presents a KERNEL leaf instead of the expected CLI leaf — wrong plane.
+        // Client presents a KERNEL leaf instead of the expected egress leaf — wrong plane.
         let (wrong_chain, wrong_key) = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
         let client_cfg = client_cfg(wrong_chain, wrong_key, &cab(&ca), Plane::Kernel, true);
         let trust = trust(&cab(&ca));
-        let auth = plane_leaf(Plane::Cli);
+        let auth = plane_leaf(Plane::Egress);
 
         let client = async {
             let raw = crate::socket::connect(&server.sock)
@@ -527,11 +527,11 @@ mod accept_reject {
         let ca = mk_ca();
         let server = Server::new("san-identity", &ca);
         let trust = trust(&cab(&ca));
-        let auth = plane_leaf(Plane::Cli);
+        let auth = plane_leaf(Plane::Egress);
         let client_with = |(chain, key)| client_cfg(chain, key, &cab(&ca), Plane::Kernel, true);
-        let cli = client_with(mk_leaf(&ca, "spiffe://d/plane/cli", false));
+        let cli = client_with(mk_leaf(&ca, "spiffe://d/plane/egress", false));
         let kernel = client_with(mk_leaf(&ca, "spiffe://d/plane/kernel", false));
-        let extra = client_with(mk_leaf_extra_san(&ca, "spiffe://d/plane/cli"));
+        let extra = client_with(mk_leaf_extra_san(&ca, "spiffe://d/plane/egress"));
 
         let admitted = server.attempt(&trust, &auth, cli).await;
         let wrong = server.attempt(&trust, &auth, Arc::clone(&kernel)).await;
@@ -539,7 +539,7 @@ mod accept_reject {
 
         assert_eq!(
             admitted.as_ref().map(certified),
-            Ok(Some("spiffe://d/plane/cli"))
+            Ok(Some("spiffe://d/plane/egress"))
         );
         assert_eq!(wrong, Err(RejectReason::WrongPlane));
         assert_eq!(extra_san, Err(RejectReason::WrongPlane));
@@ -561,7 +561,7 @@ mod accept_reject {
         provider();
         let ca = mk_ca();
         let server = Server::new("certless-none", &ca);
-        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
+        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
         let client = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false);
         assert_eq!(
             server
@@ -576,11 +576,11 @@ mod accept_reject {
         provider();
         let ca = mk_ca();
         let server = Server::new("plane-leaf-certless", &ca);
-        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
+        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
         let client = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false);
         assert_eq!(
             server
-                .attempt(&trust(&cab(&ca)), &plane_leaf(Plane::Cli), client)
+                .attempt(&trust(&cab(&ca)), &plane_leaf(Plane::Egress), client)
                 .await,
             Err(RejectReason::Handshake)
         );
@@ -636,7 +636,7 @@ mod accept_reject {
         provider();
         let ca = mk_ca();
         let server = Server::new("bound-sender", &ca);
-        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
+        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
         let client_cfg = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false);
         let trust = trust(&cab(&ca));
         let client = async {
@@ -674,7 +674,7 @@ mod accept_reject {
         provider();
         let ca = mk_ca();
         let server = Server::new("mismatched-sender", &ca);
-        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/cli", false);
+        let (cchain, ckey) = mk_leaf(&ca, "spiffe://d/plane/egress", false);
         let client_cfg = client_cfg(cchain, ckey, &cab(&ca), Plane::Kernel, false);
         let trust = trust(&cab(&ca));
         let client = async {
@@ -748,14 +748,14 @@ mod accept_reject {
         let ca_b = mk_ca();
         let server = Server::new("trust-swap", &ca_a);
         let trust = trust(&cab(&ca_a));
-        let auth = plane_leaf(Plane::Cli);
+        let auth = plane_leaf(Plane::Egress);
         let client_of = |ca: &Ca| {
-            let (chain, key) = mk_leaf(ca, "spiffe://d/plane/cli", false);
+            let (chain, key) = mk_leaf(ca, "spiffe://d/plane/egress", false);
             client_cfg(chain, key, &cab(&ca_a), Plane::Kernel, true)
         };
         let from_a = client_of(&ca_a);
         let from_b = client_of(&ca_b);
-        let cli: Result<_, &RejectReason> = Ok(Some("spiffe://d/plane/cli"));
+        let cli: Result<_, &RejectReason> = Ok(Some("spiffe://d/plane/egress"));
 
         assert_eq!(
             server
@@ -1248,7 +1248,7 @@ fn pki() -> Pki {
     provider();
     let ca = mk_ca();
     let kernel = mk_leaf(&ca, "spiffe://d/plane/kernel", false);
-    let cli = mk_leaf(&ca, "spiffe://d/plane/cli", false);
+    let cli = mk_leaf(&ca, "spiffe://d/plane/egress", false);
     Pki { ca, kernel, cli }
 }
 
@@ -1328,7 +1328,7 @@ fn maknae_server(p: &Pki) -> Arc<maknae_crypto::rustls::ServerConfig> {
         p.kernel.0.clone(),
         p.kernel.1.clone(),
         &cab(&p.ca),
-        &plane_leaf(Plane::Cli),
+        &plane_leaf(Plane::Egress),
     )
 }
 
@@ -1664,7 +1664,7 @@ mod members {
         crate::agent_enroll::AgentId::parse("hobi").unwrap()
     }
 
-    /// A person's plane client under `p`'s trust domain, holding `identity` as its minted leaf.
+    /// A kernel plane client under `p`'s trust domain, holding `identity` as its minted leaf.
     fn plane_client(
         p: &ControlPki,
         identity: Option<crate::PlaneIdentity>,
@@ -1692,11 +1692,13 @@ mod members {
             }],
         )
         .unwrap();
-        let token = maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new(
-            "hvs.sentinel-874".into(),
-        ))
-        .unwrap();
-        let client = crate::PlaneClient::for_user(&doc, d, token).unwrap();
+        std::fs::write(d.join("maknaed-approle-id"), "role-sentinel-874").unwrap();
+        let secret =
+            maknae_io::MaknaeSecret::new(maknae_io::Zeroizing::new("hvs.sentinel-874".into()))
+                .unwrap();
+        let client =
+            crate::PlaneClient::from_document_with_secret(&doc, d, crate::Plane::Kernel, secret)
+                .unwrap();
         if let Some(identity) = identity {
             client.install_identity_for_test(identity);
         }
@@ -1993,7 +1995,7 @@ mod members {
         ] {
             assert!(MemberEnd::new(role, 1).is_some());
         }
-        for role in [Role::Kernel, Role::Cli, Role::Agent(hobi())] {
+        for role in [Role::Kernel, Role::Agent(hobi())] {
             assert!(MemberEnd::new(role, 1).is_none());
         }
     }
