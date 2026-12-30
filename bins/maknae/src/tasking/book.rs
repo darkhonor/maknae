@@ -115,6 +115,32 @@ impl Failure {
     }
 }
 
+/// What the person asked for, already in parts; nothing in it is parsed.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "#885: public once in maknae-client")
+)]
+pub enum Action {
+    Submit {
+        text: Zeroizing<String>,
+    },
+    Add {
+        task: Option<u32>,
+        text: Zeroizing<String>,
+    },
+    Stop {
+        task: Option<u32>,
+    },
+    StopAll,
+    Drop {
+        task: Option<u32>,
+    },
+    Status {
+        task: Option<u32>,
+    },
+    List,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Entered {
     Stay,
@@ -452,17 +478,15 @@ impl Book {
             self.warned = false;
         }
         if self.stopped && !matches!(parsed, Parsed::Empty | Parsed::Bye | Parsed::Help) {
-            if matches!(
+            let steering = matches!(
                 parsed,
                 Parsed::Request
                     | Parsed::Add { .. }
                     | Parsed::Stop(_)
                     | Parsed::StopAll
                     | Parsed::Drop(_)
-            ) {
-                self.not_taken += 1;
-            }
-            self.say(conv, Notice::SignedOutNotSent);
+            );
+            self.refuse_signed_out(steering, conv);
             return Entered::Stay;
         }
         let entered = match parsed {
@@ -484,7 +508,7 @@ impl Book {
                 Entered::Stay
             }
             Parsed::StopAll => {
-                self.queue.push_back((Op::StopAll, Asked::StopAll));
+                self.stop_all();
                 Entered::Stay
             }
             Parsed::Status(number) => {
@@ -492,8 +516,7 @@ impl Book {
                 Entered::Stay
             }
             Parsed::List => {
-                self.queue
-                    .push_back((Op::ListAll, Asked::ListAll { opening: false }));
+                self.list();
                 Entered::Stay
             }
             Parsed::Bye => self.leave(conv),
@@ -512,6 +535,60 @@ impl Book {
         };
         self.refresh(now);
         entered
+    }
+
+    /// An action from a front end that has its own commands. A text that is
+    /// only white space is ignored.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#885: public once in maknae-client")
+    )]
+    pub fn act(&mut self, action: Action, now: u64, conv: &mut Conversation) -> Entered {
+        self.warned = false;
+        if let Action::Submit { text } | Action::Add { text, .. } = &action {
+            if text.trim().is_empty() {
+                return Entered::Stay;
+            }
+        }
+        if self.stopped {
+            let steering = match action {
+                Action::Submit { .. }
+                | Action::Add { .. }
+                | Action::Stop { .. }
+                | Action::StopAll
+                | Action::Drop { .. } => true,
+                Action::Status { .. } | Action::List => false,
+            };
+            self.refuse_signed_out(steering, conv);
+            return Entered::Stay;
+        }
+        match action {
+            Action::Submit { text } => self.submit(text, conv),
+            Action::Add { task, text } => self.add(task, &text, &text, conv),
+            Action::Stop { task } => self.steer(task, conv, Steer::Stop, stop_op),
+            Action::Drop { task } => self.steer(task, conv, Steer::Drop, drop_op),
+            Action::StopAll => self.stop_all(),
+            Action::Status { task } => self.status(task, now, conv),
+            Action::List => self.list(),
+        }
+        self.refresh(now);
+        Entered::Stay
+    }
+
+    fn refuse_signed_out(&mut self, steering: bool, conv: &mut Conversation) {
+        if steering {
+            self.not_taken += 1;
+        }
+        self.say(conv, Notice::SignedOutNotSent);
+    }
+
+    fn stop_all(&mut self) {
+        self.queue.push_back((Op::StopAll, Asked::StopAll));
+    }
+
+    fn list(&mut self) {
+        self.queue
+            .push_back((Op::ListAll, Asked::ListAll { opening: false }));
     }
 
     /// A request: `shown` is what its entry shows.
@@ -1559,5 +1636,189 @@ mod tests {
         assert!(entries >= 2);
         run.now += COLLECT_IDLE_MS;
         assert!(matches!(run.op(), Op::Collect { after: None }));
+    }
+
+    struct Raw(String);
+
+    impl maknae_client::Escaper for Raw {
+        fn raw(&mut self, piece: &str) -> maknae_client::Flow {
+            self.0.push_str(piece);
+            maknae_client::Flow::More
+        }
+    }
+
+    fn last_entry(conv: &Conversation) -> (Option<Body>, String) {
+        let last = conv.last().unwrap();
+        let mut text = Raw(String::new());
+        conv.read(last, 0, &mut text);
+        (conv.body(last), text.0)
+    }
+
+    fn act(run: &mut Run, action: Action) {
+        assert_eq!(run.book.act(action, run.now, &mut run.conv), Entered::Stay);
+    }
+
+    fn typed(text: &str) -> Zeroizing<String> {
+        Zeroizing::new(text.into())
+    }
+
+    #[test]
+    fn a_typed_submit_that_starts_with_a_slash_is_a_request_not_a_command() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![view(1, 1, TaskState::Working)],
+        );
+        act(
+            &mut run,
+            Action::Submit {
+                text: typed("/stop 1"),
+            },
+        );
+        assert_eq!(
+            last_entry(&run.conv),
+            (Some(Body::Request { add_to: None }), "/stop 1".into())
+        );
+        assert!(matches!(run.op(), Op::Submit { text } if text.expose() == "/stop 1"));
+        assert_eq!(run.book.queued(), 0);
+    }
+
+    #[test]
+    fn a_typed_add_shows_only_its_words_and_names_its_task() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![
+                view(1, 1, TaskState::Working),
+                view(2, 2, TaskState::Working),
+            ],
+        );
+        act(
+            &mut run,
+            Action::Add {
+                task: Some(1),
+                text: typed("the logs too"),
+            },
+        );
+        assert_eq!(
+            last_entry(&run.conv),
+            (
+                Some(Body::Request { add_to: Some(1) }),
+                "the logs too".into()
+            )
+        );
+        match run.op() {
+            Op::Add { task: to, text, .. } => {
+                assert_eq!(to, task(1));
+                assert_eq!(text.expose(), "the logs too");
+            }
+            other => panic!("expected an add, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_typed_text_is_ignored() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![view(1, 1, TaskState::Working)],
+        );
+        let last = run.conv.last();
+        for text in ["", " \t\n"] {
+            act(&mut run, Action::Submit { text: typed(text) });
+            act(
+                &mut run,
+                Action::Add {
+                    task: Some(1),
+                    text: typed(text),
+                },
+            );
+        }
+        assert_eq!(run.conv.last(), last);
+        assert_eq!(run.book.queued(), 0);
+        assert_eq!(run.book.not_taken(), 0);
+    }
+
+    #[test]
+    fn each_typed_action_queues_its_verb_for_the_task_it_names() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![
+                view(1, 1, TaskState::Working),
+                view(2, 2, TaskState::Working),
+            ],
+        );
+        act(&mut run, Action::Stop { task: Some(1) });
+        assert!(matches!(run.op(), Op::Stop { task: t } if t == task(1)));
+        run.answer(Ok(Answer::View(view(1, 1, TaskState::Working))));
+        act(&mut run, Action::Drop { task: None });
+        assert!(matches!(run.op(), Op::Drop { task: t } if t == task(2)));
+        run.answer(Ok(Answer::View(view(2, 2, TaskState::Working))));
+        act(&mut run, Action::Status { task: Some(1) });
+        assert!(matches!(run.op(), Op::Status { task: t } if t == task(1)));
+        run.answer(Ok(Answer::View(view(1, 1, TaskState::Working))));
+        act(&mut run, Action::StopAll);
+        assert!(matches!(run.op(), Op::StopAll));
+        run.answer(Ok(Answer::StoppedAll(maknae_proto::StoppedAllView {
+            stopped: 0,
+            dropped: 0,
+            aborted: 0,
+            applied: true,
+        })));
+        act(&mut run, Action::List);
+        assert!(matches!(run.op(), Op::ListAll));
+        run.answer(Ok(Answer::Tasks(vec![])));
+        act(&mut run, Action::Status { task: None });
+        assert_eq!(run.book.queued(), 0);
+        assert_eq!(run.book.not_taken(), 0);
+    }
+
+    #[test]
+    fn a_typed_action_after_sign_out_is_not_sent_and_only_steering_is_counted() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![view(1, 1, TaskState::Working)],
+        );
+        run.book.signed_out(&mut run.conv);
+        let steering = [
+            Action::Submit { text: typed("x") },
+            Action::Add {
+                task: Some(1),
+                text: typed("x"),
+            },
+            Action::Stop { task: Some(1) },
+            Action::StopAll,
+            Action::Drop { task: None },
+        ];
+        for action in steering {
+            act(&mut run, action);
+        }
+        assert_eq!(run.book.not_taken(), 5);
+        act(&mut run, Action::Status { task: Some(1) });
+        act(&mut run, Action::List);
+        assert_eq!(run.book.not_taken(), 5);
+        assert_eq!(
+            last_entry(&run.conv),
+            (Some(Body::Notice(Notice::SignedOutNotSent)), String::new())
+        );
+        assert!(run.book.next_op(run.now, &run.conv).is_none());
+        assert_eq!(run.book.queued(), 0);
+    }
+
+    #[test]
+    fn a_typed_action_after_a_refused_leave_asks_again() {
+        let mut run = Run::new(Standing::Enrolled);
+        act(&mut run, Action::Submit { text: typed("one") });
+        assert_eq!(run.book.leave(&mut run.conv), Entered::Stay);
+        act(&mut run, Action::List);
+        assert_eq!(run.book.leave(&mut run.conv), Entered::Stay);
+        assert_eq!(run.book.leave(&mut run.conv), Entered::Leave);
     }
 }
