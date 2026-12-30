@@ -717,13 +717,13 @@ async fn write_identity(
     Ok(())
 }
 
-/// Makes each identity pair of `components` that [`identity_wanted`], once every one has been
-/// surveyed, so a refusal writes nothing.
-pub(crate) async fn place_identities(
+/// The components whose pair [`identity_wanted`], each with whether its key is held. Reads
+/// only, and refuses a key or registry file that fails its custody check.
+pub(crate) async fn survey_identities<'c>(
     store: &impl KeyStore,
     layout: &Layout<'_>,
-    components: &[Component],
-) -> Result<(), Error> {
+    components: &'c [Component],
+) -> Result<Vec<(&'c Component, bool)>, Error> {
     let mut wanted = Vec::new();
     for c in components {
         let held = identity_held(store, layout, c).await?;
@@ -731,6 +731,17 @@ pub(crate) async fn place_identities(
             wanted.push((c, held.key));
         }
     }
+    Ok(wanted)
+}
+
+/// Makes each pair [`survey_identities`] wants, once every one has been surveyed, so a
+/// refusal writes nothing.
+pub(crate) async fn place_identities(
+    store: &impl KeyStore,
+    layout: &Layout<'_>,
+    components: &[Component],
+) -> Result<(), Error> {
+    let wanted = survey_identities(store, layout, components).await?;
     artifact_write::ensure_dir(
         &layout.rooted(&crate::enroll::artifact_table::identity_dir_row()),
         layout.resolver,
@@ -1175,7 +1186,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct Noop;
+    pub(crate) struct Noop;
 
     impl OwnerResolver for Noop {
         fn resolve(&self, _: Owner) -> Result<(Option<Uid>, Option<Gid>), EnrollError> {

@@ -1038,7 +1038,7 @@ launchctl() {{
     }
 
     /// `security` is stubbed: it answers each rc in turn, then 44.
-    fn delete_agent_items(rcs: &[i32], keychain_exists: bool) -> (i32, usize) {
+    fn delete_agent_items(service: &str, rcs: &[i32], keychain_exists: bool) -> (i32, Vec<String>) {
         static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (dir, _) = super::super::agent::tests::scratch_anchor(&format!("kc-{n}"));
@@ -1049,7 +1049,7 @@ launchctl() {{
         let log = dir.join("security.log");
         let rcs: Vec<String> = rcs.iter().map(i32::to_string).collect();
         let program = format!(
-            "set -euo pipefail\nRCS=({rcs})\nsecurity() {{\n    echo \"$*\" >> '{log}'\n    local rc=${{RCS[0]:-44}}\n    RCS=(\"${{RCS[@]:1}}\")\n    return \"$rc\"\n}}\n{function}\nrc=0\ndelete_agent_items \"$1\" || rc=$?\nexit \"$rc\"\n",
+            "set -euo pipefail\nRCS=({rcs})\nsecurity() {{\n    echo \"$*\" >> '{log}'\n    local rc=${{RCS[0]:-44}}\n    RCS=(\"${{RCS[@]:1}}\")\n    return \"$rc\"\n}}\n{function}\nrc=0\ndelete_agent_items \"$1\" \"$2\" || rc=$?\nexit \"$rc\"\n",
             rcs = rcs.join(" "),
             log = log.display(),
             function = shell_function(UNINSTALL, "delete_agent_items"),
@@ -1058,21 +1058,40 @@ launchctl() {{
             .arg("-c")
             .arg(program)
             .arg("sh")
+            .arg(service)
             .arg(&keychain)
             .output()
             .unwrap();
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
-        (out.status.code().unwrap(), calls.lines().count())
+        let want = format!(
+            "delete-generic-password -s {service} {}",
+            keychain.display()
+        );
+        let calls: Vec<String> = calls.lines().map(str::to_string).collect();
+        assert!(calls.iter().all(|c| *c == want), "{calls:?}");
+        (out.status.code().unwrap(), calls)
     }
 
     #[test]
     fn uninstall_deletes_every_agent_item_and_fails_when_it_cannot_tell() {
-        assert_eq!(delete_agent_items(&[0, 0], true), (0, 3));
-        assert_eq!(delete_agent_items(&[], true), (0, 1));
-        assert_ne!(delete_agent_items(&[], false).0, 0);
-        assert_ne!(delete_agent_items(&[0, 51], true).0, 0);
-        assert!(UNINSTALL.contains(
-            "\ndelete_agent_items /Library/Keychains/System.keychain || kc_left=\"$kc_left io.maknae.maknae-agentd\"\n"
-        ));
+        let id = AgentId::parse("hobi").unwrap();
+        let services = [
+            maknae_vault::agent_keychain_item(&id).0,
+            maknae_vault::agent_identity_keychain_item(&id).0,
+        ];
+        for service in services {
+            let run = |rcs: &[i32], exists| {
+                let (rc, calls) = delete_agent_items(service, rcs, exists);
+                (rc, calls.len())
+            };
+            assert_eq!(run(&[0, 0], true), (0, 3), "{service}");
+            assert_eq!(run(&[], true), (0, 1), "{service}");
+            assert_ne!(run(&[], false).0, 0, "{service}");
+            assert_ne!(run(&[0, 51], true).0, 0, "{service}");
+        }
+        assert!(UNINSTALL.contains(&format!(
+            "\nfor s in {}; do\n    delete_agent_items \"$s\" /Library/Keychains/System.keychain || kc_left=\"$kc_left $s\"\ndone\n",
+            services.join(" ")
+        )));
     }
 }

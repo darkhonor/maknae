@@ -903,15 +903,23 @@ mod tests {
             "the graph key, System-keychain item {}",
             KeychainPlane::Graph.service()
         )));
+        let id = maknae_vault::agent_enroll::AgentId::parse("hobi").unwrap();
+        let agents = vec![
+            maknae_vault::agent_keychain_item(&id).0,
+            maknae_vault::agent_identity_keychain_item(&id).0,
+        ];
         let smoke = read("smoke.sh");
-        assert_eq!(loops(&smoke, "for svc in "), [want.clone(), want]);
+        assert_eq!(
+            loops(&smoke, "for svc in "),
+            [want.clone(), agents.clone(), want, agents]
+        );
         for call in ["add-generic-password -U", "find-generic-password"] {
-            assert!(
-                smoke.contains(&format!(
-                    "security {call} -a {KEYCHAIN_ACCOUNT} -s \"$svc\""
-                )),
-                "{call}"
-            );
+            for account in [KEYCHAIN_ACCOUNT, "smoke-agent"] {
+                assert!(
+                    smoke.contains(&format!("security {call} -a {account} -s \"$svc\"")),
+                    "{call} {account}"
+                );
+            }
         }
     }
     #[test]

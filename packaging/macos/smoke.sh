@@ -764,6 +764,11 @@ PROBE
             -w smoke-sentinel /Library/Keychains/System.keychain \
             && ok "planted $svc keychain item" || fail "could not plant $svc keychain item"
     done
+    for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
+        security add-generic-password -U -a smoke-agent -s "$svc" -T /usr/local/bin/maknae-agentd \
+            -w smoke-sentinel /Library/Keychains/System.keychain \
+            && ok "planted $svc keychain item" || fail "could not plant $svc keychain item"
+    done
     chmod -h +a "user:_maknae-egress allow list,search" /etc/maknae \
         && ok "planted the deputy's /etc/maknae ACE" || fail "could not plant the ACE"
     install -d -m 0755 "/Library/Application Support/Maknae/pki" \
@@ -784,6 +789,18 @@ PROBE
     for svc in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.secret-id io.maknae.maknae-proxy.secret-id io.maknae.maknae-egress.identity-key io.maknae.maknae-proxy.identity-key io.maknae.maknaed.issuer io.maknae.maknae.root-ca-key io.maknae.maknae.client-issuer-key; do
         src=0
         security find-generic-password -a secret-id -s "$svc" /Library/Keychains/System.keychain \
+            >/dev/null 2>&1 || src=$?
+        if [ ! -f /Library/Keychains/System.keychain ]; then
+            fail "no System keychain file, so exit $src proves nothing about $svc"
+        elif [ "$src" -eq 44 ]; then
+            ok "$svc keychain item removed"
+        else
+            fail "$svc keychain item: find exited $src (want 44)"
+        fi
+    done
+    for svc in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
+        src=0
+        security find-generic-password -a smoke-agent -s "$svc" /Library/Keychains/System.keychain \
             >/dev/null 2>&1 || src=$?
         if [ ! -f /Library/Keychains/System.keychain ]; then
             fail "no System keychain file, so exit $src proves nothing about $svc"

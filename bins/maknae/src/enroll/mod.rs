@@ -1793,7 +1793,7 @@ pub(crate) fn seal_pub_present(path: &Path, owner: u32) -> Result<bool, EnrollEr
         .is_ok_and(|pem| maknae_seal::SealPublicKey::from_pem(pem).is_ok()))
 }
 
-const MAX_SEALED_CRED_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_SEALED_CRED_BYTES: u64 = 64 * 1024;
 
 fn retract_seal_pub(path: &Path, owner: u32) -> Result<(), EnrollError> {
     let io = |e: maknae_io::IoError| EnrollError::Io {

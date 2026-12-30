@@ -104,17 +104,19 @@ for s in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-egress.secre
     esac
 done
 
-# One item per agent, all under one service; each delete removes the first match.
+# One item per agent under each service; each delete removes the first match.
 delete_agent_items() {
     local rc=0
     for _ in $(seq 1000); do
         rc=0
-        security delete-generic-password -s io.maknae.maknae-agentd "$1" >/dev/null 2>&1 || rc=$?
+        security delete-generic-password -s "$1" "$2" >/dev/null 2>&1 || rc=$?
         [ "$rc" -eq 0 ] || break
     done
-    [ "$rc" -eq 44 ] && [ -f "$1" ]
+    [ "$rc" -eq 44 ] && [ -f "$2" ]
 }
-delete_agent_items /Library/Keychains/System.keychain || kc_left="$kc_left io.maknae.maknae-agentd"
+for s in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
+    delete_agent_items "$s" /Library/Keychains/System.keychain || kc_left="$kc_left $s"
+done
 
 SEAL_PUB_DIR="/Library/Application Support/Maknae/pki"
 rm -f "$SEAL_PUB_DIR/seal.pub" 2>/dev/null || :

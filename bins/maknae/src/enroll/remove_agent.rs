@@ -1869,6 +1869,47 @@ mod tests {
             }
         }
 
+        #[cfg(not(target_os = "macos"))]
+        #[tokio::test]
+        async fn the_real_removal_takes_all_four_identity_files_away_and_no_other_agents() {
+            use std::os::unix::fs::PermissionsExt;
+            let (root, private, ops, _host) = revoking_ops("identity-real", None);
+            std::fs::create_dir(root.join("identity")).unwrap();
+            std::fs::set_permissions(
+                root.join("identity"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let files = |id: &str| {
+                [
+                    private.join(format!("agent-{id}-identity-key.cred")),
+                    private.join(format!("helper-{id}-identity-key.cred")),
+                    root.join("identity").join(format!("maknae-agent-{id}.pub")),
+                    root.join("identity")
+                        .join(format!("maknae-helper-{id}.pub")),
+                ]
+            };
+            for f in files("hobi").iter().chain(&files("jin")) {
+                std::fs::write(f, b"x").unwrap();
+            }
+            assert!(ops
+                .leftovers(&hobi())
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("identity")));
+
+            ops.remove_identity(&hobi()).await.unwrap();
+            for f in files("hobi") {
+                assert!(!f.exists(), "{}", f.display());
+            }
+            for f in files("jin") {
+                assert!(f.exists(), "{}", f.display());
+            }
+            let left = ops.leftovers(&hobi()).await.unwrap();
+            assert!(!left.iter().any(|l| l.contains("identity")), "{left:?}");
+        }
+
         #[tokio::test]
         async fn leftovers_name_an_identity_file_that_survived() {
             let id = AgentId::parse("neversealedprobe").unwrap();
