@@ -59,6 +59,10 @@ impl FixedText {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#885: public once in maknae-client")
+    )]
     pub fn push(&mut self, c: char) -> Result<(), Full> {
         self.push_str(c.encode_utf8(&mut [0; 4]))
     }

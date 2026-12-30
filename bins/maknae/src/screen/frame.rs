@@ -102,6 +102,7 @@ impl Viewport {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn following(&self) -> bool {
         self.anchor.is_none()
     }

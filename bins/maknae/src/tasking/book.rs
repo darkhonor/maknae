@@ -350,6 +350,10 @@ impl Book {
         self.stopped
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#885: public once in maknae-client")
+    )]
     pub fn in_flight(&self) -> bool {
         self.flight.is_some()
     }

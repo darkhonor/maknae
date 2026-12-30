@@ -304,10 +304,18 @@ impl Conversation {
         self.base = keep_from;
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#885: public once in maknae-client")
+    )]
     pub fn dropped_earlier(&self) -> bool {
         self.dropped
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#885: public once in maknae-client")
+    )]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
