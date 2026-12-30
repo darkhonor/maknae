@@ -1558,6 +1558,20 @@ impl maknae_kernel::BaselineOps for NoBaseline {
     }
 }
 
+impl maknae_kernel::CertOps for NoBaseline {
+    fn revoke<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: u32,
+    ) -> maknae_kernel::BoxFuture<'a, maknae_kernel::RevokeAnswer> {
+        Box::pin(async {
+            maknae_kernel::RevokeAnswer::Unsaved {
+                why: "no revocation service".into(),
+            }
+        })
+    }
+}
+
 impl maknae_kernel::ContainmentOps for NoBaseline {
     fn contain<'a>(
         &'a self,
@@ -1689,6 +1703,20 @@ impl maknae_kernel::BaselineOps for ScriptedContainment {
             maknae_kernel::AcceptAnswer::Unavailable {
                 reply: "no baseline service",
                 why: "no baseline service".into(),
+            }
+        })
+    }
+}
+
+impl maknae_kernel::CertOps for ScriptedContainment {
+    fn revoke<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: u32,
+    ) -> maknae_kernel::BoxFuture<'a, maknae_kernel::RevokeAnswer> {
+        Box::pin(async {
+            maknae_kernel::RevokeAnswer::Unsaved {
+                why: "no revocation service".into(),
             }
         })
     }

@@ -124,6 +124,8 @@ pub enum Dispatch {
     NoticeListRequested,
     /// The peer asked to clear an open incident or stop notice; the id is read from the verb by the arm.
     NoticeAcknowledgeRequested,
+    /// The peer asked to revoke a certificate; the serial is read from the verb by the arm.
+    CertRevokeRequested,
     ConversationNewRequested,
     ConversationCloseRequested,
     ConversationListRequested,
@@ -173,6 +175,7 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         Verb::AdminHeldList { .. } | Verb::AdminHeldRelease { .. } => Dispatch::HeldRequested,
         Verb::AdminNoticeList { .. } => Dispatch::NoticeListRequested,
         Verb::AdminNoticeAcknowledge { .. } => Dispatch::NoticeAcknowledgeRequested,
+        Verb::AdminCertRevoke { .. } => Dispatch::CertRevokeRequested,
         Verb::SessionPrompt { .. } => Dispatch::PromptRequested,
         Verb::SessionNew { .. } => Dispatch::ConversationNewRequested,
         Verb::SessionClose { .. } => Dispatch::ConversationCloseRequested,
@@ -283,6 +286,7 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::AdminHeldRelease { .. }
         | Verb::AdminNoticeList { .. }
         | Verb::AdminNoticeAcknowledge { .. }
+        | Verb::AdminCertRevoke { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -373,6 +377,7 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::AdminHeldRelease { .. }
         | Verb::AdminNoticeList { .. }
         | Verb::AdminNoticeAcknowledge { .. }
+        | Verb::AdminCertRevoke { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -475,6 +480,7 @@ pub(crate) fn ordered(verb: Verb) -> Option<Ordered> {
         | Verb::AdminHeldRelease { .. }
         | Verb::AdminNoticeList { .. }
         | Verb::AdminNoticeAcknowledge { .. }
+        | Verb::AdminCertRevoke { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet
@@ -672,6 +678,7 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::AdminHeldRelease { .. } => Action::AdminRelease,
         Verb::AdminNoticeList { .. } => Action::AdminNoticeList,
         Verb::AdminNoticeAcknowledge { .. } => Action::AdminNoticeAcknowledge,
+        Verb::AdminCertRevoke { .. } => Action::AdminCertRevoke,
         Verb::AdminCredentialRotate => Action::AdminCredentialRotate,
         Verb::AdminProviderList => Action::AdminProviderList,
         Verb::AdminProviderSet => Action::AdminProviderSet,
@@ -2238,6 +2245,12 @@ mod tests {
             dispatch_verb(&Verb::AdminNoticeAcknowledge { id: 1 }),
             Dispatch::NoticeAcknowledgeRequested
         );
+        assert_eq!(
+            dispatch_verb(&Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(vec![1].into())
+            }),
+            Dispatch::CertRevokeRequested
+        );
         // And EVERY term that is not grantable still has no behaviour --
         // DERIVED, not hand-typed.
         //
@@ -2372,6 +2385,7 @@ mod tests {
                 "admin.release",
                 "admin.notice.list",
                 "admin.notice.acknowledge",
+                "admin.cert.revoke",
                 "session.prompt",
                 "session.new",
                 "session.close",
@@ -3218,6 +3232,9 @@ mod tests {
                 after: None,
             },
             Verb::AdminNoticeAcknowledge { id: 1 },
+            Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(vec![1].into()),
+            },
             Verb::AdminCredentialRotate,
             Verb::AdminProviderList,
             Verb::AdminProviderSet,
@@ -3547,11 +3564,11 @@ mod tests {
 
     /// #67 D4: the vocabulary is the size the spec says.
     #[test]
-    fn the_vocabulary_is_sixty_eight_client_reachable_terms() {
+    fn the_vocabulary_is_sixty_nine_client_reachable_terms() {
         let terms: std::collections::BTreeSet<&str> =
             all_verbs().iter().map(verb_to_action).collect();
-        assert_eq!(terms.len(), 68);
-        assert_eq!(all_verbs().len(), 84);
+        assert_eq!(terms.len(), 69);
+        assert_eq!(all_verbs().len(), 85);
     }
 
     /// Two terms sharing an action string would be decided as one another —

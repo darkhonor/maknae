@@ -176,6 +176,7 @@ pub(crate) fn task_verb(verb: &Verb) -> Option<TaskVerb<'_>> {
         | Verb::AdminHeldRelease { .. }
         | Verb::AdminNoticeList { .. }
         | Verb::AdminNoticeAcknowledge { .. }
+        | Verb::AdminCertRevoke { .. }
         | Verb::AdminCredentialRotate
         | Verb::AdminProviderList
         | Verb::AdminProviderSet

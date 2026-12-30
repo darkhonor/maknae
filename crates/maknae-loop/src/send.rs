@@ -133,6 +133,13 @@ fn verb_wait(
                         * maknae_config::BLOCKING_STAGE_TIMEOUT_MS,
                 )
         }
+        maknae_proto::Verb::AdminCertRevoke { .. } => {
+            return class_wait(maknae_proto::FrameClass::Control, transport)
+                + std::time::Duration::from_millis(
+                    maknae_config::CERT_REVOKE_REPLY_STAGES
+                        * maknae_config::BLOCKING_STAGE_TIMEOUT_MS,
+                )
+        }
         maknae_proto::Verb::AgentList { .. } => {
             return class_wait(maknae_proto::FrameClass::Control, transport)
                 + std::time::Duration::from_millis(
@@ -2096,6 +2103,22 @@ mod tests {
                 &transport
             ),
             std::time::Duration::from_millis(READ_TIMEOUT_MS + SESSION_CHECKS_MS + 2 * stage)
+        );
+    }
+
+    #[test]
+    fn a_cert_revocation_waits_out_its_save_and_both_its_records() {
+        let transport = maknae_config::TransportConfig {
+            read_timeout_ms: READ_TIMEOUT_MS,
+            ..Default::default()
+        };
+        let stage = maknae_config::BLOCKING_STAGE_TIMEOUT_MS;
+        let verb = maknae_proto::Verb::AdminCertRevoke {
+            serial: maknae_proto::Bytes::new(vec![1].into()),
+        };
+        assert_eq!(
+            reply_wait(&verb, &transport),
+            std::time::Duration::from_millis(READ_TIMEOUT_MS + SESSION_CHECKS_MS + 3 * stage)
         );
     }
 

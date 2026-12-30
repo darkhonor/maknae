@@ -29,7 +29,7 @@ use maknae_loop::outcome::SentOutcome;
 use maknae_loop::send::send_verb;
 use maknae_proto::Payload;
 use maknae_vault::{CaBundle, ControlTrust, SanRule, VaultError, VAULT_SECTION};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -279,6 +279,12 @@ enum Command {
         /// The incident's or notice's number.
         id: u64,
     },
+    /// List a certificate as revoked, so no component accepts it. Granted by
+    /// admin.cert.revoke.
+    CertRevoke {
+        /// The certificate's serial in hexadecimal, as its `cert.issue` record names it.
+        serial: String,
+    },
     /// Print the accounts `audit.readers` grants read on the audit trail, validated, one
     /// per line. Run as root; the packages call it after every hold of /var/log/maknae.
     /// With --stopped it refuses unless maknaed is stopped (the runbook's file grant).
@@ -435,6 +441,8 @@ enum PolicyCommand {
 enum CaCommand {
     /// Re-sign both issuers with the root for another five years. Requires `sudo`.
     Renew,
+    /// Print the host's root certificate, from its public copy.
+    Show,
 }
 
 #[derive(clap::Args, Debug)]
@@ -649,6 +657,9 @@ pub(crate) enum Verb {
     NoticeAcknowledge {
         id: u64,
     },
+    CertRevoke {
+        serial: Vec<u8>,
+    },
     SessionList {
         cwd: Option<PathBuf>,
     },
@@ -691,6 +702,7 @@ impl Verb {
             Verb::HeldList { .. } => "held list",
             Verb::HeldRelease { .. } => "held release",
             Verb::NoticeAcknowledge { .. } => "notice acknowledge",
+            Verb::CertRevoke { .. } => "cert revoke",
             Verb::SessionList { .. } => "session list",
             Verb::SessionClose { .. } => "session close",
             Verb::BoardSettings { .. } => "board settings",
@@ -764,6 +776,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::Incidents(_) => "incident list",
         Payload::Notices(_) => "notice list",
         Payload::NoticeAcknowledged(_) => "notice acknowledgement",
+        Payload::CertRevoked(_) => "cert revocation",
         Payload::ToolCatalog(_) => "tool catalog",
         Payload::ToolForms(_) => "tool forms",
         Payload::BoardPosted(_) => "board post",
@@ -848,6 +861,9 @@ impl From<Verb> for maknae_proto::Verb {
                 after: None,
             },
             Verb::NoticeAcknowledge { id } => maknae_proto::Verb::AdminNoticeAcknowledge { id },
+            Verb::CertRevoke { serial } => maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(serial.into()),
+            },
             Verb::SessionList { .. } => maknae_proto::Verb::SessionList { cursor: None },
             Verb::SessionClose { conversation } => {
                 maknae_proto::Verb::SessionClose { conversation }
@@ -1646,6 +1662,90 @@ where
     false
 }
 
+fn cert_revoke_verb(serial: &str) -> Result<Verb, String> {
+    let digits = serial.as_bytes();
+    let refused = || {
+        format!(
+            "maknae: a serial is 1 to {} bytes in hexadecimal, two digits to a byte",
+            maknae_proto::CERT_SERIAL_MAX_BYTES
+        )
+    };
+    if digits.is_empty()
+        || !digits.len().is_multiple_of(2)
+        || digits.len() > 2 * maknae_proto::CERT_SERIAL_MAX_BYTES
+        || !digits.iter().all(u8::is_ascii_hexdigit)
+    {
+        return Err(refused());
+    }
+    let serial = digits
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(refused)?;
+    Ok(Verb::CertRevoke { serial })
+}
+
+fn revoked_line(serial: &[u8], until: u64) -> String {
+    let hex: String = serial.iter().map(|b| format!("{b:02x}")).collect();
+    format!("serial {hex} is revoked; it is listed until {until} (Unix time)")
+}
+
+/// Writes the root certificate's public copy in `dir`, once it is held to `owner` and read as
+/// a certificate.
+fn ca_show(dir: &Path, owner: u32, out: &mut impl std::io::Write) -> Result<(), String> {
+    let name = Path::new(maknae_vault::ROOT_CA_FILE);
+    let refused = |e: &dyn std::fmt::Display| format!("maknae: {}: {e}", dir.join(name).display());
+    let anchor = maknae_io::open_anchor(
+        dir,
+        maknae_io::AnchorRequired {
+            owner: Some(owner),
+            mode_mask: Some(0o022),
+        },
+        maknae_io::StrategyPref::Auto,
+    )
+    .map_err(|e| refused(&e))?;
+    let pem = anchor
+        .read(
+            name,
+            None,
+            maknae_io::TargetRequired {
+                owner: Some(owner),
+                mode_mask: Some(0o022),
+                nlink_exactly_one: true,
+                regular_file: true,
+                max_bytes: Some(maknae_vault::MAX_PUBLIC_ISSUER_BYTES as u64),
+            },
+        )
+        .map_err(|e| refused(&e))?
+        .value;
+    maknae_vault::certificate_der_from_pem(&pem).map_err(|e| refused(&e))?;
+    out.write_all(&pem).map_err(|e| format!("maknae: {e}"))
+}
+
+fn ca_show_exit() -> ExitCode {
+    let shown =
+        crate::enroll::seal_pub_home(cfg!(target_os = "macos"), crate::enroll::read_os_release)
+            .map_err(|e| format!("maknae: {e}"))
+            .and_then(|home| {
+                ca_show(
+                    maknae_vault::public_home_dir(home),
+                    0,
+                    &mut std::io::stdout(),
+                )
+            });
+    match shown {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            crate::stderr::line(&mut std::io::stderr(), format_args!("{e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn acknowledged_line(a: &maknae_proto::NoticeAcknowledged) -> Result<String, String> {
     use maknae_proto::NoticeKind as K;
     match a.was {
@@ -2003,6 +2103,10 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
             println!("{}", acknowledged_line(&a)?);
             Ok(())
         }
+        (Verb::CertRevoke { serial }, Payload::CertRevoked(r)) => {
+            println!("{}", revoked_line(&serial, r.until));
+            Ok(())
+        }
         (Verb::SessionClose { conversation }, Payload::ConversationClosed(v))
             if v.conversation == conversation =>
         {
@@ -2049,6 +2153,7 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::Incidents(_))
         | (v, p @ Payload::Notices(_))
         | (v, p @ Payload::NoticeAcknowledged(_))
+        | (v, p @ Payload::CertRevoked(_))
         | (v, p @ Payload::ToolCatalog(_))
         | (v, p @ Payload::ToolForms(_))
         | (v, p @ Payload::BoardPosted(_))
@@ -2137,6 +2242,9 @@ pub async fn run_cli() -> ExitCode {
             execute(Verb::NoticeAcknowledge { id }).await,
             &mut std::io::stderr(),
         ),
+        Command::CertRevoke { serial } => {
+            operand_exit(cert_revoke_verb(&serial), &mut std::io::stderr()).await
+        }
         Command::StopAll => crate::agent_session::run_stop_all().await,
         Command::AuditReaders { stopped } => {
             crate::audit_readers::run(nix::unistd::geteuid().as_raw(), stopped)
@@ -2249,6 +2357,9 @@ pub async fn run_cli() -> ExitCode {
         Command::Ca {
             action: CaCommand::Renew,
         } => crate::first_start::run_ca_renew_command().await,
+        Command::Ca {
+            action: CaCommand::Show,
+        } => ca_show_exit(),
         Command::EnrollHelper(args) => crate::enroll::run_enroll_helper(args).await,
     }
 }
@@ -6127,6 +6238,115 @@ mod tests {
             answer(8, Some(K::Stop)),
             Err("protocol error: daemon returned a notice acknowledgement payload for a notice acknowledge request".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_serial_that_is_not_hex_is_refused_before_anything_is_sent() {
+        const REFUSED: &str =
+            "maknae: a serial is 1 to 20 bytes in hexadecimal, two digits to a byte\n";
+        let over = "ab".repeat(21);
+        for bad in [
+            "",
+            "a",
+            "abc",
+            "zz",
+            "+f",
+            "0x0f",
+            "ab cd",
+            "\u{e9}\u{e9}",
+            over.as_str(),
+        ] {
+            let mut err = Vec::new();
+            let code = operand_exit(cert_revoke_verb(bad), &mut err).await;
+            assert_eq!(code, ExitCode::FAILURE, "{bad:?}");
+            assert_eq!(String::from_utf8(err).unwrap(), REFUSED, "{bad:?}");
+        }
+        let cli = Cli::try_parse_from(["maknae", "cert-revoke", "0aFf"]).expect("parses");
+        let serial = match cli.command.unwrap() {
+            Command::CertRevoke { serial } => serial,
+            other => panic!("{other:?}"),
+        };
+        let verb = cert_revoke_verb(&serial).unwrap();
+        assert_eq!(verb.kind(), "cert revoke");
+        assert_eq!(
+            maknae_proto::Verb::from(verb.clone()),
+            maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(vec![0x0a, 0xff].into())
+            }
+        );
+        let longest = "0123456789abcdefABCD".repeat(2);
+        assert_eq!(
+            cert_revoke_verb(&longest).map(maknae_proto::Verb::from),
+            Ok(maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(
+                    vec![
+                        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0x01, 0x23,
+                        0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd
+                    ]
+                    .into()
+                )
+            })
+        );
+        let answer = |until| {
+            print_payload_for_verb(
+                verb.clone(),
+                Payload::CertRevoked(maknae_proto::CertRevoked { until }),
+            )
+        };
+        assert_eq!(answer(1_900_000_000), Ok(()));
+        assert_eq!(
+            revoked_line(&[0x0a, 0xff], 1_900_000_000),
+            "serial 0aff is revoked; it is listed until 1900000000 (Unix time)"
+        );
+        assert_eq!(
+            print_payload_for_verb(verb, Payload::Pong),
+            Err("protocol error: daemon returned a pong payload for a cert revoke request".into())
+        );
+    }
+
+    #[test]
+    fn ca_show_prints_the_root_certificate_from_the_public_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let me = nix::unistd::geteuid().as_raw();
+        let home = std::env::temp_dir().join(format!("maknae-cli-ca-show-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir(&home).unwrap();
+        let dir = home.as_path();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let file = dir.join(maknae_vault::ROOT_CA_FILE);
+        std::fs::write(dir.join(maknae_vault::INT_CA_FILE), "not the root").unwrap();
+        let shown = |owner| {
+            let mut out = Vec::new();
+            ca_show(dir, owner, &mut out).map(|()| out)
+        };
+        assert!(shown(me).unwrap_err().contains("maknae-root-ca.crt"));
+        std::fs::write(&file, root.pem()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(shown(me).unwrap(), root.pem().as_bytes());
+        assert!(
+            shown(me + 1).is_err(),
+            "a file another account owns is refused"
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(shown(me).is_err(), "a file its group may write is refused");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(shown(me).is_err(), "a home its group may write is refused");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&file, "-----BEGIN CERTIFICATE-----\nnot one\n").unwrap();
+        assert!(
+            shown(me).is_err(),
+            "a file that is not a certificate is not printed"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+        let cli = Cli::try_parse_from(["maknae", "ca", "show"]).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Ca {
+                action: CaCommand::Show
+            })
+        ));
     }
 }
 

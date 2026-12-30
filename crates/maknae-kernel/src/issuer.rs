@@ -118,6 +118,16 @@ impl KernelIssuer {
             .collect()
     }
 
+    /// The name the leaf `serial` was issued to and when it ends, if the kernel holds it.
+    pub(crate) fn held_as(&self, serial: &[u8]) -> Option<(String, u64)> {
+        self.leaves().iter().find_map(|(name, leaves)| {
+            leaves
+                .iter()
+                .find(|leaf| leaf.serial == serial)
+                .map(|leaf| (name.clone(), leaf.not_after))
+        })
+    }
+
     /// Every name a leaf is held for.
     pub(crate) fn names(&self) -> Vec<String> {
         self.leaves().keys().cloned().collect()

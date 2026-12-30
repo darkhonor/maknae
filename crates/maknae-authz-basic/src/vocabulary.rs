@@ -3,7 +3,7 @@ use maknae_graph::kernel::{persisted_compiled_set, CLASS, TERM};
 use maknae_graph::record::{AttrValue, Attrs};
 use maknae_graph::schema::{CompiledNode, CompiledSet};
 
-pub const ACTION_TERMS: [&str; 68] = maknae_config::View::Verb.names();
+pub const ACTION_TERMS: [&str; 69] = maknae_config::View::Verb.names();
 pub const KERNEL_TERMS: [&str; 2] = maknae_config::View::Kernel.names();
 pub const CLASSES: [&str; 11] = [
     "liveness", "admin", "session", "fs", "terminal", "mcp", "kernel", "tool", "board", "net",
@@ -127,7 +127,7 @@ mod tests {
             set.iter()
                 .filter(|c| c.kind == maknae_graph::kernel::TERM)
                 .count(),
-            70
+            71
         );
         assert_eq!(
             set.iter()

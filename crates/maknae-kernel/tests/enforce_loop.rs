@@ -3984,6 +3984,20 @@ impl maknae_kernel::BaselineOps for ScriptedBaseline {
     }
 }
 
+impl maknae_kernel::CertOps for ScriptedBaseline {
+    fn revoke<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: u32,
+    ) -> maknae_kernel::BoxFuture<'a, maknae_kernel::RevokeAnswer> {
+        Box::pin(async {
+            maknae_kernel::RevokeAnswer::Unsaved {
+                why: "no revocation service".into(),
+            }
+        })
+    }
+}
+
 impl maknae_kernel::ContainmentOps for ScriptedBaseline {
     fn contain<'a>(
         &'a self,

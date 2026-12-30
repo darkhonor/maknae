@@ -41,6 +41,7 @@ vocabulary! {
     AdminRelease = "admin.release",
     AdminNoticeList = "admin.notice.list",
     AdminNoticeAcknowledge = "admin.notice.acknowledge",
+    AdminCertRevoke = "admin.cert.revoke",
     AdminCredentialRotate = "admin.credential.rotate",
     AdminProviderList = "admin.provider.list",
     AdminProviderSet = "admin.provider.set",
@@ -208,6 +209,11 @@ impl Action {
                 Grantable(Admin),
                 Listed,
                 "BUILT (#775): clear an open incident or notice by id; `maknae notice-acknowledge`",
+            ),
+            Action::AdminCertRevoke => (
+                Grantable(Admin),
+                Listed,
+                "BUILT: list a certificate's serial as revoked; `maknae cert-revoke`",
             ),
             Action::AdminCredentialRotate => (NotGranted, Unlisted, UNBUILT),
             Action::AdminProviderList => (NotGranted, Unlisted, UNBUILT),
@@ -446,7 +452,7 @@ mod tests {
                 Ok(crate::ActionPattern::Exact(a.as_str().into()))
             );
         }
-        assert_eq!(seen.len(), 71);
+        assert_eq!(seen.len(), 72);
     }
 
     #[test]
@@ -474,18 +480,18 @@ mod tests {
 
     #[test]
     fn the_views_read_the_dispositions() {
-        assert_eq!(View::Verb.names::<68>().len(), 68);
+        assert_eq!(View::Verb.names::<69>().len(), 69);
         assert_eq!(
             View::Kernel.names(),
             ["kernel.contain", "kernel.session.terminate"]
         );
         assert_eq!(View::Channel.names(), ["net.connect"]);
         assert_eq!(View::AsRead.names(), ["fs.stat", "fs.list"]);
-        let grantable: [&str; 22] = View::Grantable.names();
-        let listed: [&str; 27] = View::Listed.names();
-        assert_eq!(listed[..22], grantable);
+        let grantable: [&str; 23] = View::Grantable.names();
+        let listed: [&str; 28] = View::Listed.names();
+        assert_eq!(listed[..23], grantable);
         assert_eq!(
-            listed[22..],
+            listed[23..],
             [
                 "fs.read",
                 "fs.write",
@@ -498,7 +504,7 @@ mod tests {
         assert!(user.iter().all(|t| grantable.contains(t)));
         assert!(!user.contains(&"admin.status"));
         assert!(!grantable.contains(&"admin.whoami"));
-        let verbs: [&str; 68] = View::Verb.names();
+        let verbs: [&str; 69] = View::Verb.names();
         for t in View::Kernel
             .names::<2>()
             .iter()

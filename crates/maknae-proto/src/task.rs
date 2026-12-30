@@ -1316,6 +1316,20 @@ impl Whole for NoticeAcknowledged {
     };
 }
 
+/// `until` is the latest the revoked certificate ends, as the kernel stored it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CertRevoked {
+    pub until: u64,
+}
+
+impl Whole for CertRevoked {
+    const FIELDS: () = {
+        if let Some(Self { until }) = None::<&Self> {
+            let _: &&u64 = &until;
+        }
+    };
+}
+
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }

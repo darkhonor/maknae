@@ -74,6 +74,11 @@
 1002 admin.notice.acknowledge None -> NotApplicable { note: Some("role guest: no rule for admin.notice.acknowledge") } Some("guest") None
 666 admin.notice.acknowledge None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 admin.notice.acknowledge None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 admin.cert.revoke None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:20 in /etc/maknae/authz.yaml#roles.admin")
+1001 admin.cert.revoke None -> NotApplicable { note: Some("role user: no rule for admin.cert.revoke") } Some("user") None
+1002 admin.cert.revoke None -> NotApplicable { note: Some("role guest: no rule for admin.cert.revoke") } Some("guest") None
+666 admin.cert.revoke None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 admin.cert.revoke None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 admin.credential.rotate None -> NotApplicable { note: Some("term enumerated, not implemented: admin.credential.rotate") } Some("admin") None
 1001 admin.credential.rotate None -> NotApplicable { note: Some("role user: no rule for admin.credential.rotate") } Some("user") None
 1002 admin.credential.rotate None -> NotApplicable { note: Some("role guest: no rule for admin.credential.rotate") } Some("guest") None
