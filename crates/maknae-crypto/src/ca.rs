@@ -1,7 +1,6 @@
 //! Maknae's certificate authority: a root, the issuers it signs, and the leaves and revocation
 //! lists an issuer signs, all ML-DSA-87. Times are unix seconds.
 
-use crate::plane_key::PlaneKey;
 use crate::rustls::pki_types::CertificateDer;
 use crate::signature::{self, KeyPair, SpkiParams};
 use crate::{admitted, digest, random, CryptoError, HashAlgorithm, SignatureAlgorithm};
@@ -18,7 +17,7 @@ use x509_parser::der_parser::asn1_rs::Tag;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::oid_registry::OID_X509_COMMON_NAME;
 use x509_parser::prelude::FromDer;
-use x509_parser::x509::SubjectPublicKeyInfo;
+use x509_parser::x509::{AlgorithmIdentifier, SubjectPublicKeyInfo};
 use zeroize::Zeroizing;
 
 /// How far before its signing time a certificate starts, for clocks a little behind.
@@ -29,6 +28,18 @@ const KEY_ID_LEN: usize = 20;
 const SERIAL_LEN: usize = 16;
 const ROOT_PATH_LEN: u8 = 1;
 const ISSUER_PATH_LEN: u8 = 0;
+const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
+const KEY_USAGES: [KeyUsagePurpose; 9] = [
+    KeyUsagePurpose::DigitalSignature,
+    KeyUsagePurpose::ContentCommitment,
+    KeyUsagePurpose::KeyEncipherment,
+    KeyUsagePurpose::DataEncipherment,
+    KeyUsagePurpose::KeyAgreement,
+    KeyUsagePurpose::KeyCertSign,
+    KeyUsagePurpose::CrlSign,
+    KeyUsagePurpose::EncipherOnly,
+    KeyUsagePurpose::DecipherOnly,
+];
 
 /// When a certificate starts and ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,14 +149,21 @@ pub fn create_root(common_name: &str, validity: Validity) -> Result<Created, CaE
 /// A root, ready to sign issuers.
 #[derive(Debug)]
 pub struct Root {
+    subject: Vec<u8>,
+    public_key: Vec<u8>,
     issuer: rcgen::Issuer<'static, KeyPair>,
 }
 
 impl Root {
-    /// The root in `certificate_der` with its key. Refuses a key that is not the certificate's.
+    /// The root in `certificate_der` with its key. Refuses a key that is not the certificate's, and
+    /// a certificate that is not an ML-DSA-87 CA with path length 1, `keyCertSign` and `cRLSign`.
     pub fn load(certificate_der: &[u8], key_pkcs8: &[u8]) -> Result<Root, CaError> {
-        let (issuer, _) = held(certificate_der, key_pkcs8)?;
-        Ok(Root { issuer })
+        let (issuer, parsed) = held(certificate_der, key_pkcs8, ROOT_PATH_LEN)?;
+        Ok(Root {
+            subject: parsed.subject,
+            public_key: parsed.public_key,
+            issuer,
+        })
     }
 
     /// A new issuer below this root that may sign no CA.
@@ -161,25 +179,38 @@ impl Root {
     }
 
     /// `issuer_certificate_der`'s key, subject and key identifier signed again for `validity`.
-    /// Refuses a certificate whose subject is not one UTF-8 common name or whose key is not
-    /// ML-DSA-87.
+    /// Refuses a certificate this root did not sign, one that is not a CA with path length 0, one
+    /// whose subject is not one UTF-8 common name, and one whose key is not ML-DSA-87.
     pub fn renew_issuer(
         &self,
         issuer_certificate_der: &[u8],
         validity: Validity,
     ) -> Result<Vec<u8>, CaError> {
         let old = certificate(issuer_certificate_der)?;
-        let name = sole_common_name(&old).ok_or(CaError::Certificate)?;
         let spki = old.public_key();
-        if !is_ml_dsa_87(spki) {
+        if !self.signed(&old) || !is_ca(&old, ISSUER_PATH_LEN) || !is_ml_dsa_87(spki) {
             return Err(CaError::Certificate);
         }
+        let name = sole_common_name(&old).ok_or(CaError::Certificate)?;
         let key_id = subject_key_id(&old).ok_or(CaError::Certificate)?;
         let params = issuer_params(common_name_only(name), key_id, validity)?;
         let certificate = params
             .signed_by(&RawKey(&spki.subject_public_key.data), &self.issuer)
             .map_err(encode)?;
         Ok(certificate.der().to_vec())
+    }
+
+    fn signed(&self, certificate: &X509Certificate<'_>) -> bool {
+        is_ml_dsa_87_algorithm(&certificate.signature_algorithm)
+            && certificate.issuer().as_raw() == self.subject.as_slice()
+            && signature::verify(
+                admitted(),
+                KEY,
+                &self.public_key,
+                certificate.tbs_certificate.as_ref(),
+                &certificate.signature_value.data,
+            )
+            .is_ok()
     }
 }
 
@@ -193,9 +224,10 @@ pub struct Issuer {
 }
 
 impl Issuer {
-    /// The issuer in `certificate_der` with its key. Refuses a key that is not the certificate's.
+    /// The issuer in `certificate_der` with its key. Refuses a key that is not the certificate's, and
+    /// a certificate that is not an ML-DSA-87 CA with path length 0, `keyCertSign` and `cRLSign`.
     pub fn load(certificate_der: &[u8], key_pkcs8: &[u8]) -> Result<Issuer, CaError> {
-        let (issuer, parsed) = held(certificate_der, key_pkcs8)?;
+        let (issuer, parsed) = held(certificate_der, key_pkcs8, ISSUER_PATH_LEN)?;
         Ok(Issuer {
             certificate_der: certificate_der.to_vec(),
             not_after: parsed.not_after,
@@ -271,7 +303,7 @@ pub fn csr_public_key(csr_der: &[u8]) -> Result<Vec<u8>, CaError> {
         return Err(CaError::Request);
     }
     let info = &request.certification_request_info;
-    if !is_ml_dsa_87(&info.subject_pki) {
+    if !is_ml_dsa_87_algorithm(&request.signature_algorithm) || !is_ml_dsa_87(&info.subject_pki) {
         return Err(CaError::Request);
     }
     let key = info.subject_pki.subject_public_key.data.to_vec();
@@ -301,17 +333,25 @@ impl PublicKeyData for RawKey<'_> {
 struct Parsed {
     not_after: u64,
     key_id: Vec<u8>,
+    subject: Vec<u8>,
+    public_key: Vec<u8>,
 }
 
 fn held(
     certificate_der: &[u8],
     key_pkcs8: &[u8],
+    path_len: u8,
 ) -> Result<(rcgen::Issuer<'static, KeyPair>, Parsed), CaError> {
     let parsed = certificate(certificate_der)?;
     let key = KeyPair::from_pkcs8_der(admitted(), KEY, key_pkcs8).map_err(|_| CaError::Key)?;
-    if *parsed.public_key().subject_public_key.data != *key.public_key() {
+    let spki = parsed.public_key();
+    if *spki.subject_public_key.data != *key.public_key() {
         return Err(CaError::Key);
     }
+    if !is_ml_dsa_87(spki) || !is_ca(&parsed, path_len) {
+        return Err(CaError::Certificate);
+    }
+    let key_usages = ca_key_usages(&parsed).ok_or(CaError::Certificate)?;
     let not_after =
         u64::try_from(parsed.validity().not_after.timestamp()).map_err(|_| CaError::Certificate)?;
     let name = sole_common_name(&parsed).ok_or(CaError::Certificate)?;
@@ -319,10 +359,30 @@ fn held(
     let mut params = CertificateParams::default();
     params.distinguished_name = common_name_only(name);
     params.key_identifier_method = KeyIdMethod::PreSpecified(key_id.clone());
-    Ok((
-        rcgen::Issuer::new(params, key),
-        Parsed { not_after, key_id },
-    ))
+    params.key_usages = key_usages;
+    let parsed = Parsed {
+        not_after,
+        key_id,
+        subject: parsed.subject().as_raw().to_vec(),
+        public_key: spki.subject_public_key.data.to_vec(),
+    };
+    Ok((rcgen::Issuer::new(params, key), parsed))
+}
+
+fn is_ca(certificate: &X509Certificate<'_>, path_len: u8) -> bool {
+    matches!(
+        certificate.basic_constraints(),
+        Ok(Some(c)) if c.value.ca && c.value.path_len_constraint == Some(u32::from(path_len))
+    )
+}
+
+fn ca_key_usages(certificate: &X509Certificate<'_>) -> Option<Vec<KeyUsagePurpose>> {
+    let usage = certificate.key_usage().ok()??.value;
+    if !(usage.key_cert_sign() && usage.crl_sign()) {
+        return None;
+    }
+    let carried = (0..KEY_USAGES.len()).filter(|bit| usage.flags >> bit & 1 == 1);
+    Some(carried.map(|bit| KEY_USAGES[bit]).collect())
 }
 
 fn certificate(der: &[u8]) -> Result<X509Certificate<'_>, CaError> {
@@ -355,12 +415,17 @@ fn sole_common_name<'a>(certificate: &'a X509Certificate<'_>) -> Option<&'a str>
     }
 }
 
+fn is_ml_dsa_87_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> bool {
+    algorithm.algorithm.to_id_string() == ML_DSA_87_OID && algorithm.parameters.is_none()
+}
+
 fn is_ml_dsa_87(spki: &SubjectPublicKeyInfo<'_>) -> bool {
     let params = match &spki.algorithm.parameters {
         None => SpkiParams::Absent,
         Some(_) => SpkiParams::Other,
     };
-    PlaneKey::MlDsa87.matches_spki(
+    signature::matches_spki(
+        KEY,
         &spki.algorithm.algorithm.to_id_string(),
         &params,
         spki.subject_public_key.data.len(),
@@ -475,6 +540,7 @@ mod tests {
         root: Root,
         root_der: Vec<u8>,
         internal: Issuer,
+        root_key: Vec<u8>,
         internal_key: Vec<u8>,
         client: Issuer,
     }
@@ -493,6 +559,7 @@ mod tests {
             internal_key: i.key_pkcs8.to_vec(),
             client: Issuer::load(&c.certificate_der, &c.key_pkcs8).unwrap(),
             root,
+            root_key: r.key_pkcs8.to_vec(),
             root_der: r.certificate_der,
         }
     }
@@ -614,16 +681,120 @@ mod tests {
         signature::KeyPair::generate(crate::admitted(), SignatureAlgorithm::MlDsa87).unwrap()
     }
 
-    fn self_signed(dn: rcgen::DistinguishedName, ca: bool, key: &signature::KeyPair) -> Vec<u8> {
-        let mut p = rcgen::CertificateParams::default();
-        p.distinguished_name = dn;
-        if ca {
-            p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    struct Shape {
+        dn: rcgen::DistinguishedName,
+        ca: rcgen::IsCa,
+        usages: Vec<KeyUsagePurpose>,
+        extensions: Vec<rcgen::CustomExtension>,
+    }
+
+    fn issuer_shape(dn: rcgen::DistinguishedName) -> Shape {
+        Shape {
+            dn,
+            ca: IsCa::Ca(BasicConstraints::Constrained(0)),
+            usages: vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign],
+            extensions: Vec::new(),
         }
+    }
+
+    fn root_shape(dn: rcgen::DistinguishedName) -> Shape {
+        Shape {
+            ca: IsCa::Ca(BasicConstraints::Constrained(1)),
+            ..issuer_shape(dn)
+        }
+    }
+
+    fn ca_without_key_id(dn: rcgen::DistinguishedName) -> Shape {
+        let mut constraints = rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 19],
+            vec![0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00],
+        );
+        constraints.set_criticality(true);
+        Shape {
+            ca: IsCa::NoCa,
+            extensions: vec![constraints],
+            ..issuer_shape(dn)
+        }
+    }
+
+    fn ca_flag_off(dn: rcgen::DistinguishedName) -> Shape {
+        let mut constraints = rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 19],
+            vec![0x30, 0x03, 0x02, 0x01, 0x00],
+        );
+        constraints.set_criticality(true);
+        let mut key_id = vec![0x04, 0x14];
+        key_id.extend([7; 20]);
+        let key_id = rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 14], key_id);
+        Shape {
+            ca: IsCa::NoCa,
+            extensions: vec![constraints, key_id],
+            ..issuer_shape(dn)
+        }
+    }
+
+    fn params_of(shape: Shape) -> rcgen::CertificateParams {
+        let mut p = rcgen::CertificateParams::default();
+        p.distinguished_name = shape.dn;
+        p.is_ca = shape.ca;
+        p.key_usages = shape.usages;
+        p.custom_extensions = shape.extensions;
         p.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(vec![7; 20]);
+        p.use_authority_key_identifier_extension = true;
         p.not_before = time(NOW - 30).unwrap();
         p.not_after = time(NOW + ISSUER_LIFE).unwrap();
-        p.self_signed(key).unwrap().der().to_vec()
+        p
+    }
+
+    fn self_signed(shape: Shape, key: &impl rcgen::SigningKey) -> Vec<u8> {
+        params_of(shape).self_signed(key).unwrap().der().to_vec()
+    }
+
+    fn signed_by(
+        shape: Shape,
+        key: &impl PublicKeyData,
+        by: &rcgen::Issuer<'_, impl rcgen::SigningKey>,
+    ) -> Vec<u8> {
+        params_of(shape).signed_by(key, by).unwrap().der().to_vec()
+    }
+
+    const ML_DSA_IDENTIFIER: [u8; 12] = [
+        0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    ];
+    const ML_DSA_87_LAST: u8 = 0x13;
+    const ML_DSA_65_LAST: u8 = 0x12;
+
+    fn outer_algorithm_at(der: &[u8], last: u8) -> usize {
+        let mut identifier = ML_DSA_IDENTIFIER.to_vec();
+        identifier.push(last);
+        der.windows(identifier.len())
+            .rposition(|w| w == identifier)
+            .unwrap()
+    }
+
+    fn outer_algorithm_changed(der: &[u8], from: u8, to: u8) -> Vec<u8> {
+        let mut out = der.to_vec();
+        out[outer_algorithm_at(der, from) + ML_DSA_IDENTIFIER.len()] = to;
+        out
+    }
+
+    fn outer_algorithm_relabelled(der: &[u8]) -> Vec<u8> {
+        outer_algorithm_changed(der, ML_DSA_87_LAST, ML_DSA_65_LAST)
+    }
+
+    fn outer_algorithm_with_null_parameters(der: &[u8]) -> Vec<u8> {
+        let at = outer_algorithm_at(der, ML_DSA_87_LAST);
+        let end = at + ML_DSA_IDENTIFIER.len() + 1;
+        assert_eq!(&der[..2], [0x30, 0x82]);
+        let len = u16::from_be_bytes([der[2], der[3]]) + 2;
+        let mut out = vec![0x30, 0x82];
+        out.extend(len.to_be_bytes());
+        out.extend(&der[4..at]);
+        out.extend([0x30, 0x0d]);
+        out.extend(&der[at + 2..end]);
+        out.extend([0x05, 0x00]);
+        out.extend(&der[end..]);
+        out
     }
 
     fn cn(v: rcgen::DnValue) -> rcgen::DistinguishedName {
@@ -954,7 +1125,7 @@ mod tests {
         }
 
         fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-            &rcgen::PKCS_ED25519
+            &rcgen::PKCS_ML_DSA_65
         }
     }
 
@@ -974,8 +1145,17 @@ mod tests {
             .unwrap()
             .der()
             .to_vec();
+        let der = outer_algorithm_changed(&der, ML_DSA_65_LAST, ML_DSA_87_LAST);
         let (_, parsed) = X509CertificationRequest::from_der(&der).unwrap();
         let info = &parsed.certification_request_info;
+        assert_eq!(
+            parsed.signature_algorithm.algorithm.to_id_string(),
+            ML_DSA_87_OID
+        );
+        assert_eq!(
+            info.subject_pki.algorithm.algorithm.to_id_string(),
+            "2.16.840.1.101.3.4.3.18"
+        );
         assert_eq!(info.subject_pki.subject_public_key.data.len(), 2592);
         assert_eq!(
             signature::verify(
@@ -988,6 +1168,26 @@ mod tests {
             Ok(())
         );
         assert_eq!(csr_public_key(&der), Err(CaError::Request));
+    }
+
+    #[test]
+    fn a_request_whose_signature_algorithm_is_not_ml_dsa_87_alone_yields_no_key() {
+        let der = request_der(&component_key());
+        let (_, good) = X509CertificationRequest::from_der(&der).unwrap();
+        for bad in [
+            outer_algorithm_relabelled(&der),
+            outer_algorithm_with_null_parameters(&der),
+        ] {
+            let (rest, parsed) = X509CertificationRequest::from_der(&bad).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(
+                parsed.certification_request_info.raw,
+                good.certification_request_info.raw
+            );
+            assert_eq!(parsed.signature_value.data, good.signature_value.data);
+            assert_ne!(parsed.signature_algorithm, good.signature_algorithm);
+            assert_eq!(csr_public_key(&bad), Err(CaError::Request));
+        }
     }
 
     #[test]
@@ -1153,33 +1353,66 @@ mod tests {
     }
 
     #[test]
-    fn only_an_issuer_this_module_made_is_renewed() {
+    fn only_an_issuer_certificate_this_root_signed_is_renewed() {
         let h = hierarchy();
         let v = Validity::from_now(NOW, ISSUER_LIFE);
-        let l = leaf(&h.internal);
-        assert_eq!(
-            h.root.renew_issuer(&l.certificate_der, v),
-            Err(CaError::Certificate)
-        );
-        assert_eq!(h.root.renew_issuer(b"junk", v), Err(CaError::Certificate));
-        let mut trailing = h.internal.certificate_der().to_vec();
-        trailing.push(0);
-        assert_eq!(h.root.renew_issuer(&trailing, v), Err(CaError::Certificate));
         let ml = ml_dsa_key();
         let ec =
             signature::KeyPair::generate(crate::admitted(), SignatureAlgorithm::EcdsaP384Sha384)
                 .unwrap();
+        let other = create_root("Maknae Root", Validity::from_now(NOW, ROOT_LIFE)).unwrap();
+        let other = Root::load(&other.certificate_der, &other.key_pkcs8).unwrap();
+        let renamed = rcgen::Issuer::new(
+            params_of(root_shape(cn("Another Root".into()))),
+            KeyPair::from_pkcs8_der(crate::admitted(), KEY, &h.root_key).unwrap(),
+        );
+        let good = || issuer_shape(cn("Maknae Internal".into()));
+        let by_root = |shape, key: &signature::KeyPair| signed_by(shape, key, &h.root.issuer);
+        let mut trailing = h.internal.certificate_der().to_vec();
+        trailing.push(0);
         for (what, der) in [
-            ("two names", self_signed(two_names(), true, &ml)),
-            ("printable", self_signed(printable(), true, &ml)),
-            ("not a common name", self_signed(organization(), true, &ml)),
+            ("junk", b"junk".to_vec()),
+            ("trailing bytes", trailing),
+            ("a leaf", leaf(&h.internal).certificate_der),
+            ("two names", by_root(issuer_shape(two_names()), &ml)),
+            ("printable", by_root(issuer_shape(printable()), &ml)),
             (
-                "no key identifier",
-                self_signed(cn("Maknae Internal".into()), false, &ml),
+                "not a common name",
+                by_root(issuer_shape(organization()), &ml),
             ),
             (
-                "ecdsa",
-                self_signed(cn("Maknae Internal".into()), true, &ec),
+                "no key identifier",
+                by_root(ca_without_key_id(cn("Maknae Internal".into())), &ml),
+            ),
+            ("an ecdsa key", signed_by(good(), &ec, &h.root.issuer)),
+            (
+                "path length one",
+                by_root(root_shape(cn("Maknae Internal".into())), &ml),
+            ),
+            (
+                "not a ca",
+                by_root(
+                    Shape {
+                        ca: IsCa::ExplicitNoCa,
+                        ..good()
+                    },
+                    &ml,
+                ),
+            ),
+            (
+                "ca flag off",
+                by_root(ca_flag_off(cn("Maknae Internal".into())), &ml),
+            ),
+            ("another root's", signed_by(good(), &ml, &other.issuer)),
+            ("another issuer name", signed_by(good(), &ml, &renamed)),
+            ("self-signed", self_signed(good(), &ml)),
+            (
+                "another signature algorithm",
+                outer_algorithm_relabelled(&by_root(good(), &ml)),
+            ),
+            (
+                "signature algorithm parameters",
+                outer_algorithm_with_null_parameters(&by_root(good(), &ml)),
             ),
         ] {
             assert_eq!(
@@ -1188,27 +1421,109 @@ mod tests {
                 "{what}"
             );
         }
-        assert!(h
-            .root
-            .renew_issuer(&self_signed(cn("Maknae Internal".into()), true, &ml), v)
-            .is_ok());
+        let renewed = h.root.renew_issuer(&by_root(good(), &ml), v).unwrap();
+        assert_eq!(
+            parse(&renewed).subject().as_raw(),
+            parse(&by_root(good(), &ml)).subject().as_raw()
+        );
     }
 
     #[test]
     fn only_a_ca_named_by_one_common_name_with_a_key_identifier_is_loaded() {
         let ml = ml_dsa_key();
         let key = ml.to_pkcs8_der().unwrap();
-        for (what, dn, ca) in [
-            ("two names", two_names(), true),
-            ("printable", printable(), true),
-            ("not a common name", organization(), true),
-            ("no key identifier", cn("Maknae Internal".into()), false),
+        for (what, dn) in [
+            ("two names", two_names()),
+            ("printable", printable()),
+            ("not a common name", organization()),
         ] {
-            let der = self_signed(dn, ca, &ml);
             assert_eq!(
-                Root::load(&der, &key).err(),
+                Root::load(&self_signed(root_shape(dn.clone()), &ml), &key).err(),
                 Some(CaError::Certificate),
                 "{what}"
+            );
+            assert_eq!(
+                Issuer::load(&self_signed(issuer_shape(dn), &ml), &key).err(),
+                Some(CaError::Certificate),
+                "{what}"
+            );
+        }
+        let no_id = self_signed(ca_without_key_id(cn("Maknae Internal".into())), &ml);
+        let parsed = parse(&no_id);
+        assert_eq!(
+            parsed
+                .basic_constraints()
+                .unwrap()
+                .unwrap()
+                .value
+                .path_len_constraint,
+            Some(0)
+        );
+        assert!(parsed.extensions().iter().all(|e| !matches!(
+            e.parsed_extension(),
+            ParsedExtension::SubjectKeyIdentifier(_)
+        )));
+        assert_eq!(Issuer::load(&no_id, &key).err(), Some(CaError::Certificate));
+        let der = self_signed(issuer_shape(cn("Maknae Internal".into())), &ml);
+        let issuer = Issuer::load(&der, &key).unwrap();
+        let l = leaf(&issuer);
+        assert_eq!(verify(&der, &l.certificate_der, &[], &[], NOW), Ok(()));
+        assert!(Root::load(
+            &self_signed(root_shape(cn("Maknae Root".into())), &ml),
+            &key
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_a_ca_of_its_own_rank_is_refused_at_load() {
+        let h = hierarchy();
+        assert_eq!(
+            Root::load(h.internal.certificate_der(), &h.internal_key).err(),
+            Some(CaError::Certificate)
+        );
+        assert_eq!(
+            Issuer::load(&h.root_der, &h.root_key).err(),
+            Some(CaError::Certificate)
+        );
+        let ml = ml_dsa_key();
+        let key = ml.to_pkcs8_der().unwrap();
+        let not_ca = self_signed(
+            Shape {
+                ca: IsCa::ExplicitNoCa,
+                ..issuer_shape(cn("Maknae Internal".into()))
+            },
+            &ml,
+        );
+        let parsed = parse(&not_ca);
+        assert_eq!(subject_key_id(&parsed).len(), 20);
+        assert!(!parsed.basic_constraints().unwrap().unwrap().value.ca);
+        assert_eq!(
+            Issuer::load(&not_ca, &key).err(),
+            Some(CaError::Certificate)
+        );
+        assert_eq!(Root::load(&not_ca, &key).err(), Some(CaError::Certificate));
+        let flag_off = self_signed(ca_flag_off(cn("Maknae Internal".into())), &ml);
+        let parsed = parse(&flag_off);
+        let constraints = parsed.basic_constraints().unwrap().unwrap().value;
+        assert!(!constraints.ca);
+        assert_eq!(constraints.path_len_constraint, Some(0));
+        assert_eq!(subject_key_id(&parsed), [7; 20]);
+        assert_eq!(
+            Issuer::load(&flag_off, &key).err(),
+            Some(CaError::Certificate)
+        );
+        for (what, usages) in [
+            ("no crl sign", vec![KeyUsagePurpose::KeyCertSign]),
+            ("no cert sign", vec![KeyUsagePurpose::CrlSign]),
+            ("no key usage", Vec::new()),
+        ] {
+            let der = self_signed(
+                Shape {
+                    usages,
+                    ..issuer_shape(cn("Maknae Internal".into()))
+                },
+                &ml,
             );
             assert_eq!(
                 Issuer::load(&der, &key).err(),
@@ -1216,10 +1531,64 @@ mod tests {
                 "{what}"
             );
         }
-        let der = self_signed(cn("Maknae Internal".into()), true, &ml);
-        let issuer = Issuer::load(&der, &key).unwrap();
-        let l = leaf(&issuer);
-        assert_eq!(verify(&der, &l.certificate_der, &[], &[], NOW), Ok(()));
+        let held = ml_dsa_key();
+        let held_key = held.to_pkcs8_der().unwrap();
+        let mislabelled = self_signed(
+            issuer_shape(cn("Maknae Internal".into())),
+            &Mislabelled(held),
+        );
+        assert_eq!(
+            Issuer::load(&mislabelled, &held_key).err(),
+            Some(CaError::Certificate)
+        );
+    }
+
+    #[test]
+    fn a_loaded_ca_signs_with_the_key_usages_its_certificate_carries() {
+        let h = hierarchy();
+        let ca = [KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        assert_eq!(h.root.issuer.key_usages(), ca);
+        assert_eq!(h.internal.issuer.key_usages(), ca);
+        let every = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::ContentCommitment,
+            KeyUsagePurpose::KeyEncipherment,
+            KeyUsagePurpose::DataEncipherment,
+            KeyUsagePurpose::KeyAgreement,
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::EncipherOnly,
+            KeyUsagePurpose::DecipherOnly,
+        ];
+        let ml = ml_dsa_key();
+        let der = self_signed(
+            Shape {
+                usages: every.clone(),
+                ..issuer_shape(cn("Maknae Internal".into()))
+            },
+            &ml,
+        );
+        let key = ml.to_pkcs8_der().unwrap();
+        assert_eq!(Issuer::load(&der, &key).unwrap().issuer.key_usages(), every);
+        for extra in every.iter().filter(|u| !ca.contains(u)) {
+            let der = self_signed(
+                Shape {
+                    usages: vec![*extra, ca[0], ca[1]],
+                    ..issuer_shape(cn("Maknae Internal".into()))
+                },
+                &ml,
+            );
+            let held: Vec<_> = every
+                .iter()
+                .filter(|u| *u == extra || ca.contains(u))
+                .copied()
+                .collect();
+            assert_eq!(
+                Issuer::load(&der, &key).unwrap().issuer.key_usages(),
+                held,
+                "{extra:?}"
+            );
+        }
     }
 
     #[test]
