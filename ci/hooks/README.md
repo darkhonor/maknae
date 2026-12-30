@@ -24,6 +24,7 @@ It runs, in order:
 cargo deny --locked check
 bash ci/gates/unsafe-confinement.sh
 cargo test --locked --workspace
+cargo test --locked --release -p maknae-sys --test wipe
 ```
 
 The first needs `cargo-deny` (`cargo install cargo-deny --version 0.20.2 --locked`). It refuses to start with uncommitted changes to tracked files, and on success records the commit it passed on in the clone's git directory.

@@ -740,6 +740,8 @@ files = [
   # #881: the confine status pipe at descriptor 3; a defect lets the tool inherit it or runs the
   # tool without one.
   "crates/maknae-sys/src/inherit.rs",
+  # #886: the maknae program's allocator; a free that is not wiped leaves the text a crate held in freed memory.
+  "crates/maknae-sys/src/wipe.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,

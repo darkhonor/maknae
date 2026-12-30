@@ -13,7 +13,7 @@ TRUSTED_ROOTS=(maknaed maknae-egress maknae-proxy maknae-spifc maknae-tool-run "
 # else — incl. maknaed pulling the compiler, or spifc pulling kernel — fails P1.
 TRUST_CONSUMER_ALLOW=("maknaed=maknae-kernel" "maknae-spifc=maknae-spif-compile" "maknae-tool-run=maknae-kernel")
 SYS_CRATE="maknae-sys"
-SYS_CONSUMER_ALLOW=(maknae-io maknae-confine)
+SYS_CONSUMER_ALLOW=(maknae-io maknae-confine maknae)
 
 # The build entry points; extra `find` terms widen the set for a
 # caller. A non-zero status is a scan error, never an empty result (#219).

@@ -1081,6 +1081,7 @@ dependencies = [
  "maknae-msgs",
  "maknae-proto",
  "maknae-seal",
+ "maknae-sys",
  "maknae-vault",
  "nix",
  "rpassword",

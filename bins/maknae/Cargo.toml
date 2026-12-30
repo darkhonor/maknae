@@ -72,14 +72,17 @@ maknae-crypto = { path = "../../crates/maknae-crypto" }
 # is a reviewed change, not a lockfile drift. No default features: `cjk` adds the
 # ambiguous-width table the screen does not use.
 unicode-width = { version = "=0.2.3", default-features = false }
+# The program's global allocator (#886): every heap block it frees is wiped first, so
+# text a third-party crate held is not left in freed memory (ADR-0026).
+maknae-sys = { path = "../../crates/maknae-sys" }
 
 # NO privileged crate (maknae-kernel/-subject-ctx-mint/-audit-append/-spif-compile) — spec §3 P1.
 # STRICTLY non-privileged: the closed set of direct deps this crate links is
 # maknae-proto, maknae-vault, maknae-config, maknae-msgs, maknae-io, maknae-agent, maknae-loop, maknae-seal,
 # maknae-graph (`tools.rs` walks the catalog `maknae tools` prints, #674), maknae-forge
 # (`forge.rs`), maknae-client (the session screen), clap, tokio, nix, zeroize,
-# yaml-rust2, rpassword, maknae-crypto (policy_sync.rs's digest, the TLS provider) and
-# unicode-width (the session screen) — no
+# yaml-rust2, rpassword, maknae-crypto (policy_sync.rs's digest, the TLS provider),
+# unicode-width (the session screen) and maknae-sys (the wiping allocator) — no
 # maknae-mcp either. maknae-agent is non-privileged; it is the loop's decision code and its
 # direct deps are maknae-proto, maknae-forge, serde, serde_json, zeroize and url. No gate
 # enforces this set, so this comment IS the record.

@@ -25,6 +25,9 @@ mod vault_port;
 use crate::stderr::errln;
 use std::process::ExitCode;
 
+#[global_allocator]
+static HEAP: maknae_sys::WipeOnFree = maknae_sys::WipeOnFree;
+
 fn main() -> ExitCode {
     // FIRST, and specifically before the runtime is built (#318):
     // `remove_var` is only sound while the process is single-threaded, and
@@ -55,6 +58,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
+
     /// The scrub runs BEFORE the tokio runtime is built (#318) — not a
     /// stylistic preference: `std::env::remove_var` is only sound while the
     /// process is single-threaded, and `new_multi_thread().build()` ends that.
@@ -101,6 +106,48 @@ mod tests {
         assert!(
             builder < hook && hook < build,
             "the hook is outside the runtime builder"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_program_wipes_what_it_frees() {
+        use std::hint::black_box;
+        use std::os::unix::fs::FileExt;
+
+        const CHILD_ENV: &str = "MAKNAE_TEST_WIPE_CHILD";
+        const MARK: [u8; 8] = *b"wipe:pg\x04";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mem = std::fs::File::open("/proc/self/mem").expect("open /proc/self/mem");
+            let mut buf = Box::new([0u8; 4096]);
+            let block = black_box(MARK.repeat(512));
+            let addr = block.as_ptr() as u64;
+            let hold = black_box(vec![1u8; 4096]);
+            drop(block);
+            mem.read_exact_at(&mut buf[..], addr)
+                .expect("read the block's address");
+            let marks = buf
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .filter(|c| **c == MARK)
+                .count();
+            assert_eq!(marks, 0);
+            drop(hold);
+            return;
+        }
+        let name = concat!(module_path!(), "::the_program_wipes_what_it_frees");
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "child failed: {stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test: {stdout}"
         );
     }
 }
