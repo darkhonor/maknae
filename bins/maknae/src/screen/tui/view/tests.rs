@@ -754,7 +754,7 @@ fn news_names_reports_a_notice_and_held_tasks() {
             assert!(news.ends_with(&want), "{want} {news:?}");
         } else {
             assert!(
-                news.ends_with('…') && news.contains(&want[..40]),
+                news.ends_with(" 2 reports, a notice waiting · 3 tasks on hold"),
                 "{news:?}"
             );
         }
@@ -762,9 +762,34 @@ fn news_names_reports_a_notice_and_held_tasks() {
 }
 
 #[test]
+fn a_waiting_notice_is_named_however_narrow_the_window() {
+    for (w, reports, notice, want) in [
+        (40, 2, true, " 2 reports, a notice waiting"),
+        (60, 2, true, " 2 reports, a notice waiting · 1 task on hold"),
+        (40, 2, false, " 2 reports waiting · 1 task on hold"),
+        (40, 0, true, " a notice is waiting · 1 task on hold"),
+        (
+            80,
+            1,
+            false,
+            " 1 report waiting: scroll down to read on · 1 task on hold",
+        ),
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.summary.counts = counts(1, 1);
+        f.summary.reports_waiting = reports;
+        f.summary.notice_waiting = notice;
+        let (buf, _) = f.draw(w, 14);
+        let y = has_row(&buf, "waiting").unwrap_or_else(|| panic!("{w}\n{}", all(&buf)));
+        assert!(row(&buf, y).ends_with(want), "{w} {:?}", row(&buf, y));
+        assert!(!row(&buf, y).contains('…'), "{w} {:?}", row(&buf, y));
+    }
+}
+
+#[test]
 fn with_no_row_for_the_news_the_bottom_row_says_what_waits() {
     for (waiting, notice, pill) in [
-        (2, true, Some(" 2 reports waiting ")),
+        (2, true, Some(" 2 reports, a notice waiting ")),
         (1, false, Some(" 1 report waiting ")),
         (0, true, Some(" a notice is waiting ")),
         (0, false, None),
@@ -774,7 +799,12 @@ fn with_no_row_for_the_news_the_bottom_row_says_what_waits() {
         f.summary.notice_waiting = notice;
         let (buf, _) = f.draw(40, 10);
         let bottom = row(&buf, 9);
-        assert!(bottom.starts_with(" TASK → hobi "), "{bottom:?}");
+        let task = if notice && waiting > 0 {
+            " TASK → …"
+        } else {
+            " TASK → hobi "
+        };
+        assert!(bottom.starts_with(task), "{bottom:?}");
         match pill {
             Some(pill) => {
                 assert!(bottom.ends_with(pill.trim_end()), "{bottom:?}");

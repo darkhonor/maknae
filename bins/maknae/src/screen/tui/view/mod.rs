@@ -197,6 +197,7 @@ impl View {
         if one_row {
             paint.right(BESIDE_LOGO, top, beside, &joined);
             if !news_row {
+                let news = header.news_in(&mut paint, beside);
                 paint.right(BESIDE_LOGO, top + 1, beside, &news);
             }
         } else {
@@ -208,10 +209,11 @@ impl View {
             }
         }
         let mut y = top + 2;
+        let news_own = header.news_in(&mut paint, w - 2);
         for (own, parts) in [
             (state_row, &state[..]),
             (counts_row, &counts),
-            (news_row, &news),
+            (news_row, &news_own),
         ] {
             if own {
                 paint.right(1, y, w - 2, parts);
@@ -389,6 +391,8 @@ struct Header {
     tasks_word: &'static str,
     held: String,
     news: String,
+    /// The news named shortly, with the held tasks, then without them.
+    brief: [String; 2],
     quiet: bool,
     waiting: String,
 }
@@ -422,12 +426,25 @@ impl Header {
         if quiet && !stale && counts.is_some() {
             news.push("nothing waiting".to_string());
         }
-        let waiting = if reports > 0 {
-            format!(" {} waiting ", plural(reports, "report"))
-        } else if summary.notice_waiting {
-            " a notice is waiting ".to_string()
+        let waiting = match (reports, summary.notice_waiting) {
+            (0, false) => String::new(),
+            (0, true) => "a notice is waiting".to_string(),
+            (n, false) => format!("{} waiting", plural(n, "report")),
+            (n, true) => format!("{}, a notice waiting", plural(n, "report")),
+        };
+        let on_hold = (held > 0).then(|| format!("{} on hold", plural(held, "task")));
+        let brief = match (waiting.is_empty(), on_hold) {
+            (true, on_hold) => [
+                on_hold.clone().unwrap_or_default(),
+                on_hold.unwrap_or_default(),
+            ],
+            (false, Some(on_hold)) => [format!("{waiting} · {on_hold}"), waiting.clone()],
+            (false, None) => [waiting.clone(), waiting.clone()],
+        };
+        let waiting = if waiting.is_empty() {
+            waiting
         } else {
-            String::new()
+            format!(" {waiting} ")
         };
         Header {
             look,
@@ -444,6 +461,7 @@ impl Header {
                 String::new()
             },
             news: news.join(" · "),
+            brief,
             quiet,
             waiting,
         }
@@ -501,6 +519,21 @@ impl Header {
         }
         let role = if self.quiet { Role::Dim } else { Role::Warn };
         vec![Part::new(&self.news, role)]
+    }
+
+    /// The news in the first of its forms that is whole in `width` columns, else its shortest.
+    fn news_in(&self, paint: &mut Paint<'_, '_>, width: u16) -> Vec<Part<'_>> {
+        let long = self.news();
+        if long.is_empty() || paint.fit(&long, width).is_some() {
+            return long;
+        }
+        let role = long[0].role;
+        let [held, short] = &self.brief;
+        let held = [Part::new(held, role)];
+        if paint.fit(&held, width).is_some() {
+            return held.to_vec();
+        }
+        vec![Part::new(short, role)]
     }
 
     /// Reports or a notice wait for room.
