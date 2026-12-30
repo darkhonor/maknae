@@ -9,7 +9,7 @@ mod rootful;
 
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::{MaknaeSecretBytes, Zeroizing};
-use maknae_launch::boot::{trust_inputs, TrustSource, LAUNCHES, LAUNCH_CGROUP};
+use maknae_launch::boot::{issuer_pin, trust_inputs, TrustSource, LAUNCHES, LAUNCH_CGROUP};
 use maknae_launch_gate::suite::{credentials, rig_in, Rig};
 use maknae_launch_gate::{person_helper_socket, LaunchExit, LaunchInputs, Launcher};
 use maknae_loop::helper::HelperLauncher;
@@ -53,12 +53,9 @@ fn make_private_dir(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The rig's CA as the person's client trust, in the directory the helper reads for a person.
+/// The rig's trust domain as the person's client file, which the helper reads for a person.
 fn write_person_trust(home: &Path, rig: &Rig) -> Result<(), String> {
-    write_person_trust_pem(home, rig.trust_domain(), rig.ca_pem())
-}
-
-fn write_person_trust_pem(home: &Path, trust_domain: &str, ca_pem: &str) -> Result<(), String> {
+    let trust_domain = rig.trust_domain();
     let dir = home.join(maknae_launch::boot::PERSON_CONFIG_DIR);
     if dir.exists() && !dir.join(MARKER).exists() {
         return Err(format!(
@@ -66,7 +63,6 @@ fn write_person_trust_pem(home: &Path, trust_domain: &str, ca_pem: &str) -> Resu
             dir.display()
         ));
     }
-    make_private_dir(&dir.join("tls"))?;
     make_private_dir(&dir)?;
     write_private(&dir.join(MARKER), b"")?;
     write_private(
@@ -75,11 +71,7 @@ fn write_person_trust_pem(home: &Path, trust_domain: &str, ca_pem: &str) -> Resu
             "core:\n  deployment_id: {trust_domain}\nvault:\n  addr: https://vault.installed-live.invalid:8200\ntransport: {{}}\nagent: {{}}\n"
         )
         .as_bytes(),
-    )?;
-    for name in ["maknae-root-ca.crt", "maknae-int-ca.crt"] {
-        write_private(&dir.join("tls").join(name), ca_pem.as_bytes())?;
-    }
-    Ok(())
+    )
 }
 
 struct Person {
@@ -574,15 +566,11 @@ fn a_client_config_this_suite_did_not_write_is_never_overwritten() {
 fn the_written_trust_is_what_the_helper_reads_for_a_person() {
     let (rig, home) = guard_dirs();
     write_person_trust(home.path(), &rig).unwrap();
-    let dir = home.path().join(".maknae");
-    let inputs = trust_inputs(
-        &TrustSource::Person(dir.clone()),
-        Path::new("/etc/maknae"),
-        |_, _| unreachable!(),
-    )
-    .unwrap();
+    let source = TrustSource::Person(home.path().join(".maknae"));
+    let etc = Path::new("/etc/maknae");
+    let inputs = trust_inputs(&source, etc, |_, _| unreachable!()).unwrap();
     assert_eq!(inputs.trust_domain, rig.trust_domain());
-    let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).unwrap();
+    let ca = issuer_pin(&source, etc, || Ok(rig.ca().pin())).unwrap();
     let trust = maknae_vault::ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
     let signed = rig.signed(1, None);
     maknae_vault::launch_sig::verify_launch(

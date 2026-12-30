@@ -41,7 +41,7 @@ use maknae_proto::{
     FrameCaps, FrameClass, Payload, ProxyIdentityHex, Request, RespResult, SecretText, SlotValue,
     ToolCall, Verb, WireObligation, ATTEMPT_REQUEST_MAX, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
-use maknae_vault::{load_ca_pin, ControlTrust, PlaneConnector, VAULT_SECTION};
+use maknae_vault::{read_public_issuer, ControlTrust, PlaneConnector, VAULT_SECTION};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -795,7 +795,7 @@ async fn invoke(entry: &str, script: &str) -> Permit {
     let transport: TransportConfig =
         transport_from_section(doc.section(TRANSPORT_SECTION)).unwrap();
     let vault = maknae_vault::vault_config_from_document(&doc).unwrap();
-    let ca = load_ca_pin(&dir).unwrap();
+    let ca = read_public_issuer().unwrap();
     let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
     let kernel =
         maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &vault.deployment_id);
@@ -1009,7 +1009,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         maknae_config::load_agent_client,
     )
     .unwrap();
-    let ca = load_ca_pin(&inputs.ca_dir).unwrap();
+    let ca = boot::issuer_pin(&source, Path::new("/etc/maknae"), read_public_issuer).unwrap();
     let runtime = private();
     let state = private();
     let booted = boot(

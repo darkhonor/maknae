@@ -13,13 +13,14 @@ use maknae_proto::launch::SUBJECT_UID;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_vault::{
-    ControlTrust, KernelOnly, PlaneClient, PlaneListener, RevokeFailure, ServerIdentity,
+    ControlTrust, KernelOnly, PlaneClient, PlaneListener, PlaneSubject, ServerIdentity,
+    SocketIssuer,
 };
 use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::time::MissedTickBehavior;
@@ -80,65 +81,111 @@ pub async fn serve(
     why
 }
 
-/// What a member serves the kernel's orders with; only its login differs between members.
+/// What a member serves the kernel's orders with.
 pub struct Member<'a> {
     pub orders: Arc<dyn Orders>,
     pub held: Arc<HeldStore>,
     pub say: Say,
-    pub ca_dir: &'a Path,
+    /// The internal issuer the order socket and the issue socket are verified against.
+    pub control: Arc<ControlTrust>,
     pub trust_domain: &'a str,
     pub tick: Tick,
     /// The CA's list the member's gate checks against, which the kernel's session fills.
     pub crl: Arc<maknae_vault::Crl>,
 }
 
-/// A member under systemd: admits `maknaed` alone on the two sockets its unit passes, mints its
-/// leaf with `client` and serves until a socket or the leaf's supervisor fails, or a signal stops
-/// it.
+/// A member under systemd: admits `maknaed` alone on the two sockets its unit passes, asks the
+/// kernel's issue socket for `subject`'s leaf until it holds one, and serves until a socket or the
+/// leaf's supervisor fails, or a signal stops it.
 pub fn serve_from_systemd(
     runtime: &tokio::runtime::Runtime,
     member: Member<'_>,
-    client: impl FnOnce() -> Result<PlaneClient, String>,
+    subject: PlaneSubject,
 ) -> Result<(), End> {
     let kernel = kernel_only(host_uid)?;
-    let control = control_trust(member.ca_dir, &member.crl)?;
+    let credentials = maknae_vault::credentials_directory_env().map_err(|e| e.to_string())?;
     let names = std::env::var("LISTEN_FDNAMES").ok();
     let mut fds = listenfd::ListenFd::from_env();
-    let (order, relay) = inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
+    let sockets = inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
+    let say = Arc::clone(&member.say);
+    let (control, trust_domain) = (Arc::clone(&member.control), member.trust_domain);
+    let client = move || {
+        issued_client(
+            subject,
+            credentials.as_deref().map(Path::new),
+            PathBuf::from(maknae_config::ISSUE_SOCKET),
+            &control,
+            trust_domain,
+        )
+    };
+    let ready = || crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"));
+    runtime.block_on(async move {
+        let served = match stopped() {
+            Ok(stop) => serve_member(member, kernel, sockets, client, ready, stop).await,
+            Err(e) => Err(format!("cannot take SIGTERM or SIGINT: {e}")),
+        };
+        ended(served, &say)
+    })
+}
+
+/// `subject`'s client: its identity key from its unit's credentials, each leaf asked of the
+/// kernel on `issue_socket`.
+fn issued_client(
+    subject: PlaneSubject,
+    credentials_dir: Option<&Path>,
+    issue_socket: PathBuf,
+    control: &Arc<ControlTrust>,
+    trust_domain: &str,
+) -> Result<PlaneClient, String> {
+    let key = maknae_vault::read_identity_key(&subject, credentials_dir).map_err(|e| {
+        format!(
+            "the identity key of {} cannot be read: {e}",
+            subject.identity_name()
+        )
+    })?;
+    let source = SocketIssuer::new(
+        issue_socket,
+        subject.clone(),
+        key,
+        Arc::clone(control),
+        trust_domain,
+    );
+    PlaneClient::with_source(subject, trust_domain, Arc::new(source)).map_err(|e| e.to_string())
+}
+
+/// Serves `member` once its client holds a leaf, telling `ready` only then; `stop` ends it
+/// cleanly while it waits for the leaf or while it serves.
+async fn serve_member(
+    member: Member<'_>,
+    kernel: KernelOnly,
+    (order, relay): (OwnedFd, std::os::unix::net::UnixListener),
+    client: impl FnOnce() -> Result<PlaneClient, String>,
+    ready: impl FnOnce() -> io::Result<bool>,
+    stop: impl Future<Output = ()>,
+) -> Result<Served, String> {
+    let client = client()?;
     let say = Arc::clone(&member.say);
     let server = order_server(member.orders, kernel, member.held, member.say, member.crl);
-    let (trust_domain, tick) = (member.trust_domain, member.tick);
-    runtime.block_on(async move {
-        let client = client()?;
-        // An Option set or taken whole, so a holder that panicked leaves it valid.
-        let supervising = Mutex::new(None);
-        let served = async {
-            let stop = stopped().map_err(|e| format!("cannot take SIGTERM or SIGINT: {e}"))?;
-            client.mint().await.map_err(|e| e.to_string())?;
-            let supervisor = client.spawn_supervisor();
-            *supervising.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(supervisor.abort_handle());
-            let identity = ServerIdentity::attach(&client).map_err(|e| e.to_string())?;
-            let order = order_listener(order, identity, control, trust_domain)?;
-            relay.set_nonblocking(true).map_err(|e| e.to_string())?;
-            let relay = UnixListener::from_std(relay).map_err(|e| e.to_string())?;
-            crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
-                .map_err(|e| format!("systemd cannot be told the order socket is served: {e}"))?;
-            Ok(first_end(serve(server, order, relay, tick), supervisor, stop).await)
-        };
-        let retired = async {
-            let supervisor = supervising
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(supervisor) = supervisor {
-                supervisor.abort();
-            }
-            client.shutdown().await
-        };
-        let (served, revoked) = then_retire(served, retired).await;
-        ended(served, revoked, &say)
-    })
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(Served::Stopped),
+        () = client.mint_until_held(&*say) => {}
+    }
+    let identity = ServerIdentity::attach(&client).map_err(|e| e.to_string())?;
+    let order = order_listener(order, identity, member.control, member.trust_domain)?;
+    relay.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let relay = UnixListener::from_std(relay).map_err(|e| e.to_string())?;
+    ready().map_err(|e| format!("systemd cannot be told the order socket is served: {e}"))?;
+    let mut supervisor = client.spawn_supervisor();
+    let served = first_end(
+        serve(server, order, relay, member.tick),
+        &mut supervisor,
+        stop,
+    )
+    .await;
+    supervisor.abort();
+    Ok(served)
 }
 
 /// The first of serving, the supervisor and a stop to end; a failure ready with a stop wins.
@@ -151,8 +198,8 @@ pub async fn first_end<E: std::fmt::Display, J: std::fmt::Display>(
         biased;
         why = serving => Served::Ended(why),
         ended = supervisor => Served::Ended(match ended {
-            Ok(e) => format!("the member's Vault identity lapsed: {e}"),
-            Err(e) => format!("the member's Vault supervisor ended: {e}"),
+            Ok(e) => format!("the member's leaf lapsed: {e}"),
+            Err(e) => format!("the member's leaf supervisor ended: {e}"),
         }),
         () = stop => Served::Stopped,
     }
@@ -165,42 +212,15 @@ pub enum Served {
     Ended(String),
 }
 
-/// A stop by signal is a clean end, journalled, whether or not the token's revoke failed; anything
-/// else is the refusal the member exits on. A failed revoke is journalled without Vault's text.
-pub fn ended(
-    served: Result<Served, String>,
-    revoked: Result<(), RevokeFailure>,
-    say: &Say,
-) -> Result<(), End> {
-    let unrevoked = revoked.err().map(|failure| match failure {
-        RevokeFailure::Busy => "its Vault client stayed busy",
-        RevokeFailure::Refused(_) => "Vault refused the revoke or did not answer it",
-    });
-    match (served, unrevoked) {
-        (Ok(Served::Stopped), None) => {
-            say("stopped by SIGTERM or SIGINT; the leaf is retired and its Vault token revoked");
+/// A stop by signal is a clean end, journalled; anything else is the refusal the member exits on.
+pub fn ended(served: Result<Served, String>, say: &Say) -> Result<(), End> {
+    match served {
+        Ok(Served::Stopped) => {
+            say("stopped by SIGTERM or SIGINT");
             Ok(())
         }
-        (Ok(Served::Stopped), Some(cause)) => {
-            say(&format!("stopped by SIGTERM or SIGINT; the leaf is retired, but its Vault token was not revoked ({cause}) and may stay valid until its TTL"));
-            Ok(())
-        }
-        (Ok(Served::Ended(why)), unrevoked) => {
-            unrevoked_said(unrevoked, say);
-            Err(End::Ended(why))
-        }
-        (Err(why), unrevoked) => {
-            unrevoked_said(unrevoked, say);
-            Err(End::Refused(why))
-        }
-    }
-}
-
-fn unrevoked_said(unrevoked: Option<&str>, say: &Say) {
-    if let Some(cause) = unrevoked {
-        say(&format!(
-            "its Vault token was not revoked ({cause}) and may stay valid until its TTL"
-        ));
+        Ok(Served::Ended(why)) => Err(End::Ended(why)),
+        Err(why) => Err(End::Refused(why)),
     }
 }
 
@@ -215,15 +235,6 @@ pub fn stopped() -> io::Result<impl Future<Output = ()>> {
             _ = int.recv() => {}
         }
     })
-}
-
-/// `work`'s result and `retire`'s, once `retire` has run whatever `work` returned.
-pub async fn then_retire<T, R>(
-    work: impl Future<Output = Result<T, String>>,
-    retire: impl Future<Output = R>,
-) -> (Result<T, String>, R) {
-    let done = work.await;
-    (done, retire.await)
 }
 
 /// The order server every member runs, for `orders`, admitting `kernel` alone.
@@ -258,16 +269,6 @@ pub fn host_uid(name: &str) -> io::Result<Option<u32>> {
     maknae_io::user_by_name(name)
         .map(|user| user.map(|user| user.uid.as_raw()))
         .map_err(io::Error::from)
-}
-
-/// The control-plane trust anchors pinned in `ca_dir`.
-pub fn control_trust(
-    ca_dir: &Path,
-    crl: &Arc<maknae_vault::Crl>,
-) -> Result<Arc<ControlTrust>, String> {
-    maknae_vault::load_ca_pin(ca_dir)
-        .and_then(|ca| ControlTrust::from_pin(&ca, Arc::clone(crl)))
-        .map_err(|e| e.to_string())
 }
 
 /// The order socket, serving `identity` over the control plane to the kernel's leaf alone.

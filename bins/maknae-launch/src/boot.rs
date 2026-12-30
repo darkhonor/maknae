@@ -13,7 +13,7 @@ use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::{Anchor, AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
 use maknae_launch_gate::{Clock, Gate, GateError, StopFeed};
-use maknae_vault::ControlTrust;
+use maknae_vault::{CaBundle, ControlTrust, VaultError};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
@@ -631,12 +631,10 @@ pub enum TrustSource {
 #[derive(Debug, PartialEq, Eq)]
 pub struct TrustInputs {
     pub trust_domain: String,
-    pub ca_dir: PathBuf,
-    /// An agent's client file, which also names its Vault login.
     pub agent: Option<AgentClientConfig>,
 }
 
-/// The helper trusts what its subject's own client trusts: an agent its client file, a
+/// The helper takes its trust domain from its subject's own client: an agent its client file, a
 /// person the directory the `maknae` CLI reads by default.
 pub fn trust_source(
     is_agent: bool,
@@ -667,7 +665,6 @@ pub fn trust_inputs(
             let client = agent_client(etc, id).map_err(BootError::AgentClient)?;
             Ok(TrustInputs {
                 trust_domain: client.trust_domain.clone(),
-                ca_dir: etc.to_path_buf(),
                 agent: Some(client),
             })
         }
@@ -679,10 +676,22 @@ pub fn trust_inputs(
                 .map_err(|e| unreadable(e.to_string()))?;
             Ok(TrustInputs {
                 trust_domain: vault.deployment_id,
-                ca_dir: dir.clone(),
                 agent: None,
             })
         }
+    }
+}
+
+/// The internal issuer the helper anchors on: an agent's under `etc`, a person's the host's
+/// public copy, which `public` reads.
+pub fn issuer_pin(
+    source: &TrustSource,
+    etc: &Path,
+    public: impl FnOnce() -> Result<CaBundle, VaultError>,
+) -> Result<CaBundle, VaultError> {
+    match source {
+        TrustSource::Agent(_) => maknae_vault::load_ca_pin(etc),
+        TrustSource::Person(_) => public(),
     }
 }
 
@@ -1238,7 +1247,6 @@ mod tests {
             inputs,
             TrustInputs {
                 trust_domain: "sentinel-806-agent".into(),
-                ca_dir: etc.to_path_buf(),
                 agent: Some(
                     maknae_config::parse_agent_client(&id("jin"), &CLIENT.replace("hobi", "jin"))
                         .unwrap()
@@ -1296,7 +1304,6 @@ mod tests {
             inputs,
             TrustInputs {
                 trust_domain: "sentinel-806-person".into(),
-                ca_dir: dir.clone(),
                 agent: None,
             }
         );
@@ -1307,6 +1314,69 @@ mod tests {
             matches!(no_vault, Err(BootError::PersonConfig(..))),
             "{no_vault:?}"
         );
+    }
+
+    fn issuer_file(tls: &Path, ca: &maknae_vault::test_pki::TestCa) {
+        std::fs::create_dir_all(tls).unwrap();
+        std::fs::write(tls.join(maknae_vault::INT_CA_FILE), ca.pem()).unwrap();
+    }
+
+    fn test_ca() -> maknae_vault::test_pki::TestCa {
+        maknae_crypto::init().unwrap();
+        maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87)
+    }
+
+    #[test]
+    fn a_persons_helper_with_no_tls_directory_of_its_own_starts_on_the_hosts_public_issuer() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(PERSON_CONFIG_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("maknae.yaml");
+        std::fs::write(
+            &file,
+            "core:\n  deployment_id: sentinel-806-public\nvault:\n  addr: https://v.example:8200\n  user_auth:\n    type: userpass\n    mount: userpass\n  kv_mount: maknae-kv\n  user_prefix: maknae/users\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let unread = Err(ConfigError::InvalidLaunchFile("never read".into()));
+        let source = trust_source(false, 1000, &unread, Some(home.path().into())).unwrap();
+        let etc = tempfile::tempdir().unwrap();
+        let inputs = trust_inputs(&source, etc.path(), |_, _| unreachable!()).unwrap();
+        assert_eq!(
+            inputs,
+            TrustInputs {
+                trust_domain: "sentinel-806-public".into(),
+                agent: None,
+            }
+        );
+        let public = test_ca();
+        let pin = issuer_pin(&source, etc.path(), || Ok(public.pin())).unwrap();
+        assert_eq!(pin.int_der, public.pin().int_der);
+
+        let own = test_ca();
+        issuer_file(&dir.join("tls"), &own);
+        issuer_file(&etc.path().join("tls"), &own);
+        let pin = issuer_pin(&source, etc.path(), || Ok(public.pin())).unwrap();
+        assert_eq!(
+            pin.int_der,
+            public.pin().int_der,
+            "a person's helper reads neither its own tls directory nor the one under etc"
+        );
+    }
+
+    #[test]
+    fn an_agents_helper_reads_the_issuer_under_etc_and_never_the_public_home() {
+        let etc = tempfile::tempdir().unwrap();
+        let source = TrustSource::Agent(id("jin"));
+        assert!(issuer_pin(&source, etc.path(), || unreachable!()).is_err());
+        let issuer = test_ca();
+        issuer_file(&etc.path().join("tls"), &issuer);
+        let pin = issuer_pin(&source, etc.path(), || {
+            panic!("an agent's helper read the public home")
+        })
+        .unwrap();
+        assert_eq!(pin.int_der, issuer.pin().int_der);
     }
 
     #[test]

@@ -593,16 +593,12 @@ pub fn rootful_only(site: &LaunchFile, file: &Path) -> Result<(), String> {
 /// signal stops it.
 pub fn main(args: impl IntoIterator<Item = String>, etc: &Path) -> Result<(), End> {
     let audience = crate::parse_args(args)?;
-    let (trust, document) = crate::trust::host_config(etc)?;
-    start(audience, trust, document)
+    let trust = crate::trust::host_trust(etc)?;
+    start(audience, trust)
 }
 
 /// Runs the runner for `audience` until one of its sockets fails or a signal stops it.
-pub fn start(
-    audience: Audience,
-    trust: HostTrust,
-    document: maknae_config::Document,
-) -> Result<(), End> {
+pub fn start(audience: Audience, trust: HostTrust) -> Result<(), End> {
     use maknae_launch::podman::exec::{HostExec, HostProc};
     use maknae_launch::podman::render::CONFINE_BINARY;
     use maknae_launch::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
@@ -672,7 +668,7 @@ pub fn start(
     };
     let gates = Arc::new(Gates::new(
         &audience.state_root(),
-        bundle,
+        Arc::clone(&bundle),
         &trust.trust_domain,
         boot::system_clock(),
     ));
@@ -700,20 +696,13 @@ pub fn start(
         orders: Arc::new(ordered),
         held,
         say,
-        ca_dir: &trust.ca_dir,
+        control: bundle,
         trust_domain: &trust.trust_domain,
         tick: Arc::new(move || gates.tick()),
         crl,
     };
-    let client = || {
-        maknae_vault::PlaneClient::for_member(
-            &document,
-            &trust.ca_dir,
-            maknae_vault::Member::Runner(audience.member()),
-        )
-        .map_err(|e| e.to_string())
-    };
-    maknae_launch::ordered::serve_from_systemd(&runtime, member, client)
+    let subject = maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Runner(audience.member()));
+    maknae_launch::ordered::serve_from_systemd(&runtime, member, subject)
 }
 
 /// The held-output store under the audience's state root, private to the runner.
@@ -1822,12 +1811,7 @@ mod tests {
             ca_dir: "/nonexistent-845".into(),
         };
         assert_eq!(
-            start(
-                Audience::People,
-                trust,
-                maknae_config::Document::from_sections_for_test(Vec::new())
-            )
-            .err(),
+            start(Audience::People, trust).err(),
             Some(End::Refused(RuntimeRefusal::RunnerNotRoot.to_string()))
         );
     }

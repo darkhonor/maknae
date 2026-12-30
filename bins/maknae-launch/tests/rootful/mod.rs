@@ -420,7 +420,6 @@ type AgentFront = AgentPlane<AgentKeys, PersonaFiles, PlaneDial>;
 
 struct PersonLogin {
     doc: maknae_config::Document,
-    dir: PathBuf,
     keys: PersonKeys,
 }
 
@@ -454,7 +453,7 @@ fn person_login() -> PersonLogin {
         user_prefix: vault.user_prefix.expect("vault.user_prefix is set"),
         username,
     };
-    PersonLogin { doc, dir, keys }
+    PersonLogin { doc, keys }
 }
 
 struct PersonLink {
@@ -468,7 +467,7 @@ async fn person_link(login: &PersonLogin) -> PersonLink {
         maknae_config::transport_from_section(login.doc.section(maknae_config::TRANSPORT_SECTION))
             .unwrap();
     let vault = maknae_vault::vault_config_from_document(&login.doc).unwrap();
-    let ca = maknae_vault::load_ca_pin(&login.dir).unwrap();
+    let ca = maknae_vault::read_public_issuer().unwrap();
     let trust = ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
     PersonLink {
         transport,

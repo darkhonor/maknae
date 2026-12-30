@@ -214,7 +214,8 @@ pub fn validate(
     })
 }
 
-fn trust_domain_of(doc: &Document) -> Result<String, Invalid> {
+/// `core.deployment_id`, the trust domain every plane name is issued under.
+pub fn trust_domain_of(doc: &Document) -> Result<String, Invalid> {
     let id = match doc.section("core") {
         Some(maknae_config::Value::Map(entries)) => entries.iter().find_map(|(k, v)| match v {
             maknae_config::Value::Str(s) if k == "deployment_id" => Some(s.as_str()),
