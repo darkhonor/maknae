@@ -59,6 +59,9 @@ pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
 pub const ACKED_RUNS_MAX: usize = 256;
 /// Readings of the facts tried while a reload keeps replacing the view.
 const READINGS: usize = 4;
+/// How long past its end a revoked serial is kept, so a clock that is ahead erases no live
+/// revocation: the longest a leaf lives, in seconds.
+const REVOKED_KEPT_SECS: u64 = 259_200;
 const SAVE_RETRY_FIRST: Duration = maknae_proto::CONTROL_POLL_EVERY;
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -481,7 +484,8 @@ impl Inner {
 
     fn expire_revoked(&mut self, now: u64) {
         let before = self.revoked.len();
-        self.revoked.retain(|_, r| r.until >= now);
+        self.revoked
+            .retain(|_, r| r.until.saturating_add(REVOKED_KEPT_SECS) >= now);
         if self.revoked.len() != before {
             self.changed();
         }
@@ -795,6 +799,14 @@ impl Desired {
     /// Loads every stored component and cut; a control layer that cannot be read refuses
     /// the open.
     pub(crate) fn open(store: Box<dyn ControlStore>, epoch: u64) -> Result<Self, StoreError> {
+        Self::open_at(store, epoch, wall_ms() / 1000)
+    }
+
+    fn open_at(
+        store: Box<dyn ControlStore>,
+        epoch: u64,
+        now_secs: u64,
+    ) -> Result<Self, StoreError> {
         let loaded = store.load()?;
         let now = Instant::now();
         let acked = loaded
@@ -835,7 +847,7 @@ impl Desired {
             revoked: loaded.revoked,
             ..Inner::default()
         };
-        inner.expire_revoked(wall_ms() / 1000);
+        inner.expire_revoked(now_secs);
         for (c, s) in &inner.stored {
             let (Component::Agent { agent, .. }, Some(since)) = (c, s.contained_since) else {
                 continue;
@@ -1045,9 +1057,9 @@ impl Desired {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lists `serial` until `until`, in unix seconds, and drops every serial whose time has
-    /// passed. One already listed keeps its first time and the later end. Nothing is committed
-    /// here.
+    /// Lists `serial`, whose certificate ends by `until` in unix seconds, and drops every serial
+    /// `REVOKED_KEPT_SECS` past its end. One already listed keeps its first time and the later
+    /// end. Nothing is committed here.
     pub fn revoke(&self, serial: Vec<u8>, until: u64, by: Initiator) {
         self.revoke_at(serial, until, by, wall_ms() / 1000);
     }

@@ -190,7 +190,7 @@ pub struct PersonStop {
     pub owed: BTreeSet<String>,
 }
 
-/// When a certificate serial was revoked, and the last second it is listed, in unix seconds.
+/// When a certificate serial was revoked, and the latest its certificate ends, in unix seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revoked {
     pub at: u64,
