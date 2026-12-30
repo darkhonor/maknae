@@ -1,5 +1,5 @@
 use super::text::{self, Words};
-use crate::screen::{HeaderLine, HeaderState, Summary};
+use crate::screen::{Counts, HeaderLine, HeaderState, Summary};
 use maknae_client::{Answer, Book, Conversation, Entered, Failure, Link, Op, Standing};
 use maknae_proto::BoardUnseen;
 use zeroize::Zeroizing;
@@ -76,10 +76,13 @@ impl Session {
             (_, Link::Connected, Standing::Enrolled) => HeaderState::Connected,
         };
         let tasks = self.book.tasks();
-        Summary {
-            state,
+        let counts = self.book.list_read().then(|| Counts {
             tasks: tasks.len(),
             held: self.book.held().len(),
+        });
+        Summary {
+            state,
+            counts,
             reports_waiting: self.book.reports_waiting(),
             notice_waiting: self.book.notices_waiting() > 0,
             newest: tasks.into_iter().max_by_key(|task| task.number),

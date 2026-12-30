@@ -2,7 +2,7 @@ use super::session::{Session, SPIN_MS};
 use super::testing::{outcome_unknown_line, untrusted};
 use super::text;
 use crate::screen::rows::{shown, Page};
-use crate::screen::{HeaderState, Summary};
+use crate::screen::{Counts, HeaderState, Summary};
 use maknae_client::{
     Answer, Body, Conversation, Entered, Failure, Flow, Op, Sent, Standing, TaskLine, Unbound,
     COLLECT_IDLE_MS, COLLECT_OPEN_MS, POLL_EVERY_MS, SWEEP_PAGES, UNSAID_CAP,
@@ -1969,8 +1969,7 @@ fn the_summary_counts_tasks_and_held_and_names_the_newest() {
         run.book.summary(),
         Summary {
             state: HeaderState::Connected,
-            tasks: 3,
-            held: 1,
+            counts: Some(Counts { tasks: 3, held: 1 }),
             reports_waiting: 0,
             notice_waiting: false,
             newest: Some(TaskLine {
@@ -1981,6 +1980,35 @@ fn the_summary_counts_tasks_and_held_and_names_the_newest() {
             }),
             at_ms: 1_200,
         }
+    );
+}
+
+#[test]
+fn the_summary_counts_no_task_until_the_list_was_read() {
+    let mut run = Run {
+        book: Session::new("hobi", Standing::Enrolled, false),
+        conv: Conversation::new(1 << 20, 4096),
+        now: 0,
+    };
+    assert_eq!(run.book.summary().counts, None);
+    assert!(matches!(run.op(), Op::Collect { after: None }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
+    let summary = run.book.summary();
+    assert_eq!(
+        (summary.state, summary.counts),
+        (HeaderState::Unreachable, None)
+    );
+    assert!(matches!(run.op(), Op::ListAll));
+    run.answer(Ok(Answer::Tasks(vec![view(1, 1, TaskState::Held)])));
+    assert_eq!(
+        run.book.summary().counts,
+        Some(Counts { tasks: 1, held: 1 })
+    );
+    run.book.stop(&mut run.conv);
+    let summary = run.book.summary();
+    assert_eq!(
+        (summary.state, summary.counts),
+        (HeaderState::LoginEnded, None)
     );
 }
 

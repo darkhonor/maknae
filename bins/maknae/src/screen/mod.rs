@@ -51,12 +51,19 @@ pub(crate) enum HeaderState {
     Connected,
 }
 
+/// The tasks shown and how many of them are on hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Counts {
+    pub tasks: usize,
+    pub held: usize,
+}
+
 /// What the header and the task line are worded from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Summary {
     pub state: HeaderState,
-    pub tasks: usize,
-    pub held: usize,
+    /// `None` until the whole task list was read, and once the login ended.
+    pub counts: Option<Counts>,
     pub reports_waiting: usize,
     pub notice_waiting: bool,
     pub newest: Option<TaskLine>,

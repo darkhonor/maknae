@@ -381,7 +381,8 @@ struct Header {
     look: Look,
     state: HeaderState,
     stale: bool,
-    ended: bool,
+    /// The task list was read, so the task counts are known.
+    counted: bool,
     agents: String,
     agents_word: &'static str,
     tasks: String,
@@ -401,8 +402,8 @@ impl Header {
     fn new(summary: &Summary, agents: usize, look: Look) -> Header {
         let state = summary.state;
         let stale = stale(state);
-        let ended = state == HeaderState::LoginEnded;
-        let held = if ended { 0 } else { summary.held };
+        let counts = summary.counts;
+        let (tasks, held) = counts.map_or((0, 0), |c| (c.tasks, c.held));
         let reports = summary.reports_waiting;
         let mut news = Vec::new();
         if reports > 0 {
@@ -418,7 +419,7 @@ impl Header {
             news.push(format!("{} on hold", plural(held, "task")));
         }
         let quiet = news.is_empty();
-        if quiet && !stale {
+        if quiet && !stale && counts.is_some() {
             news.push("nothing waiting".to_string());
         }
         let waiting = if reports > 0 {
@@ -432,15 +433,11 @@ impl Header {
             look,
             state,
             stale,
-            ended,
+            counted: counts.is_some(),
             agents: agents.to_string(),
             agents_word: if agents == 1 { " agent" } else { " agents" },
-            tasks: summary.tasks.to_string(),
-            tasks_word: if summary.tasks == 1 {
-                " task"
-            } else {
-                " tasks"
-            },
+            tasks: tasks.to_string(),
+            tasks_word: if tasks == 1 { " task" } else { " tasks" },
             held: if held > 0 {
                 format!(" {held} held ")
             } else {
@@ -477,7 +474,7 @@ impl Header {
             Part::new(&self.agents, Role::Agent),
             Part::new(self.agents_word, Role::Text),
         ];
-        if self.ended {
+        if !self.counted {
             return parts;
         }
         parts.extend([
@@ -702,10 +699,9 @@ impl Paint<'_, '_> {
             self.look.glyph(Glyph::Idle)
         };
         let words = task_words(&task);
-        let more = if summary.tasks > 1 {
-            format!(" · {} more", summary.tasks - 1)
-        } else {
-            String::new()
+        let more = match summary.counts {
+            Some(counts) if counts.tasks > 1 => format!(" · {} more", counts.tasks - 1),
+            Some(_) | None => String::new(),
         };
         let parts = [
             Part::new(glyph, Role::Accent),

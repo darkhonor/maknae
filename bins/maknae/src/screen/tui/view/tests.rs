@@ -5,7 +5,7 @@ use crate::screen::rows::{push_report, push_request, Page, EARLIER_OUTPUT_DROPPE
 use crate::screen::tui::place::unsure;
 use crate::screen::tui::theme::{Depth, Glyph, Look, Role};
 use crate::screen::viewport::{Scroll, Viewport};
-use crate::screen::{HeaderState, MenuItem, Summary};
+use crate::screen::{Counts, HeaderState, MenuItem, Summary};
 use crate::tasking::session::Session;
 use crate::tasking::text::{header_state, spin, task_words, Words, CLOCK, SPINNER};
 use maknae_client::{Answer, Conversation, Failure, Op, Standing, TaskLine};
@@ -136,13 +136,16 @@ impl Fixture {
 fn summary(state: HeaderState) -> Summary {
     Summary {
         state,
-        tasks: 0,
-        held: 0,
+        counts: counts(0, 0),
         reports_waiting: 0,
         notice_waiting: false,
         newest: None,
         at_ms: 0,
     }
+}
+
+fn counts(tasks: usize, held: usize) -> Option<Counts> {
+    Some(Counts { tasks, held })
 }
 
 fn task(number: u32, running: bool) -> TaskLine {
@@ -297,11 +300,10 @@ fn the_console_frame_has_no_bold_cell_and_none_of_the_refused_glyphs() {
     let refused = |c: char| "✦✧❯→╭╮╰╯".contains(c) || ('\u{2800}'..='\u{28ff}').contains(&c);
     let mut first = Fixture::new(CONSOLE);
     first.summary.newest = Some(task(1, true));
-    first.summary.tasks = 1;
+    first.summary.counts = counts(1, 0);
     let mut busy = Fixture::said(CONSOLE);
     busy.summary = Summary {
-        tasks: 2,
-        held: 1,
+        counts: counts(2, 1),
         reports_waiting: 1,
         newest: Some(task(2, true)),
         ..summary(HeaderState::Connected)
@@ -600,7 +602,7 @@ fn a_header_line_that_does_not_fit_beside_the_logo_gets_its_own_row() {
 fn spare_rows_go_to_the_state_the_news_and_the_task_line_in_that_order() {
     let mut f = Fixture::said(TRUE);
     f.summary = Summary {
-        tasks: 1,
+        counts: counts(1, 0),
         reports_waiting: 1,
         newest: Some(task(4, false)),
         ..summary(HeaderState::Clock)
@@ -643,38 +645,72 @@ fn a_stale_state_marks_the_counts_last_known_and_never_says_nothing_waiting() {
                 | HeaderState::NoIdentity
                 | HeaderState::Clock
         );
+        let known = !matches!(state, HeaderState::Connecting | HeaderState::LoginEnded);
+        let read = |tasks, held| counts(tasks, held).filter(|_| known);
         let mut f = Fixture::said(TRUE);
         f.summary = Summary {
-            tasks: 2,
+            counts: read(2, 0),
             newest: Some(task(2, false)),
             ..summary(state)
         };
         let (buf, _) = f.draw(200, 46);
         let header = format!("{}\n{}\n{}", row(&buf, 0), row(&buf, 1), row(&buf, 2));
         assert!(header.contains(header_state(state)), "{state:?} {header}");
+        assert_eq!(header.contains("(last known)"), stale && known, "{state:?}");
         assert_eq!(
-            header.contains("(last known)"),
-            stale && state != HeaderState::LoginEnded,
+            all(&buf).contains("nothing waiting"),
+            !stale && known,
             "{state:?}"
         );
-        assert_eq!(all(&buf).contains("nothing waiting"), !stale, "{state:?}");
         assert!(header.contains("3 agents"), "{state:?}");
-        assert_eq!(
-            header.contains("2 tasks"),
-            state != HeaderState::LoginEnded,
-            "{state:?}"
-        );
-        f.summary.held = 1;
+        assert_eq!(header.contains("2 tasks"), known, "{state:?}");
+        f.summary.counts = read(2, 1);
         let (buf, _) = f.draw(200, 46);
         let text = all(&buf);
-        let ended = state == HeaderState::LoginEnded;
-        assert_eq!(text.contains(" 1 held"), !ended, "{state:?}");
-        assert_eq!(text.contains("1 task on hold"), !ended, "{state:?}");
+        assert_eq!(text.contains(" 1 held"), known, "{state:?}");
+        assert_eq!(text.contains("1 task on hold"), known, "{state:?}");
         assert!(!text.contains("nothing waiting"), "{state:?}");
-        if ended {
+        if !known {
             assert!(
                 !text.contains("tasks") && !text.contains("(last known)"),
                 "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_task_count_never_read_is_not_shown() {
+    for state in [
+        HeaderState::Connecting,
+        HeaderState::Connected,
+        HeaderState::Unreachable,
+        HeaderState::LoginEnded,
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.summary = Summary {
+            counts: None,
+            newest: Some(task(2, false)),
+            ..summary(state)
+        };
+        for (w, h) in [(200, 46), (80, 24)] {
+            let (buf, _) = f.draw(w, h);
+            let text = all(&buf);
+            assert!(text.contains("3 agents"), "{state:?} {w}");
+            for absent in [
+                "task ",
+                "tasks",
+                "held",
+                "(last known)",
+                "nothing waiting",
+                "more",
+            ] {
+                assert!(!text.contains(absent), "{state:?} {w} {absent:?}\n{text}");
+            }
+            let (top, _) = input_top(&buf);
+            assert!(
+                row(&buf, top - 1).ends_with("#2 working 1:15"),
+                "{state:?} {w}"
             );
         }
     }
@@ -705,8 +741,7 @@ fn news_names_reports_a_notice_and_held_tasks() {
     ] {
         let mut f = Fixture::said(TRUE);
         f.summary = Summary {
-            tasks: 3,
-            held,
+            counts: counts(3, held),
             reports_waiting: waiting,
             notice_waiting,
             ..summary(HeaderState::Connected)
@@ -770,8 +805,7 @@ fn with_no_row_for_the_news_the_bottom_row_says_what_waits() {
     assert!(row(&buf, 9).ends_with("Enter send  Ctrl-J new line  End newest"));
 
     let mut f = Fixture::said(TRUE);
-    f.summary.tasks = 1;
-    f.summary.held = 1;
+    f.summary.counts = counts(1, 1);
     let (buf, _) = f.draw(60, 10);
     assert!(
         row(&buf, 1).ends_with("3 agents │ 1 task  1 held"),
@@ -792,7 +826,7 @@ fn the_task_line_shows_the_newest_open_task_and_counts_the_rest() {
         let mut f = Fixture::said(look);
         let newest = task(7, running);
         f.summary = Summary {
-            tasks,
+            counts: counts(tasks, 0),
             newest: Some(newest),
             at_ms,
             ..summary(HeaderState::Connected)
@@ -818,7 +852,7 @@ fn the_task_line_shows_the_newest_open_task_and_counts_the_rest() {
 #[test]
 fn a_task_line_longer_than_the_box_is_cut_inside_it() {
     let mut f = Fixture::said(TRUE);
-    f.summary.tasks = 10_000_000_000_001;
+    f.summary.counts = counts(10_000_000_000_001, 0);
     f.summary.newest = Some(task(7, false));
     let (buf, _) = f.draw(40, 13);
     let (top, _) = input_top(&buf);
@@ -1242,8 +1276,7 @@ fn maknaes_own_glyphs_are_drawn_alike_everywhere() {
         first.summary.newest = Some(task(1, true));
         let mut busy = Fixture::said(look).with_banner("UNCLASSIFIED", None);
         busy.summary = Summary {
-            tasks: 2,
-            held: 1,
+            counts: counts(2, 1),
             reports_waiting: 2,
             notice_waiting: true,
             newest: Some(task(2, true)),

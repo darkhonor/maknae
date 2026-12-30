@@ -294,6 +294,7 @@ pub struct Book {
     held: VecDeque<Held>,
     collect_refusal_said: bool,
     stopped: bool,
+    list_read: bool,
     lines: Vec<TaskLine>,
     away: bool,
     adopt: bool,
@@ -347,6 +348,7 @@ impl Book {
             held: VecDeque::new(),
             collect_refusal_said: false,
             stopped: false,
+            list_read: false,
             lines: Vec::new(),
             away: true,
             adopt: false,
@@ -362,6 +364,12 @@ impl Book {
     /// The shown tasks as of the last call that read the clock; none once signed out.
     pub fn tasks(&self) -> Vec<TaskLine> {
         self.lines.clone()
+    }
+
+    /// Whether an answer has given the whole task list, so the tasks counted are
+    /// all of them; false once signed out.
+    pub fn list_read(&self) -> bool {
+        self.list_read && !self.stopped
     }
 
     pub fn standing(&self) -> Standing {
@@ -1030,6 +1038,7 @@ impl Book {
             Some(next) if pages < SWEEP_PAGES => self.sweep = Some((next, from, pages + 1)),
             Some(_) => {}
             None => {
+                self.list_read |= from.is_none();
                 self.adopt = false;
                 for task in &mut self.tasks {
                     let listed_range = task.cursor().is_some_and(|c| from.is_none_or(|f| c > f));
@@ -1079,6 +1088,7 @@ impl Book {
     }
 
     fn listed(&mut self, opening: bool, all: Vec<TaskView>, now: u64, conv: &mut Conversation) {
+        self.list_read = true;
         if opening {
             for view in all {
                 self.see(view, now, conv);
@@ -1632,6 +1642,63 @@ mod tests {
         assert!(run.book.tasks().is_empty());
         assert!(run.book.held().is_empty());
         assert!(!run.book.animating());
+    }
+
+    #[test]
+    fn the_task_list_is_read_once_an_answer_gave_all_of_it() {
+        let unreachable = || Err(Failure::Unreachable { maybe_sent: false });
+        let opening = |list: Result<Answer, Failure>| {
+            let mut run = Run {
+                book: Book::new(Standing::Enrolled, false),
+                conv: Conversation::new(1 << 20, 4096),
+                now: 0,
+            };
+            assert!(matches!(run.op(), Op::Collect { after: None }));
+            run.answer(reports(vec![]));
+            assert!(!run.book.list_read());
+            assert!(matches!(run.op(), Op::ListAll));
+            run.answer(list);
+            run
+        };
+
+        let mut run = opening(Ok(Answer::Tasks(vec![])));
+        assert!(run.book.list_read());
+        run.book.signed_out(&mut run.conv);
+        assert!(!run.book.list_read());
+
+        let mut run = opening(unreachable());
+        assert!(!run.book.list_read());
+        assert!(matches!(run.op(), Op::Poll { after: None }));
+        run.answer(page(vec![view(1, 1, TaskState::Working)], Some(1)));
+        assert!(!run.book.list_read());
+        assert!(matches!(run.op(), Op::Poll { after: Some(_) }));
+        run.answer(page(vec![], None));
+        assert!(run.book.list_read());
+
+        let mut run = opening(unreachable());
+        for k in 0..SWEEP_PAGES {
+            assert!(matches!(run.op(), Op::Poll { .. }), "{k}");
+            run.answer(page(vec![], Some(u64::from(k) + 1)));
+        }
+        assert!(!run.book.list_read());
+
+        let mut run = opening(unreachable());
+        assert!(matches!(run.op(), Op::Poll { after: None }));
+        run.answer(unreachable());
+        assert!(!run.book.list_read());
+        run.submit("one", 1, 5);
+        run.now = POLL_EVERY_MS;
+        assert!(matches!(run.op(), Op::Poll { after: Some(_) }));
+        run.answer(page(vec![view(1, 5, TaskState::Working)], None));
+        assert!(!run.book.list_read());
+        run.enter("/list");
+        assert!(matches!(run.op(), Op::ListAll));
+        run.answer(unreachable());
+        assert!(!run.book.list_read());
+        run.enter("/list");
+        assert!(matches!(run.op(), Op::ListAll));
+        run.answer(Ok(Answer::Tasks(vec![view(1, 1, TaskState::Held)])));
+        assert!(run.book.list_read());
     }
 
     #[test]
