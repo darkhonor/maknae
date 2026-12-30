@@ -3,7 +3,7 @@ use crate::screen::editor::Editor;
 use crate::screen::keys::Key;
 use crate::screen::rows::Page;
 use crate::screen::tui::place::unsure;
-use crate::screen::tui::theme::{Depth, Look};
+use crate::screen::tui::theme::{Depth, Look, Role};
 use crate::screen::viewport::{Scroll, Viewport};
 use crate::screen::{HeaderState, MenuItem, Summary};
 use crate::tasking::text::{header_state, spin, task_words, Words, CLOCK, SPINNER};
@@ -272,6 +272,11 @@ fn each_region_sits_on_its_rows_at_the_agreed_sizes() {
         (x, buf[(43, top)].symbol(), buf[(42, top)].symbol()),
         (43, "╭", " ")
     );
+    for (w, x, col) in [(130, 0, 130), (131, 8, 114)] {
+        let (buf, _) = f.draw(w, 24);
+        let (top, at) = input_top(&buf);
+        assert_eq!((at, box_cols(&buf, at, top)), (x, col), "{w}");
+    }
 }
 
 #[test]
@@ -370,8 +375,102 @@ fn a_banner_that_cannot_be_placed_whole_shows_too_small() {
         let mut f = Fixture::said(TRUE).with_banner(&text, Some(BannerColor::Red));
         let (buf, _) = f.draw(60, 20);
         assert_eq!(has_row(&buf, TOO_SMALL).is_some(), too_small, "{units}");
-        assert!(row(&buf, 0).contains(&text), "{units}");
-        assert!(!row(&buf, 0).contains('…'), "{units}");
+        let x = if too_small { "" } else { " " };
+        assert_eq!(row(&buf, 0), format!("{x}{text}"), "{units}");
+    }
+}
+
+#[test]
+fn a_banner_past_the_bytes_of_1022_columns_is_drawn_whole_when_too_small_at_1024() {
+    let text = format!(
+        "{}{}",
+        format!("a{}", "\u{20d0}".repeat(7)).repeat(744),
+        "b".repeat(10)
+    );
+    assert_eq!(text.len(), 16_378);
+    let mut f = Fixture::said(TRUE).with_banner(&text, Some(BannerColor::Red));
+    let (buf, cursor) = f.draw(1024, 512);
+    assert_eq!(cursor, None);
+    assert_eq!(row(&buf, 255).trim(), TOO_SMALL);
+    for y in [0, 511] {
+        assert_eq!(row(&buf, y), text, "{y}");
+    }
+}
+
+#[test]
+fn the_row_buffer_holds_the_widest_row_and_never_grows() {
+    let hostile = "\u{1b}".repeat(4096);
+    let mut f = Fixture::new(TRUE).with_banner(&hostile[..4], None);
+    f.facts.agent = hostile.clone();
+    f.facts.directory = hostile.clone();
+    f.menu = vec![MenuItem {
+        name: hostile.clone(),
+        help: hostile.clone(),
+    }];
+    f.typed(&hostile);
+    let at = (f.view.line.as_str().as_ptr(), f.view.line.allocated());
+    assert_eq!(f.view.line.capacity(), 16_394);
+    for (w, h) in [(1024, 512), (40, 12), (200, 46)] {
+        f.draw(w, h);
+        assert_eq!((f.view.line.as_str().as_ptr(), f.view.line.allocated()), at);
+        assert!(f.view.line.is_empty());
+    }
+}
+
+/// `parts` placed from column 2 of a row of 20, by `Paint::right` or `Paint::parts`.
+fn placed(parts: &[&str], width: u16, right: bool) -> (String, u16, Buffer) {
+    let mut line = FixedText::with_capacity(LINE_BYTES);
+    let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+    let mut paint = Paint {
+        look: TRUE,
+        line: &mut line,
+        buf: &mut buf,
+    };
+    let roles = [Role::Accent, Role::Dim, Role::Warn];
+    let parts: Vec<Part<'_>> = parts
+        .iter()
+        .zip(roles)
+        .map(|(t, r)| Part::new(t, r))
+        .collect();
+    let at = if right {
+        paint.right(2, 0, width, &parts)
+    } else {
+        paint.parts(2, 0, width, &parts);
+        2
+    };
+    (row(&buf, 0), at, buf)
+}
+
+#[test]
+fn parts_that_do_not_fit_end_in_the_cut_mark_inside_their_columns() {
+    for (parts, width, want) in [
+        (&["ab", "cd"][..], 5, "  abcd"),
+        (&["ab", "cdef"], 5, "  abcd…"),
+        (&["abcd", "e", "f"], 5, "  abcd…"),
+        (&["abc", "defg", ""], 6, "  abcde…"),
+        (&["abcdef"], 4, "  abc…"),
+        (&["abcd", "ef"], 4, "  ab…"),
+    ] {
+        assert_eq!(placed(parts, width, false).0, want, "{parts:?} {width}");
+    }
+    let (_, _, buf) = placed(&["ab", "cd", "e"], 5, false);
+    let fg = |role| TRUE.style(role).fg;
+    for (x, role) in [
+        (2, Role::Accent),
+        (3, Role::Accent),
+        (4, Role::Dim),
+        (5, Role::Dim),
+        (6, Role::Warn),
+    ] {
+        assert_eq!(Some(buf[(x, 0)].fg), fg(role), "{x}");
+    }
+    for (parts, width, want, at) in [
+        (&["ab", "cd"][..], 6, "    abcd", 4),
+        (&["ab", "cdefg"], 6, "  abcde…", 2),
+        (&["ab", "cd"], 3, "  ab…", 2),
+    ] {
+        let (shown, x, _) = placed(parts, width, true);
+        assert_eq!((shown.as_str(), x), (want, at), "{parts:?} {width}");
     }
 }
 
@@ -470,6 +569,18 @@ fn a_header_line_that_does_not_fit_beside_the_logo_gets_its_own_row() {
     f.summary.state = HeaderState::Connected;
     let (buf, _) = f.draw(40, 10);
     assert!(row(&buf, 0).ends_with(" ● connected"), "{:?}", row(&buf, 0));
+    assert_eq!(buf[(39, 0)].symbol(), " ");
+    assert!(row(&buf, 1).ends_with('…'), "{:?}", row(&buf, 1));
+    let (buf, _) = f.draw(40, 11);
+    assert!(
+        row(&buf, 2).ends_with(" 3 agents │ 0 tasks"),
+        "{:?}",
+        row(&buf, 2)
+    );
+    assert!(!row(&buf, 1).contains("agents"), "{:?}", row(&buf, 1));
+    f.summary.state = HeaderState::Connecting;
+    let (buf, _) = f.draw(40, 10);
+    assert!(row(&buf, 0).ends_with(" ● connecti…"), "{:?}", row(&buf, 0));
 }
 
 #[test]
@@ -621,7 +732,11 @@ fn with_no_row_for_the_news_the_bottom_row_says_what_waits() {
                 assert!(bottom.ends_with(pill.trim_end()), "{bottom:?}");
                 assert!(!bottom.contains("Enter"), "{bottom:?}");
             }
-            None => assert!(bottom.ends_with("Enter send  / commands"), "{bottom:?}"),
+            None => {
+                assert!(bottom.ends_with("Enter send  / commands"), "{bottom:?}");
+                assert_eq!(buf[(38, 9)].symbol(), "s");
+                assert_eq!(buf[(39, 9)].symbol(), " ");
+            }
         }
         assert!(!all(&buf).contains("waiting:"));
     }
@@ -684,6 +799,34 @@ fn the_task_line_shows_the_newest_open_task_and_counts_the_rest() {
         let (top, _) = input_top(&buf);
         assert_eq!(row(&buf, top - 1), want, "{tasks}");
         assert!(SPINNER.contains(&look.spinner(spin(250))) || look.console);
+    }
+}
+
+#[test]
+fn a_task_line_longer_than_the_box_is_cut_inside_it() {
+    let mut f = Fixture::said(TRUE);
+    f.summary.tasks = 10_000_000_000_001;
+    f.summary.newest = Some(task(7, false));
+    let (buf, _) = f.draw(40, 13);
+    let (top, _) = input_top(&buf);
+    let line = row(&buf, top - 1);
+    assert!(line.starts_with(" · #7 working 1:15 · 1000"), "{line:?}");
+    assert!(line.ends_with('…'), "{line:?}");
+    assert_eq!(line.chars().count(), 39, "{line:?}");
+}
+
+#[test]
+fn the_logo_runs_through_its_six_colours_left_to_right() {
+    let mut f = Fixture::said(TRUE);
+    let (buf, _) = f.draw(80, 24);
+    let bands = [(0, 5), (5, 9), (9, 13), (13, 18), (18, 22), (22, 26)];
+    for (colour, (from, to)) in (0u8..).zip(bands) {
+        let want = TRUE.style(Role::Logo(colour)).fg;
+        for i in from..to {
+            for y in [0, 1] {
+                assert_eq!(Some(buf[(1 + i, y)].fg), want, "{i},{y}");
+            }
+        }
     }
 }
 
@@ -787,6 +930,9 @@ fn the_input_is_wrapped_again_only_when_its_text_or_width_changes() {
     f.editor.apply(&Key::Left);
     wraps(&mut f, 80, 0, "first");
     f.editor.apply(&Key::Char('x'));
+    f.editor.apply(&Key::Backspace);
+    wraps(&mut f, 80, 1, "first");
+    f.editor.apply(&Key::Char('x'));
     wraps(&mut f, 80, 1, "firsxt");
     f.editor.apply(&Key::Backspace);
     wraps(&mut f, 80, 1, "first");
@@ -794,16 +940,18 @@ fn the_input_is_wrapped_again_only_when_its_text_or_width_changes() {
     wraps(&mut f, 80, 1, "What are we working on?");
     f.typed("second");
     wraps(&mut f, 80, 1, "second");
+    f.editor.apply(&Key::Char('!'));
     f.editor.apply(&Key::Ctrl('c'));
     wraps(&mut f, 80, 1, "What are we working on?");
+    f.editor.apply(&Key::Char('q'));
     f.editor.apply(&Key::Ctrl('p'));
     wraps(&mut f, 80, 1, "first");
     f.editor.apply(&Key::Ctrl('n'));
-    wraps(&mut f, 80, 1, "What are we working on?");
+    wraps(&mut f, 80, 1, "q");
     f.typed("third");
-    wraps(&mut f, 80, 1, "third");
-    wraps(&mut f, 120, 1, "third");
-    wraps(&mut f, 120, 0, "third");
+    wraps(&mut f, 80, 1, "qthird");
+    wraps(&mut f, 120, 1, "qthird");
+    wraps(&mut f, 120, 0, "qthird");
 }
 
 #[test]
@@ -827,6 +975,38 @@ fn the_cursor_column_counts_escapes_tabs_and_whole_units() {
     }
     let (buf, _) = f.draw(80, 24);
     assert_eq!(input_rows(&buf), ["a\\u{001b}b      ce\u{301}z"]);
+
+    for (text, left, rows, at) in [
+        (
+            format!("{}\u{1b}", "x".repeat(30)),
+            1,
+            ["x".repeat(30) + "\\u{0", "01b}".to_string()],
+            (30, 0),
+        ),
+        (
+            format!("{}y", "x".repeat(34)),
+            1,
+            ["x".repeat(34), "y".to_string()],
+            (0, 1),
+        ),
+    ] {
+        let mut f = Fixture::said(TRUE);
+        f.typed(&text);
+        for _ in 0..left {
+            f.editor.apply(&Key::Left);
+        }
+        let (buf, cursor) = f.draw(40, 24);
+        assert_eq!(input_rows(&buf), rows);
+        let (top, x) = input_top(&buf);
+        assert_eq!(
+            cursor,
+            Some(Position {
+                x: x + 4 + at.0,
+                y: top + 1 + at.1
+            }),
+            "{text:?}"
+        );
+    }
 }
 
 #[test]
@@ -854,7 +1034,14 @@ fn the_menu_sits_above_the_input_and_gives_way_before_the_conversation() {
     let items = |buf: &Buffer| rows(buf).iter().filter(|r| r.starts_with("│ /c")).count();
     let (buf, _) = f.draw(80, 24);
     assert_eq!(items(&buf), 5);
-    for (h, want, conversation) in [(10, 0, 3), (12, 0, 4), (14, 1, 3), (15, 2, 3)] {
+    for (h, want, conversation) in [
+        (10, 0, 3),
+        (12, 0, 4),
+        (14, 1, 3),
+        (15, 2, 3),
+        (16, 3, 3),
+        (19, 5, 4),
+    ] {
         let (buf, _) = f.draw(80, h);
         assert_eq!(items(&buf), want, "{h}");
         let menu_top = (0..h).find(|&y| row(&buf, y).contains("Commands"));
@@ -864,6 +1051,31 @@ fn the_menu_sits_above_the_input_and_gives_way_before_the_conversation() {
             conversation,
             "{h}"
         );
+    }
+}
+
+#[test]
+fn a_long_command_name_takes_half_the_menu_and_long_help_is_cut_inside_its_border() {
+    let mut f = Fixture::said(TRUE);
+    f.menu = vec![MenuItem {
+        name: format!("/{}", "n".repeat(39)),
+        help: "h".repeat(60),
+    }];
+    f.typed("/");
+    for (w, width, names) in [(80, 62, 29), (40, 40, 18)] {
+        let (buf, _) = f.draw(w, 24);
+        let (top, _) = input_top(&buf);
+        let y = top - 2;
+        let help = 2 + names + 2;
+        let help_cols = width - 4 - names - 2;
+        let name = format!("/{}…", "n".repeat(usize::from(names) - 2));
+        assert_eq!(cells(&buf, 2, y, names), name, "{w}");
+        assert_eq!(cells(&buf, 2 + names, y, 2), "", "{w}");
+        let cut = format!("{}…", "h".repeat(usize::from(help_cols) - 1));
+        assert_eq!(cells(&buf, help, y, help_cols), cut, "{w}");
+        assert_eq!(buf[(width - 1, y)].symbol(), "│", "{w}");
+        assert_eq!(buf[(width - 2, y)].symbol(), " ", "{w}");
+        assert!(row(&buf, top - 3).starts_with("╭─ Commands ─"), "{w}");
     }
 }
 
@@ -887,7 +1099,10 @@ fn the_first_screen_shows_while_nothing_was_said_and_is_small_under_100_columns(
             assert_eq!(row(&buf, y).contains('█'), small, "{w}x{h} {hint}");
         }
         let tagline = has_row(&buf, "asks the kernel first").unwrap();
-        assert!(tagline > rule(&buf), "{w}x{h}");
+        let (top, _) = input_top(&buf);
+        let region = rule(&buf) + 1;
+        let (block, at) = if small { (6, 1) } else { (12, 7) };
+        assert_eq!(tagline, region + (top - region - block) / 2 + at, "{w}x{h}");
         f.page.store.push_note("said").unwrap();
         let (buf, _) = f.draw(w, h);
         assert!(has_row(&buf, "asks the kernel first").is_none(), "{w}x{h}");
@@ -904,6 +1119,83 @@ fn the_first_screen_shows_while_nothing_was_said_and_is_small_under_100_columns(
     let mut f = Fixture::new(TRUE);
     let (buf, _) = f.draw(40, 10);
     assert!(all(&buf).contains("the youngest"), "{}", all(&buf));
+}
+
+#[test]
+fn one_bound_repository_is_named_with_no_count_after_it() {
+    let mut f = Fixture::said(TRUE);
+    let (buf, _) = f.draw(120, 40);
+    let bottom = row(&buf, 39);
+    assert!(bottom.contains("binds example/site "), "{bottom:?}");
+    assert!(!bottom.contains('+'), "{bottom:?}");
+}
+
+#[test]
+fn the_first_screen_is_centred_in_the_space_between_the_rule_and_the_input() {
+    let mut heights = Vec::new();
+    let mut sizes: Vec<(u16, u16)> = (20..=40).map(|h| (120, h)).collect();
+    sizes.extend([
+        (50, 24),
+        (80, 24),
+        (99, 40),
+        (100, 40),
+        (140, 24),
+        (140, 40),
+        (200, 46),
+    ]);
+    for (w, h) in sizes {
+        let mut f = Fixture::new(TRUE);
+        let (buf, _) = f.draw(w, h);
+        let region = rule(&buf) + 1;
+        let (top, _) = input_top(&buf);
+        let col = if w >= 130 { 114 } else { w };
+        let cx = (w - col) / 2;
+        let height = top - region;
+        heights.push(height);
+        let agent = TRUE.style(Role::Agent).fg.unwrap();
+        let accent = TRUE.style(Role::Accent).fg.unwrap();
+        let pill = TRUE.style(Role::AgentPill);
+        assert_ne!(pill, TRUE.style(Role::Agent));
+        if col < 100 || height < 20 {
+            let x = cx + (col - 62.min(col)) / 2;
+            let y = region + height.saturating_sub(6) / 2;
+            assert_eq!(cells(&buf, x, y + 3, 11), STICK[3].trim_end(), "{w}x{h}");
+            assert_eq!(buf[(x + 3, y + 3)].fg, agent, "{w}x{h}");
+            let sparkle = &buf[(x + 3, y + 1)];
+            assert_eq!(
+                (sparkle.symbol(), sparkle.fg, sparkle.bg),
+                ("✦", pill.fg.unwrap(), pill.bg.unwrap()),
+                "{w}x{h}"
+            );
+            assert_eq!(buf[(x + 5, y + 4)].fg, accent, "{w}x{h}");
+            assert!(
+                cells(&buf, x + 14, y + 1, w - x - 14).starts_with("the youngest"),
+                "{w}x{h}"
+            );
+            assert_eq!(cells(&buf, x + 14, y + 3, 7), "type", "{w}x{h}");
+        } else {
+            let x = cx + (col - 65) / 2;
+            let y = region + (height - 12) / 2;
+            let first = format!("{} {}", STICK[0], LARGE_LOGO[0]);
+            assert_eq!(cells(&buf, x, y, 65), first.trim_end(), "{w}x{h}");
+            assert_eq!(buf[(x + 3, y + 3)].fg, agent, "{w}x{h}");
+            let sparkle = &buf[(x + 3, y + 1)];
+            assert_eq!(
+                (sparkle.symbol(), sparkle.fg, sparkle.bg),
+                ("✦", pill.fg.unwrap(), pill.bg.unwrap()),
+                "{w}x{h}"
+            );
+            assert_eq!(buf[(x + 5, y + 4)].fg, accent, "{w}x{h}");
+            let text_x = cx + (col - 48) / 2;
+            assert_eq!(cells(&buf, text_x, y + 7, 48), TAGLINE, "{w}x{h}");
+            assert_eq!(cells(&buf, text_x, y + 9, 7), "type", "{w}x{h}");
+            assert_eq!(cells(&buf, text_x, y + 11, 7), "/bye", "{w}x{h}");
+        }
+    }
+    assert!(
+        heights.contains(&19) && heights.contains(&20),
+        "{heights:?}"
+    );
 }
 
 #[test]

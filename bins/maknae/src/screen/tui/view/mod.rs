@@ -63,7 +63,7 @@ const CONSOLE_STICK: [&str; 6] = [
     "    ███    ",
 ];
 const STICK_COLS: u16 = 11;
-const LARGE_COLS: u16 = 64;
+const LARGE_COLS: u16 = 65;
 const SMALL_FIRST_COLS: u16 = 62;
 const TAGLINE: &str = "the youngest in the room. asks the kernel first.";
 const HINT_COLS: u16 = 7;
@@ -182,7 +182,7 @@ impl View {
 
         let top = b;
         for (y, row) in (top..).zip(LOGO) {
-            paint.art(1, y, w - 1, row, gradient);
+            paint.art(1, y, row, gradient);
         }
         if one_row {
             paint.right(BESIDE_LOGO, top, beside, &joined);
@@ -527,26 +527,11 @@ impl Paint<'_, '_> {
         at
     }
 
-    /// Places `row` of art from `x`, each run of characters in the role `role` gives it.
-    fn art(&mut self, x: u16, y: u16, width: u16, row: &str, role: fn(usize, usize, char) -> Role) {
+    /// Places `row` of art from `x`, each character in the role `role` gives it.
+    fn art(&mut self, x: u16, y: u16, row: &str, role: fn(usize, usize, char) -> Role) {
         let of = row.chars().count();
-        let mut used = 0;
-        let mut run: Option<(usize, Role)> = None;
-        for (i, (at, c)) in row.char_indices().chain(once((row.len(), ' '))).enumerate() {
-            let next = (i < of).then(|| role(i, of, c));
-            match run {
-                Some((start, current)) if Some(current) != next => {
-                    let placed =
-                        self.put(x + used, y, width - used, row[start..at].chars(), current);
-                    used += placed.cols;
-                    if !placed.whole {
-                        return;
-                    }
-                    run = next.map(|r| (at, r));
-                }
-                None => run = next.map(|r| (at, r)),
-                Some(_) => {}
-            }
+        for (at, (i, c)) in (x..).zip(row.chars().enumerate()) {
+            self.put(at, y, 1, once(c), role(i, of, c));
         }
     }
 
@@ -567,7 +552,7 @@ impl Paint<'_, '_> {
         let style = self.look.banner(spec.color);
         let w = self.buf.area.width;
         self.buf.set_style(Rect::new(0, y, w, 1), style);
-        let placed = self.put_styled(x, y, w - x, spec.text.chars(), style);
+        let placed = self.put_styled(x, y, w, spec.text.chars(), style);
         debug_assert!(placed.whole);
     }
 
@@ -586,7 +571,7 @@ impl Paint<'_, '_> {
         let x = self
             .cols(TOO_SMALL.chars(), w)
             .map_or(0, |cols| (w - cols) / 2);
-        self.put(x, (h - 1) / 2, w - x, TOO_SMALL.chars(), Role::Text);
+        self.put(x, (h - 1) / 2, w, TOO_SMALL.chars(), Role::Text);
     }
 
     fn frame(&mut self, area: Rect, role: Role) {
@@ -603,11 +588,11 @@ impl Paint<'_, '_> {
         } = area;
         let across = usize::from(width - 2);
         let edge = |l, r| once(l).chain(repeat_n('─', across)).chain(once(r));
-        self.put(x, y, width, edge(tl, tr), role);
-        for row in y + 1..y + height - 1 {
+        for row in y..y + height {
             self.put(x, row, 1, once('│'), role);
             self.put(x + width - 1, row, 1, once('│'), role);
         }
+        self.put(x, y, width, edge(tl, tr), role);
         self.put(x, y + height - 1, width, edge(bl, br), role);
     }
 
@@ -639,13 +624,8 @@ impl Paint<'_, '_> {
     fn menu(&mut self, x: u16, y: u16, width: u16, items: &[MenuItem]) {
         let height = u16::try_from(items.len()).unwrap_or(0) + 2;
         self.frame(Rect::new(x, y, width, height), Role::Accent);
-        self.parts(
-            x + 2,
-            y,
-            width - 4,
-            &[Part::new(" Commands ", Role::Accent)],
-        );
         let inner = width - 4;
+        self.parts(x + 2, y, inner, &[Part::new(" Commands ", Role::Accent)]);
         let names = inner / 2;
         let name_cols = items
             .iter()
@@ -690,10 +670,7 @@ impl Paint<'_, '_> {
             .rposition(|r| r.source() < cursor || r.source() == cursor && !r.mid_piece())
             .unwrap_or(0);
         let first = at.saturating_sub(shown - 1);
-        let mut cursor_at = Position {
-            x: text_x,
-            y: y + 1,
-        };
+        let mut cursor_at = Position::default();
         for (k, row) in rows.iter().enumerate().skip(first).take(shown) {
             let row_y = y + 1 + u16::try_from(k - first).unwrap_or(0);
             if k == 0 {
@@ -825,7 +802,7 @@ impl Paint<'_, '_> {
             let y = area.y + area.height.saturating_sub(6) / 2;
             let text_x = x + STICK_COLS + 3;
             for (k, art) in (0..area.height.min(6)).zip(stick) {
-                self.art(x, y + k, end - x, art, if k < 4 { head } else { stem });
+                self.art(x, y + k, art, if k < 4 { head } else { stem });
                 match k {
                     1 => self.parts(
                         text_x,
@@ -840,27 +817,19 @@ impl Paint<'_, '_> {
             return;
         }
         let x = area.x + (area.width - LARGE_COLS) / 2;
-        let y = area.y + area.height.saturating_sub(12) / 2;
+        let y = area.y + (area.height - 12) / 2;
         let text_x = area.x + (area.width - TAGLINE.len() as u16) / 2;
-        for (k, (art, logo)) in (0..area.height.min(12)).zip(stick.iter().zip(LARGE_LOGO)) {
-            self.art(x, y + k, end - x, art, if k < 4 { head } else { stem });
-            self.art(
-                x + STICK_COLS + 1,
-                y + k,
-                end - x - STICK_COLS - 1,
-                logo,
-                gradient,
-            );
+        for (k, (art, logo)) in (0..).zip(stick.iter().zip(LARGE_LOGO)) {
+            self.art(x, y + k, art, if k < 4 { head } else { stem });
+            self.art(x + STICK_COLS + 1, y + k, logo, gradient);
         }
-        if area.height > 7 {
-            self.parts(
-                text_x,
-                y + 7,
-                end - text_x,
-                &[Part::new(TAGLINE, Role::Text)],
-            );
-        }
-        for (k, hint) in (9..area.height.min(12)).zip(hints) {
+        self.parts(
+            text_x,
+            y + 7,
+            end - text_x,
+            &[Part::new(TAGLINE, Role::Text)],
+        );
+        for (k, hint) in (9..).zip(hints) {
             self.hint(text_x, y + k, end - text_x, hint);
         }
     }
