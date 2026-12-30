@@ -834,14 +834,9 @@ fn print_new(
     printed: &mut Option<EntryId>,
     lines: &mut Lines,
 ) -> Result<(), TermError> {
-    let Some(last) = conv.last() else {
-        return Ok(());
-    };
     let mut at = match *printed {
-        Some(p) if p >= last => return Ok(()),
         Some(p) if conv.has(p) => conv.next(p),
-        Some(_) => conv.first(),
-        None => conv.first(),
+        _ => conv.first(),
     };
     while let Some(id) = at {
         if conv.kind(id) != Some(EntryKind::Request) {
@@ -850,7 +845,7 @@ fn print_new(
         }
         conv.seen(id, id);
         *printed = Some(id);
-        at = conv.next(id).filter(|next| *next <= last);
+        at = conv.next(id);
     }
     Ok(())
 }
@@ -2447,6 +2442,39 @@ mod tests {
             "{out}"
         );
         assert_eq!(fake.calls().iter().filter(|c| **c == "stop_all").count(), 1);
+    }
+
+    #[test]
+    fn line_mode_prints_each_entry_once_and_resumes_at_the_oldest_after_a_drop() {
+        let mut io = pipes("");
+        let mut lines = io.lines();
+        let mut conv = Conversation::new(64 * 2, 64);
+        let mut printed = None;
+        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        assert_eq!(printed, None);
+        conv.push(EntryKind::Notice, "one").unwrap();
+        conv.push(EntryKind::Request, "mine").unwrap();
+        conv.push(EntryKind::Notice, "two").unwrap();
+        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        let three = conv.push(EntryKind::Notice, "three").unwrap();
+        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        assert_eq!(printed, Some(three));
+        conv.push(EntryKind::Notice, &"a".repeat(60)).unwrap();
+        let b = conv.push(EntryKind::Notice, &"b".repeat(100)).unwrap();
+        assert_eq!(
+            conv.first(),
+            Some(b),
+            "the printed entry and the next are gone"
+        );
+        print_new(&mut conv, &mut printed, &mut lines).unwrap();
+        drop(lines);
+        assert_eq!(
+            io.output(),
+            format!("one\ntwo\nthree\n{}\n", "b".repeat(100))
+        );
+        assert_eq!(printed, Some(b));
+        assert_eq!(conv.is_seen(b), Some(true));
     }
 
     #[test]
