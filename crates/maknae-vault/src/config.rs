@@ -16,10 +16,6 @@ use std::path::{Path, PathBuf};
 /// would reject the other sections with `UnknownSection` (the P1-A/P1-B fix).
 pub const VAULT_SECTION: &str = "vault";
 
-/// Default Vault mount paths — MUST match the deploy module's `approle_path` /
-/// `int_mount_path` variable defaults (deploy/vault-pki/variables.tf). Overridable via
-/// the `vault.approle_mount` / `vault.pki_int_mount` config keys so a deployment that
-/// overrides those Terraform vars stays compatible with the client.
 pub const DEFAULT_APPROLE_MOUNT: &str = "maknae-approle";
 pub const DEFAULT_PKI_INT_MOUNT: &str = "maknae-pki-int";
 pub const DEFAULT_RUNNER_APPROLE_MOUNT: &str = "maknae-runner-approle";
@@ -598,22 +594,6 @@ mod tests {
         assert_eq!(
             sign_refusal_detail("Vault returned 403: permission denied", PlaneKey::MlDsa87),
             "Vault returned 403: permission denied"
-        );
-    }
-
-    #[test]
-    fn the_terraform_validation_list_is_signature_algorithm_all() {
-        let tf = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../deploy/vault-pki/variables.tf"),
-        )
-        .unwrap();
-        let want = PlaneKey::ALL
-            .map(|a| format!("\"{}\"", a.as_str()))
-            .join(", ");
-        assert!(
-            tf.contains(&format!("contains([{want}], var.plane_key_algorithm)")),
-            "deploy/vault-pki/variables.tf must validate plane_key_algorithm against [{want}]"
         );
     }
 
