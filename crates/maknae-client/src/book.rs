@@ -1397,15 +1397,55 @@ mod tests {
         run
     }
 
-    #[test]
-    fn a_report_is_not_acknowledged_against_a_store_that_never_held_it() {
-        let mut conv = Conversation::new(1 << 16, 64);
+    fn placed_in(conv: &mut Conversation) -> Book {
         let mut book = Book::new(Standing::Enrolled, false);
-        book.next_op(0, &conv).unwrap();
-        book.done(reports(vec![report(1, 7, "done", None)]), 0, &mut conv);
-        let other = Conversation::new(1 << 16, 64);
-        assert!(!conv.is_empty() && other.is_empty());
+        book.next_op(0, conv).unwrap();
+        book.done(reports(vec![report(1, 7, "done", None)]), 0, conv);
+        assert!(conv.last().is_some());
+        book
+    }
+
+    #[test]
+    fn a_report_is_not_acknowledged_against_an_empty_store() {
+        let mut conv = Conversation::new(1 << 16, 64);
+        let book = placed_in(&mut conv);
+        assert_eq!(book.ack_upto(&Conversation::new(1 << 16, 64)), None);
+    }
+
+    #[test]
+    fn a_report_is_not_acknowledged_by_an_entry_seen_in_another_store() {
+        let mut conv = Conversation::new(1 << 16, 64);
+        let book = placed_in(&mut conv);
+        let mut other = Conversation::new(1 << 16, 64);
+        let id = other.push_note("unrelated").unwrap();
+        other.seen(id, id);
         assert_eq!(book.ack_upto(&other), None);
+        conv.seen(conv.first().unwrap(), conv.last().unwrap());
+        assert_eq!(book.ack_upto(&conv), Some(7));
+    }
+
+    #[test]
+    fn a_report_is_not_acknowledged_by_an_entry_dropped_from_another_store() {
+        let mut conv = Conversation::new(1 << 16, 64);
+        let book = placed_in(&mut conv);
+        let mut other = Conversation::new(2 * 64, 64);
+        for _ in 0..4 {
+            other.push_note(&"a".repeat(64)).unwrap();
+        }
+        assert!(other.dropped_earlier());
+        assert_eq!(book.ack_upto(&other), None);
+    }
+
+    #[test]
+    fn seeing_an_entry_of_another_store_does_not_acknowledge_a_report() {
+        let mut conv = Conversation::new(1 << 16, 64);
+        let book = placed_in(&mut conv);
+        let mut other = Conversation::new(1 << 16, 64);
+        let id = other.push_note("unrelated").unwrap();
+        conv.seen(id, id);
+        conv.seen(conv.first().unwrap(), id);
+        conv.seen(id, conv.last().unwrap());
+        assert_eq!(book.ack_upto(&conv), None);
     }
 
     #[test]

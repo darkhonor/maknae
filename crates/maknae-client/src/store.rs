@@ -1,6 +1,7 @@
 use crate::notice::Notice;
 use crate::{Escaper, FixedText, Flow, Full};
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicU64, Ordering};
 use maknae_proto::TaskClose;
 
 pub const BLOCK_BYTES: usize = 64 * 1024;
@@ -8,6 +9,8 @@ pub const BLOCK_BYTES: usize = 64 * 1024;
 pub const NOTICE_BYTES: usize = 64;
 /// How many times a maximal prompt the cap holds for each of a report and a request.
 pub const CAP_FACTOR: usize = 8;
+/// Numbers the conversations; 0 is the dropped notice's.
+static STORES: AtomicU64 = AtomicU64::new(1);
 const CHAR_BYTES_MAX: usize = char::MAX.len_utf8();
 
 /// The conversation cap for a host whose prompts are at most `prompt_ceiling`
@@ -72,15 +75,19 @@ fn split(
     Ok(())
 }
 
+/// An entry of one [`Conversation`]; no other conversation has it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct EntryId(u64);
+pub struct EntryId {
+    store: u64,
+    n: u64,
+}
 
 impl EntryId {
     /// The `earlier output dropped` line, shown above the oldest entry.
-    pub const DROPPED_NOTICE: EntryId = EntryId(0);
+    pub const DROPPED_NOTICE: EntryId = EntryId { store: 0, n: 0 };
 
     pub fn get(self) -> u64 {
-        self.0
+        self.n
     }
 }
 
@@ -129,6 +136,7 @@ struct Entry {
 /// The conversation's text as it was said, in fixed-size zeroizing blocks
 /// allocated as content arrives. Dropping it wipes every block.
 pub struct Conversation {
+    store: u64,
     blocks: VecDeque<FixedText>,
     base: u64,
     block_bytes: usize,
@@ -154,6 +162,7 @@ impl Conversation {
     pub fn new(cap_bytes: usize, block_bytes: usize) -> Self {
         let block_bytes = block_bytes.max(CHAR_BYTES_MAX);
         Self {
+            store: STORES.fetch_add(1, Ordering::Relaxed),
             blocks: VecDeque::new(),
             base: 0,
             block_bytes,
@@ -213,7 +222,7 @@ impl Conversation {
         let drop = self.plan(|all_dropped| if all_dropped { fresh } else { with_tail })?;
         self.drop_oldest(drop);
 
-        let id = EntryId(self.next_id);
+        let id = self.id(self.next_id);
         let mut start = None;
         let (room, block_bytes) = (self.tail_room(), self.block_bytes);
         split(content, room, block_bytes, |fresh, run| {
@@ -242,17 +251,24 @@ impl Conversation {
         Ok(id)
     }
 
+    fn id(&self, n: u64) -> EntryId {
+        EntryId {
+            store: self.store,
+            n,
+        }
+    }
+
     /// Marks the entries from `first` to `last` seen; a range that holds no
     /// entry marks nothing.
     pub fn seen(&mut self, first: EntryId, last: EntryId) {
         let Some(oldest) = self.first() else {
             return;
         };
-        if last.0 < oldest.0 {
+        if first.store != self.store || last.store != self.store || last.n < oldest.n {
             return;
         }
-        let from = first.0.saturating_sub(oldest.0);
-        let to = last.0 - oldest.0;
+        let from = first.n.saturating_sub(oldest.n);
+        let to = last.n - oldest.n;
         for at in from..=to {
             match usize::try_from(at)
                 .ok()
@@ -346,11 +362,19 @@ impl Conversation {
     }
 
     pub fn next(&self, id: EntryId) -> Option<EntryId> {
-        self.entry(EntryId(id.0.checked_add(1)?)).map(|e| e.id)
+        self.entry(EntryId {
+            n: id.n.checked_add(1)?,
+            ..id
+        })
+        .map(|e| e.id)
     }
 
     pub fn prev(&self, id: EntryId) -> Option<EntryId> {
-        self.entry(EntryId(id.0.checked_sub(1)?)).map(|e| e.id)
+        self.entry(EntryId {
+            n: id.n.checked_sub(1)?,
+            ..id
+        })
+        .map(|e| e.id)
     }
 
     pub fn has(&self, id: EntryId) -> bool {
@@ -368,7 +392,8 @@ impl Conversation {
     /// Whether the entry was seen. One no longer held was, because an unseen
     /// report or close is never dropped; one this store never gave out was not.
     pub(crate) fn was_seen(&self, id: EntryId) -> bool {
-        self.is_seen(id).unwrap_or(id.0 < self.next_id)
+        self.is_seen(id)
+            .unwrap_or(id.store == self.store && id.n < self.next_id)
     }
 
     /// The bytes of the entry's text; none for an id no entry has.
@@ -413,9 +438,12 @@ impl Conversation {
     }
 
     fn entry(&self, id: EntryId) -> Option<&Entry> {
-        let first = self.entries.front()?.id.0;
+        let first = self.entries.front()?.id;
+        if id.store != self.store {
+            return None;
+        }
         self.entries
-            .get(usize::try_from(id.0.checked_sub(first)?).ok()?)
+            .get(usize::try_from(id.n.checked_sub(first.n)?).ok()?)
     }
 
     /// Entries after `id` not yet seen.
@@ -466,6 +494,16 @@ mod tests {
     }
 
     #[test]
+    fn an_id_not_yet_given_out_was_not_seen() {
+        let mut c = Conversation::new(1 << 10, 64);
+        assert!(!c.was_seen(c.id(1)));
+        let id = c.push_note("a").unwrap();
+        c.seen(id, id);
+        assert!(c.was_seen(id));
+        assert!(!c.was_seen(c.id(id.n + 1)));
+    }
+
+    #[test]
     fn the_cap_holds_a_maximal_report_and_a_maximal_request_at_the_worst_expansion() {
         let ceiling = 16_777_216;
         let cap = conversation_cap(ceiling);
@@ -499,11 +537,11 @@ mod tests {
     fn small_entries_share_a_block_and_a_large_one_spans_blocks_without_splitting_a_piece() {
         let mut c = Conversation::new(64 * 8, 64);
         assert!(!c.has(EntryId::DROPPED_NOTICE));
-        assert!(!c.has(EntryId(1)));
+        assert!(!c.has(c.id(1)));
         let a = c.push_request(None, "hello").unwrap();
         assert!(!c.is_empty());
         assert!(c.has(a));
-        assert!(!c.has(EntryId(a.0 + 1)));
+        assert!(!c.has(c.id(a.n + 1)));
         assert_eq!(
             format!("{c:?}"),
             "Conversation { entries: 1, blocks: 1, max_blocks: 8 }"
@@ -643,7 +681,7 @@ mod tests {
         c.seen(ids[1], ids[2]);
         let seen: Vec<bool> = ids.iter().map(|&i| c.is_seen(i).unwrap()).collect();
         assert_eq!(seen, [false, true, true, false]);
-        c.seen(EntryId(90), EntryId(99));
+        c.seen(c.id(90), c.id(99));
     }
 
     #[test]
@@ -660,8 +698,8 @@ mod tests {
         assert_eq!(c.text_len(id), 11);
         assert!(pieces(&c, id, 11).is_empty());
         assert!(pieces(&c, id, 12).is_empty());
-        assert!(pieces(&c, EntryId(id.0 + 1), 0).is_empty());
-        assert_eq!(c.text_len(EntryId(id.0 + 1)), 0);
+        assert!(pieces(&c, c.id(id.n + 1), 0).is_empty());
+        assert_eq!(c.text_len(c.id(id.n + 1)), 0);
     }
 
     #[test]
@@ -690,7 +728,7 @@ mod tests {
         assert!(unseen(&c));
         c.seen(gone, gone);
         assert!(unseen(&c));
-        c.seen(EntryId(ids[2].0 + 1), EntryId(ids[2].0 + 9));
+        c.seen(c.id(ids[2].n + 1), c.id(ids[2].n + 9));
         assert!(unseen(&c));
         c.seen(gone, ids[0]);
         assert_eq!(c.is_seen(ids[0]), Some(true));
