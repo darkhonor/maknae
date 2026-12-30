@@ -1688,7 +1688,7 @@ fn cert_revoke_verb(serial: &str) -> Result<Verb, String> {
 fn revoked_line(serial: &[u8], until: u64) -> String {
     let hex: String = serial.iter().map(|b| format!("{b:02x}")).collect();
     format!(
-        "serial {hex} is revoked; its certificate ends by {until} (Unix time), and the serial stays listed until {} hours after that",
+        "serial {hex} is revoked; its certificate ends by {until} (Unix time), and the serial stays listed until {} hours after that. The kernel replaces its own; any other component stays cut off until it is restarted",
         maknae_proto::CERT_REVOKED_KEPT_SECS / 3_600
     )
 }
@@ -6290,7 +6290,7 @@ mod tests {
         assert_eq!(answer(1_900_000_000), Ok(()));
         assert_eq!(
             revoked_line(&[0x0a, 0xff], 1_900_000_000),
-            "serial 0aff is revoked; its certificate ends by 1900000000 (Unix time), and the serial stays listed until 72 hours after that"
+            "serial 0aff is revoked; its certificate ends by 1900000000 (Unix time), and the serial stays listed until 72 hours after that. The kernel replaces its own; any other component stays cut off until it is restarted"
         );
         assert_eq!(
             print_payload_for_verb(verb, Payload::Pong),
