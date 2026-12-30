@@ -59,9 +59,7 @@ pub const RECEIVED_AHEAD_MAX: u64 = 1 << 32;
 pub const ACKED_RUNS_MAX: usize = 256;
 /// Readings of the facts tried while a reload keeps replacing the view.
 const READINGS: usize = 4;
-/// How long past its end a revoked serial is kept, so a clock that is ahead erases no live
-/// revocation: the longest a leaf lives, in seconds.
-pub(crate) const REVOKED_KEPT_SECS: u64 = 259_200;
+pub(crate) const REVOKED_KEPT_SECS: u64 = maknae_proto::CERT_REVOKED_KEPT_SECS;
 const SAVE_RETRY_FIRST: Duration = maknae_proto::CONTROL_POLL_EVERY;
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(300);
 

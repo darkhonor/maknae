@@ -1670,14 +1670,10 @@ fn cert_revoke_verb(serial: &str) -> Result<Verb, String> {
             maknae_proto::CERT_SERIAL_MAX_BYTES
         )
     };
-    if digits.is_empty()
-        || !digits.len().is_multiple_of(2)
-        || digits.len() > 2 * maknae_proto::CERT_SERIAL_MAX_BYTES
-        || !digits.iter().all(u8::is_ascii_hexdigit)
-    {
+    if !digits.len().is_multiple_of(2) || !digits.iter().all(u8::is_ascii_hexdigit) {
         return Err(refused());
     }
-    let serial = digits
+    let bytes = digits
         .chunks(2)
         .map(|pair| {
             std::str::from_utf8(pair)
@@ -1686,16 +1682,22 @@ fn cert_revoke_verb(serial: &str) -> Result<Verb, String> {
         })
         .collect::<Option<Vec<u8>>>()
         .ok_or_else(refused)?;
-    Ok(Verb::CertRevoke { serial })
+    let serial = maknae_proto::cert_serial(&bytes).ok_or_else(refused)?;
+    Ok(Verb::CertRevoke {
+        serial: serial.to_vec(),
+    })
 }
 
 fn revoked_line(serial: &[u8], until: u64) -> String {
     let hex: String = serial.iter().map(|b| format!("{b:02x}")).collect();
-    format!("serial {hex} is revoked; it is listed until {until} (Unix time)")
+    format!(
+        "serial {hex} is revoked; its certificate ends by {until} (Unix time), and the serial stays listed until {} hours after that",
+        maknae_proto::CERT_REVOKED_KEPT_SECS / 3_600
+    )
 }
 
-/// Writes the root certificate's public copy in `dir`, once it is held to `owner` and read as
-/// a certificate.
+/// Writes, as PEM, the root certificate read from its public copy in `dir`, once the copy and
+/// `dir` are held to `owner`.
 fn ca_show(dir: &Path, owner: u32, out: &mut impl std::io::Write) -> Result<(), String> {
     let name = Path::new(maknae_vault::ROOT_CA_FILE);
     let refused = |e: &dyn std::fmt::Display| format!("maknae: {}: {e}", dir.join(name).display());
@@ -1722,8 +1724,9 @@ fn ca_show(dir: &Path, owner: u32, out: &mut impl std::io::Write) -> Result<(), 
         )
         .map_err(|e| refused(&e))?
         .value;
-    maknae_vault::certificate_der_from_pem(&pem).map_err(|e| refused(&e))?;
-    out.write_all(&pem).map_err(|e| format!("maknae: {e}"))
+    let der = maknae_vault::certificate_der_from_pem(&pem).map_err(|e| refused(&e))?;
+    out.write_all(maknae_vault::certificate_pem(&der).as_bytes())
+        .map_err(|e| format!("maknae: {e}"))
 }
 
 fn ca_show_exit() -> ExitCode {
@@ -6254,6 +6257,8 @@ mod tests {
             "0x0f",
             "ab cd",
             "\u{e9}\u{e9}",
+            "00",
+            "0000",
             over.as_str(),
         ] {
             let mut err = Vec::new();
@@ -6274,7 +6279,13 @@ mod tests {
                 serial: maknae_proto::Bytes::new(vec![0x0a, 0xff].into())
             }
         );
-        let longest = "0123456789abcdefABCD".repeat(2);
+        assert_eq!(
+            cert_revoke_verb("00000aff").map(maknae_proto::Verb::from),
+            Ok(maknae_proto::Verb::AdminCertRevoke {
+                serial: maknae_proto::Bytes::new(vec![0x0a, 0xff].into())
+            })
+        );
+        let longest = format!("00{}", "0123456789abcdefABCD".repeat(2));
         assert_eq!(
             cert_revoke_verb(&longest).map(maknae_proto::Verb::from),
             Ok(maknae_proto::Verb::AdminCertRevoke {
@@ -6296,7 +6307,7 @@ mod tests {
         assert_eq!(answer(1_900_000_000), Ok(()));
         assert_eq!(
             revoked_line(&[0x0a, 0xff], 1_900_000_000),
-            "serial 0aff is revoked; it is listed until 1900000000 (Unix time)"
+            "serial 0aff is revoked; its certificate ends by 1900000000 (Unix time), and the serial stays listed until 72 hours after that"
         );
         assert_eq!(
             print_payload_for_verb(verb, Payload::Pong),
@@ -6324,6 +6335,12 @@ mod tests {
         std::fs::write(&file, root.pem()).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(shown(me).unwrap(), root.pem().as_bytes());
+        std::fs::write(&file, format!("{}trailing bytes\n", root.pem())).unwrap();
+        assert_eq!(
+            shown(me).unwrap(),
+            root.pem().as_bytes(),
+            "the certificate that was checked, not the file's bytes"
+        );
         assert!(
             shown(me + 1).is_err(),
             "a file another account owns is refused"

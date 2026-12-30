@@ -74,7 +74,7 @@
        to the chain, two-sided within 10 s, by the same kernel test that reads
        maknaed.service. -->
   <key>ExitTimeOut</key>
-  <integer>907</integer>
+  <integer>857</integer>
   <key>RunAtLoad</key>
   <true/>
 

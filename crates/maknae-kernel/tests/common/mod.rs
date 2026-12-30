@@ -1565,8 +1565,11 @@ impl maknae_kernel::CertOps for NoBaseline {
         _: u32,
     ) -> maknae_kernel::BoxFuture<'a, maknae_kernel::RevokeAnswer> {
         Box::pin(async {
-            maknae_kernel::RevokeAnswer::Unsaved {
-                why: "no revocation service".into(),
+            maknae_kernel::RevokeAnswer {
+                until: 0,
+                unsaved: Some("no revocation service".into()),
+                unlisted: Some("no revocation service".into()),
+                unrenewed: None,
             }
         })
     }
@@ -1715,8 +1718,11 @@ impl maknae_kernel::CertOps for ScriptedContainment {
         _: u32,
     ) -> maknae_kernel::BoxFuture<'a, maknae_kernel::RevokeAnswer> {
         Box::pin(async {
-            maknae_kernel::RevokeAnswer::Unsaved {
-                why: "no revocation service".into(),
+            maknae_kernel::RevokeAnswer {
+                until: 0,
+                unsaved: Some("no revocation service".into()),
+                unlisted: Some("no revocation service".into()),
+                unrenewed: None,
             }
         })
     }

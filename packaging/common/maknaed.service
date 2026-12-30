@@ -40,7 +40,7 @@ ExecReload=/usr/bin/kill -HUP $MAINPID
 # the diagnostics flush 1 s = 907 s. A SIGKILL inside that revoke leaves a live token until its TTL. At the
 # DEFAULTS the same chain is 5 + 5 + 1 + 341 + 1 + 5 + 60 + 3 + 1 = 422 s, and a stop with
 # nothing in flight exits in milliseconds.
-TimeoutStopSec=907
+TimeoutStopSec=857
 # #874: a ToolRun's credentials are locked in RAM until the runner takes them, at most
 # relay_max_launches (32 by default) at once, each at most 18 values of two 64 KiB pages.
 LimitMEMLOCK=80M
