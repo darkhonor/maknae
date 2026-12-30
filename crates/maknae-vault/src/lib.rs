@@ -96,7 +96,7 @@ pub use issue::{
     identity_key_credential, identity_key_from_hex, identity_public_from_hex,
     identity_registry_file, next_leaf_wait, proof_bytes, read_agent_identity_key,
     read_identity_key, runner_identity_key_credential, verify_proof, IdentityKey, LeafSource,
-    SocketIssuer, BINDING_LEN, IDENTITY_REGISTRY_DIR, LEAF_WAIT_FIRST, LEAF_WAIT_MAX,
+    SocketIssuer, BINDING_LEN, IDENTITY_REGISTRY_DIR, ISSUE_WITHIN, LEAF_WAIT_FIRST, LEAF_WAIT_MAX,
 };
 pub use issuer_key_io::read_issuer_key;
 #[cfg(target_os = "macos")]

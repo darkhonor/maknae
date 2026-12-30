@@ -1190,15 +1190,15 @@ why = "calls maknae_crypto::tls::CertificateKey::generate (non-deterministic key
 
 [[t3]]
 path = "crates/maknae-vault/src/auth.rs"
-why = "AppRole login (standing SecretID) — live-Vault I/O; exercised by the gated live-smoke, mutation-excluded"
+why = "AppRole login (standing SecretID) — live-Vault I/O; exercised through SecretsLogin against the in-process stub Vault, mutation-excluded"
 
 [[t3]]
 path = "crates/maknae-vault/src/client.rs"
-why = "PlaneClient mint/rotate over the kernel's issue socket — keygen and socket orchestration; exercised against the test issuer, mutation-excluded"
+why = "PlaneClient mint/rotate over the kernel's issue socket — keygen and socket orchestration; exercised against the test issuer"
 
 [[t3]]
 path = "crates/maknae-vault/src/secrets_login.rs"
-why = "SecretsLogin — the agent's AppRole login, renewal, re-login and revoke-self, network I/O; exercised against the in-process stub Vault, mutation-excluded like client.rs"
+why = "SecretsLogin — the agent's AppRole login, renewal, re-login and revoke-self, network I/O; exercised against the in-process stub Vault"
 
 [[t3]]
 path = "crates/maknae-vault/src/http.rs"

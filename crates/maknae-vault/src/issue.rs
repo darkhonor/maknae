@@ -23,7 +23,7 @@ const KEY: PlaneKey = PlaneKey::MlDsa87;
 const PUBLIC_KEY_BYTES: usize = 2_592;
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const MAX_IDENTITY_KEY_BYTES: usize = 512;
-const ISSUE_WITHIN: Duration = Duration::from_secs(30);
+pub const ISSUE_WITHIN: Duration = Duration::from_secs(30);
 
 pub const LEAF_WAIT_FIRST: Duration = Duration::from_secs(1);
 pub const LEAF_WAIT_MAX: Duration = Duration::from_secs(60);

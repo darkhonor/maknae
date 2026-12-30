@@ -160,7 +160,11 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
 }
 
 /// A supervisor holds its credential across at most one request to the kernel or Vault.
-pub const LEAF_STOP_WAIT: Duration = maknae_vault::PLANE_HTTP_TIMEOUT;
+pub const LEAF_STOP_WAIT: Duration =
+    match maknae_vault::ISSUE_WITHIN.as_nanos() >= maknae_vault::PLANE_HTTP_TIMEOUT.as_nanos() {
+        true => maknae_vault::ISSUE_WITHIN,
+        false => maknae_vault::PLANE_HTTP_TIMEOUT,
+    };
 
 /// Something the daemon holds and keeps current: its plane leaf, or its Vault login.
 pub trait Credential: Send + Sync + 'static {
@@ -275,8 +279,8 @@ async fn reap(keeper: &mut tokio::task::JoinHandle<()>) {
 }
 
 /// Keeps the Vault login from the start, independently of the leaf. Once the leaf is
-/// held, keeps it and runs `serve`; nothing is served before. A stop before the leaf
-/// is held ends the wait. Then, whatever `serve` returned, reaps both supervisors,
+/// held, keeps it and runs `serve`; nothing is served before. A stop before the start
+/// obtains nothing; one before the leaf is held ends the wait. Then, whatever `serve` returned, reaps both supervisors,
 /// retires the leaf and revokes the login within `PLANE_SHUTDOWN_BOUND`.
 pub async fn run_held<L, S, F>(
     leaf: Arc<L>,
@@ -289,6 +293,9 @@ where
     S: Credential,
     F: Future<Output = Result<(), String>>,
 {
+    if *stop.borrow() {
+        return Ok(());
+    }
     let (done, rx) = watch::channel(false);
     let mut secrets = tokio::spawn(keep(Arc::clone(&login), rx.clone(), false));
     let mut leaves = None;
@@ -697,6 +704,35 @@ mod tests {
         assert_eq!(login.obtained.load(Ordering::SeqCst), 1);
         assert_eq!(*leaf.released_with_running.lock().unwrap(), [0]);
         assert_eq!(*login.released_with_running.lock().unwrap(), [0]);
+    }
+
+    #[test]
+    fn a_supervisor_is_waited_for_across_its_longest_request() {
+        assert!(LEAF_STOP_WAIT >= maknae_vault::ISSUE_WITHIN);
+        assert!(LEAF_STOP_WAIT >= maknae_vault::PLANE_HTTP_TIMEOUT);
+        assert!(
+            LEAF_STOP_WAIT == maknae_vault::ISSUE_WITHIN
+                || LEAF_STOP_WAIT == maknae_vault::PLANE_HTTP_TIMEOUT
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_start_obtains_and_releases_nothing() {
+        let (leaf, login) = pair();
+        let (tx, rx) = crate::shutdown::stop_signal();
+        tx.send(true).unwrap();
+        let mut served = false;
+        let ran = run_held(Arc::clone(&leaf), Arc::clone(&login), &rx, async {
+            served = true;
+            Ok(())
+        })
+        .await;
+        assert_eq!(ran, Ok(()));
+        assert!(!served);
+        assert_eq!(login.obtained.load(Ordering::SeqCst), 0);
+        assert_eq!(leaf.obtained.load(Ordering::SeqCst), 0);
+        assert!(login.released_with_running.lock().unwrap().is_empty());
+        assert!(leaf.released_with_running.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
