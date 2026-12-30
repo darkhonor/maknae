@@ -1,0 +1,66 @@
+{
+  "rule": "unread-reports-are-kept",
+  "standing": "enrolled",
+  "announce": false,
+  "cap": 64,
+  "block": 64,
+  "steps": [
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [{"kernel_task": 71, "cursor": 1, "close": null, "text": "first report: the logs are clean"}, {"kernel_task": 72, "cursor": 2, "close": null, "text": "second report: the config is wrong"}], "next": null}}},
+    {"op": "list_all"},
+    {"answer": {"tasks": []}},
+    {"expect": {
+      "entries": [
+        {"body": {"report": {"task": 1, "away": true}}, "text": "first report: the logs are clean", "seen": false}
+      ],
+      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 1, "link": "connected"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": "none"},
+    {"expect": {
+      "entries": [
+        {"body": {"report": {"task": 1, "away": true}}, "text": "first report: the logs are clean", "seen": false}
+      ],
+      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 1, "link": "connected"
+    }},
+    {"seen": {"first_entry": 1, "last_entry": 1}},
+    {"tick": {"ms": 1000}},
+    {"expect": {
+      "entries": [
+        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": false}
+      ],
+      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"op": {"collect": {"after": 1}}},
+    {"answer": {"reports": {"entries": [{"kernel_task": 72, "cursor": 2, "close": null, "text": "second report: the config is wrong"}, {"kernel_task": 73, "cursor": 3, "close": null, "text": "ok"}], "next": null}}},
+    {"expect": {
+      "entries": [
+        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": false},
+        {"body": {"report": {"task": 3, "away": false}}, "text": "ok", "seen": false}
+      ],
+      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"seen": {"first_entry": 2, "last_entry": 2}},
+    {"tick": {"ms": 5000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [{"kernel_task": 72, "cursor": 2, "close": null, "text": "second report: the config is wrong"}, {"kernel_task": 73, "cursor": 3, "close": null, "text": "ok"}], "next": null}}},
+    {"expect": {
+      "entries": [
+        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": false},
+        {"body": {"report": {"task": 3, "away": false}}, "text": "ok", "seen": true}
+      ],
+      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"seen": {"first_entry": 1, "last_entry": 1}},
+    {"tick": {"ms": 5000}},
+    {"op": {"collect": {"after": 3}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"expect": {
+      "entries": [
+        {"body": {"report": {"task": 2, "away": true}}, "text": "second report: the config is wrong", "seen": true},
+        {"body": {"report": {"task": 3, "away": false}}, "text": "ok", "seen": true}
+      ],
+      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }}
+  ]
+}

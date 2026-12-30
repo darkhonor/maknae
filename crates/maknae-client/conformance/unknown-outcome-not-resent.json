@@ -1,0 +1,204 @@
+{
+  "rule": "unknown-outcome-not-resent",
+  "standing": "enrolled",
+  "announce": false,
+  "cap": 1048576,
+  "block": 4096,
+  "steps": [
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": "list_all"},
+    {"answer": {"tasks": []}},
+    {"act": {"submit": {"text": "first request"}}},
+    {"op": {"submit": {"text": "first request"}}},
+    {"fail": {"refused": {"outcome_unknown": true}}},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 1, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": null}}},
+    {"answer": {"page": {"entries": [], "next": null}}},
+    {"op": "none"},
+    {"act": {"submit": {"text": "second request"}}},
+    {"op": {"submit": {"text": "second request"}}},
+    {"fail": {"unreachable": {"maybe_sent": true}}},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 2, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "unreachable"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": null}}},
+    {"answer": {"page": {"entries": [], "next": null}}},
+    {"op": "none"},
+    {"act": "stop_all"},
+    {"op": "stop_all"},
+    {"fail": {"refused": {"outcome_unknown": true}}},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "stop_all"}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 3, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": null}}},
+    {"answer": {"page": {"entries": [], "next": null}}},
+    {"op": "none"},
+    {"act": {"submit": {"text": "third request"}}},
+    {"op": {"submit": {"text": "third request"}}},
+    {"fail": "unreadable"},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "stop_all"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "third request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 4, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "unreadable"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": null}}},
+    {"answer": {"page": {"entries": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}], "next": null}}},
+    {"op": "none"},
+    {"act": {"add": {"task": 1, "text": "and the config"}}},
+    {"op": {"add": {"kernel_task": 71, "text": "and the config"}}},
+    {"fail": {"refused": {"outcome_unknown": true}}},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "stop_all"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "third request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": 1}}, "text": "and the config", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"add": {"task": 1}}}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 5, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": 0}}},
+    {"answer": {"page": {"entries": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}], "next": null}}},
+    {"op": "none"},
+    {"act": {"stop": {"task": 1}}},
+    {"op": {"stop": {"kernel_task": 71}}},
+    {"fail": {"refused": {"outcome_unknown": true}}},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "stop_all"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "third request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": 1}}, "text": "and the config", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"add": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"stop": {"task": 1}}}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 6, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": 0}}},
+    {"answer": {"page": {"entries": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}], "next": null}}},
+    {"op": "none"},
+    {"act": {"drop": {"task": 1}}},
+    {"op": {"drop": {"kernel_task": 71}}},
+    {"fail": {"refused": {"outcome_unknown": true}}},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "stop_all"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "third request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": 1}}, "text": "and the config", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"add": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"stop": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"drop": {"task": 1}}}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 7, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": 0}}},
+    {"answer": {"page": {"entries": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}], "next": null}}},
+    {"op": "none"},
+    {"act": {"submit": {"text": "never left"}}},
+    {"op": {"submit": {"text": "never left"}}},
+    {"fail": {"unreachable": {"maybe_sent": false}}},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "stop_all"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "third request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": 1}}, "text": "and the config", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"add": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"stop": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"drop": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "never left", "seen": false},
+        {"body": {"notice": {"not_sent": {"sent": "submit", "cause": "unreachable"}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 8, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "unreachable"
+    }},
+    {"tick": {"ms": 60000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": {"poll": {"after": 0}}},
+    {"answer": {"page": {"entries": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}], "next": null}}},
+    {"op": "none"},
+    {"expect": {
+      "entries": [
+        {"body": {"request": {"add_to": null}}, "text": "first request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "second request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "stop_all"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "third request", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": "submit"}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": 1}}, "text": "and the config", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"add": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"stop": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"notice": {"outcome_unknown": {"sent": {"drop": {"task": 1}}}}}, "text": "", "seen": false},
+        {"body": {"request": {"add_to": null}}, "text": "never left", "seen": false},
+        {"body": {"notice": {"not_sent": {"sent": "submit", "cause": "unreachable"}}}, "text": "", "seen": false}
+      ],
+      "not_taken": 8, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }}
+  ]
+}

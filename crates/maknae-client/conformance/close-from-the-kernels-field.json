@@ -1,0 +1,23 @@
+{
+  "rule": "close-from-the-kernels-field",
+  "standing": "enrolled",
+  "announce": false,
+  "cap": 1048576,
+  "block": 4096,
+  "steps": [
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [], "next": null}}},
+    {"op": "list_all"},
+    {"answer": {"tasks": [{"kernel_task": 71, "cursor": 1, "state": "working", "close": null}, {"kernel_task": 72, "cursor": 2, "state": "working", "close": null}]}},
+    {"tick": {"ms": 2000}},
+    {"op": {"collect": {"after": null}}},
+    {"answer": {"reports": {"entries": [{"kernel_task": 71, "cursor": 1, "close": "agent_lost", "text": "#1 stopped"}, {"kernel_task": 72, "cursor": 2, "close": "stopped", "text": "#2 dropped\n#2 agent_lost"}], "next": null}}},
+    {"expect": {
+      "entries": [
+        {"body": {"closed": {"task": 1, "away": false, "close": "agent_lost"}}, "text": "", "seen": false},
+        {"body": {"closed": {"task": 2, "away": false, "close": "stopped"}}, "text": "", "seen": false}
+      ],
+      "not_taken": 0, "unsent": 0, "unanswered": 0, "reports_waiting": 0, "link": "connected"
+    }}
+  ]
+}
