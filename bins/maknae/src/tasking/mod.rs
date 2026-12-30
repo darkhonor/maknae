@@ -1,6 +1,5 @@
-//! The agent session's pure core (#630): the task book, its notices and the
-//! command parser, with the session and the words the terminal shows. The
-//! `maknae` binary supplies the tasker client and the terminal.
+//! The terminal's side of `maknae-client` (#630, ADR-0042): the session through
+//! which the terminal reaches the core's task book, and the words it shows.
 #[cfg(test)]
 mod book_tests;
 pub mod session;

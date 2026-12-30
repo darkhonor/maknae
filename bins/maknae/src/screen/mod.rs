@@ -1,8 +1,7 @@
-//! The session screen (#630). The pure core: key decoding, the line editor, the
-//! conversation's store of entries and its rows, display-width wrapping and the
-//! frame composer. The terminal driver over it: raw mode and the full-screen
-//! modes, signals, the run loop, and the plain-line reader and writer for a
-//! session without a terminal.
+//! The session screen (#630), over `maknae-client`'s conversation: key decoding,
+//! the line editor, rows and which of them were drawn, escaping, wrapping, the
+//! frame composer and the terminal driver, with the plain-line reader and writer
+//! for a session without a terminal.
 pub(crate) mod editor;
 pub(crate) mod escape;
 pub(crate) mod frame;

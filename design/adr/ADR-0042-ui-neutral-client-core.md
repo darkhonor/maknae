@@ -8,13 +8,13 @@
 - **Raised by:** [#883](https://github.com/darkhonor/maknae/issues/883), part of [#882](https://github.com/darkhonor/maknae/issues/882)
 - **Builds on:** [ADR-0006](ADR-0006-client-authentication-model.md) (how a local and a remote person authenticate); [ADR-0026](ADR-0026-memory-hygiene-boundary.md) (secret-class buffers and the residual list); [ADR-0035](ADR-0035-policy-enforcement-points-placement-and-trust-tiers.md) (`maknaed` the sole PDP; a front end is outside the TCB); [ADR-0036](ADR-0036-the-tool-model.md) (the same programs enforce toward the model's tool calls; this record is about what a person sees and does, and changes none of that)
 
-This record chooses an interface, not a UI library. No code implements it yet.
+This record chooses an interface, not a UI library. `crates/maknae-client` is the client core, the full-screen session and line mode in `bins/maknae` are its front ends, and the test cases a re-implementation must pass are in `crates/maknae-client/conformance/`. *(Corrected 2026-12-30, #885: this said no code implements it yet. The interface graph of decision 9 is still not built.)*
 
 ## Context
 
 A person works with an agent through `maknae agent <name>` ([#630](https://github.com/darkhonor/maknae/issues/630)). It has two front ends: a full-screen session, and line mode when stdin or stdout is not a terminal.
 
-**The session logic is tied to the screen.**
+**The session logic is tied to the screen.** *(Noted 2026-12-30, #885: this describes the code before the core existed. `Book` is now in `crates/maknae-client/src/book.rs` and `Conversation` in `crates/maknae-client/src/store.rs`; it stores text unescaped, and the front end tells it what was seen.)*
 
 - `Book` (`crates/maknae-agent/src/tasking/book.rs`) decides what to send and what the person is told. It writes into the screen's `Conversation` and returns the screen's `HeaderLine`.
 - `Conversation` (`screen/blocks.rs`) stores text already escaped for a terminal, and decides that a report was seen from the rows drawn at a width.

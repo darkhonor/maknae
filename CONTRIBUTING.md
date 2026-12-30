@@ -85,7 +85,7 @@ A pull request runs one job per check, in parallel, under one required check, `b
 - `test (1 of 4)` to `test (4 of 4)`: `cargo nextest`, split into four parts;
 - `doctests` and `confine` (the `maknae-confine` sandbox tests).
 
-A documentation-only change skips them all. The macOS tests (job `macos`), the release builds and the package script tests (job `release`) run after a merge to `main`, so CI first builds macOS-only code after the merge. Coverage and security advisories run nightly ([`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)) and block no merge.
+A documentation-only change skips them all. The macOS tests (job `macos`), the release builds and the package script tests (job `release`) run after a merge to `main`, so CI first builds macOS-only code after the merge. Coverage and security advisories run nightly ([`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)), as does a check that the client core, `maknae-client`, compiles for Windows, iOS and Android ([`.github/workflows/client-portability.yml`](.github/workflows/client-portability.yml)); none of these blocks a merge.
 
 For Rust changes, before committing:
 
