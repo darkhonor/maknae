@@ -1430,7 +1430,7 @@ mod tests {
 
     #[test]
     fn every_unbound_subject_and_reason_converts_to_its_namesake() {
-        use crate::tasking::text::untrusted;
+        use crate::tasking::testing::untrusted;
         use maknae_agent::hints as chosen;
         use maknae_client::{Reason, Repo, Subject};
         let repo = |change| {

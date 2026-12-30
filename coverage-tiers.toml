@@ -1030,6 +1030,10 @@ path = "bins/maknae/src/tasking/book_tests.rs"
 why = "#885: maknae-client's task book, tested through Session, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
+path = "bins/maknae/src/tasking/testing.rs"
+why = "#886: two test-only helpers shared by the tests of text.rs, book_tests.rs, escape.rs and agent_session.rs, a #[cfg(test)] module with no production regions"
+
+[[t3]]
 path = "crates/maknae-kernel/src/lib.rs"
 why = "module declarations + re-exports + PRIVILEGED_MARKER; the boot logic is boot.rs (T1)"
 
