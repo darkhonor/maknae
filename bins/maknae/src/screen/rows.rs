@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn a_row_that_starts_inside_an_escape_or_a_tab_resumes_there() {
         let escapes = "a\u{1b}".repeat(400);
-        let tabs = vec!["\u{1b}\t"; 200].join("\n");
+        let tabs = vec!["abc\tde\t"; 200].join("\n");
         for (text, width) in [(escapes, 5), (tabs, 6)] {
             let mut page = Page::new(Conversation::new(1 << 20, 4096));
             let id = page.store.push(EntryKind::Report, &text).unwrap();
