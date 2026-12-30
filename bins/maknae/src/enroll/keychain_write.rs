@@ -283,6 +283,52 @@ pub(crate) async fn agent_secret_present_macos(
         .map_err(|detail| EnrollError::Keychain { op: "find", detail })
 }
 
+/// The agent's identity key, trusted to the Agent Daemon as its SecretID is; `Replace` deletes
+/// the item first, `Add` fails on an existing one.
+#[cfg(target_os = "macos")]
+pub(crate) async fn seal_agent_identity_macos(
+    hex: &str,
+    agent: &maknae_vault::agent_enroll::AgentId,
+    team: &str,
+    write: crate::first_start::KeyWrite,
+) -> Result<(), EnrollError> {
+    use maknae_vault::agent_enroll::AGENT_SIGNING_IDENTIFIER;
+    maknae_vault::identity_key_from_hex(hex).map_err(EnrollError::Vault)?;
+    let (service, account) = maknae_vault::agent_identity_keychain_item(agent);
+    if write == crate::first_start::KeyWrite::Replace {
+        check_install_path(std::path::Path::new(AGENT_BINARY))?;
+        verify_release(AGENT_BINARY, AGENT_SIGNING_IDENTIFIER, team).await?;
+        delete_item(service, &account).await?;
+    }
+    add_verified_item(
+        hex,
+        service,
+        &account,
+        AGENT_BINARY,
+        AGENT_SIGNING_IDENTIFIER,
+        team,
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn delete_agent_identity_macos(
+    agent: &maknae_vault::agent_enroll::AgentId,
+) -> Result<(), EnrollError> {
+    let (service, account) = maknae_vault::agent_identity_keychain_item(agent);
+    delete_item(service, &account).await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn agent_identity_present_macos(
+    agent: &maknae_vault::agent_enroll::AgentId,
+) -> Result<bool, EnrollError> {
+    let (service, account) = maknae_vault::agent_identity_keychain_item(agent);
+    let out = run(Program::Security, &find_args(service, &account)).await?;
+    classify_find(out.status.code(), &String::from_utf8_lossy(&out.stdout))
+        .map_err(|detail| EnrollError::Keychain { op: "find", detail })
+}
+
 /// Adds the item without deleting a previous one: `add-generic-password`
 /// without `-U` fails on an existing item rather than replacing it.
 #[cfg(target_os = "macos")]

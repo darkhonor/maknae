@@ -73,13 +73,21 @@ impl SealPair<'_> {
         }
     }
 
-    fn custody_present(&self, agent: &AgentId) -> bool {
-        super::sealed_custody_present(&self.custody_path(agent), self.root)
+    /// Absent only when nothing is there; a key that fails its custody check is refused.
+    fn custody_present(&self, agent: &AgentId) -> Result<bool, EnrollError> {
+        super::sealed_key_present(
+            &self.custody_path(agent),
+            self.root,
+            &super::agent_unit::seal_key_cred_name(agent),
+            "enroll",
+        )
     }
 
-    fn pub_present(&self, agent: &AgentId) -> bool {
-        let Ok(Some(anchor)) = self.egress_anchor() else {
-            return false;
+    /// `Ok(false)` when it is absent or holds no key; a file that fails its custody check is
+    /// refused.
+    fn pub_present(&self, agent: &AgentId) -> Result<bool, EnrollError> {
+        let Some(anchor) = self.egress_anchor()? else {
+            return Ok(false);
         };
         let target = TargetRequired {
             owner: Some(self.root),
@@ -88,11 +96,17 @@ impl SealPair<'_> {
             regular_file: true,
             max_bytes: Some(maknae_seal::SEAL_PUB_PEM_LEN as u64),
         };
-        anchor
-            .read(&self.rel_pub(agent), Some(self.descendant()), target)
-            .ok()
-            .and_then(|out| String::from_utf8(out.value.to_vec()).ok())
-            .is_some_and(|pem| maknae_seal::SealPublicKey::from_pem(&pem).is_ok())
+        match anchor.read(&self.rel_pub(agent), Some(self.descendant()), target) {
+            Ok(out) => Ok(String::from_utf8(out.value.to_vec())
+                .is_ok_and(|pem| maknae_seal::SealPublicKey::from_pem(&pem).is_ok())),
+            Err(e) if is_not_found(&e) => Ok(false),
+            Err(e) => Err(EnrollError::Io {
+                path: self.pub_path(agent),
+                source: format!(
+                    "{e}; the agent's seal.pub is present but unusable, and enroll does not replace it"
+                ),
+            }),
+        }
     }
 
     fn retract_pub(&self, agent: &AgentId) -> Result<(), EnrollError> {
@@ -222,14 +236,19 @@ fn seal_key_action(custody_present: bool, pub_present: bool, rotate: bool) -> Se
     }
 }
 
-/// Generates a pair when either half is missing or `rotate` is set; otherwise keeps both.
+/// Generates a pair when either half is missing or `rotate` is set; otherwise keeps both. A
+/// half that fails its custody check is refused, rotation or not.
 pub(crate) async fn place(
     pair: &SealPair<'_>,
     custody: &impl Custody,
     agent: &AgentId,
     rotate: bool,
 ) -> Result<SealKeyAction, EnrollError> {
-    let action = seal_key_action(pair.custody_present(agent), pair.pub_present(agent), rotate);
+    let action = seal_key_action(
+        pair.custody_present(agent)?,
+        pair.pub_present(agent)?,
+        rotate,
+    );
     if action == SealKeyAction::Keep {
         return Ok(action);
     }
@@ -404,6 +423,46 @@ mod tests {
             assert!(matched(&d, &k));
             assert_ne!(k, pem);
         }
+    }
+
+    #[tokio::test]
+    async fn a_seal_key_or_seal_pub_that_fails_its_custody_check_is_refused_and_kept() {
+        let h = host("unusable");
+        let p = pair(&h);
+        let custody = FileCustody::default();
+        place(&p, &custody, &hobi(), false).await.unwrap();
+        let before = halves(&p);
+        let key = p.custody_path(&hobi());
+        let public = p.pub_path(&hobi());
+        for (why, file, mode, linked, restore) in [
+            ("a loosened key", &key, 0o640, false, 0o600),
+            ("a linked key", &key, 0o600, true, 0o600),
+            ("a world-readable seal.pub", &public, 0o644, false, 0o640),
+        ] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let link = file.with_extension("link");
+            if linked {
+                std::fs::hard_link(file, &link).unwrap();
+            }
+            for rotate in [false, true] {
+                let e = place(&p, &custody, &hobi(), rotate)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains(&file.display().to_string()), "{why}: {e}");
+                assert!(e.contains("enroll does not replace it"), "{why}: {e}");
+                assert_eq!(halves(&p), before, "{why} rotate={rotate}");
+                assert_eq!(custody.stored.borrow().len(), 1, "{why} rotate={rotate}");
+            }
+            if linked {
+                std::fs::remove_file(&link).unwrap();
+            }
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(restore)).unwrap();
+        }
+        assert_eq!(
+            place(&p, &custody, &hobi(), false).await.unwrap(),
+            SealKeyAction::Keep
+        );
     }
 
     #[tokio::test]

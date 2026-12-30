@@ -46,7 +46,7 @@ pub enum Owner {
 /// What KIND of content a row holds. `artifact_table` only classifies the row;
 /// the literal bytes are supplied by the caller (`mod.rs`/`helper.rs`) at write
 /// time from live enroll state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentKind {
     /// A directory; no file content.
     Dir,
@@ -359,12 +359,15 @@ impl Ca {
     }
 }
 
-/// A component whose identity key first start makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A component that proves itself with an identity key: first start makes the host's, enroll an
+/// agent's and its helper's.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Component {
     Runner(maknae_vault::Audience),
     Egress,
     Proxy,
+    Agent(maknae_vault::agent_enroll::AgentId),
+    Helper(maknae_vault::agent_enroll::AgentId),
 }
 
 impl Component {
@@ -381,18 +384,29 @@ impl Component {
         .collect()
     }
 
-    pub fn subject(self) -> maknae_vault::PlaneSubject {
+    /// macOS runs no helper for an agent.
+    pub fn of_agent(agent: &maknae_vault::agent_enroll::AgentId, macos: bool) -> Vec<Component> {
+        let mut out = vec![Component::Agent(agent.clone())];
+        if !macos {
+            out.push(Component::Helper(agent.clone()));
+        }
+        out
+    }
+
+    pub fn subject(&self) -> maknae_vault::PlaneSubject {
         use maknae_vault::{Plane, PlaneSubject};
-        PlaneSubject::Fixed(match self {
-            Component::Runner(audience) => Plane::Runner(audience),
-            Component::Egress => Plane::Egress,
-            Component::Proxy => Plane::Proxy,
-        })
+        match self {
+            Component::Runner(audience) => PlaneSubject::Fixed(Plane::Runner(*audience)),
+            Component::Egress => PlaneSubject::Fixed(Plane::Egress),
+            Component::Proxy => PlaneSubject::Fixed(Plane::Proxy),
+            Component::Agent(id) => PlaneSubject::Agent(id.clone()),
+            Component::Helper(id) => PlaneSubject::Helper(id.clone()),
+        }
     }
 }
 
-/// A private key first start seals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A private key first start or enroll seals.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SealedKey {
     Ca(Ca),
     Identity(Component),
@@ -401,20 +415,21 @@ pub enum SealedKey {
 
 impl SealedKey {
     /// The `systemd-creds` name the key is sealed under, and its file's stem.
-    pub fn cred_name(self) -> std::borrow::Cow<'static, str> {
+    pub fn cred_name(&self) -> std::borrow::Cow<'static, str> {
         use std::borrow::Cow;
         match self {
             SealedKey::Ca(Ca::Root) => Cow::Borrowed(maknae_vault::ROOT_CA_KEY_CRED_NAME),
             SealedKey::Ca(Ca::Internal) => Cow::Borrowed(maknae_vault::ISSUER_KEY_CRED_NAME),
             SealedKey::Ca(Ca::Client) => Cow::Borrowed(maknae_vault::CLIENT_ISSUER_KEY_CRED_NAME),
             SealedKey::Identity(c) => maknae_vault::identity_key_credential(&c.subject())
-                .expect("every component first start serves has an identity key"),
+                .expect("every component has an identity key"),
             SealedKey::EgressSeal => Cow::Borrowed(maknae_vault::EGRESS_SEAL_KEY_CRED_NAME),
         }
     }
 
-    /// The System keychain item that holds the key on macOS; there is no runner on macOS.
-    pub fn keychain_plane(self) -> Option<maknae_vault::KeychainPlane> {
+    /// The System keychain item that holds the key on macOS; there is no runner on macOS, and
+    /// an agent's key is the item `agent_identity_keychain_item` names.
+    pub fn keychain_plane(&self) -> Option<maknae_vault::KeychainPlane> {
         use maknae_vault::KeychainPlane;
         match self {
             SealedKey::Ca(Ca::Root) => Some(KeychainPlane::RootCa),
@@ -422,15 +437,75 @@ impl SealedKey {
             SealedKey::Ca(Ca::Client) => Some(KeychainPlane::ClientIssuer),
             SealedKey::Identity(Component::Egress) => Some(KeychainPlane::EgressIdentity),
             SealedKey::Identity(Component::Proxy) => Some(KeychainPlane::ProxyIdentity),
-            SealedKey::Identity(Component::Runner(_)) => None,
+            SealedKey::Identity(
+                Component::Runner(_) | Component::Agent(_) | Component::Helper(_),
+            ) => None,
             SealedKey::EgressSeal => Some(KeychainPlane::Egress),
         }
     }
 
     /// The sealed credential's path on Linux.
-    pub fn credential_path(self) -> PathBuf {
-        Path::new("/etc/maknae/private").join(format!("{}.cred", self.cred_name()))
+    pub fn credential_path(&self) -> PathBuf {
+        let file = match self {
+            SealedKey::Identity(Component::Agent(id)) => {
+                format!("agent-{}-identity-key.cred", id.as_str())
+            }
+            SealedKey::Identity(Component::Helper(id)) => {
+                format!("helper-{}-identity-key.cred", id.as_str())
+            }
+            SealedKey::Ca(_)
+            | SealedKey::Identity(Component::Runner(_) | Component::Egress | Component::Proxy)
+            | SealedKey::EgressSeal => format!("{}.cred", self.cred_name()),
+        };
+        Path::new("/etc/maknae/private").join(file)
     }
+
+    /// The row of the sealed credential on Linux.
+    pub fn credential_row(&self) -> Artifact {
+        row(
+            self.credential_path(),
+            Owner::RootRoot,
+            0o400,
+            ContentKind::SealedKey(self.clone()),
+        )
+    }
+}
+
+/// The directory of the identity registry `maknaed` reads.
+pub fn identity_dir_row() -> Artifact {
+    row(
+        Path::new("/etc/maknae").join(maknae_vault::IDENTITY_REGISTRY_DIR),
+        Owner::RootRoot,
+        0o755,
+        ContentKind::Dir,
+    )
+}
+
+/// The component's identity public key in the registry.
+pub fn identity_public_row(c: &Component) -> Artifact {
+    row(
+        maknae_vault::identity_registry_file(Path::new("/etc/maknae"), &c.subject()),
+        Owner::RootRoot,
+        0o644,
+        ContentKind::IdentityPublic(c.clone()),
+    )
+}
+
+/// The rows of an agent's identity keys and its helper's, at their production paths: on Linux
+/// each sealed credential and its registry file; on macOS, where the agent's key is a keychain
+/// item, its registry file.
+pub fn agent_identity_rows(
+    agent: &maknae_vault::agent_enroll::AgentId,
+    macos: bool,
+) -> Vec<Artifact> {
+    let mut rows = Vec::new();
+    for c in Component::of_agent(agent, macos) {
+        if !macos {
+            rows.push(SealedKey::Identity(c.clone()).credential_row());
+        }
+        rows.push(identity_public_row(&c));
+    }
+    rows
 }
 
 /// The rows `maknae first-start` writes, at their production paths. On macOS the private keys
@@ -468,12 +543,7 @@ pub fn first_start_rows(home: maknae_vault::SealPubHome, macos: bool) -> Vec<Art
             0o750,
             ContentKind::Dir,
         ),
-        row(
-            etc.join(maknae_vault::IDENTITY_REGISTRY_DIR),
-            Owner::RootRoot,
-            0o755,
-            ContentKind::Dir,
-        ),
+        identity_dir_row(),
     ];
     rows.extend(
         seal_pub_rows(home)
@@ -508,24 +578,14 @@ pub fn first_start_rows(home: maknae_vault::SealPubHome, macos: bool) -> Vec<Art
         let keys = Ca::ALL
             .map(SealedKey::Ca)
             .into_iter()
-            .chain(components.iter().copied().map(SealedKey::Identity))
+            .chain(components.iter().cloned().map(SealedKey::Identity))
             .chain([SealedKey::EgressSeal]);
         for key in keys {
-            rows.push(row(
-                key.credential_path(),
-                Owner::RootRoot,
-                0o400,
-                ContentKind::SealedKey(key),
-            ));
+            rows.push(key.credential_row());
         }
     }
-    for c in components {
-        rows.push(row(
-            maknae_vault::identity_registry_file(etc, &c.subject()),
-            Owner::RootRoot,
-            0o644,
-            ContentKind::IdentityPublic(c),
-        ));
+    for c in &components {
+        rows.push(identity_public_row(c));
     }
     rows.push(row(
         etc.join(maknae_config::POSTURE_MARKER_FILE),
@@ -818,16 +878,16 @@ mod tests {
             let row = |p: &str| got.iter().find(|a| a.path == Path::new(p)).unwrap();
             let d = row("/etc/maknae/egress");
             assert_eq!(
-                (d.owner, d.mode, d.content),
-                (Owner::RootMaknaeEgressGroup, 0o750, ContentKind::Dir)
+                (d.owner, d.mode, &d.content),
+                (Owner::RootMaknaeEgressGroup, 0o750, &ContentKind::Dir)
             );
             let c = row("/etc/maknae/egress/vault-ca.crt");
             assert_eq!(
-                (c.owner, c.mode, c.content),
+                (c.owner, c.mode, &c.content),
                 (
                     Owner::RootMaknaeEgressGroup,
                     0o640,
-                    ContentKind::EgressVaultCaCopy
+                    &ContentKind::EgressVaultCaCopy
                 )
             );
             for (pin, kind) in [
@@ -836,8 +896,8 @@ mod tests {
             ] {
                 let c = row(&format!("/etc/maknae/egress/{pin}"));
                 assert_eq!(
-                    (c.owner, c.mode, c.content),
-                    (Owner::RootMaknaeEgressGroup, 0o640, kind)
+                    (c.owner, c.mode, &c.content),
+                    (Owner::RootMaknaeEgressGroup, 0o640, &kind)
                 );
             }
             assert!(

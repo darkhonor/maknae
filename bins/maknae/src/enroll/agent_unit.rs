@@ -40,19 +40,30 @@ pub(crate) fn seal_key_cred_name(agent: &AgentId) -> String {
     format!("agent-{}-seal-key", agent.as_str())
 }
 
+/// The `LoadCredentialEncrypted=` line of `holder`'s sealed identity key.
+fn identity_credential(holder: artifact_table::Component) -> String {
+    let key = artifact_table::SealedKey::Identity(holder);
+    format!(
+        "LoadCredentialEncrypted={}:{}\n",
+        key.cred_name(),
+        key.credential_path().display()
+    )
+}
+
 pub(crate) fn drop_in(agent: &AgentId, account: &ServiceAccount) -> String {
     let seal_key = artifact_table::agent_seal_rows(agent)
         .into_iter()
         .find(|a| a.content == artifact_table::ContentKind::SealedAgentSealKey)
         .expect("agent_seal_rows emits the custody row");
     format!(
-        "[Service]\nUser={}\nGroup={}\nSupplementaryGroups={}\nReadWritePaths={}\nLoadCredentialEncrypted={}:{}\n",
+        "[Service]\nUser={}\nGroup={}\nSupplementaryGroups={}\nReadWritePaths={}\nLoadCredentialEncrypted={}:{}\n{}",
         account.uid,
         account.gid,
         maknae_io::MAKNAE_AGENTS_GROUP,
         account.home,
         seal_key_cred_name(agent),
-        seal_key.path.display()
+        seal_key.path.display(),
+        identity_credential(artifact_table::Component::Agent(agent.clone()))
     )
 }
 
@@ -74,10 +85,9 @@ pub(crate) fn agent_wants_launch(uid: u32) -> String {
 pub(crate) fn launch_binds_agent(agent: &AgentId, home: &str) -> String {
     let id = agent.as_str();
     format!(
-        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent {id}\"\nLoadCredentialEncrypted={}:{}\n",
+        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent {id}\"\n{}",
         unit_name(agent),
-        maknae_vault::agent_enroll::AGENT_CREDENTIAL_NAME,
-        super::agent::cred_path(agent).display()
+        identity_credential(artifact_table::Component::Helper(agent.clone()))
     )
 }
 
@@ -702,7 +712,7 @@ mod tests {
     fn the_drop_in_binds_the_instance_to_the_enrolled_uid_and_its_home() {
         assert_eq!(
             drop_in(&hobi(), &account()),
-            "[Service]\nUser=990\nGroup=991\nSupplementaryGroups=maknae-agents\nReadWritePaths=/home/hobi-svc\nLoadCredentialEncrypted=agent-hobi-seal-key:/etc/maknae/private/agent-hobi-seal-key.cred\n"
+            "[Service]\nUser=990\nGroup=991\nSupplementaryGroups=maknae-agents\nReadWritePaths=/home/hobi-svc\nLoadCredentialEncrypted=agent-hobi-seal-key:/etc/maknae/private/agent-hobi-seal-key.cred\nLoadCredentialEncrypted=maknae-agent-identity-key:/etc/maknae/private/agent-hobi-identity-key.cred\n"
         );
         assert_eq!(unit_name(&hobi()), "maknae-agent@hobi.service");
         assert_eq!(drop_in_dir(&hobi()), "maknae-agent@hobi.service.d");
@@ -865,13 +875,13 @@ mod tests {
             "Restart=always",
             "StartLimitBurst=5",
             "Environment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"",
-            "LoadCredentialEncrypted=maknae-agent-secret-id:/etc/maknae/private/agent-hobi-secret-id.cred",
+            "LoadCredentialEncrypted=maknae-helper-identity-key:/etc/maknae/private/helper-hobi-identity-key.cred",
         ] {
             assert!(d.contains(line), "{line}");
         }
         assert_eq!(
             d,
-            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"\nLoadCredentialEncrypted=maknae-agent-secret-id:/etc/maknae/private/agent-hobi-secret-id.cred\n"
+            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"\nLoadCredentialEncrypted=maknae-helper-identity-key:/etc/maknae/private/helper-hobi-identity-key.cred\n"
         );
     }
 

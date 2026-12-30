@@ -69,15 +69,15 @@ impl<'a> Layout<'a> {
             .collect()
     }
 
-    fn row(&self, kind: ContentKind) -> Option<Artifact> {
-        self.rows().into_iter().find(|r| r.content == kind)
+    fn row(&self, kind: &ContentKind) -> Option<Artifact> {
+        self.rows().into_iter().find(|r| r.content == *kind)
     }
 
     fn certificate(&self, ca: Ca) -> PathBuf {
         self.at(&Path::new("/etc/maknae/tls").join(ca.file()))
     }
 
-    fn registry_file(&self, c: Component) -> PathBuf {
+    fn registry_file(&self, c: &Component) -> PathBuf {
         self.at(&maknae_vault::identity_registry_file(
             Path::new("/etc/maknae"),
             &c.subject(),
@@ -93,7 +93,7 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn describe(&self, key: SealedKey) -> String {
+    fn describe(&self, key: &SealedKey) -> String {
         match key.keychain_plane().filter(|_| self.macos) {
             Some(plane) => format!("the keychain item {}", plane.service()),
             None => format!(
@@ -229,14 +229,24 @@ async fn unseal(path: &Path, cred_name: &str) -> Result<Zeroizing<Vec<u8>>, Enro
 
 /// The keychain items whose access list trusts this binary.
 #[cfg(any(test, target_os = "macos"))]
-fn keychain_loadable(key: SealedKey) -> bool {
+fn keychain_loadable(key: &SealedKey) -> bool {
     use crate::enroll::keychain_write::{trusted_binary, MAKNAE_BINARY};
     key.keychain_plane()
         .is_some_and(|plane| trusted_binary(plane) == MAKNAE_BINARY)
 }
 
+/// Who makes `key`, and so who would replace it: an agent's identity keys are enroll's.
+fn maker(key: &SealedKey) -> &'static str {
+    match key {
+        SealedKey::Identity(Component::Agent(_) | Component::Helper(_)) => "enroll",
+        SealedKey::Ca(_)
+        | SealedKey::Identity(Component::Runner(_) | Component::Egress | Component::Proxy)
+        | SealedKey::EgressSeal => "first start",
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn plane_of(key: SealedKey) -> Result<maknae_vault::KeychainPlane, EnrollError> {
+fn plane_of(key: &SealedKey) -> Result<maknae_vault::KeychainPlane, EnrollError> {
     key.keychain_plane()
         .ok_or_else(|| EnrollError::State(format!("{key:?} has no keychain item on macOS")))
 }
@@ -246,7 +256,7 @@ impl KeyStore for HostStore<'_> {
         match self {
             HostStore::Creds(_) => true,
             #[cfg(target_os = "macos")]
-            HostStore::Keychain { .. } => keychain_loadable(key),
+            HostStore::Keychain { .. } => keychain_loadable(&key),
         }
     }
 
@@ -256,12 +266,15 @@ impl KeyStore for HostStore<'_> {
                 &layout.at(&key.credential_path()),
                 layout.owner,
                 &key.cred_name(),
-                "first start",
+                maker(&key),
             ),
             #[cfg(target_os = "macos")]
-            HostStore::Keychain { .. } => {
-                crate::enroll::keychain_write::item_presence(plane_of(key)?).await
-            }
+            HostStore::Keychain { .. } => match &key {
+                SealedKey::Identity(Component::Agent(agent)) => {
+                    crate::enroll::keychain_write::agent_identity_present_macos(agent).await
+                }
+                _ => crate::enroll::keychain_write::item_presence(plane_of(&key)?).await,
+            },
         }
     }
 
@@ -273,9 +286,7 @@ impl KeyStore for HostStore<'_> {
     ) -> Result<(), EnrollError> {
         match self {
             HostStore::Creds(layout) => {
-                let row = layout
-                    .row(ContentKind::SealedKey(key))
-                    .ok_or_else(|| EnrollError::State(format!("{key:?} has no credential")))?;
+                let row = layout.rooted(&key.credential_row());
                 // systemd-creds encrypt writes the credential either way.
                 let _ = write;
                 crate::enroll::seal_linux(pkcs8, &row.path, &key.cred_name(), false).await?;
@@ -284,10 +295,13 @@ impl KeyStore for HostStore<'_> {
             #[cfg(target_os = "macos")]
             HostStore::Keychain { team } => {
                 use crate::enroll::keychain_write::{
-                    add_secret_macos, seal_secret_macos, trusted_binary,
+                    add_secret_macos, seal_agent_identity_macos, seal_secret_macos, trusted_binary,
                 };
-                let plane = plane_of(key)?;
                 let hex = maknae_vault::seal_key_to_hex(pkcs8)?;
+                if let SealedKey::Identity(Component::Agent(agent)) = &key {
+                    return seal_agent_identity_macos(hex.expose(), agent, team, write).await;
+                }
+                let plane = plane_of(&key)?;
                 match write {
                     KeyWrite::Add => {
                         add_secret_macos(hex.expose(), plane, trusted_binary(plane), team).await
@@ -319,7 +333,7 @@ impl KeyStore for HostStore<'_> {
             }
             #[cfg(target_os = "macos")]
             HostStore::Keychain { .. } => {
-                maknae_vault::read_plane_key(plane_of(key)?).map_err(EnrollError::Vault)
+                maknae_vault::read_plane_key(plane_of(&key)?).map_err(EnrollError::Vault)
             }
         }
     }
@@ -341,7 +355,7 @@ pub(crate) struct Present {
     pub posture: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
     CreateRoot,
     CreateIssuer(Ca),
@@ -386,8 +400,8 @@ pub(crate) fn missing(present: &Present) -> Result<Vec<Step>, Refused> {
         }
     }
     for (c, held) in &present.identities {
-        if !(held.key && held.public) {
-            steps.push(Step::CreateIdentityKey(*c));
+        if identity_wanted(*held) {
+            steps.push(Step::CreateIdentityKey(c.clone()));
         }
     }
     match present.seal_key {
@@ -612,14 +626,8 @@ async fn survey(
     }
     let mut identities = Vec::new();
     for c in Component::on_host(layout.macos) {
-        let key = store.holds(SealedKey::Identity(c)).await?;
-        identities.push((
-            c,
-            Held {
-                key,
-                public: key && registry_present(layout, c)?,
-            },
-        ));
+        let held = identity_held(store, layout, &c).await?;
+        identities.push((c, held));
     }
     let seal_pub = layout.at(Path::new(maknae_vault::seal_pub_path(layout.home)));
     let key = store.holds(SealedKey::EgressSeal).await?;
@@ -661,18 +669,83 @@ fn read_certificate(layout: &Layout<'_>, ca: Ca) -> Result<Option<Vec<u8>>, Erro
 
 /// `false` when the registry file is absent or holds no public key; a file that fails its
 /// custody check is refused.
-fn registry_present(layout: &Layout<'_>, c: Component) -> Result<bool, Error> {
+fn registry_present(layout: &Layout<'_>, c: &Component) -> Result<bool, Error> {
     let Some(text) = read_file(&layout.registry_file(c), Some(layout.owner))? else {
         return Ok(false);
     };
     Ok(std::str::from_utf8(&text).is_ok_and(|t| maknae_vault::identity_public_from_hex(t).is_ok()))
 }
 
+/// The registry file is read only when the key is held: the key decides.
+async fn identity_held(
+    store: &impl KeyStore,
+    layout: &Layout<'_>,
+    c: &Component,
+) -> Result<Held, Error> {
+    let key = store.holds(SealedKey::Identity(c.clone())).await?;
+    Ok(Held {
+        key,
+        public: key && registry_present(layout, c)?,
+    })
+}
+
+/// An identity pair is made unless its key is held with a good registry file.
+fn identity_wanted(held: Held) -> bool {
+    !(held.key && held.public)
+}
+
+/// Writes `key`'s pair. A new key's registry file is written first; a held key is replaced
+/// first, so its registry file stays unusable until the new key is in custody.
+async fn write_identity(
+    store: &impl KeyStore,
+    layout: &Layout<'_>,
+    c: &Component,
+    held: bool,
+    key: &maknae_vault::IdentityKey,
+) -> Result<(), Error> {
+    let pkcs8 = key.to_pkcs8().map_err(EnrollError::Vault)?;
+    let registry = layout.rooted(&crate::enroll::artifact_table::identity_public_row(c));
+    let sealed = SealedKey::Identity(c.clone());
+    if held {
+        store.store(sealed, &pkcs8, KeyWrite::Replace).await?;
+        artifact_write::write_file(&registry, key.public_hex().as_bytes(), layout.resolver)?;
+    } else {
+        artifact_write::write_file(&registry, key.public_hex().as_bytes(), layout.resolver)?;
+        store.store(sealed, &pkcs8, KeyWrite::Add).await?;
+    }
+    Ok(())
+}
+
+/// Makes each identity pair of `components` that [`identity_wanted`], once every one has been
+/// surveyed, so a refusal writes nothing.
+pub(crate) async fn place_identities(
+    store: &impl KeyStore,
+    layout: &Layout<'_>,
+    components: &[Component],
+) -> Result<(), Error> {
+    let mut wanted = Vec::new();
+    for c in components {
+        let held = identity_held(store, layout, c).await?;
+        if identity_wanted(held) {
+            wanted.push((c, held.key));
+        }
+    }
+    artifact_write::ensure_dir(
+        &layout.rooted(&crate::enroll::artifact_table::identity_dir_row()),
+        layout.resolver,
+    )?;
+    for (c, held) in wanted {
+        let key = maknae_vault::IdentityKey::generate().map_err(EnrollError::Vault)?;
+        write_identity(store, layout, c, held, &key).await?;
+    }
+    Ok(())
+}
+
 fn refusal(layout: &Layout<'_>, why: Refused) -> Error {
     match why {
         Refused::KeyWithoutCertificate(ca) => Error::Refused(format!(
             "{} is present but {} is missing; first start replaces neither, and wrote nothing",
-            layout.describe(SealedKey::Ca(ca)),
+            layout.describe(&SealedKey::Ca(ca)),
             layout.certificate(ca).display()
         )),
         Refused::SealPubWithoutReadableKey => Error::Refused(format!(
@@ -682,7 +755,7 @@ fn refusal(layout: &Layout<'_>, why: Refused) -> Error {
             layout
                 .at(Path::new(maknae_vault::seal_pub_path(layout.home)))
                 .display(),
-            layout.describe(SealedKey::EgressSeal)
+            layout.describe(&SealedKey::EgressSeal)
         )),
     }
 }
@@ -695,7 +768,7 @@ async fn load_root(
     let unusable = |detail: String| {
         Error::Refused(format!(
             "{} cannot be used: {detail}; nothing was replaced",
-            layout.describe(SealedKey::Ca(Ca::Root))
+            layout.describe(&SealedKey::Ca(Ca::Root))
         ))
     };
     let pem = certificate.ok_or_else(|| {
@@ -725,7 +798,7 @@ fn ensure_dirs(layout: &Layout<'_>) -> Result<(), Error> {
 
 fn write(layout: &Layout<'_>, kind: ContentKind, bytes: &[u8]) -> Result<(), Error> {
     let row = layout
-        .row(kind)
+        .row(&kind)
         .ok_or_else(|| EnrollError::State(format!("first start has no row for {kind:?}")))?;
     artifact_write::write_file(&row, bytes, layout.resolver)?;
     Ok(())
@@ -767,7 +840,7 @@ fn write_pointers(layout: &Layout<'_>) -> Result<(), Error> {
         return Ok(());
     }
     for row in layout.rows() {
-        if let ContentKind::SealedKey(key) = row.content {
+        if let ContentKind::SealedKey(key) = &row.content {
             let plane = key.keychain_plane().ok_or_else(|| {
                 EnrollError::State(format!("{key:?} has no keychain item on macOS"))
             })?;
@@ -833,7 +906,7 @@ async fn first_start_on(
     let mut identities = Vec::new();
     let mut seal_pub = None;
     for step in &steps {
-        match *step {
+        match step {
             Step::CreateIdentityKey(c) => identities.push((
                 c,
                 maknae_vault::IdentityKey::generate().map_err(EnrollError::Vault)?,
@@ -872,25 +945,11 @@ async fn first_start_on(
         lines.push(format!("made {}", common_name(*ca)));
     }
     for (c, key) in &identities {
-        let pkcs8 = key.to_pkcs8().map_err(EnrollError::Vault)?;
-        let public = key.public_hex();
-        let registry = ContentKind::IdentityPublic(*c);
-        // A held key's registry file stays unusable until the new key is in custody.
-        if present
+        let held = present
             .identities
             .iter()
-            .any(|(h, held)| h == c && held.key)
-        {
-            store
-                .store(SealedKey::Identity(*c), &pkcs8, KeyWrite::Replace)
-                .await?;
-            write(layout, registry, public.as_bytes())?;
-        } else {
-            write(layout, registry, public.as_bytes())?;
-            store
-                .store(SealedKey::Identity(*c), &pkcs8, KeyWrite::Add)
-                .await?;
-        }
+            .any(|(h, held)| h == *c && held.key);
+        write_identity(store, layout, c, held, key).await?;
         lines.push(format!(
             "made the identity key of {}",
             c.subject().identity_name()
@@ -1068,7 +1127,7 @@ pub(crate) async fn run_ca_renew_command() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::enroll::artifact_table::{
@@ -1093,10 +1152,10 @@ mod tests {
     const NOW: u64 = 1_798_000_000;
     const LEAF_URI: &str = "spiffe://first-start.test/plane/kernel";
 
-    struct Prefix(PathBuf);
+    pub(crate) struct Prefix(pub(crate) PathBuf);
 
     impl Prefix {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             static N: AtomicU32 = AtomicU32::new(0);
             let p = std::env::temp_dir().join(format!(
                 "maknae-first-start-{}-{}-{tag}",
@@ -1123,7 +1182,7 @@ mod tests {
         }
     }
 
-    fn layout<'a>(prefix: &Prefix, macos: bool) -> Layout<'a> {
+    pub(crate) fn layout<'a>(prefix: &Prefix, macos: bool) -> Layout<'a> {
         Layout {
             prefix: prefix.0.clone(),
             home: if macos {
@@ -1137,8 +1196,8 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Call {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Call {
         Holds(SealedKey),
         Store(SealedKey, KeyWrite),
         Load(SealedKey),
@@ -1148,10 +1207,10 @@ mod tests {
     type Cut = Box<dyn Fn(SealedKey)>;
 
     #[derive(Default)]
-    struct Recording {
+    pub(crate) struct Recording {
         keys: RefCell<Vec<(SealedKey, Vec<u8>)>>,
         calls: RefCell<Vec<Call>>,
-        unreadable: Cell<Option<SealedKey>>,
+        unreadable: RefCell<Option<SealedKey>>,
         probe: RefCell<Option<Probe>>,
         probed: RefCell<Vec<(SealedKey, bool)>>,
         fail_store: Cell<Option<usize>>,
@@ -1162,13 +1221,13 @@ mod tests {
 
     impl Recording {
         /// A store that, like the macOS keychain, reads back only the items this binary may.
-        fn keychain() -> Self {
+        pub(crate) fn keychain() -> Self {
             let store = Recording::default();
             store.keychain.set(true);
             store
         }
 
-        fn key(&self, key: SealedKey) -> Option<Vec<u8>> {
+        pub(crate) fn key(&self, key: SealedKey) -> Option<Vec<u8>> {
             self.keys
                 .borrow()
                 .iter()
@@ -1176,42 +1235,42 @@ mod tests {
                 .map(|(_, v)| v.clone())
         }
 
-        fn forget(&self, key: SealedKey) {
+        pub(crate) fn forget(&self, key: SealedKey) {
             self.keys.borrow_mut().retain(|(k, _)| *k != key);
         }
 
-        fn stored(&self) -> Vec<SealedKey> {
+        pub(crate) fn stored(&self) -> Vec<SealedKey> {
             self.calls
                 .borrow()
                 .iter()
                 .filter_map(|c| match c {
-                    Call::Store(k, _) => Some(*k),
+                    Call::Store(k, _) => Some(k.clone()),
                     _ => None,
                 })
                 .collect()
         }
 
-        fn writes(&self) -> Vec<(SealedKey, KeyWrite)> {
+        pub(crate) fn writes(&self) -> Vec<(SealedKey, KeyWrite)> {
             self.calls
                 .borrow()
                 .iter()
                 .filter_map(|c| match c {
-                    Call::Store(k, w) => Some((*k, *w)),
+                    Call::Store(k, w) => Some((k.clone(), *w)),
                     _ => None,
                 })
                 .collect()
         }
 
-        fn clear_calls(&self) {
+        pub(crate) fn clear_calls(&self) {
             self.calls.borrow_mut().clear();
         }
 
-        fn loaded(&self) -> Vec<SealedKey> {
+        pub(crate) fn loaded(&self) -> Vec<SealedKey> {
             self.calls
                 .borrow()
                 .iter()
                 .filter_map(|c| match c {
-                    Call::Load(k) => Some(*k),
+                    Call::Load(k) => Some(k.clone()),
                     _ => None,
                 })
                 .collect()
@@ -1220,11 +1279,11 @@ mod tests {
 
     impl KeyStore for Recording {
         fn can_load(&self, key: SealedKey) -> bool {
-            !self.keychain.get() || keychain_loadable(key)
+            !self.keychain.get() || keychain_loadable(&key)
         }
 
         async fn holds(&self, key: SealedKey) -> Result<bool, EnrollError> {
-            self.calls.borrow_mut().push(Call::Holds(key));
+            self.calls.borrow_mut().push(Call::Holds(key.clone()));
             Ok(self.key(key).is_some())
         }
 
@@ -1234,7 +1293,9 @@ mod tests {
             pkcs8: &[u8],
             write: KeyWrite,
         ) -> Result<(), EnrollError> {
-            self.calls.borrow_mut().push(Call::Store(key, write));
+            self.calls
+                .borrow_mut()
+                .push(Call::Store(key.clone(), write));
             self.stores.set(self.stores.get() + 1);
             if self.fail_store.get() == Some(self.stores.get()) {
                 if let Some(cut) = self.on_fail.borrow().as_ref() {
@@ -1242,25 +1303,27 @@ mod tests {
                 }
                 return Err(EnrollError::State("the test failed this store".into()));
             }
-            if write == KeyWrite::Add && self.key(key).is_some() {
+            if write == KeyWrite::Add && self.key(key.clone()).is_some() {
                 return Err(EnrollError::State(format!("{key:?} is already held")));
             }
             if let Some(probe) = self.probe.borrow().as_ref() {
-                self.probed.borrow_mut().push((key, probe(key)));
+                self.probed
+                    .borrow_mut()
+                    .push((key.clone(), probe(key.clone())));
             }
-            self.forget(key);
+            self.forget(key.clone());
             self.keys.borrow_mut().push((key, pkcs8.to_vec()));
             Ok(())
         }
 
         async fn load(&self, key: SealedKey) -> Result<Zeroizing<Vec<u8>>, EnrollError> {
-            self.calls.borrow_mut().push(Call::Load(key));
-            if !self.can_load(key) {
+            self.calls.borrow_mut().push(Call::Load(key.clone()));
+            if !self.can_load(key.clone()) {
                 return Err(EnrollError::State(format!(
                     "{key:?} cannot be read back here"
                 )));
             }
-            if self.unreadable.get() == Some(key) {
+            if self.unreadable.borrow().as_ref() == Some(&key) {
                 return Err(EnrollError::State("the test made it unreadable".into()));
             }
             self.key(key)
@@ -1314,7 +1377,7 @@ mod tests {
     fn public_half(l: &Layout<'_>, key: SealedKey) -> PathBuf {
         match key {
             SealedKey::Ca(ca) => tls_file(l, ca),
-            SealedKey::Identity(c) => l.registry_file(c),
+            SealedKey::Identity(c) => l.registry_file(&c),
             SealedKey::EgressSeal => seal_pub_file(l),
         }
     }
@@ -1332,7 +1395,7 @@ mod tests {
             )
             .collect();
         for c in Component::on_host(l.macos) {
-            files.push((l.registry_file(c), Some(SealedKey::Identity(c))));
+            files.push((l.registry_file(&c), Some(SealedKey::Identity(c))));
         }
         files.push((seal_pub_file(l), Some(SealedKey::EgressSeal)));
         files
@@ -1382,11 +1445,12 @@ mod tests {
             );
         }
         for c in Component::on_host(l.macos) {
-            let key =
-                maknae_vault::IdentityKey::from_pkcs8(&store.key(SealedKey::Identity(c)).unwrap())
-                    .unwrap();
+            let key = maknae_vault::IdentityKey::from_pkcs8(
+                &store.key(SealedKey::Identity(c.clone())).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
-                read(&l.registry_file(c)),
+                read(&l.registry_file(&c)),
                 key.public_hex().into_bytes(),
                 "{case}: {c:?}"
             );
@@ -1402,7 +1466,7 @@ mod tests {
     }
 
     /// Every file under the prefix: its bytes, inode and modification time.
-    fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u64, i64, i64)> {
+    pub(crate) fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u64, i64, i64)> {
         let mut out = BTreeMap::new();
         let mut dirs = vec![root.to_path_buf()];
         while let Some(dir) = dirs.pop() {
@@ -1918,7 +1982,7 @@ mod tests {
         let store = Recording::default();
         first_start(&store, &l, NOW).await.unwrap();
         store.forget(CLIENT);
-        store.unreadable.set(Some(ROOT));
+        store.unreadable.replace(Some(ROOT));
         let before = snapshot(&p.0);
         store.clear_calls();
 
@@ -2014,7 +2078,7 @@ mod tests {
                     }
                     if host == "registry files gone" {
                         for c in Component::on_host(macos) {
-                            std::fs::remove_file(l.registry_file(c)).unwrap();
+                            std::fs::remove_file(l.registry_file(&c)).unwrap();
                         }
                     }
                     store.stores.set(0);
@@ -2110,8 +2174,8 @@ mod tests {
                 };
                 first_start(&store, &l, NOW).await.unwrap();
                 let key = SealedKey::Identity(Component::Proxy);
-                let file = l.registry_file(Component::Proxy);
-                let old = store.key(key).unwrap();
+                let file = l.registry_file(&Component::Proxy);
+                let old = store.key(key.clone()).unwrap();
                 match how {
                     "missing" => std::fs::remove_file(&file).unwrap(),
                     "empty" => damage(&file, false),
@@ -2122,7 +2186,7 @@ mod tests {
                 first_start(&store, &l, NOW + 60)
                     .await
                     .unwrap_or_else(|e| panic!("{case}: {e}"));
-                let new = store.key(key).unwrap();
+                let new = store.key(key.clone()).unwrap();
                 assert_ne!(new, old, "{case}");
                 assert_eq!(
                     read(&file),
@@ -2202,7 +2266,7 @@ mod tests {
         ];
         for (macos, key) in [false, true]
             .into_iter()
-            .flat_map(|macos| keys.map(|key| (macos, key)))
+            .flat_map(|macos| keys.clone().map(|key| (macos, key)))
         {
             for linked in [false, true] {
                 let case = format!("macos {macos} {key:?} linked {linked}");
@@ -2214,7 +2278,7 @@ mod tests {
                     Recording::default()
                 };
                 first_start(&store, &l, NOW).await.unwrap();
-                let file = public_half(&l, key);
+                let file = public_half(&l, key.clone());
                 if linked {
                     std::fs::hard_link(&file, file.with_extension("link")).unwrap();
                 } else {
@@ -2246,9 +2310,10 @@ mod tests {
                 &c.subject(),
             ));
             let text = String::from_utf8(read(&file)).unwrap();
-            let key =
-                maknae_vault::IdentityKey::from_pkcs8(&store.key(SealedKey::Identity(c)).unwrap())
-                    .unwrap();
+            let key = maknae_vault::IdentityKey::from_pkcs8(
+                &store.key(SealedKey::Identity(c.clone())).unwrap(),
+            )
+            .unwrap();
             assert_eq!(text, key.public_hex(), "{c:?}");
             maknae_vault::identity_public_from_hex(&text).unwrap();
             assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
@@ -2375,9 +2440,9 @@ mod tests {
     #[test]
     fn the_root_key_is_named_by_no_unit_credential() {
         let rows = first_start_rows(SealPubHome::RedHat, false);
-        let sealed = |key: SealedKey| {
+        let sealed = |key: &SealedKey| {
             rows.iter()
-                .find(|r| r.content == ContentKind::SealedKey(key))
+                .find(|r| r.content == ContentKind::SealedKey(key.clone()))
                 .unwrap_or_else(|| panic!("{key:?}"))
         };
         let loaded_by_a_unit = [
@@ -2398,23 +2463,23 @@ mod tests {
             (Ca::Root, "maknae-root-ca-key.cred"),
             (Ca::Client, "maknae-client-issuer-key.cred"),
         ] {
-            let row = sealed(SealedKey::Ca(ca));
+            let row = sealed(&SealedKey::Ca(ca));
             assert_eq!(row.path, Path::new("/etc/maknae/private").join(file));
             let name = SealedKey::Ca(ca).cred_name();
             assert!(!loaded_by_a_unit.contains(&name.as_ref()), "{name}");
         }
         assert_eq!(
-            sealed(INTERNAL).path,
+            sealed(&INTERNAL).path,
             Path::new("/etc/maknae/private/maknae-internal-issuer-key.cred")
         );
         for c in linux_components() {
-            let key = SealedKey::Identity(c);
+            let key = SealedKey::Identity(c.clone());
             assert!(
                 loaded_by_a_unit.contains(&key.cred_name().as_ref()),
                 "{c:?}"
             );
             assert_eq!(
-                sealed(key).path,
+                sealed(&key).path,
                 Path::new("/etc/maknae/private").join(format!("{}.cred", key.cred_name()))
             );
         }
@@ -2646,7 +2711,7 @@ mod tests {
         first_start(&store, &l, NOW + 120).await.unwrap();
         assert_eq!(store.writes(), [(CLIENT, Add)]);
 
-        std::fs::remove_file(l.registry_file(Component::Proxy)).unwrap();
+        std::fs::remove_file(l.registry_file(&Component::Proxy)).unwrap();
         store.clear_calls();
         first_start(&store, &l, NOW + 180).await.unwrap();
         assert_eq!(

@@ -1795,18 +1795,6 @@ pub(crate) fn seal_pub_present(path: &Path, owner: u32) -> Result<bool, EnrollEr
 
 const MAX_SEALED_CRED_BYTES: u64 = 64 * 1024;
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn sealed_custody_present(path: &Path, owner: u32) -> bool {
-    let target = maknae_io::TargetRequired {
-        owner: Some(owner),
-        mode_mask: Some(0o077),
-        nlink_exactly_one: true,
-        regular_file: true,
-        max_bytes: Some(MAX_SEALED_CRED_BYTES),
-    };
-    maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto).is_ok()
-}
-
 fn retract_seal_pub(path: &Path, owner: u32) -> Result<(), EnrollError> {
     let io = |e: maknae_io::IoError| EnrollError::Io {
         path: path.to_path_buf(),
@@ -5538,27 +5526,6 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             stdout.contains("1 passed"),
             "the child ran no test: {stdout}"
         );
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn a_sealed_custody_file_counts_only_when_private_to_its_owner() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = std::env::temp_dir().join(format!("maknae-custody-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let owner = nix::unistd::geteuid().as_raw();
-        let p = d.join("maknae-egress-seal-key.cred");
-        let absent = sealed_custody_present(&p, owner);
-        std::fs::write(&p, b"ciphertext").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let private = sealed_custody_present(&p, owner);
-        let foreign = sealed_custody_present(&p, owner.wrapping_add(1));
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o440)).unwrap();
-        let shared = sealed_custody_present(&p, owner);
-        let _ = std::fs::remove_dir_all(&d);
-
-        assert!(!absent && private && !foreign && !shared);
     }
 
     #[test]

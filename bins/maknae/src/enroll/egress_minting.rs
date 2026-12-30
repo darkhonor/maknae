@@ -253,11 +253,11 @@ impl MintingFiles {
 
     pub(crate) fn custody_path(&self, member: Member) -> PathBuf {
         let kind = match member {
-            Member::Egress => self.egress_custody,
-            Member::Proxy => self.proxy_custody,
+            Member::Egress => self.egress_custody.clone(),
+            Member::Proxy => self.proxy_custody.clone(),
             Member::Runner(_) => ContentKind::SealedRunnerSecretId,
         };
-        self.login_dir(member, kind)
+        self.login_dir(member, &kind)
             .0
             .join(leaf(&row(member, kind)))
     }
@@ -265,7 +265,7 @@ impl MintingFiles {
     /// The directory a login file lives in, and the mode bits its anchor must not carry: the
     /// Egress Daemon's and the proxy's role id and keychain pointer sit in their own directory,
     /// everything else in `private/`.
-    fn login_dir(&self, member: Member, kind: ContentKind) -> (&PathBuf, u32) {
+    fn login_dir(&self, member: Member, kind: &ContentKind) -> (&PathBuf, u32) {
         match (member, kind) {
             (Member::Egress, ContentKind::MintRoleId | ContentKind::EgressSecretIdPointer) => {
                 (&self.egress, 0o022)
@@ -360,7 +360,7 @@ impl MintingFiles {
             member.sealed_kind(),
             member.role_id_kind(),
         ] {
-            let (dir, mask) = self.login_dir(member, kind);
+            let (dir, mask) = self.login_dir(member, &kind);
             let Some(anchor) = self.anchor(dir, mask)? else {
                 continue;
             };
@@ -399,7 +399,7 @@ impl MintingFiles {
     fn remove_login(&self, member: Member) -> Result<bool, EnrollError> {
         let mut removed = false;
         for kind in [member.sealed_kind(), member.role_id_kind()] {
-            let (dir, mask) = self.login_dir(member, kind);
+            let (dir, mask) = self.login_dir(member, &kind);
             removed |= self.remove_in(dir, mask, &leaf(&row(member, kind)))?;
         }
         Ok(removed)
@@ -421,8 +421,8 @@ impl MintingFiles {
 
     fn write_role_id(&self, member: Member, role_id: &str) -> Result<(), EnrollError> {
         let kind = member.role_id_kind();
+        let (dir, mask) = self.login_dir(member, &kind);
         let r = row(member, kind);
-        let (dir, mask) = self.login_dir(member, kind);
         let owner = match member {
             Member::Egress => FileOwner {
                 uid: self.root.uid,
@@ -2078,7 +2078,7 @@ mod tests {
     }
 
     fn wrote(h: &Host, member: Member) {
-        let (dir, _) = h.files.login_dir(member, member.sealed_kind());
+        let (dir, _) = h.files.login_dir(member, &member.sealed_kind());
         std::fs::write(dir.join(leaf(&row(member, member.sealed_kind()))), "x").unwrap();
     }
 
