@@ -245,6 +245,7 @@ mod tests {
         let rt = runtime();
         let mut model = Model::new(24, 80);
         assert!(screen.draw(painter("row")).unwrap());
+        assert!(screen.busy(), "the frame was not handed to the writer");
         assert!(shown(&rt, &mut screen));
         model.frame(&mut pty);
         assert_eq!(model.term.rows(), expected(24, "row"));
@@ -262,6 +263,7 @@ mod tests {
     impl Open {
         fn draw_shown(&mut self, word: &str) {
             assert!(self.screen.draw(painter(word)).unwrap());
+            assert!(self.screen.busy(), "the frame was not handed to the writer");
             assert!(shown(&self.rt, &mut self.screen));
             self.model.frame(&mut self.pty);
         }

@@ -127,6 +127,9 @@ exclude_re = [
   "^crates/maknae-io/src/host_net\\.rs:[0-9]+:[0-9]+: replace (subordinate_uids|host_resolvers) -> Result<Vec<[A-Za-z<>0-9]+>, IoError> with Ok\\(vec!\\[\\]\\)$",
   # #806: active_swaps differs from swaps_at only by the fixed /proc/swaps and /sys/block paths; a host with no swap cannot tell Ok(vec![]) from the real read, and the swaps_at mutants are all tested.
   "^crates/maknae-io/src/host_memory/linux\\.rs:[0-9]+:[0-9]+: replace active_swaps -> io::Result<Vec<SwapDevice>> with Ok\\(vec!\\[\\]\\)$",
+  # #886: the drop blanks Ratatui's two cell buffers just before they are freed, which only freed
+  # memory could show, and the wiping allocator wipes it; blank itself is held by blanking_empties_both_cell_buffers.
+  "^bins/maknae/src/screen/tui/screen\\.rs:[0-9]+:[0-9]+: replace <impl Drop for Screen>::drop with \\(\\)$",
   "^crates/maknae-io/src/delegated\\.rs:[0-9]+:[0-9]+: replace < with <= in mtime$",
   "^crates/maknae-io/src/delegated\\.rs:[0-9]+:[0-9]+: replace \\+ with (-|\\*) in recv_delegated$",
 ]
