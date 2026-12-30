@@ -232,7 +232,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
             LeafStep::LoginExpired => return Event::LoginExpired,
             LeafStep::Remint { valid } => {
                 if self.leaf.remint().await.is_err() && !valid {
-                    return Event::Done(Err(Failure::NoIdentity), None);
+                    return Event::Done(Err(Failure::Unauthenticated), None);
                 }
             }
         }
@@ -245,7 +245,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
         self.logins
             .tokens(&token_servers(bindings, forges), now)
             .await
-            .map_err(Failure::NotSent)
+            .map_err(|why| Failure::NotSent(Untrusted::new(Zeroizing::new(why))))
     }
 
     async fn perform(&self, op: Op, now: u64) -> Result<Answer, Failure> {
@@ -324,8 +324,10 @@ fn same(bound: &Binding, asked: &maknae_proto::GitRef) -> bool {
 fn failure(e: TaskerError) -> Failure {
     match e {
         TaskerError::Refused { outcome_unknown } => Failure::Refused { outcome_unknown },
-        TaskerError::Unreachable { after_write, .. } => Failure::Unreachable { after_write },
-        TaskerError::Protocol(why) => Failure::Protocol(why),
+        TaskerError::Unreachable { after_write, .. } => Failure::Unreachable {
+            maybe_sent: after_write,
+        },
+        TaskerError::Protocol(_) => Failure::Unreadable,
     }
 }
 
@@ -695,7 +697,7 @@ fn pump(
 ) {
     if let Some(op) = book.next_op(now, conv) {
         if ops.send(op).is_err() {
-            book.done(Err(Failure::Unreachable { after_write: false }), now, conv);
+            book.done(Err(Failure::Unreachable { maybe_sent: false }), now, conv);
         }
     }
 }
@@ -1590,7 +1592,9 @@ mod tests {
         };
         assert_eq!(
             why,
-            "no forge login is stored for github.com: run `maknae forge login github.com`, then retry"
+            Untrusted::from(
+                "no forge login is stored for github.com: run `maknae forge login github.com`, then retry"
+            )
         );
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
         let gitlab_only = "see https://gitlab.lab.local:8443/g/p/-/merge_requests/3";
@@ -2532,7 +2536,7 @@ mod tests {
         *kernel.leaf.0.lock().unwrap() = Some(now);
         assert!(matches!(
             kernel.send(Op::Collect { after: None }, now).await,
-            Event::Done(Err(Failure::NoIdentity), None)
+            Event::Done(Err(Failure::Unauthenticated), None)
         ));
         assert_eq!(
             kernel.tasker.calls().len(),

@@ -524,7 +524,7 @@ fn a_lost_connection_after_submit_rereads_and_never_resubmits() {
     run.submit("first", 1, 1);
     run.enter("second");
     assert!(matches!(run.op(), Op::Submit { .. }));
-    run.answer(Err(Failure::Unreachable { after_write: true }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: true }));
     assert_eq!(run.last_text(), text::outcome_unknown_line(Unknown::Submit));
     match run.op() {
         Op::Poll { after: Some(a) } => assert_eq!(a.seq(), 0),
@@ -534,7 +534,7 @@ fn a_lost_connection_after_submit_rereads_and_never_resubmits() {
     assert_eq!(run.book.status().len(), 1);
     run.enter("third");
     assert!(matches!(run.op(), Op::Submit { text } if text.expose() == "third"));
-    run.answer(Err(Failure::Unreachable { after_write: false }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
     assert_eq!(
         run.last_text(),
         "the kernel could not be reached; your request was not sent"
@@ -668,7 +668,7 @@ fn an_unreachable_kernel_changes_only_the_header_and_resumes() {
     run.now = 2_000;
     let op = run.op();
     assert!(matches!(op, Op::Poll { .. } | Op::Collect { .. }));
-    run.answer(Err(Failure::Unreachable { after_write: false }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
     assert_eq!(
         run.book.header().left,
         "hobi · kernel unreachable, retrying"
@@ -879,7 +879,7 @@ fn a_missing_plane_identity_has_its_own_header_and_sends_nothing_again() {
     let mut run = Run::new(Standing::Enrolled);
     run.enter("one");
     let _ = run.op();
-    run.answer(Err(Failure::NoIdentity));
+    run.answer(Err(Failure::Unauthenticated));
     assert_eq!(
         run.book.header().left,
         "hobi · cannot get a plane identity, retrying"
@@ -1078,7 +1078,7 @@ fn every_page_of_the_opening_collect_is_marked_away_and_a_retry_too() {
         now: 0,
     };
     let _ = run.op();
-    run.answer(Err(Failure::Unreachable { after_write: false }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
     let _ = run.op();
     run.answer(Ok(Answer::Tasks(vec![])));
     run.now = COLLECT_IDLE_MS;
@@ -1112,7 +1112,7 @@ fn a_task_found_after_a_lost_submit_is_waited_for() {
     let mut run = Run::with(Standing::Enrolled, true, vec![], vec![]);
     run.enter("one");
     let _ = run.op();
-    run.answer(Err(Failure::Unreachable { after_write: true }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: true }));
     assert!(matches!(run.op(), Op::Poll { .. }));
     run.answer(page(vec![view(1, 1, TaskState::Queued)], None));
     assert!(
@@ -1330,11 +1330,11 @@ fn the_connection_and_held_tasks_are_known_for_a_session_without_a_screen() {
     run.submit("one", 1, 1);
     run.now = 1_000;
     let _ = run.op();
-    run.answer(Err(Failure::Unreachable { after_write: false }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
     assert_eq!(run.book.link(), text::UNREACHABLE);
     run.now = 2_000;
     assert!(matches!(run.op(), Op::Collect { .. }));
-    run.answer(Err(Failure::Unreachable { after_write: false }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
     assert_eq!(run.book.link(), text::UNREACHABLE);
     assert!(matches!(run.op(), Op::Poll { .. }));
     run.answer(page(vec![view(1, 1, TaskState::Held)], None));
@@ -1361,7 +1361,7 @@ fn a_request_the_kernel_did_not_take_is_counted() {
     let mut run = Run::new(Standing::Enrolled);
     run.enter("one");
     let _ = run.op();
-    run.answer(Err(Failure::Unreachable { after_write: false }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
     assert_eq!(run.book.not_taken(), 1);
     run.enter("two");
     let _ = run.op();
@@ -1379,7 +1379,7 @@ fn a_request_the_kernel_did_not_take_is_counted() {
     assert_eq!(run.book.not_taken(), 3);
     run.enter("/list");
     let _ = run.op();
-    run.answer(Err(Failure::Unreachable { after_write: false }));
+    run.answer(Err(Failure::Unreachable { maybe_sent: false }));
     assert_eq!(run.book.not_taken(), 3, "a read is not counted");
 }
 
@@ -1500,11 +1500,11 @@ fn a_steering_verb_that_was_never_sent_says_nothing_was_sent() {
             "the system clock reads before 1970; nothing was sent",
         ),
         (
-            Failure::NoIdentity,
+            Failure::Unauthenticated,
             "no plane identity could be had; nothing was sent",
         ),
         (
-            Failure::Unreachable { after_write: false },
+            Failure::Unreachable { maybe_sent: false },
             "the kernel could not be reached; nothing was sent",
         ),
     ] {
@@ -1594,15 +1594,15 @@ fn a_read_that_fails_says_why_and_to_try_again() {
     for (failure, line) in [
         (REFUSED, "the kernel refused it"),
         (
-            Failure::Unreachable { after_write: true },
+            Failure::Unreachable { maybe_sent: true },
             "the kernel could not be reached; try again",
         ),
         (
-            Failure::Protocol("bad".into()),
+            Failure::Unreadable,
             "the kernel's answer could not be read; try again",
         ),
         (
-            Failure::NoIdentity,
+            Failure::Unauthenticated,
             "no plane identity could be had; try again",
         ),
         (
@@ -1664,8 +1664,8 @@ fn the_header_and_link_name_each_connection_state() {
     assert_eq!(book.link(), text::CONNECTING);
     let mut run = Run::new(Standing::Enrolled);
     for (failure, link) in [
-        (Failure::Protocol("bad".into()), text::UNREADABLE),
-        (Failure::NoIdentity, text::NO_IDENTITY),
+        (Failure::Unreadable, text::UNREADABLE),
+        (Failure::Unauthenticated, text::NO_IDENTITY),
     ] {
         run.enter("/list");
         assert!(matches!(run.op(), Op::ListAll));
@@ -1698,7 +1698,7 @@ fn an_unreadable_answer_to_a_submit_is_of_unknown_outcome() {
     let mut run = Run::new(Standing::Enrolled);
     run.enter("one");
     assert!(matches!(run.op(), Op::Submit { .. }));
-    run.answer(Err(Failure::Protocol("bad".into())));
+    run.answer(Err(Failure::Unreadable));
     assert_eq!(run.last_text(), text::outcome_unknown_line(Unknown::Submit));
     assert_eq!(run.book.not_taken(), 1);
     assert!(matches!(run.op(), Op::Poll { after: None }));

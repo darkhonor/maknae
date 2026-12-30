@@ -23,6 +23,12 @@ impl Untrusted {
     }
 }
 
+impl From<&str> for Untrusted {
+    fn from(text: &str) -> Untrusted {
+        Untrusted(Zeroizing::new(String::from(text)))
+    }
+}
+
 impl core::fmt::Debug for Untrusted {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Untrusted({} bytes)", self.len())
@@ -76,6 +82,12 @@ mod tests {
             format!("{:?}", untrusted("secret\u{1b}")),
             "Untrusted(7 bytes)"
         );
+    }
+
+    #[test]
+    fn untrusted_from_a_str_holds_the_same_bytes() {
+        assert_eq!(Untrusted::from("a\u{1b}한"), untrusted("a\u{1b}한"));
+        assert_ne!(Untrusted::from("a"), untrusted("b"));
     }
 
     #[test]

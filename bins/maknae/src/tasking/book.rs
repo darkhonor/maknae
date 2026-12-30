@@ -2,7 +2,7 @@ use super::commands::{parse, Parsed};
 use super::text::{self, Unknown};
 use crate::screen::store::{Conversation, EntryId, EntryKind};
 use crate::screen::HeaderLine;
-use maknae_client::{joined, Alloc, Unbound};
+use maknae_client::{joined, Alloc, Unbound, Untrusted};
 use maknae_proto::{
     AgentStanding, Binding, SecretText, TaskCursor, TaskPage, TaskRef, TaskReportPage,
     TaskReportView, TaskState, TaskView,
@@ -95,14 +95,15 @@ pub enum Failure {
         outcome_unknown: bool,
     },
     Unreachable {
-        after_write: bool,
+        maybe_sent: bool,
     },
-    Protocol(String),
-    /// No plane leaf could be had, so nothing was sent.
-    NoIdentity,
+    /// The answer could not be read.
+    Unreadable,
+    /// The connection could not prove who the person is, so nothing was sent.
+    Unauthenticated,
     Clock,
-    /// The client refused before sending, for this reason.
-    NotSent(String),
+    /// The connection refused before sending, for this reason.
+    NotSent(Untrusted),
 }
 
 impl Failure {
@@ -110,9 +111,9 @@ impl Failure {
     fn unknown(&self) -> bool {
         match self {
             Failure::Refused { outcome_unknown } => *outcome_unknown,
-            Failure::Unreachable { after_write } => *after_write,
-            Failure::Protocol(_) => true,
-            Failure::NoIdentity | Failure::Clock | Failure::NotSent(_) => false,
+            Failure::Unreachable { maybe_sent } => *maybe_sent,
+            Failure::Unreadable => true,
+            Failure::Unauthenticated | Failure::Clock | Failure::NotSent(_) => false,
         }
     }
 }
@@ -123,13 +124,14 @@ pub enum Entered {
     Leave,
 }
 
+/// The connection, as the last answer or failure left it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Connection {
+pub enum Link {
     Connecting,
     Connected,
     Unreachable,
     Unreadable,
-    NoIdentity,
+    Unauthenticated,
     Clock,
 }
 
@@ -226,7 +228,7 @@ pub struct Book {
     tasks: Vec<Task>,
     queue: VecDeque<(Op, Asked)>,
     flight: Option<Asked>,
-    connection: Connection,
+    connection: Link,
     reread: bool,
     sweep: Option<(TaskCursor, Option<u64>, u32)>,
     swept: BTreeSet<TaskRef>,
@@ -280,7 +282,7 @@ impl Book {
             tasks: Vec::new(),
             queue,
             flight: None,
-            connection: Connection::Connecting,
+            connection: Link::Connecting,
             reread: false,
             sweep: None,
             swept: BTreeSet::new(),
@@ -317,15 +319,15 @@ impl Book {
     pub fn header(&self) -> HeaderLine {
         let state = match (self.stopped, self.connection, self.standing) {
             (true, _, _) => text::LOGIN_ENDED,
-            (_, Connection::Unreachable, _) => text::UNREACHABLE,
-            (_, Connection::Unreadable, _) => text::UNREADABLE,
-            (_, Connection::NoIdentity, _) => text::NO_IDENTITY,
-            (_, Connection::Clock, _) => text::CLOCK,
+            (_, Link::Unreachable, _) => text::UNREACHABLE,
+            (_, Link::Unreadable, _) => text::UNREADABLE,
+            (_, Link::Unauthenticated, _) => text::NO_IDENTITY,
+            (_, Link::Clock, _) => text::CLOCK,
             (_, _, Standing::Removed) => "removed",
             (_, _, Standing::Contained) => "on hold (contained)",
             (_, _, Standing::Withdrawn) => "you can no longer task this agent",
-            (_, Connection::Connecting, Standing::Enrolled) => text::CONNECTING,
-            (_, Connection::Connected, Standing::Enrolled) => text::CONNECTED,
+            (_, Link::Connecting, Standing::Enrolled) => text::CONNECTING,
+            (_, Link::Connected, Standing::Enrolled) => text::CONNECTED,
         };
         let right = match self.held.len() {
             0 if !self.unsaid.is_empty() => "a notice is waiting: scroll down to read on".into(),
@@ -409,12 +411,12 @@ impl Book {
     /// The connection as the header names it.
     pub fn link(&self) -> &'static str {
         match self.connection {
-            Connection::Connecting => text::CONNECTING,
-            Connection::Connected => text::CONNECTED,
-            Connection::Unreachable => text::UNREACHABLE,
-            Connection::Unreadable => text::UNREADABLE,
-            Connection::NoIdentity => text::NO_IDENTITY,
-            Connection::Clock => text::CLOCK,
+            Link::Connecting => text::CONNECTING,
+            Link::Connected => text::CONNECTED,
+            Link::Unreachable => text::UNREACHABLE,
+            Link::Unreadable => text::UNREADABLE,
+            Link::Unauthenticated => text::NO_IDENTITY,
+            Link::Clock => text::CLOCK,
         }
     }
 
@@ -722,11 +724,11 @@ impl Book {
             _ => {}
         }
         match &answer {
-            Ok(_) | Err(Failure::Refused { .. }) => self.connection = Connection::Connected,
-            Err(Failure::Unreachable { .. }) => self.connection = Connection::Unreachable,
-            Err(Failure::Protocol(_)) => self.connection = Connection::Unreadable,
-            Err(Failure::NoIdentity) => self.connection = Connection::NoIdentity,
-            Err(Failure::Clock) => self.connection = Connection::Clock,
+            Ok(_) | Err(Failure::Refused { .. }) => self.connection = Link::Connected,
+            Err(Failure::Unreachable { .. }) => self.connection = Link::Unreachable,
+            Err(Failure::Unreadable) => self.connection = Link::Unreadable,
+            Err(Failure::Unauthenticated) => self.connection = Link::Unauthenticated,
+            Err(Failure::Clock) => self.connection = Link::Clock,
             Err(Failure::NotSent(_)) => {}
         }
         match (asked, answer) {
@@ -794,7 +796,7 @@ impl Book {
             (Asked::Drop(n), Err(e)) => self.steer_failed(Unknown::Drop(n), &e, conv),
             (Asked::StopAll, Err(e)) => self.steer_failed(Unknown::StopAll, &e, conv),
             (_, Ok(_)) => {
-                self.connection = Connection::Unreadable;
+                self.connection = Link::Unreadable;
                 self.say(
                     conv,
                     "the kernel answered with something other than what was asked",
@@ -826,10 +828,10 @@ impl Book {
             (_, Failure::Clock) => {
                 "the system clock reads before 1970; nothing was sent".to_string()
             }
-            (Unknown::Submit, Failure::NoIdentity) => {
+            (Unknown::Submit, Failure::Unauthenticated) => {
                 "no plane identity could be had; your request was not sent".to_string()
             }
-            (_, Failure::NoIdentity) => {
+            (_, Failure::Unauthenticated) => {
                 "no plane identity could be had; nothing was sent".to_string()
             }
             (Unknown::Submit, Failure::Unreachable { .. }) => {
@@ -839,9 +841,9 @@ impl Book {
                 "the kernel could not be reached; nothing was sent".to_string()
             }
             (Unknown::Submit, Failure::NotSent(why)) => {
-                format!("{why}; your request was not sent")
+                format!("{}; your request was not sent", reason(why))
             }
-            (_, Failure::NotSent(why)) => format!("{why}; nothing was sent"),
+            (_, Failure::NotSent(why)) => format!("{}; nothing was sent", reason(why)),
             _ => "the kernel refused it".to_string(),
         };
         self.say(conv, &line);
@@ -1122,7 +1124,7 @@ impl Book {
         if self.flight.is_some() || !self.queue.is_empty() || self.sweep.is_some() {
             return false;
         }
-        let unacked = !self.placed.is_empty() && self.connection == Connection::Connected;
+        let unacked = !self.placed.is_empty() && self.connection == Link::Connected;
         if !wait {
             return !unacked;
         }
@@ -1228,13 +1230,21 @@ fn read_failure(e: &Failure) -> String {
     match e {
         Failure::Refused { .. } => "the kernel refused it".into(),
         Failure::Unreachable { .. } => "the kernel could not be reached; try again".into(),
-        Failure::Protocol(_) => "the kernel's answer could not be read; try again".into(),
-        Failure::NoIdentity => "no plane identity could be had; try again".into(),
+        Failure::Unreadable => "the kernel's answer could not be read; try again".into(),
+        Failure::Unauthenticated => "no plane identity could be had; try again".into(),
         Failure::Clock => {
             "the system clock reads before 1970; set the clock, then try again".into()
         }
-        Failure::NotSent(why) => why.clone(),
+        Failure::NotSent(why) => reason(why),
     }
+}
+
+fn reason(why: &Untrusted) -> String {
+    let mut line = String::new();
+    why.read(&mut crate::screen::escape::Safe(&mut |piece| {
+        line.push_str(piece)
+    }));
+    line
 }
 
 #[cfg(test)]
@@ -1404,7 +1414,7 @@ mod tests {
         run.answer(page(vec![view(1, 1, TaskState::Working)], None));
         run.now = 2_000;
         let _ = run.op();
-        run.answer(Err(Failure::Unreachable { after_write: false }));
+        run.answer(Err(Failure::Unreachable { maybe_sent: false }));
         assert_eq!(run.book.tasks.len(), 1, "no task is invented");
         assert_eq!(
             run.book.tasks[0].state(),
