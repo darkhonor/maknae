@@ -643,13 +643,16 @@ mod tests {
     fn the_agent_unit_requires_and_follows_its_fence() {
         assert_eq!(
             lines_of(UNIT, "[Unit]", "Requires"),
-            ["maknae-agent-fence@%i.service"]
+            ["maknae-first-start.service maknae-agent-fence@%i.service"]
         );
         let after = lines_of(UNIT, "[Unit]", "After");
         assert_eq!(after.len(), 1);
-        assert!(after[0]
-            .split(' ')
-            .any(|u| u == "maknae-agent-fence@%i.service"));
+        for unit in [
+            "maknae-first-start.service",
+            "maknae-agent-fence@%i.service",
+        ] {
+            assert!(after[0].split(' ').any(|u| u == unit), "{unit}");
+        }
     }
 
     #[test]

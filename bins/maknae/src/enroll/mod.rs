@@ -169,7 +169,6 @@ pub enum EnrollError {
     NotInstalled {
         path: String,
     },
-    #[cfg(target_os = "macos")]
     MintingOnMacos,
     /// `egress/minting.yaml` is present but unusable.
     MintingConfig {
@@ -369,7 +368,6 @@ impl std::fmt::Display for EnrollError {
                 f,
                 "{path} is not installed — install the Maknae package first"
             ),
-            #[cfg(target_os = "macos")]
             EnrollError::MintingOnMacos => write!(
                 f,
                 "credential minting is Linux-only: custody of agent-<id>-seal-key is not built on macOS (ADR-0038); remove github_apps from /etc/maknae/egress/minting.yaml and do not pass --rotate-seal-key"
@@ -3165,55 +3163,58 @@ mod tests {
                 })
                 .collect()
         }
-        let row = |kind| {
-            artifact_table::artifact_table(Path::new("/home/op/.maknae"), false)
+        let graph_key = artifact_table::artifact_table(Path::new("/home/op/.maknae"), false)
+            .into_iter()
+            .find(|a| a.content == artifact_table::ContentKind::SealedGraphKey)
+            .expect("the row exists")
+            .path
+            .to_string_lossy()
+            .into_owned();
+        let sealed = |key: artifact_table::SealedKey| {
+            let path = artifact_table::first_start_rows(maknae_vault::SealPubHome::RedHat, false)
                 .into_iter()
-                .find(|a| a.content == kind)
+                .find(|a| a.content == artifact_table::ContentKind::SealedKey(key.clone()))
                 .expect("the row exists")
                 .path
                 .to_string_lossy()
-                .into_owned()
+                .into_owned();
+            (key.cred_name().into_owned(), path)
         };
-        let maknaed = loaded(include_str!("../../../../packaging/common/maknaed.service"));
-        assert!(
-            maknaed.contains(&(
-                maknae_vault::GRAPH_KEY_CRED_NAME.to_string(),
-                row(artifact_table::ContentKind::SealedGraphKey)
-            )),
-            "{maknaed:?}"
-        );
-        let egress = loaded(include_str!(
-            "../../../../packaging/common/maknae-egress.service"
-        ));
-        let path = |rows: Vec<artifact_table::Artifact>, kind| {
-            rows.into_iter()
-                .find(|a| a.content == kind)
-                .expect("the row exists")
-                .path
-                .to_string_lossy()
-                .into_owned()
-        };
-        assert_eq!(
-            egress,
-            vec![
-                (
-                    maknae_vault::EGRESS_SEAL_KEY_CRED_NAME.to_string(),
-                    path(
-                        artifact_table::first_start_rows(maknae_vault::SealPubHome::RedHat, false),
-                        artifact_table::ContentKind::SealedKey(
-                            artifact_table::SealedKey::EgressSeal
-                        )
-                    )
-                ),
-                (
-                    maknae_vault::EGRESS_SECRET_ID_CRED_NAME.to_string(),
-                    path(
-                        artifact_table::minting_rows(),
-                        artifact_table::ContentKind::SealedEgressSecretId
-                    )
-                ),
-            ]
-        );
+        use artifact_table::{Ca, Component, SealedKey};
+        for (unit, want) in [
+            (
+                include_str!("../../../../packaging/common/maknaed.service"),
+                vec![
+                    sealed(SealedKey::Ca(Ca::Internal)),
+                    (maknae_vault::GRAPH_KEY_CRED_NAME.to_string(), graph_key),
+                ],
+            ),
+            (
+                include_str!("../../../../packaging/common/maknae-egress.service"),
+                vec![
+                    sealed(SealedKey::EgressSeal),
+                    sealed(SealedKey::Identity(Component::Egress)),
+                ],
+            ),
+            (
+                include_str!("../../../../packaging/common/maknae-proxy.service"),
+                vec![sealed(SealedKey::Identity(Component::Proxy))],
+            ),
+            (
+                include_str!("../../../../packaging/launch/maknae-tool-run.service"),
+                vec![sealed(SealedKey::Identity(Component::Runner(
+                    maknae_vault::Audience::People,
+                )))],
+            ),
+            (
+                include_str!("../../../../packaging/launch/maknae-tool-run-agent.service"),
+                vec![sealed(SealedKey::Identity(Component::Runner(
+                    maknae_vault::Audience::Agents,
+                )))],
+            ),
+        ] {
+            assert_eq!(loaded(unit), want, "{unit}");
+        }
     }
 
     #[test]
