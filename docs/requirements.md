@@ -100,15 +100,14 @@ Linux only. Each row says which mode needs it; "both" means rootless and rootful
 ## External services
 
 - **Vault** ([runbook chapter 4](runbook.md#chapter-4--it-acts-packaged-agent-conversation-242)), holding:
-  - the PKI mounts and the `maknae-kernel` role;
-  - the AppRole mount `maknae-approle`, with the one AppRole `maknaed` and its policy;
-  - the AppRole mount `maknae-proxy-approle`, with the one AppRole `maknae-proxy` and the proxy's member policy;
   - the KV v2 mount `maknae-kv`, under which each user's keys live at `maknae-kv/data/<user_prefix>/<user>/…` (default `user_prefix` `maknae/users`), readable and writable only by that user's login;
   - the userpass mount `maknae-userpass`, one userpass user per local user, an identity entity `maknae-<user>` for each, and the group `maknae-users` that grants them the `maknae-user` policy;
+  - for each agent, the AppRole mount `maknae-agent-approle` with its role `agent-<id>`, policy and entity;
+  - when the Egress Daemon mints GitHub App tokens, the Transit mount and the AppRole `maknae-egress` on its own mount;
   - the Vault CA, as a PEM file on the host.
 
-  `deploy/vault-pki` is one way to create these; a deployment that manages Vault its own way creates the same objects. `maknae enroll` creates none of them.
-- **An operator Vault token carrying the `maknae-enroll` policy** (`vault token create -policy=maknae-enroll`) for `maknae enroll`. Without it every enroll call returns 403.
+  Vault issues no certificate: each host's own certificate authority, made by `maknae first-start`, signs every component's certificate ([runbook chapter 1](runbook.md#chapter-1--the-hosts-certificate-authority-maknae-first-start)). `deploy/vault-pki` is one way to create these; a deployment that manages Vault its own way creates the same objects. `maknae enroll` creates none of them.
+- **An operator Vault token carrying the `maknae-enroll` policy** (`vault token create -policy=maknae-enroll`) for a `maknae enroll` that places or takes back the Egress Daemon's minting login, and one carrying `maknae-enroll-agent` for `maknae enroll agent`. An enroll that does neither needs no token.
 - **A model provider's API key**, stored by each user in Vault ([runbook chapter 4, step 6](runbook.md#6-store-your-key-and-choose-your-provider)). It never goes in a file on the host.
 - **A container registry** for tool images, reached only through `maknae-proxy`, and at least one site key in `/etc/maknae-launch/keys/` for the image checks ([runbook chapter 6, step 9](runbook.md#9-the-container-runtime)).
 
@@ -118,7 +117,7 @@ Linux only. Each row says which mode needs it; "both" means rootless and rootful
 
 | Port | Protocol | Listener | Who connects | SELinux label (EL) | Notes |
 |---|---|---|---|---|---|
-| the Vault port in `vault.addr` (for example 8200) | TCP | Vault | `maknaed`, the Egress Daemon, `maknae-proxy`, each `maknae-agentd` | `maknae_vault_port_t` | the package labels it at every install and upgrade, and `maknae enroll` before it contacts Vault. **Vault cannot listen on 443**, which base policy labels `http_port_t` and the ports helper never relabels |
+| the Vault port in `--vault-addr` (for example 8200) | TCP | Vault | the Egress Daemon, each `maknae-agentd`, each user's `maknae` CLI | `maknae_vault_port_t` | `maknae enroll` labels it before it contacts Vault; the package labels none. **Vault cannot listen on 443**, which base policy labels `http_port_t` and the ports helper never relabels |
 | 443 | TCP | the model provider | the Egress Daemon | `http_port_t` | outbound only; which endpoint is reached is decided by the kernel over root-owned configuration |
 | 9797 on `127.0.0.1` and `[::1]` (`proxy.yaml` `listen`) | TCP | `maknae-proxy` | tool pulls, proxied tools through their relay, the web tools, agents | `maknae_proxy_port_t` | loopback only; the RPM labels 9797; a changed `listen` needs its own label and, for each agent, `maknae enroll agent <id> --refresh-access` |
 | 9798 | TCP | a rootless launch's relay, on the launch's own Podman network gateway | the tool | `maknae_relay_port_t` | the RPM labels it. Rootful launches have `--network=none` and reach the proxy through a Unix socket instead |

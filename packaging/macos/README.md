@@ -26,32 +26,36 @@ The payload ships `/usr/local/share/maknae/grammars/gh.yaml` (the vendor grammar
 
 ## Plane secrets: the System keychain
 
-`sudo maknae enroll` writes one generic-password item per plane into
-`/Library/Keychains/System.keychain` (service `io.maknae.maknaed` / `io.maknae.maknae-egress`,
-account `secret-id`), ACL'd to that plane's designated requirement, named by root-owned pointer
-files `private/maknaed-secret-id.keychain` and `egress/maknae-egress-secret-id.keychain` under
-`/etc/maknae`. The daemon's item holds its AppRole SecretID; the Egress Daemon's holds the
-lower-case hex of its P-384 seal key's PKCS#8 DER
+`sudo maknae first-start` writes the host's private keys as generic-password items into
+`/Library/Keychains/System.keychain`, account `secret-id`, each ACL'd to the designated
+requirement of the one binary that reads it: the root and client issuer keys
+(`io.maknae.maknae.root-ca-key`, `io.maknae.maknae.client-issuer-key`, read by `maknae` as
+root), the internal issuer key (`io.maknae.maknaed.issuer`, read by `maknaed`), the Egress
+Daemon's and the proxy's identity keys (`io.maknae.maknae-egress.identity-key`,
+`io.maknae.maknae-proxy.identity-key`), and the Egress Daemon's seal key
+(`io.maknae.maknae-egress`), which holds the lower-case hex of its seal key's PKCS#8 DER
 ([ADR-0028](../../design/adr/ADR-0028-per-user-model-providers-and-kernel-blind-credentials.md)
-decision 6). The forward proxy's Vault SecretID is the item `io.maknae.maknae-proxy.secret-id`
-(account `secret-id`), ACL'd to `maknae-proxy`'s designated requirement and named by
-`proxy/maknae-proxy-secret-id.keychain`. Each process checks it runs as its own account before reading; the posture this
+decision 6). Root-owned pointer files under `/etc/maknae`, `private/maknaed-issuer-key.keychain`
+and `egress/maknae-egress-secret-id.keychain`, name the issuer's and the seal key's items.
+`sudo maknae enroll` adds the kernel graph key (`io.maknae.maknaed.graph`), and
+`maknae enroll agent` each agent's SecretID and identity key. Each process checks it runs as
+its own account before reading; the posture this
 gives is `code_bound` — no Secure Enclave route reaches a launchd daemon
 ([ADR-0018](../../design/adr/ADR-0018-local-plane-authorization-deployment-model.md) decision 6).
-Enroll checks, in `bins/maknae/src/enroll/keychain_write.rs`: root-install (`check_install_path`),
+First start and enroll check, in `bins/maknae/src/enroll/keychain_write.rs`: root-install (`check_install_path`),
 Developer ID of one team (`own_team`), and — per plane — Hardened Runtime, no entitlements and a
 strong embedded designated requirement before writing (`verify_release`).
 
-Enroll also publishes the seal key's public half, root-owned `0644` in a `0755` directory, at
-`/Library/Application Support/Maknae/pki/seal.pub`. Every user's `maknae` reads it there directly,
+First start also publishes the seal key's public half and the three CA certificates, root-owned `0644` in a `0755` directory, in
+`/Library/Application Support/Maknae/pki/`. Every user's `maknae` reads it there directly,
 never through `maknaed`, and refuses it unless it is root-owned, not group- or other-writable, a
 regular file with one link and at most 215 bytes. Neither `_maknae` nor `_maknae-egress` can
 write it.
 
-The CLI holds no SecretID. `maknae login` keeps the user's Vault token in that user's default
+The CLI holds no key and no certificate. `maknae login` keeps the user's Vault token in that user's default
 keychain (usually login: service `maknae-cli`, account `maknae-vault-token`), and `maknae logout`
-revokes and erases it. `uninstall.sh` deletes every plane item but the graph key (the `kc_left` keychain loop:
-`maknaed`'s SecretID, the Egress Daemon's seal key and SecretID, and the proxy's SecretID)
+revokes and erases it. `uninstall.sh` deletes every plane item but the graph key (the `kc_left` keychain loops: the CA
+keys, the identity keys, the Egress Daemon's seal key, and each agent's SecretID and identity key)
 and the published CA certificates and `seal.pub` (the `pki_left` block after it), and its closing `FAILED:` report
 exits non-zero if any remains; smoke phase 2 runs it as root. A user's token item is that user's: run `maknae logout` as each user before
 uninstalling.
@@ -145,9 +149,9 @@ The deltas that follow from that, stated rather than left implicit:
 - **(e)** The deputy binds its own socket. launchd socket activation would need
   `launch_activate_socket`, a C API the Rust TCB does not call (ADR-0023). No date.
 - **(f)** No shutdown ordering. `launchd.plist(5)` has no ordering key like systemd's
-  `After=`/`Before=` (**Apple-documented**). On SIGTERM the deputy retires its plane leaf,
-  revokes its Vault tokens within `PLANE_SHUTDOWN_BOUND` and exits; its plist's `ExitTimeOut`
-  (75 s) covers that bound. It does not drain provider calls, so a call in flight at shutdown is
+  `After=`/`Before=` (**Apple-documented**). On SIGTERM the deputy retires its plane leaf, which
+  lives only in memory, and exits; its plist sets no `ExitTimeOut`, so launchd's 20 s default
+  applies. It does not drain provider calls, so a call in flight at shutdown is
   cut off (**inferred**). The kernel records that turn `OutcomeUnknown`, "the provider may have
   received the prompt" (`crates/maknae-kernel/src/egress.rs:89-96,580-585`), not "nothing left".
 - **(g)** `kickstart -k` restarts the definition launchd already holds (**Apple-documented**,

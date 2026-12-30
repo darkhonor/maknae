@@ -378,11 +378,11 @@ So *"administrators must not hold the user's credential"* and *"the deputy must 
 
 **And one property changes hands: reconciliation moves from boot to use time.** Today the equivalent check is deliberately a **boot** refusal — `egress-bounds.yaml`'s prefix is validated against every registered `key_vault_path` at boot precisely so that a mismatch is *"a boot refusal, not a silent 403 at request time."* A per-user document cannot be boot-validated: it may not exist yet, and it may change while the daemon runs. So the reconciliation becomes a **per-request decision**, and it must be an **audited refusal naming the unauthorized endpoint** — never a silent failure, and never a fallback to an administrator-held credential, which would be the worst outcome available.
 
-### Vault currently fuses the certificate authority with the secret store
+### Vault fused the certificate authority with the secret store
 
-The sharpest structural finding from this discussion, and a **separate seam** from the one above.
+The sharpest structural finding from this discussion, and a **separate seam** from the one above. [ADR-0043](adr/ADR-0043-maknaes-own-certificate-authority.md) has since separated them: the host's own CA issues the plane's certificates, and `deploy/vault-pki` provisions only secrets and logins.
 
-`deploy/vault-pki/main.tf` provisions, from one Vault: the PKI root certificate, the intermediate, the signing roles for each principal — **and** the `maknae_kv` mount holding provider keys. The HomeLab model the maintainer describes splits exactly these: **Let's Encrypt for certificates, 1Password or Bitwarden for secrets.** So two independent concerns are one component today:
+`deploy/vault-pki/main.tf` provisioned, from one Vault: the PKI root certificate, the intermediate, the signing roles for each principal — **and** the `maknae_kv` mount holding provider keys. The HomeLab model the maintainer describes splits exactly these: **Let's Encrypt for certificates, 1Password or Bitwarden for secrets.** So two independent concerns are one component today:
 
 - **secret source** — already seamed at `KeySource`;
 - **certificate provenance** — **not seamed at all**; `maknae-vault` *is* the TLS identity path.

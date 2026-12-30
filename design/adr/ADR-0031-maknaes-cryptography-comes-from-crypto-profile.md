@@ -5,6 +5,8 @@
 - **Deciders:** Alex Ackerman (maintainer)
 - **Raised by:** [#589](https://github.com/darkhonor/maknae/issues/589)
 
+> **Amended 2026-12-31 ([ADR-0043](ADR-0043-maknaes-own-certificate-authority.md)).** `maknae-crypto` holds Maknae's certificate authority, `maknae_crypto::ca`, until it moves into `crypto-profile` (crypto-profile#164). For it, `maknae-crypto` declares `rcgen` itself, pinned exactly to `crypto-profile-awslc4`'s own release (`=0.14.12`, features `aws_lc_rs`, `fips` and `pem`, not `x509-parser`), and `x509-parser`. `deny.toml` admits `rcgen` to the wrappers `crypto-profile-awslc4` and `maknae-crypto`. So until that move `rcgen` is not declared only by `crypto-profile-awslc4`, and the CA is implemented in the adapter rather than the backend; every other member reaches it only through `maknae-crypto`.
+
 ## Context
 
 `maknae-crypto` (ADR-0030) was extracted into the public `crypto-profile` crates, published as 0.9.0 on 2026-10-30: a core crate of algorithm types, profiles and a conformance suite, and one backend per AWS-LC FIPS module line. Maknae and other projects then share one reviewed implementation instead of each carrying its own.

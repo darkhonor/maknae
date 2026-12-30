@@ -59,8 +59,8 @@ daemon spawns no subprocess).
 
 The Agent Daemon's profile (`apparmor/usr.bin.maknae-agentd`) is one profile for every
 enrolled agent. It reads its own configuration files under `/etc/maknae/agents/*/`, the
-three CA certificates in `/etc/maknae/tls/`, `/etc/ssl/maknae/seal.pub` and its decrypted
-credential, connects to `/run/maknae-agent/maknaed.sock` and over TCP to Vault, and writes
+internal issuer and the Vault CA in `/etc/maknae/tls/`, `/etc/ssl/maknae/seal.pub` and its decrypted
+credentials, connects to `/run/maknae-agent/maknaed.sock`, to the issue socket `/run/maknae-issue/issue.sock` and over TCP to Vault, and writes
 only in the enrolled agents' homes, through `owner` rules. The homes come from
 `/etc/apparmor.d/tunables/maknae-agents`, whose placeholder names no directory, so the profile
 loads with no agent enrolled; `maknae enroll agent` writes the agent's home to

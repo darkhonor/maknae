@@ -231,7 +231,7 @@ The first start after this upgrade migrates the kernel graph store, with no acti
 
 `maknaed` now keeps its enforcement state in an encrypted store, and will not start without the key that encrypts it.
 
-**After upgrading, run `sudo maknae enroll` once**, with the same arguments you enrolled with ([runbook Chapter 4 step 3](runbook.md#3-enroll)). It creates the kernel graph key, and only when no key is present: it never rotates an existing one, because a new key cannot read the existing store. Like every re-enroll, it also rotates `maknaed`'s SecretID. Then restart the daemon:
+**After upgrading, run `sudo maknae enroll` once**, with the same arguments you enrolled with ([runbook Chapter 4 step 3](runbook.md#3-enroll)). It creates the kernel graph key, and only when no key is present: it never rotates an existing one, because a new key cannot read the existing store. Then restart the daemon:
 
 ```bash
 sudo systemctl restart maknaed                          # Linux

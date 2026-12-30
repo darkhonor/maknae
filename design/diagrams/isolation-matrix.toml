@@ -102,14 +102,14 @@ subject = "cli_a"
 object = "key_a"
 right = "r"
 control = "A's own userpass identity reads it, response-wrapped (min_wrapping_ttl), and A can unwrap that token itself: the accepted residual #429"
-evidence = "bins/maknae/src/agent.rs:248 · deploy/vault-pki/main.tf:207 · ADR-0028"
+evidence = "bins/maknae/src/agent.rs:248 · deploy/vault-pki/main.tf:31 · ADR-0028"
 
 [[cell]]
 subject = "cli_a"
 object = "key_b"
 right = "none"
 control = "Vault templated policy maknae-user scopes reads to maknae/users/{{identity.entity.aliases.<accessor>.name}}, so A's login reaches only A's subtree"
-evidence = "deploy/vault-pki/main.tf:207 · docs/verification-walkthrough.md (C2, measured 403)"
+evidence = "deploy/vault-pki/main.tf:31 · docs/verification-walkthrough.md (C2, measured 403)"
 
 [[cell]]
 subject = "cli_a"
@@ -146,14 +146,14 @@ subject = "cli_b"
 object = "key_a"
 right = "none"
 control = "Vault templated policy maknae-user scopes reads to maknae/users/{{identity.entity.aliases.<accessor>.name}}, so B's login cannot read A's subtree, wrapped or not"
-evidence = "deploy/vault-pki/main.tf:207 · docs/verification-walkthrough.md (C2, measured 403)"
+evidence = "deploy/vault-pki/main.tf:31 · docs/verification-walkthrough.md (C2, measured 403)"
 
 [[cell]]
 subject = "cli_b"
 object = "key_b"
 right = "r"
 control = "B's own userpass identity reads it, response-wrapped, and B can unwrap that token itself: the accepted residual #429, as for A"
-evidence = "deploy/vault-pki/main.tf:207 · ADR-0028"
+evidence = "deploy/vault-pki/main.tf:31 · ADR-0028"
 
 [[cell]]
 subject = "cli_b"
@@ -233,15 +233,15 @@ evidence = "crates/maknae-kernel/src/run.rs · crates/maknae-loop/src/agent.rs"
 subject = "kernel"
 object = "key_a"
 right = "none"
-control = "maknaed's AppRole policy grants no KV path, and the wrapping token reaches it only sealed: the seal private key is held only by the Egress Daemon (Linux root:root 0400 credential loaded by LoadCredentialEncrypted into the _maknae-egress unit; macOS keychain item whose ACL trusts only the egress binary); residual: maknaed can attach a user's sealed token to content of its own choosing, using the key without reading it"
-evidence = "deploy/vault-pki/main.tf:158 · packaging/common/maknae-egress.service · bins/maknae/src/enroll/artifact_table.rs:214-228 · bins/maknae/src/enroll/keychain_write.rs:11,67 · crates/maknae-vault/src/seal_key_io.rs:9 · ADR-0028"
+control = "maknaed holds no Vault login, and the wrapping token reaches it only sealed: the seal private key is held only by the Egress Daemon (Linux root:root 0400 credential loaded by LoadCredentialEncrypted into the _maknae-egress unit; macOS keychain item whose ACL trusts only the egress binary); residual: maknaed can attach a user's sealed token to content of its own choosing, using the key without reading it"
+evidence = "packaging/common/maknae-egress.service · bins/maknae/src/first_start.rs · crates/maknae-vault/src/seal_key_io.rs · ADR-0028 · ADR-0043"
 
 [[cell]]
 subject = "kernel"
 object = "key_b"
 right = "none"
-control = "as for A's key: no KV grant in maknaed's AppRole policy and no seal private key; the same residual: maknaed can attach B's sealed token to content of its own choosing"
-evidence = "deploy/vault-pki/main.tf:158 · packaging/common/maknae-egress.service · crates/maknae-vault/src/seal_key_io.rs:9 · ADR-0028"
+control = "as for A's key: no Vault login in maknaed and no seal private key; the same residual: maknaed can attach B's sealed token to content of its own choosing"
+evidence = "packaging/common/maknae-egress.service · crates/maknae-vault/src/seal_key_io.rs · ADR-0028 · ADR-0043"
 
 [[cell]]
 subject = "kernel"
@@ -322,14 +322,14 @@ subject = "vault"
 object = "key_a"
 right = "r"
 control = "Vault is the only store of a user's key, and hands it out only response-wrapped (min_wrapping_ttl); whoever holds the wrapping token can redeem it at sys/wrapping/unwrap, so the user can still read their own key: the accepted residual #429"
-evidence = "deploy/vault-pki/main.tf:209 · ADR-0028"
+evidence = "deploy/vault-pki/main.tf:33 · ADR-0028"
 
 [[cell]]
 subject = "vault"
 object = "key_b"
 right = "r"
 control = "Vault is the only store of a user's key, and hands it out only response-wrapped (min_wrapping_ttl); whoever holds the wrapping token can redeem it at sys/wrapping/unwrap, so the user can still read their own key: the accepted residual #429"
-evidence = "deploy/vault-pki/main.tf:209 · ADR-0028"
+evidence = "deploy/vault-pki/main.tf:33 · ADR-0028"
 
 [[cell]]
 subject = "vault"
@@ -357,7 +357,7 @@ subject = "vault"
 object = "meta"
 right = "p"
 control = "part: it sees the user's userpass identity and the key path of the wrapped read, and the provider only as far as the key subpath names it; never the model or conversation"
-evidence = "deploy/vault-pki/main.tf:207 · crates/maknae-vault/src/api_request.rs:123"
+evidence = "deploy/vault-pki/main.tf:31 · crates/maknae-vault/src/api_request.rs:123"
 
 # --- Model provider -------------------------------------------------------
 

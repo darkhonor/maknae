@@ -91,23 +91,32 @@ flow, **in this order**:
 
 # 2. Nothing to label: on SELinux hosts enroll labels Vault's port.
 
-# 3. Enroll this deployment (writes the sealed daemon credential, the Egress
-#    Daemon's sealed seal key and its published seal.pub, egress-bounds.yaml
-#    and the principal).
-sudo maknae enroll --deployment-id <id>
+# 3. Run first start, which makes the host's certificate authority, the
+#    component identity keys and the Egress Daemon's seal key. The package
+#    enables it at boot, so a reboot also runs it.
+sudo systemctl start maknae-first-start
 
-# 4. Re-login so your shell picks up the new `maknae` group membership.
+# 4. Enroll this deployment (writes maknae.yaml with the principal,
+#    egress-bounds.yaml, the Vault CA and the kernel graph key). It asks for
+#    no Vault token unless minting.yaml configures a GitHub App, or no longer
+#    does. maknaed cannot start before this: its graph key is not there yet,
+#    and systemd fails it with "Failed to set up credentials: Protocol error"
+#    (status 243).
+sudo maknae enroll --deployment-id <id> --vault-addr https://<vault-host>:8200 \
+  --vault-ca /path/to/vault-ca.pem
+
+# 5. Re-login so your shell picks up the new `maknae` group membership.
 #    (Log out/in, or `exec su - $USER`. `id` should now list the `maknae` group.)
 
-# 5. Enable and start the daemon.
-sudo systemctl enable --now maknaed
+# 6. Enable and start the daemon, the proxy and the egress deputy's socket.
+#    The socket unit is preset-disabled, and without it every permitted
+#    prompt is refused as "egress backend not ready".
+sudo systemctl enable --now maknaed maknae-proxy maknae-egress.socket
+#    On a rootful host (runtime.mode: rootful) also enable the runners' sockets:
+#    sudo systemctl enable --now maknae-tool-run.socket maknae-tool-run-relay.socket \
+#      maknae-tool-run-agent.socket maknae-tool-run-agent-relay.socket
 
-# 6. With providers authorized (the `providers:` section of maknae.yaml): the
-#    egress deputy's SOCKET unit is preset-disabled, and without it every
-#    permitted prompt is refused as "egress backend not ready".
-sudo systemctl enable --now maknae-egress.socket
-
-# 7. Each user logs in to Vault (userpass) before any `maknae` command.
+# 7. Each user logs in to Vault (userpass) before their first turn.
 maknae login
 ```
 
@@ -136,7 +145,7 @@ sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <vault-tcp-port>
 On Debian/AppArmor hosts the helper is shipped for layout parity but is a no-op —
 AppArmor has no port-label model — and enroll labels nothing there.
 
-### Why step 4 (re-login) is required
+### Why step 5 (re-login) is required
 
 The UDS the daemon binds is group-`maknae`, mode `0660`. Membership in `maknae` is
 what authorizes an operator to talk to the socket, and group membership is only
@@ -240,7 +249,7 @@ key; see `sign.sh --help`.
 
 **On RHEL / Rocky 9 `maknae enroll` is expected to complete now that the
 `systemd-creds --user` step is gone, but it has not yet been run live, and neither has
-the enroll → serve round trip.** Enroll seals the daemon's SecretID and the Egress Daemon's seal
+the enroll → serve round trip.** First start seals the CA keys, the identity keys and the Egress Daemon's seal
 key with the system `systemd-creds` (TPM2), which systemd 252 provides; the
 `systemd-creds --user` step that needs systemd ≥ 256 served only the CLI SecretID,
 which no longer exists (#73). On el9 `maknae login` keeps the user's Vault token in
