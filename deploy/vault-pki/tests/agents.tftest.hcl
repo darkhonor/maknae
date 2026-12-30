@@ -1,10 +1,7 @@
 mock_provider "vault" {}
 
 variables {
-  deployment_id     = "test"
   egress_bind_cidrs = ["10.0.0.5/32"]
-  runner_bind_cidrs = ["10.0.0.6/32"]
-  proxy_bind_cidrs  = ["10.0.0.7/32"]
   maknae_agents = {
     hobi = {}
     suga = {}
@@ -19,8 +16,8 @@ run "agents_shape" {
     error_message = "one policy and one AppRole role per agent id"
   }
   assert {
-    condition     = vault_auth_backend.agent_approle.path == "maknae-agent-approle" && vault_auth_backend.agent_approle.path != vault_auth_backend.approle.path
-    error_message = "agents log in through their own AppRole mount, never maknaed's"
+    condition     = vault_auth_backend.agent_approle.path == "maknae-agent-approle" && vault_auth_backend.agent_approle.path != vault_auth_backend.egress_approle.path
+    error_message = "agents log in through their own AppRole mount, never egress's"
   }
   assert {
     condition     = vault_approle_auth_backend_role.agent["hobi"].role_name == "agent-hobi" && vault_approle_auth_backend_role.agent["hobi"].backend == "maknae-agent-approle"
@@ -67,15 +64,6 @@ run "agents_shape" {
       path "maknae-kv/undelete/maknae/agents/hobi/*" { capabilities = ["deny"] }
       path "maknae-kv/subkeys/maknae/agents/hobi" { capabilities = ["deny"] }
       path "maknae-kv/subkeys/maknae/agents/hobi/*" { capabilities = ["deny"] }
-      path "maknae-pki-int/sign/maknae-agent-hobi" {
-        capabilities      = ["update"]
-        denied_parameters = { "not_after" = [] }
-      }
-      path "maknae-pki-int/sign/maknae-helper-hobi" {
-        capabilities      = ["update"]
-        denied_parameters = { "not_after" = [] }
-      }
-      path "maknae-pki-int/issuer/default/json" { capabilities = ["read"] }
       path "auth/token/renew-self"  { capabilities = ["update"] }
       path "auth/token/lookup-self" { capabilities = ["read"] }
       path "auth/token/revoke-self" { capabilities = ["update"] }
@@ -222,12 +210,12 @@ run "sibling_prefix_is_not_overlap" {
   }
 }
 
-run "agent_mount_equal_to_maknaed_mount_refused" {
+run "agent_mount_equal_to_egress_mount_refused" {
   command = plan
   variables {
-    agent_approle_path = "maknae-approle"
+    agent_approle_path = "maknae-egress-approle"
   }
-  expect_failures = [vault_auth_backend.agent_approle]
+  expect_failures = [var.egress_approle_path]
 }
 
 run "unbounded_token_refused" {
@@ -291,111 +279,6 @@ run "agent_prefix_trailing_glob_refused" {
   expect_failures = [var.agent_prefix]
 }
 
-run "agent_pki_role_and_grant" {
-  command = plan
-
-  assert {
-    condition     = toset(keys(vault_pki_secret_backend_role.agent)) == toset(["hobi", "suga"]) && vault_pki_secret_backend_role.agent["hobi"].name == "maknae-agent-hobi" && vault_pki_secret_backend_role.agent["hobi"].backend == vault_mount.maknae_int.path
-    error_message = "one PKI role maknae-agent-<id> per agent on the intermediate mount"
-  }
-  assert {
-    condition     = vault_pki_secret_backend_role.agent["hobi"].allowed_uri_sans == tolist(["spiffe://test/plane/agent/hobi"]) && vault_pki_secret_backend_role.agent["suga"].allowed_uri_sans == tolist(["spiffe://test/plane/agent/suga"])
-    error_message = "each role admits exactly its own agent SAN"
-  }
-  assert {
-    condition     = vault_pki_secret_backend_role.agent["hobi"].use_csr_sans == true && vault_pki_secret_backend_role.agent["hobi"].use_csr_common_name == false
-    error_message = "the SAN comes from the CSR, never a CN"
-  }
-  assert {
-    condition     = vault_pki_secret_backend_role.agent["hobi"].allow_ip_sans == false && vault_pki_secret_backend_role.agent["hobi"].allow_localhost == false && vault_pki_secret_backend_role.agent["hobi"].allow_wildcard_certificates == false && length(vault_pki_secret_backend_role.agent["hobi"].allowed_domains) == 0 && length(vault_pki_secret_backend_role.agent["hobi"].allowed_other_sans) == 0 && vault_pki_secret_backend_role.agent["hobi"].require_cn == false && vault_pki_secret_backend_role.agent["hobi"].allow_any_name == false
-    error_message = "every other SAN channel is closed"
-  }
-  assert {
-    condition     = vault_pki_secret_backend_role.agent["hobi"].client_flag == true && vault_pki_secret_backend_role.agent["hobi"].server_flag == false && vault_pki_secret_backend_role.agent["hobi"].no_store == true
-    error_message = "an agent leaf is client-only and unstored"
-  }
-  assert {
-    condition     = vault_pki_secret_backend_role.agent["hobi"].ttl == "3600" && vault_pki_secret_backend_role.agent["hobi"].max_ttl == "3600"
-    error_message = "agent leaf ttl and max_ttl default to 3600 seconds"
-  }
-  assert {
-    condition     = vault_pki_secret_backend_role.agent["hobi"].key_type == local.plane_key.key_type && vault_pki_secret_backend_role.agent["hobi"].parameter_set == local.plane_key.parameter_set && vault_pki_secret_backend_role.agent["hobi"].key_usage == tolist(["DigitalSignature"])
-    error_message = "agent keys come from plane_key"
-  }
-  assert {
-    condition     = vault_policy.agent["hobi"].policy == <<-EOT
-      path "maknae-kv/data/maknae/agents/hobi/*" {
-        capabilities     = ["read"]
-        min_wrapping_ttl = "1s"
-        max_wrapping_ttl = "300s"
-      }
-      path "maknae-kv/metadata/maknae/agents/hobi" { capabilities = ["deny"] }
-      path "maknae-kv/metadata/maknae/agents/hobi/*" { capabilities = ["deny"] }
-      path "maknae-kv/delete/maknae/agents/hobi" { capabilities = ["deny"] }
-      path "maknae-kv/delete/maknae/agents/hobi/*" { capabilities = ["deny"] }
-      path "maknae-kv/destroy/maknae/agents/hobi" { capabilities = ["deny"] }
-      path "maknae-kv/destroy/maknae/agents/hobi/*" { capabilities = ["deny"] }
-      path "maknae-kv/undelete/maknae/agents/hobi" { capabilities = ["deny"] }
-      path "maknae-kv/undelete/maknae/agents/hobi/*" { capabilities = ["deny"] }
-      path "maknae-kv/subkeys/maknae/agents/hobi" { capabilities = ["deny"] }
-      path "maknae-kv/subkeys/maknae/agents/hobi/*" { capabilities = ["deny"] }
-      path "${vault_mount.maknae_int.path}/sign/maknae-agent-hobi" {
-        capabilities      = ["update"]
-        denied_parameters = { "not_after" = [] }
-      }
-      path "${vault_mount.maknae_int.path}/sign/maknae-helper-hobi" {
-        capabilities      = ["update"]
-        denied_parameters = { "not_after" = [] }
-      }
-      path "${vault_mount.maknae_int.path}/issuer/default/json" { capabilities = ["read"] }
-      path "auth/token/renew-self"  { capabilities = ["update"] }
-      path "auth/token/lookup-self" { capabilities = ["read"] }
-      path "auth/token/revoke-self" { capabilities = ["update"] }
-    EOT
-    error_message = "hobi's policy adds its own sign path and the issuer bundle, and nothing else"
-  }
-  assert {
-    condition     = !strcontains(vault_policy.agent["hobi"].policy, "agent-suga") && !strcontains(vault_policy.agent["hobi"].policy, "revoke\"")
-    error_message = "no cross-agent sign path and no revoke path in an agent policy"
-  }
-}
-
-run "no_agent_policy_grants_certificate_revoke" {
-  command = plan
-
-  assert {
-    condition     = alltrue([for p in vault_policy.agent : !strcontains(p.policy, "/revoke\"") && !strcontains(p.policy, "revoke-prefix") && !strcontains(p.policy, "/sign/maknae-kernel") && !strcontains(p.policy, "/sign/maknae-cli")])
-    error_message = "no agent policy may revoke a certificate or sign for another plane"
-  }
-}
-
-run "agent_leaf_ttl_above_leaf_ttl_refused" {
-  command = plan
-  variables {
-    agent_leaf_ttl_seconds = 259201
-  }
-  expect_failures = [var.agent_leaf_ttl_seconds]
-}
-
-run "agent_leaf_ttl_zero_refused" {
-  command = plan
-  variables {
-    agent_leaf_ttl_seconds = 0
-  }
-  expect_failures = [var.agent_leaf_ttl_seconds]
-}
-
-run "agent_leaf_ttl_override" {
-  command = plan
-  variables {
-    agent_leaf_ttl_seconds = 600
-  }
-  assert {
-    condition     = vault_pki_secret_backend_role.agent["hobi"].ttl == "600" && vault_pki_secret_backend_role.agent["hobi"].max_ttl == "600"
-    error_message = "the agent leaf ttl follows the variable"
-  }
-}
-
 run "agent_entity_and_alias" {
   command = apply
 
@@ -412,28 +295,8 @@ run "agent_entity_and_alias" {
     error_message = "the alias belongs to its own entity"
   }
   assert {
-    condition     = output.agent_entity_names == { hobi = "maknae-agent-hobi", suga = "maknae-agent-suga" } && output.agent_pki_role_names == { hobi = "maknae-agent-hobi", suga = "maknae-agent-suga" }
-    error_message = "outputs name each agent's entity and PKI role"
-  }
-}
-
-run "every_sign_grant_denies_not_after" {
-  command = plan
-  variables {
-    maknae_users = { alice = { password_version = 1 } }
-  }
-
-  assert {
-    condition     = alltrue([for id, p in vault_policy.agent : strcontains(p.policy, "sign/maknae-agent-${id}\" {\n  capabilities      = [\"update\"]\n  denied_parameters = { \"not_after\" = [] }\n}")])
-    error_message = "every agent sign grant denies a caller-supplied not_after"
-  }
-  assert {
-    condition     = strcontains(vault_policy.maknae_kernel.policy, "sign/maknae-kernel\" {\n  capabilities      = [\"update\"]\n  denied_parameters = { \"not_after\" = [] }\n}")
-    error_message = "the kernel sign grant denies a caller-supplied not_after"
-  }
-  assert {
-    condition     = strcontains(vault_policy.maknae_user.policy, "sign/maknae-cli\" {\n  capabilities      = [\"update\"]\n  denied_parameters = { \"not_after\" = [] }\n}")
-    error_message = "the CLI sign grant denies a caller-supplied not_after"
+    condition     = output.agent_entity_names == { hobi = "maknae-agent-hobi", suga = "maknae-agent-suga" }
+    error_message = "outputs name each agent's entity"
   }
 }
 
@@ -453,5 +316,36 @@ run "user_keys_near_the_agent_prefix_accepted" {
   assert {
     condition     = vault_identity_entity.maknae_user["agentx"].name == "maknae-agentx" && vault_identity_entity.maknae_user["agent"].name == "maknae-agent"
     error_message = "only keys starting with agent- collide with the maknae-agent-* entity namespace"
+  }
+}
+
+run "the_agent_policy_grants_no_pki_path" {
+  command = plan
+
+  assert {
+    condition     = alltrue([for p in vault_policy.agent : length(regexall("path \"", p.policy)) == 14 && alltrue([for m in regexall("path \"([^\"]*)\"", p.policy) : startswith(m[0], "maknae-kv/") || startswith(m[0], "auth/token/")])]) && length(vault_policy.agent) == 2
+    error_message = "an agent's token reaches its own KV paths and its own token, and no sign, issuer or revoke path"
+  }
+}
+
+run "the_user_policy_grants_no_pki_path" {
+  command = apply
+  variables {
+    maknae_users = { alice = { password_version = 1 } }
+  }
+
+  assert {
+    condition     = vault_policy.maknae_user.policy == <<-EOT
+      path "maknae-kv/data/maknae/users/{{identity.entity.aliases.${vault_auth_backend.userpass.accessor}.name}}/*" {
+        capabilities     = ["create", "read", "update", "delete", "list"]
+        min_wrapping_ttl = "1s"
+      }
+      path "maknae-kv/metadata/maknae/users/{{identity.entity.aliases.${vault_auth_backend.userpass.accessor}.name}}/*" {
+        capabilities = ["read", "list", "delete"]
+      }
+      path "auth/token/lookup-self" { capabilities = ["read"] }
+      path "auth/token/revoke-self" { capabilities = ["update"] }
+    EOT
+    error_message = "a user's token reaches their own KV paths and their own token, and no sign path"
   }
 }
