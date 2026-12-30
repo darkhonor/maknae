@@ -1,7 +1,6 @@
 use super::encode::{EncodeError, Encoder};
 use super::place::unsure;
-use crate::screen::frame::TerminalSize;
-use crate::screen::term::{Session, TermError, Writer, Written};
+use crate::screen::term::{Session, TermError, TerminalSize, Writer, Written};
 use nix::errno::Errno;
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;

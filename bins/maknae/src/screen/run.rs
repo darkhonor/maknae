@@ -1,6 +1,6 @@
-use super::term::{Readable, Session, TermError, Writer, Written, LEAVE_WAIT};
+use super::term::{Readable, Session, TermError, TerminalSize, Writer, Written, LEAVE_WAIT};
 use crate::screen::editor::{EditOutcome, Editor};
-use crate::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
+use crate::screen::frame::{compose, frame_capacity, ScreenState, Viewport};
 use crate::screen::keys::{Decoder, Key};
 use crate::screen::rows::Page;
 use crate::screen::Commands;

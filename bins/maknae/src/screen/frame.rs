@@ -1,6 +1,8 @@
 use super::editor::Editor;
 use super::keys::Key;
 use super::rows::{Page, Row};
+use super::term::TerminalSize;
+use super::tui::{CELL_BYTES, MAX_COLS, MAX_ROWS};
 use super::wrap::{rows_for, RowSpan};
 use super::{HeaderLine, MenuItem};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
@@ -11,9 +13,6 @@ use unicode_width::UnicodeWidthChar;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const TOO_SMALL: &str = "terminal too small";
-/// The largest window the composer lays out; a larger one is drawn at this size.
-pub const MAX_ROWS: u16 = 512;
-pub const MAX_COLS: u16 = 1024;
 const MIN_CONVERSATION_ROWS: usize = 3;
 const STATUS_ROWS_MAX: usize = 3;
 const INPUT_ROWS_MAX: usize = 3;
@@ -21,8 +20,6 @@ const MENU_ROWS_MAX: usize = 5;
 const BANNER_MARGINS: usize = 2;
 const PROMPT: &str = "> ";
 const CONTINUATION: &str = "  ";
-/// A content row's byte budget is its columns times this.
-pub const CELL_BYTES: usize = 16;
 /// A row's control bytes at most: its position, the erase, and a banner's
 /// background, foreground and reset.
 pub const ROW_CONTROL_BYTES: usize = 48;
@@ -31,12 +28,6 @@ pub const BANNER_ROW_TEXT_BYTES: usize =
     crate::screen::escape::DISPLAY_EXPANSION * maknae_proto::BANNER_TEXT_MAX;
 /// The frame's own control bytes: synchronized output on and off and the cursor.
 pub const FRAME_CONTROL_BYTES: usize = 32;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TerminalSize {
-    pub rows: u16,
-    pub cols: u16,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameError {

@@ -581,6 +581,8 @@ files = [
   # #886: the Ratatui backend and the row it places. A frame that grows leaves an unwiped copy of the screen; a symbol written raw moves the cursor; a row reported whole that is not all on screen hides text from the person who reads it.
   "bins/maknae/src/screen/tui/encode.rs",
   "bins/maknae/src/screen/tui/place.rs",
+  # #887: the one measure of text on screen. A unit measured narrower than a terminal draws it, or wrapped and placed by two rules, counts as read a row the person never saw.
+  "bins/maknae/src/screen/tui/measure.rs",
   # #886: the screen's owner. A frame reported shown that the window cut, or text left under what a terminal drew wider, tells the kernel a person read what they did not see.
   "bins/maknae/src/screen/tui/screen.rs",
   # #885: the client core. A buffer that grows leaves an unwiped copy of the conversation.
@@ -1393,7 +1395,7 @@ why = "#630: the screen's module root: module declarations, two plain data types
 
 [[t3]]
 path = "bins/maknae/src/screen/tui/mod.rs"
-why = "#886: the Ratatui screen's module root: module declarations and the replacement symbol; no decision of its own. The encoder and the row placement are T1 in encode.rs and place.rs."
+why = "#886: the Ratatui screen's module root: module declarations, the screen's size and byte limits and the replacement symbol; no decision of its own. The encoder, the measure and the row placement are T1 in encode.rs, measure.rs and place.rs."
 
 [[t3]]
 path = "bins/maknae/src/screen/term.rs"

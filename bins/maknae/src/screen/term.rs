@@ -1,4 +1,4 @@
-use crate::screen::frame::{FrameError, TerminalSize};
+use crate::screen::frame::FrameError;
 use crate::tty;
 use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -18,6 +18,12 @@ pub(crate) const LEAVE: &[u8] = b"\x1b[?2026l\x1b[?1007l\x1b[?2004l\x1b[?7h\x1b[
 const HOOK_TRIES: usize = 1000;
 /// How long the modes' reset waits for the terminal to take output.
 pub(crate) const LEAVE_WAIT: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TerminalSize {
+    pub rows: u16,
+    pub cols: u16,
+}
 
 #[derive(Debug)]
 pub(crate) enum TermError {

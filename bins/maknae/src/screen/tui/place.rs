@@ -1,26 +1,30 @@
-use super::REPLACEMENT;
-use crate::screen::frame::CELL_BYTES;
-use ratatui::buffer::{Buffer, CellWidth};
+use super::measure::{first_unit, widest_char, Fill, Unit};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 use ratatui::style::Style;
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 /// Ends a row whose text did not all fit.
 pub(crate) const CUT: &str = "…";
+const CUT_UNIT: Unit<'static> = Unit {
+    text: CUT,
+    symbol: CUT,
+    cols: 1,
+    apart: 1,
+};
 
 /// What [`place_row`] put in the row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Placed {
     /// The columns used, [`CUT`] included.
     pub cols: u16,
-    /// Every cluster of the text is in the row.
+    /// Every unit of the text is in the row.
     pub whole: bool,
 }
 
 /// Puts already-escaped `text` in row `y` from column `x`, in at most `width`
-/// columns and [`CELL_BYTES`] bytes a column. A row that does not fit ends
-/// with [`CUT`] and is never `whole`.
+/// columns and [`super::CELL_BYTES`] bytes a column. A row that does not fit
+/// ends with [`CUT`] and is never `whole`.
 pub(crate) fn place_row(
     buf: &mut Buffer,
     x: u16,
@@ -41,111 +45,29 @@ pub(crate) fn place_row(
             whole: text.is_empty(),
         };
     }
-    let edge = area.right() - x;
     let mut row = Row {
         buf,
         x,
         y,
         style,
-        col: 0,
         cols,
-        bytes: usize::from(cols) * CELL_BYTES,
+        edge: area.right() - x,
+        fill: Fill::default(),
     };
-    let mut placed = 0;
-    for cluster in text.graphemes(true) {
-        if !refused(cluster) && cluster.len() > row.bytes {
-            return row.cut(&text[..placed]);
+    let mut room = row.fill;
+    let mut rest = text;
+    while let Some(unit) = first_unit(rest) {
+        if row.admits(&CUT_UNIT) {
+            room = row.fill;
         }
-        let (symbol, w) = shown(cluster);
-        let fits = w <= row.cols - row.col && drawn_apart(symbol) <= usize::from(edge - row.col);
-        if !fits || symbol.len() > row.bytes {
-            return row.cut(&text[..placed]);
+        if !row.put(&unit) {
+            return row.cut(room);
         }
-        row.put(symbol, w);
-        placed += cluster.len();
+        rest = &rest[unit.text.len()..];
     }
     Placed {
-        cols: row.col,
+        cols: row.fill.cols(),
         whole: true,
-    }
-}
-
-fn refused(cluster: &str) -> bool {
-    cluster.chars().any(maknae_proto::is_display_unsafe)
-}
-
-/// The symbol a cluster is placed as, and its columns.
-fn shown(cluster: &str) -> (&str, u16) {
-    if refused(cluster) {
-        return (REPLACEMENT, 1);
-    }
-    match cluster.cell_width() {
-        0 => (REPLACEMENT, 1),
-        w => (cluster, w.max(widest(cluster))),
-    }
-}
-
-/// The columns `symbol` takes in the terminal that draws it widest.
-fn widest(symbol: &str) -> u16 {
-    let sum: usize = symbol.chars().map(widest_char).sum();
-    u16::try_from(sum).unwrap_or(u16::MAX)
-}
-
-/// The columns `symbol` takes where each of its marks gets its own. Past the
-/// window's last column such a mark lands on the character it belongs to.
-fn drawn_apart(symbol: &str) -> usize {
-    symbol.chars().map(|c| widest_char(c).max(1)).sum()
-}
-
-/// Where glibc 2.39, tmux 3.5a or Vim 9.1 draws a character wider than `unicode-width`
-/// measures it, their width.
-fn widest_char(c: char) -> usize {
-    match u32::from(c) {
-        0x2065 | 0xFFFE | 0xFFFF => 6,
-        0x23ED..=0x23EF
-        | 0x23F1
-        | 0x23F2
-        | 0x23F8..=0x23FA
-        | 0x24C2
-        | 0x261D
-        | 0x26C8
-        | 0x26CF
-        | 0x26D1
-        | 0x26D3
-        | 0x26E9
-        | 0x26F0
-        | 0x26F1
-        | 0x26F7..=0x26F9
-        | 0x270C
-        | 0x270D
-        | 0x2934
-        | 0x2935 => 2,
-        0x302E | 0x302F | 0x3164 | 0x3248..=0x324F | 0x16FF0 | 0x16FF1 | 0x1F000..=0x1FAFF => 2,
-        0x09BE | 0x09D7 | 0x0B3E | 0x0B57 | 0x0BBE | 0x0BD7 | 0x0CC0 | 0x0CC2 | 0x0CC7 | 0x0CC8
-        | 0x0CCA | 0x0CCB | 0x0CD5 | 0x0CD6 | 0x0D3E | 0x0D4E | 0x0D57 | 0x0DCF | 0x0DDF
-        | 0x1715 | 0x1734 | 0x1B35 | 0x1B3B | 0x1B3D | 0x1B43 | 0x1B44 | 0x1BAA | 0x1BF2
-        | 0x1BF3 | 0xA8FA | 0xA953 | 0xA9C0 | 0xFFA0 => 1,
-        0x111C0..=0x111C3
-        | 0x11235
-        | 0x1133E
-        | 0x1134D
-        | 0x11357
-        | 0x114B0
-        | 0x114BD
-        | 0x115AF
-        | 0x116B6
-        | 0x11930
-        | 0x1193D
-        | 0x1193F
-        | 0x11941
-        | 0x11A84..=0x11A89
-        | 0x11D46
-        | 0x11F02
-        | 0x11F41
-        | 0x1D165
-        | 0x1D166
-        | 0x1D16D..=0x1D172 => 1,
-        _ => c.width().unwrap_or(0),
     }
 }
 
@@ -166,39 +88,41 @@ struct Row<'b> {
     x: u16,
     y: u16,
     style: Style,
-    col: u16,
     cols: u16,
-    bytes: usize,
+    edge: u16,
+    fill: Fill,
 }
 
 impl Row<'_> {
-    fn put(&mut self, symbol: &str, w: u16) {
-        let x = self.x + self.col;
-        self.buf[(x, self.y)]
-            .set_symbol(symbol)
-            .set_style(self.style);
-        for k in 1..w {
-            self.buf[(x + k, self.y)].reset();
-        }
-        self.col += w;
-        self.bytes -= symbol.len();
+    fn admits(&self, unit: &Unit<'_>) -> bool {
+        let mut fill = self.fill;
+        fill.take(unit, self.cols, self.edge)
     }
 
-    /// Takes back the last clusters of `placed` until [`CUT`] fits, then puts it.
-    fn cut(mut self, mut placed: &str) -> Placed {
-        while self.col == self.cols || self.bytes < CUT.len() {
-            let Some(last) = placed.graphemes(true).next_back() else {
-                break;
-            };
-            let (symbol, w) = shown(last);
-            self.col -= w;
-            self.bytes += symbol.len();
-            self.buf[(self.x + self.col, self.y)].reset();
-            placed = &placed[..placed.len() - last.len()];
+    fn put(&mut self, unit: &Unit<'_>) -> bool {
+        let x = self.x + self.fill.cols();
+        if !self.fill.take(unit, self.cols, self.edge) {
+            return false;
         }
-        self.put(CUT, 1);
+        self.buf[(x, self.y)]
+            .set_symbol(unit.symbol)
+            .set_style(self.style);
+        for k in 1..unit.cols {
+            self.buf[(x + k, self.y)].reset();
+        }
+        true
+    }
+
+    /// Takes back the units after `room`, the last fill that [`CUT`] fits, then puts it.
+    fn cut(mut self, room: Fill) -> Placed {
+        for k in room.cols()..self.fill.cols() {
+            self.buf[(self.x + k, self.y)].reset();
+        }
+        self.fill = room;
+        let marked = self.put(&CUT_UNIT);
+        debug_assert!(marked);
         Placed {
-            cols: self.col,
+            cols: self.fill.cols(),
             whole: false,
         }
     }
@@ -206,10 +130,12 @@ impl Row<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{CELL_BYTES, REPLACEMENT};
     use super::*;
-    use ratatui::buffer::Cell;
+    use ratatui::buffer::{Cell, CellWidth};
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
+    use unicode_segmentation::UnicodeSegmentation;
 
     fn row(cols: u16) -> Buffer {
         Buffer::empty(Rect::new(0, 0, cols, 1))
@@ -320,81 +246,73 @@ mod tests {
 
     #[test]
     fn a_row_past_its_byte_budget_is_cut_with_the_mark() {
-        let budget = 10 * CELL_BYTES;
-        let marked = |marks: usize| format!("a{}", "\u{301}".repeat(marks));
-
-        let mut buf = row(100);
-        let long = marked(400);
-        assert_eq!(
-            place_row(&mut buf, 0, 0, 10, &long, Style::default()),
-            Placed {
-                cols: 1,
-                whole: false
-            }
-        );
-        assert_eq!(shown(&buf, 0), CUT);
-
-        let fits = marked(78);
-        assert_eq!(fits.len(), budget - 3);
+        let unit = format!("a{}", "\u{20d0}".repeat(7));
+        assert_eq!(unit.len(), 22);
+        let seven = unit.repeat(7);
         let mut buf = row(100);
         assert_eq!(
-            place_row(&mut buf, 0, 0, 10, &fits, Style::default()),
+            place_row(&mut buf, 0, 0, 10, &seven, Style::default()),
             Placed {
-                cols: 1,
+                cols: 7,
                 whole: true
             }
         );
-        assert_eq!(shown(&buf, 0), fits);
+        assert_eq!(shown(&buf, 0), seven);
 
-        let full = format!("{}b", marked(79));
-        assert_eq!(full.len(), budget);
+        let eight = unit.repeat(8);
+        assert!(eight.len() > 10 * CELL_BYTES);
         let mut buf = row(100);
         assert_eq!(
-            place_row(&mut buf, 0, 0, 10, &full, Style::default()),
+            place_row(&mut buf, 0, 0, 10, &eight, Style::default()),
             Placed {
-                cols: 2,
-                whole: true
-            }
-        );
-
-        let mut buf = row(100);
-        assert_eq!(
-            place_row(&mut buf, 0, 0, 10, &format!("{full}c"), Style::default()),
-            Placed {
-                cols: 1,
+                cols: 8,
                 whole: false
             }
         );
-        assert_eq!(shown(&buf, 0), CUT);
-        assert!((1..20).all(|x| buf[(x, 0)] == Cell::EMPTY));
+        assert_eq!(shown(&buf, 0), format!("{seven}{CUT}"));
     }
 
     #[test]
     fn the_mark_takes_back_only_the_bytes_it_needs() {
-        let marked = |marks: usize| format!("a{}", "\u{301}".repeat(marks));
-        let room = format!("{}bc", marked(77));
+        let mark = first_unit(CUT).unwrap();
+        assert_eq!(
+            (mark.text, mark.symbol, mark.cols, mark.apart),
+            (
+                CUT_UNIT.text,
+                CUT_UNIT.symbol,
+                CUT_UNIT.cols,
+                CUT_UNIT.apart
+            )
+        );
+        let six = format!("a{}", "\u{20d0}".repeat(7)).repeat(6);
+        let marked = |base: char, marks: usize| format!("{base}{}", "\u{301}".repeat(marks));
+
+        let room = format!("{six}{}{}d", marked('b', 7), marked('c', 4));
         assert_eq!(room.len(), 10 * CELL_BYTES - CUT.len());
         let mut buf = row(100);
         let text = format!("{room}e\u{301}\u{301}");
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &text, Style::default()),
             Placed {
-                cols: 4,
+                cols: 10,
                 whole: false
             }
         );
         assert_eq!(shown(&buf, 0), format!("{room}{CUT}"));
 
+        let short = format!("{six}{}{}", marked('b', 7), marked('c', 5));
+        assert_eq!(short.len(), 10 * CELL_BYTES - CUT.len() + 1);
         let mut buf = row(100);
-        let text = format!("{}\u{7}", marked(79));
+        let text = format!("{short}def");
         assert_eq!(
             place_row(&mut buf, 0, 0, 10, &text, Style::default()),
             Placed {
-                cols: 1,
+                cols: 8,
                 whole: false
             }
         );
-        assert_eq!(shown(&buf, 0), CUT);
+        assert_eq!(shown(&buf, 0), format!("{six}{}{CUT}", marked('b', 7)));
+        assert!((8..100).all(|x| buf[(x, 0)] == Cell::EMPTY));
     }
 
     #[test]
@@ -420,14 +338,17 @@ mod tests {
     }
 
     #[test]
-    fn a_cluster_whose_width_wraps_to_nothing_cuts_the_row() {
+    fn sixty_five_thousand_repeats_are_placed_as_units_and_none_is_the_replacement() {
         let text = "\u{915}\u{94d}".repeat(65_536);
         assert_eq!(text.graphemes(true).count(), 1);
         assert_eq!(text.as_str().cell_width(), 0);
         let mut buf = row(10);
         let placed = place_row(&mut buf, 0, 0, 10, &text, Style::default());
         assert!(!placed.whole);
-        assert_eq!(shown(&buf, 0), CUT);
+        let drawn = shown(&buf, 0);
+        assert!(drawn.ends_with(CUT), "{drawn:?}");
+        assert!(!drawn.contains(REPLACEMENT), "{drawn:?}");
+        assert_eq!(drawn, format!("{}{CUT}", "\u{915}\u{94d}".repeat(4)));
     }
 
     #[test]
@@ -549,19 +470,24 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_cluster_longer_than_the_budget_is_still_one_replacement() {
+    fn a_refused_character_replaces_only_its_own_unit() {
         let text = format!("\u{1b}a{}\u{200d}x", "\u{301}".repeat(200));
-        assert_eq!(text.graphemes(true).count(), 3);
-        assert!(text.graphemes(true).nth(1).unwrap().len() > 4 * CELL_BYTES);
-        let mut buf = row(4);
+        let mut buf = row(40);
         assert_eq!(
-            place_row(&mut buf, 0, 0, 4, &text, Style::default()),
+            place_row(&mut buf, 0, 0, 40, &text, Style::default()),
             Placed {
-                cols: 3,
+                cols: 28,
                 whole: true
             }
         );
-        assert_eq!(shown(&buf, 0), format!("{REPLACEMENT}{REPLACEMENT}x"));
+        assert_eq!(
+            shown(&buf, 0),
+            format!(
+                "{REPLACEMENT}a{}{}x",
+                "\u{301}".repeat(7),
+                REPLACEMENT.repeat(25)
+            )
+        );
     }
 
     #[test]
