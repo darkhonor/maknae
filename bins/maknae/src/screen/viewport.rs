@@ -18,18 +18,42 @@ pub enum Scroll {
     Bottom,
 }
 
+/// Where a hold is kept, counted from the held item's first text row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum At {
+    /// So many of Maknae's rows above it.
+    Lead(u32),
+    Text(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Hold {
+    item: EntryId,
+    at: At,
+}
+
 /// Where the conversation region looks: following the newest row, or held at a
 /// row while new output arrives below it.
 #[derive(Debug, Default)]
 pub struct Viewport {
-    anchor: Option<Pos>,
+    anchor: Option<Hold>,
     width: u16,
     height: u16,
+    /// Counts [`Page::lead`] in an item's rows.
+    spaced: bool,
 }
 
 impl Viewport {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "#887: the session's viewport"))]
+    pub(crate) fn spaced() -> Self {
+        Self {
+            spaced: true,
+            ..Self::default()
+        }
     }
 
     /// The size of the region the next [`Viewport::top`] and scrolls work in.
@@ -60,121 +84,160 @@ impl Viewport {
 
     /// Scrolls by rows of the region last fitted.
     pub fn scroll(&mut self, conv: &mut Page, by: Scroll) {
-        let (width, height) = (self.width, u32::from(self.height));
-        match by {
-            Scroll::Bottom => self.anchor = None,
-            Scroll::Top => {
-                self.anchor = conv.first_item().map(|item| Pos { item, row: 0 });
-            }
+        let (rows, height) = (self.rows(), u32::from(self.height));
+        let to = match by {
+            Scroll::Bottom => None,
+            Scroll::Top => conv.first_item().map(|item| Pos { item, row: 0 }),
             _ if height == 0 => return,
-            Scroll::Up(n) => self.anchor = self.top(conv).map(|top| up(conv, width, top, n)),
-            Scroll::PageUp => {
-                self.anchor = self.top(conv).map(|top| up(conv, width, top, height));
-            }
-            Scroll::Down(n) => self.anchor = self.top(conv).map(|top| down(conv, width, top, n)),
-            Scroll::PageDown => {
-                self.anchor = self.top(conv).map(|top| down(conv, width, top, height));
-            }
-        }
-        if let Some(anchor) = self.anchor {
-            if !overflows(conv, width, anchor, height) {
-                self.anchor = None;
-            }
-        }
+            Scroll::Up(n) => self.top(conv).map(|top| rows.up(conv, top, n)),
+            Scroll::PageUp => self.top(conv).map(|top| rows.up(conv, top, height)),
+            Scroll::Down(n) => self.top(conv).map(|top| rows.down(conv, top, n)),
+            Scroll::PageDown => self.top(conv).map(|top| rows.down(conv, top, height)),
+        };
+        self.anchor = to
+            .filter(|pos| rows.overflows(conv, *pos, height))
+            .map(|pos| rows.hold(conv, pos));
     }
 
     /// The first row on screen: the held row, still valid, or the one that
     /// shows the newest row last.
     pub(crate) fn top(&mut self, conv: &mut Page) -> Option<Pos> {
-        let (width, height) = (self.width, u32::from(self.height));
-        if let Some(anchor) = self.anchor {
-            let anchor = if conv.has_item(anchor.item) {
-                let rows = conv.item_rows(anchor.item, width);
-                Pos {
-                    item: anchor.item,
-                    row: anchor.row.min(rows.saturating_sub(1)),
-                }
+        let (rows, height) = (self.rows(), u32::from(self.height));
+        if let Some(hold) = self.anchor {
+            let pos = if conv.has_item(hold.item) {
+                rows.pos(conv, hold)
             } else {
                 Pos {
                     item: conv.first_item()?,
                     row: 0,
                 }
             };
-            if overflows(conv, width, anchor, height) {
-                self.anchor = Some(anchor);
-                return Some(anchor);
+            if rows.overflows(conv, pos, height) {
+                self.anchor = Some(rows.hold(conv, pos));
+                return Some(pos);
             }
             self.anchor = None;
         }
         let last = conv.last_item()?;
         let bottom = Pos {
             item: last,
-            row: conv.item_rows(last, width).saturating_sub(1),
+            row: rows.shown(conv, last).saturating_sub(1),
         };
-        Some(up(conv, width, bottom, height.saturating_sub(1)))
+        Some(rows.up(conv, bottom, height.saturating_sub(1)))
+    }
+
+    fn rows(&self) -> Rows {
+        Rows {
+            width: self.width,
+            spaced: self.spaced,
+        }
     }
 }
 
-fn up(conv: &mut Page, width: u16, mut pos: Pos, mut n: u32) -> Pos {
-    loop {
-        if n <= pos.row {
-            pos.row -= n;
-            return pos;
+/// How an item's rows are counted: its text rows at `width`, after Maknae's own when `spaced`.
+#[derive(Clone, Copy)]
+struct Rows {
+    width: u16,
+    spaced: bool,
+}
+
+impl Rows {
+    fn lead(self, conv: &Page, item: EntryId) -> u32 {
+        if self.spaced {
+            conv.lead(item).rows()
+        } else {
+            0
         }
-        n -= pos.row + 1;
-        match conv.prev_item(pos.item) {
-            Some(prev) => {
-                pos = Pos {
-                    item: prev,
-                    row: conv.item_rows(prev, width).saturating_sub(1),
-                };
-            }
-            None => {
-                pos.row = 0;
+    }
+
+    fn shown(self, conv: &mut Page, item: EntryId) -> u32 {
+        self.lead(conv, item) + conv.item_rows(item, self.width)
+    }
+
+    /// The row `hold` keeps, as the item now shows.
+    fn pos(self, conv: &mut Page, hold: Hold) -> Pos {
+        let lead = self.lead(conv, hold.item);
+        let row = match hold.at {
+            At::Lead(n) => lead - n.min(lead),
+            At::Text(r) => lead + r.min(conv.item_rows(hold.item, self.width).saturating_sub(1)),
+        };
+        Pos {
+            item: hold.item,
+            row,
+        }
+    }
+
+    fn hold(self, conv: &Page, pos: Pos) -> Hold {
+        let lead = self.lead(conv, pos.item);
+        let at = if pos.row < lead {
+            At::Lead(lead - pos.row)
+        } else {
+            At::Text(pos.row - lead)
+        };
+        Hold { item: pos.item, at }
+    }
+
+    fn up(self, conv: &mut Page, mut pos: Pos, mut n: u32) -> Pos {
+        loop {
+            if n <= pos.row {
+                pos.row -= n;
                 return pos;
             }
+            n -= pos.row + 1;
+            match conv.prev_item(pos.item) {
+                Some(prev) => {
+                    pos = Pos {
+                        item: prev,
+                        row: self.shown(conv, prev).saturating_sub(1),
+                    };
+                }
+                None => {
+                    pos.row = 0;
+                    return pos;
+                }
+            }
         }
     }
-}
 
-fn down(conv: &mut Page, width: u16, mut pos: Pos, mut n: u32) -> Pos {
-    loop {
-        let rows = conv.item_rows(pos.item, width);
-        if pos.row + n < rows {
-            pos.row += n;
-            return pos;
-        }
-        n -= rows - pos.row;
-        match conv.next_item(pos.item) {
-            Some(next) => pos = Pos { item: next, row: 0 },
-            None => {
-                pos.row = rows.saturating_sub(1);
+    fn down(self, conv: &mut Page, mut pos: Pos, mut n: u32) -> Pos {
+        loop {
+            let rows = self.shown(conv, pos.item);
+            if pos.row + n < rows {
+                pos.row += n;
                 return pos;
             }
-        }
-    }
-}
-
-/// Whether more than `height` rows run from `pos` to the end.
-fn overflows(conv: &mut Page, width: u16, pos: Pos, height: u32) -> bool {
-    let mut count = conv.item_rows(pos.item, width).saturating_sub(pos.row);
-    let mut item = pos.item;
-    while count <= height {
-        match conv.next_item(item) {
-            Some(next) => {
-                count += conv.item_rows(next, width);
-                item = next;
+            n -= rows - pos.row;
+            match conv.next_item(pos.item) {
+                Some(next) => pos = Pos { item: next, row: 0 },
+                None => {
+                    pos.row = rows.saturating_sub(1);
+                    return pos;
+                }
             }
-            None => return false,
         }
     }
-    true
+
+    /// Whether more than `height` rows run from `pos` to the end.
+    fn overflows(self, conv: &mut Page, pos: Pos, height: u32) -> bool {
+        let mut count = self.shown(conv, pos.item).saturating_sub(pos.row);
+        let mut item = pos.item;
+        while count <= height {
+            match conv.next_item(item) {
+                Some(next) => {
+                    count += self.shown(conv, next);
+                    item = next;
+                }
+                None => return false,
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::rows::EARLIER_OUTPUT_DROPPED;
+    use crate::screen::rows::{push_report, push_request, EARLIER_OUTPUT_DROPPED};
     use crate::tasking::text::Words;
     use maknae_client::{Conversation, Flow};
 
@@ -335,6 +398,82 @@ mod tests {
         assert_eq!(region(&mut v, &mut conv)[0], "b3");
         v.scroll(&mut conv, Scroll::Down(4));
         assert_eq!(region(&mut v, &mut conv)[0], "c4");
+    }
+
+    #[test]
+    fn scrolling_passes_maknaes_rows_one_row_at_a_time() {
+        let mut conv = lines(5);
+        let report = push_report(&mut conv.store, "done");
+        let request = push_request(&mut conv.store, "do it");
+        conv.store.push_note("after").unwrap();
+        let n4 = conv.prev_item(report).unwrap();
+        let at = |item, row| Pos { item, row };
+        let steps = |mut v: Viewport, conv: &mut Page, by: Scroll, n: usize| {
+            v.fit(40, 3);
+            let mut tops = vec![v.top(conv).unwrap()];
+            for _ in 0..n {
+                v.scroll(conv, by);
+                tops.push(v.top(conv).unwrap());
+            }
+            (tops, v)
+        };
+        let (up, v) = steps(Viewport::spaced(), &mut conv, Scroll::Up(1), 6);
+        assert_eq!(
+            up,
+            [
+                at(request, 2),
+                at(request, 1),
+                at(request, 0),
+                at(report, 2),
+                at(report, 1),
+                at(report, 0),
+                at(n4, 0),
+            ]
+        );
+        let (down, v) = steps(v, &mut conv, Scroll::Down(1), 5);
+        assert_eq!(
+            down,
+            [
+                at(n4, 0),
+                at(report, 0),
+                at(report, 1),
+                at(report, 2),
+                at(request, 0),
+                at(request, 1),
+            ]
+        );
+        let (_, v) = steps(v, &mut conv, Scroll::Down(1), 1);
+        assert!(v.following());
+        let (up, _) = steps(Viewport::new(), &mut conv, Scroll::Up(1), 2);
+        assert_eq!(up, [at(report, 1), at(report, 0), at(n4, 0)]);
+    }
+
+    #[test]
+    fn a_hold_keeps_its_text_row_when_the_entry_before_is_dropped() {
+        let mut conv = page(Conversation::new(64 * 3, 64));
+        let request = push_request(&mut conv.store, &"r".repeat(64));
+        let note = conv.store.push_note("a\nb\nc").unwrap();
+        conv.store.push_note("tail").unwrap();
+        let held = |conv: &mut Page, down| {
+            let mut v = Viewport::spaced();
+            v.fit(40, 2);
+            v.scroll(conv, Scroll::Top);
+            v.scroll(conv, Scroll::Down(down));
+            v
+        };
+        let mut blank = held(&mut conv, 3);
+        let mut second = held(&mut conv, 5);
+        assert_eq!(blank.top(&mut conv), Some(Pos { item: note, row: 0 }));
+        assert_eq!(second.top(&mut conv), Some(Pos { item: note, row: 2 }));
+        for _ in 0..2 {
+            conv.store.push_note(&"d".repeat(64)).unwrap();
+        }
+        assert!(!conv.has_item(request) && conv.has_item(note));
+        assert_eq!(conv.lead(note).rows(), 0);
+        assert_eq!(blank.top(&mut conv), Some(Pos { item: note, row: 0 }));
+        assert_eq!(second.top(&mut conv), Some(Pos { item: note, row: 1 }));
+        assert_eq!(region(&mut second, &mut conv)[0], "b");
+        assert!(!blank.following() && !second.following());
     }
 
     #[test]

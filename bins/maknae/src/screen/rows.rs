@@ -1,7 +1,7 @@
 use super::wrap::{cell_width, RowSpan, Wrapper};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
 use crate::tasking::text::Words;
-use maknae_client::{Conversation, EntryId, Escaper, Flow};
+use maknae_client::{Body, Conversation, EntryId, Escaper, Flow};
 use std::collections::VecDeque;
 use std::ops::Range;
 use zeroize::Zeroizing;
@@ -242,6 +242,27 @@ impl Row {
     }
 }
 
+/// Maknae's rows before an item: a blank row, then a head row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Lead {
+    pub blank: bool,
+    pub head: bool,
+}
+
+impl Lead {
+    pub(crate) fn rows(self) -> u32 {
+        u32::from(self.blank) + u32::from(self.head)
+    }
+}
+
+/// An entry that stands a blank row apart from the items beside it.
+fn apart(body: Option<&Body>) -> bool {
+    match body {
+        Some(Body::Request { .. } | Body::Report { .. } | Body::Closed { .. }) => true,
+        Some(Body::Notice(_) | Body::Note) | None => false,
+    }
+}
+
 struct WrapIndex {
     width: u16,
     rows: u32,
@@ -343,6 +364,16 @@ impl Page {
         } else {
             self.store.has(id)
         }
+    }
+
+    /// The rows of Maknae's own shown before `id`.
+    pub(crate) fn lead(&self, id: EntryId) -> Lead {
+        let body = self.store.body(id);
+        let head = matches!(body, Some(Body::Request { .. }));
+        let blank = self
+            .prev_item(id)
+            .is_some_and(|prev| apart(body.as_ref()) || apart(self.store.body(prev).as_ref()));
+        Lead { blank, head }
     }
 
     /// Entries after `id` not yet seen.
@@ -496,6 +527,47 @@ impl Page {
     }
 }
 
+/// Pushes a request for `text`, entered through a session of its own.
+#[cfg(test)]
+pub(crate) fn push_request(store: &mut Conversation, text: &str) -> EntryId {
+    use crate::tasking::session::Session;
+    use maknae_client::Standing;
+    let mut session = Session::new("hobi", Standing::Enrolled, false);
+    session.enter(Zeroizing::new(text.into()), 0, store);
+    let id = store.last().unwrap();
+    assert!(matches!(store.body(id), Some(Body::Request { .. })));
+    id
+}
+
+/// Pushes a report of `text` on task #1, collected by a session of its own as it opens.
+#[cfg(test)]
+pub(crate) fn push_report(store: &mut Conversation, text: &str) -> EntryId {
+    use crate::tasking::session::Session;
+    use maknae_client::{Answer, Op, Standing};
+    use maknae_proto::{SecretText, TaskCursor, TaskId, TaskRef, TaskReportPage, TaskReportView};
+    let mut session = Session::new("hobi", Standing::Enrolled, false);
+    assert!(matches!(
+        session.next_op(0, store),
+        Some(Op::Collect { after: None })
+    ));
+    let report = TaskReportView {
+        task: TaskRef::from_id(&TaskId([1; 16])),
+        agent: "hobi".into(),
+        close: None,
+        text: SecretText::from(Zeroizing::new(text.into())),
+        at_secs: 0,
+        cursor: TaskCursor::from_seq(1),
+    };
+    let page = TaskReportPage {
+        entries: vec![report],
+        next: None,
+    };
+    session.done(Ok(Answer::Reports(page)), 0, store);
+    let id = store.last().unwrap();
+    assert!(matches!(store.body(id), Some(Body::Report { .. })));
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +640,44 @@ mod tests {
         let mut c = Conversation::new(64 * 8, 64);
         let l = c.push_note(&"가나다\u{1b}".repeat(10)).unwrap();
         assert_eq!(shown_text(&c, l), "가나다\\u{001b}".repeat(10));
+    }
+
+    #[test]
+    fn a_request_has_a_head_row_and_entries_but_not_notes_stand_a_blank_row_apart() {
+        let lead = |blank, head| Lead { blank, head };
+        let mut page = Page::new(Conversation::new(64 * 4, 64), words());
+        let request = push_request(&mut page.store, "first");
+        let report = push_report(&mut page.store, "done");
+        let after_report = page.store.push_note("one").unwrap();
+        let after_note = page.store.push_note("two").unwrap();
+        let after_note_request = push_request(&mut page.store, "again");
+        for (id, want) in [
+            (request, lead(false, true)),
+            (report, lead(true, false)),
+            (after_report, lead(true, false)),
+            (after_note, lead(false, false)),
+            (after_note_request, lead(true, true)),
+        ] {
+            assert_eq!(page.lead(id), want, "{id:?}");
+        }
+        assert_eq!(lead(true, true).rows(), 2);
+        assert_eq!(lead(true, false).rows(), 1);
+        assert_eq!(lead(false, true).rows(), 1);
+        assert_eq!(lead(false, false).rows(), 0);
+
+        for (request, want) in [(false, lead(false, false)), (true, lead(true, true))] {
+            let mut page = Page::new(Conversation::new(64, 64), words());
+            let gone = push_request(&mut page.store, &"a".repeat(64));
+            let after = if request {
+                push_request(&mut page.store, &"b".repeat(64))
+            } else {
+                page.store.push_note(&"b".repeat(64)).unwrap()
+            };
+            assert!(!page.has_item(gone), "{request}");
+            assert_eq!(page.prev_item(after), Some(EntryId::DROPPED_NOTICE));
+            assert_eq!(page.lead(EntryId::DROPPED_NOTICE), lead(false, false));
+            assert_eq!(page.lead(after), want, "{request}");
+        }
     }
 
     #[test]
