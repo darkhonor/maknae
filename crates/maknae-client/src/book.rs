@@ -444,11 +444,11 @@ impl Book {
         Entered::Stay
     }
 
-    /// The numbers of the shown tasks that are on hold.
+    /// The numbers of the shown tasks that are on hold; none once signed out.
     pub fn held(&self) -> Vec<u32> {
         self.tasks
             .iter()
-            .filter(|t| t.shown() && t.state() == Some(TaskState::Held))
+            .filter(|t| !self.stopped && t.shown() && t.state() == Some(TaskState::Held))
             .map(|t| t.number)
             .collect()
     }
@@ -1630,8 +1630,23 @@ mod tests {
         run.now += COLLECT_IDLE_MS;
         assert!(!run.book.tick(run.now, &mut run.conv));
         assert!(run.book.tasks().is_empty());
-        assert_eq!(run.book.held(), [2]);
+        assert!(run.book.held().is_empty());
         assert!(!run.book.animating());
+    }
+
+    #[test]
+    fn a_held_task_is_not_counted_once_signed_out() {
+        let mut run = Run::with(
+            Standing::Enrolled,
+            false,
+            vec![],
+            vec![view(1, 1, TaskState::Held), view(2, 2, TaskState::Held)],
+        );
+        assert_eq!(run.book.held(), [1, 2]);
+        run.book.signed_out(&mut run.conv);
+        assert!(run.book.held().is_empty(), "{:?}", run.book.held());
+        run.book.signed_out(&mut run.conv);
+        assert!(run.book.held().is_empty());
     }
 
     #[test]
