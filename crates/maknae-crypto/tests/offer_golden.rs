@@ -18,7 +18,7 @@ fn the_installed_default_offers_exactly_this() {
         groups,
         [
             G::MLKEM1024,
-            G::from(0x11ed),
+            G::secp384r1MLKEM1024,
             G::X25519MLKEM768,
             G::secp256r1MLKEM768,
             G::secp384r1,

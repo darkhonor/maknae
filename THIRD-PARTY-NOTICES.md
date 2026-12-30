@@ -29,9 +29,9 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | async-trait | 0.1.92 | MIT OR Apache-2.0 |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
-| aws-lc-fips-sys | 0.14.4 | ISC OR Apache-2.0 OR OpenSSL |
-| aws-lc-rs | 1.19.0 | ISC OR Apache-2.0 |
-| aws-lc-sys | 0.47.0 | ISC OR Apache-2.0 OR MIT OR BSD-3-Clause OR MIT-0 |
+| aws-lc-fips-sys | 0.14.6 | ISC OR Apache-2.0 OR OpenSSL |
+| aws-lc-rs | 1.20.0 | ISC OR Apache-2.0 |
+| aws-lc-sys | 0.48.0 | ISC OR Apache-2.0 OR MIT OR BSD-3-Clause OR MIT-0 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
 | bindgen | 0.73.0 | BSD-3-Clause |
@@ -55,8 +55,8 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | compact_str | 0.9.1 | MIT |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
-| crypto-profile | 0.10.3 | MIT OR Apache-2.0 |
-| crypto-profile-awslc4 | 0.10.3 | MIT OR Apache-2.0 |
+| crypto-profile | 0.10.4 | MIT OR Apache-2.0 |
+| crypto-profile-awslc4 | 0.10.4 | MIT OR Apache-2.0 |
 | darling | 0.20.11 | MIT |
 | darling | 0.24.1 | MIT |
 | darling_core | 0.20.11 | MIT |
@@ -80,7 +80,6 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | fnv | 1.0.7 | Apache-2.0 OR MIT |
 | foldhash | 0.2.0 | Zlib |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 |
-| fs_extra | 1.3.0 | MIT |
 | futures-channel | 0.3.33 | MIT OR Apache-2.0 |
 | futures-core | 0.3.33 | MIT OR Apache-2.0 |
 | futures-task | 0.3.33 | MIT OR Apache-2.0 |
@@ -192,7 +191,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | ratatui | 0.30.2 | MIT |
 | ratatui-core | 0.1.2 | MIT |
 | ratatui-widgets | 0.3.2 | MIT |
-| rcgen | 0.14.10 | MIT OR Apache-2.0 |
+| rcgen | 0.14.12 | MIT OR Apache-2.0 |
 | regex | 1.13.2 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
@@ -204,7 +203,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | rustify | 0.7.0 | MIT |
 | rustify_derive | 0.5.5 | MIT |
 | rustix | 1.1.7 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT |
 | rustls-native-certs | 0.8.4 | Apache-2.0 OR ISC OR MIT |
 | rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 |
 | rustls-platform-verifier | 0.7.0 | MIT OR Apache-2.0 |
