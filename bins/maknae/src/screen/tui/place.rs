@@ -79,16 +79,76 @@ fn shown(cluster: &str) -> (&str, u16) {
     }
     match cluster.cell_width() {
         0 => (REPLACEMENT, 1),
-        w if overdrawn(cluster, w) => (REPLACEMENT, 1),
-        w => (cluster, w),
+        w => (cluster, w.max(widest(cluster))),
     }
 }
 
-/// A terminal that advances by character draws `symbol` past its `width`
-/// columns, over text the next frame does not send again.
-pub(super) fn overdrawn(symbol: &str, width: u16) -> bool {
-    let drawn: usize = symbol.chars().filter_map(|c| c.width()).sum();
-    drawn > usize::from(width)
+/// The columns `symbol` takes in the terminal that draws it widest.
+fn widest(symbol: &str) -> u16 {
+    let sum: usize = symbol.chars().map(widest_char).sum();
+    u16::try_from(sum).unwrap_or(u16::MAX)
+}
+
+/// Where glibc, tmux or Vim draws a character wider than `unicode-width`
+/// measures it, their width.
+fn widest_char(c: char) -> usize {
+    match u32::from(c) {
+        0x2065 | 0xFFFE | 0xFFFF => 6,
+        0x23ED..=0x23EF
+        | 0x23F1
+        | 0x23F2
+        | 0x23F8..=0x23FA
+        | 0x24C2
+        | 0x261D
+        | 0x26C8
+        | 0x26CF
+        | 0x26D1
+        | 0x26D3
+        | 0x26E9
+        | 0x26F0
+        | 0x26F1
+        | 0x26F7..=0x26F9
+        | 0x270C
+        | 0x270D
+        | 0x2934
+        | 0x2935 => 2,
+        0x302E | 0x302F | 0x3164 | 0x3248..=0x324F | 0x16FF0 | 0x16FF1 | 0x1F000..=0x1FAFF => 2,
+        0x09BE | 0x09D7 | 0x0B3E | 0x0B57 | 0x0BBE | 0x0BD7 | 0x0CC0 | 0x0CC2 | 0x0CC7 | 0x0CC8
+        | 0x0CCA | 0x0CCB | 0x0CD5 | 0x0CD6 | 0x0D3E | 0x0D4E | 0x0D57 | 0x0DCF | 0x0DDF
+        | 0x1715 | 0x1734 | 0x1B35 | 0x1B3B | 0x1B3D | 0x1B43 | 0x1B44 | 0x1BAA | 0x1BF2
+        | 0x1BF3 | 0xA8FA | 0xA953 | 0xA9C0 | 0xFFA0 => 1,
+        0x111C0..=0x111C3
+        | 0x11235
+        | 0x1133E
+        | 0x1134D
+        | 0x11357
+        | 0x114B0
+        | 0x114BD
+        | 0x115AF
+        | 0x116B6
+        | 0x11930
+        | 0x1193D
+        | 0x1193F
+        | 0x11941
+        | 0x11A84..=0x11A89
+        | 0x11D46
+        | 0x11F02
+        | 0x11F41
+        | 0x1D165
+        | 0x1D166
+        | 0x1D16D..=0x1D172 => 1,
+        _ => c.width().unwrap_or(0),
+    }
+}
+
+/// Whether terminals may disagree on the columns `symbol` takes. One that
+/// draws it past its cells covers text a later frame would not send again.
+pub(super) fn unsure(symbol: &str) -> bool {
+    let mut chars = symbol.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => widest_char(c) != c.width().unwrap_or(0),
+        (first, _) => first.is_some(),
+    }
 }
 
 struct Row<'b> {
@@ -361,14 +421,27 @@ mod tests {
     }
 
     #[test]
-    fn clusters_a_terminal_draws_within_their_columns_are_placed_as_they_are() {
+    fn a_cluster_takes_the_columns_of_the_terminal_that_draws_it_widest() {
         for (text, cols) in [
             ("\u{1112}\u{1161}\u{11ab}", 2),
             ("\u{1f44d}", 2),
             ("\u{2764}\u{fe0f}", 2),
             ("1\u{fe0f}\u{20e3}", 2),
-            ("\u{1f1f0}\u{1f1f7}", 2),
+            ("\u{1f1f0}\u{1f1f7}", 4),
             ("e\u{301}", 1),
+            ("\u{2713}", 1),
+            ("\u{995}\u{9bf}", 2),
+            ("\u{995}\u{9be}", 2),
+            ("\u{b95}\u{bbe}", 2),
+            ("\u{ac00}\u{302e}", 4),
+            ("\u{1f44d}\u{1f3fd}", 4),
+            ("\u{231a}\u{fe0e}", 2),
+            ("\u{1780}\u{17d2}\u{1780}", 2),
+            ("\u{16d63}\u{16d67}", 2),
+            ("\u{270c}", 2),
+            ("\u{ffff}", 6),
+            ("\u{1148f}\u{114b0}", 2),
+            ("\u{0e17}\u{0e35}\u{0e48}", 1),
         ] {
             let mut buf = row(10);
             assert_eq!(
@@ -377,6 +450,45 @@ mod tests {
                 "{text:?}"
             );
             assert_eq!(shown(&buf, 0), text);
+        }
+    }
+
+    #[test]
+    fn a_cluster_wider_than_the_row_cuts_it() {
+        let mut buf = row(10);
+        let placed = place_row(&mut buf, 0, 0, 3, "\u{1f44d}\u{1f3fd}", Style::default());
+        assert_eq!(
+            placed,
+            Placed {
+                cols: 1,
+                whole: false
+            }
+        );
+        assert_eq!(shown(&buf, 0), CUT);
+    }
+
+    #[test]
+    fn only_a_lone_character_every_terminal_draws_alike_is_sure() {
+        for sure in [
+            "",
+            " ",
+            "a",
+            "\u{e9}",
+            "\u{ac00}",
+            "\u{2713}",
+            CUT,
+            REPLACEMENT,
+        ] {
+            assert!(!unsure(sure), "{sure:?}");
+        }
+        for symbol in [
+            "\u{b95}\u{bbe}",
+            "e\u{301}",
+            "\u{2764}\u{fe0f}",
+            "\u{270c}",
+            "\u{3248}",
+        ] {
+            assert!(unsure(symbol), "{symbol:?}");
         }
     }
 

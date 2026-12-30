@@ -1,4 +1,3 @@
-use super::place::overdrawn;
 use super::REPLACEMENT;
 use crate::screen::frame::{TerminalSize, CELL_BYTES, MAX_COLS, MAX_ROWS};
 use ratatui::backend::{Backend, ClearType, WindowSize};
@@ -285,7 +284,7 @@ impl Encoder {
         } else {
             cell.cell_width()
         };
-        let replaced = refused || width == 0 || overdrawn(symbol, width);
+        let replaced = refused || width == 0;
         let width = width.max(1);
         let end = x.checked_add(width).filter(|end| *end <= self.size.cols);
         let end = end.ok_or(EncodeError::Outside)?;
@@ -418,7 +417,6 @@ impl Backend for Encoder {
 mod tests {
     use super::*;
     use crate::screen::testing::{Term, FRAME_END};
-    use crate::screen::tui::place::place_row;
     use crate::screen::tui::REPLACEMENT;
     use ratatui::buffer::CellWidth;
     use ratatui::style::{Color, Modifier, Style};
@@ -537,52 +535,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_cluster_a_terminal_draws_wider_than_its_columns_hides_no_text() {
-        let r = REPLACEMENT;
-        let mut wrong = Vec::new();
-        for (frames, want) in [
-            (
-                &["zzremove", "\u{1f44d}\u{1f3fd}remove", "okremove"][..],
-                &["zzremove", &format!("{r}remove"), "okremove"][..],
-            ),
-            (&["\u{231a}\u{fe0e}BCDEF"], &[&format!("{r}BCDEF")]),
-            (
-                &["ABCDEF", "\u{1780}\u{17d2}\u{1780}BCDEF"],
-                &["ABCDEF", &format!("{r}BCDEF")],
-            ),
-            (
-                &["ABCDEF", "\u{16d63}\u{16d67}BCDEF"],
-                &["ABCDEF", &format!("{r}BCDEF")],
-            ),
-        ] {
-            let mut term = Terminal::new(Encoder::new(size(1, 12))).unwrap();
-            let mut t = Term::new(1, 12);
-            for (text, want) in frames.iter().zip(want) {
-                term.draw(|f| {
-                    assert!(place_row(f.buffer_mut(), 0, 0, 12, text, Style::default()).whole);
-                })
-                .unwrap();
-                let bytes = term.backend_mut().take().unwrap();
-                t.feed(&bytes);
-                term.backend_mut().put_back(bytes);
-                if t.row(0) != *want {
-                    wrong.push((*text, t.row(0)));
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn a_symbol_drawn_wider_than_its_cells_is_written_as_the_replacement() {
-        let (thumb, x) = (plain("\u{1f44d}\u{1f3fd}"), plain("x"));
-        assert_eq!(thumb.cell_width(), 2);
-        let mut enc = Encoder::new(size(1, 8));
-        let t = replay(&frame(&mut enc, &[(0, 0, &thumb), (2, 0, &x)]), 1, 8);
-        assert_eq!(t.cells[0][..3], [REPLACEMENT, REPLACEMENT, "x"]);
     }
 
     #[test]

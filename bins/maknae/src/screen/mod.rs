@@ -79,6 +79,7 @@ pub(crate) mod testing {
         spans: Vec<Vec<u8>>,
         erased: Vec<bool>,
         emoji_wide: bool,
+        wider: &'static [(char, usize)],
         in_frame: bool,
         style: String,
         last_cell: Option<(usize, usize)>,
@@ -100,6 +101,7 @@ pub(crate) mod testing {
                 spans: vec![vec![HEAD; cols]; rows],
                 erased: vec![false; rows],
                 emoji_wide: false,
+                wider: &[],
                 in_frame: false,
                 style: String::new(),
                 last_cell: None,
@@ -112,6 +114,12 @@ pub(crate) mod testing {
         /// wide, as tmux does.
         pub(crate) fn with_wide_emoji(mut self) -> Term {
             self.emoji_wide = true;
+            self
+        }
+
+        /// A terminal that draws each of these characters in the columns given.
+        pub(crate) fn drawing(mut self, wider: &'static [(char, usize)]) -> Term {
+            self.wider = wider;
             self
         }
 
@@ -235,6 +243,7 @@ pub(crate) mod testing {
                 cursor: self.cursor,
                 cursor_shown: self.cursor_shown,
                 emoji_wide: self.emoji_wide,
+                wider: self.wider,
                 in_frame: self.in_frame,
                 style: std::mem::take(&mut self.style),
                 erased: std::mem::take(&mut self.erased),
@@ -262,7 +271,8 @@ pub(crate) mod testing {
             assert!(self.in_frame, "text outside a frame: {c:?}");
             assert!(!c.is_control(), "raw control {c:?}");
             assert!(!maknae_proto::is_display_unsafe(c), "raw unsafe {c:?}");
-            let w = c.width().unwrap_or(0);
+            let own = self.wider.iter().find(|(wide, _)| *wide == c);
+            let w = own.map_or_else(|| c.width().unwrap_or(0), |(_, w)| *w);
             if w == 0 {
                 let (lr, lc) = self.last_cell.expect("a mark with nothing to attach to");
                 self.cells[lr][lc].push(c);
