@@ -1,4 +1,6 @@
+use super::tui::measure::{first_unit, Fill, UNIT_BYTES};
 use unicode_width::UnicodeWidthChar;
+use zeroize::Zeroizing;
 
 /// A row of text: the byte range `start..end`, end exclusive; a line break is in neither row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,47 +20,78 @@ pub fn cell_width(c: char) -> usize {
     }
 }
 
-/// Streams rows out of text fed one character at a time, so text held in
-/// several blocks wraps as one.
-#[derive(Clone, Copy, Debug)]
-pub struct Wrapper {
-    width: usize,
-    start: usize,
-    col: usize,
+/// A row [`Wrapper::feed`] closed, and the tag of the character the next row starts at,
+/// when that is not after a line break.
+pub struct Closed<T> {
+    pub span: RowSpan,
+    pub next: Option<T>,
 }
 
-impl Wrapper {
+/// Streams rows out of text fed one character at a time, so text held in
+/// several blocks wraps as one. A row holds whole units, and is placed whole
+/// in a row of `width` columns.
+pub struct Wrapper<T> {
+    width: u16,
+    start: usize,
+    /// The units before the open one; `None` once a unit too wide for an empty row is in it.
+    row: Option<Fill>,
+    open: Zeroizing<[u8; UNIT_BYTES + 4]>,
+    open_len: usize,
+    open_at: usize,
+    open_tag: Option<T>,
+}
+
+impl<T: Copy> Wrapper<T> {
     pub fn new(width: u16, start: usize) -> Self {
         Self {
-            width: usize::from(width.max(1)),
+            width,
             start,
-            col: 0,
+            row: Some(Fill::default()),
+            open: Zeroizing::new([0; UNIT_BYTES + 4]),
+            open_len: 0,
+            open_at: start,
+            open_tag: None,
         }
     }
 
     /// `off` is `c`'s byte offset; returns the row `c` closed, if any.
-    pub fn feed(&mut self, off: usize, c: char) -> Option<RowSpan> {
+    pub fn feed(&mut self, tag: T, off: usize, c: char) -> Option<Closed<T>> {
         if c == '\n' {
-            let row = RowSpan {
+            let span = RowSpan {
                 start: self.start,
                 end: off,
             };
             self.start = off + 1;
-            self.col = 0;
-            return Some(row);
+            self.row = Some(Fill::default());
+            self.open_len = 0;
+            return Some(Closed { span, next: None });
         }
-        let w = cell_width(c);
-        if w > 0 && self.col > 0 && self.col + w > self.width {
-            let row = RowSpan {
-                start: self.start,
-                end: off,
-            };
-            self.start = off;
-            self.col = w;
-            return Some(row);
+        let len = self.open_len;
+        let grown = len + c.encode_utf8(&mut self.open[len..]).len();
+        if len > 0 && first_unit(text(&self.open[..grown])).is_some_and(|u| u.text.len() == grown) {
+            self.open_len = grown;
+        } else {
+            self.row = taken(self.row, text(&self.open[..len]), self.width);
+            self.open.copy_within(len..grown, 0);
+            self.open_len = grown - len;
+            self.open_at = off;
+            self.open_tag = Some(tag);
         }
-        self.col += w;
-        None
+        if self.open_at == self.start
+            || taken(self.row, text(&self.open[..self.open_len]), self.width).is_some()
+        {
+            return None;
+        }
+        let span = RowSpan {
+            start: self.start,
+            end: self.open_at,
+        };
+        self.start = self.open_at;
+        self.row = Some(Fill::default());
+        Some(Closed {
+            span,
+            next: self.open_tag,
+        })
     }
 
     pub fn finish(self, end: usize) -> RowSpan {
@@ -69,11 +102,24 @@ impl Wrapper {
     }
 }
 
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap_or_default()
+}
+
+/// `row` with the unit `open` taken, or `None` when it does not fit.
+fn taken(row: Option<Fill>, open: &str, width: u16) -> Option<Fill> {
+    let Some(unit) = first_unit(open) else {
+        return row;
+    };
+    let mut fill = row?;
+    fill.take(&unit, width, width).then_some(fill)
+}
+
 pub fn rows_for(text: &str, width: u16, out: &mut Vec<RowSpan>) {
     out.clear();
     let mut wrapper = Wrapper::new(width, 0);
     for (off, c) in text.char_indices() {
-        out.extend(wrapper.feed(off, c));
+        out.extend(wrapper.feed((), off, c).map(|closed| closed.span));
     }
     out.push(wrapper.finish(text.len()));
 }
@@ -116,7 +162,7 @@ mod tests {
     #[test]
     fn combining_marks_stay_with_their_base() {
         let text = "ab\u{301}c\u{301}\u{302}d";
-        assert_eq!(rows(text, 2), ["ab\u{301}", "c\u{301}\u{302}d"]);
+        assert_eq!(rows(text, 2), ["a", "b\u{301}", "c\u{301}\u{302}", "d"]);
         assert_eq!(rows(text, 1), ["a", "b\u{301}", "c\u{301}\u{302}", "d"]);
     }
 
@@ -141,6 +187,49 @@ mod tests {
         assert_eq!(cell_width('a'), 1);
         assert_eq!(cell_width('한'), 2);
         assert_eq!(cell_width('\u{301}'), 0);
+    }
+
+    #[test]
+    fn a_row_closed_by_a_mark_starts_the_next_row_at_its_base() {
+        assert_eq!(rows("xxxxxxxe\u{301}", 8), ["xxxxxxx", "e\u{301}"]);
+        let mut wrapper = Wrapper::new(8, 0);
+        for (off, c) in "xxxxxxxe".char_indices() {
+            assert!(wrapper.feed(off, off, c).is_none(), "{off}");
+        }
+        let closed = wrapper.feed(8, 8, '\u{301}').unwrap();
+        assert_eq!(closed.span, RowSpan { start: 0, end: 7 });
+        assert_eq!(closed.next, Some(7));
+        assert_eq!(wrapper.finish(10), RowSpan { start: 7, end: 10 });
+    }
+
+    #[test]
+    fn a_megabyte_of_marks_wraps_on_the_byte_budget() {
+        let marks = "\u{20d0}".repeat(349_440);
+        assert_eq!(marks.len(), 1_048_320);
+        let mut spans = Vec::new();
+        rows_for(&marks, 40, &mut spans);
+        assert_eq!(spans.len(), 1_680);
+        for (i, span) in spans.iter().enumerate() {
+            assert_eq!(
+                *span,
+                RowSpan {
+                    start: i * 624,
+                    end: (i + 1) * 624
+                },
+                "{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_break_starts_an_empty_row() {
+        assert_eq!(rows("ab\ncd", 2), ["ab", "cd"]);
+        let mut wrapper = Wrapper::new(2, 0);
+        assert!(wrapper.feed('a', 0, 'a').is_none());
+        let closed = wrapper.feed('b', 1, '\n').unwrap();
+        assert_eq!(closed.span, RowSpan { start: 0, end: 1 });
+        assert_eq!(closed.next, None);
+        assert_eq!(wrapper.finish(2), RowSpan { start: 2, end: 2 });
     }
 
     #[test]

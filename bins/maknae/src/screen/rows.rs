@@ -301,12 +301,15 @@ impl Page {
                 return Flow::Stop;
             }
             end = at.shown + c.len_utf8();
-            if let Some(span) = wrapper.feed(at.shown, c) {
+            if let Some(closed) = wrapper.feed(at, at.shown, c) {
                 if rows.contains(&row) {
-                    out.push(Row { span, from: start });
+                    out.push(Row {
+                        span: closed.span,
+                        from: start,
+                    });
                 }
                 row += 1;
-                start = at.next_row(c);
+                start = closed.next.unwrap_or_else(|| at.next_row(c));
             }
             Flow::More
         });
@@ -398,10 +401,10 @@ impl Page {
                 id,
                 Mark::default(),
                 &mut |at, c| {
-                    if wrapper.feed(at.shown, c).is_some() {
+                    if let Some(closed) = wrapper.feed(at, at.shown, c) {
                         rows += 1;
                         if rows.is_multiple_of(CHECKPOINT_ROWS) {
-                            checkpoints.push(at.next_row(c));
+                            checkpoints.push(closed.next.unwrap_or_else(|| at.next_row(c)));
                         }
                     }
                     Flow::More
@@ -421,6 +424,7 @@ impl Page {
 mod tests {
     use super::*;
     use crate::screen::escape::{display_safe_len, DISPLAY_EXPANSION};
+    use crate::screen::tui::place::placed_whole;
     use crate::screen::wrap::rows_for;
     use maknae_client::BLOCK_BYTES;
 
@@ -578,6 +582,62 @@ mod tests {
             }
             let index = page.records[0].index.as_ref().unwrap();
             assert!(index.checkpoints[1..].iter().all(|m| m.skip > 0));
+        }
+    }
+
+    #[test]
+    fn a_lookup_past_a_checkpoint_inside_marked_text_matches_a_full_wrap() {
+        let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
+        let id = page
+            .store
+            .push_note(&"e\u{301}\u{302}\u{303}".repeat(7 * 650))
+            .unwrap();
+        let full = shown_text(&page.store, id);
+        let width = 10;
+        let mut want = Vec::new();
+        rows_for(&full, width, &mut want);
+        assert!(want.len() > 600, "{}", want.len());
+        assert_eq!(page.item_rows(id, width) as usize, want.len());
+        let mut out = Vec::new();
+        for range in [250..270, 500..520] {
+            page.rows_of(id, width, range.clone(), &mut out);
+            let spans: Vec<RowSpan> = out.iter().map(|r| r.span).collect();
+            assert_eq!(spans, want[range.start as usize..range.end as usize]);
+            for row in &out {
+                let text = &full[row.span.start..row.span.end];
+                assert!(text.starts_with('e'), "{text:?}");
+                assert_eq!(drawn(&page, id, row), text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_base_under_five_thousand_marks_wraps_into_rows_that_all_place_whole() {
+        let heavy = format!("a{}", "\u{301}".repeat(30)).repeat(60);
+        let zalgo = format!("xyz a{}", "\u{301}".repeat(5000));
+        for (text, width) in [
+            (zalgo.as_str(), 40),
+            (zalgo.as_str(), 12),
+            (heavy.as_str(), 20),
+        ] {
+            let mut page = Page::new(Conversation::new(1 << 20, 4096), words());
+            let id = page.store.push_note(text).unwrap();
+            let full = shown_text(&page.store, id);
+            let total = page.item_rows(id, width);
+            assert!(total > 1, "{total}");
+            let mut out = Vec::new();
+            page.rows_of(id, width, 0..total, &mut out);
+            assert_eq!(out.len(), total as usize);
+            assert_eq!(out[0].span.start, 0);
+            assert_eq!(out[out.len() - 1].span.end, full.len());
+            for pair in out.windows(2) {
+                assert_eq!(pair[0].span.end, pair[1].span.start);
+            }
+            for row in &out {
+                let drawn = drawn(&page, id, row);
+                assert_eq!(drawn, full[row.span.start..row.span.end]);
+                assert!(placed_whole(&drawn, width), "{width} {drawn:?}");
+            }
         }
     }
 

@@ -1410,30 +1410,6 @@ mod tests {
     }
 
     #[test]
-    fn a_row_of_stacked_combining_marks_is_cut_not_overflowed() {
-        let mut f = lines(0);
-        let zalgo = format!("xyz a{}", "\u{301}".repeat(5000));
-        f.conv.store.push_note(&zalgo).unwrap();
-        f.conv.store.push_note("after").unwrap();
-        f.conv
-            .store
-            .push_note(&format!("b{}c", "\u{302}".repeat(3)))
-            .unwrap();
-        let (t, drawn) = f.term(12, 40);
-        assert_eq!(t.row(2), "xyz …");
-        assert_eq!(t.row(3), "after");
-        assert_eq!(t.row(4), "b\u{302}\u{302}\u{302}c");
-        assert_eq!(drawn.seen.len(), 1);
-        let mut tight = lines(0);
-        let heavy = format!("a{}", "\u{301}".repeat(30)).repeat(60);
-        tight.conv.store.push_note(&heavy).unwrap();
-        let (t, _) = tight.term(8, 20);
-        let row = t.row(2);
-        assert!(row.ends_with('…'), "{row}");
-        assert!(row.len() <= 20 * CELL_BYTES);
-    }
-
-    #[test]
     fn a_report_with_no_cell_on_screen_is_not_marked_seen() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
@@ -1797,8 +1773,6 @@ mod tests {
                 .store
                 .push_note(&format!("a{}€", "\u{301}".repeat(157)))
                 .unwrap();
-            let (bytes, _) = f.frame(18, 20);
-            assert!(rows_by_position(&bytes).values().any(|r| r.ends_with('…')));
             refused_at_every_length_short_of_the_frame(&mut f, 18, 20);
         }
     }

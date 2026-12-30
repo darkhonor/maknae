@@ -71,6 +71,13 @@ pub(crate) fn place_row(
     }
 }
 
+/// Whether all of `text` is placed in a buffer exactly `width` columns wide.
+#[cfg(test)]
+pub(crate) fn placed_whole(text: &str, width: u16) -> bool {
+    let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, width, 1));
+    place_row(&mut buf, 0, 0, width, text, Style::default()).whole
+}
+
 /// Whether terminals may disagree on the columns `symbol` takes. One that
 /// draws it past its cells covers text a later frame would not send again.
 pub(super) fn unsure(symbol: &str) -> bool {
@@ -132,6 +139,7 @@ impl Row<'_> {
 mod tests {
     use super::super::{CELL_BYTES, REPLACEMENT};
     use super::*;
+    use crate::screen::wrap::rows_for;
     use ratatui::buffer::{Cell, CellWidth};
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
@@ -488,6 +496,64 @@ mod tests {
                 REPLACEMENT.repeat(25)
             )
         );
+    }
+
+    #[test]
+    fn every_row_wrapped_for_a_width_is_placed_whole_at_that_width() {
+        let clusters = [
+            "\u{1112}\u{1161}\u{11ab}",
+            "\u{1f44d}",
+            "\u{2764}\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1f1f0}\u{1f1f7}",
+            "e\u{301}",
+            "\u{2713}",
+            "\u{995}\u{9bf}",
+            "\u{995}\u{9be}",
+            "\u{b95}\u{bbe}",
+            "\u{ac00}\u{302e}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{231a}\u{fe0e}",
+            "\u{1780}\u{17d2}\u{1780}",
+            "\u{16d63}\u{16d67}",
+            "\u{270c}",
+            "\u{ffff}",
+            "\u{1148f}\u{114b0}",
+            "\u{0e17}\u{0e35}\u{0e48}",
+            "",
+            " ",
+            "a",
+            "\u{e9}",
+            "\u{ac00}",
+            CUT,
+            REPLACEMENT,
+            "\u{3248}",
+            "\u{2d7f}",
+            "\u{1171e}",
+            "\u{363}",
+            "\u{1161}",
+            " \u{1161}",
+            "\u{3164}",
+            "x\u{3164}",
+        ];
+        let mut spans = Vec::new();
+        for cluster in clusters {
+            for lead in 0..=8 {
+                let text = format!("{}{}", "x".repeat(lead), cluster.repeat(200));
+                for width in (8..=40).chain([110]) {
+                    rows_for(&text, width, &mut spans);
+                    assert_eq!(spans[0].start, 0, "{cluster:?}");
+                    assert_eq!(spans[spans.len() - 1].end, text.len(), "{cluster:?}");
+                    for pair in spans.windows(2) {
+                        assert_eq!(pair[0].end, pair[1].start, "{cluster:?} {width}");
+                    }
+                    for span in &spans {
+                        let row = &text[span.start..span.end];
+                        assert!(placed_whole(row, width), "{cluster:?} {width} {row:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
