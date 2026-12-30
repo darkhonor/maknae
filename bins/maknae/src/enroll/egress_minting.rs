@@ -154,10 +154,6 @@ impl MintingFiles {
         root_anchor(dir, self.root.uid, mode_mask)
     }
 
-    fn has_state(&self) -> Result<bool, EnrollError> {
-        state_present(&self.private, self.root.uid)
-    }
-
     /// `Ok(false)` when there was nothing to remove.
     fn remove_in(&self, dir: &Path, mode_mask: u32, file: &Path) -> Result<bool, EnrollError> {
         let Some(anchor) = self.anchor(dir, mode_mask)? else {
@@ -184,21 +180,32 @@ impl MintingFiles {
             .map(drop)
     }
 
-    fn remove_stale_drop_in(&self) -> Result<bool, EnrollError> {
+    fn write_drop_in(&self) -> Result<(), EnrollError> {
+        super::agent::write_drop_in_as(
+            &self.units,
+            &drop_in_dir(),
+            DROP_IN,
+            &drop_in_text(),
+            self.root,
+            &AsOwner(self.root),
+        )
+    }
+
+    fn remove_drop_in(&self) -> Result<(), EnrollError> {
         let Some(anchor) = self.anchor(&self.units, 0o022)? else {
-            return Ok(false);
+            return Ok(());
         };
-        let dir = format!("{UNIT}.d");
-        let rel = Path::new(&dir).join(STALE_DROP_IN);
-        let removed = match anchor.remove(&rel, None) {
-            Ok(o) => o.value,
-            Err(e) if is_not_found(&e) => false,
+        let dir = drop_in_dir();
+        let rel = Path::new(&dir).join(DROP_IN);
+        match anchor.remove(&rel, None) {
+            Ok(_) => {}
+            Err(e) if is_not_found(&e) => {}
             Err(e) => return Err(io_error(&self.units.join(&rel), e)),
-        };
+        }
         anchor
             .remove_empty_dir(std::ffi::OsStr::new(&dir))
-            .map_err(|e| io_error(&self.units.join(&dir), e))?;
-        Ok(removed)
+            .map(drop)
+            .map_err(|e| io_error(&self.units.join(&dir), e))
     }
 
     fn existing(&self, dir: &Path, mode_mask: u32) -> Result<maknae_io::Anchor, EnrollError> {
@@ -256,11 +263,19 @@ impl MintingFiles {
         Ok(())
     }
 
-    /// Restarts the unit, which loads the credential just placed.
+    /// Points the unit at the credential just sealed and restarts it.
     fn activate(&self, run: &dyn Run) -> Result<(), EnrollError> {
-        if self.remove_stale_drop_in()? {
-            super::agent_unit::systemctl(run, &["daemon-reload"])?;
-        }
+        self.write_drop_in()?;
+        super::agent_unit::systemctl(run, &["daemon-reload"])?;
+        try_restart(run, UNIT)
+    }
+
+    /// The unit stops loading the credential before the file goes, so no start meets a
+    /// credential line whose file is missing.
+    fn deactivate(&self, run: &dyn Run) -> Result<(), EnrollError> {
+        self.remove_drop_in()?;
+        super::agent_unit::systemctl(run, &["daemon-reload"])?;
+        self.remove_login()?;
         try_restart(run, UNIT)
     }
 }
@@ -292,12 +307,67 @@ fn state_present(private: &Path, owner: u32) -> Result<bool, EnrollError> {
         .map_err(|e| io_error(&private.join(&name), e))
 }
 
+/// A recorded login is placed and taken back only at the Vault it was placed in, which
+/// `bounds` names until this enroll rewrites it.
+pub(crate) fn check_login_vault(
+    bounds: &Path,
+    recorded: Result<String, String>,
+    addr: &str,
+) -> Result<(), EnrollError> {
+    let state = row(ContentKind::EnrollState).path;
+    let same = |a: &str| a.trim_end_matches('/') == addr.trim_end_matches('/');
+    match recorded {
+        Ok(old) if same(&old) => Ok(()),
+        Ok(old) => Err(EnrollError::State(format!(
+            "{} records the Egress Daemon's minting login in the Vault at {old}, which {} names, but --vault-addr is {addr}; nothing was changed. Take the login back from {old} first: remove the GitHub Apps from minting.yaml and run maknae enroll with --vault-addr {old}, then enroll with {addr}",
+            state.display(),
+            bounds.display()
+        ))),
+        Err(e) => Err(EnrollError::State(format!(
+            "{} records the Egress Daemon's minting login, but {} cannot say which Vault holds it: {e}; nothing was changed",
+            state.display(),
+            bounds.display()
+        ))),
+    }
+}
+
 /// Whether an earlier enroll left the Egress Daemon a login on this host.
 pub(crate) fn host_has_login() -> Result<bool, EnrollError> {
     state_present(&parent(ContentKind::EnrollState), 0)
 }
 
-const STALE_DROP_IN: &str = "50-minting.conf";
+const DROP_IN: &str = "50-minting.conf";
+
+fn drop_in_dir() -> String {
+    format!("{UNIT}.d")
+}
+
+fn drop_in_text() -> String {
+    format!(
+        "[Service]\nLoadCredentialEncrypted={}:{}\n",
+        maknae_vault::EGRESS_SECRET_ID_CRED_NAME,
+        row(ContentKind::SealedEgressSecretId).path.display()
+    )
+}
+
+struct AsOwner(FileOwner);
+
+impl OwnerResolver for AsOwner {
+    fn resolve(
+        &self,
+        owner: artifact_table::Owner,
+    ) -> Result<(Option<nix::unistd::Uid>, Option<nix::unistd::Gid>), EnrollError> {
+        match owner {
+            artifact_table::Owner::RootRoot => Ok((
+                Some(nix::unistd::Uid::from_raw(self.0.uid)),
+                Some(nix::unistd::Gid::from_raw(self.0.gid)),
+            )),
+            other => Err(EnrollError::Owner(format!(
+                "the Egress Daemon's drop-in is not written as {other:?}"
+            ))),
+        }
+    }
+}
 
 const SYSTEMCTL_NO_SUCH_UNIT: i32 = 5;
 
@@ -418,8 +488,8 @@ pub(crate) async fn enroll_egress<O: MintingOps>(
     Ok(retiring.len())
 }
 
-/// Takes back a login `minting.yaml` no longer asks for: the login files go and the unit
-/// restarts before Vault is reached, then every recorded SecretID is destroyed, and the state
+/// Takes back a login `minting.yaml` no longer asks for: the drop-in and the login files go and
+/// the unit restarts before Vault is reached, then every recorded SecretID is destroyed, and the state
 /// file goes last so a failure is retried by the next enroll. A destroy that fails stays
 /// recorded under `retiring`, unless Vault no longer has the role or mount.
 pub(crate) async fn withdraw_egress<O: MintingOps>(
@@ -429,8 +499,7 @@ pub(crate) async fn withdraw_egress<O: MintingOps>(
 ) -> Result<usize, EnrollError> {
     let _slot = files.lock_slot()?;
     let prior = files.read_state()?;
-    files.remove_login()?;
-    try_restart(run, UNIT)?;
+    files.deactivate(run)?;
     let mount = prior.approle_mount.clone();
     let all = super::agent::dedup(
         prior
@@ -553,11 +622,21 @@ mod tests {
         role_gone: bool,
         state_at_destroy: Option<PathBuf>,
         seen: RefCell<Vec<AgentState>>,
+        on_disk: Option<(PathBuf, PathBuf)>,
+        at: RefCell<Vec<(String, bool, bool)>>,
     }
 
     impl Fake {
         fn log(&self) -> Vec<String> {
             self.log.borrow().clone()
+        }
+
+        fn probe(&self, what: &str) {
+            if let Some((drop_in, custody)) = &self.on_disk {
+                self.at
+                    .borrow_mut()
+                    .push((what.to_string(), drop_in.exists(), custody.exists()));
+            }
         }
 
         fn push(&self, line: String) -> Result<(), EnrollError> {
@@ -611,6 +690,7 @@ mod tests {
         }
 
         async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
+            self.probe("seal");
             self.push("seal".into())?;
             std::fs::write(custody, secret.expose().as_bytes()).unwrap();
             std::fs::set_permissions(custody, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -621,6 +701,7 @@ mod tests {
     impl Run for Fake {
         fn run(&self, program: Program, args: &[String]) -> Result<Ran, String> {
             let line = format!("{program} {}", args.join(" "));
+            self.probe(&line);
             let ok = !self.fail.contains(&line);
             self.log.borrow_mut().push(line);
             Ok(Ran {
@@ -698,42 +779,52 @@ mod tests {
     }
 
     const RESTART: &str = "/usr/bin/systemctl try-restart maknae-egress.service";
+    const RELOAD: &str = "/usr/bin/systemctl daemon-reload";
+    const DROP_IN_TEXT: &str = "[Service]\nLoadCredentialEncrypted=maknae-egress-secret-id:/etc/maknae/private/maknae-egress-secret-id.cred\n";
+
+    impl Host {
+        fn drop_in(&self) -> PathBuf {
+            self.files
+                .units
+                .join("maknae-egress.service.d/50-minting.conf")
+        }
+        fn has_state(&self) -> bool {
+            state_present(&self.files.private, self.files.root.uid).unwrap()
+        }
+        fn probing(&self) -> Fake {
+            Fake {
+                on_disk: Some((self.drop_in(), self.files.custody_path())),
+                ..Fake::default()
+            }
+        }
+    }
 
     #[tokio::test]
-    async fn enrolling_the_egress_daemon_removes_the_stale_minting_drop_in_and_reloads_first() {
-        let h = host("stale-drop-in");
-        let dir = h.files.units.join("maknae-egress.service.d");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("50-minting.conf"), "[Service]\n").unwrap();
-        let fake = Fake::default();
+    async fn the_drop_in_is_written_after_the_sealed_credential_then_the_unit_reloads_and_restarts()
+    {
+        let h = host("drop-in");
+        let fake = h.probing();
         assert_eq!(egress(&h, &fake).await.unwrap(), 0);
-        assert!(!dir.exists());
-        let log = fake.log();
+        assert_eq!(std::fs::read_to_string(h.drop_in()).unwrap(), DROP_IN_TEXT);
+        let meta = std::fs::metadata(h.drop_in()).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o644);
+        assert_eq!(meta.uid(), h.files.root.uid);
         assert_eq!(
-            log[log.len() - 2..],
-            strings(&["/usr/bin/systemctl daemon-reload", RESTART])
+            *fake.at.borrow(),
+            [
+                ("seal".to_string(), false, false),
+                (RELOAD.to_string(), true, true),
+                (RESTART.to_string(), true, true),
+            ]
         );
+        let log = fake.log();
+        assert_eq!(log[log.len() - 2..], strings(&[RELOAD, RESTART]));
     }
 
     #[tokio::test]
-    async fn a_stale_minting_drop_in_beside_another_keeps_the_directory() {
-        let h = host("stale-drop-in-kept");
-        let dir = h.files.units.join("maknae-egress.service.d");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("50-minting.conf"), "[Service]\n").unwrap();
-        std::fs::write(dir.join("60-site.conf"), "[Service]\n").unwrap();
-        egress(&h, &Fake::default()).await.unwrap();
-        assert!(!dir.join("50-minting.conf").exists());
-        assert!(dir.join("60-site.conf").exists());
-    }
-
-    #[tokio::test]
-    async fn a_stale_drop_in_that_cannot_be_removed_fails_naming_it_and_restarts_nothing() {
-        let h = host("stale-drop-in-stuck");
-        let stuck = h
-            .files
-            .units
-            .join("maknae-egress.service.d/50-minting.conf");
+    async fn a_drop_in_that_cannot_be_written_fails_naming_it_restarts_nothing_and_runs_again() {
+        let h = host("drop-in-stuck");
+        let stuck = h.drop_in();
         std::fs::create_dir_all(stuck.join("inner")).unwrap();
         let fake = Fake::default();
         let e = egress(&h, &fake).await.unwrap_err().to_string();
@@ -743,6 +834,38 @@ mod tests {
             "{:?}",
             fake.log()
         );
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+
+        std::fs::remove_dir_all(&stuck).unwrap();
+        let again = Fake {
+            listed: strings(&["acc-new"]),
+            minted: Cell::new(1),
+            ..Fake::default()
+        };
+        assert_eq!(egress(&h, &again).await.unwrap(), 1);
+        assert!(again.log().contains(&format!("destroy {MOUNT} acc-new")));
+        assert_eq!(std::fs::read_to_string(h.drop_in()).unwrap(), DROP_IN_TEXT);
+        assert_eq!(h.read_state().live, strings(&["acc-new-1"]));
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_fails_after_the_drop_in_is_written_runs_again() {
+        let h = host("drop-in-reload");
+        let fake = Fake {
+            fail: [RELOAD.to_string()].into(),
+            ..Fake::default()
+        };
+        assert!(egress(&h, &fake).await.is_err());
+        assert!(!fake.log().contains(&RESTART.to_string()));
+        assert!(h.drop_in().exists());
+        let again = Fake {
+            listed: strings(&["acc-new"]),
+            minted: Cell::new(1),
+            ..Fake::default()
+        };
+        assert_eq!(egress(&h, &again).await.unwrap(), 1);
+        let log = again.log();
+        assert!(log.contains(&RESTART.to_string()), "{log:?}");
     }
 
     #[tokio::test]
@@ -769,6 +892,7 @@ mod tests {
                 &format!("mint {MOUNT}"),
                 "seal",
                 &format!("list {MOUNT}"),
+                RELOAD,
                 RESTART,
             ])
         );
@@ -830,6 +954,7 @@ mod tests {
                 &format!("mint {MOUNT}"),
                 "seal",
                 &format!("list {MOUNT}"),
+                RELOAD,
                 RESTART,
                 &format!("destroy {MOUNT} old"),
                 &format!("destroy {MOUNT} stray"),
@@ -1147,21 +1272,34 @@ mod tests {
     async fn a_login_minting_no_longer_asks_for_is_withdrawn_on_the_next_enroll() {
         let h = host("withdraw");
         let fake = Fake::default();
-        assert!(!h.files.has_state().unwrap());
+        assert!(!h.has_state());
         egress(&h, &fake).await.unwrap();
-        assert!(h.files.has_state().unwrap());
-        let gone = [h.role_id(), h.files.custody_path(), h.files.state_path()];
+        assert!(h.has_state());
+        let gone = [
+            h.role_id(),
+            h.files.custody_path(),
+            h.files.state_path(),
+            h.drop_in(),
+        ];
         assert!(gone.iter().all(|p| p.exists()));
-        let before = fake.log().len();
 
+        let fake = h.probing();
         assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 1);
         for p in &gone {
             assert!(!p.exists(), "{}", p.display());
         }
-        assert!(!h.files.has_state().unwrap());
+        assert!(!h.files.units.join("maknae-egress.service.d").exists());
+        assert!(!h.has_state());
         assert_eq!(
-            fake.log()[before..],
-            strings(&[RESTART, &format!("destroy {MOUNT} acc-new")])
+            fake.log(),
+            strings(&[RELOAD, RESTART, &format!("destroy {MOUNT} acc-new")])
+        );
+        assert_eq!(
+            *fake.at.borrow(),
+            [
+                (RELOAD.to_string(), false, true),
+                (RESTART.to_string(), false, false),
+            ]
         );
     }
 
@@ -1263,7 +1401,7 @@ mod tests {
             ..Fake::default()
         };
         assert!(withdraw_egress(&fake, &h.files, &fake).await.is_err());
-        assert_eq!(fake.log(), strings(&[RESTART]));
+        assert_eq!(fake.log(), strings(&[RELOAD, RESTART]));
         assert!(!h.files.custody_path().exists());
         assert_eq!(h.read_state().live, strings(&["acc-new"]));
     }
@@ -1275,9 +1413,9 @@ mod tests {
         std::fs::write(h.role_id(), ROLE_ID).unwrap();
         let fake = Fake::default();
         assert_eq!(withdraw_egress(&fake, &h.files, &fake).await.unwrap(), 0);
-        assert_eq!(fake.log(), strings(&[RESTART]));
+        assert_eq!(fake.log(), strings(&[RELOAD, RESTART]));
         assert!(!h.role_id().exists());
-        assert!(!h.files.has_state().unwrap());
+        assert!(!h.has_state());
     }
 
     #[tokio::test]
@@ -1303,6 +1441,82 @@ mod tests {
         assert!(fake.log().is_empty(), "{:?}", fake.log());
         assert!(h.role_id().exists() && h.files.custody_path().exists());
         assert_eq!(h.read_state().live, strings(&["acc-new"]));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_cut_after_the_reload_keeps_the_login_files_and_runs_again() {
+        let h = host("withdraw-reload");
+        egress(&h, &Fake::default()).await.unwrap();
+        let fake = Fake {
+            fail: [RELOAD.to_string()].into(),
+            ..Fake::default()
+        };
+        assert!(withdraw_egress(&fake, &h.files, &fake).await.is_err());
+        assert_eq!(fake.log(), strings(&[RELOAD]));
+        assert!(!h.drop_in().exists());
+        assert!(h.files.custody_path().exists() && h.role_id().exists());
+        assert_eq!(h.read_state().live, strings(&["acc-new"]));
+
+        let again = Fake::default();
+        assert_eq!(withdraw_egress(&again, &h.files, &again).await.unwrap(), 1);
+        assert!(!h.files.custody_path().exists() && !h.files.state_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_drop_in_that_cannot_be_removed_stops_the_withdrawal_before_anything_else() {
+        let h = host("withdraw-drop-in-stuck");
+        egress(&h, &Fake::default()).await.unwrap();
+        std::fs::remove_file(h.drop_in()).unwrap();
+        std::fs::create_dir_all(h.drop_in().join("inner")).unwrap();
+        let fake = Fake::default();
+        let e = withdraw_egress(&fake, &h.files, &fake)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&h.drop_in().display().to_string()), "{e}");
+        assert!(fake.log().is_empty(), "{:?}", fake.log());
+        assert!(h.files.custody_path().exists() && h.role_id().exists());
+    }
+
+    #[tokio::test]
+    async fn withdrawing_keeps_another_drop_in_and_its_directory() {
+        let h = host("withdraw-sibling");
+        egress(&h, &Fake::default()).await.unwrap();
+        let sibling = h.files.units.join("maknae-egress.service.d/60-site.conf");
+        std::fs::write(&sibling, "[Service]\n").unwrap();
+        let fake = Fake::default();
+        withdraw_egress(&fake, &h.files, &fake).await.unwrap();
+        assert!(!h.drop_in().exists());
+        assert!(sibling.exists());
+    }
+
+    #[test]
+    fn a_recorded_login_is_touched_only_at_the_vault_it_was_placed_in() {
+        let bounds = Path::new("/etc/maknae/egress-bounds.yaml");
+        let at = "https://vault.old:8200";
+        for same in [at, "https://vault.old:8200/"] {
+            check_login_vault(bounds, Ok(at.into()), same).unwrap();
+        }
+        let e = check_login_vault(bounds, Ok(at.into()), "https://vault.new:8200")
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "/etc/maknae/private/maknae-egress-enroll-state.yaml",
+            "the Vault at https://vault.old:8200",
+            "/etc/maknae/egress-bounds.yaml",
+            "--vault-addr is https://vault.new:8200",
+            "nothing was changed",
+            "--vault-addr https://vault.old:8200",
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let e = check_login_vault(bounds, Err("SENTINEL-UNREADABLE".into()), at)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("SENTINEL-UNREADABLE") && e.contains("nothing was changed"),
+            "{e}"
+        );
     }
 
     #[test]

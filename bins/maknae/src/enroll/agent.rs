@@ -101,7 +101,7 @@ pub(crate) const ETC_DIR: &str = "/etc/maknae";
 const AGENTS_ENTRY: &str = "agents";
 pub(crate) const AGENTS_DIR: &str = "/etc/maknae/agents";
 const HOST_CONFIG: &str = "/etc/maknae/maknae.yaml";
-const EGRESS_BOUNDS: &str = "/etc/maknae/egress-bounds.yaml";
+pub(crate) const EGRESS_BOUNDS: &str = "/etc/maknae/egress-bounds.yaml";
 pub(crate) const VAULT_CA: &str = "/etc/maknae/tls/vault-ca.crt";
 #[cfg(target_os = "macos")]
 pub(crate) const RELOAD_COMMAND: &str = "sudo launchctl kill SIGHUP system/io.maknae.maknaed";
@@ -1529,6 +1529,27 @@ fn start_instance(
 
 #[cfg(not(target_os = "macos"))]
 fn write_unit_drop_in(units: &Path, dir: &str, file: &str, text: &str) -> Result<(), EnrollError> {
+    write_drop_in_as(
+        units,
+        dir,
+        file,
+        text,
+        FileOwner { uid: 0, gid: 0 },
+        &RootOnly,
+    )
+}
+
+/// Writes `units/dir/file`, the directory and the file owned by `owner`, whom `resolver`
+/// answers for `Owner::RootRoot`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn write_drop_in_as(
+    units: &Path,
+    dir: &str,
+    file: &str,
+    text: &str,
+    owner: FileOwner,
+    resolver: &dyn OwnerResolver,
+) -> Result<(), EnrollError> {
     let dir = units.join(dir);
     artifact_write::ensure_dir(
         &Artifact {
@@ -1537,17 +1558,19 @@ fn write_unit_drop_in(units: &Path, dir: &str, file: &str, text: &str) -> Result
             mode: 0o755,
             content: ContentKind::Dir,
         },
-        &RootOnly,
+        resolver,
     )?;
-    open_dir(&dir.to_string_lossy(), 0o022)?
-        .publish_owned(
-            Path::new(file),
-            None,
-            text.as_bytes(),
-            Mode(0o644),
-            FileOwner { uid: 0, gid: 0 },
-        )
-        .map_err(|e| io_error(&dir.join(file), e))?;
+    maknae_io::open_anchor(
+        &dir,
+        AnchorRequired {
+            owner: Some(owner.uid),
+            mode_mask: Some(0o022),
+        },
+        StrategyPref::Auto,
+    )
+    .map_err(|e| io_error(&dir, e))?
+    .publish_owned(Path::new(file), None, text.as_bytes(), Mode(0o644), owner)
+    .map_err(|e| io_error(&dir.join(file), e))?;
     artifact_write::RELABEL.restorecon(&dir.join(file));
     Ok(())
 }

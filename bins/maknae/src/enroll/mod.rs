@@ -2543,7 +2543,7 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
         |port| vault_port_label_command(port).output(),
     )?;
     check_vault_reachable(vault_addr)?;
-    let minting = minting_plan(&operator)
+    let minting = minting_plan(&operator, vault_addr)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
 
     // Graph-key gate: macOS's release checks; Linux's TPM2 round-trip.
@@ -2681,11 +2681,11 @@ pub(crate) fn read_runtime_mode(path: &Path) -> Result<maknae_config::RuntimeMod
 
 /// A mint when `minting.yaml` configures a GitHub App, its files and mount checked before
 /// anything is written; otherwise the withdrawal of a login an earlier enroll placed.
-fn minting_plan(operator: &Operator) -> Result<Option<MintingStep>, EnrollError> {
+fn minting_plan(operator: &Operator, vault_addr: &str) -> Result<Option<MintingStep>, EnrollError> {
     let yaml = egress_minting::load(&egress_minting::minting_path())?;
     #[cfg(target_os = "macos")]
     {
-        let _ = operator;
+        let _ = (operator, vault_addr);
         match yaml.mint() {
             Some(_) => Err(EnrollError::MintingOnMacos),
             None => Ok(None),
@@ -2699,8 +2699,16 @@ fn minting_plan(operator: &Operator) -> Result<Option<MintingStep>, EnrollError>
                 operator_gid: operator.gid,
             })
         };
+        let login = egress_minting::host_has_login()?;
+        if login {
+            let bounds = Path::new(agent::EGRESS_BOUNDS);
+            let recorded = maknae_config::load_egress_bounds(bounds)
+                .map(|b| b.vault_addr)
+                .map_err(|e| e.to_string());
+            egress_minting::check_login_vault(bounds, recorded, vault_addr)?;
+        }
         let Some(config) = yaml.mint() else {
-            if !egress_minting::host_has_login()? {
+            if !login {
                 return Ok(None);
             }
             return Ok(Some(MintingStep::Withdraw(files()?)));
@@ -4206,6 +4214,12 @@ mod tests {
         let linux = &plan[at("#[cfg(not(target_os = \"macos\"))]")..];
         let at = |what: &str| linux.find(what).unwrap_or_else(|| panic!("{what}"));
         assert!(at("egress_minting::host_has_login()?") < at("MintingStep::Withdraw(files()?)"));
+        let checked = at("egress_minting::check_login_vault(bounds, recorded, vault_addr)?;");
+        assert!(at("if login {") < checked);
+        assert!(checked < at("let Some(config) = yaml.mint() else {"));
+        assert!(checked < at("MintingStep::Withdraw(files()?)"));
+        assert!(checked < at("let files = files()?;"));
+        assert!(linux.contains("maknae_config::load_egress_bounds(bounds)"));
         assert!(at("return Ok(None);") < at("MintingStep::Withdraw(files()?)"));
         assert!(at("egress_minting::check_mount(") < at("let files = files()?;"));
         assert!(at("let files = files()?;") < at("egress_minting::check_recorded_mount("));
@@ -4213,7 +4227,7 @@ mod tests {
         let body = &src[src.find("async fn enroll_inner(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
-        let plan_at = at("minting_plan(&operator)");
+        let plan_at = at("minting_plan(&operator, vault_addr)");
         for later in [
             "token_for(",
             "OperatorClient::new(",
