@@ -86,12 +86,11 @@ pub struct Member<'a> {
     pub orders: Arc<dyn Orders>,
     pub held: Arc<HeldStore>,
     pub say: Say,
-    /// The internal issuer the order socket and the issue socket are verified against.
+    /// The internal issuer the order socket and the issue socket are verified against, and the
+    /// list the kernel's session fills.
     pub control: Arc<ControlTrust>,
     pub trust_domain: &'a str,
     pub tick: Tick,
-    /// The CA's list the member's gate checks against, which the kernel's session fills.
-    pub crl: Arc<maknae_vault::Crl>,
 }
 
 /// A member under systemd: admits `maknaed` alone on the two sockets its unit passes, asks the
@@ -165,7 +164,8 @@ async fn serve_member(
 ) -> Result<Served, String> {
     let client = client()?;
     let say = Arc::clone(&member.say);
-    let server = order_server(member.orders, kernel, member.held, member.say, member.crl);
+    let crl = member.control.crl();
+    let server = order_server(member.orders, kernel, member.held, member.say, crl);
     tokio::pin!(stop);
     tokio::select! {
         biased;

@@ -549,20 +549,16 @@ pub fn targets(
     })
 }
 
-pub const CA_FILE: &str = "tls/maknae-int-ca.crt";
-
-/// The Maknae issuer, its file `owner`'s from `from` down with nothing on the way another may write.
+/// The Maknae issuer under `ca_dir`, its file `owner`'s from `from` down with nothing on the way
+/// another may write.
 pub fn trust_bundle(
     ca_dir: &Path,
     owner: u32,
     from: &Path,
-    crl: &Arc<maknae_vault::Crl>,
 ) -> Result<Arc<maknae_vault::ControlTrust>, String> {
-    let path = ca_dir.join(CA_FILE);
-    maknae_io::root_owned_target_from(from, &path, owner, maknae_io::Kind::File)
-        .map_err(|e| format!("the CA pin {} cannot be trusted: {e}", path.display()))?;
-    let ca = maknae_vault::load_ca_pin(ca_dir).map_err(|e| e.to_string())?;
-    maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(crl)).map_err(|e| e.to_string())
+    let ca = maknae_vault::load_owned_ca_pin_in(&ca_dir.join("tls"), owner, from)
+        .map_err(|e| e.to_string())?;
+    maknae_vault::ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).map_err(|e| e.to_string())
 }
 
 /// The uid every launch's pulls must reach the proxy as.
@@ -619,8 +615,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<(), End> {
             .map(|user| user.map(|user| user.uid.as_raw()))
             .map_err(io::Error::from)
     })?;
-    let crl = maknae_vault::Crl::none();
-    let bundle = trust_bundle(&trust.ca_dir, 0, Path::new("/"), &crl)?;
+    let bundle = trust_bundle(&trust.ca_dir, 0, Path::new("/"))?;
     let selinux =
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
     let socket = socket_label(selinux, Path::new(OWN_CONTEXT))?;
@@ -699,7 +694,6 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<(), End> {
         control: bundle,
         trust_domain: &trust.trust_domain,
         tick: Arc::new(move || gates.tick()),
-        crl,
     };
     let subject = maknae_vault::PlaneSubject::Fixed(maknae_vault::Plane::Runner(audience.member()));
     maknae_launch::ordered::serve_from_systemd(&runtime, member, subject)
@@ -933,14 +927,12 @@ mod tests {
         let tls = at.join("etc/tls");
         dir(&at.join("etc"), 0o755);
         dir(&tls, 0o755);
-        let pin = at.join("etc").join(CA_FILE);
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
         std::fs::write(&pin, ca.pem()).unwrap();
         std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
         let me = maknae_io::effective_uid();
-        assert!(trust_bundle(&at.join("etc"), me, &at, &maknae_vault::Crl::none()).is_ok());
-        let other = trust_bundle(&at.join("etc"), me + 1, &at, &maknae_vault::Crl::none())
-            .err()
-            .unwrap();
+        assert!(trust_bundle(&at.join("etc"), me, &at).is_ok());
+        let other = trust_bundle(&at.join("etc"), me + 1, &at).err().unwrap();
         assert!(
             other.starts_with(&format!(
                 "the CA pin {} cannot be trusted: ",
@@ -953,9 +945,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o664),
         )
         .unwrap();
-        let writable = trust_bundle(&at.join("etc"), me, &at, &maknae_vault::Crl::none())
-            .err()
-            .unwrap();
+        let writable = trust_bundle(&at.join("etc"), me, &at).err().unwrap();
         assert!(
             writable.starts_with(&format!(
                 "the CA pin {} cannot be trusted: ",
@@ -969,7 +959,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(tls.join("maknae-int-ca.crt"), b"not a pem").unwrap();
-        assert!(trust_bundle(&at.join("etc"), me, &at, &maknae_vault::Crl::none()).is_err());
+        assert!(trust_bundle(&at.join("etc"), me, &at).is_err());
     }
 
     struct Planted {

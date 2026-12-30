@@ -73,8 +73,14 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
         .map_err(|e| e.to_string())?;
     let inputs = boot::trust_inputs(&source, config_dir, maknae_config::load_agent_client)
         .map_err(|e| e.to_string())?;
-    let ca = boot::issuer_pin(&source, config_dir, maknae_vault::read_public_issuer)
-        .map_err(|e| e.to_string())?;
+    let ca = boot::issuer_pin(
+        &source,
+        config_dir,
+        0,
+        Path::new("/"),
+        maknae_vault::read_public_issuer,
+    )
+    .map_err(|e| e.to_string())?;
     let crl = maknae_vault::Crl::none();
     let trust =
         maknae_vault::ControlTrust::from_pin(&ca, Arc::clone(&crl)).map_err(|e| e.to_string())?;
@@ -181,7 +187,6 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), End> {
             control,
             trust_domain: &inputs.trust_domain,
             tick: Arc::new(move || gate.tick()),
-            crl,
         };
         return ordered::serve_from_systemd(&runtime, member, subject);
     };

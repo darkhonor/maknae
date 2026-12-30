@@ -161,6 +161,11 @@ pub enum VaultError {
         path: PathBuf,
         detail: String,
     },
+    /// The issuer pin, or a directory or link on the way to it, is not its owner's alone.
+    UntrustedCaPin {
+        path: PathBuf,
+        detail: String,
+    },
     SealKey(&'static str),
     GraphKey(&'static str),
     GraphKeyAbsent(String),
@@ -338,6 +343,11 @@ impl std::fmt::Display for VaultError {
             VaultError::PublicIssuerMalformed { path, detail } => write!(
                 f,
                 "the Maknae issuer certificate at {} could not be used ({detail}): ask your administrator",
+                path.display()
+            ),
+            VaultError::UntrustedCaPin { path, detail } => write!(
+                f,
+                "the CA pin {} cannot be trusted: {detail}",
                 path.display()
             ),
             VaultError::SealKey(why) => write!(
@@ -537,6 +547,10 @@ mod tests {
             VaultError::PublicIssuerMalformed {
                 path: PathBuf::from("/etc/pki/maknae/maknae-int-ca.crt"),
                 detail: "not a CERTIFICATE PEM".into(),
+            },
+            VaultError::UntrustedCaPin {
+                path: PathBuf::from("/etc/maknae/tls/maknae-int-ca.crt"),
+                detail: "mode 664".into(),
             },
             VaultError::SealKey("empty or over 512 bytes"),
             VaultError::GraphKey("not exactly 32 bytes"),

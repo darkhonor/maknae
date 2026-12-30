@@ -1009,7 +1009,14 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         maknae_config::load_agent_client,
     )
     .unwrap();
-    let ca = boot::issuer_pin(&source, Path::new("/etc/maknae"), read_public_issuer).unwrap();
+    let ca = boot::issuer_pin(
+        &source,
+        Path::new("/etc/maknae"),
+        0,
+        Path::new("/"),
+        read_public_issuer,
+    )
+    .unwrap();
     let runtime = private();
     let state = private();
     let booted = boot(

@@ -42,15 +42,17 @@ pub struct Plane {
     pub crl: Arc<maknae_vault::Crl>,
 }
 
-/// The issuer pin in `ca_dir`, the identity key and the plane client that asks the kernel's issue
-/// socket for its leaf; nothing is issued.
+/// The issuer pin in `ca_dir`, `owner`'s from `from` down, the identity key and the plane client
+/// that asks the kernel's issue socket for its leaf; nothing is issued.
 pub fn plane(
     trust_domain: &str,
     ca_dir: &Path,
+    owner: u32,
+    from: &Path,
     credentials_dir: Option<&str>,
 ) -> Result<Plane, String> {
-    let pin =
-        maknae_vault::load_ca_pin_in(ca_dir).map_err(|e| format!("the plane issuer pin: {e}"))?;
+    let pin = maknae_vault::load_owned_ca_pin_in(ca_dir, owner, from)
+        .map_err(|e| format!("the plane issuer pin: {e}"))?;
     let key = maknae_vault::read_identity_key(&SUBJECT, credentials_dir.map(Path::new))
         .map_err(|e| format!("the identity key: {e}"))?;
     plane_over(
@@ -121,7 +123,7 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
 }
 
 /// Waits for `started` to be issued the leaf and listen with it. A stop first, or a failure of
-/// `started`, retires the leaf and is the exit code returned as the error.
+/// `started`, retires any leaf held and is the exit code returned as the error.
 pub async fn start<S: std::future::Future<Output = ()> + Unpin>(
     client: &PlaneClient,
     started: impl std::future::Future<Output = Result<PlaneListener, String>>,
@@ -131,7 +133,13 @@ pub async fn start<S: std::future::Future<Output = ()> + Unpin>(
     let started = tokio::select! {
         biased;
         got = started => got,
-        () = &mut stop => return Err(retired(client, None, say).await),
+        () = &mut stop => return Err(match client.current_identity() {
+            Some(_) => retired(client, None, say).await,
+            None => {
+                say("stopped by SIGTERM or SIGINT");
+                0
+            }
+        }),
     };
     match started {
         Ok(listener) => Ok((listener, stop)),
@@ -718,17 +726,28 @@ mod tests {
 
     #[test]
     fn egress_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
+        use std::os::unix::fs::PermissionsExt;
         let rig = Rig::new();
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let creds = tempfile::tempdir().unwrap();
+        let me = maknae_io::effective_uid();
         let refused = |trust_domain: &str| {
-            plane(trust_domain, dir.path(), creds.path().to_str())
-                .err()
-                .expect("no start")
+            plane(
+                trust_domain,
+                dir.path(),
+                me,
+                dir.path(),
+                creds.path().to_str(),
+            )
+            .err()
+            .expect("no start")
         };
         let why = refused(DOMAIN);
         assert!(why.starts_with("the plane issuer pin: "), "{why}");
-        std::fs::write(dir.path().join(maknae_vault::INT_CA_FILE), rig.int.pem()).unwrap();
+        let pin = dir.path().join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, rig.int.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
         let why = refused(DOMAIN);
         assert!(why.starts_with("the identity key: "), "{why}");
         let key = IdentityKey::generate().unwrap();
@@ -748,7 +767,7 @@ mod tests {
         {
             let why = refused("not a trust domain");
             assert!(why.starts_with("the plane client: "), "{why}");
-            let plane = plane(DOMAIN, dir.path(), creds.path().to_str()).unwrap();
+            let plane = plane(DOMAIN, dir.path(), me, dir.path(), creds.path().to_str()).unwrap();
             assert_eq!(
                 plane.kernel,
                 SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
@@ -760,6 +779,28 @@ mod tests {
             std::fs::remove_file(dir.path().join(maknae_vault::INT_CA_FILE)).unwrap();
             let why = refused(DOMAIN);
             assert!(why.starts_with("the plane issuer pin: "), "{why}");
+        }
+    }
+
+    #[test]
+    fn egress_refuses_by_name_an_issuer_pin_another_could_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pin = dir.path().join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, rig.int.pem()).unwrap();
+        let me = maknae_io::effective_uid();
+        let named = format!(
+            "the plane issuer pin: the CA pin {} cannot be trusted: ",
+            pin.display()
+        );
+        for (owner, mode) in [(me + 1, 0o644), (me, 0o664)] {
+            std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(mode)).unwrap();
+            let why = plane(DOMAIN, dir.path(), owner, dir.path(), None)
+                .err()
+                .expect("no start");
+            assert!(why.starts_with(&named), "{why}");
         }
     }
 
@@ -867,7 +908,7 @@ mod tests {
         let said = said.lock().unwrap().clone();
         assert_eq!(
             said.last().map(String::as_str),
-            Some("stopped by SIGTERM or SIGINT; the leaf is retired"),
+            Some("stopped by SIGTERM or SIGINT"),
             "{said:?}"
         );
     }

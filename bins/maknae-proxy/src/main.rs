@@ -2,7 +2,7 @@
 //! `maknaed` to decide every connection; it holds no policy of its own, and starts only with its
 //! own plane leaf (#875).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use maknae_proxy::audit::Journal;
@@ -88,6 +88,7 @@ fn main() {
             .unwrap_or_else(|e| fail(e));
         let stop = control::stopped()
             .unwrap_or_else(|e| fail(format!("cannot take SIGTERM or SIGINT: {e}")));
+        // Held from the start: no other local process can take a port while the leaf is awaited.
         let mut listeners = Vec::with_capacity(file.listen.len());
         for addr in &file.listen {
             let listener = TcpListener::bind(addr)
@@ -95,8 +96,14 @@ fn main() {
                 .unwrap_or_else(|e| fail(format!("cannot listen on {addr}: {e}")));
             listeners.push(listener);
         }
-        let plane = control::plane(&plane.trust_domain, &dir, credentials_dir.as_deref())
-            .unwrap_or_else(|e| fail(e));
+        let plane = control::plane(
+            &plane.trust_domain,
+            &dir,
+            0,
+            Path::new("/"),
+            credentials_dir.as_deref(),
+        )
+        .unwrap_or_else(|e| fail(e));
         let started = control::listening(&plane, socket, &journal);
         let (endpoint, stop) =
             match control::start(&plane.client, started, Box::pin(stop), &journal).await {
@@ -142,7 +149,7 @@ mod tests {
         let engine = at(concat!("boot::proxy", "(&file, "));
         let signals = at(concat!("control::", "stopped()"));
         let bound = at(concat!("TcpListener::bind", "(addr)"));
-        let client = at(concat!("control::plane", "(&plane.trust_domain, &dir, "));
+        let client = at(concat!("control::", "plane("));
         let leaf = at(concat!("control::start", "(&plane.client, "));
         let refused = at(concat!("Err(code) => std::process::", "exit(code),"));
         let endpoint = at(concat!("control::", "serve(endpoint, ctl)"));
@@ -163,7 +170,7 @@ mod tests {
         );
         assert!(
             engine < signals && signals < bound && bound < client,
-            "everything that needs no leaf is done before the plane client exists"
+            "the ports are held, and everything else that needs no leaf is done, before the plane client exists"
         );
         assert!(
             client < leaf && leaf < refused && refused < endpoint,

@@ -46,7 +46,7 @@ impl ControlTrust {
         self.roots.load_full()
     }
 
-    pub(crate) fn crl(&self) -> Arc<Crl> {
+    pub fn crl(&self) -> Arc<Crl> {
         Arc::clone(&self.crl)
     }
 }

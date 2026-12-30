@@ -556,17 +556,27 @@ fn the_control_socket_is_the_one_systemd_passed_or_the_one_macos_binds() {
 
 #[test]
 fn the_proxy_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
+    use std::os::unix::fs::PermissionsExt;
     let pki = Pki::new();
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let creds = tempfile::tempdir().unwrap();
     let refused = |trust_domain: &str| {
-        plane(trust_domain, dir.path(), creds.path().to_str())
-            .err()
-            .expect("no start")
+        plane(
+            trust_domain,
+            dir.path(),
+            me(),
+            dir.path(),
+            creds.path().to_str(),
+        )
+        .err()
+        .expect("no start")
     };
     let why = refused(DOMAIN);
     assert!(why.starts_with("the plane issuer pin: "), "{why}");
-    std::fs::write(dir.path().join(maknae_vault::INT_CA_FILE), pki.int.pem()).unwrap();
+    let pin = dir.path().join(maknae_vault::INT_CA_FILE);
+    std::fs::write(&pin, pki.int.pem()).unwrap();
+    std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
     let why = refused(DOMAIN);
     assert!(why.starts_with("the identity key: "), "{why}");
     let key = IdentityKey::generate().unwrap();
@@ -586,7 +596,7 @@ fn the_proxy_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
     {
         let why = refused("not a trust domain");
         assert!(why.starts_with("the plane client: "), "{why}");
-        let plane = plane(DOMAIN, dir.path(), creds.path().to_str()).unwrap();
+        let plane = plane(DOMAIN, dir.path(), me(), dir.path(), creds.path().to_str()).unwrap();
         assert_eq!(
             plane.kernel,
             SanRule::for_plane(maknae_vault::Plane::Kernel, DOMAIN)
@@ -598,6 +608,27 @@ fn the_proxy_refuses_to_start_without_its_identity_key_or_its_issuer_pin() {
         std::fs::remove_file(dir.path().join(maknae_vault::INT_CA_FILE)).unwrap();
         let why = refused(DOMAIN);
         assert!(why.starts_with("the plane issuer pin: "), "{why}");
+    }
+}
+
+#[test]
+fn the_proxy_refuses_by_name_an_issuer_pin_another_could_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let pki = Pki::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pin = dir.path().join(maknae_vault::INT_CA_FILE);
+    std::fs::write(&pin, pki.int.pem()).unwrap();
+    let named = format!(
+        "the plane issuer pin: the CA pin {} cannot be trusted: ",
+        pin.display()
+    );
+    for (owner, mode) in [(me() + 1, 0o644), (me(), 0o664)] {
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(mode)).unwrap();
+        let why = plane(DOMAIN, dir.path(), owner, dir.path(), None)
+            .err()
+            .expect("no start");
+        assert!(why.starts_with(&named), "{why}");
     }
 }
 
@@ -708,7 +739,7 @@ async fn a_stop_while_the_proxy_waits_for_its_leaf_exits_zero_having_served_noth
     let seen = said(&lines);
     assert_eq!(
         seen.last().map(String::as_str),
-        Some("maknae-proxy: stopped by SIGTERM or SIGINT; the leaf is retired"),
+        Some("maknae-proxy: stopped by SIGTERM or SIGINT"),
         "{seen:?}"
     );
 }

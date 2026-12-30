@@ -682,15 +682,17 @@ pub fn trust_inputs(
     }
 }
 
-/// The internal issuer the helper anchors on: an agent's under `etc`, a person's the host's
-/// public copy, which `public` reads.
+/// The internal issuer the helper anchors on: an agent's under `etc`, `owner`'s from `from` down,
+/// a person's the host's public copy, which `public` reads.
 pub fn issuer_pin(
     source: &TrustSource,
     etc: &Path,
+    owner: u32,
+    from: &Path,
     public: impl FnOnce() -> Result<CaBundle, VaultError>,
 ) -> Result<CaBundle, VaultError> {
     match source {
-        TrustSource::Agent(_) => maknae_vault::load_ca_pin(etc),
+        TrustSource::Agent(_) => maknae_vault::load_owned_ca_pin_in(&etc.join("tls"), owner, from),
         TrustSource::Person(_) => public(),
     }
 }
@@ -1318,7 +1320,10 @@ mod tests {
 
     fn issuer_file(tls: &Path, ca: &maknae_vault::test_pki::TestCa) {
         std::fs::create_dir_all(tls).unwrap();
-        std::fs::write(tls.join(maknae_vault::INT_CA_FILE), ca.pem()).unwrap();
+        std::fs::set_permissions(tls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        std::fs::write(&pin, ca.pem()).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     fn test_ca() -> maknae_vault::test_pki::TestCa {
@@ -1351,13 +1356,14 @@ mod tests {
             }
         );
         let public = test_ca();
-        let pin = issuer_pin(&source, etc.path(), || Ok(public.pin())).unwrap();
+        let me = maknae_io::effective_uid();
+        let pin = issuer_pin(&source, etc.path(), me, etc.path(), || Ok(public.pin())).unwrap();
         assert_eq!(pin.int_der, public.pin().int_der);
 
         let own = test_ca();
         issuer_file(&dir.join("tls"), &own);
         issuer_file(&etc.path().join("tls"), &own);
-        let pin = issuer_pin(&source, etc.path(), || Ok(public.pin())).unwrap();
+        let pin = issuer_pin(&source, etc.path(), me, etc.path(), || Ok(public.pin())).unwrap();
         assert_eq!(
             pin.int_der,
             public.pin().int_der,
@@ -1368,15 +1374,40 @@ mod tests {
     #[test]
     fn an_agents_helper_reads_the_issuer_under_etc_and_never_the_public_home() {
         let etc = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = maknae_io::effective_uid();
         let source = TrustSource::Agent(id("jin"));
-        assert!(issuer_pin(&source, etc.path(), || unreachable!()).is_err());
+        assert!(issuer_pin(&source, etc.path(), me, etc.path(), || unreachable!()).is_err());
         let issuer = test_ca();
         issuer_file(&etc.path().join("tls"), &issuer);
-        let pin = issuer_pin(&source, etc.path(), || {
+        let pin = issuer_pin(&source, etc.path(), me, etc.path(), || {
             panic!("an agent's helper read the public home")
         })
         .unwrap();
         assert_eq!(pin.int_der, issuer.pin().int_der);
+    }
+
+    #[test]
+    fn an_agents_issuer_pin_is_refused_by_name_unless_its_owner_alone_can_change_it() {
+        let etc = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = maknae_io::effective_uid();
+        let source = TrustSource::Agent(id("jin"));
+        let tls = etc.path().join("tls");
+        issuer_file(&tls, &test_ca());
+        let pin = tls.join(maknae_vault::INT_CA_FILE);
+        let refused = |owner: u32| {
+            issuer_pin(&source, etc.path(), owner, etc.path(), || unreachable!())
+                .err()
+                .expect("refused")
+                .to_string()
+        };
+        let named = format!("the CA pin {} cannot be trusted: ", pin.display());
+        let other = refused(me + 1);
+        assert!(other.starts_with(&named), "{other}");
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let writable = refused(me);
+        assert!(writable.starts_with(&named), "{writable}");
     }
 
     #[test]

@@ -62,6 +62,19 @@ pub fn load_ca_pin_in(tls: &Path) -> Result<CaBundle, VaultError> {
     })
 }
 
+/// [`load_ca_pin_in`], once the pin and every directory and link from `from` down to it belong to
+/// `owner` and none of them is writable by group or others.
+pub fn load_owned_ca_pin_in(tls: &Path, owner: u32, from: &Path) -> Result<CaBundle, VaultError> {
+    let path = tls.join(INT_CA_FILE);
+    maknae_io::root_owned_target_from(from, &path, owner, maknae_io::Kind::File).map_err(|e| {
+        VaultError::UntrustedCaPin {
+            detail: e.to_string(),
+            path,
+        }
+    })?;
+    load_ca_pin_in(tls)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
@@ -134,5 +147,50 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn an_owned_pin_is_its_owners_all_the_way_down_and_a_refusal_names_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = TempDir::new("owned");
+        let tls = d.0.join("tls");
+        for dir in [&d.0, &tls] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pin = tls.join(INT_CA_FILE);
+        let pem = self_signed_pem();
+        std::fs::write(&pin, &pem).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let me = maknae_io::effective_uid();
+        let (_, want) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+        assert_eq!(
+            load_owned_ca_pin_in(&tls, me, &d.0).unwrap().int_der,
+            want.contents
+        );
+        let refused = |owner: u32| match load_owned_ca_pin_in(&tls, owner, &d.0) {
+            Err(e @ VaultError::UntrustedCaPin { .. }) => e.to_string(),
+            other => panic!("{:?}", other.map(|_| ())),
+        };
+        let other = refused(me + 1);
+        assert!(
+            other.starts_with(&format!("the CA pin {} cannot be trusted: ", pin.display())),
+            "{other}"
+        );
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(refused(me).contains(&pin.display().to_string()));
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&tls, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(refused(me).contains(&pin.display().to_string()));
+        std::fs::set_permissions(&tls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&pin, b"not a pem").unwrap();
+        assert!(matches!(
+            load_owned_ca_pin_in(&tls, me, &d.0),
+            Err(VaultError::Pem(_))
+        ));
+        std::fs::remove_file(&pin).unwrap();
+        assert!(matches!(
+            load_owned_ca_pin_in(&tls, me, &d.0),
+            Err(VaultError::UntrustedCaPin { .. })
+        ));
     }
 }

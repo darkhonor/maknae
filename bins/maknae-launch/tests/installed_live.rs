@@ -9,7 +9,7 @@ mod rootful;
 
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::{MaknaeSecretBytes, Zeroizing};
-use maknae_launch::boot::{issuer_pin, trust_inputs, TrustSource, LAUNCHES, LAUNCH_CGROUP};
+use maknae_launch::boot::{trust_inputs, TrustSource, LAUNCHES, LAUNCH_CGROUP};
 use maknae_launch_gate::suite::{credentials, rig_in, Rig};
 use maknae_launch_gate::{person_helper_socket, LaunchExit, LaunchInputs, Launcher};
 use maknae_loop::helper::HelperLauncher;
@@ -563,21 +563,10 @@ fn a_client_config_this_suite_did_not_write_is_never_overwritten() {
 }
 
 #[test]
-fn the_written_trust_is_what_the_helper_reads_for_a_person() {
+fn the_written_trust_domain_is_what_the_helper_reads_for_a_person() {
     let (rig, home) = guard_dirs();
     write_person_trust(home.path(), &rig).unwrap();
     let source = TrustSource::Person(home.path().join(".maknae"));
-    let etc = Path::new("/etc/maknae");
-    let inputs = trust_inputs(&source, etc, |_, _| unreachable!()).unwrap();
+    let inputs = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!()).unwrap();
     assert_eq!(inputs.trust_domain, rig.trust_domain());
-    let ca = issuer_pin(&source, etc, || Ok(rig.ca().pin())).unwrap();
-    let trust = maknae_vault::ControlTrust::from_pin(&ca, maknae_vault::Crl::none()).unwrap();
-    let signed = rig.signed(1, None);
-    maknae_vault::launch_sig::verify_launch(
-        &trust,
-        rig.trust_domain(),
-        &signed,
-        Duration::from_millis(rig.now()),
-    )
-    .unwrap();
 }

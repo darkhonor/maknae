@@ -624,9 +624,11 @@ struct MemberRig {
 impl MemberRig {
     fn new() -> Self {
         maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         MemberRig {
             ca: TestCa::new(PlaneKey::MlDsa87),
-            dir: tempfile::tempdir_in("/tmp").unwrap(),
+            dir,
             held: private_dir(),
             said: Arc::default(),
         }
@@ -666,7 +668,6 @@ impl MemberRig {
             control: self.ca.trust(),
             trust_domain: TRUST_DOMAIN,
             tick: Arc::new(|| {}),
-            crl: maknae_vault::Crl::none(),
         };
         (member, hearing)
     }
@@ -702,9 +703,19 @@ impl MemberRig {
     /// Whether the kernel's dial to the order socket finds the people runner's leaf under this
     /// CA.
     async fn kernel_is_served(&self) -> bool {
-        let (chain, key) = self
+        let leaf = self
             .ca
             .leaf_der(&Plane::Kernel.uri_san(TRUST_DOMAIN), &PKCS_ML_DSA_87);
+        self.dial(leaf).await.is_ok()
+    }
+
+    async fn dial(
+        &self,
+        (chain, key): (
+            Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+            Vec<u8>,
+        ),
+    ) -> Result<maknae_vault::AuthenticatedStream, maknae_vault::VaultError> {
         PlaneConnector::connect_control_as_for_test(
             &self.order_socket(),
             chain,
@@ -713,7 +724,40 @@ impl MemberRig {
             SanRule::for_plane(Plane::Runner(Audience::People), TRUST_DOMAIN),
         )
         .await
-        .is_ok()
+    }
+}
+
+async fn standing(stream: &mut maknae_vault::AuthenticatedStream) -> Result<(), String> {
+    maknae_vault::framed::write_framed(stream, &maknae_proto::run_order::RunUp::Control)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Sends the kernel's state `generation` on a standing session and reads acks until it is
+/// applied, or returns the error that ended the session.
+async fn applied(
+    stream: &mut maknae_vault::AuthenticatedStream,
+    generation: u64,
+) -> Result<(), String> {
+    use maknae_proto::desired::{Applied, StandingDown, StandingUp, State};
+    use maknae_vault::framed::{read_framed, write_framed};
+    let state = StandingDown::State(State {
+        epoch: 7,
+        generation,
+        stopped: Vec::new(),
+    });
+    write_framed(stream, &state)
+        .await
+        .map_err(|e| e.to_string())?;
+    loop {
+        let StandingUp::Ack(ack) = read_framed::<StandingUp, _>(stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        match ack.applied {
+            Applied::Through(g) if g == generation => return Ok(()),
+            Applied::Nothing | Applied::Through(_) => {}
+            Applied::Failed { .. } => return Err(format!("{ack:?}")),
+        }
     }
 }
 
@@ -816,7 +860,7 @@ async fn a_member_serves_its_order_socket_on_the_leaf_it_was_issued() {
     assert_eq!(served, Ok(Served::Stopped));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_member_refused_its_leaf_asks_again_and_tells_systemd_it_is_ready_only_once_it_holds_one()
 {
     let rig = MemberRig::new();
@@ -844,6 +888,7 @@ async fn a_member_refused_its_leaf_asks_again_and_tells_systemd_it_is_ready_only
                 let at_ready = was_told
                     .await
                     .expect("the member tells systemd it is ready");
+                tokio::time::resume();
                 assert_eq!(at_ready.len(), 1, "{at_ready:?}");
                 assert!(
                     at_ready[0].starts_with("asking for the plane leaf failed (")
@@ -906,4 +951,61 @@ async fn a_stop_while_a_member_waits_for_its_leaf_ends_it_cleanly() {
         rig.said.lock().unwrap().last().map(String::as_str),
         Some("stopped by SIGTERM or SIGINT")
     );
+}
+
+#[tokio::test]
+async fn a_kernel_leaf_the_kernel_lists_is_refused_at_the_members_order_socket() {
+    use maknae_proto::desired::{CrlPart, StandingDown};
+    use maknae_vault::framed::write_framed;
+    let rig = MemberRig::new();
+    let _kernel = rig.kernel_issuing(vec![IssueAnswer::Issue]);
+    let (member, _hearing) = rig.member();
+    let (told, was_told) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (served, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            serve_member(
+                member,
+                kernel_here(),
+                rig.sockets(),
+                || rig.client(),
+                move || {
+                    let _ = told.send(());
+                    Ok(true)
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+            async {
+                was_told
+                    .await
+                    .expect("the member tells systemd it is ready");
+                let listed = rig
+                    .ca
+                    .leaf_der(&Plane::Kernel.uri_san(TRUST_DOMAIN), &PKCS_ML_DSA_87);
+                let serial = maknae_vault::test_pki::serial(listed.0[0].as_ref());
+                let mut session = rig.dial(listed.clone()).await.unwrap();
+                standing(&mut session).await.unwrap();
+                applied(&mut session, 1).await.unwrap();
+                let der = rig.ca.crl(&[&serial]);
+                for part in (0..).map_while(|i| CrlPart::of(&der, i)) {
+                    write_framed(&mut session, &StandingDown::CrlPart(part))
+                        .await
+                        .unwrap();
+                }
+                let _ = applied(&mut session, 2).await;
+                if let Ok(mut again) = rig.dial(listed).await {
+                    let _ = standing(&mut again).await;
+                    let refused = applied(&mut again, 3).await;
+                    assert!(refused.is_err(), "the listed kernel leaf is served");
+                }
+                assert!(rig.kernel_is_served().await, "an unlisted kernel leaf is");
+                stop.send(()).unwrap();
+            },
+        )
+    })
+    .await
+    .expect("the member is stopped");
+    assert_eq!(served, Ok(Served::Stopped));
 }

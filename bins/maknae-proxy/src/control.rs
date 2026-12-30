@@ -42,15 +42,17 @@ pub struct Plane {
     pub crl: Arc<maknae_vault::Crl>,
 }
 
-/// The issuer pin in `ca_dir`, the identity key and the plane client that asks the kernel's issue
-/// socket for its leaf; nothing is issued.
+/// The issuer pin in `ca_dir`, `owner`'s from `from` down, the identity key and the plane client
+/// that asks the kernel's issue socket for its leaf; nothing is issued.
 pub fn plane(
     trust_domain: &str,
     ca_dir: &Path,
+    owner: u32,
+    from: &Path,
     credentials_dir: Option<&str>,
 ) -> Result<Plane, String> {
-    let pin =
-        maknae_vault::load_ca_pin_in(ca_dir).map_err(|e| format!("the plane issuer pin: {e}"))?;
+    let pin = maknae_vault::load_owned_ca_pin_in(ca_dir, owner, from)
+        .map_err(|e| format!("the plane issuer pin: {e}"))?;
     let key = maknae_vault::read_identity_key(&SUBJECT, credentials_dir.map(Path::new))
         .map_err(|e| format!("the identity key: {e}"))?;
     plane_over(
@@ -147,7 +149,7 @@ fn listen(plane: &Plane, socket: ControlSocket) -> Result<PlaneListener, String>
 }
 
 /// Waits for `started` to be issued the leaf and listen with it. A stop first, or a failure of
-/// `started`, retires the leaf and is the exit code returned as the error.
+/// `started`, retires any leaf held and is the exit code returned as the error.
 pub async fn start<S: Future<Output = ()> + Unpin>(
     client: &PlaneClient,
     started: impl Future<Output = Result<PlaneListener, String>>,
@@ -157,7 +159,13 @@ pub async fn start<S: Future<Output = ()> + Unpin>(
     let started = tokio::select! {
         biased;
         got = started => got,
-        () = &mut stop => return Err(retired(client, None, journal).await),
+        () = &mut stop => return Err(match client.current_identity() {
+            Some(_) => retired(client, None, journal).await,
+            None => {
+                journal("maknae-proxy: stopped by SIGTERM or SIGINT".into());
+                0
+            }
+        }),
     };
     match started {
         Ok(listener) => Ok((listener, stop)),

@@ -29,7 +29,7 @@ use maknae_deputy::call;
 use maknae_egress::turns::{Turn, Turns};
 use maknae_egress::{capacity, control, listen, minting, opener, serve};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const BOUNDS_PATH: &str = "/etc/maknae/egress-bounds.yaml";
@@ -188,7 +188,13 @@ fn main() {
             Err(e) => fail(format!("cannot take SIGTERM or SIGINT: {e}")),
         }
     };
-    let plane = match control::plane(&plane.trust_domain, &egress_dir, credentials_dir.as_deref()) {
+    let plane = match control::plane(
+        &plane.trust_domain,
+        &egress_dir,
+        0,
+        Path::new("/"),
+        credentials_dir.as_deref(),
+    ) {
         Ok(p) => p,
         Err(e) => fail(e),
     };
@@ -362,10 +368,7 @@ mod tests {
         let mint_state = at(concat!("minting::minting_state", "("));
         let listener = at(concat!("listen::from_init_system", "()"));
         let signals = at(concat!("control::", "stopped()"));
-        let plane = at(concat!(
-            "control::plane",
-            "(&plane.trust_domain, &egress_dir, "
-        ));
+        let plane = at(concat!("control::", "plane("));
         let leaf = at(concat!("rt.block_on(control::start", "(&plane.client, "));
         let leaf_refused = at(concat!("Err(code) => std::process::", "exit(code),"));
         let control = at(concat!("control::", "serve("));
