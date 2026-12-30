@@ -432,14 +432,14 @@ mod tests {
     fn a_stalled_terminal_blocks_no_draw_and_its_frame_arrives_whole() {
         let _one = one_session();
         let mut open = opened();
-        let filled = stopped(&open.pty);
+        stopped(&open.pty);
         let at = Instant::now();
         let first = open.screen.draw(painter("one")).unwrap();
         let first_took = at.elapsed();
         let at = Instant::now();
         let second = open.screen.draw(painter("two")).unwrap();
         let second_took = at.elapsed();
-        resumed(&open.pty, filled);
+        resumed(&open.pty);
         assert!(first, "the first frame was not handed over");
         assert!(!second, "a frame was drawn while the writer held one");
         assert!(first_took < PROMPTLY && second_took < PROMPTLY);
@@ -472,7 +472,7 @@ mod tests {
             mut screen,
             ..
         } = opened();
-        let filled = stopped(&pty);
+        stopped(&pty);
         assert!(screen.draw(painter("one")).unwrap());
         let (tx, left) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -492,7 +492,7 @@ mod tests {
         });
         let left = left.recv_timeout(PROMPTLY);
         let after = modes(&pty.slave);
-        resumed(&pty, filled);
+        resumed(&pty);
         assert!(left.is_ok(), "leaving waited on the stopped output");
         assert_eq!(after, before, "the terminal was left raw");
     }

@@ -551,7 +551,7 @@ mod tests {
         std::panic::set_hook(Box::new(|_| {}));
         let session = Session::enter_on(pty.slave(), pty.slave()).unwrap();
         assert!(pty.out.wait_for(ENTER));
-        let filled = stopped(&pty);
+        stopped(&pty);
         let (tx, hooked) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = std::thread::spawn(|| panic!("a network task")).join();
@@ -559,7 +559,7 @@ mod tests {
         });
         let hooked = hooked.recv_timeout(PROMPTLY);
         let after = modes(&pty.slave);
-        resumed(&pty, filled);
+        resumed(&pty);
         std::panic::set_hook(original);
         assert!(hooked.is_ok(), "the hook waited on the stopped output");
         assert_eq!(after, before, "the terminal was left raw");
@@ -573,7 +573,7 @@ mod tests {
         let before = modes(&pty.slave);
         let session = Session::enter_on(pty.slave(), pty.slave()).unwrap();
         assert!(pty.out.wait_for(ENTER));
-        let filled = stopped(&pty);
+        stopped(&pty);
         let (tx, dropped) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             drop(session);
@@ -581,7 +581,7 @@ mod tests {
         });
         let dropped = dropped.recv_timeout(PROMPTLY);
         let after = modes(&pty.slave);
-        resumed(&pty, filled);
+        resumed(&pty);
         assert!(dropped.is_ok(), "the drop waited on the stopped output");
         assert_eq!(after, before, "the terminal was left raw");
     }

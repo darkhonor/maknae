@@ -833,11 +833,11 @@ mod tests {
         let (caller, _seen) = Fake::new(Pace::Animating, Step::Changed);
         let done = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
-        let filled = stopped(&pty);
+        stopped(&pty);
         kill(Pid::this(), Signal::SIGTERM).unwrap();
         let ran = done.recv_timeout(PROMPTLY);
         let after = modes(&pty.slave);
-        resumed(&pty, filled);
+        resumed(&pty);
         assert_eq!(
             ran.ok(),
             Some(Ok(Exit::Signal(Signal::SIGTERM as i32))),
