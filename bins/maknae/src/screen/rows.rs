@@ -462,7 +462,8 @@ impl Page {
     }
 
     /// Rows `rows` of `id` were drawn at `width`. The entry is seen once the rows
-    /// drawn, joined while each new run overlaps or touches them, cover all of it.
+    /// drawn, joined while each new run overlaps or touches them and replaced by
+    /// one that does not, cover all of it.
     pub(crate) fn mark_rows(&mut self, id: EntryId, width: u16, rows: Range<u32>) {
         self.drawn_at(width);
         if rows.is_empty() || self.store.is_seen(id) != Some(false) {
@@ -477,8 +478,7 @@ impl Page {
             Some(d) if rows.start <= d.end && d.start <= rows.end => {
                 d.start.min(rows.start)..d.end.max(rows.end)
             }
-            Some(d) => d,
-            None => rows,
+            Some(_) | None => rows,
         };
         if drawn.start == 0 && drawn.end >= total {
             self.store.seen(id, id);
@@ -678,6 +678,22 @@ mod tests {
             assert_eq!(page.lead(EntryId::DROPPED_NOTICE), lead(false, false));
             assert_eq!(page.lead(after), want, "{request}");
         }
+    }
+
+    #[test]
+    fn an_entry_read_through_after_a_glimpse_of_its_end_is_seen() {
+        let mut page = Page::new(Conversation::new(64 * 4, 64), words());
+        let text: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
+        let id = page.store.push_note(&text.join("\n")).unwrap();
+        page.mark_rows(id, 10, 7..10);
+        for rows in [0..3, 3..6] {
+            page.mark_rows(id, 10, rows);
+        }
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 10, 6..9);
+        assert_eq!(page.store.is_seen(id), Some(false));
+        page.mark_rows(id, 10, 7..10);
+        assert_eq!(page.store.is_seen(id), Some(true));
     }
 
     #[test]
