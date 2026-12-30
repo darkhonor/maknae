@@ -1221,6 +1221,7 @@ dependencies = [
  "maknae-vault",
  "nix",
  "ratatui",
+ "ratatui-core",
  "rpassword",
  "tokio",
  "unicode-segmentation",
