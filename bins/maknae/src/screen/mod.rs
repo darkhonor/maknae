@@ -10,7 +10,6 @@ pub(crate) mod keys;
 pub(crate) mod plain;
 pub(crate) mod rows;
 pub(crate) mod run;
-pub(crate) mod store;
 pub(crate) mod term;
 pub(crate) mod wrap;
 

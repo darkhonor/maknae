@@ -1,8 +1,7 @@
-use super::store::{Conversation, EntryId};
 use super::wrap::{cell_width, RowSpan, Wrapper};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
 use crate::tasking::text::Words;
-use maknae_client::{Escaper, Flow};
+use maknae_client::{Conversation, EntryId, Escaper, Flow};
 use std::collections::VecDeque;
 use std::ops::Range;
 use zeroize::Zeroizing;
@@ -422,8 +421,8 @@ impl Page {
 mod tests {
     use super::*;
     use crate::screen::escape::{display_safe_len, DISPLAY_EXPANSION};
-    use crate::screen::store::BLOCK_BYTES;
     use crate::screen::wrap::rows_for;
+    use maknae_client::BLOCK_BYTES;
 
     fn words() -> Words {
         Words::new("hobi")
@@ -605,8 +604,8 @@ mod tests {
 
     #[test]
     fn a_stop_inside_the_written_line_ends_the_read() {
-        use crate::tasking::book::Standing;
         use crate::tasking::session::Session;
+        use maknae_client::Standing;
         let mut conv = Conversation::new(1 << 16, 4096);
         let mut session = Session::new("hobi", Standing::Enrolled, false);
         session.enter(Zeroizing::new("/help".into()), 0, &mut conv);
@@ -653,8 +652,8 @@ mod tests {
 
     #[test]
     fn a_report_under_its_lead_wraps_and_resumes_as_one_text() {
-        use crate::tasking::book::{Answer, Standing};
         use crate::tasking::session::Session;
+        use maknae_client::{Answer, Standing};
         use maknae_proto::{
             SecretText, TaskCursor, TaskId, TaskRef, TaskReportPage, TaskReportView,
         };

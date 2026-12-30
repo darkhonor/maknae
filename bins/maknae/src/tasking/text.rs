@@ -1,12 +1,12 @@
-use super::book::Failure;
-use super::notice::{Cause, Command, Notice, Sent, Steer, TaskLine};
 use super::session::SPIN_MS;
 use crate::screen::escape::display_piece;
 use crate::screen::escape::Safe;
 use crate::screen::escape::DISPLAY_PIECE_MAX;
-use crate::screen::store::Body;
 use crate::screen::MenuItem;
-use maknae_client::{Escaper, Reason, Repo, Subject, Unbound, Untrusted};
+use maknae_client::{
+    Body, Cause, Command, Escaper, Failure, Notice, Reason, Repo, Sent, Steer, Subject, TaskLine,
+    Unbound, Untrusted,
+};
 use maknae_proto::{
     Addressee, AgentEntry, AgentStanding, Attachment, Author, BoardDefect, BoardEntry, BoardHold,
     BoardReport, BoardSettings, BoardUnseen, EmptyReason, ForgeOp, ForgeOps, Media, PostKind,
@@ -892,11 +892,9 @@ mod tests {
         reach: &[ReachSummary],
         unbound: &[Unbound],
     ) -> Vec<String> {
-        use super::super::book::{Answer, Op, Standing};
         use super::super::session::Session;
         use crate::screen::rows::shown;
-        use crate::screen::store::Conversation;
-        use maknae_client::Flow;
+        use maknae_client::{Answer, Conversation, Flow, Op, Standing};
         use maknae_proto::{TaskCursor, TaskId, TaskRef, TaskReportPage, TaskView};
         let mut conv = Conversation::new(1 << 20, 4096);
         let mut session = Session::new("hobi", Standing::Enrolled, false);
@@ -1630,7 +1628,7 @@ mod tests {
 
     #[test]
     fn every_notice_has_the_sentence_it_had() {
-        use super::super::notice::TaskDetail;
+        use maknae_client::TaskDetail;
         let words = Words::new("h\u{1b}obi");
         let said = |notice: Notice| {
             let mut line = String::new();

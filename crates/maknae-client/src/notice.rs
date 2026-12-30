@@ -1,5 +1,6 @@
 use super::book::Failure;
-use maknae_client::{Repo, Subject, Unbound, Untrusted};
+use crate::{Repo, Subject, Unbound, Untrusted};
+use alloc::vec::Vec;
 use maknae_proto::{BoardUnseen, ReachSummary, TaskClose, TaskState};
 
 /// A request whose answer never said whether it took effect.
@@ -182,7 +183,7 @@ impl Notice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_client::Reason;
+    use crate::Reason;
 
     #[test]
     fn a_notice_counts_the_bytes_of_each_untrusted_part() {

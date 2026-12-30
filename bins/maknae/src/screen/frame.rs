@@ -1,11 +1,10 @@
 use super::editor::Editor;
 use super::keys::Key;
 use super::rows::{Page, Row};
-use super::store::EntryId;
 use super::wrap::{rows_for, RowSpan};
 use super::{HeaderLine, MenuItem};
 use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
-use maknae_client::Flow;
+use maknae_client::{EntryId, Flow};
 use maknae_proto::{BannerColor, BannerSpec, Contrast};
 use std::ops::{Range, RangeInclusive};
 use unicode_width::UnicodeWidthChar;
@@ -744,9 +743,9 @@ fn too_small(
 #[cfg(test)]
 mod tests {
     use super::super::editor::EditOutcome;
-    use super::super::store::Conversation;
     use super::*;
     use crate::tasking::text::Words;
+    use maknae_client::Conversation;
     use maknae_proto::BannerColor;
     use unicode_width::UnicodeWidthChar;
 

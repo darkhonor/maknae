@@ -1,12 +1,14 @@
-use super::commands::{parse, Parsed};
+use super::command::{parse, Parsed};
 use super::notice::{Cause, Notice, Sent, Steer, TaskDetail, TaskLine};
-use crate::screen::store::{Conversation, EntryId, NOTICE_BYTES};
-use maknae_client::{joined, Alloc, Repo, Unbound, Untrusted};
+use crate::store::{Conversation, EntryId, NOTICE_BYTES};
+use crate::{joined, Alloc, Repo, Unbound, Untrusted};
+use alloc::collections::{BTreeSet, VecDeque};
+use alloc::string::String;
+use alloc::vec::Vec;
 use maknae_proto::{
     AgentStanding, Binding, BoardUnseen, ReachSummary, SecretText, TaskCursor, TaskPage, TaskRef,
     TaskReportPage, TaskReportView, TaskState, TaskView,
 };
-use std::collections::{BTreeSet, VecDeque};
 use zeroize::Zeroizing;
 
 pub const POLL_EVERY_MS: u64 = 1_000;
@@ -116,10 +118,6 @@ impl Failure {
 }
 
 /// What the person asked for, already in parts; nothing in it is parsed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "#885: public once in maknae-client")
-)]
 pub enum Action {
     Submit {
         text: Zeroizing<String>,
@@ -307,8 +305,8 @@ pub struct Book {
     plain: bool,
 }
 
-impl std::fmt::Debug for Book {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Book {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Book")
             .field("tasks", &self.tasks.len())
             .field("queued", &self.queue.len())
@@ -394,10 +392,6 @@ impl Book {
         self.stopped
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#885: public once in maknae-client")
-    )]
     pub fn in_flight(&self) -> bool {
         self.flight.is_some()
     }
@@ -410,10 +404,6 @@ impl Book {
     }
 
     /// Operations queued and not yet handed out.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#885: public once in maknae-client")
-    )]
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -539,10 +529,6 @@ impl Book {
 
     /// An action from a front end that has its own commands. A text that is
     /// only white space is ignored.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#885: public once in maknae-client")
-    )]
     pub fn act(&mut self, action: Action, now: u64, conv: &mut Conversation) -> Entered {
         self.warned = false;
         if let Action::Submit { text } | Action::Add { text, .. } = &action {
@@ -1164,7 +1150,7 @@ impl Book {
         if self.unsaid.is_empty() {
             self.folded = false;
         }
-        let before = std::mem::take(&mut self.lines);
+        let before = core::mem::take(&mut self.lines);
         self.refresh(now);
         said || before != self.lines || waiting != self.held.len()
     }
@@ -1273,8 +1259,8 @@ fn echo(bindings: &[Binding], reach: &[ReachSummary], unbound: Vec<Unbound>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::store::Body;
-    use maknae_client::alloc_of;
+    use crate::alloc_of;
+    use crate::store::Body;
     use maknae_proto::{TaskClose, TaskId};
 
     fn task(n: u8) -> TaskRef {
@@ -1636,10 +1622,10 @@ mod tests {
 
     struct Raw(String);
 
-    impl maknae_client::Escaper for Raw {
-        fn raw(&mut self, piece: &str) -> maknae_client::Flow {
+    impl crate::Escaper for Raw {
+        fn raw(&mut self, piece: &str) -> crate::Flow {
             self.0.push_str(piece);
-            maknae_client::Flow::More
+            crate::Flow::More
         }
     }
 

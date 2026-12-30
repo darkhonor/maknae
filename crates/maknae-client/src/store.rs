@@ -1,7 +1,7 @@
-use crate::tasking::notice::Notice;
-use maknae_client::{Escaper, FixedText, Flow, Full};
+use crate::notice::Notice;
+use crate::{Escaper, FixedText, Flow, Full};
+use alloc::collections::VecDeque;
 use maknae_proto::TaskClose;
-use std::collections::VecDeque;
 
 pub const BLOCK_BYTES: usize = 64 * 1024;
 /// What a close or a notice is charged in the conversation, beside any text it carries.
@@ -138,8 +138,8 @@ pub struct Conversation {
     dropped: bool,
 }
 
-impl std::fmt::Debug for Conversation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Conversation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Conversation")
             .field("entries", &self.entries.len())
             .field("blocks", &self.blocks.len())
@@ -168,15 +168,24 @@ impl Conversation {
         Self::new(conversation_cap(prompt_ceiling), BLOCK_BYTES)
     }
 
-    pub fn push_request(&mut self, add_to: Option<u32>, text: &str) -> Result<EntryId, Full> {
+    pub(crate) fn push_request(
+        &mut self,
+        add_to: Option<u32>,
+        text: &str,
+    ) -> Result<EntryId, Full> {
         self.push(Body::Request { add_to }, Content::Text(text))
     }
 
-    pub fn push_report(&mut self, task: u32, away: bool, text: &str) -> Result<EntryId, Full> {
+    pub(crate) fn push_report(
+        &mut self,
+        task: u32,
+        away: bool,
+        text: &str,
+    ) -> Result<EntryId, Full> {
         self.push(Body::Report { task, away }, Content::Text(text))
     }
 
-    pub fn push_closed(
+    pub(crate) fn push_closed(
         &mut self,
         task: u32,
         away: bool,
@@ -186,7 +195,7 @@ impl Conversation {
         self.push(body, Content::Reserve(NOTICE_BYTES))
     }
 
-    pub fn push_notice(&mut self, notice: &Notice) -> Result<EntryId, Full> {
+    pub(crate) fn push_notice(&mut self, notice: &Notice) -> Result<EntryId, Full> {
         let charge = NOTICE_BYTES.saturating_add(notice.untrusted_len());
         self.push(Body::Notice(notice.clone()), Content::Reserve(charge))
     }
@@ -324,10 +333,6 @@ impl Conversation {
         self.dropped
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#885: public once in maknae-client")
-    )]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -361,10 +366,6 @@ impl Conversation {
     }
 
     /// The bytes of the entry's text; none for an id no entry has.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#885: public once in maknae-client")
-    )]
     pub fn text_len(&self, id: EntryId) -> usize {
         self.entry(id).map_or(0, |e| e.len)
     }
@@ -736,7 +737,7 @@ mod tests {
 
     #[test]
     fn a_notice_is_charged_for_the_text_it_carries() {
-        use maknae_client::{Reason, Subject, Unbound, Untrusted};
+        use crate::{Reason, Subject, Unbound, Untrusted};
         let host = |n: usize| {
             Notice::NotBound(Unbound {
                 subject: Subject::Host(Untrusted::from("h".repeat(n).as_str())),
@@ -753,8 +754,8 @@ mod tests {
 
     #[test]
     fn a_notice_longer_than_a_block_takes_only_what_it_is_charged() {
-        use crate::tasking::book::Failure;
-        use maknae_client::Untrusted;
+        use crate::book::Failure;
+        use crate::Untrusted;
         let mut c = Conversation::new(4 * 128, 128);
         let why = Untrusted::from("w".repeat(100).as_str());
         c.push_notice(&Notice::ReadFailed(Failure::NotSent(why)))

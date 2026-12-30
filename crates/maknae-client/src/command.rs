@@ -1,5 +1,5 @@
 use super::notice::Command;
-use std::ops::Range;
+use core::ops::Range;
 
 /// One entered line, read. An add's text is where it sits in the line, never a copy.
 #[derive(Clone, PartialEq, Eq, Debug)]

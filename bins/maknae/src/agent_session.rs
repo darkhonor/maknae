@@ -1,20 +1,21 @@
 //! `maknae agent list` and `maknae agent <name>` (#630): the agent list, the
 //! full-screen session over `screen::run`, and the plain-line session, wired
 //! to the kernel's tasker verbs. What the session decides is
-//! `crate::tasking::book::Book`'s.
+//! `maknae_client::Book`'s.
 use crate::screen::plain::{Line, Lines};
 use crate::screen::rows::{shown, Page};
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
-use crate::screen::store::{Body, Conversation, EntryId};
 use crate::screen::term::{both_terminals, Session, TermError};
 use crate::screen::{Commands, HeaderLine, MenuItem};
 use crate::stderr::errln;
-use crate::tasking::book::{Answer, Entered, Failure, Op, Standing};
 use crate::tasking::session;
 use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
-use maknae_client::{alloc_of, Alloc, Flow, Untrusted};
+use maknae_client::{
+    alloc_of, Alloc, Answer, Body, Conversation, Entered, EntryId, Failure, Flow, Op, Standing,
+    Untrusted,
+};
 use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
@@ -2703,7 +2704,7 @@ mod tests {
 
     #[test]
     fn a_submit_typed_after_a_collect_falls_due_is_still_sent() {
-        use crate::tasking::book::{COLLECT_IDLE_MS, COLLECT_OPEN_MS};
+        use maknae_client::{COLLECT_IDLE_MS, COLLECT_OPEN_MS};
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let (mut pty, done) = full_screen(&fake, Arc::new(fresh_leaf()), u64::MAX);

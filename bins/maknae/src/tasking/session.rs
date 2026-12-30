@@ -1,7 +1,6 @@
-use super::book::{Answer, Book, Entered, Failure, Link, Op, Standing};
 use super::text::{self, Words};
-use crate::screen::store::Conversation;
 use crate::screen::HeaderLine;
+use maknae_client::{Answer, Book, Conversation, Entered, Failure, Link, Op, Standing};
 use maknae_proto::BoardUnseen;
 use zeroize::Zeroizing;
 
