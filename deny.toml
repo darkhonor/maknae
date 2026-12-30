@@ -15,10 +15,11 @@ multiple-versions = "warn"
 # Every TLS leg runs on crypto-profile-awslc4's provider over the AWS-LC FIPS
 # module (ADR-0025, ADR-0030, ADR-0031). `ring` and the OpenSSL path are banned
 # outright. The cryptographic libraries are reached only through
-# crypto-profile-awslc4, and it only through maknae-crypto; the other wrappers
-# are the third-party crates that depend on them today. tokio-rustls re-exports
-# rustls, so it is confined to maknae-vault the same way. `aws-lc-sys` is pulled
-# by aws-lc-rs itself and is not banned.
+# crypto-profile-awslc4, and it only through maknae-crypto, which also declares
+# rcgen for its CA; the other wrappers are the third-party crates that depend
+# on them today. tokio-rustls re-exports rustls, so it is confined to
+# maknae-vault the same way. `aws-lc-sys` is pulled by aws-lc-rs itself and is
+# not banned.
 deny = [
   { name = "native-tls" },
   { name = "openssl-sys" },
@@ -28,7 +29,7 @@ deny = [
   { name = "aws-lc-rs", wrappers = ["crypto-profile-awslc4", "rcgen"] },
   { name = "rustls", wrappers = ["crypto-profile-awslc4", "hyper-rustls", "reqwest", "rustls-platform-verifier", "tokio-rustls"] },
   { name = "tokio-rustls", wrappers = ["maknae-vault", "hyper-rustls", "reqwest"] },
-  { name = "rcgen", wrappers = ["crypto-profile-awslc4"] },
+  { name = "rcgen", wrappers = ["crypto-profile-awslc4", "maknae-crypto"] },
   # A UI library stays in the front end that draws with it, core crates included (ADR-0042 decision 4).
   { name = "ratatui", wrappers = ["maknae"] },
   { name = "ratatui-core", wrappers = ["maknae", "ratatui", "ratatui-widgets"] },

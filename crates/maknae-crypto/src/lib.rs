@@ -13,6 +13,7 @@ pub use crypto_profile_awslc4::{
     TlsError, TlsSignatureScheme, TlsVersion,
 };
 
+pub mod ca;
 pub mod plane_key;
 mod policy;
 

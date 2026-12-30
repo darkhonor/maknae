@@ -256,6 +256,9 @@ files = [
   "crates/maknae-vault/src/crl.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
   "crates/maknae-crypto/src/plane_key.rs",
+  # The internal CA: a wrong arm signs a leaf past its issuer, a CA that may sign CAs, or the key
+  # of a request whose signature does not verify.
+  "crates/maknae-crypto/src/ca.rs",
   # PR-J1 Task 4: per-plane SecretID credential-SOURCE resolution (spec §5.1) —
   # pure decision logic, no I/O. A swapped precedence arm or a missing fail-closed
   # default here is exactly the T1 line-drawing rule (silently prefers a weaker
