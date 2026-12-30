@@ -11,7 +11,8 @@ pub struct RowSpan {
 /// character [`maknae_proto::is_display_unsafe`] refuses, else its display width.
 pub fn cell_width(c: char) -> usize {
     if maknae_proto::is_display_unsafe(c) {
-        crate::render::display_piece(c, &mut [0; crate::render::DISPLAY_PIECE_MAX]).len()
+        crate::screen::escape::display_piece(c, &mut [0; crate::screen::escape::DISPLAY_PIECE_MAX])
+            .len()
     } else {
         c.width().unwrap_or(0)
     }

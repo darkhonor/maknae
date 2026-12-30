@@ -1,5 +1,5 @@
+use crate::screen::frame::{FrameError, TerminalSize};
 use crate::tty;
-use maknae_agent::screen::frame::{FrameError, TerminalSize};
 use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::signal::{raise, Signal};

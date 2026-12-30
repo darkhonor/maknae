@@ -17,6 +17,7 @@ pub enum Key {
     Alt(char),
     PasteStart,
     PasteEnd,
+    #[cfg(test)]
     Resize,
     Unknown,
 }
@@ -38,6 +39,7 @@ impl Decoder {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn in_paste(&self) -> bool {
         self.in_paste
     }

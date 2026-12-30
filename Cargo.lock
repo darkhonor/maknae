@@ -1071,6 +1071,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "maknae-agent",
+ "maknae-client",
  "maknae-config",
  "maknae-crypto",
  "maknae-forge",
@@ -1084,6 +1085,7 @@ dependencies = [
  "nix",
  "rpassword",
  "tokio",
+ "unicode-width",
  "yaml-rust2",
  "zeroize",
 ]
@@ -1098,7 +1100,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "unicode-width",
  "url",
  "zeroize",
 ]
@@ -1153,6 +1154,16 @@ name = "maknae-classification-aus"
 version = "0.0.0"
 dependencies = [
  "maknae-security",
+]
+
+[[package]]
+name = "maknae-client"
+version = "0.0.0"
+dependencies = [
+ "maknae-proto",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

@@ -856,7 +856,7 @@ pub fn finish(
 ) -> Result<u8, String> {
     let outcome = outcome.map_err(|e| e.to_string())?;
     let code = print_end(&outcome, budget, out, err).map_err(|e| e.to_string())?;
-    if let Some(line) = unseen.and_then(maknae_agent::tasking::text::board_unseen_line) {
+    if let Some(line) = unseen.and_then(crate::tasking::text::board_unseen_line) {
         crate::stderr::line(err, format_args!("{line}"));
     }
     Ok(code)

@@ -1,6 +1,6 @@
 use super::term::{write_all, Readable, TermError};
-use maknae_agent::render::display_safe;
-use maknae_agent::screen::fixed::FixedText;
+use crate::screen::escape::display_safe;
+use maknae_client::FixedText;
 use nix::errno::Errno;
 use std::os::fd::{AsFd, OwnedFd};
 use zeroize::{Zeroize, Zeroizing};

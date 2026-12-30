@@ -1,0 +1,256 @@
+{
+  "rule": "unread-reports-are-kept",
+  "cases": [
+    {"name": "an unseen report is never acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}]}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"holds": [{"report": {"task": 1, "text": "the logs are clean"}}]},
+      {"acknowledged": null}
+    ]},
+    {"name": "an unseen close is never acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"holds": [{"close": {"task": 1, "close": "stopped"}}]},
+      {"acknowledged": null}
+    ]},
+    {"name": "seeing a later report does not acknowledge an earlier one", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": null}
+    ]},
+    {"name": "seeing a later report does not acknowledge an earlier close", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": null}
+    ]},
+    {"name": "seeing the earlier report acknowledges it alone", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "seeing both reports acknowledges both", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"seen": 1},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "in a small room a report waits for the one before it to be seen, and is not acknowledged while it waits", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": {"repeat": "report 1: the logs are clean. ", "times": 20}}, {"arrival": 2, "task": 2, "close": null, "text": {"repeat": "report 2: the logs are clean. ", "times": 20}}, {"arrival": 3, "task": 3, "close": null, "text": {"repeat": "report 3: the logs are clean. ", "times": 20}}]}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 1, "text": {"repeat": "report 1: the logs are clean. ", "times": 20}}}]},
+      {"run": {"ms": 60000}},
+      {"acknowledged": null},
+      {"seen": 1},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 2, "text": {"repeat": "report 2: the logs are clean. ", "times": 20}}}]},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 3, "text": {"repeat": "report 3: the logs are clean. ", "times": 20}}}]},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "a request that needs an unread report's room does not push it out", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": {"repeat": "report 1: the logs are clean. ", "times": 20}}]}},
+      {"run": {"ms": 60000}},
+      {"act": {"submit": {"text": {"repeat": "a request to fill the room. ", "times": 21}}}},
+      {"includes": [{"report": {"task": 1, "text": {"repeat": "report 1: the logs are clean. ", "times": 20}}}]}
+    ]},
+    {"name": "a close that needs an unread report's room does not push it out, and is not acknowledged while it waits", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}, {"state": "working", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": {"repeat": "the build is green. ", "times": 15}}, {"arrival": 2, "task": 2, "close": null, "text": {"repeat": "the build is green. ", "times": 31}}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}, {"state": "closed", "close": "stopped"}], "reports": [{"arrival": 3, "task": 3, "close": "stopped", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 1, "text": {"repeat": "the build is green. ", "times": 15}}}]},
+      {"run": {"ms": 60000}},
+      {"acknowledged": null},
+      {"seen": 1},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "an outcome-unknown notice that needs an unread report's room does not push it out", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}, {"state": "working", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": {"repeat": "the build is green. ", "times": 15}}, {"arrival": 2, "task": 2, "close": null, "text": {"repeat": "the build is green. ", "times": 31}}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"act": {"stop": {"task": 3}}},
+      {"sends": {"stop": {"task": 3}}},
+      {"fails": "unreadable"},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 1, "text": {"repeat": "the build is green. ", "times": 15}}}]}
+    ]},
+    {"name": "a request that needs an unread close's room does not push it out", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "working", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}, {"arrival": 2, "task": 2, "close": null, "text": {"repeat": "report 2: the logs are clean. ", "times": 20}}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"act": {"submit": {"text": {"repeat": "a request to fill the room. ", "times": 21}}}},
+      {"includes": [{"close": {"task": 1, "close": "stopped"}}]}
+    ]},
+    {"name": "a report that needs an unread close's room does not push it out", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "working", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}, {"arrival": 2, "task": 2, "close": null, "text": {"repeat": "report 2: the logs are clean. ", "times": 20}}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 3, "task": 3, "close": null, "text": {"repeat": "report 3: the logs are clean. ", "times": 20}}]}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"close": {"task": 1, "close": "stopped"}}]}
+    ]},
+    {"name": "a close that needs an unread close's room does not push it out", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "working", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}, {"arrival": 2, "task": 2, "close": null, "text": {"repeat": "the build is green. ", "times": 42}}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "closed", "close": "dropped"}], "reports": [{"arrival": 3, "task": 3, "close": "dropped", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"close": {"task": 1, "close": "stopped"}}]}
+    ]},
+    {"name": "an outcome-unknown notice that needs an unread close's room does not push it out", "room": 1000, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}, {"state": "reported", "close": null}, {"state": "working", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": ""}, {"arrival": 2, "task": 2, "close": null, "text": {"repeat": "the build is green. ", "times": 42}}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"act": {"stop": {"task": 3}}},
+      {"sends": {"stop": {"task": 3}}},
+      {"fails": "unreadable"},
+      {"run": {"ms": 60000}},
+      {"includes": [{"close": {"task": 1, "close": "stopped"}}]}
+    ]},
+    {"name": "after a collect refused with its outcome unknown, an unseen report is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "refused_outcome_unknown"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 2, "text": "the config is wrong"}}]},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "after a collect refused with its outcome unknown, an unseen close is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": "stopped", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "refused_outcome_unknown"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"close": {"task": 2, "close": "stopped"}}]},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "after a collect refused with its outcome unknown, a report seen later is acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "refused_outcome_unknown"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "after a collect unreachable and maybe sent, an unseen report is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreachable_maybe_sent"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 2, "text": "the config is wrong"}}]},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "after a collect unreachable and maybe sent, an unseen close is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": "stopped", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreachable_maybe_sent"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"close": {"task": 2, "close": "stopped"}}]},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "after a collect unreachable and maybe sent, a report seen later is acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreachable_maybe_sent"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 2}
+    ]},
+    {"name": "after a collect answered unreadably, an unseen report is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreadable"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"report": {"task": 2, "text": "the config is wrong"}}]},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "after a collect answered unreadably, an unseen close is still shown and not acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}, {"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": "stopped", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreadable"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"includes": [{"close": {"task": 2, "close": "stopped"}}]},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 1}
+    ]},
+    {"name": "after a collect answered unreadably, a report seen later is acknowledged", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "reported", "close": null}, {"state": "reported", "close": null}], "reports": [{"arrival": 1, "task": 1, "close": null, "text": "the logs are clean"}, {"arrival": 2, "task": 2, "close": null, "text": "the config is wrong"}]}},
+      {"run": {"ms": 60000}},
+      {"seen": 1},
+      {"next_collect_fails": "unreadable"},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 60000}},
+      {"seen": 2},
+      {"run": {"ms": 60000}},
+      {"run": {"ms": 3600000}},
+      {"acknowledged": 2}
+    ]}
+  ]
+}

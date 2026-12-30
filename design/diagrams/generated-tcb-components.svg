@@ -107,9 +107,11 @@
   <rect x="54" y="892" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
   <text x="63" y="905" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-agent</text>
   <rect x="230" y="892" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="239" y="905" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-loop</text>
+  <text x="239" y="905" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-client</text>
+  <rect x="406" y="892" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="415" y="905" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-loop</text>
   <text x="56" y="935" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">link NO privileged crate — refused by «gate:P1» in the manifests, by «gate:P2» in the resolve tree and the built artifact.</text>
-  <text x="56" y="951" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">LOOP_CRATES (maknae-loop, maknae-agent) are unreachable from every trusted root («gate:P2-loop»)</text>
+  <text x="56" y="951" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">LOOP_CRATES (maknae-loop, maknae-agent, maknae-client) are unreachable from every trusted root («gate:P2-loop»)</text>
   <rect x="40" y="982" width="728" height="142" rx="16" fill="#FFFFFF" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="2 3"/>
   <text x="56" y="1006" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2C2C2A">Not classified by lib.sh</text>
   <text x="248.39999999999998" y="1006" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">«unclassified»</text>
@@ -122,5 +124,5 @@
   <text x="56" y="1081" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">in neither TRUSTED_ROOTS nor UNTRUSTED_BINS, so no P2 gate checks what these binaries reach; P1 still refuses them a direct</text>
   <text x="56" y="1097" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">privileged dependency. Linked as libraries: maknae-confine «linux» by maknae-tool-run; maknae-launch «linux» by</text>
   <text x="56" y="1113" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">maknae-tool-run</text>
-  <text x="24" y="1168" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at fc9661d6 · 2026-12-23</text><text x="784" y="1168" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+  <text x="24" y="1168" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at 906944cc · 2026-12-30</text><text x="784" y="1168" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

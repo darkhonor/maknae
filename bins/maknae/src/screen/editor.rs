@@ -1,5 +1,5 @@
-use super::fixed::FixedText;
 use super::keys::Key;
+use maknae_client::FixedText;
 use zeroize::Zeroizing;
 
 pub const RECALL_SLOTS: usize = 16;

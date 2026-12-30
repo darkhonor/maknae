@@ -6,6 +6,7 @@
 mod agent;
 mod agent_session;
 mod audit_readers;
+mod board;
 mod cli;
 mod conversation_scope;
 mod enroll;
@@ -15,6 +16,7 @@ mod policy_sync;
 mod reseed;
 mod screen;
 mod stderr;
+mod tasking;
 mod tools;
 mod tools_admin;
 mod tty;

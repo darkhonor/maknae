@@ -6,7 +6,7 @@ use crate::tasking::text::{
     board_unknown_line, one_line, write_board_text, BoardCommand, BOARD_NO_POSTS, BOARD_OLDER,
     BOARD_SEEN, BOARD_WATCH_BACKLOG, BOARD_WATCH_MARK_UNKNOWN, BOARD_WATCH_OFF,
 };
-use crate::wire::WireOutcome;
+use maknae_agent::wire::WireOutcome;
 use maknae_proto::{
     BoardCleared, BoardDefect, BoardEntry, BoardListing, BoardOp, BoardReport, BoardSettings,
     Payload, ProtoErrCode, Verb,

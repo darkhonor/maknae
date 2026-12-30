@@ -1,9 +1,10 @@
-use super::blocks::{Conversation, EntryId};
 use super::editor::Editor;
 use super::keys::Key;
+use super::rows::{Page, Row};
 use super::wrap::{rows_for, RowSpan};
 use super::{HeaderLine, MenuItem};
-use crate::render::{display_piece, DISPLAY_PIECE_MAX};
+use crate::screen::escape::{display_piece, DISPLAY_PIECE_MAX};
+use maknae_client::{EntryId, Flow};
 use maknae_proto::{BannerColor, BannerSpec, Contrast};
 use std::ops::{Range, RangeInclusive};
 use unicode_width::UnicodeWidthChar;
@@ -27,7 +28,7 @@ pub const CELL_BYTES: usize = 16;
 pub const ROW_CONTROL_BYTES: usize = 48;
 /// The most bytes a banner's text takes in its row.
 pub const BANNER_ROW_TEXT_BYTES: usize =
-    crate::render::DISPLAY_EXPANSION * maknae_proto::BANNER_TEXT_MAX;
+    crate::screen::escape::DISPLAY_EXPANSION * maknae_proto::BANNER_TEXT_MAX;
 /// The frame's own control bytes: synchronized output on and off and the cursor.
 pub const FRAME_CONTROL_BYTES: usize = 32;
 
@@ -102,12 +103,13 @@ impl Viewport {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn following(&self) -> bool {
         self.anchor.is_none()
     }
 
     /// Scrolls for the conversation keys of §7; false for any other key.
-    pub fn key(&mut self, conv: &mut Conversation, key: &Key) -> bool {
+    pub fn key(&mut self, conv: &mut Page, key: &Key) -> bool {
         let by = match key {
             Key::Up => Scroll::Up(1),
             Key::Down => Scroll::Down(1),
@@ -122,7 +124,7 @@ impl Viewport {
     }
 
     /// Scrolls by rows of the last composed frame's conversation region.
-    pub fn scroll(&mut self, conv: &mut Conversation, by: Scroll) {
+    pub fn scroll(&mut self, conv: &mut Page, by: Scroll) {
         let (width, height) = (self.width, u32::from(self.height));
         match by {
             Scroll::Bottom => self.anchor = None,
@@ -148,7 +150,7 @@ impl Viewport {
 
     /// The first row on screen: the held row, still valid, or the one that
     /// shows the newest row last.
-    fn top(&mut self, conv: &mut Conversation) -> Option<Pos> {
+    fn top(&mut self, conv: &mut Page) -> Option<Pos> {
         let (width, height) = (self.width, u32::from(self.height));
         if let Some(anchor) = self.anchor {
             let anchor = if conv.has_item(anchor.item) {
@@ -178,7 +180,7 @@ impl Viewport {
     }
 }
 
-fn up(conv: &mut Conversation, width: u16, mut pos: Pos, mut n: u32) -> Pos {
+fn up(conv: &mut Page, width: u16, mut pos: Pos, mut n: u32) -> Pos {
     loop {
         if n <= pos.row {
             pos.row -= n;
@@ -200,7 +202,7 @@ fn up(conv: &mut Conversation, width: u16, mut pos: Pos, mut n: u32) -> Pos {
     }
 }
 
-fn down(conv: &mut Conversation, width: u16, mut pos: Pos, mut n: u32) -> Pos {
+fn down(conv: &mut Page, width: u16, mut pos: Pos, mut n: u32) -> Pos {
     loop {
         let rows = conv.item_rows(pos.item, width);
         if pos.row + n < rows {
@@ -219,7 +221,7 @@ fn down(conv: &mut Conversation, width: u16, mut pos: Pos, mut n: u32) -> Pos {
 }
 
 /// Whether more than `height` rows run from `pos` to the end.
-fn overflows(conv: &mut Conversation, width: u16, pos: Pos, height: u32) -> bool {
+fn overflows(conv: &mut Page, width: u16, pos: Pos, height: u32) -> bool {
     let mut count = conv.item_rows(pos.item, width).saturating_sub(pos.row);
     let mut item = pos.item;
     while count <= height {
@@ -237,7 +239,7 @@ fn overflows(conv: &mut Conversation, width: u16, pos: Pos, height: u32) -> bool
 pub struct ScreenState<'a> {
     pub banner: Option<&'a BannerSpec>,
     pub header: &'a HeaderLine,
-    pub conversation: &'a mut Conversation,
+    pub conversation: &'a mut Page,
     pub viewport: &'a mut Viewport,
     /// One line per open task; past three, the rest are counted.
     pub status: &'a [String],
@@ -259,17 +261,17 @@ pub struct Drawn {
 }
 
 impl Drawn {
-    /// Records in `conv` what this frame showed, once it is written.
-    pub fn mark(&self, conv: &mut Conversation) {
+    /// Records in `page` what this frame showed, once it is written.
+    pub fn mark(&self, page: &mut Page) {
         if self.width == 0 {
             return;
         }
-        conv.drawn_at(self.width);
+        page.drawn_at(self.width);
         for ids in &self.seen {
-            conv.mark_seen(ids.clone());
+            page.mark_seen(*ids.start(), *ids.end());
         }
         for (id, rows) in &self.rows {
-            conv.mark_rows(*id, self.width, rows.clone());
+            page.mark_rows(*id, self.width, rows.clone());
         }
     }
 }
@@ -407,28 +409,37 @@ impl<'o, 'b> Line<'o, 'b> {
     fn chars(&mut self, chars: impl Iterator<Item = char>) -> Result<(), FrameError> {
         let mut buf = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
         for c in chars {
-            if self.cut {
-                return Ok(());
+            if self.char(c, &mut buf)? == Flow::Stop {
+                break;
             }
-            let (piece, width) = screen_piece(c, &mut buf);
-            if width == 0 && self.cell.is_none() {
-                continue;
-            }
-            if width > self.cols {
-                return Ok(());
-            }
-            if piece.len() > self.bytes {
-                return self.cut_at_last_whole_cell(width == 0);
-            }
-            if width > 0 {
-                self.cell = Some((self.out.len(), width));
-            }
-            self.out.put(piece.as_bytes())?;
-            self.cols -= width;
-            self.bytes -= piece.len();
-            self.wrote = true;
         }
         Ok(())
+    }
+
+    /// Writes `c` as [`Line::chars`] does; `Stop` once nothing more fits the row.
+    fn char(&mut self, c: char, buf: &mut [u8; DISPLAY_PIECE_MAX]) -> Result<Flow, FrameError> {
+        if self.cut {
+            return Ok(Flow::Stop);
+        }
+        let (piece, width) = screen_piece(c, buf);
+        if width == 0 && self.cell.is_none() {
+            return Ok(Flow::More);
+        }
+        if width > self.cols {
+            return Ok(Flow::Stop);
+        }
+        if piece.len() > self.bytes {
+            self.cut_at_last_whole_cell(width == 0)?;
+            return Ok(Flow::Stop);
+        }
+        if width > 0 {
+            self.cell = Some((self.out.len(), width));
+        }
+        self.out.put(piece.as_bytes())?;
+        self.cols -= width;
+        self.bytes -= piece.len();
+        self.wrote = true;
+        Ok(Flow::More)
     }
 
     fn cut_at_last_whole_cell(&mut self, cell_is_partial: bool) -> Result<(), FrameError> {
@@ -454,8 +465,8 @@ impl<'o, 'b> Line<'o, 'b> {
     }
 }
 
-/// What the composer writes for `c`, and its columns. Unlike the stored
-/// form, a line break is escaped too: no row ever writes one.
+/// What the composer writes for `c`, and its columns. Unlike the shown
+/// text of an entry, a line break is escaped too: no row ever writes one.
 fn screen_piece(c: char, buf: &mut [u8; DISPLAY_PIECE_MAX]) -> (&str, usize) {
     if c == '\n' {
         return ("\\u{000a}", 8);
@@ -554,20 +565,20 @@ fn layout(
     let width = u16::try_from(cols).unwrap_or(u16::MAX);
     state.viewport.width = width;
     state.viewport.height = u16::try_from(conversation_rows).unwrap_or(u16::MAX);
-    let mut visible = Vec::new();
+    let mut visible: Vec<(EntryId, u32, Row)> = Vec::new();
     if let Some(mut pos) = state.viewport.top(state.conversation) {
-        let mut spans = Vec::new();
+        let mut fetched = Vec::new();
         loop {
             let item_rows = state.conversation.item_rows(pos.item, width);
             let left = u32::try_from(conversation_rows - visible.len()).unwrap_or(u32::MAX);
             let take = item_rows.saturating_sub(pos.row).min(left);
             state
                 .conversation
-                .rows_of(pos.item, width, pos.row..pos.row + take, &mut spans);
+                .rows_of(pos.item, width, pos.row..pos.row + take, &mut fetched);
             visible.extend(
                 (pos.row..)
-                    .zip(&spans)
-                    .map(|(r, span)| (pos.item, r, *span)),
+                    .zip(&fetched)
+                    .map(|(r, row)| (pos.item, r, *row)),
             );
             if visible.len() == conversation_rows {
                 break;
@@ -597,10 +608,21 @@ fn layout(
     let mut runs: Vec<(EntryId, Range<u32>)> = Vec::new();
     for at in 0..conversation_rows {
         out.row(row)?;
-        if let Some(&(item, item_row, span)) = visible.get(at) {
+        if let Some(&(item, item_row, row)) = visible.get(at) {
             let mut line = Line::new(out, cols);
-            line.chars(state.conversation.chars_of(item, span))?;
-            if item != EntryId::DROPPED_NOTICE && (line.wrote || span.start == span.end) {
+            let mut buf = Zeroizing::new([0; DISPLAY_PIECE_MAX]);
+            let mut written = Ok(());
+            state
+                .conversation
+                .draw(item, &row, &mut |c| match line.char(c, &mut buf) {
+                    Ok(flow) => flow,
+                    Err(e) => {
+                        written = Err(e);
+                        Flow::Stop
+                    }
+                });
+            written?;
+            if item != EntryId::DROPPED_NOTICE && (line.wrote || row.span.start == row.span.end) {
                 match runs.last_mut() {
                     Some((id, rows)) if *id == item && rows.end == item_row => rows.end += 1,
                     _ => runs.push((item, item_row..item_row + 1)),
@@ -720,9 +742,10 @@ fn too_small(
 
 #[cfg(test)]
 mod tests {
-    use super::super::blocks::EntryKind;
     use super::super::editor::EditOutcome;
     use super::*;
+    use crate::tasking::text::Words;
+    use maknae_client::Conversation;
     use maknae_proto::BannerColor;
     use unicode_width::UnicodeWidthChar;
 
@@ -825,7 +848,7 @@ mod tests {
     struct Fixture {
         banner: Option<BannerSpec>,
         header: HeaderLine,
-        conv: Conversation,
+        conv: Page,
         viewport: Viewport,
         status: Vec<String>,
         editor: Editor,
@@ -840,7 +863,7 @@ mod tests {
                     left: "hobi · connected".into(),
                     right: "2 reports waiting".into(),
                 },
-                conv: Conversation::new(1 << 20, 4096),
+                conv: Page::new(Conversation::new(1 << 20, 4096), Words::new("hobi")),
                 viewport: Viewport::new(),
                 status: Vec::new(),
                 editor: Editor::new(256),
@@ -892,9 +915,7 @@ mod tests {
     fn lines(n: usize) -> Fixture {
         let mut f = Fixture::new(Some(banner("UNCLASSIFIED//TEST", Some(BannerColor::Green))));
         for i in 0..n {
-            f.conv
-                .push(EntryKind::Report, &format!("line {i}"))
-                .unwrap();
+            f.conv.store.push_note(&format!("line {i}")).unwrap();
         }
         f
     }
@@ -924,11 +945,13 @@ mod tests {
         assert_eq!(rows[10], "> hello");
         assert_eq!(rows[11], rows[0]);
         assert_eq!(t.cursor, (10, 7));
-        let first = f.conv.first().unwrap().get();
-        assert_eq!(
-            drawn.seen,
-            [EntryId::nth(first + 23)..=EntryId::nth(first + 29)]
-        );
+        let first = f.conv.store.first().unwrap().get();
+        let seen: Vec<_> = drawn
+            .seen
+            .iter()
+            .map(|r| (r.start().get(), r.end().get()))
+            .collect();
+        assert_eq!(seen, [(first + 23, first + 29)]);
         assert_eq!(drawn.new_below, 0);
         assert!(!drawn.too_small);
     }
@@ -1001,7 +1024,7 @@ mod tests {
             "\u{1b}[1;1H\u{1b}[2J\u{202e}{text}\u{1b}[0m\u{9b}31m\n{}\n\u{2028}x",
             centred(text, 40)
         );
-        hostile.conv.push(EntryKind::Report, &forged).unwrap();
+        hostile.conv.store.push_note(&forged).unwrap();
         let (bytes, _) = hostile.frame(12, 40);
         let (clean_bytes, _) = clean.frame(12, 40);
         let t = emulate(&bytes, 12, 40);
@@ -1083,8 +1106,8 @@ mod tests {
         f.scroll(Scroll::Up(5));
         assert!(!f.viewport.following());
         let (held, _) = f.term(12, 40);
-        let id = f.conv.push(EntryKind::Report, "fresh").unwrap();
-        f.conv.push(EntryKind::Report, "fresher").unwrap();
+        let id = f.conv.store.push_note("fresh").unwrap();
+        f.conv.store.push_note("fresher").unwrap();
         let (t, drawn) = f.term(12, 40);
         assert_eq!(t.rows()[2..9], held.rows()[2..9]);
         assert_eq!(drawn.new_below, 2);
@@ -1093,14 +1116,15 @@ mod tests {
             "{}",
             t.row(1)
         );
-        assert_eq!(f.conv.is_seen(id), Some(false));
+        assert_eq!(f.conv.store.is_seen(id), Some(false));
         f.scroll(Scroll::Bottom);
         let (t, drawn) = f.term(12, 40);
         assert_eq!(drawn.new_below, 0);
         assert!(t.row(1).ends_with("2 reports waiting"));
         assert_eq!(t.row(9), "fresher");
-        f.conv.mark_seen(drawn.seen[0].clone());
-        assert_eq!(f.conv.is_seen(id), Some(true));
+        f.conv
+            .mark_seen(*drawn.seen[0].start(), *drawn.seen[0].end());
+        assert_eq!(f.conv.store.is_seen(id), Some(true));
     }
 
     #[test]
@@ -1150,7 +1174,7 @@ mod tests {
     fn a_banner_wider_than_the_window_shows_too_small_not_a_cut_banner() {
         let text = "SECRET//NOFORN//THIS-IS-LONG-X";
         let mut f = Fixture::new(Some(banner(text, Some(BannerColor::Red))));
-        f.conv.push(EntryKind::Report, "report").unwrap();
+        f.conv.store.push_note("report").unwrap();
         let (t, drawn) = f.term(20, 31);
         assert!(drawn.too_small);
         let all = t.rows().join("\n");
@@ -1270,21 +1294,18 @@ mod tests {
     #[test]
     fn the_dropped_notice_heads_the_conversation_once_output_is_dropped() {
         let mut f = Fixture::new(None);
-        f.conv = Conversation::new(64 * 3, 64);
-        let a = f.conv.push(EntryKind::Report, &"a".repeat(64)).unwrap();
-        f.conv.mark_seen(a..=a);
+        f.conv = Page::new(Conversation::new(64 * 3, 64), Words::new("hobi"));
+        let a = f.conv.store.push_note(&"a".repeat(64)).unwrap();
+        f.conv.mark_seen(a, a);
         for i in 0..2 {
-            let id = f
-                .conv
-                .push(EntryKind::Report, &format!("{i}").repeat(64))
-                .unwrap();
-            f.conv.mark_seen(id..=id);
+            let id = f.conv.store.push_note(&format!("{i}").repeat(64)).unwrap();
+            f.conv.mark_seen(id, id);
         }
-        f.conv.push(EntryKind::Report, "new").unwrap();
-        assert!(f.conv.dropped_earlier());
+        f.conv.store.push_note("new").unwrap();
+        assert!(f.conv.store.dropped_earlier());
         f.scroll(Scroll::Top);
         let (t, drawn) = f.term(30, 80);
-        assert_eq!(t.row(1), crate::screen::blocks::EARLIER_OUTPUT_DROPPED);
+        assert_eq!(t.row(1), crate::screen::rows::EARLIER_OUTPUT_DROPPED);
         assert_eq!(t.row(2), "0".repeat(64));
         assert_eq!(drawn.seen.first().map(|r| r.start().get()), Some(2));
     }
@@ -1292,7 +1313,7 @@ mod tests {
     #[test]
     fn a_wide_character_that_does_not_fit_the_row_is_not_written() {
         let mut f = Fixture::new(None);
-        f.conv.push(EntryKind::Report, "가").unwrap();
+        f.conv.store.push_note("가").unwrap();
         f.header = HeaderLine::default();
         let (t, _) = f.term(6, 1);
         assert_eq!(t.row(1), "");
@@ -1304,10 +1325,10 @@ mod tests {
             &"𝐀".repeat(64),
             Some(BannerColor::Rgb(255, 255, 255)),
         )));
-        f.conv = Conversation::new(1 << 24, 1 << 16);
+        f.conv = Page::new(Conversation::new(1 << 24, 1 << 16), Words::new("hobi"));
         let line = cell.repeat(usize::from(cols) + 3);
         for _ in 0..rows {
-            f.conv.push(EntryKind::Report, &line).unwrap();
+            f.conv.store.push_note(&line).unwrap();
         }
         f.header = HeaderLine {
             left: line.clone(),
@@ -1348,9 +1369,10 @@ mod tests {
         assert_eq!(hostile.len(), maknae_proto::BANNER_TEXT_MAX);
         f.banner = Some(banner(&hostile, Some(BannerColor::Rgb(1, 2, 3))));
         let big = "𝐀\u{1d167}\u{1d167}\u{1d167}".repeat(usize::from(MAX_COLS) * 520);
-        f.conv.push(EntryKind::Report, &big).unwrap();
+        f.conv.store.push_note(&big).unwrap();
         f.conv
-            .push(EntryKind::Report, &format!("a{}", "\u{301}".repeat(5000)))
+            .store
+            .push_note(&format!("a{}", "\u{301}".repeat(5000)))
             .unwrap();
         let size = TerminalSize { rows, cols };
         let mut out = Zeroizing::new(Vec::with_capacity(frame_capacity(size)));
@@ -1496,10 +1518,11 @@ mod tests {
     fn a_row_of_stacked_combining_marks_is_cut_not_overflowed() {
         let mut f = lines(0);
         let zalgo = format!("xyz a{}", "\u{301}".repeat(5000));
-        f.conv.push(EntryKind::Report, &zalgo).unwrap();
-        f.conv.push(EntryKind::Report, "after").unwrap();
+        f.conv.store.push_note(&zalgo).unwrap();
+        f.conv.store.push_note("after").unwrap();
         f.conv
-            .push(EntryKind::Report, &format!("b{}c", "\u{302}".repeat(3)))
+            .store
+            .push_note(&format!("b{}c", "\u{302}".repeat(3)))
             .unwrap();
         let (t, drawn) = f.term(12, 40);
         assert_eq!(t.row(2), "xyz …");
@@ -1508,7 +1531,7 @@ mod tests {
         assert_eq!(drawn.seen.len(), 1);
         let mut tight = lines(0);
         let heavy = format!("a{}", "\u{301}".repeat(30)).repeat(60);
-        tight.conv.push(EntryKind::Report, &heavy).unwrap();
+        tight.conv.store.push_note(&heavy).unwrap();
         let (t, _) = tight.term(8, 20);
         let row = t.row(2);
         assert!(row.ends_with('…'), "{row}");
@@ -1519,15 +1542,15 @@ mod tests {
     fn a_report_with_no_cell_on_screen_is_not_marked_seen() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
-        let a = f.conv.push(EntryKind::Report, "a").unwrap();
-        let wide = f.conv.push(EntryKind::Report, "가").unwrap();
-        let b = f.conv.push(EntryKind::Report, "b").unwrap();
-        let empty = f.conv.push(EntryKind::Report, "").unwrap();
+        let a = f.conv.store.push_note("a").unwrap();
+        let wide = f.conv.store.push_note("가").unwrap();
+        let b = f.conv.store.push_note("b").unwrap();
+        let empty = f.conv.store.push_note("").unwrap();
         let (t, drawn) = f.term(8, 1);
         assert_eq!(&t.rows()[1..5], ["a", "", "b", ""]);
         assert_eq!(drawn.seen, [a..=a, b..=empty]);
-        assert_eq!(f.conv.is_seen(wide), Some(false));
-        assert_eq!(f.conv.is_seen(b), Some(true));
+        assert_eq!(f.conv.store.is_seen(wide), Some(false));
+        assert_eq!(f.conv.store.is_seen(b), Some(true));
     }
 
     fn tall() -> (Fixture, EntryId) {
@@ -1536,7 +1559,7 @@ mod tests {
             .map(|i| format!("r{i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let id = f.conv.push(EntryKind::Report, &text).unwrap();
+        let id = f.conv.store.push_note(&text).unwrap();
         (f, id)
     }
 
@@ -1546,19 +1569,23 @@ mod tests {
         let (t, drawn) = f.term(12, 40);
         assert!(t.rows().iter().any(|r| r == "r39"), "{:?}", t.rows());
         assert!(drawn.seen.is_empty(), "{drawn:?}");
-        assert_eq!(f.conv.is_seen(id), Some(false), "only its tail was drawn");
+        assert_eq!(
+            f.conv.store.is_seen(id),
+            Some(false),
+            "only its tail was drawn"
+        );
         let mut pages = 0;
-        while f.conv.is_seen(id) == Some(false) && pages < 20 {
+        while f.conv.store.is_seen(id) == Some(false) && pages < 20 {
             f.scroll(Scroll::PageUp);
             f.term(12, 40);
             pages += 1;
         }
-        assert_eq!(f.conv.is_seen(id), Some(true));
+        assert_eq!(f.conv.store.is_seen(id), Some(true));
         assert!(pages > 1, "{pages}");
         f.scroll(Scroll::Bottom);
         f.term(12, 40);
         f.term(12, 30);
-        assert_eq!(f.conv.is_seen(id), Some(true), "seen is for good");
+        assert_eq!(f.conv.store.is_seen(id), Some(true), "seen is for good");
     }
 
     #[test]
@@ -1569,7 +1596,7 @@ mod tests {
             f.scroll(jump);
             let (t, _) = f.term(12, 40);
             assert!(t.rows().iter().all(|r| r != "r39"));
-            assert_eq!(f.conv.is_seen(id), Some(false), "{jump:?}");
+            assert_eq!(f.conv.store.is_seen(id), Some(false), "{jump:?}");
         }
     }
 
@@ -1586,7 +1613,7 @@ mod tests {
             f.term(12, 39);
         }
         assert_eq!(
-            f.conv.is_seen(id),
+            f.conv.store.is_seen(id),
             Some(false),
             "the tail was drawn only at the old width"
         );
@@ -1594,7 +1621,7 @@ mod tests {
             f.scroll(Scroll::PageDown);
             f.term(12, 39);
         }
-        assert_eq!(f.conv.is_seen(id), Some(true));
+        assert_eq!(f.conv.store.is_seen(id), Some(true));
     }
 
     #[test]
@@ -1677,24 +1704,24 @@ mod tests {
     fn a_held_row_whose_entry_was_dropped_moves_to_the_oldest_row_left() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
-        f.conv = Conversation::new(64 * 3, 64);
+        f.conv = Page::new(Conversation::new(64 * 3, 64), Words::new("hobi"));
         let ids: Vec<EntryId> = ["a", "b", "c"]
             .iter()
-            .map(|t| f.conv.push(EntryKind::Report, &t.repeat(64)).unwrap())
+            .map(|t| f.conv.store.push_note(&t.repeat(64)).unwrap())
             .collect();
-        f.conv.mark_seen(ids[0]..=ids[2]);
+        f.conv.mark_seen(ids[0], ids[2]);
         f.term(6, 40);
         f.scroll(Scroll::Top);
         let (t, _) = f.term(6, 40);
         assert_eq!(t.row(1), "a".repeat(40));
-        f.conv.push(EntryKind::Report, &"d".repeat(64)).unwrap();
+        f.conv.store.push_note(&"d".repeat(64)).unwrap();
         assert!(!f.conv.has_item(ids[0]));
         let (t, _) = f.term(6, 40);
         assert!(!f.viewport.following());
         assert_eq!(
             &t.rows()[1..5],
             [
-                crate::screen::blocks::EARLIER_OUTPUT_DROPPED.to_string(),
+                crate::screen::rows::EARLIER_OUTPUT_DROPPED.to_string(),
                 "b".repeat(40),
                 "b".repeat(24),
                 "c".repeat(40)
@@ -1711,7 +1738,7 @@ mod tests {
         assert!(!f.viewport.following());
         f.term(14, 40);
         assert!(f.viewport.following());
-        f.conv.push(EntryKind::Report, "fresh").unwrap();
+        f.conv.store.push_note("fresh").unwrap();
         let (t, drawn) = f.term(14, 40);
         assert_eq!(t.row(11), "fresh");
         assert_eq!(drawn.new_below, 0);
@@ -1723,7 +1750,8 @@ mod tests {
         f.header = HeaderLine::default();
         for i in 0..10 {
             f.conv
-                .push(EntryKind::Report, &format!("a{i}\nb{i}\nc{i}"))
+                .store
+                .push_note(&format!("a{i}\nb{i}\nc{i}"))
                 .unwrap();
         }
         f.term(12, 40);
@@ -1731,7 +1759,7 @@ mod tests {
         let (t, _) = f.term(12, 40);
         assert_eq!(t.row(1), "b3");
         for _ in 0..2 {
-            f.conv.push(EntryKind::Report, "x\ny\nz").unwrap();
+            f.conv.store.push_note("x\ny\nz").unwrap();
         }
         let (t, drawn) = f.term(12, 40);
         assert_eq!(t.row(1), "b3");
@@ -1745,8 +1773,8 @@ mod tests {
     fn a_row_with_no_cell_does_not_join_the_previous_entry_run() {
         let mut f = Fixture::new(None);
         f.header = HeaderLine::default();
-        let a = f.conv.push(EntryKind::Report, "a").unwrap();
-        let wide = f.conv.push(EntryKind::Report, "가\nb").unwrap();
+        let a = f.conv.store.push_note("a").unwrap();
+        let wide = f.conv.store.push_note("가\nb").unwrap();
         let (t, drawn) = f.term(8, 1);
         assert_eq!(&t.rows()[1..4], ["a", "", "b"]);
         assert_eq!(drawn.seen, [a..=a]);
@@ -1869,9 +1897,10 @@ mod tests {
                 let key = if c == '\n' { Key::CtrlJ } else { Key::Char(c) };
                 f.editor.apply(&key);
             }
-            f.conv.push(EntryKind::Report, &"x".repeat(200)).unwrap();
+            f.conv.store.push_note(&"x".repeat(200)).unwrap();
             f.conv
-                .push(EntryKind::Report, &format!("a{}€", "\u{301}".repeat(157)))
+                .store
+                .push_note(&format!("a{}€", "\u{301}".repeat(157)))
                 .unwrap();
             let (bytes, _) = f.frame(18, 20);
             assert!(rows_by_position(&bytes).values().any(|r| r.ends_with('…')));
@@ -1936,7 +1965,7 @@ mod tests {
         f.scroll(Scroll::Up(2));
         f.term(12, 40);
         assert!(!f.viewport.following());
-        f.conv = Conversation::new(1 << 20, 4096);
+        f.conv = Page::new(Conversation::new(1 << 20, 4096), Words::new("hobi"));
         let (t, drawn) = f.term(12, 40);
         assert!(!drawn.too_small);
         assert!(drawn.seen.is_empty());

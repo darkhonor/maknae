@@ -34,7 +34,8 @@ if ! cargo metadata --manifest-path "$root/Cargo.toml" --no-deps --format-versio
   echo "  resolved, so nothing was examined. cargo said:"
   head -5 < "$tmp/meta.err" | sed 's/^/    /'
   fail=1
-elif ! python3 "$here/p1_check.py" "${PRIVILEGED_CRATES[*]}" "${TRUST_CONSUMER_ALLOW[*]}" < "$tmp/meta.json"; then
+elif ! python3 "$here/p1_check.py" "${PRIVILEGED_CRATES[*]}" "${TRUST_CONSUMER_ALLOW[*]}" \
+     "$CLIENT_CORE" "${CLIENT_CORE_DEPS[*]}" < "$tmp/meta.json"; then
   fail=1
 fi
 

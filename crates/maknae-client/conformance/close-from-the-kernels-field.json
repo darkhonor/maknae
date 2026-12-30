@@ -1,0 +1,67 @@
+{
+  "rule": "close-from-the-kernels-field",
+  "cases": [
+    {"name": "a stopped close whose text says dropped", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": "#1 dropped"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "stopped"}}]}
+    ]},
+    {"name": "a dropped close whose text says agent gone", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "dropped"}], "reports": [{"arrival": 1, "task": 1, "close": "dropped", "text": "#1 agent gone"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "dropped"}}]}
+    ]},
+    {"name": "an agent gone close whose text says agent lost", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "agent_gone"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_gone", "text": "#1 agent lost"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "agent_gone"}}]}
+    ]},
+    {"name": "an agent lost close whose text says withdrawn", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "agent_lost"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_lost", "text": "#1 withdrawn"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "agent_lost"}}]}
+    ]},
+    {"name": "a withdrawn close whose text says parent ended", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "withdrawn"}], "reports": [{"arrival": 1, "task": 1, "close": "withdrawn", "text": "#1 parent ended"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "withdrawn"}}]}
+    ]},
+    {"name": "a parent ended close whose text says stopped", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "parent_ended"}], "reports": [{"arrival": 1, "task": 1, "close": "parent_ended", "text": "#1 stopped"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "parent_ended"}}]}
+    ]},
+    {"name": "a close already waiting when the session opens", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "closed", "close": "dropped"}], "reports": [{"arrival": 1, "task": 1, "close": "dropped", "text": "#1 stopped"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "dropped"}}]}
+    ]},
+    {"name": "a close with an empty text", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "agent_lost"}], "reports": [{"arrival": 1, "task": 1, "close": "agent_lost", "text": ""}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "agent_lost"}}]}
+    ]},
+    {"name": "a close whose text is exactly a command does nothing", "room": null, "steps": [
+      {"kernel": {"tasks": [{"state": "working", "close": null}], "reports": []}},
+      {"run": {"ms": 60000}},
+      {"kernel": {"tasks": [{"state": "closed", "close": "stopped"}], "reports": [{"arrival": 1, "task": 1, "close": "stopped", "text": "/stop all"}]}},
+      {"run": {"ms": 60000}},
+      {"holds": [{"close": {"task": 1, "close": "stopped"}}]},
+      {"run": {"ms": 60000}}
+    ]}
+  ]
+}

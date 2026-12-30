@@ -24,10 +24,9 @@ maknae-config = { path = "../../crates/maknae-config" }
 maknae-io = { path = "../../crates/maknae-io" }
 maknae-vault = { path = "../../crates/maknae-vault" }
 maknae-msgs = { path = "../../crates/maknae-msgs" }
-# The runtime loop's BRAIN (#241): transcript, routing, rendering, drive, and the session
-# screen's pure core (#630). Non-privileged, and its five direct dependencies are
-# maknae-proto, serde, serde_json, zeroize and unicode-width — so the
-# hands (`src/agent.rs`) are what reaches a socket on this binary's wire path.
+# The runtime loop's BRAIN (#241): transcript, routing, rendering and drive. Non-privileged,
+# and its direct dependencies are maknae-proto, maknae-forge, serde, serde_json, zeroize and
+# url — so the hands (`src/agent.rs`) are what reaches a socket on this binary's wire path.
 # (Corrected 2026-09-22, #344: this said "I/O-free by construction … and no I/O crate".
 # maknae-agent's own graph reaches tokio through maknae-proto, and inside THIS binary Cargo
 # unifies features, so that tokio carries this binary's `process` too. The property that
@@ -35,6 +34,7 @@ maknae-msgs = { path = "../../crates/maknae-msgs" }
 # filesystem, socket or process API. Its own lib.rs states it that way and says why the
 # feature-set framing was wrong.)
 maknae-agent = { path = "../../crates/maknae-agent" }
+maknae-client = { path = "../../crates/maknae-client" }
 # `maknae forge login` refuses a forge that observes no reach (`observes_reach`).
 maknae-forge = { path = "../../crates/maknae-forge" }
 # The loop's I/O half (#470): the wire client, the subject-side mutation client
@@ -67,15 +67,21 @@ yaml-rust2 = "=0.13.2"
 rpassword = "7"
 # The SHA-256 maknaed hashes bindings.yaml's section with, so `policy sync` can compare it to the mirror's base.
 maknae-crypto = { path = "../../crates/maknae-crypto" }
+# The session screen's display-width table (#630). Exact pin: a table change moves
+# every wrap point and the column budget of every row the composer writes, so it
+# is a reviewed change, not a lockfile drift. No default features: `cjk` adds the
+# ambiguous-width table the screen does not use.
+unicode-width = { version = "=0.2.3", default-features = false }
 
 # NO privileged crate (maknae-kernel/-subject-ctx-mint/-audit-append/-spif-compile) — spec §3 P1.
 # STRICTLY non-privileged: the closed set of direct deps this crate links is
 # maknae-proto, maknae-vault, maknae-config, maknae-msgs, maknae-io, maknae-agent, maknae-loop, maknae-seal,
 # maknae-graph (`tools.rs` walks the catalog `maknae tools` prints, #674), maknae-forge
-# (`forge.rs`), clap, tokio, nix, zeroize,
-# yaml-rust2, rpassword and maknae-crypto (policy_sync.rs's digest, the TLS provider) — no
+# (`forge.rs`), maknae-client (the session screen), clap, tokio, nix, zeroize,
+# yaml-rust2, rpassword, maknae-crypto (policy_sync.rs's digest, the TLS provider) and
+# unicode-width (the session screen) — no
 # maknae-mcp either. maknae-agent is non-privileged; it is the loop's decision code and its
-# five direct deps are maknae-proto, serde, serde_json, zeroize and unicode-width. No gate
+# direct deps are maknae-proto, maknae-forge, serde, serde_json, zeroize and url. No gate
 # enforces this set, so this comment IS the record.
 # (Corrected 2026-09-22, #344: "— no I/O crate" struck here as well. tokio arrives in
 # maknae-agent's graph transitively, via maknae-proto; what holds is the absence of

@@ -1,17 +1,21 @@
 //! `maknae agent list` and `maknae agent <name>` (#630): the agent list, the
 //! full-screen session over `screen::run`, and the plain-line session, wired
 //! to the kernel's tasker verbs. What the session decides is
-//! `maknae_agent::tasking::Book`'s.
+//! `maknae_client::Book`'s.
 use crate::screen::plain::{Line, Lines};
+use crate::screen::rows::{shown, Page};
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
 use crate::screen::term::{both_terminals, Session, TermError};
+use crate::screen::{Commands, HeaderLine, MenuItem};
 use crate::stderr::errln;
+use crate::tasking::session;
+use crate::tasking::text::{self, Words};
 use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
-use maknae_agent::screen::blocks::{Conversation, EntryId, EntryKind};
-use maknae_agent::screen::{Commands, HeaderLine, MenuItem};
-use maknae_agent::tasking::book::{joined, Alloc, Answer, Book, Entered, Failure, Op, Standing};
-use maknae_agent::tasking::text;
+use maknae_client::{
+    alloc_of, Alloc, Answer, Body, Conversation, Entered, EntryId, Failure, Flow, Op, Standing,
+    Untrusted,
+};
 use maknae_config::AgentId;
 use maknae_loop::tasker::{AgentRoster, TaskerClient, TaskerError};
 use maknae_loop::workdir::Unreadable;
@@ -229,7 +233,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
             LeafStep::LoginExpired => return Event::LoginExpired,
             LeafStep::Remint { valid } => {
                 if self.leaf.remint().await.is_err() && !valid {
-                    return Event::Done(Err(Failure::NoIdentity), None);
+                    return Event::Done(Err(Failure::Unauthenticated), None);
                 }
             }
         }
@@ -242,7 +246,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
         self.logins
             .tokens(&token_servers(bindings, forges), now)
             .await
-            .map_err(Failure::NotSent)
+            .map_err(|why| Failure::NotSent(Untrusted::new(Zeroizing::new(why))))
     }
 
     async fn perform(&self, op: Op, now: u64) -> Result<Answer, Failure> {
@@ -263,7 +267,9 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
                 let tokens = self.tokens(&chosen.bindings, now).await?;
                 t.submit(a, text, chosen.bindings, tokens)
                     .await
-                    .map(|view| Answer::Submitted(view, chosen.unbound))
+                    .map(|view| {
+                        Answer::Submitted(view, chosen.unbound.into_iter().map(unbound).collect())
+                    })
             }
             Op::Add { task, text, bound } => {
                 let mut chosen = choose(
@@ -282,7 +288,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
                     .await
                     .map(|view| {
                         if echo {
-                            Answer::Added(view, chosen.unbound)
+                            Answer::Added(view, chosen.unbound.into_iter().map(unbound).collect())
                         } else {
                             Answer::View(view)
                         }
@@ -319,8 +325,39 @@ fn same(bound: &Binding, asked: &maknae_proto::GitRef) -> bool {
 fn failure(e: TaskerError) -> Failure {
     match e {
         TaskerError::Refused { outcome_unknown } => Failure::Refused { outcome_unknown },
-        TaskerError::Unreachable { after_write, .. } => Failure::Unreachable { after_write },
-        TaskerError::Protocol(why) => Failure::Protocol(why),
+        TaskerError::Unreachable { after_write, .. } => Failure::Unreachable {
+            maybe_sent: after_write,
+        },
+        TaskerError::Protocol(_) => Failure::Unreadable,
+    }
+}
+
+pub(crate) fn unbound(u: maknae_agent::hints::Unbound) -> maknae_client::Unbound {
+    use maknae_agent::hints::{Reason as Why, Subject as Chosen};
+    use maknae_client::{Reason, Repo, Subject};
+    let untrusted = |text: String| Untrusted::new(Zeroizing::new(text));
+    maknae_client::Unbound {
+        subject: match u.subject {
+            Chosen::Host(host) => Subject::Host(untrusted(host)),
+            Chosen::Written(w) => Subject::Written(untrusted(w.as_str().to_owned())),
+            Chosen::Ref(g) => Subject::Ref(Repo {
+                server: untrusted(g.server),
+                base: untrusted(g.base),
+                change: g.change,
+            }),
+            Chosen::More(k) => Subject::More(u32::try_from(k).unwrap_or(u32::MAX)),
+        },
+        reason: match u.reason {
+            Why::UnknownServer => Reason::UnknownServer,
+            Why::NotHttps => Reason::NotHttps,
+            Why::AmbiguousShorthand => Reason::AmbiguousShorthand,
+            Why::AmbiguousForge => Reason::AmbiguousForge,
+            Why::OverTheBound => Reason::OverTheBound,
+            Why::NotInParent => Reason::NotInParent,
+            Why::NoForgeList => Reason::NoForgeList,
+            Why::AmbiguousGitlabPath => Reason::AmbiguousGitlabPath,
+            Why::NotListed => Reason::NotListed,
+        },
     }
 }
 
@@ -561,7 +598,7 @@ pub(crate) struct Left {
 }
 
 impl Left {
-    fn of(book: &Book) -> Left {
+    fn of(book: &session::Session) -> Left {
         Left {
             cut: book.steering_in_flight(),
             unsent: book.unsent(),
@@ -653,15 +690,20 @@ fn ms(start: Instant) -> u64 {
 }
 
 /// Sends the book's next due op, if any.
-fn pump(book: &mut Book, ops: &mpsc::UnboundedSender<Op>, now: u64, conv: &mut Conversation) {
+fn pump(
+    book: &mut session::Session,
+    ops: &mpsc::UnboundedSender<Op>,
+    now: u64,
+    conv: &mut Conversation,
+) {
     if let Some(op) = book.next_op(now, conv) {
         if ops.send(op).is_err() {
-            book.done(Err(Failure::Unreachable { after_write: false }), now, conv);
+            book.done(Err(Failure::Unreachable { maybe_sent: false }), now, conv);
         }
     }
 }
 
-fn apply(book: &mut Book, event: Event, now: u64, conv: &mut Conversation) {
+fn apply(book: &mut session::Session, event: Event, now: u64, conv: &mut Conversation) {
     match event {
         Event::Done(answer, unseen) => {
             book.done(answer, now, conv);
@@ -669,12 +711,12 @@ fn apply(book: &mut Book, event: Event, now: u64, conv: &mut Conversation) {
                 book.unseen(unseen, conv);
             }
         }
-        Event::LoginExpired => book.stop(crate::agent::LOGIN_EXPIRED, conv),
+        Event::LoginExpired => book.stop(conv),
     }
 }
 
 struct Screen {
-    book: Book,
+    book: session::Session,
     ops: mpsc::UnboundedSender<Op>,
     start: Instant,
 }
@@ -753,14 +795,15 @@ async fn full_screen<T: Tasker, L: Leaf, S: TokenSupply>(
     let (event_tx, event_rx) = mpsc::channel(4);
     let start = Instant::now();
     let mut conversation = Conversation::for_prompt_ceiling(maknae_config::PROMPT_MAX_CEILING);
-    let mut book = Book::new(kernel.agent.as_str(), standing, false);
+    let mut book = session::Session::new(kernel.agent.as_str(), standing, false);
     pump(&mut book, &op_tx, 0, &mut conversation);
     let screen = Screen {
         book,
         ops: op_tx,
         start,
     };
-    let driver = match Driver::new(enter, screen, event_rx, banner, conversation, input_cap) {
+    let page = Page::new(conversation, screen.book.words().clone());
+    let driver = match Driver::new(enter, screen, event_rx, banner, page, input_cap) {
         Ok(driver) => driver,
         Err(e) => {
             errln!("maknae: {e}");
@@ -798,33 +841,41 @@ fn screen_end(result: Result<Exit, TermError>, stopped: bool) -> End {
 /// counts it seen.
 fn print_new(
     conv: &mut Conversation,
+    words: &Words,
     printed: &mut Option<EntryId>,
     lines: &mut Lines,
 ) -> Result<(), TermError> {
-    let Some(last) = conv.last() else {
-        return Ok(());
-    };
     let mut at = match *printed {
-        Some(p) if p >= last => return Ok(()),
-        Some(p) if conv.has_item(p) => conv.next_item(p),
-        Some(_) => conv.first(),
-        None => conv.first(),
+        Some(p) if conv.has(p) => conv.next(p),
+        _ => conv.first(),
     };
     while let Some(id) = at {
-        if conv.kind(id) != Some(EntryKind::Request) {
-            let (entry, _) = entry_text(conv, id);
+        if !matches!(conv.body(id), Some(Body::Request { .. })) {
+            let (entry, _) = entry_text(conv, words, id);
             lines.write_line(&entry)?;
         }
-        conv.mark_seen(id..=id);
+        conv.seen(id, id);
         *printed = Some(id);
-        at = conv.next_item(id).filter(|next| *next <= last);
+        at = conv.next(id);
     }
     Ok(())
 }
 
-fn entry_text(conv: &Conversation, id: EntryId) -> (Zeroizing<String>, Alloc) {
-    let segments: Vec<&str> = conv.segments(id).collect();
-    joined(segments.iter().map(|s| s.len()).sum(), &segments)
+/// The text entry `id` shows, in one zeroizing buffer allocated at its length,
+/// and where it was allocated.
+fn entry_text(conv: &Conversation, words: &Words, id: EntryId) -> (Zeroizing<String>, Alloc) {
+    let mut len = 0;
+    shown(conv, words, id, &mut |piece| {
+        len += piece.len();
+        Flow::More
+    });
+    let mut text = Zeroizing::new(String::with_capacity(len));
+    let at = alloc_of(&text, text.capacity());
+    shown(conv, words, id, &mut |piece| {
+        text.push_str(piece);
+        Flow::More
+    });
+    (text, at)
 }
 
 async fn plain<T: Tasker, L: Leaf, S: TokenSupply>(
@@ -840,7 +891,7 @@ async fn plain<T: Tasker, L: Leaf, S: TokenSupply>(
             return (End::Failed, Left::default());
         }
     };
-    let mut book = Book::new(kernel.agent.as_str(), standing, true);
+    let mut book = session::Session::new(kernel.agent.as_str(), standing, true);
     let end = plain_lines(kernel, &mut book, wait, lines, &mut ending).await;
     let left = Left::of(&book);
     (left.end(end), left)
@@ -861,7 +912,7 @@ impl Said {
         }
     }
 
-    fn say(&mut self, book: &Book, lines: &mut Lines) -> Result<(), TermError> {
+    fn say(&mut self, book: &session::Session, lines: &mut Lines) -> Result<(), TermError> {
         let link = book.link();
         if link != self.link {
             let first = self.link == text::CONNECTING && link == text::CONNECTED;
@@ -885,7 +936,7 @@ impl Said {
 
 async fn plain_lines<T: Tasker, L: Leaf, S: TokenSupply>(
     kernel: &Kernel<T, L, S>,
-    book: &mut Book,
+    book: &mut session::Session,
     wait: bool,
     lines: &mut Lines,
     ending: &mut Ending,
@@ -902,7 +953,8 @@ async fn plain_lines<T: Tasker, L: Leaf, S: TokenSupply>(
     loop {
         let now = ms(start);
         pump(book, &op_tx, now, &mut conv);
-        let shown = print_new(&mut conv, &mut printed, lines).and_then(|()| said.say(book, lines));
+        let shown = print_new(&mut conv, book.words(), &mut printed, lines)
+            .and_then(|()| said.say(book, lines));
         if let Err(e) = shown {
             errln!("maknae: {e}");
             return End::Failed;
@@ -1376,6 +1428,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_unbound_subject_and_reason_converts_to_its_namesake() {
+        use crate::tasking::text::untrusted;
+        use maknae_agent::hints as chosen;
+        use maknae_client::{Reason, Repo, Subject};
+        let repo = |change| {
+            (
+                chosen::Subject::Ref(maknae_proto::GitRef {
+                    server: "github.com".into(),
+                    base: "o/r".into(),
+                    change,
+                }),
+                Subject::Ref(Repo {
+                    server: untrusted("github.com"),
+                    base: untrusted("o/r"),
+                    change,
+                }),
+            )
+        };
+        let mut subjects = vec![
+            (
+                chosen::Subject::Host("evil.example".into()),
+                Subject::Host(untrusted("evil.example")),
+            ),
+            (
+                chosen::Subject::Written("o/r#5".into()),
+                Subject::Written(untrusted("o/r#5")),
+            ),
+            repo(Some(9)),
+            repo(None),
+            (chosen::Subject::More(9960), Subject::More(9960)),
+        ];
+        if let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) {
+            subjects.push((chosen::Subject::More(over), Subject::More(u32::MAX)));
+        }
+        let reasons = [
+            (chosen::Reason::UnknownServer, Reason::UnknownServer),
+            (chosen::Reason::NotHttps, Reason::NotHttps),
+            (
+                chosen::Reason::AmbiguousShorthand,
+                Reason::AmbiguousShorthand,
+            ),
+            (chosen::Reason::AmbiguousForge, Reason::AmbiguousForge),
+            (chosen::Reason::OverTheBound, Reason::OverTheBound),
+            (chosen::Reason::NotInParent, Reason::NotInParent),
+            (chosen::Reason::NoForgeList, Reason::NoForgeList),
+            (
+                chosen::Reason::AmbiguousGitlabPath,
+                Reason::AmbiguousGitlabPath,
+            ),
+            (chosen::Reason::NotListed, Reason::NotListed),
+        ];
+        for (from, to) in &subjects {
+            for (why, named) in reasons {
+                let got = unbound(chosen::Unbound {
+                    subject: from.clone(),
+                    reason: why,
+                });
+                let want = maknae_client::Unbound {
+                    subject: to.clone(),
+                    reason: named,
+                };
+                assert_eq!(got, want);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn perform_submits_the_hinted_bindings_and_returns_the_unbound() {
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
@@ -1403,10 +1522,7 @@ mod tests {
             ]]
         );
         assert_eq!(unbound.len(), 1, "{unbound:?}");
-        assert_eq!(
-            unbound[0].reason,
-            maknae_agent::hints::Reason::UnknownServer
-        );
+        assert_eq!(unbound[0].reason, maknae_client::Reason::UnknownServer);
     }
 
     fn forge(host: &str, provider: maknae_config::ForgeProvider) -> Forge {
@@ -1480,7 +1596,9 @@ mod tests {
         };
         assert_eq!(
             why,
-            "no forge login is stored for github.com: run `maknae forge login github.com`, then retry"
+            Untrusted::from(
+                "no forge login is stored for github.com: run `maknae forge login github.com`, then retry"
+            )
         );
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
         let gitlab_only = "see https://gitlab.lab.local:8443/g/p/-/merge_requests/3";
@@ -2341,16 +2459,48 @@ mod tests {
     }
 
     #[test]
+    fn line_mode_prints_each_entry_once_and_resumes_at_the_oldest_after_a_drop() {
+        let mut io = pipes("");
+        let mut lines = io.lines();
+        let mut conv = Conversation::new(64 * 2, 64);
+        let mut printed = None;
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
+        assert_eq!(printed, None);
+        conv.push_note("one").unwrap();
+        session::Session::new("hobi", Standing::Enrolled, false).enter(
+            Zeroizing::new("mine".into()),
+            0,
+            &mut conv,
+        );
+        conv.push_note("two").unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
+        let three = conv.push_note("three").unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
+        assert_eq!(printed, Some(three));
+        conv.push_note(&"a".repeat(60)).unwrap();
+        let b = conv.push_note(&"b".repeat(100)).unwrap();
+        assert_eq!(
+            conv.first(),
+            Some(b),
+            "the printed entry and the next are gone"
+        );
+        print_new(&mut conv, &Words::new("hobi"), &mut printed, &mut lines).unwrap();
+        drop(lines);
+        assert_eq!(
+            io.output(),
+            format!("one\ntwo\nthree\n{}\n", "b".repeat(100))
+        );
+        assert_eq!(printed, Some(b));
+        assert_eq!(conv.is_seen(b), Some(true));
+    }
+
+    #[test]
     fn a_printed_entry_never_grows() {
         let mut conv = Conversation::new(1 << 16, 64);
-        let id = conv
-            .push(EntryKind::Report, &"report text ✓ ".repeat(20))
-            .unwrap();
-        let (entry, at) = entry_text(&conv, id);
-        assert_eq!(
-            maknae_agent::tasking::book::alloc_of(&entry, entry.capacity()),
-            at
-        );
+        let id = conv.push_note(&"report text ✓ ".repeat(20)).unwrap();
+        let (entry, at) = entry_text(&conv, &Words::new("hobi"), id);
+        assert_eq!(maknae_client::alloc_of(&entry, entry.capacity()), at);
         assert_eq!(entry.as_str(), "report text ✓ ".repeat(20));
     }
 
@@ -2392,7 +2542,7 @@ mod tests {
         *kernel.leaf.0.lock().unwrap() = Some(now);
         assert!(matches!(
             kernel.send(Op::Collect { after: None }, now).await,
-            Event::Done(Err(Failure::NoIdentity), None)
+            Event::Done(Err(Failure::Unauthenticated), None)
         ));
         assert_eq!(
             kernel.tasker.calls().len(),
@@ -2554,7 +2704,7 @@ mod tests {
 
     #[test]
     fn a_submit_typed_after_a_collect_falls_due_is_still_sent() {
-        use maknae_agent::tasking::book::{COLLECT_IDLE_MS, COLLECT_OPEN_MS};
+        use maknae_client::{COLLECT_IDLE_MS, COLLECT_OPEN_MS};
         let _one = crate::screen::testing::one_session();
         let fake = Fake::new(&[("hobi", AgentStanding::Enrolled)], 0);
         let (mut pty, done) = full_screen(&fake, Arc::new(fresh_leaf()), u64::MAX);

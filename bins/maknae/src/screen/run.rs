@@ -1,9 +1,10 @@
 use super::term::{Readable, Session, TermError, Writer, Written, LEAVE_WAIT};
-use maknae_agent::screen::blocks::{Conversation, EntryKind};
-use maknae_agent::screen::editor::{EditOutcome, Editor};
-use maknae_agent::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
-use maknae_agent::screen::keys::{Decoder, Key};
-use maknae_agent::screen::Commands;
+use crate::screen::editor::{EditOutcome, Editor};
+use crate::screen::frame::{compose, frame_capacity, ScreenState, TerminalSize, Viewport};
+use crate::screen::keys::{Decoder, Key};
+use crate::screen::rows::Page;
+use crate::screen::Commands;
+use maknae_client::Conversation;
 use maknae_proto::BannerSpec;
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
@@ -82,7 +83,7 @@ pub(crate) struct Driver<C: Caller> {
     caller: C,
     events: Option<mpsc::Receiver<C::Event>>,
     banner: Option<BannerSpec>,
-    conversation: Conversation,
+    conversation: Page,
     viewport: Viewport,
     editor: Editor,
     size: TerminalSize,
@@ -90,7 +91,7 @@ pub(crate) struct Driver<C: Caller> {
     /// The frame buffer, or `None` while the writer holds it.
     frame: Option<Zeroizing<Vec<u8>>>,
     /// What the frame the writer holds shows.
-    showing: Option<maknae_agent::screen::frame::Drawn>,
+    showing: Option<crate::screen::frame::Drawn>,
     enter_owed: bool,
     suspend_owed: bool,
     dirty: bool,
@@ -123,7 +124,7 @@ impl<C: Caller> Driver<C> {
         caller: C,
         events: mpsc::Receiver<C::Event>,
         banner: Option<BannerSpec>,
-        conversation: Conversation,
+        conversation: Page,
         input_cap: usize,
     ) -> Result<Self, TermError> {
         let signals = Signals::register()?;
@@ -221,7 +222,7 @@ impl<C: Caller> Driver<C> {
                 Ok(None)
             }
             Wake::Event(Some(event)) => {
-                let step = self.caller.event(event, &mut self.conversation);
+                let step = self.caller.event(event, &mut self.conversation.store);
                 Ok(self.step(step))
             }
             Wake::Event(None) => {
@@ -230,7 +231,7 @@ impl<C: Caller> Driver<C> {
             }
             Wake::Tick => {
                 self.tick = None;
-                let step = self.caller.tick(&mut self.conversation);
+                let step = self.caller.tick(&mut self.conversation.store);
                 Ok(self.step(step))
             }
             Wake::LeaveWindow => {
@@ -267,7 +268,7 @@ impl<C: Caller> Driver<C> {
         if self.session.suspend()? {
             self.enter_owed = true;
         } else {
-            let _ = self.conversation.push(EntryKind::Notice, NO_SUSPEND);
+            let _ = self.conversation.store.push_note(NO_SUSPEND);
         }
         self.resize(true)
     }
@@ -331,7 +332,7 @@ impl<C: Caller> Driver<C> {
         let exit = match outcome {
             EditOutcome::Submitted(text) => {
                 self.dirty = true;
-                let step = self.caller.submit(text, &mut self.conversation);
+                let step = self.caller.submit(text, &mut self.conversation.store);
                 self.step(step)
             }
             EditOutcome::Changed | EditOutcome::Cleared => {
@@ -343,13 +344,13 @@ impl<C: Caller> Driver<C> {
                     "the request is at its limit of {} bytes",
                     self.editor.capacity()
                 );
-                let _ = self.conversation.push(EntryKind::Notice, &notice);
+                let _ = self.conversation.store.push_note(&notice);
                 self.dirty = true;
                 None
             }
             EditOutcome::Full | EditOutcome::Nothing => None,
             EditOutcome::LeaveRequested => {
-                let step = self.caller.leave(&mut self.conversation);
+                let step = self.caller.leave(&mut self.conversation.store);
                 self.step(step)
             }
         };
@@ -569,7 +570,8 @@ mod tests {
     use super::*;
     use crate::screen::term::{ENTER, LEAVE};
     use crate::screen::testing::{modes, one_session, pty, Mode, Pty, FRAME_END, WAIT};
-    use maknae_agent::screen::{HeaderLine, MenuItem};
+    use crate::screen::{HeaderLine, MenuItem};
+    use crate::tasking::text::Words;
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
     use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
@@ -671,7 +673,7 @@ mod tests {
                 caller,
                 rx,
                 None,
-                Conversation::new(1 << 20, 64 * 1024),
+                Page::new(Conversation::new(1 << 20, 64 * 1024), Words::new("hobi")),
                 4096,
             )
             .map_err(|e| e.to_string())?;

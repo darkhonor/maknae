@@ -506,7 +506,7 @@ to = "kernel"
 kind = "call"
 label = "TaskCollect, every 2 s with a task on screen, else 5 s"
 status = "live"
-evidence = "ADR-0033 · crates/maknae-kernel/src/run.rs · crates/maknae-agent/src/tasking/book.rs"
+evidence = "ADR-0033 · crates/maknae-kernel/src/run.rs · crates/maknae-client/src/book.rs"
 note = "Nothing is pushed: the open session pulls. On opening a session, it first shows what came while you were away."
 
 [[step]]
@@ -516,7 +516,7 @@ to = "tasker"
 kind = "reply"
 label = "the report"
 status = "live"
-evidence = "crates/maknae-agent/src/tasking/book.rs"
+evidence = "crates/maknae-client/src/book.rs"
 [[fragment]]
 operator = "opt"
 guard = "a side's credential is a stored token"
