@@ -48,7 +48,7 @@ files_config_file(maknae_egress_bounds_t)
 
 # #240b: the deputy's credential dir (/etc/maknae/egress: its copy of the
 # Vault TLS anchor). Its own type, so the grant is by TYPE and the
-# maknae_etc_t wildcard (maknae.yaml, maknaed-approle-id) stays
+# maknae_etc_t wildcard (maknae.yaml) stays
 # unreadable to the deputy. Its sealed seal key is maknae_secret_t and stays
 # neverallow'd below; systemd decrypts it into $CREDENTIALS_DIRECTORY.
 type maknae_egress_etc_t;
@@ -232,9 +232,9 @@ allowxperm maknaed_t user_home_type:file ioctl 0x0000;
 systemd_userdbd_stream_connect(maknaed_t)
 
 # CRITICAL (maknae-specific; Microkosmos has no analog — it uses EnvironmentFile=):
-# LoadCredentialEncrypted= makes systemd DECRYPT the SecretID into a per-service
+# LoadCredentialEncrypted= makes systemd DECRYPT the issuer and graph keys into a per-service
 # ramfs at $CREDENTIALS_DIRECTORY (/run/credentials/maknaed.service/). maknaed_t
-# must read that DECRYPTED credential at boot or it can't AppRole-auth.
+# must read those DECRYPTED credentials at boot or it cannot start.
 # EMPIRICALLY CONFIRMED on Rocky 10 (2026-08-17): `systemd_read_credentials` does
 # NOT exist in el10/el9 refpolicy (using it fails the .pp build), so grant by
 # TYPE. `ls -Z /run/credentials/maknaed.service/`: dir = var_run_t, the decrypted
@@ -251,7 +251,7 @@ allow maknaed_t init_var_run_t:dir { search getattr open read };
 # `ls -Z /run/credentials/<unit>.service/` probe): el10 labels the decrypted
 # credential FILE `init_var_run_t`; RHEL/Rocky 9's older selinux-policy labels it
 # `tmpfs_t` (the per-service credentials ramfs). Without this grant the daemon is
-# denied reading its own SecretID under enforcement on el9 and can't AppRole-auth.
+# denied reading its own keys under enforcement on el9 and cannot start.
 # (Broader than ideal — tmpfs_t is a common type; narrow when el9 policy exposes a
 # credential-specific type, tracked with the systemd_read_credentials follow-up.)
 allow maknaed_t tmpfs_t:file { read open getattr };

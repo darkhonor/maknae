@@ -52,7 +52,7 @@ The CLI holds no SecretID. `maknae login` keeps the user's Vault token in that u
 keychain (usually login: service `maknae-cli`, account `maknae-vault-token`), and `maknae logout`
 revokes and erases it. `uninstall.sh` deletes every plane item but the graph key (the `kc_left` keychain loop:
 `maknaed`'s SecretID, the Egress Daemon's seal key and SecretID, and the proxy's SecretID)
-and the published `seal.pub` (the `seal_left` block after it), and its closing `FAILED:` report
+and the published CA certificates and `seal.pub` (the `pki_left` block after it), and its closing `FAILED:` report
 exits non-zero if any remains; smoke phase 2 runs it as root. A user's token item is that user's: run `maknae logout` as each user before
 uninstalling.
 

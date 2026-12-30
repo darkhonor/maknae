@@ -8,8 +8,8 @@ Documentation=https://github.com/darkhonor/maknae
 # dependency: a host with no provider registered need not have the deputy
 # enabled, and an inactive unit imposes no ordering.
 Requires=maknae-first-start.service
-After=maknae-first-start.service network-online.target maknae-egress.socket maknae-egress.service nss-user-lookup.target systemd-userdbd.socket
-Wants=network-online.target systemd-userdbd.socket
+After=maknae-first-start.service maknae-egress.socket maknae-egress.service nss-user-lookup.target systemd-userdbd.socket
+Wants=systemd-userdbd.socket
 
 [Service]
 Type=exec

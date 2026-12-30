@@ -767,7 +767,8 @@ neverallow { maknae_tool_run_domain maknae_launch_domain } init_var_run_t:file {
 neverallow { maknae_launch_user_t maknae_tool_t maknae_tool_relay_t } maknae_egress_t:unix_stream_socket connectto;
 neverallow { maknae_launch_t maknae_tool_t maknae_tool_run_domain maknae_agentd_t maknae_proxy_t maknae_egress_t } maknae_component_sock_t:sock_file { write append };
 neverallow maknae_tool_t maknaed_t:unix_stream_socket connectto;
-neverallow { maknae_tool_t maknae_tool_relay_t maknae_launch_user_t } maknae_issue_run_t:dir { search add_name remove_name write };
+neverallow { maknae_tool_t maknae_tool_relay_t } maknae_issue_run_t:dir { search add_name remove_name write };
+neverallow maknae_launch_user_t maknae_issue_run_t:dir { add_name remove_name write };
 neverallow { maknae_tool_t maknae_tool_relay_t maknae_launch_user_t } maknae_issue_sock_t:sock_file { write append create unlink rename setattr link relabelfrom relabelto };
 neverallow maknae_tool_t maknae_tool_run_runtime_t:{ dir file lnk_file } { create write append setattr unlink rename link };
 neverallow maknae_launch_domain maknae_tool_run_domain:process { ptrace signal sigkill sigstop transition dyntransition setexec };

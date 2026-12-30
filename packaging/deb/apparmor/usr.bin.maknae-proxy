@@ -3,8 +3,8 @@
 # Reload:     apparmor_parser -r /etc/apparmor.d/usr.bin.maknae-proxy
 #
 # The Debian analog of maknae_proxy_t in packaging/common/maknae.te. It decides
-# nothing: it reads its own configuration, logs in to Vault with its own
-# SecretID, asks maknaed over the proxy socket, accepts maknaed's control
+# nothing: it reads its own configuration and identity key, takes its certificate
+# from maknaed's issue socket, asks maknaed over the proxy socket, accepts maknaed's control
 # connections, resolves names and opens the connections maknaed admitted.
 
 #include <tunables/global>

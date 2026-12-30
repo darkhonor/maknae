@@ -145,6 +145,10 @@ phase1() {
         && ok "preinstall refuses a symlinked issue socket dir" || fail "preinstall does not symlink-check /usr/local/var/run/maknae-issue"
     grep -qx 'rm -rf /usr/local/var/run/maknae-issue' "$HERE/uninstall.sh" \
         && ok "uninstall.sh removes the issue socket dir" || fail "uninstall.sh leaves /usr/local/var/run/maknae-issue"
+    grep -qxF 'rm -f "$PKI_DIR/seal.pub" "$PKI_DIR/maknae-root-ca.crt" "$PKI_DIR/maknae-int-ca.crt" "$PKI_DIR/maknae-client-ca.crt" 2>/dev/null || :' "$HERE/uninstall.sh" \
+        && grep -qx '\[ ! -e "\$PKI_DIR" \] || pki_left=true' "$HERE/uninstall.sh" \
+        && ok "uninstall.sh removes the published CA certificates and seal.pub, and fails loudly on a pki dir left" \
+        || fail "uninstall.sh leaves the published CA certificates in /Library/Application Support/Maknae/pki"
     [ "$(plutil -extract ProgramArguments json -o - "$HERE/io.maknae.first-start.plist" 2>/dev/null)" = '["\/usr\/local\/bin\/maknae","first-start"]' ] \
         && [ "$(plutil -extract RunAtLoad raw -o - "$HERE/io.maknae.first-start.plist" 2>/dev/null)" = true ] \
         && ok "io.maknae.first-start runs maknae first-start at load" || fail "io.maknae.first-start.plist does not run /usr/local/bin/maknae first-start at load"

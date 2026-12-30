@@ -5,9 +5,10 @@
 # RETAINS /var/log/maknae, /etc/maknae and the kernel graph store
 # (/usr/local/var/db/maknae/state). The audit trail is not the installer's to
 # destroy — an uninstall that erases it erases the evidence of everything that ran.
-# The enrollment is NOT reusable: the plane System-keychain items and the published
-# seal.pub are deleted, so a reinstall needs `sudo maknae enroll`; so is every
-# agent's job and SecretID item, so each agent needs `sudo maknae enroll agent`. The graph key's
+# The enrollment is NOT reusable: the plane System-keychain items, the host's CA keys,
+# the published CA certificates and seal.pub are deleted, so a reinstall makes a new CA and
+# needs `sudo maknae enroll`; so is every agent's job and SecretID item, so each agent
+# needs `sudo maknae enroll agent`. The graph key's
 # item (io.maknae.maknaed.graph) is RETAINED with the store: without it the store
 # cannot be decrypted, and enroll never replaces an existing graph key.
 set -euo pipefail
@@ -122,11 +123,11 @@ for s in io.maknae.maknae-agentd io.maknae.maknae-agentd.identity-key; do
     delete_agent_items "$s" /Library/Keychains/System.keychain || kc_left="$kc_left $s"
 done
 
-SEAL_PUB_DIR="/Library/Application Support/Maknae/pki"
-rm -f "$SEAL_PUB_DIR/seal.pub" 2>/dev/null || :
-rmdir "$SEAL_PUB_DIR" "${SEAL_PUB_DIR%/pki}" 2>/dev/null || :
-seal_left=false
-[ ! -e "$SEAL_PUB_DIR/seal.pub" ] || seal_left=true
+PKI_DIR="/Library/Application Support/Maknae/pki"
+rm -f "$PKI_DIR/seal.pub" "$PKI_DIR/maknae-root-ca.crt" "$PKI_DIR/maknae-int-ca.crt" "$PKI_DIR/maknae-client-ca.crt" 2>/dev/null || :
+rmdir "$PKI_DIR" "${PKI_DIR%/pki}" 2>/dev/null || :
+pki_left=false
+[ ! -e "$PKI_DIR" ] || pki_left=true
 
 # --- accounts: only the ones WE created ------------------------------------
 # TWO conditions, not one. An id match alone is NOT proof the account is ours:
@@ -202,14 +203,15 @@ if [ -d /var/log/maknae ] && [ ! -L /var/log/maknae ]; then
     fi
 fi
 
+echo "DELETED: the host's CA keys and the published CA certificates; a reinstall makes a new CA, and every enrollment must be redone."
 echo "RETAINED: /var/log/maknae and /etc/maknae; remove by hand for a full teardown."
 echo "NOT REVOKED: each SecretID enroll minted stays valid in Vault until destroyed there; destroy the accessors recorded in /etc/maknae/private/*enroll-state.yaml (vault write auth/<mount>/role/<role>/secret-id-accessor/destroy secret_id_accessor=<accessor>)."
 echo "RETAINED: the kernel graph state, conversation store, task store and board store at /usr/local/var/db/maknae/state and the graph key, System-keychain item io.maknae.maknaed.graph; remove both by hand for a full teardown."
 [ "$ace_left" = false ] || echo "FAILED: /etc/maknae still carries, or could not be read back for, the deputy's ACE or an orphaned user:<UUID> ACE" >&2
 [ -z "$kc_left" ] || echo "FAILED: System-keychain item(s) remain:$kc_left" >&2
-[ "$seal_left" = false ] || echo "FAILED: $SEAL_PUB_DIR/seal.pub remains" >&2
+[ "$pki_left" = false ] || echo "FAILED: $PKI_DIR remains" >&2
 [ "$audit_left" = false ] || echo "FAILED: /var/log/maknae could not be held as root 0700 with no ACL; append-only not cleared" >&2
-if [ -n "$kc_left" ] || [ "$ace_left" != false ] || [ "$seal_left" != false ] || [ "$audit_left" != false ]; then
+if [ -n "$kc_left" ] || [ "$ace_left" != false ] || [ "$pki_left" != false ] || [ "$audit_left" != false ]; then
     exit 1
 fi
 echo "Removed."

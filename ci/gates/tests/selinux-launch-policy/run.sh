@@ -395,8 +395,6 @@ done <<'PATHS'
 /etc/maknae/proxy.yaml maknae_proxy_config_t
 /etc/maknae/private/maknae-proxy-identity-key.cred maknae_secret_t
 /etc/maknae/private/maknae-internal-issuer-key.cred maknae_secret_t
-/etc/maknae/private/maknae-tool-run-people-approle-id maknae_secret_t
-/etc/maknae/private/maknae-tool-run-agents-approle-id maknae_secret_t
 /etc/maknae/private/maknaed-approle-id maknae_private_t
 /run/maknae/component.sock maknae_component_sock_t
 /run/maknae-agent/component.sock maknae_runtime_t
@@ -575,7 +573,6 @@ for H in maknae_tool_t maknae_tool_relay_t; do
 done
 for p in search read; do has maknae_proxy_t maknae_proxy_etc_t dir "$p"; done
 has maknae_proxy_t maknae_proxy_etc_t file read
-never maknae_proxy_t maknae_vault_port_t tcp_socket name_connect
 never maknaed_t maknae_vault_port_t tcp_socket name_connect
 for H in maknae_egress_t maknae_agentd_t; do has "$H" maknae_vault_port_t tcp_socket name_connect; done
 for p in accept read write; do has maknae_proxy_t init_t unix_stream_socket "$p"; done
@@ -702,8 +699,9 @@ for d in maknae_egress_t maknae_proxy_t maknae_agentd_t maknae_launch_t $runners
   has "$d" maknaed_t unix_stream_socket connectto
 done
 for d in maknae_egress_t maknae_launch_t $runners; do never "$d" maknae_runtime_t dir search; done
+for d in maknae_tool_t maknae_tool_relay_t; do never "$d" maknae_issue_run_t dir search; done
 for d in maknae_tool_t maknae_tool_relay_t maknae_launch_user_t; do
-  never "$d" maknae_issue_run_t dir search
+  never "$d" maknae_issue_run_t dir add_name
   never "$d" maknae_issue_sock_t sock_file write
 done
 for p in add_name remove_name write; do has maknaed_t maknae_issue_run_t dir "$p"; done
@@ -835,8 +833,9 @@ violation helper-egress-control 'allow maknae_launch_t maknae_egress_control_soc
 violation runner-egress-control 'allow maknae_tool_run_people_t maknae_egress_control_sock_t:sock_file write;' maknae_tool_run_domain sock_file
 violation tool-egress-connectto 'allow maknae_tool_t maknae_egress_t:unix_stream_socket connectto;' maknae_tool_t unix_stream_socket
 violation helper-vault "$require allow maknae_launch_t http_port_t:tcp_socket name_connect;" maknae_launch_t tcp_socket
-violation person-vault 'allow maknae_launch_user_t maknae_vault_port_t:tcp_socket name_connect;' maknae_launch_user_t tcp_socket
-violation helper-vault-port 'allow maknae_launch_t maknae_vault_port_t:tcp_socket name_connect;' maknae_launch_t tcp_socket
+vault_port='gen_require(` type maknae_vault_port_t; '"'"')'
+violation person-vault "$vault_port allow maknae_launch_user_t maknae_vault_port_t:tcp_socket name_connect;" maknae_launch_user_t tcp_socket
+violation helper-vault-port "$vault_port allow maknae_launch_t maknae_vault_port_t:tcp_socket name_connect;" maknae_launch_t tcp_socket
 violation tool-issue-sock 'allow maknae_tool_t maknae_issue_sock_t:sock_file write;' maknae_tool_t sock_file
 violation relay-issue-dir 'allow maknae_tool_relay_t maknae_issue_run_t:dir search;' maknae_tool_relay_t dir
 violation person-issue-sock 'allow maknae_launch_user_t maknae_issue_sock_t:sock_file write;' maknae_launch_user_t sock_file
