@@ -219,7 +219,7 @@ pub(crate) mod testing {
                     self.erased[r] = true;
                 }
                 "0m" => self.style.clear(),
-                s if s.starts_with("0;") && s.ends_with('m') => {
+                s if s.starts_with("0;") && s.ends_with('m') && !self.composer => {
                     self.style.clear();
                     self.style.push_str(&s[2..]);
                     self.style.push('|');
@@ -345,6 +345,20 @@ pub(crate) mod testing {
             "bytes after the frame"
         );
         t
+    }
+
+    #[test]
+    fn the_composers_frame_may_hold_no_mode_clear_cursor_or_joined_style() {
+        let frame = |seq: &str| format!("\x1b[?2026h\x1b[1;1H\x1b[K{seq}\x1b[?2026l");
+        emulate(frame("\x1b[0m").as_bytes(), 1, 4);
+        for seq in [
+            "2J", "?25h", "?25l", "?1049h", "?1049l", "?7l", "?7h", "?2004h", "?2004l", "?1007h",
+            "?1007l", "0;1m",
+        ] {
+            let bytes = frame(&format!("\x1b[{seq}"));
+            let taken = std::panic::catch_unwind(|| emulate(bytes.as_bytes(), 1, 4));
+            assert!(taken.is_err(), "{seq}");
+        }
     }
 
     static ONE_SESSION: Mutex<()> = Mutex::new(());
