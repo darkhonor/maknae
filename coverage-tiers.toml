@@ -1394,6 +1394,10 @@ path = "bins/maknae/src/screen/tui/mod.rs"
 why = "#886: the Ratatui screen's module root: module declarations and the replacement symbol; no decision of its own. The encoder and the row placement are T1 in encode.rs and place.rs."
 
 [[t3]]
+path = "bins/maknae/src/screen/tui/screen.rs"
+why = "#886: the Ratatui screen's owner — Ratatui's terminal over the encoder, frames handed to the session's writer one at a time, and the redraw owed after a resize, a return to the terminal, a failed draw or a failed write. Proven on a real pseudo-terminal through a model of the terminal: a frame arrives whole through the writer, a resize clears and draws every cell at the new size, a frame overtaken by a resize is not reported shown, a terminal taken again gets the modes then every cell, Ctrl-Z in a child stops it with the terminal restored and a continue redraws, a stalled terminal blocks no draw and leaving it restores termios at once, a panic while drawing restores the terminal, and blanking empties both cell buffers. The encoder and the row placement are T1 in encode.rs and place.rs."
+
+[[t3]]
 path = "bins/maknae/src/screen/term.rs"
 why = "#630: the session screen's terminal I/O — raw mode over tty.rs's Restore, the enter and leave mode sequences, the panic hook that restores the terminal and ends the session, the stop that is taken only where a shell can continue it, and the readiness wait for input. Proven on a real pseudo-terminal: the exact termios and mode bytes come back on drop and on a panic (observed by the panic's own hook before unwinding), and dropping the wait releases its thread. The decisions it serves are T1 in maknae::screen's rows, editor, escape, frame, keys and wrap, and in maknae-client's store and fixed."
 

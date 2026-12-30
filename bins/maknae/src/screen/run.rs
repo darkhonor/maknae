@@ -569,12 +569,15 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::screen::term::{ENTER, LEAVE};
-    use crate::screen::testing::{modes, one_session, pty, Mode, Pty, FRAME_END, WAIT};
+    use crate::screen::testing::{
+        modes, one_session, pty, resumed, stopped, stopped_restored_then_continued, Child, Pty,
+        CHILD, FRAME_END, JOB, ORPHAN, PROMPTLY, WAIT,
+    };
     use crate::screen::{HeaderLine, MenuItem};
     use crate::tasking::text::Words;
     use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
-    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    use nix::sys::wait::WaitStatus;
     use nix::unistd::Pid;
     use std::sync::{mpsc as std_mpsc, Arc, Mutex};
     use std::time::Duration;
@@ -742,12 +745,7 @@ mod tests {
         let done = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
         assert!(!pty.out.seen.windows(7).any(|w| w == b"\x1b[30;1H"));
-        let resized = std::process::Command::new("/bin/stty")
-            .args(["rows", "30", "cols", "100"])
-            .stdin(pty.slave())
-            .status()
-            .unwrap();
-        assert!(resized.success());
+        pty.set_size(30, 100);
         kill(Pid::this(), Signal::SIGWINCH).unwrap();
         assert!(
             pty.out.wait_for(b"\x1b[30;1H"),
@@ -829,24 +827,17 @@ mod tests {
 
     #[test]
     fn a_signal_ends_the_session_and_restores_termios_while_output_is_stopped() {
-        use nix::sys::termios::{tcflow, FlowArg};
         let _one = one_session();
         let mut pty = pty(24, 80);
         let before = modes(&pty.slave);
         let (caller, _seen) = Fake::new(Pace::Animating, Step::Changed);
         let done = drive(&pty, caller);
         assert!(pty.out.wait_for(FRAME_END), "no first frame");
-        tcflow(&pty.slave, FlowArg::TCOOFF).unwrap();
-        let filler = pty.slave();
-        let filled = std::thread::spawn(move || {
-            let _ = crate::screen::term::write_all(&filler, &[b'.'; 1 << 20]);
-        });
-        std::thread::sleep(Duration::from_millis(300));
+        let filled = stopped(&pty);
         kill(Pid::this(), Signal::SIGTERM).unwrap();
-        let ran = done.recv_timeout(Duration::from_secs(3));
+        let ran = done.recv_timeout(PROMPTLY);
         let after = modes(&pty.slave);
-        tcflow(&pty.slave, FlowArg::TCOON).unwrap();
-        filled.join().unwrap();
+        resumed(&pty, filled);
         assert_eq!(
             ran.ok(),
             Some(Ok(Exit::Signal(Signal::SIGTERM as i32))),
@@ -917,9 +908,7 @@ mod tests {
         writer.join().unwrap();
     }
 
-    const CHILD: &str = "MAKNAE_TEST_SCREEN_CHILD";
-    const JOB: &str = "job";
-    const ORPHAN: &str = "orphan";
+    const SCREEN_CHILD: &str = "screen::run::tests::screen_child";
 
     #[test]
     #[ignore = "the child process of the stop and continue tests"]
@@ -934,102 +923,11 @@ mod tests {
         assert_eq!(run_on(Session::enter, caller), Ok(Exit::Bye));
     }
 
-    /// A session in a child process; killed on drop unless it was seen to exit.
-    struct Child {
-        pid: Pid,
-        statuses: std_mpsc::Receiver<WaitStatus>,
-        exited: bool,
-    }
-
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if !self.exited {
-                let _ = kill(self.pid, Signal::SIGKILL);
-            }
-        }
-    }
-
-    impl Child {
-        /// `JOB`: its own process group in this session, as a shell runs a job.
-        /// `ORPHAN`: a session of its own, which nothing can continue once stopped.
-        fn spawn(pty: &mut Pty, mode: &str) -> Child {
-            use std::os::unix::process::CommandExt;
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "screen::run::tests::screen_child",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, mode)
-                .stdin(pty.slave())
-                .stdout(pty.slave());
-            if mode == JOB {
-                command.process_group(0);
-            }
-            #[allow(clippy::zombie_processes, reason = "reaped by waitpid below")]
-            let child = command.spawn().unwrap();
-            let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
-            let (tx, statuses) = std_mpsc::channel();
-            std::thread::spawn(move || loop {
-                match waitpid(pid, Some(WaitPidFlag::WUNTRACED)) {
-                    Ok(status) => {
-                        let last =
-                            matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..));
-                        if tx.send(status).is_err() || last {
-                            break;
-                        }
-                    }
-                    Err(nix::errno::Errno::EINTR) => {}
-                    Err(_) => break,
-                }
-            });
-            let child = Child {
-                pid,
-                statuses,
-                exited: false,
-            };
-            assert!(
-                pty.out.wait_for(ENTER),
-                "the child never entered the session"
-            );
-            assert!(pty.out.wait_for(FRAME_END), "no first frame");
-            child
-        }
-
-        fn status(&self, within: Duration) -> Option<WaitStatus> {
-            self.statuses.recv_timeout(within).ok()
-        }
-
-        fn leave(mut self, pty: &Pty) {
-            pty.type_keys(b"\x04");
-            assert_eq!(self.status(WAIT), Some(WaitStatus::Exited(self.pid, 0)));
-            self.exited = true;
-        }
-    }
-
-    fn stopped_restored_then_continued(pty: &mut Pty, child: &Child, before: &Mode) {
-        assert_eq!(
-            child.status(WAIT),
-            Some(WaitStatus::Stopped(child.pid, Signal::SIGSTOP))
-        );
-        assert!(
-            pty.out.wait_for(LEAVE),
-            "the modes were not left before the stop"
-        );
-        assert_eq!(&modes(&pty.slave), before);
-        kill(child.pid, Signal::SIGCONT).unwrap();
-        assert!(pty.out.wait_for(ENTER), "the modes were not entered again");
-        assert!(pty.out.wait_for(FRAME_END), "no redraw after SIGCONT");
-        assert_ne!(&modes(&pty.slave), before);
-    }
-
     #[test]
     fn ctrl_z_restores_the_terminal_and_stops_and_sigcont_redraws() {
         let mut pty = pty(24, 80);
         let before = modes(&pty.slave);
-        let child = Child::spawn(&mut pty, JOB);
+        let child = Child::spawn(&mut pty, SCREEN_CHILD, JOB);
         assert_ne!(modes(&pty.slave), before);
         pty.type_keys(b"\x1a");
         stopped_restored_then_continued(&mut pty, &child, &before);
@@ -1042,7 +940,7 @@ mod tests {
     fn an_outside_sigtstp_stops_like_ctrl_z_and_sigcont_redraws() {
         let mut pty = pty(24, 80);
         let before = modes(&pty.slave);
-        let child = Child::spawn(&mut pty, JOB);
+        let child = Child::spawn(&mut pty, SCREEN_CHILD, JOB);
         kill(child.pid, Signal::SIGTSTP).unwrap();
         stopped_restored_then_continued(&mut pty, &child, &before);
         child.leave(&pty);
@@ -1054,7 +952,7 @@ mod tests {
         let mut pty = pty(24, 80);
         let cooked = tcgetattr(&pty.slave).unwrap();
         let before = modes(&pty.slave);
-        let child = Child::spawn(&mut pty, JOB);
+        let child = Child::spawn(&mut pty, SCREEN_CHILD, JOB);
         kill(child.pid, Signal::SIGSTOP).unwrap();
         assert_eq!(
             child.status(WAIT),
@@ -1078,7 +976,7 @@ mod tests {
     fn ctrl_z_in_an_orphaned_group_does_not_stop_the_session() {
         let mut pty = pty(24, 80);
         let before = modes(&pty.slave);
-        let child = Child::spawn(&mut pty, ORPHAN);
+        let child = Child::spawn(&mut pty, SCREEN_CHILD, ORPHAN);
         pty.type_keys(b"\x1a");
         assert!(
             pty.out.wait_for(b"Ctrl-Z is not available"),

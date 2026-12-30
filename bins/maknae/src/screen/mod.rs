@@ -48,10 +48,16 @@ pub trait Commands {
 
 #[cfg(test)]
 pub(crate) mod testing {
+    #![allow(clippy::disallowed_methods)]
+    use crate::screen::term::{write_all, ENTER, LEAVE};
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use nix::sys::signal::{kill, Signal};
     use nix::sys::termios::{
-        tcgetattr, tcsetattr, ControlFlags, InputFlags, LocalFlags, OutputFlags, SetArg,
+        tcflow, tcgetattr, tcsetattr, ControlFlags, FlowArg, InputFlags, LocalFlags, OutputFlags,
+        SetArg,
     };
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    use nix::unistd::Pid;
     use std::os::fd::{AsFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -59,6 +65,7 @@ pub(crate) mod testing {
     use std::time::{Duration, Instant};
 
     pub(crate) const WAIT: Duration = Duration::from_secs(10);
+    pub(crate) const PROMPTLY: Duration = Duration::from_secs(3);
     pub(crate) const FRAME_END: &[u8] = b"\x1b[?2026l";
 
     /// A terminal with autowrap off that accepts only the sequences Maknae
@@ -127,6 +134,24 @@ pub(crate) mod testing {
             }
             buf.drain(..at);
             self.pending = buf;
+        }
+
+        /// A window made larger, as a terminal does it: what was drawn stays put.
+        pub(crate) fn resize(&mut self, rows: usize, cols: usize) {
+            for grid in [&mut self.cells, &mut self.styles] {
+                grid.resize(rows, Vec::new());
+                for row in grid.iter_mut() {
+                    row.resize(cols, String::new());
+                }
+            }
+            self.spans.resize(rows, Vec::new());
+            for row in &mut self.spans {
+                row.resize(cols, HEAD);
+            }
+            self.erased.resize(rows, false);
+            self.cursor = (self.cursor.0.min(rows - 1), self.cursor.1.min(cols - 1));
+            self.last_cell = None;
+            self.at_end = false;
         }
 
         fn rows_cols(&self) -> (usize, usize) {
@@ -329,20 +354,27 @@ pub(crate) mod testing {
         /// Waits up to [`WAIT`] for `needle` after the last match and moves past it.
         pub(crate) fn wait_for(&mut self, needle: &[u8]) -> bool {
             let deadline = Instant::now() + WAIT;
+            let mut from = self.at;
             loop {
-                if let Some(at) = self.seen[self.at..]
+                if let Some(at) = self.seen[from..]
                     .windows(needle.len())
                     .position(|w| w == needle)
                 {
-                    self.at += at + needle.len();
+                    self.at = from + at + needle.len();
                     return true;
                 }
+                from = from.max((self.seen.len() + 1).saturating_sub(needle.len()));
                 let left = deadline.saturating_duration_since(Instant::now());
                 match self.rx.recv_timeout(left) {
                     Ok(chunk) => self.seen.extend_from_slice(&chunk),
                     Err(_) => return false,
                 }
             }
+        }
+
+        /// The bytes up to the end of the last match.
+        pub(crate) fn upto(&self) -> &[u8] {
+            &self.seen[..self.at]
         }
 
         /// The bytes that arrive within `window`.
@@ -384,6 +416,15 @@ pub(crate) mod testing {
 
         pub(crate) fn type_keys(&self, keys: &[u8]) {
             nix::unistd::write(&self.master, keys).unwrap();
+        }
+
+        pub(crate) fn set_size(&self, rows: u16, cols: u16) {
+            let resized = std::process::Command::new("/bin/stty")
+                .args(["rows", &rows.to_string(), "cols", &cols.to_string()])
+                .stdin(self.slave())
+                .status()
+                .unwrap();
+            assert!(resized.success());
         }
     }
 
@@ -445,5 +486,112 @@ pub(crate) mod testing {
             stop,
             drain: Some(drain),
         }
+    }
+
+    /// Stops the pty's output and fills its queue, so a write to it blocks.
+    pub(crate) fn stopped(pty: &Pty) -> JoinHandle<()> {
+        tcflow(&pty.slave, FlowArg::TCOOFF).unwrap();
+        let filler = pty.slave();
+        let filled = std::thread::spawn(move || {
+            let _ = write_all(&filler, &[b'.'; 1 << 20]);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        filled
+    }
+
+    pub(crate) fn resumed(pty: &Pty, filled: JoinHandle<()>) {
+        tcflow(&pty.slave, FlowArg::TCOON).unwrap();
+        filled.join().unwrap();
+    }
+
+    pub(crate) const CHILD: &str = "MAKNAE_TEST_SCREEN_CHILD";
+    pub(crate) const JOB: &str = "job";
+    pub(crate) const ORPHAN: &str = "orphan";
+
+    /// A session in a child process; killed on drop unless it was seen to exit.
+    pub(crate) struct Child {
+        pub(crate) pid: Pid,
+        statuses: mpsc::Receiver<WaitStatus>,
+        exited: bool,
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if !self.exited {
+                let _ = kill(self.pid, Signal::SIGKILL);
+            }
+        }
+    }
+
+    impl Child {
+        /// Runs the ignored test `test` as the child. `JOB`: its own process
+        /// group in this session, as a shell runs a job. `ORPHAN`: a session of
+        /// its own, which nothing can continue once stopped.
+        pub(crate) fn spawn(pty: &mut Pty, test: &str, mode: &str) -> Child {
+            use std::os::unix::process::CommandExt;
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--ignored", "--exact", test, "--test-threads=1"])
+                .env(CHILD, mode)
+                .stdin(pty.slave())
+                .stdout(pty.slave());
+            if mode == JOB {
+                command.process_group(0);
+            }
+            #[allow(clippy::zombie_processes, reason = "reaped by waitpid below")]
+            let child = command.spawn().unwrap();
+            let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
+            let (tx, statuses) = mpsc::channel();
+            std::thread::spawn(move || loop {
+                match waitpid(pid, Some(WaitPidFlag::WUNTRACED)) {
+                    Ok(status) => {
+                        let last =
+                            matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..));
+                        if tx.send(status).is_err() || last {
+                            break;
+                        }
+                    }
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(_) => break,
+                }
+            });
+            let child = Child {
+                pid,
+                statuses,
+                exited: false,
+            };
+            assert!(
+                pty.out.wait_for(ENTER),
+                "the child never entered the session"
+            );
+            assert!(pty.out.wait_for(FRAME_END), "no first frame");
+            child
+        }
+
+        pub(crate) fn status(&self, within: Duration) -> Option<WaitStatus> {
+            self.statuses.recv_timeout(within).ok()
+        }
+
+        pub(crate) fn leave(mut self, pty: &Pty) {
+            pty.type_keys(b"\x04");
+            assert_eq!(self.status(WAIT), Some(WaitStatus::Exited(self.pid, 0)));
+            self.exited = true;
+        }
+    }
+
+    pub(crate) fn stopped_restored_then_continued(pty: &mut Pty, child: &Child, before: &Mode) {
+        assert_eq!(
+            child.status(WAIT),
+            Some(WaitStatus::Stopped(child.pid, Signal::SIGSTOP))
+        );
+        assert!(
+            pty.out.wait_for(LEAVE),
+            "the modes were not left before the stop"
+        );
+        assert_eq!(&modes(&pty.slave), before);
+        kill(child.pid, Signal::SIGCONT).unwrap();
+        assert!(pty.out.wait_for(ENTER), "the modes were not entered again");
+        assert!(pty.out.wait_for(FRAME_END), "no redraw after SIGCONT");
+        assert_ne!(&modes(&pty.slave), before);
     }
 }

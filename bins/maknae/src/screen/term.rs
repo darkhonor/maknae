@@ -440,7 +440,7 @@ fn wait_readable(fd: &OwnedFd, wake: &OwnedFd) -> Result<(), Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::testing::{modes, one_session, pty, WAIT};
+    use crate::screen::testing::{modes, one_session, pty, resumed, stopped, PROMPTLY, WAIT};
     use nix::sys::termios::{tcgetattr, InputFlags, LocalFlags, OutputFlags};
     use std::sync::{Arc, Mutex};
 
@@ -541,26 +541,6 @@ mod tests {
         rt.shutdown_timeout(std::time::Duration::ZERO);
         assert!(released, "the waiting thread still holds the descriptor");
     }
-
-    /// Stops the pty's output and fills its queue, so a write to it blocks.
-    fn stopped(pty: &crate::screen::testing::Pty) -> std::thread::JoinHandle<()> {
-        use nix::sys::termios::{tcflow, FlowArg};
-        tcflow(&pty.slave, FlowArg::TCOOFF).unwrap();
-        let filler = pty.slave();
-        let filled = std::thread::spawn(move || {
-            let _ = write_all(&filler, &[b'.'; 1 << 20]);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        filled
-    }
-
-    fn resumed(pty: &crate::screen::testing::Pty, filled: std::thread::JoinHandle<()>) {
-        use nix::sys::termios::{tcflow, FlowArg};
-        tcflow(&pty.slave, FlowArg::TCOON).unwrap();
-        filled.join().unwrap();
-    }
-
-    const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(3);
 
     #[test]
     fn a_panic_while_output_is_stopped_restores_termios_at_once() {
